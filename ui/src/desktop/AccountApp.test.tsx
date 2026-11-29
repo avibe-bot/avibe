@@ -180,6 +180,32 @@ it('while the shell follows an accepted install, the instance section offers not
   expect((screen.getByRole('button', { name: en.update.action.check }) as HTMLButtonElement).disabled).toBe(true);
 });
 
+it.each(['installing', 'restarting'] as const)('a host-started %s install on a desktop-managed instance makes only that section busy; this computer\'s app stays independent', async (phase) => {
+  shown.instance = instanceReady({
+    snapshot: {
+      current: '3.2.5', latest: '3.2.7', has_update: true, error: null,
+      managed_by: 'desktop', phase: 'available', desktop_version: '3.2.5',
+      prereleases: false, auto_update: false, checked_at: '2026-11-20T07:00:00Z',
+      host_actions: ['check', 'prereleases', 'auto_update', 'install'],
+      remote_request: {
+        request_id: 'old-1', target: '3.2.7', phase: 'failed', progress: null,
+        error_code: 'install_failed', updated_at: '2026-11-20T07:01:00Z',
+      },
+      install: { phase, target: '3.2.7', started_at: '2026-11-20T07:03:17Z' },
+    },
+  });
+  const { instance, app } = await openPopup();
+  expect(instance!.textContent).toContain(phase === 'restarting' ? en.update.status.restartingHost : en.update.status.installing);
+  expect(instance!.querySelector('button:not([aria-expanded])')).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Update Studio' })).toBeNull();
+  // This computer's app section remains independent and actionable.
+  expect(app!.textContent).toContain(en.update.status.available);
+  const updateApp = screen.getByRole('button', { name: 'Update this app' }) as HTMLButtonElement;
+  expect(updateApp.disabled).toBe(false);
+  fireEvent.click(updateApp);
+  await waitFor(() => expect(send).toHaveBeenCalledExactlyOnceWith({ type: 'update_install', target_version: '3.2.7' }));
+});
+
 it('once the shell has stopped following an install that changed nothing, the retry is offered and sent', async () => {
   // The instance still runs the version it had when the install was accepted.
   shown.instance = instanceReady({ request: accepted(false) });
