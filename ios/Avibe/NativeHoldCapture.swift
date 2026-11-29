@@ -1514,11 +1514,12 @@ final class NativeHoldEngineInput: NativeHoldRestartableInput, @unchecked Sendab
     static func state(of engine: AVAudioEngine) -> NativeHoldInputState? {
         let session = AVAudioSession.sharedInstance()
         guard session.isInputAvailable else { return nil }
-        let format = engine.inputNode.outputFormat(forBus: 0)
+        // What a restart would tap: the node's output format can lag a change.
+        let format = AudioTapInstall.tapFormat(of: engine.inputNode)
         return .init(
             port: session.currentRoute.inputs.first?.portType.rawValue ?? "none",
-            rate: Int(format.sampleRate),
-            channels: Int(format.channelCount)
+            rate: format.map { Int($0.sampleRate) } ?? 0,
+            channels: format.map { Int($0.channelCount) } ?? 0
         )
     }
 
@@ -1526,14 +1527,18 @@ final class NativeHoldEngineInput: NativeHoldRestartableInput, @unchecked Sendab
         Self.state(of: engine)
     }
 
+    /// Stopped first; the tap on the format the hardware has now. Any
+    /// refusal throws, and the take ends (`NativeHoldEngineRecovery`).
     func restart() throws {
+        engine.stop()
         let input = engine.inputNode
         input.removeTap(onBus: 0)
-        let format = input.outputFormat(forBus: 0)
-        guard let converter = NativeHoldPCMConverter(input: format) else {
-            throw NSError(domain: "NativeHoldEngineInput.format", code: Int(format.sampleRate))
+        guard let format = AudioTapInstall.tapFormat(of: input),
+              let converter = NativeHoldPCMConverter(input: format)
+        else {
+            throw AudioTapInstall.Refused(reason: "format")
         }
-        input.installTap(onBus: 0, bufferSize: 1024, format: format, block: tap(converter))
+        try AudioTapInstall.install(on: input, format: format, block: tap(converter))
         engine.prepare()
         try engine.start()
     }
@@ -1676,9 +1681,14 @@ private final class NativeHoldHeldInput: @unchecked Sendable {
             return .failure(.failed("format:\(Int(format.sampleRate))"))
         }
         let sink = NativeHoldSink()
-        input.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
-            guard let data = converter.convert(buffer) else { return }
-            sink.send(data)
+        do {
+            try AudioTapInstall.install(on: input, format: format) { buffer, _ in
+                guard let data = converter.convert(buffer) else { return }
+                sink.send(data)
+            }
+        } catch {
+            try? session.setActive(false, options: .notifyOthersOnDeactivation)
+            return .failure(.failed("tap"))
         }
         // Allocates what the start needs; the hardware starts with `start()`.
         engine.prepare()
@@ -1949,12 +1959,12 @@ final class SystemNativeHoldCaptureAudio: NativeHoldCaptureAudio {
             try? session.setActive(false, options: .notifyOthersOnDeactivation)
             throw NativeHoldCapture.StartError.failed("format:\(Int(format.sampleRate))")
         }
-        input.installTap(
-            onBus: 0,
-            bufferSize: 1024,
-            format: format,
-            block: Self.tap(converter: converter, onPCM: onPCM)
-        )
+        do {
+            try AudioTapInstall.install(on: input, format: format, block: Self.tap(converter: converter, onPCM: onPCM))
+        } catch {
+            try? session.setActive(false, options: .notifyOthersOnDeactivation)
+            throw NativeHoldCapture.StartError.failed("tap")
+        }
         engine.prepare()
         do {
             try engine.start()
