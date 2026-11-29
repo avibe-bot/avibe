@@ -206,25 +206,52 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  # A failed channel read or verifier download remains a failed job. Recover
+  # the packaged release from a fresh checkout, never from partial plan output.
+  packaged-plan:
+    name: Plan bundled recovery after channel guard failure
+    needs: [plan]
+    if: "!cancelled() && needs.plan.result == 'failure'"
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      releases: ${{ steps.plan.outputs.releases }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - id: plan
+        shell: bash
+        run: |
+          set -euo pipefail
+          releases="$(python3 scripts/model_hub_engine_release_guard.py plan --output-dir "$RUNNER_TEMP/packaged" | jq -ec '.releases')"
+          printf 'releases=%s\n' "$releases" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: model-hub-engine-packaged-manifest
+          path: ${{ runner.temp }}/packaged
+          if-no-files-found: error
+          retention-days: 1
+
   # Restores exactly the bytes a manifest pins and nothing else. It holds no
   # channel key and never writes the channel index, so it cannot promote a
   # release or undo a withdrawal.
   guard:
     name: Verify and recover ${{ matrix.release }}
-    if: always() && needs.plan.result == 'success'
-    needs: [plan]
+    if: "!cancelled() && (needs.plan.result == 'success' || needs.packaged-plan.result == 'success')"
+    needs: [plan, packaged-plan]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        release: ${{ fromJSON(needs.plan.outputs.releases) }}
+        release: ${{ fromJSON(needs.plan.result == 'success' && needs.plan.outputs.releases || needs.packaged-plan.outputs.releases) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
         with:
-          name: model-hub-engine-guarded-manifests
+          name: ${{ needs.plan.result == 'success' && 'model-hub-engine-guarded-manifests' || 'model-hub-engine-packaged-manifest' }}
           path: ${{ runner.temp }}/guarded-manifests
 
       # Published assets are verified against the manifest. If they do not

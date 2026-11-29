@@ -3317,7 +3317,7 @@ scenarios:
     kind: guard
     layer: unit
     test:
-      - tests/test_model_hub_engine_channel_client.py::test_this_avibe_ships_no_channel_key_so_the_channel_is_off
+      - tests/test_model_hub_engine_channel_client.py::test_an_avibe_without_a_channel_key_keeps_the_channel_off
       - tests/test_model_hub_engine_channel_client.py::test_a_recorded_withdrawal_stays_in_force_when_this_avibe_has_no_readable_key
   - id: MH-ENGINE-CHANNEL-006
     name: A manifest override opts out of the channel, and offline mode adopts nothing while a recorded withdrawal still applies

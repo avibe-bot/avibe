@@ -155,6 +155,10 @@ class _Service:
             # The service resolves a relative path from its own working directory,
             # which is not this one; give it, and the acceptance, the same file.
             self.env[_ENGINE_MANIFEST_ENV] = str(Path(self.env[_ENGINE_MANIFEST_ENV]).expanduser().resolve())
+        else:
+            # This installed-service case accepts the wheel's engine, not a live
+            # channel selection. Pin its own packaged resource before first start.
+            self.env[_ENGINE_MANIFEST_ENV] = str(self.packaged_engine_manifest())
         self._socket_dir: str | None = None
         if os.name != "nt":
             # A Unix socket path is capped near 104 bytes; a test home is deeper.
