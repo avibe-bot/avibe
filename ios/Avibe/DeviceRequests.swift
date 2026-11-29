@@ -803,6 +803,7 @@ final class DeviceRequestLoop {
         let order = manifestOrder
         manifestLatest[link.instanceID] = order
         manifestOwed.insert(link.bearer)
+        let failuresBefore = failures[link.instanceID]
         guard let response = await send(
             link, method: "PUT", path: .manifest, body: currentManifest(), timeout: Self.shortTimeout,
             confirming: true
@@ -815,6 +816,11 @@ final class DeviceRequestLoop {
               response["device_id"] as? String == link.deviceID,
               DeviceRequestClaim.integer(response["link_epoch"]) == link.linkEpoch
         else {
+            // A 2xx that is not this link's answer is no success: the backoff
+            // keeps growing from where it was.
+            if let failuresBefore, (failures[link.instanceID] ?? 0) < failuresBefore {
+                failures[link.instanceID] = failuresBefore
+            }
             return
         }
         links.confirm(link, epoch: link.linkEpoch)

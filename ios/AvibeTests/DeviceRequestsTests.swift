@@ -785,6 +785,36 @@ final class DeviceRequestsTests: XCTestCase {
         XCTAssertEqual(Array(paths.prefix(2)), [.manifest, .manifest], "\(paths)")
     }
 
+    /// A 2xx manifest answer about another device is no success: the poll
+    /// asks again ever more slowly, not every second.
+    func testAManifestAnswerThatIsNotThisLinksBacksOffAsAFailure() async throws {
+        channel.respond = { request in
+            guard request.path == .manifest else { return Self.ordinary(request) }
+            return DeviceChannelResponse(
+                status: 200, body: ["device_channel": 1, "device_id": "dev_other", "link_epoch": 3], retryAfter: nil
+            )
+        }
+        let loop = makeLoop()
+        await loop.linked(instanceID: "instance-1")
+        var gaps: [TimeInterval] = []
+        var last = clock
+        for _ in 0..<4 {
+            let count = channel.requests.count
+            // Step a second at a time until the next manifest goes out.
+            var waited: TimeInterval = 0
+            while channel.requests.count == count, waited < 120 {
+                clock = clock.addingTimeInterval(1)
+                waited += 1
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            gaps.append(clock.timeIntervalSince(last))
+            last = clock
+        }
+        XCTAssertFalse(channel.requests.contains { $0.path == .claim })
+        XCTAssertTrue(zip(gaps, gaps.dropFirst()).allSatisfy { $0.0 <= $0.1 }, "\(gaps)")
+        XCTAssertGreaterThanOrEqual(gaps.last ?? 0, 4, "\(gaps)")
+    }
+
     func testAReceiptOfASignedOutLinkIsRetiredAfterItsWithdrawal() async throws {
         let loop = makeLoop()
         let claim = try XCTUnwrap(DeviceRequestClaim.parse(claimBody(), link: try use()))
