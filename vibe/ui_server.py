@@ -16131,6 +16131,15 @@ async def sessions_messages_create(session_id: str):
 
             broker.publish("message.updated", answered)
 
+    def _delivery_response_payload(row: dict) -> dict:
+        from storage import message_deliveries
+
+        payload = message_deliveries.public_delivery_payload(row)
+        if row["state"] == "queued":
+            payload["type"] = "queued"
+            payload["queued"] = True
+        return payload
+
     def _replay(existing: dict, conn) -> dict:
         from storage import message_deliveries
 
@@ -16141,16 +16150,14 @@ async def sessions_messages_create(session_id: str):
             messages_service.get_message(conn, existing["message_id"], session_id=session_id)
             if existing.get("message_id") else None
         )
-        body = accepted or message_deliveries.public_delivery_payload(existing)
+        body = accepted or _delivery_response_payload(existing)
         body.update(
             delivery_id=existing["id"], delivery_state=state, duplicate=True,
             draft=_session_draft_payload(message_deliveries.get_draft_state(conn, session_id)),
             draft_advanced=False,
         )
         status = 200 if accepted else 202
-        if state == "queued":
-            body.update(type="queued", queued=True)
-        elif state == "reserved":
+        if state == "reserved":
             body["dispatch_error"] = "dispatch_pending"
         elif state == "retired":
             body["dispatch_error"] = "dispatch_failed"
@@ -16383,7 +16390,7 @@ async def sessions_messages_create(session_id: str):
                 retry_notice = None
         if current is None:
             return dict(message)
-        payload = message_deliveries.public_delivery_payload(current)
+        payload = _delivery_response_payload(current)
         payload["draft"] = message["draft"]
         payload["draft_advanced"] = message["draft_advanced"]
         if retry_notice is not None:
@@ -16400,9 +16407,6 @@ async def sessions_messages_create(session_id: str):
             }
             # An upsert of an existing notice is not new user communication.
             broker.publish("message.updated", retry_notice)
-        if current["state"] == "queued":
-            payload["type"] = "queued"
-            payload["queued"] = True
         return payload
 
     def _retire_unclaimed_delivery(reason: str) -> dict:
