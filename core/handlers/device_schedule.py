@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 import json
 import os
+import secrets
 import time
 
 from sqlalchemy import select
@@ -151,27 +152,58 @@ def list_items(ctx, capability, *, device=None):
 
 def claim_once(token, data):
     object_fields(data, {'wait_seconds','allow_create','exclude'}, {'request_id'})
-    integer(data['wait_seconds'], 0, 25)
+    wait = integer(data['wait_seconds'], 0, 25)
     exclude = data['exclude']
     if (type(data['allow_create']) is not bool or not isinstance(exclude,list) or len(exclude)>64
             or any(not isinstance(t,str) or not links.TOKEN.fullmatch(t) for t in exclude) or len(set(exclude))!=len(exclude)):
         raise MobileError('invalid_payload')
     if 'request_id' in data:
         text(data['request_id'])
-    with _release(token=token) as (db, private, owner, now, row):
-        def allowed(request):
-            if request['operation'] not in wire.SCHEDULE:
-                return False
-            if request['operation'].endswith('.create') and not request['lease_token'] and not _on(db,row):
-                return False
-            try:
-                _session(db, request['session_id'], AuthorizationContext(instance_role='owner',subject=owner.subject,
-                              instance_id=owner.instance,is_remote=True))
-            except MobileError:
-                return False
-            return True
-        return queue.claim(private, _target(row), now, allow_create=data['allow_create'],exclude=exclude,
-                           request_id=data.get('request_id'), allowed=allowed)
+        if wait:
+            raise MobileError('invalid_payload')
+
+    poll_id = secrets.token_hex(16) if wait else None
+    until = time.monotonic() + wait
+    installed = False
+    try:
+        while True:
+            with _release(token=token, registry_write=bool(poll_id and not installed)) as (db, private, owner, now, row):
+                if installed and row['poll_id'] != poll_id:
+                    return {'requests': []}  # superseded by a more recent foreground poll
+                claimed = queue.claim(private, _target(row), now, allow_create=data['allow_create'], exclude=exclude,
+                                      request_id=data.get('request_id'), allowed=lambda req: _deliverable(db, owner, row, req))
+                remaining = until - time.monotonic()
+                if claimed['requests'] or remaining <= 0 or not wait:
+                    return claimed
+                if not installed:
+                    db.execute(links.links.update().where(links.links.c.epoch == row['epoch']).values(
+                        poll_id=poll_id, poll_until=now + wait + 1))
+                    installed = True
+            # CLI writers are separate processes. Only the foreground request polls;
+            # no store transaction, owner proof or bearer-derived target is reused.
+            _poll_sleep(min(remaining, 0.35))
+    finally:
+        if installed:
+            with get_cached_sqlite_engine().begin() as db:
+                db.execute(links.links.update().where(links.links.c.poll_id == poll_id).values(poll_id=None, poll_until=None))
+
+
+_poll_sleep = time.sleep
+
+
+def _deliverable(db, owner, row, request):
+    if (request['operation'] not in wire.SCHEDULE or
+            (request['epoch'], request['instance_id'], request['subject'], request['device_id']) !=
+            (row['epoch'], owner.instance, owner.subject, row['device_id'])):
+        return False
+    if request['operation'].endswith('.create') and not request['lease_token'] and not _on(db, row):
+        return False
+    try:
+        _session(db, request['session_id'], AuthorizationContext(instance_role='owner', subject=owner.subject,
+                 instance_id=owner.instance, is_remote=True))
+    except MobileError:
+        return False
+    return True
 
 
 def result(token, data):

@@ -110,3 +110,38 @@ def test_archive_during_prepare_prevents_release(flow):
     assert post(routes.CLAIM_PATH,body).json()=={'requests':[]}
     proof.age_seconds = 180
     assert post(routes.CLAIM_PATH,body).status_code==503
+
+
+@pytest.mark.parametrize('wake,expected', [('allowed', 200), ('stale', 503), ('veto', 503), ('retired', 403)])
+def test_held_poll_releases_only_on_new_authority(flow, monkeypatch, wake, expected):
+    from sqlalchemy import select
+    from storage.device_channel_registry import links
+    from storage.mobile_store import MobileStore
+
+    ctx, proof, provider, post = flow
+    created = []
+
+    def on_sleep(_):
+        assert not created
+        with get_cached_sqlite_engine().connect() as db:
+            assert db.scalar(select(links.c.poll_id))
+        created.append(create(ctx)['id'])
+        if wake == 'stale':
+            proof.age_seconds = 180
+        elif wake == 'veto':
+            provider.prepare_schedule_proof = lambda: False
+        elif wake == 'retired':
+            with get_cached_sqlite_engine().begin() as db:
+                db.execute(links.update().values(revoked_at=1))
+
+    monkeypatch.setattr(device_schedule, '_poll_sleep', on_sleep)
+    response = post(routes.CLAIM_PATH, {'wait_seconds': 5, 'allow_create': True, 'exclude': []})
+    assert response.status_code == expected, response.text
+    with get_cached_sqlite_engine().connect() as db:
+        assert db.scalar(select(links.c.poll_id)) is None
+    if expected == 200:
+        assert [r['id'] for r in response.json()['requests']] == created
+    else:
+        assert 'Wake up' not in response.text
+        with MobileStore(existing_only=True).transaction(read_only=True) as db:
+            assert db.execute('SELECT lease_token FROM channel_requests WHERE id=?', created).fetchone()[0] is None
