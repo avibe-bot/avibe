@@ -120,6 +120,13 @@ describe('a host-started install on a desktop-managed host', () => {
     );
     expect(restarting.status).toEqual({ kind: 'restarting' });
     expect(restarting.latest).toBe('3.2.7');
+
+    // A host that drops offline while its last snapshot still said `installing` reads as restarting.
+    const disconnectedInstalling = modelFromDesktopRelay(
+      staleHost,
+      { requesting: false, error: null, timedOut: false, disconnected: true },
+    );
+    expect(disconnectedInstalling.status).toEqual({ kind: 'restarting' });
   });
 
   it('reports timeout only when following that host install timed out', () => {

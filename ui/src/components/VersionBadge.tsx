@@ -674,6 +674,7 @@ export const VersionBadge: React.FC<{
   const {
     running: followingInstall,
     timedOut: followTimedOut,
+    disconnected: followDisconnected,
     receive: receiveVersion,
     resetOutage,
   } = useFollowInstall(versionInfo, applyVersionRead, followEnabled);
@@ -701,9 +702,10 @@ export const VersionBadge: React.FC<{
     if (document.visibilityState !== 'visible' || Date.now() - lastReadAtRef.current < REFRESH_MIN_INTERVAL_MS) return;
     void readBackgroundVersion();
   }, [isPopupOpen, managedObserver, checking, remoteRequesting, trackingRemoteRequest, followedControlId, readBackgroundVersion]);
-  // Modest foreground idle poll for a desktop-managed host so an already-mounted badge/panel notices without a click.
+  // Modest foreground poll for a desktop-managed host: discovers host installs without a click and keeps
+  // a recovery read going after a follow timeout while the page stays in front.
   useManagedIdlePoll(
-    managedObserver && !followingInstall && !followTimedOut && !trackingRemoteRequest && !remoteRequesting && !followedControlId && !checking,
+    managedObserver && !followingInstall && !trackingRemoteRequest && !remoteRequesting && !followedControlId && !checking,
     readBackgroundVersion,
   );
 
@@ -801,7 +803,7 @@ export const VersionBadge: React.FC<{
           requesting: remoteRequesting,
           error: remoteRequestError,
           timedOut: remoteUpdateTimedOut,
-          disconnected: remoteDisconnected,
+          disconnected: remoteDisconnected || (Boolean(hostInstall) && followDisconnected),
           installTimedOut: followTimedOut,
         }, inDesktopShell ? 'this-desktop' : 'host-desktop')
         : modelFromRuntime(versionInfo!, {

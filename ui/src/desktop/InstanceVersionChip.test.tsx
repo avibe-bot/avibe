@@ -217,7 +217,7 @@ it('discovers a host-started install on a desktop-managed instance without a cli
   expect(reload).toHaveBeenCalledOnce();
 });
 
-it('stops spinning after the bounded reconnect window on an unending restart outage and reconciles on return', async () => {
+it('stops spinning after the bounded reconnect window on an unending restart outage and recovers via foreground poll without focus', async () => {
   const managedRestarting: Partial<VersionInfo> = {
     current: '3.2.8rc2', desktop_version: '3.2.8rc2', latest: '3.2.8rc4', has_update: true,
     managed_by: 'desktop', phase: 'available',
@@ -231,19 +231,36 @@ it('stops spinning after the bounded reconnect window on an unending restart out
   api.getVersion.mockRejectedValue(new Error('offline'));
   await tick(125_000);
   expect(chip().querySelector('.animate-spin')).toBeNull();
+  // Fast 3 s follow stopped (no reads over 10 s), while the 15 s foreground recovery poll stays active.
   const callsAfterTimeout = api.getVersion.mock.calls.length;
-  await tick(30_000);
+  await tick(10_000);
   expect(api.getVersion).toHaveBeenCalledTimes(callsAfterTimeout);
 
-  // Host returns rolled back on the same version when the window regains focus.
+  // Host returns rolled back on the same version: the 15 s foreground recovery read reconciles without focus.
   api.getVersion.mockResolvedValue({
     current: '3.2.8rc2', desktop_version: '3.2.8rc2', latest: '3.2.8rc4',
     has_update: true, managed_by: 'desktop', phase: 'available', install: null,
   });
-  vi.setSystemTime(Date.now() + 10_000);
-  await act(async () => { window.dispatchEvent(new Event('focus')); });
-  await tick();
+  await tick(5000);
   expect(chip().querySelector('.animate-spin')).toBeNull();
   expect(chip().className).toContain('gold');
   expect(reload).not.toHaveBeenCalled();
+});
+
+it('keeps following a standalone restart outage past 120 s and reloads when the Runtime answers', async () => {
+  api.getVersion.mockResolvedValueOnce({
+    ...idle,
+    install: { phase: 'restarting' as const, target: '3.2.8rc4', started_at: '2026-11-20T07:03:17Z' },
+  });
+  mount();
+  await tick();
+  expect(chip().querySelector('.animate-spin')).toBeTruthy();
+
+  api.getVersion.mockRejectedValue(new Error('offline'));
+  await tick(130_000);
+  expect(chip().querySelector('.animate-spin')).toBeTruthy();
+
+  api.getVersion.mockResolvedValue({ current: '3.2.8rc4', latest: '3.2.8rc4', has_update: false });
+  await tick(3000);
+  expect(reload).toHaveBeenCalledOnce();
 });

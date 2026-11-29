@@ -85,6 +85,9 @@ export function keepCheckedOffer<T extends UpdateSnapshot>(read: T, checked: Upd
 
 const TERMINAL_REMOTE_PHASES = ['completed', 'failed', 'declined', 'expired'];
 
+/** Bounded reconnect window while a restarting desktop-managed host does not answer. */
+export const RECONNECT_LIMIT_MS = 120_000;
+
 /** A remote install request has ended: failed, declined, expired, or completed and confirmed by the running version. */
 export function remoteRequestSettled(request: DesktopRemoteUpdateRequest | null | undefined, current: string): boolean {
   return Boolean(request && TERMINAL_REMOTE_PHASES.includes(request.phase)

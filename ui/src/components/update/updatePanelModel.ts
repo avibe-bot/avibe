@@ -197,7 +197,7 @@ export function modelFromDesktopRelay(
   const installStatus: UpdatePanelStatus | null = liveInstall
     ? view.installTimedOut
       ? { kind: 'update-failed', reason: 'timeout' }
-      : liveInstall.phase === 'restarting'
+      : liveInstall.phase === 'restarting' || view.disconnected
         ? { kind: 'restarting' }
         : { kind: 'installing' }
     : null;

@@ -1415,33 +1415,60 @@ describe('host-started desktop update discovery and follow', () => {
     expect(reload).toHaveBeenCalledOnce();
   });
 
-  it('bounds an unending restart outage and lets a subsequent read reconcile', async () => {
+  it('bounds an unending restart outage, transitions installing outage to restarting, and recovers via foreground poll without focus', async () => {
     vi.useFakeTimers();
     api.getVersion.mockResolvedValueOnce(managedHost({
-      install: { phase: 'restarting', target: '3.2.7', started_at: startedAt },
+      install: { phase: 'installing', target: '3.2.7', started_at: startedAt },
     }));
 
     render(<I18nextProvider i18n={i18n}><VersionBadge /></I18nextProvider>);
     await act(async () => { await vi.advanceTimersByTimeAsync(0); });
     fireEvent.click(screen.getByTitle('v3.2.6'));
     await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(screen.getByText(i18n.t('update.status.installing'))).toBeTruthy();
+
+    // Outage while last snapshot said `installing` transitions to restarting, then times out after 120 s.
+    api.getVersion.mockRejectedValue(new Error('offline'));
+    await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
     expect(screen.getByText(i18n.t('update.status.restartingHost'))).toBeTruthy();
 
-    api.getVersion.mockRejectedValue(new Error('offline'));
     await act(async () => { await vi.advanceTimersByTimeAsync(125_000); });
     expect(screen.getByText(i18n.t('update.failure.timeout.title'))).toBeTruthy();
     expect(screen.getByTitle('v3.2.6').querySelector('.animate-spin')).toBeNull();
     expect((screen.getByRole('button', { name: i18n.t('update.action.check') }) as HTMLButtonElement).disabled).toBe(false);
 
-    // Host answers on desktop-only version change when window returns to focus.
+    // Host answers on desktop-only version change: the 15 s foreground recovery poll reconciles without focus or click.
     api.getVersion.mockResolvedValue(managedHost({
       current: '3.2.6', desktop_version: '3.2.7', latest: '3.2.7', has_update: false,
       phase: 'current', remote_request: null, install: null,
     }));
-    vi.setSystemTime(Date.now() + 10_000);
-    await act(async () => { window.dispatchEvent(new Event('focus')); await vi.advanceTimersByTimeAsync(0); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
     expect(screen.getByText(i18n.t('update.status.current'))).toBeTruthy();
     expect(screen.getByTitle('v3.2.7')).toBeTruthy();
+  });
+
+  it('keeps following a standalone restart outage past 120 s and reloads when the Runtime answers', async () => {
+    const reload = vi.fn();
+    vi.stubGlobal('location', { ...window.location, reload });
+    vi.useFakeTimers();
+    api.getVersion.mockResolvedValueOnce({
+      current: '9.9.9', latest: '10.0.0', has_update: true, error: null,
+      install: { phase: 'restarting', target: '10.0.0', started_at: startedAt },
+    });
+
+    render(<I18nextProvider i18n={i18n}><VersionBadge /></I18nextProvider>);
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    const trigger = screen.getByTitle('v9.9.9');
+    expect(trigger.querySelector('.animate-spin')).toBeTruthy();
+
+    api.getVersion.mockRejectedValue(new Error('offline'));
+    await act(async () => { await vi.advanceTimersByTimeAsync(130_000); });
+    expect(trigger.querySelector('.animate-spin')).toBeTruthy();
+    expect(reload).not.toHaveBeenCalled();
+
+    api.getVersion.mockResolvedValue({ current: '10.0.0', latest: '10.0.0', has_update: false, error: null });
+    await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+    expect(reload).toHaveBeenCalledOnce();
   });
 
   it('resumes following the same host install when a manager retries Check after a reconnect timeout', async () => {

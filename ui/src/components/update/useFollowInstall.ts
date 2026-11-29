@@ -3,7 +3,9 @@
 // started it.
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useApi, type VersionInfo } from '../../context/ApiContext';
-import { installRunning, normalizeVersion } from './versions';
+import { installRunning, normalizeVersion, RECONNECT_LIMIT_MS } from './versions';
+
+export { RECONNECT_LIMIT_MS };
 
 // A standalone Runtime looks its latest release up on every version read, so these stay unhurried.
 const FOLLOW_POLL_MS = 3000;
@@ -11,8 +13,6 @@ export const WATCH_POLL_MS = 5000;
 // Both end by themselves: an install the Runtime never finishes reporting, or a panel that never opened.
 const FOLLOW_LIMIT_MS = 30 * 60_000;
 export const WATCH_LIMIT_MS = 2 * 60_000;
-/** Bounded reconnect window while a restarting host does not answer. */
-export const RECONNECT_LIMIT_MS = 120_000;
 /** Modest foreground idle poll for desktop-managed hosts (reads local status file, never POST check). */
 export const MANAGED_IDLE_POLL_MS = 15_000;
 /** A read on return or popover open is skipped when the last one is this fresh. */
@@ -78,17 +78,22 @@ export function useCoalescedVersionRead(): () => Promise<VersionInfo> {
 export function useFollowInstall(info: VersionInfo | null, onRead: (info: VersionInfo) => void, enabled = true): {
   running: boolean;
   timedOut: boolean;
+  disconnected: boolean;
   receive: (fresh: VersionInfo) => void;
   resetOutage: () => void;
 } {
   const readVersion = useCoalescedVersionRead();
+  const managed = info?.managed_by === 'desktop';
   // The install being reported, by what tells it from the next one.
   const reported = enabled && installRunning(info)
     ? info?.install?.started_at ?? info?.remote_request?.request_id ?? 'install' : null;
-  // Following one install stops after its limit (or a bounded reconnect outage); another install is followed afresh.
+  // Following one install stops after its limit (and for desktop-managed hosts, a bounded reconnect outage);
+  // another install is followed afresh. Standalone Runtimes keep the full follow limit through slow restarts.
   const [gaveUp, setGaveUp] = useState<{ id: string; reason: 'limit' | 'outage' } | null>(null);
+  const [disconnectedId, setDisconnectedId] = useState<string | null>(null);
   const timedOut = reported !== null && gaveUp?.id === reported;
   const running = reported !== null && !timedOut;
+  const disconnected = running && disconnectedId === reported;
   useEffect(() => {
     if (reported === null) return;
     const timer = window.setTimeout(() => setGaveUp({ id: reported, reason: 'limit' }), FOLLOW_LIMIT_MS);
@@ -108,6 +113,7 @@ export function useFollowInstall(info: VersionInfo | null, onRead: (info: Versio
     if (running && started.current === null) started.current = latest.current.info?.current ?? null;
   }, [running]);
   const resetOutage = useCallback(() => {
+    setDisconnectedId(null);
     setGaveUp((previous) => (previous?.reason === 'outage' ? null : previous));
   }, []);
   const receive = useCallback((fresh: VersionInfo) => {
@@ -134,11 +140,12 @@ export function useFollowInstall(info: VersionInfo | null, onRead: (info: Versio
       }
     };
     const startReconnect = () => {
-      if (reconnectTimer !== undefined) return;
+      if (!managed || reconnectTimer !== undefined) return;
       reconnectTimer = window.setTimeout(() => {
         if (stopped) return;
         stopped = true;
         window.clearTimeout(timer);
+        setDisconnectedId(null);
         setGaveUp({ id: reported, reason: 'outage' });
       }, RECONNECT_LIMIT_MS);
     };
@@ -147,10 +154,12 @@ export function useFollowInstall(info: VersionInfo | null, onRead: (info: Versio
         const fresh = await readVersion();
         if (stopped) return;
         clearReconnect();
+        setDisconnectedId(null);
         receive(fresh);
       } catch {
         // The Runtime does not answer while it restarts; keep the running indication for the bounded window.
         if (stopped) return;
+        setDisconnectedId(reported);
         startReconnect();
       }
       if (!stopped) timer = window.setTimeout(() => void poll(), FOLLOW_POLL_MS);
@@ -161,8 +170,8 @@ export function useFollowInstall(info: VersionInfo | null, onRead: (info: Versio
       window.clearTimeout(timer);
       clearReconnect();
     };
-  }, [readVersion, running, reported, receive]);
-  return { running, timedOut, receive, resetOutage };
+  }, [readVersion, running, reported, managed, receive]);
+  return { running, timedOut, disconnected, receive, resetOutage };
 }
 
 /** Calls `read` when this page's window comes back to the front or becomes visible again, at most once every

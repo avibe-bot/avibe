@@ -182,13 +182,23 @@ describe('a desktop-managed instance', () => {
     expect(installing.model?.status).toEqual({ kind: 'installing' });
     expect(installing).toMatchObject({ canUpdate: false, canCheck: false, canSet: { prereleases: false, autoUpdate: false }, busy: true });
 
-    // Host enters restarting and goes offline during the restart outage.
+    // Host drops offline while last snapshot said `installing` or `restarting`: shows restarting within 120 s.
+    const outageInstalling = instanceSection(state({ can_manage, status: 'unreachable', snapshot: installingSnap }), NOW);
+    expect(outageInstalling.model?.status).toEqual({ kind: 'restarting' });
+    expect(outageInstalling).toMatchObject({ canUpdate: false, canCheck: false, canSet: { prereleases: false, autoUpdate: false }, busy: true });
+
     const restartingSnap = { ...staleFailed, install: { phase: 'restarting' as const, target: '3.2.7', started_at: AT } };
     const outage = instanceSection(state({ can_manage, status: 'unreachable', snapshot: restartingSnap }), NOW);
     expect(outage.model?.status).toEqual({ kind: 'restarting' });
     expect(outage).toMatchObject({ canUpdate: false, canCheck: false, canSet: { prereleases: false, autoUpdate: false }, busy: true });
 
-    // Past the bounded window, an unanswered host becomes a lost connection.
+    // Past the 120 s reconnect cap (agreeing with the bottom-row chip), shows timeout with busy false so
+    // the header check can refresh, while keeping mutating controls disabled while unreachable.
+    const timedOut = instanceSection(state({ can_manage, status: 'unreachable', snapshot: restartingSnap }), Date.parse(AT) + 125_000);
+    expect(timedOut.model?.status).toEqual({ kind: 'update-failed', reason: 'timeout' });
+    expect(timedOut).toMatchObject({ busy: false, canUpdate: false, canCheck: false, canSet: { prereleases: false, autoUpdate: false } });
+
+    // Past the 30 min window, an unanswered host becomes a lost connection.
     expect(instanceSection(state({ can_manage, status: 'unreachable', snapshot: restartingSnap }), Date.parse(AT) + 31 * 60_000))
       .toMatchObject({ model: null, busy: false, canUpdate: false, canCheck: false });
 
@@ -234,7 +244,7 @@ describe('every combination of what the shell can report', () => {
   ];
   const cases = snapshots.flatMap((snapshot) => requests.flatMap((request) =>
     (['ready', 'unreachable'] as const).flatMap((status) => [true, false].flatMap((can_manage) =>
-      [1, 31].map((minutes) => ({ snapshot, request, status, can_manage, minutes }))))));
+      [1, 3, 31].map((minutes) => ({ snapshot, request, status, can_manage, minutes }))))));
   const running = (snapshot: Snapshot) => Boolean(snapshot.install)
     || Boolean(snapshot.remote_request && !['completed', 'failed', 'declined', 'expired'].includes(snapshot.remote_request.phase))
     || (snapshot.remote_request?.phase === 'completed' && snapshot.current !== snapshot.remote_request.target);

@@ -14,7 +14,7 @@ import {
 export function useFollowedVersion(): { info: VersionInfo | null; updating: boolean; watch: () => void } {
   const api = useApi();
   const [info, setInfo] = useState<VersionInfo | null>(null);
-  const { running: updating, timedOut, receive } = useFollowInstall(info, setInfo);
+  const { running: updating, receive } = useFollowInstall(info, setInfo);
   const readVersion = useCoalescedVersionRead();
   // The shell's panel is another window and takes the focus: from the moment this page asks for it until this
   // window is in front again, the page keeps reading, so an install started in the panel shows here at once.
@@ -29,8 +29,8 @@ export function useFollowedVersion(): { info: VersionInfo | null; updating: bool
   }, [api]);
   useReadOnReturn(true, reread);
   // A desktop-managed host's `/api/version` reads its local status file: poll modestly while foregrounded
-  // and idle so a chip already on screen notices a host-started install without a click.
-  useManagedIdlePoll(info?.managed_by === 'desktop' && !updating && !timedOut && !watching, reread);
+  // and not in fast follow/watch so a chip already on screen discovers host installs and recovers after timeout.
+  useManagedIdlePoll(info?.managed_by === 'desktop' && !updating && !watching, reread);
   // The watch ends when this window is in front again, whether or not an install is being followed by then.
   useEffect(() => {
     if (!watching) return;
