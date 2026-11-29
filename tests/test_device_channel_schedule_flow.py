@@ -95,6 +95,20 @@ def test_result_does_not_infer_absence_from_missing_queue(flow):
         assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='channel_requests'").fetchone()
 
 
+def test_offline_wait_leaves_origin_callback_owed(flow, monkeypatch):
+    from storage.mobile_store import MobileStore
+
+    ctx, _, _, _ = flow
+    monkeypatch.setattr(device_schedule, '_wait_sleep', lambda _: pytest.fail('offline target waited'))
+    req = devices.create_request(ctx, 'alarm.create', {
+        'title': 'Offline', 'at': (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(),
+    }, wait=20)['request']
+    assert devices.wait_request(ctx, req['id'], 20) == {'request': req}
+    with MobileStore(existing_only=True).transaction(read_only=True) as db:
+        row = db.execute('SELECT waiter, continuation, callback_run FROM channel_requests WHERE id=?', (req['id'],)).fetchone()
+        assert row['waiter'] is None and row['continuation'] == 'pending' and row['callback_run']
+
+
 def test_claim_of_migrated_attempt_preserves_both_ids(flow):
     from storage.mobile_store import MobileStore
     ctx, _, _, post = flow

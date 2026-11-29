@@ -97,6 +97,12 @@ def show_request(ctx, request_id):
     return device_schedule.show_request(ctx, request_id)
 
 
+def wait_request(ctx, request_id, seconds):
+    _enabled()
+    from core.handlers import device_schedule
+    return device_schedule.wait_request(ctx, request_id, seconds)
+
+
 def cancel_request(ctx, request_id):
     _enabled()
     from core.handlers import device_schedule

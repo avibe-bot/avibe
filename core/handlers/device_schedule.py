@@ -1,7 +1,7 @@
 """Schedule commands and native receipts share one owner, registry and private-store fence."""
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 import json
 import os
@@ -16,7 +16,8 @@ from core.mobile_health_contract import MobileError, integer, object_fields, tex
 from storage import device_channel_registry as links, device_request_store as queue, workbench_sessions_service as sessions
 from storage import mobile_read_proof
 from storage.db import get_cached_sqlite_engine
-from storage.mobile_store import MobileStore
+from storage.lock import MigrationFileLock, remove_unheld_lock
+from storage.mobile_store import MobileStore, mobile_store_path
 from storage.models import device_function_settings as settings
 from vibe.authorization import AuthorizationContext, current_invocation_authority, instance_owner_context
 
@@ -117,7 +118,63 @@ def _on(db, row):
         settings.c.subject == row['subject'],settings.c.device_id == row['device_id'])) != 0
 
 
+def _wait_bound(seconds):
+    if type(seconds) not in (int, float) or not 0 <= seconds <= 300:
+        raise MobileError('invalid_wait')
+    return time.monotonic() + seconds
+
+
+def _reserve_wait(stack, private, row, request, ctx, until):
+    left = until - time.monotonic()
+    if (left <= 0 or not row['poll_id'] or (row['poll_until'] or 0) <= time.time()
+            or request['state'] not in queue.PENDING or request['session_id'] != ctx.session_id
+            or request['continuation'] not in ('none', 'pending') or request['waiter']):
+        return None
+    waiter = secrets.token_hex(16)
+    path = mobile_store_path().parent / 'waiters' / (waiter + '.lock')
+    stack.callback(remove_unheld_lock, path)
+    stack.enter_context(MigrationFileLock(path, timeout_seconds=0))
+    private.execute('UPDATE channel_requests SET waiter=?,waiter_until=? WHERE id=?',
+                    (waiter, time.time() + left, request['id']))
+    return waiter
+
+
+_wait_sleep = time.sleep
+
+
+def _finish_wait(ctx, rid, waiter, until):
+    while True:
+        with _release(ctx=ctx, existing_queue=True) as (db, private, owner, now, _):
+            _, req = _stored_schedule(private, db, owner, now, rid)
+            terminal = req['state'] not in queue.PENDING
+            remaining = until - time.monotonic()
+            if terminal or remaining <= 0 or waiter != req['waiter']:
+                private.execute("UPDATE channel_requests SET waiter=NULL, waiter_until=NULL, continuation="
+                                "CASE WHEN ? AND continuation='pending' THEN 'consumed' ELSE continuation END "
+                                "WHERE id=? AND waiter=?", (terminal, rid, waiter))
+                return {'request': queue.public(req)}
+        _wait_sleep(min(0.2, remaining))
+
+
+def wait_request(ctx, request_id, seconds):
+    until = _wait_bound(seconds)
+    with ExitStack() as stack:
+        with _release(ctx=ctx, existing_queue=True) as (db, private, owner, now, _):
+            row, req = _stored_schedule(private, db, owner, now, request_id)
+            waiter = _reserve_wait(stack, private, row, req, ctx, until)
+            if waiter is None:
+                return {'request': queue.public(req)}
+        return _finish_wait(ctx, request_id, waiter, until)
+
+
 def create_request(ctx, operation, args, *, device=None, wait=0):
+    until = _wait_bound(wait)
+    with ExitStack() as stack:
+        req, waiter = _create_schedule(stack, ctx, operation, args, device, until)
+        return _finish_wait(ctx, req['id'], waiter, until) if waiter else {'request': req}
+
+
+def _create_schedule(stack, ctx, operation, args, device, until):
     if operation not in {'alarm.create','reminder.create'}:
         raise MobileError('invalid_operation')
     cap = operation.split('.')[0]
@@ -136,7 +193,7 @@ def create_request(ctx, operation, args, *, device=None, wait=0):
         row, zone = eligible[0]
         args = wire.schedule_args(args, zone)
         request, _ = queue.create(private, _target(row), operation, args, ctx.session_id, now)
-        return {'request':queue.public(request)}
+        return queue.public(request), _reserve_wait(stack, private, row, request, ctx, until)
 
 
 def list_items(ctx, capability, *, device=None):
@@ -177,6 +234,13 @@ def cancel_request(ctx, request_id):
 def cancel_item(ctx, capability, item_id, *, device=None, wait=0):
     if capability not in {'alarm', 'reminder'}:
         raise MobileError('invalid_operation')
+    until = _wait_bound(wait)
+    with ExitStack() as stack:
+        req, waiter = _cancel_schedule(stack, ctx, capability, item_id, device, until)
+        return _finish_wait(ctx, req['id'], waiter, until) if waiter else {'request': req}
+
+
+def _cancel_schedule(stack, ctx, capability, item_id, device, until):
     text(item_id)
     with _release(ctx=ctx, existing_queue=True) as (db, private, owner, now, _):
         item = private.execute('SELECT * FROM channel_items WHERE id=? AND capability=?', (item_id, capability)).fetchone()
@@ -187,7 +251,7 @@ def cancel_item(ctx, capability, item_id, *, device=None, wait=0):
                 if (item['epoch'], item['device_id'], item['instance_id'], item['subject']) == (
                         row['epoch'], row['device_id'], owner.instance, owner.subject):
                     req, _ = queue.cancel_item(private, _target(row), capability, item_id, ctx.session_id, now)
-                    return {'request': queue.public(req)}
+                    return queue.public(req), _reserve_wait(stack, private, row, req, ctx, until)
         raise MobileError('item_not_found', 404)
 
 
