@@ -133,19 +133,41 @@ def test_provider_auth_refusal_copy_does_not_assert_revocation(tmp_path, languag
 
 
 @pytest.mark.parametrize(
-    ('language', 'expected'),
+    ('language', 'blockers', 'expected'),
     [
         (
             'en',
+            (TurnSupplyBlocker(source='Anthropic AA', reason='credential_expired'),),
             'Model claude-sonnet-5-5 is unavailable: Anthropic AA: credential expired. Open Models to resolve it.',
         ),
         (
             'zh',
+            (TurnSupplyBlocker(source='Anthropic AA', reason='credential_expired'),),
             '模型 claude-sonnet-5-5 当前不可用：Anthropic AA：凭证已过期。请前往「模型」页处理。',
+        ),
+        (
+            'en',
+            (
+                TurnSupplyBlocker(source='Anthropic AA', reason='credential_expired'),
+                TurnSupplyBlocker(source='Anthropic BB', reason='balance_exhausted'),
+            ),
+            'Model claude-sonnet-5-5 is unavailable: Anthropic AA: credential expired, Anthropic BB: balance exhausted. Open Models to resolve it.',
+        ),
+        (
+            'zh',
+            (
+                TurnSupplyBlocker(source='Anthropic AA', reason='credential_expired'),
+                TurnSupplyBlocker(source='Anthropic BB', reason='balance_exhausted'),
+            ),
+            '模型 claude-sonnet-5-5 当前不可用：Anthropic AA：凭证已过期；Anthropic BB：余额不足。请前往「模型」页处理。',
         ),
     ],
 )
-def test_interrupted_blocker_uses_locale_separator(language: str, expected: str) -> None:
+def test_interrupted_blocker_uses_locale_separator(
+    language: str,
+    blockers: tuple[TurnSupplyBlocker, ...],
+    expected: str,
+) -> None:
     projection = TurnOutcomeProjectionInput(
         outcome='no_candidate',
         discriminator='blocked_supply_state',
@@ -153,7 +175,7 @@ def test_interrupted_blocker_uses_locale_separator(language: str, expected: str)
             backend='claude',
             model='claude-sonnet-5-5',
             supply_state='interrupted',
-            blockers=(TurnSupplyBlocker(source='Anthropic AA', reason='credential_expired'),),
+            blockers=blockers,
         ),
     )
     assert render_turn_outcome_copy(projection, language) == expected

@@ -1260,7 +1260,8 @@
       "request_incompatible": "This request is incompatible; switching providers will not help.",
       "request_incompatible_detail": "The provider rejected this request, and switching providers will not help. The provider said: {detail}"
     },
-    "blockerSeparator": ": "
+    "blockerSeparator": ": ",
+    "blockerJoiner": ", "
   },
   "remote_access": {
     "address_retired": {

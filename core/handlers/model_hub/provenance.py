@@ -735,7 +735,7 @@ def render_turn_outcome_copy(
             rendered.append(
                 f"{blocker.source}{blocker_separator}{label}" if blocker.source else label
             )
-        params["blockers"] = ", ".join(rendered)
+        params["blockers"] = i18n_t("modelHub.blockerJoiner", language).join(rendered)
     if params.get("backend"):
         params["backend"] = display_name_for_backend(params["backend"])
     text = i18n_t(copy.key, language, **params)
