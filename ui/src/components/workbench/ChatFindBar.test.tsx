@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import '@/i18n';
 import i18n from '@/i18n';
+import { Markdown } from '@/components/ui/markdown';
 
 import { ChatFindBar } from './ChatFindBar';
 
@@ -106,5 +107,19 @@ describe('ChatFindBar', () => {
     const input = screen.getByLabelText('Find in chat');
     fireEvent.keyDown(input, { key: 'Enter' });
     expect(onStep).not.toHaveBeenCalled();
+  });
+
+  it('preserves active and passive Find highlights inside media FileCard titles', () => {
+    void i18n.changeLanguage('en');
+    const { container } = render(
+      <Markdown
+        content="Download [report-final.pdf](/api/media/tok_123) now"
+        findQuery="report"
+        findActiveOccurrence={0}
+      />,
+    );
+    const mark = container.querySelector('mark[data-chat-find-mark="active"]');
+    expect(mark).not.toBeNull();
+    expect(mark?.textContent).toBe('report');
   });
 });

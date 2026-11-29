@@ -196,6 +196,11 @@ describe('mergeFindMatches & navigation indexing', () => {
       { text: 'İstanbul ', kind: 'plain' },
       { text: 'release', kind: 'active' },
     ]);
+    // Greek contextual final sigma (`ΟΣ` -> `ος`) matches whole-string lowercasing parity with Python.
+    expect(splitTextForFind('ΚΟΣΜΟΣ', 'ος', 0)).toEqual([
+      { text: 'ΚΟΣΜ', kind: 'plain' },
+      { text: 'ΟΣ', kind: 'active' },
+    ]);
     expect(splitTextByFindRanges('🖼 arch diagram', [{ start: 3, end: 15, active: true }])).toEqual([
       { text: '🖼 ', kind: 'plain' },
       { text: 'arch diagram', kind: 'active' },

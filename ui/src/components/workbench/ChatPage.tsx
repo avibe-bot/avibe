@@ -3725,6 +3725,7 @@ export const ChatPage: React.FC = () => {
   const chatFind = useChatFind({
     sessionId,
     messages: transcriptRows,
+    storedMessages: messages,
     olderCursor,
     showHarnessMessages: details.harnessMessages,
     showPageActive,

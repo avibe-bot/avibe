@@ -244,4 +244,88 @@ describe('useChatFind', () => {
     expect(document.activeElement).toBe(focusTarget);
     focusTarget.remove();
   });
+
+  it('reloads live tail instead of restoring stale snapshot when scrolled up in latest window, and drops in-flight around_id when abandoned', async () => {
+    const m1 = makeMsg('m1', 'release one');
+    const pendingRow = makeMsg('pending_1', 'pending send');
+    const olderMsg = makeMsg('m_old', 'older release');
+
+    let resolveOlder!: (v: unknown) => void;
+    mocks.api.findSessionMessages.mockResolvedValue({
+      matches: [
+        { message_id: 'm_old', count: 1 },
+        { message_id: 'm1', count: 1 },
+      ],
+      total: 2,
+    });
+    mocks.api.listSessionMessages.mockImplementationOnce(
+      () => new Promise((r) => { resolveOlder = r; }),
+    );
+
+    const onLoadAroundWindow = vi.fn();
+    const onReloadLatest = vi.fn().mockResolvedValue(true);
+
+    const { result, rerender } = renderHook(
+      ({ showPageActive }) =>
+        useChatFind({
+          sessionId: 'ses_a',
+          messages: [m1, pendingRow],
+          storedMessages: [m1],
+          olderCursor: 'm_old',
+          showHarnessMessages: true,
+          showPageActive,
+          historicalWindow: false,
+          followingTailRef: { current: false },
+          transcriptScrollRef: { current: null },
+          onLoadAroundWindow,
+          onReloadLatest,
+        }),
+      { initialProps: { showPageActive: false } },
+    );
+
+    act(() => result.current.openFind());
+    act(() => result.current.setQuery('release'));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(150);
+    });
+
+    // Step to unloaded older match -> starts around_id load; then immediately switch to Show Page.
+    act(() => result.current.step(-1));
+    expect(result.current.loadingOlder).toBe(true);
+    rerender({ showPageActive: true });
+
+    // Switching to Show Page restores live tail and invalidates the in-flight around_id response.
+    expect(onReloadLatest).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      resolveOlder({ messages: [olderMsg], next_before_id: null, next_after_id: 'm1' });
+      await Promise.resolve();
+    });
+    expect(onLoadAroundWindow).not.toHaveBeenCalled();
+
+    // Return from Show Page, open Find again while scrolled up in latest window, jump to m_old, then close.
+    mocks.api.listSessionMessages.mockResolvedValueOnce({
+      messages: [olderMsg],
+      next_before_id: null,
+      next_after_id: 'm1',
+    });
+    rerender({ showPageActive: false });
+    act(() => result.current.openFind());
+    act(() => result.current.setQuery('release'));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(150);
+    });
+    act(() => result.current.step(-1));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(onLoadAroundWindow).toHaveBeenCalledTimes(1);
+
+    // Closing Find from a latest-window scrolled-up jump MUST call onReloadLatest (never put back pendingRow).
+    act(() => result.current.closeFind());
+    await act(async () => {
+      await vi.runAllTimersAsync();
+    });
+    expect(onReloadLatest).toHaveBeenCalledTimes(2);
+    expect(onLoadAroundWindow).toHaveBeenCalledTimes(1);
+  });
 });

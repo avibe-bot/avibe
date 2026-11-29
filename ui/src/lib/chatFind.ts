@@ -94,8 +94,10 @@ export function linkifySecretRequests(text: string): EditedText {
 }
 
 /**
- * Find non-overlapping case-insensitive ranges in `haystack`, returning exact UTF-16
- * offsets in `haystack` even when `toLowerCase()` changes string length (e.g. `İ` → `i̇`).
+ * Find non-overlapping case-insensitive ranges in `haystack`, using whole-string
+ * `toLowerCase()` (preserving contextual rules such as Greek final sigma `ΟΣ` → `ος`)
+ * while mapping offsets back to exact UTF-16 slices in `haystack` even when casing
+ * changes UTF-16 length (e.g. `İ` → `i̇`).
  */
 export function findCaseInsensitiveRanges(
   haystack: string,
@@ -103,20 +105,18 @@ export function findCaseInsensitiveRanges(
 ): Array<{ start: number; end: number }> {
   if (!haystack || !query.trim()) return [];
   const lowerQuery = query.toLowerCase();
-  let lowered = '';
+  const lowered = haystack.toLowerCase();
   const origStart: number[] = [];
   const origEnd: number[] = [];
 
   for (let i = 0; i < haystack.length; ) {
     const cp = haystack.codePointAt(i)!;
     const charLen = cp > 0xffff ? 2 : 1;
-    const ch = haystack.slice(i, i + charLen);
-    const lc = ch.toLowerCase();
-    for (let j = 0; j < lc.length; j += 1) {
+    const lcLen = haystack.slice(i, i + charLen).toLowerCase().length;
+    for (let j = 0; j < lcLen; j += 1) {
       origStart.push(i);
       origEnd.push(i + charLen);
     }
-    lowered += lc;
     i += charLen;
   }
 
@@ -124,8 +124,9 @@ export function findCaseInsensitiveRanges(
   let from = 0;
   let idx = lowered.indexOf(lowerQuery, from);
   while (idx !== -1) {
-    const start = origStart[idx];
-    const end = origEnd[idx + lowerQuery.length - 1];
+    const endIdx = idx + lowerQuery.length - 1;
+    const start = origStart[idx] ?? Math.min(idx, haystack.length);
+    const end = origEnd[endIdx] ?? Math.min(endIdx + 1, haystack.length);
     ranges.push({ start, end });
     from = idx + lowerQuery.length;
     idx = lowered.indexOf(lowerQuery, from);

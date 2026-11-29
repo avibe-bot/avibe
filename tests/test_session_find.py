@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -16,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from storage import messages_service, project_access_service
 from storage.db import create_sqlite_engine
 from storage.importer import ensure_sqlite_state
-from storage.models import agent_events, agent_sessions, messages, scopes
+from storage.models import agent_events, agent_sessions, agents, messages, scopes
 from storage.settings_service import upsert_scope
 from vibe import ui_server
 from vibe.authorization import AuthorizationContext
@@ -596,3 +597,272 @@ def test_find_query_plan_bounds_actual_sql_to_single_session_index(isolated_stat
             plan_text = " ".join(str(r) for r in plan_rows)
             assert "SEARCH messages USING INDEX ix_messages_session" in plan_text
             assert "SCAN messages" not in plan_text
+
+
+def test_find_handles_unhashable_health_card_gfm_cjk_citations_and_warm_cache(isolated_state, monkeypatch):
+    """Valid-id malformed health cards never raise TypeError; GFM/CJK/footnotes/file-links,
+    bound citation spans + stale digests, and warm projection caching all behave accurately."""
+    engine = create_sqlite_engine()
+    identical_links_text = (
+        "First [cited.example](https://cited.example/1) and second [cited.example](https://cited.example/1)"
+    )
+    first_start = len("First ".encode("utf-16-le")) // 2
+    first_end = first_start + len("[cited.example](https://cited.example/1)".encode("utf-16-le")) // 2
+    valid_digest = hashlib.sha256(identical_links_text.encode("utf-16-le")).hexdigest()
+
+    stale_text = "Ordinary [stale.example](https://stale.example/1) link"
+
+    with engine.begin() as conn:
+        scope_id = _seed_scope(conn)
+        _seed_session(conn, scope_id, "ses_gfm")
+
+        # Valid mreq_ id but unhashable list/dict operation & state -> must not raise TypeError
+        _insert_msg(
+            conn, scope_id, "ses_gfm", "harness",
+            "unhashable_health_fallback visible pill",
+            "2026-11-29T10:00:00Z",
+            msg_type="notify",
+            metadata={
+                "mobile_request": {
+                    "id": "mreq_" + "deadbeef" * 4,
+                    "operation": ["health.connect"],
+                    "state": {"bad": True},
+                    "requires_user": True,
+                    "created_at": "2026-11-29T10:00:00Z",
+                    "expires_at": "2026-11-29T10:15:00Z",
+                    "metrics": ["steps"],
+                }
+            },
+            msg_id="m_unhashable_health",
+        )
+        # CJK emphasis, task list, single-tilde strike, footnotes, and file:/// link
+        _insert_msg(
+            conn, scope_id, "ses_gfm", "agent",
+            (
+                "中文**「強調」**结束\n\n"
+                "- [x] Ready task\n"
+                "- [ ] Open task\n\n"
+                "Drop ~single_strike~ markers, open [OpenReport](file:///tmp/hidden_path.md), "
+                "and verify Claim[^fn1].\n\n"
+                "[^fn1]: visible footnote body"
+            ),
+            "2026-11-29T10:01:00Z",
+            msg_id="m_dialect",
+        )
+        # Bound citation on ONLY the first of two identical links -> second stays searchable
+        _insert_msg(
+            conn, scope_id, "ses_gfm", "agent",
+            identical_links_text,
+            "2026-11-29T10:02:00Z",
+            content={
+                "citations": [
+                    {
+                        "index": 1,
+                        "url": "https://cited.example/1",
+                        "label": "cited.example",
+                        "spans": [[first_start, first_end]],
+                        "body_sha256": valid_digest,
+                    }
+                ]
+            },
+            msg_id="m_bound_cite",
+        )
+        # Stale digest -> must NOT suppress ordinary link text
+        _insert_msg(
+            conn, scope_id, "ses_gfm", "agent",
+            stale_text,
+            "2026-11-29T10:03:00Z",
+            content={
+                "citations": [
+                    {
+                        "index": 1,
+                        "url": "https://stale.example/1",
+                        "label": "stale.example",
+                        "spans": [[9, 48]],
+                        "body_sha256": "0" * 64,
+                    }
+                ]
+            },
+            msg_id="m_stale_cite",
+        )
+        # Contextual final sigma (ΟΣ -> ος)
+        _insert_msg(
+            conn, scope_id, "ses_gfm", "agent",
+            "ΚΟΣΜΟΣ",
+            "2026-11-29T10:04:00Z",
+            msg_id="m_sigma",
+        )
+
+    messages_service._FIND_PROJECTION_CACHE.clear()
+    parse_calls = 0
+    real_parse = messages_service._FIND_MARKDOWN.parse
+
+    def spy_parse(*args, **kwargs):
+        nonlocal parse_calls
+        parse_calls += 1
+        return real_parse(*args, **kwargs)
+
+    monkeypatch.setattr(messages_service._FIND_MARKDOWN, "parse", spy_parse)
+
+    with engine.connect() as conn:
+        assert messages_service.find_in_session(conn, session_id="ses_gfm", query="unhashable_health_fallback") == {
+            "matches": [{"message_id": "m_unhashable_health", "count": 1}],
+            "total": 1,
+        }
+        assert parse_calls > 0
+        warm_before = parse_calls
+
+        # Warm repeated queries on unchanged rows reuse the bounded projection cache (0 parses)
+        assert messages_service.find_in_session(conn, session_id="ses_gfm", query="中文「強調」结束") == {
+            "matches": [{"message_id": "m_dialect", "count": 1}],
+            "total": 1,
+        }
+        assert messages_service.find_in_session(conn, session_id="ses_gfm", query="**") == {"matches": [], "total": 0}
+        assert messages_service.find_in_session(conn, session_id="ses_gfm", query="x") == {
+            "matches": [{"message_id": "m_bound_cite", "count": 1}, {"message_id": "m_stale_cite", "count": 1}],
+            "total": 2,
+        }
+        assert messages_service.find_in_session(conn, session_id="ses_gfm", query="Ready task") == {
+            "matches": [{"message_id": "m_dialect", "count": 1}],
+            "total": 1,
+        }
+        assert messages_service.find_in_session(conn, session_id="ses_gfm", query="Drop single_strike markers") == {
+            "matches": [{"message_id": "m_dialect", "count": 1}],
+            "total": 1,
+        }
+        assert messages_service.find_in_session(conn, session_id="ses_gfm", query="~") == {"matches": [], "total": 0}
+        assert messages_service.find_in_session(conn, session_id="ses_gfm", query="OpenReport") == {
+            "matches": [{"message_id": "m_dialect", "count": 1}],
+            "total": 1,
+        }
+        assert messages_service.find_in_session(conn, session_id="ses_gfm", query="hidden_path.md") == {
+            "matches": [],
+            "total": 0,
+        }
+        assert messages_service.find_in_session(conn, session_id="ses_gfm", query="visible footnote body") == {
+            "matches": [{"message_id": "m_dialect", "count": 1}],
+            "total": 1,
+        }
+        assert messages_service.find_in_session(conn, session_id="ses_gfm", query="[^fn1]") == {
+            "matches": [],
+            "total": 0,
+        }
+        assert messages_service.find_in_session(conn, session_id="ses_gfm", query="cited.example") == {
+            "matches": [{"message_id": "m_bound_cite", "count": 1}],
+            "total": 1,
+        }
+        assert messages_service.find_in_session(conn, session_id="ses_gfm", query="stale.example") == {
+            "matches": [{"message_id": "m_stale_cite", "count": 1}],
+            "total": 1,
+        }
+        assert messages_service.find_in_session(conn, session_id="ses_gfm", query="ος") == {
+            "matches": [{"message_id": "m_sigma", "count": 1}],
+            "total": 1,
+        }
+        assert parse_calls == warm_before
+
+
+def test_find_live_mention_enrichment_is_caller_scoped_and_bot_is_denied_for_non_owner_member(isolated_state):
+    """Live mention enrichment respects the caller's AuthorizationContext, and a non-owner
+    instance manager can read an ordinary unscoped session while Bot sessions remain 404."""
+    engine = create_sqlite_engine()
+    with engine.begin() as conn:
+        scope_open = _seed_scope(conn, native_id="proj_open", display_name="Open")
+        scope_secret = _seed_scope(conn, native_id="proj_secret", display_name="Secret")
+        _seed_session(conn, scope_open, "sesopen00001", "Open Chat")
+        _seed_session(conn, scope_secret, "sessecret001", "Secret Target")
+        _seed_session(conn, None, "sesunscoped1", "Unscoped Plain")
+        _seed_session(conn, None, "ses_main", "Main Bot")
+        now = messages_service._utc_now_iso()
+        conn.execute(
+            agents.insert().values(
+                id="agt_vibey",
+                name="vibey",
+                normalized_name="vibey",
+                description="Vibey",
+                backend="vibey",
+                enabled=1,
+                source="builtin",
+                metadata_json="{}",
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        project_access_service.apply_project_access_intent(
+            conn,
+            {
+                "project_id": "proj_secret",
+                "revision": 1,
+                "mode": "restricted",
+                "organization_id": "org_1",
+                "bindings": [
+                    {
+                        "principal_kind": "email",
+                        "principal_value": "only-owner@example.com",
+                        "access_role": "editor",
+                    }
+                ],
+            },
+        )
+        # Agent reply mentions sessecret001 (without stored references) + persisted @<agent:vibey>
+        _insert_msg(
+            conn, scope_open, "sesopen00001", "agent",
+            "See #sessecret001 and @<agent:vibey> plus [jump](#<sessecret001>)",
+            "2026-11-29T10:00:00Z",
+            content={"references": [{"kind": "agent", "name": "vibey"}]},
+            msg_id="m_live_mention",
+        )
+        _insert_msg(conn, None, "sesunscoped1", "user", "unscoped_needle", "2026-11-29T10:00:00Z", msg_id="mu1")
+        _insert_msg(conn, None, "ses_main", "user", "unscoped_needle", "2026-11-29T10:00:00Z", msg_id="mbot_only")
+
+    restricted_viewer = AuthorizationContext(
+        subject="remote:viewer_1",
+        email="viewer@example.com",
+        instance_role="viewer",
+        instance_access_source="organization_group",
+        instance_kind="organization",
+        organization_id="org_1",
+        organization_member_id="mem_v1",
+        organization_role="member",
+        is_remote=True,
+    )
+    non_owner_member = AuthorizationContext(
+        subject="remote:member_mgr",
+        email="mgr@example.com",
+        instance_role="member",
+        instance_access_source="organization_group",
+        instance_kind="organization",
+        organization_id="org_1",
+        organization_member_id="mem_m1",
+        organization_role="member",
+        is_remote=True,
+    )
+
+    with engine.connect() as conn:
+        # Owner resolves sessecret001 to chips -> sessecret001 does NOT match as text;
+        # persisted @<agent:vibey> also resolves to a chip -> "vibey" does NOT match.
+        assert messages_service.find_in_session(
+            conn, session_id="sesopen00001", query="sessecret001", authorization_context=None
+        ) == {"matches": [], "total": 0}
+        assert messages_service.find_in_session(
+            conn, session_id="sesopen00001", query="vibey", authorization_context=None
+        ) == {"matches": [], "total": 0}
+
+        # Restricted viewer cannot resolve sessecret001 -> bare #sessecret001 remains visible plain text!
+        viewer_res = messages_service.find_in_session(
+            conn, session_id="sesopen00001", query="sessecret001", authorization_context=restricted_viewer
+        )
+        assert viewer_res == {"matches": [{"message_id": "m_live_mention", "count": 1}], "total": 1}
+
+    # Non-owner instance manager: ordinary unscoped session succeeds (200), Bot session ses_main is 404.
+    with ui_server.app.test_request_context("/api/sessions/sesunscoped1/messages/find?q=unscoped_needle"):
+        ui_server.g.authorization_context = non_owner_member
+        plain_resp = ui_server.sessions_messages_find("sesunscoped1")
+    plain_status = plain_resp[1] if isinstance(plain_resp, tuple) else plain_resp.status_code
+    assert plain_status == 200
+
+    with ui_server.app.test_request_context("/api/sessions/ses_main/messages/find?q=unscoped_needle"):
+        ui_server.g.authorization_context = non_owner_member
+        bot_resp = ui_server.sessions_messages_find("ses_main")
+    bot_status = bot_resp[1] if isinstance(bot_resp, tuple) else bot_resp.status_code
+    assert bot_status == 404

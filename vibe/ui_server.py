@@ -14432,6 +14432,7 @@ def sessions_messages_find(session_id: str):
             session_id=session_id,
             query=query,
             include_harness=include_harness,
+            authorization_context=authorization_context,
         )
     return jsonify(result)
 
