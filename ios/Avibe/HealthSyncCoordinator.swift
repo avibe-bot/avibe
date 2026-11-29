@@ -1196,7 +1196,9 @@ final class HealthSyncCoordinator: ObservableObject {
                 return
             }
             guard completedStore.state.uploads.first == id else { return }
-            uploadingIDs.remove(id)
+            // The entry stays marked in flight until its fate is decided (here on
+            // success, in the continuation on failure), so no drain in between
+            // sends it again.
             let response = try result.get()
             guard let accepted = response["accepted_seq"] as? NSNumber,
                   CFGetTypeID(accepted) != CFBooleanGetTypeID(),
@@ -1208,6 +1210,7 @@ final class HealthSyncCoordinator: ObservableObject {
                   // grant, or a history answer, never clears this entry.
                   data["grant_id"] as? String == response["grant_id"] as? String,
                   response["history"] == nil else { throw HealthSyncError.code("invalid_ack") }
+            uploadingIDs.remove(id)
             try completedStore.removeUpload(id) {
                 if (data["failures"] as? [[String: Any]])?.isEmpty == true {
                     $0.initialBackfillPending = false
@@ -1239,8 +1242,9 @@ final class HealthSyncCoordinator: ObservableObject {
             // Only the locally gated continuation may act on device errors.
             // Inaccessible storage retains its outbox and cannot prove ACK.
             Task { @MainActor [weak self] in
-                guard let self, self.epoch == token, (try? self.requireAccount()) != nil else { return }
-                self.uploadingIDs.remove(id)
+                guard let self else { return }
+                guard self.epoch == token, (try? self.requireAccount()) != nil else { self.uploadingIDs.remove(id); return }
+                defer { self.uploadingIDs.remove(id) }
                 // A 426 suspends sync until the App is updated; the entry stays queued.
                 let terminal = (Self.isTerminal(error) && Self.httpStatus(error) != 426)
                     || (error as? HealthSyncError)?.code == "stale_seq"
@@ -1648,14 +1652,15 @@ final class HealthSyncCoordinator: ObservableObject {
             response = try await client.request(origin: identity.origin, credential: identity.credential,
                 method: "PUT", path: "/api/mobile/device/v1/health/days", body: body)
         } catch {
-            uploadingIDs.remove(id)
             foregroundUpload = nil
-            try requireCurrent(token)
+            do { try requireCurrent(token) } catch { uploadingIDs.remove(id); throw error }
             let code = (error as? HealthSyncError)?.code
             if Self.isTerminal(error) || code == "stale_seq" {
+                // Still marked in flight: the completion's continuation decides.
                 uploadCompleted(id: id, result: .failure(error))
                 throw error
             }
+            uploadingIDs.remove(id)
             // A transient failure hands the queued file to the background
             // session, after the error policy has recorded any Retry-After.
             await handle(error, expectedEpoch: token)
@@ -1726,7 +1731,6 @@ final class HealthSyncCoordinator: ObservableObject {
     private func historyUploadCompleted(id: String, result: Result<[String: Any], Error>, store: HealthDeviceStore) {
         let token = epoch
         do {
-            uploadingIDs.remove(id)
             let response = try result.get()
             let data = try JSONSerialization.jsonObject(with: Data(contentsOf: store.file(id))) as? [String: Any]
             guard let accepted = response["accepted_seq"] as? NSNumber, CFGetTypeID(accepted) != CFBooleanGetTypeID(),
@@ -1735,6 +1739,7 @@ final class HealthSyncCoordinator: ObservableObject {
                   let progress = response["history"] as? [String: Any],
                   let from = progress["from"] as? String, HealthHistory.day(from, calendar: HealthHistory.calendar()) != nil,
                   let complete = progress["complete"] as? Bool else { throw HealthSyncError.code("invalid_ack") }
+            uploadingIDs.remove(id)
             try store.removeHistoryUploads {
                 $0.from = from
                 $0.complete = complete
@@ -1749,8 +1754,9 @@ final class HealthSyncCoordinator: ObservableObject {
         } catch {
             let stamp = entryGrant(store.file(id))
             Task { @MainActor [weak self] in
-                guard let self, self.epoch == token, (try? self.requireAccount()) != nil else { return }
-                self.uploadingIDs.remove(id)
+                guard let self else { return }
+                guard self.epoch == token, (try? self.requireAccount()) != nil else { self.uploadingIDs.remove(id); return }
+                defer { self.uploadingIDs.remove(id) }
                 let code = (error as? HealthSyncError)?.code
                 if Self.httpStatus(error) == 426 {
                     await self.handle(error, expectedEpoch: token)
