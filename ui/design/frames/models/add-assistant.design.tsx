@@ -187,7 +187,7 @@ const designFrames = frames([
     capabilities: ALL_OK,
     trialDraft: {
       zh: '你好，简单介绍一下你自己',
-      en: 'Hi, briefly introduce yourself',
+      en: 'Hi, say hello',
     },
   }),
 
@@ -215,7 +215,7 @@ const designFrames = frames([
     capabilities: ALL_OK,
     trialPrompt: {
       zh: '你好，简单介绍一下你自己',
-      en: 'Hi, briefly introduce yourself',
+      en: 'Hi, say hello',
     },
     trialReply: {
       zh: '你好！我是 Gemini CLI，可以在当前工作区里协助阅读代码、运行命令和排查问题。',

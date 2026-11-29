@@ -638,19 +638,19 @@ export const ProposedAddAssistantDialog: React.FC<{
           {/* Stage: Trial message received & ready to save */}
           {state.stage === 'trial-save' && (
             <>
-              {/* Compact 2×2 tick strip keeps all four verified capabilities visible with zero scroll */}
-              <div className="grid grid-cols-2 gap-x-4 gap-y-2 rounded-xl border border-edge bg-surface px-4 py-3 shadow-elevation-0">
+              {/* Compact tick summary keeps all four verified capabilities legible without truncation */}
+              <div className="flex shrink-0 flex-wrap gap-x-4 gap-y-2 rounded-xl border border-edge bg-surface px-4 py-3 shadow-elevation-0">
                 {[
                   d('能对话', 'Can chat'),
                   d('能接着上次聊', 'Can continue past chats'),
                   d('能选模型', 'Can choose model'),
                   d('已登录', 'Signed in'),
                 ].map((label) => (
-                  <div key={label} className="flex items-center gap-2 text-[12px] font-medium text-foreground">
+                  <div key={label} className="flex items-center gap-1.5 text-[12px] font-medium text-foreground">
                     <span className="flex size-4 shrink-0 items-center justify-center rounded-full bg-mint-soft text-mint-ink">
                       <Check className="size-3 stroke-[2.5]" />
                     </span>
-                    <span className="truncate">{label}</span>
+                    <span>{label}</span>
                   </div>
                 ))}
               </div>
