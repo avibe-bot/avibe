@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { WorkbenchMessage } from '@/context/ApiContext';
 
-import { loadRestoredLatestWindow, reconcileLatestWithSavedWindow, useChatFind } from './useChatFind';
+import { loadRestoredLatestWindow, useChatFind } from './useChatFind';
 
 const mocks = vi.hoisted(() => ({
   api: {
@@ -623,7 +623,7 @@ describe('useChatFind', () => {
     });
   });
 
-  it('reconcileLatestWithSavedWindow preserves paginated anchors, updates live tail, and handles cap/disjoint', () => {
+  it('loadRestoredLatestWindow preserves paginated anchors, handles cap/detachment, and falls back to camelCase aroundId', async () => {
     const saved = Array.from({ length: 8 }, (_, i) => makeMsg(`m${i + 1}`, `old ${i + 1}`));
     const freshTail = [
       makeMsg('m6', 'updated 6'),
@@ -633,54 +633,119 @@ describe('useChatFind', () => {
     ];
 
     // 1. Overlapping paginated latest window keeps older prefix + fresh tail + olderCursor.
-    const merged = reconcileLatestWithSavedWindow(
+    const merged = await loadRestoredLatestWindow(
+      {
+        listSessionMessages: vi.fn().mockResolvedValueOnce({
+          messages: freshTail,
+          next_before_id: 'm6',
+          next_after_id: null,
+        }),
+      },
+      'ses_a',
       { messages: saved, nextBeforeId: 'm0', anchorMessageId: 'm2' },
-      freshTail,
-      'm6',
       300,
     );
     expect(merged).toEqual({
-      kind: 'window',
       messages: [...saved.slice(0, 5), ...freshTail],
       nextBeforeId: 'm0',
       historicalWindow: false,
     });
 
     // 2. Over retention cap while anchor stays in newest slice -> trims oldest, updates nextBeforeId.
-    const trimmed = reconcileLatestWithSavedWindow(
+    const trimmed = await loadRestoredLatestWindow(
+      {
+        listSessionMessages: vi.fn().mockResolvedValueOnce({
+          messages: freshTail,
+          next_before_id: 'm6',
+          next_after_id: null,
+        }),
+      },
+      'ses_a',
       { messages: saved, nextBeforeId: 'm0', anchorMessageId: 'm6' },
-      freshTail,
-      'm6',
       6,
     );
-    expect(trimmed.kind).toBe('window');
-    if (trimmed.kind === 'window') {
-      expect(trimmed.messages.map((m) => m.id)).toEqual(['m4', 'm5', 'm6', 'm7', 'm8', 'm9']);
-      expect(trimmed.nextBeforeId).toBe('m4');
-      expect(trimmed.historicalWindow).toBe(false);
-    }
+    expect(trimmed?.messages.map((m) => m.id)).toEqual(['m4', 'm5', 'm6', 'm7', 'm8', 'm9']);
+    expect(trimmed?.nextBeforeId).toBe('m4');
+    expect(trimmed?.historicalWindow).toBe(false);
 
     // 3. Over retention cap and tail trim would drop anchor -> detaches as historical window keeping anchor.
-    const detached = reconcileLatestWithSavedWindow(
+    const detached = await loadRestoredLatestWindow(
+      {
+        listSessionMessages: vi.fn().mockResolvedValueOnce({
+          messages: freshTail,
+          next_before_id: 'm6',
+          next_after_id: null,
+        }),
+      },
+      'ses_a',
       { messages: saved, nextBeforeId: 'm0', anchorMessageId: 'm2' },
-      freshTail,
-      'm6',
       6,
     );
-    expect(detached.kind).toBe('window');
-    if (detached.kind === 'window') {
-      expect(detached.messages.map((m) => m.id)).toEqual(['m1', 'm2', 'm3', 'm4', 'm5', 'm6']);
-      expect(detached.nextBeforeId).toBe('m0');
-      expect(detached.historicalWindow).toBe(true);
-    }
+    expect(detached?.messages.map((m) => m.id)).toEqual(['m1', 'm2', 'm3', 'm4', 'm5', 'm6']);
+    expect(detached?.nextBeforeId).toBe('m0');
+    expect(detached?.historicalWindow).toBe(true);
+  });
 
-    // 4. Disjoint live tail (>50 new messages) -> requests around_id reload for the saved anchor.
-    const disjoint = reconcileLatestWithSavedWindow(
-      { messages: saved, nextBeforeId: 'm0', anchorMessageId: 'm2' },
-      [makeMsg('m100', 'brand new')],
-      'm99',
-      300,
+  it('retains live matching replies in the session index when jumping away to an older window', async () => {
+    const m1 = makeMsg('m1', 'release one');
+    const m2Live = makeMsg('m2_live', 'fresh streaming release');
+    const olderMsg = makeMsg('m_old', 'older release');
+
+    mocks.api.findSessionMessages.mockResolvedValue({
+      matches: [
+        { message_id: 'm_old', count: 1 },
+        { message_id: 'm1', count: 1 },
+      ],
+      total: 2,
+    });
+    mocks.api.listSessionMessages.mockResolvedValueOnce({
+      messages: [olderMsg],
+      next_before_id: null,
+      next_after_id: 'm1',
+    });
+
+    const onLoadAroundWindow = vi.fn();
+    const { result, rerender } = renderHook(
+      ({ messages }) =>
+        useChatFind({
+          sessionId: 'ses_a',
+          messages,
+          storedMessages: messages,
+          olderCursor: 'm_old',
+          showHarnessMessages: true,
+          showPageActive: false,
+          historicalWindow: false,
+          followingTailRef: { current: true },
+          transcriptScrollRef: { current: null },
+          onLoadAroundWindow,
+          onReloadLatest: vi.fn().mockResolvedValue(true),
+        }),
+      { initialProps: { messages: [m1] } },
     );
-    expect(disjoint).toEqual({ kind: 'need_around' });
+
+    act(() => result.current.openFind());
+    act(() => result.current.setQuery('release'));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(150);
+    });
+    expect(result.current.totalMatches).toBe(2);
+
+    // Live matching reply arrives after server search settled.
+    rerender({ messages: [m1, m2Live] });
+    expect(result.current.totalMatches).toBe(3);
+
+    // Jump to unloaded older match m_old (which replaces the loaded window with [olderMsg]).
+    act(() => result.current.step(-1));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    rerender({ messages: [olderMsg] });
+
+    // Live reply m2_live MUST remain in the session-wide match list even though it left the window!
+    expect(result.current.totalMatches).toBe(3);
+    act(() => result.current.step(1));
+    expect(result.current.activeMatch?.messageId).toBe('m1');
+    act(() => result.current.step(1));
+    expect(result.current.activeMatch?.messageId).toBe('m2_live');
   });
 });

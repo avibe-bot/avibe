@@ -99,7 +99,7 @@ export function linkifySecretRequests(text: string): EditedText {
  * while mapping offsets back to exact UTF-16 slices in `haystack` even when casing
  * changes UTF-16 length (e.g. `İ` → `i̇`).
  */
-export function findCaseInsensitiveRanges(
+function findCaseInsensitiveRanges(
   haystack: string,
   query: string,
 ): Array<{ start: number; end: number }> {
@@ -134,7 +134,7 @@ export function findCaseInsensitiveRanges(
   return ranges;
 }
 
-export function countSubstringMatches(haystack: string, query: string): number {
+function countSubstringMatches(haystack: string, query: string): number {
   return findCaseInsensitiveRanges(haystack, query).length;
 }
 
@@ -450,7 +450,7 @@ const renderedBlocksCache = new WeakMap<WorkbenchMessage, { key: string; blocks:
  * Project a transcript message into the exact visible text blocks that `MessageRow` +
  * `Markdown` render (matching `rehypeFindHighlights` 1-to-1).
  */
-export function visibleTranscriptBlocks(
+function visibleTranscriptBlocks(
   message: WorkbenchMessage,
   showHarnessMessages: boolean,
 ): string[] {
@@ -510,11 +510,6 @@ export function visibleTranscriptBlocks(
 
   renderedBlocksCache.set(message, { key: cacheKey, blocks });
   return blocks;
-}
-
-/** Convenience projection joining visible blocks with newlines (used by unit tests). */
-export function visibleTranscriptText(message: WorkbenchMessage, showHarnessMessages: boolean): string {
-  return visibleTranscriptBlocks(message, showHarnessMessages).join('\n');
 }
 
 export function buildLocalFindMatches(

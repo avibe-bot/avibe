@@ -36,7 +36,7 @@ export interface ReloadLatestWindowOptions {
   isCancelled?: () => boolean;
 }
 
-export type ReconciledLatestWindow =
+type ReconciledLatestWindow =
   | {
       kind: 'window';
       messages: WorkbenchMessage[];
@@ -45,7 +45,7 @@ export type ReconciledLatestWindow =
     }
   | { kind: 'need_around' };
 
-export interface SessionMessagesPageFetcher {
+interface SessionMessagesPageFetcher {
   listSessionMessages: (
     sessionId: string,
     params?: { aroundId?: string; limit?: number; tail?: boolean; cache?: boolean },
@@ -118,7 +118,7 @@ export async function loadRestoredLatestWindow(
  * (`historicalWindow: false`) so restoring reading position keeps an anchor paged above the
  * newest 50 messages while still adopting newly arrived or edited live-tail rows.
  */
-export function reconcileLatestWithSavedWindow(
+function reconcileLatestWithSavedWindow(
   savedWindow: PreserveLatestWindowOptions,
   tailMessages: WorkbenchMessage[],
   tailNextBeforeId: string | null,
@@ -438,6 +438,53 @@ export function useChatFind({
     serverState.query === query &&
     serverState.includeHarness === showHarnessMessages;
   const matchingServerMatches = serverSettledForQuery ? serverState.matches : null;
+
+  const persistedSource = storedMessages ?? messages;
+  const loadedStoredMessageIds = useMemo(
+    () => new Set(persistedSource.map((m) => m.id)),
+    [persistedSource],
+  );
+  const persistedLocalMatches = useMemo(
+    () => localMatches.filter((entry) => loadedStoredMessageIds.has(entry.message_id)),
+    [localMatches, loadedStoredMessageIds],
+  );
+
+  // Retain live matches from newly arrived or updated persisted replies in the session-wide
+  // index so jumping away to an older `?around_id=` window never drops them from total/Next.
+  useEffect(() => {
+    if (!open || !query.trim() || !serverSettledForQuery) return;
+    setServerState((prev) => {
+      if (
+        !prev ||
+        !prev.matches ||
+        prev.sessionId !== sessionId ||
+        prev.query !== query ||
+        prev.includeHarness !== showHarnessMessages
+      ) {
+        return prev;
+      }
+      const next = mergeFindMatches(prev.matches, persistedLocalMatches, loadedStoredMessageIds);
+      if (
+        next.length === prev.matches.length &&
+        next.every(
+          (entry, idx) =>
+            entry.message_id === prev.matches![idx].message_id &&
+            entry.count === prev.matches![idx].count,
+        )
+      ) {
+        return prev;
+      }
+      return { ...prev, matches: next };
+    });
+  }, [
+    open,
+    query,
+    serverSettledForQuery,
+    sessionId,
+    showHarnessMessages,
+    persistedLocalMatches,
+    loadedStoredMessageIds,
+  ]);
 
   const mergedMatches = useMemo(
     () => mergeFindMatches(matchingServerMatches, localMatches, loadedMessageIds),

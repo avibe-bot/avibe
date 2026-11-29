@@ -9,7 +9,6 @@ import type { WorkbenchMessage } from '@/context/ApiContext';
 
 import {
   buildLocalFindMatches,
-  countSubstringMatches,
   findFlatIndexForAnchor,
   mergeFindMatches,
   pickInitialFlatIndex,
@@ -19,7 +18,6 @@ import {
   splitTextForFind,
   stepFindIndex,
   totalFindMatches,
-  visibleTranscriptText,
 } from './chatFind';
 
 function makeMsg(
@@ -50,10 +48,12 @@ function makeMsg(
   };
 }
 
-describe('visibleTranscriptText & rendered Markdown parity', () => {
+describe('rendered Markdown Find matching parity', () => {
   it('matches phrases spanning inline formatting and ignores Markdown syntax & hidden URLs', () => {
     const boldLink = makeMsg('m1', 'go **now** and See [docs](https://example.com/secretword) now');
-    expect(visibleTranscriptText(boldLink, true)).toBe('go now and See docs now');
+    expect(buildLocalFindMatches([boldLink], 'go now and See docs now', true)).toEqual([
+      { message_id: 'm1', count: 1 },
+    ]);
     expect(buildLocalFindMatches([boldLink], 'go now', true)).toEqual([{ message_id: 'm1', count: 1 }]);
     expect(buildLocalFindMatches([boldLink], 'docs now', true)).toEqual([{ message_id: 'm1', count: 1 }]);
     expect(buildLocalFindMatches([boldLink], '**', true)).toEqual([]);
@@ -114,7 +114,8 @@ describe('visibleTranscriptText & rendered Markdown parity', () => {
     const footerMsg = makeMsg('m1', 'Done.\n\n✅ ⏱️ 12s · 🪙 1.4k tok', {
       content: { result_footer: '✅ ⏱️ 12s · 🪙 1.4k tok' },
     });
-    expect(visibleTranscriptText(footerMsg, true)).toBe('Done.');
+    expect(buildLocalFindMatches([footerMsg], 'Done.', true)).toEqual([{ message_id: 'm1', count: 1 }]);
+    expect(buildLocalFindMatches([footerMsg], '1.4k', true)).toEqual([]);
 
     const validHealth = makeMsg('m2', 'raw health body', {
       author: 'harness',
@@ -131,22 +132,26 @@ describe('visibleTranscriptText & rendered Markdown parity', () => {
         },
       },
     });
-    expect(visibleTranscriptText(validHealth, true)).toBe('');
+    expect(buildLocalFindMatches([validHealth], 'raw health body', true)).toEqual([]);
 
     const malformedHealth = makeMsg('m2b', 'visible fallback pill', {
       author: 'harness',
       type: 'notify',
       metadata: { mobile_request: { id: 'req_1' } },
     });
-    expect(visibleTranscriptText(malformedHealth, true)).toBe('visible fallback pill');
+    expect(buildLocalFindMatches([malformedHealth], 'visible fallback pill', true)).toEqual([
+      { message_id: 'm2b', count: 1 },
+    ]);
 
     const harnessMsg = makeMsg('m3', 'scheduled check', {
       author: 'harness',
       type: 'harness',
       source: 'harness',
     });
-    expect(visibleTranscriptText(harnessMsg, true)).toBe('scheduled check');
-    expect(visibleTranscriptText(harnessMsg, false)).toBe('');
+    expect(buildLocalFindMatches([harnessMsg], 'scheduled check', true)).toEqual([
+      { message_id: 'm3', count: 1 },
+    ]);
+    expect(buildLocalFindMatches([harnessMsg], 'scheduled check', false)).toEqual([]);
   });
 });
 
@@ -188,7 +193,9 @@ describe('mergeFindMatches & navigation indexing', () => {
   });
 
   it('splits plain text cleanly including Unicode case-folding length changes (Turkish İ)', () => {
-    expect(countSubstringMatches('Release release RELEASE', 'release')).toBe(3);
+    expect(buildLocalFindMatches([makeMsg('m_ci', 'Release release RELEASE')], 'release', true)).toEqual([
+      { message_id: 'm_ci', count: 3 },
+    ]);
     expect(splitTextForFind('Check release and RELEASE!', 'release', 1)).toEqual([
       { text: 'Check ', kind: 'plain' },
       { text: 'release', kind: 'match' },
