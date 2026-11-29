@@ -42,6 +42,12 @@ struct HealthConsentView: View {
                 Section {
                     Text(String(localized: "health.access_summary"))
                 }
+                // Where the data may go next, on the page itself, before Allow (Product,
+                // 11-30; Guideline 5.1.2(i)): not only behind the details button.
+                Section {
+                    Text(String(localized: "health.ai_services"))
+                        .accessibilityIdentifier("health.ai_services")
+                }
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 VStack(spacing: 8) {

@@ -227,6 +227,22 @@
         }
       }
     },
+    "health.ai_services" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Your data may be sent to the AI model services used by those Agents and saved in conversation history."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "数据可能发送给这些 Agent 使用的 AI 模型服务，并保存在会话记录中。"
+          }
+        }
+      }
+    },
     "health.stop" : {
       "localizations": {
         "en": {
