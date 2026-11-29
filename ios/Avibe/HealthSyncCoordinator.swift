@@ -119,6 +119,8 @@ final class HealthSyncCoordinator: ObservableObject {
     private var wakeID = UUID().uuidString
     /// The connect's recent upload while the foreground send owns it.
     private var foregroundUpload: String?
+    /// The wake that last asked for a recent upload to seed the frontier.
+    private var seedWake: String?
     private var retryTask: Task<Void, Never>?
     // One convergence pass at a time per epoch; requests during a pass coalesce.
     private var convergeTask: Task<Void, Never>?
@@ -854,7 +856,7 @@ final class HealthSyncCoordinator: ObservableObject {
             if !added.isEmpty { await registerObservers() }
         }
         try requireCurrent(token)
-        try applyHistoryAdvertisement(response)
+        try applyHistoryAdvertisement(response, seedsFrontier: true)
     }
 
     private func markManifestDue() {
@@ -1481,7 +1483,7 @@ final class HealthSyncCoordinator: ObservableObject {
     /// Reads the instance's `health_history` offer from a manifest reply.
     /// Without it, nothing extended is sent or replayed: queued recent files
     /// lose their `stream` key and queued history slices are dropped.
-    private func applyHistoryAdvertisement(_ response: [String: Any]) throws {
+    private func applyHistoryAdvertisement(_ response: [String: Any], seedsFrontier: Bool = false) throws {
         guard let store else { return }
         let offer = historyEnabled ? response["health_history"] as? [String: Any] : nil
         let from = offer?["from"] as? String
@@ -1511,6 +1513,24 @@ final class HealthSyncCoordinator: ObservableObject {
             history.sequence = max(history.sequence, accepted.int64Value)
             $0.history = history
         }
+        // An unseeded frontier waits for a full recent upload marked `recent`.
+        // In the background nothing else asks for one: observer syncs queued
+        // before this reply went out unmarked, and there is no activation
+        // refresh. Ask once per wake; a foreground resume's refresh does it.
+        guard seedsFrontier, !foreground, from == nil, seedWake != wakeID else { return }
+        seedWake = wakeID
+        let token = epoch
+        Task { @MainActor [weak self] in
+            guard let self, self.epoch == token, self.identity != nil else { return }
+            do {
+                _ = try await self.synchronize(waitForUpload: false)
+                if self.epoch == token { self.requestConvergence() }
+            } catch {
+                guard self.epoch == token else { return }
+                await self.handle(error, expectedEpoch: token)
+                if !Self.isTerminal(error) { self.scheduleRetry(token) }
+            }
+        }
     }
 
     private func historyUploadCompleted(id: String, result: Result<[String: Any], Error>, store: HealthDeviceStore) {
@@ -1531,6 +1551,7 @@ final class HealthSyncCoordinator: ObservableObject {
                 $0.failedWakes = [:]
                 $0.failedThrough = nil
                 $0.countedWake = nil
+                $0.countedWakes = [:]
             }
             if self.store == nil { self.store = store }
             if epoch == token { requestConvergence() }
@@ -1581,13 +1602,38 @@ final class HealthSyncCoordinator: ObservableObject {
             let calendar = HealthHistory.calendar()
             guard let from = HealthHistory.day(fromName, calendar: calendar) else { return }
             let metrics = history.metrics
+            let through = HealthHistory.name(calendar.date(byAdding: .day, value: -1, to: from)!, calendar: calendar)
+            /// Counts this wake against each failing metric for the window
+            /// ending on `through`; true once every failing metric reached the
+            /// limit, so the slice may go out with their failures.
+            func reachedLimit(_ failing: Set<String>) throws -> Bool {
+                guard !failing.isEmpty else { return true }
+                var counted = store.state.history ?? history
+                if counted.failedThrough != through {
+                    counted.failedThrough = through
+                    counted.failedWakes = [:]
+                    counted.countedWakes = [:]
+                }
+                for metric in failing where counted.countedWakes[metric] != wake {
+                    counted.countedWakes[metric] = wake
+                    counted.failedWakes[metric, default: 0] += 1
+                }
+                counted.countedWake = wake
+                try store.update { $0.history = counted }
+                return failing.allSatisfy { counted.failedWakes[$0, default: 0] >= HealthHistory.failedWakeLimit }
+            }
             do {
                 // Configure in the same turn as each read: expand() may set the
                 // reader to another set while this task waits.
                 defer { self.reader.configure(metrics: self.confirmedMetrics) }
                 self.reader.configure(metrics: metrics)
-                let oldest = try await self.reader.oldestSampleDay(now: self.now())
+                let discovery = try await self.reader.oldestSampleDay(now: self.now())
                 try self.requireCurrent(token)
+                // A type whose discovery fails is retried in later wakes like a
+                // failing read; at the limit the walk goes on without it, and
+                // its slice read fails and is sent as a failure the same way.
+                guard try reachedLimit(Set(discovery.failures.keys).intersection(metrics)) else { return }
+                let oldest = discovery.day
                 var limit = HealthHistory.sliceDays
                 while true {
                     let slice = HealthHistory.next(from: from, oldest: oldest, sent: history.acceptedSeq > 0,
@@ -1607,20 +1653,7 @@ final class HealthSyncCoordinator: ObservableObject {
                     let failing = Set(failures.compactMap { $0["metric"] as? String })
                     let codes = Set(failures.compactMap { $0["code"] as? String })
                     if codes.contains("protected_data_unavailable") || codes.contains("capability_unavailable") { return }
-                    if !failing.isEmpty {
-                        var counted = store.state.history ?? history
-                        if counted.failedThrough != window.to {
-                            counted.failedThrough = window.to
-                            counted.failedWakes = [:]
-                            counted.countedWake = nil
-                        }
-                        if counted.countedWake != wake {
-                            counted.countedWake = wake
-                            for metric in failing { counted.failedWakes[metric, default: 0] += 1 }
-                        }
-                        try store.update { $0.history = counted }
-                        guard failing.allSatisfy({ counted.failedWakes[$0, default: 0] >= HealthHistory.failedWakeLimit }) else { return }
-                    }
+                    guard try reachedLimit(failing) else { return }
                     let size = try JSONSerialization.data(
                         withJSONObject: HealthHistory.payload(window, sequence: Int64.max, complete: complete)).count
                     if size > 250 * 1024, days > 1 {

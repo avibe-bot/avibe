@@ -19,7 +19,10 @@ struct HealthHistoryState: Codable, Equatable {
     /// ending on `failedThrough`; a new window starts the count again.
     var failedWakes: [String: Int] = [:]
     var failedThrough: String?
+    /// The last wake that counted a failure (no second read in that wake),
+    /// and per metric the wake that counted it, so one wake counts once.
     var countedWake: String?
+    var countedWakes: [String: String] = [:]
 
     /// The confirmed set this progress belongs to; any change of scope makes
     /// the instance retire its cursor, so the phone starts over too.
@@ -37,6 +40,7 @@ struct HealthHistoryState: Codable, Equatable {
         failedWakes = try container.decodeIfPresent([String: Int].self, forKey: .failedWakes) ?? [:]
         failedThrough = try container.decodeIfPresent(String.self, forKey: .failedThrough)
         countedWake = try container.decodeIfPresent(String.self, forKey: .countedWake)
+        countedWakes = try container.decodeIfPresent([String: String].self, forKey: .countedWakes) ?? [:]
         metrics = try container.decodeIfPresent([String].self, forKey: .metrics) ?? []
     }
 }
@@ -67,6 +71,15 @@ enum HealthHistory {
         formatter.timeZone = calendar.timeZone
         formatter.dateFormat = "yyyy-MM-dd"
         return formatter.date(from: name).map { calendar.startOfDay(for: $0) }
+    }
+
+    static func name(_ day: Date, calendar: Calendar) -> String {
+        let formatter = DateFormatter()
+        formatter.calendar = calendar
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = calendar.timeZone
+        formatter.dateFormat = "yyyy-MM-dd"
+        return formatter.string(from: day)
     }
 
     /// The next earlier slice below `from`, at most `limit` days, never older

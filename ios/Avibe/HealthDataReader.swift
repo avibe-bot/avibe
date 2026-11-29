@@ -9,12 +9,19 @@ protocol HealthDataReading {
     /// An earlier window ending on `lastDay` (a local day) for the history walk.
     func query(days: Int, through lastDay: Date, now: Date) async throws -> HealthQueryWindow
     /// The local day of the oldest sample HealthKit returns now across the
-    /// configured types (sleep by its 18:00 day), or nil if it returns none.
-    func oldestSampleDay(now: Date) async throws -> Date?
+    /// configured types (sleep by its 18:00 day), or nil if it returns none,
+    /// with the metrics whose discovery failed (metric → failure code). Throws
+    /// only when the whole store is unreadable (locked or unavailable).
+    func oldestSampleDay(now: Date) async throws -> HealthOldestSample
     /// Return only after the change has been processed or durably queued.
     func startObserving(onChange: @escaping () async -> Void) async -> Bool
     func stopObserving()
     func disableBackgroundDelivery() async -> Bool
+}
+
+struct HealthOldestSample: Equatable {
+    var day: Date?
+    var failures: [String: String] = [:]
 }
 
 struct HealthQueryWindow {
@@ -457,8 +464,9 @@ final class HealthDataReader: HealthDataReading {
         self.store = store
     }
 
-    private var observedTypes: [HKSampleType] {
-        metrics.flatMap { metric -> [HKSampleType] in
+    private var observedTypes: [HKSampleType] { metrics.flatMap(Self.types) }
+
+    private static func types(_ metric: String) -> [HKSampleType] {
             switch metric {
             case "steps": [HKQuantityType(.stepCount)]
             case "activity": [HKQuantityType(.appleExerciseTime), HKQuantityType(.activeEnergyBurned)]
@@ -469,7 +477,6 @@ final class HealthDataReader: HealthDataReading {
             case "hrv": [HKQuantityType(.heartRateVariabilitySDNN)]
             default: []
             }
-        }
     }
 
     func authorize() async throws {
@@ -486,15 +493,17 @@ final class HealthDataReader: HealthDataReading {
         try await read(days: days, through: lastDay, now: now)
     }
 
-    func oldestSampleDay(now: Date) async throws -> Date? {
+    func oldestSampleDay(now: Date) async throws -> HealthOldestSample {
         guard HKHealthStore.isHealthDataAvailable() else { throw HealthReadError.capabilityUnavailable }
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = .current
         let earliest = store.earliestPermittedSampleDate()
-        var oldest: Date?
-        for type in observedTypes {
+        var result = HealthOldestSample()
+        for (metric, type) in metrics.flatMap({ metric in Self.types(metric).map { (metric, $0) } }) {
             try Task.checkCancellation()
-            let first: HKSample? = try await withCheckedThrowingContinuation { continuation in
+            let first: HKSample?
+            do {
+                first = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<HKSample?, Error>) in
                 let query = HKSampleQuery(
                     sampleType: type, predicate: HKQuery.predicateForSamples(withStart: earliest, end: now), limit: 1,
                     sortDescriptors: [NSSortDescriptor(key: HKSampleSortIdentifierStartDate, ascending: true)]
@@ -503,12 +512,20 @@ final class HealthDataReader: HealthDataReading {
                     else { continuation.resume(returning: samples?.first) }
                 }
                 store.execute(query)
+                }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                let code = HealthReadError.code(for: error)
+                if ["protected_data_unavailable", "capability_unavailable"].contains(code) { throw error }
+                result.failures[metric] = code
+                continue
             }
             guard let first else { continue }
             let day = Self.day(of: first, isSleep: type == HKCategoryType(.sleepAnalysis), calendar: calendar)
-            oldest = min(oldest ?? day, day)
+            result.day = min(result.day ?? day, day)
         }
-        return oldest
+        return result
     }
 
     /// A sample's local day; sleep belongs to the day whose 18:00 ends its night.

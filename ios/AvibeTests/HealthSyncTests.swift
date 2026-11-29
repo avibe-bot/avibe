@@ -987,6 +987,45 @@ final class HealthSyncTests: XCTestCase {
 
     private func isRecent(_ body: [String: Any]) -> Bool { body["stream"] as? String == "recent" }
 
+    // Observable contract: a type whose oldest-sample discovery fails is
+    // retried in later wakes like a failing read, and after three unlocked
+    // wakes the walk goes on and sends that metric as a failure, instead of
+    // blocking history for every readable metric.
+    @MainActor
+    func testAFailingDiscoveryCountsTowardTheWakeLimit() async throws {
+        let fixture = try coordinatorFixture(savedIdentity: true, history: true)
+        fixture.coordinator.protectedDataAvailable = { true }
+        fixture.client.historyOffer = ["version": 1, "from": "2026-11-11", "complete": false, "accepted_seq": 0]
+        fixture.reader.oldest = try localDay("2026-11-01")
+        fixture.reader.oldestFailures = ["sleep": "internal"]
+        fixture.reader.historyFailures = ["sleep": "internal"]
+        for wake in 1...2 {
+            await fixture.coordinator.resume(foreground: false)
+            try await eventually { fixture.reader.oldestQueries == wake }
+            try await Task.sleep(for: .milliseconds(50))
+            XCTAssertTrue(fixture.reader.slices.isEmpty, "wake \(wake)")
+            XCTAssertTrue(fixture.uploader.uploads.isEmpty, "wake \(wake)")
+        }
+        await fixture.coordinator.resume(foreground: false)
+        try await eventually { fixture.uploader.uploads.count == 1 }
+        let body = fixture.uploader.payload(fixture.uploader.uploads[0])
+        XCTAssertEqual(body["stream"] as? String, "history")
+        XCTAssertEqual((body["failures"] as? [[String: Any]])?.compactMap { $0["metric"] as? String }, ["sleep"])
+    }
+
+    // Observable contract: a phone restored in the background whose frontier
+    // is not seeded sends one full recent upload marked `recent` after the
+    // first manifest offers history, so the walk can start without waiting
+    // for a HealthKit change or a foreground refresh.
+    @MainActor
+    func testABackgroundRestoreSeedsTheFrontierAfterNegotiation() async throws {
+        let fixture = try coordinatorFixture(savedIdentity: true, history: true)
+        fixture.client.historyOffer = Self.offer
+        await fixture.coordinator.resume(foreground: false)
+        try await eventually { fixture.uploader.uploads.contains { self.isRecent(fixture.uploader.payload($0)) } }
+        XCTAssertEqual(fixture.reader.days.last, 8)
+    }
+
     // Observable contract (Product, 11-29): with history, iOS 27+ shows the
     // line about the system sheet's "how much data" choice and the released
     // first sentence; older iOS keeps the "earlier records" clause and no
@@ -3389,9 +3428,10 @@ final class HealthFakeReader: HealthDataReading {
         }
         return aggregation.window(results: results, computedAt: now, metrics: metrics)
     }
-    func oldestSampleDay(now: Date) async throws -> Date? {
+    var oldestFailures: [String: String] = [:]
+    func oldestSampleDay(now: Date) async throws -> HealthOldestSample {
         oldestQueries += 1
-        return oldest
+        return HealthOldestSample(day: oldest, failures: oldestFailures.filter { metrics.contains($0.key) })
     }
     private(set) var starts = 0
     var holdStartObserving = false
