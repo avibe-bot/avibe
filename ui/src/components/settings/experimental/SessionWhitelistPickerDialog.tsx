@@ -105,6 +105,8 @@ export type SessionWhitelistPickerDialogProps = {
   initialSelected: readonly SourceFilterSessionEntry[];
   saving?: boolean;
   saveError?: string | null;
+  /** Incremented by the parent when a save rejection invalidates the visible candidate list. */
+  reloadNonce?: number;
   onCancel: () => void;
   onSave: (sessionIds: string[]) => Promise<void> | void;
 };
@@ -114,6 +116,7 @@ export const SessionWhitelistPickerDialog: React.FC<SessionWhitelistPickerDialog
   initialSelected,
   saving = false,
   saveError = null,
+  reloadNonce = 0,
   onCancel,
   onSave,
 }) => {
@@ -200,22 +203,28 @@ export const SessionWhitelistPickerDialog: React.FC<SessionWhitelistPickerDialog
     }
   }, []);
 
+  const lastReloadNonce = useRef(reloadNonce);
   useEffect(() => {
-    if (!open) return undefined;
+    if (!open) {
+      lastReloadNonce.current = reloadNonce;
+      return undefined;
+    }
+    const forcedReload = reloadNonce !== lastReloadNonce.current;
+    lastReloadNonce.current = reloadNonce;
     // Immediately invalidate any in-flight request when filters change so an older response
     // resolving during the debounce window can never populate the new query.
     requestCounter.current += 1;
     abortRef.current?.abort();
     abortRef.current = null;
 
-    const delay = query.trim().length > 0 ? SEARCH_DEBOUNCE_MS : 0;
+    const delay = !forcedReload && query.trim().length > 0 ? SEARCH_DEBOUNCE_MS : 0;
     const timer = window.setTimeout(() => {
       void loadPage(1, false, query, includeBackground);
     }, delay);
     return () => {
       window.clearTimeout(timer);
     };
-  }, [open, query, includeBackground, loadPage]);
+  }, [open, query, includeBackground, reloadNonce, loadPage]);
 
   useEffect(() => () => {
     requestCounter.current += 1;

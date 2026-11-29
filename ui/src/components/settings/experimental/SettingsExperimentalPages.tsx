@@ -19,6 +19,7 @@ import { SettingsPanel, ToggleSwitch } from '../SettingsPrimitives';
 import { SettingsPageShell } from '../SettingsPageShell';
 import {
   SOURCE_FILTER_HOOKS,
+  SourceFilterApiError,
   sourceFilterApi,
   sourceFilterGuideUrl,
   type SourceFilterHook,
@@ -36,7 +37,7 @@ export const SOURCE_FILTER_PATH = '/settings/experimental/source-filter';
 
 function useSourceFilter() {
   const [status, setStatus] = useState<SourceFilterStatus | null>(null);
-  const [error, setError] = useState(false);
+  const [errorKind, setErrorKind] = useState<'load' | 'save' | null>(null);
   const [saving, setSaving] = useState(false);
   const statusRef = useRef<SourceFilterStatus | null>(null);
   const liveRef = useRef(true);
@@ -51,10 +52,10 @@ function useSourceFilter() {
         if (!liveRef.current || mutated.current) return;
         statusRef.current = next;
         setStatus(next);
-        setError(false);
+        setErrorKind(null);
       },
       () => {
-        if (liveRef.current && !mutated.current) setError(true);
+        if (liveRef.current && !mutated.current) setErrorKind('load');
       },
     );
     return () => { liveRef.current = false; };
@@ -75,11 +76,11 @@ function useSourceFilter() {
         if (liveRef.current) {
           statusRef.current = next;
           setStatus(next);
-          setError(false);
+          setErrorKind(null);
         }
         return next;
       } catch (cause) {
-        if (liveRef.current && !options?.suppressPageError) setError(true);
+        if (liveRef.current && !options?.suppressPageError) setErrorKind('save');
         throw cause;
       } finally {
         pendingMutations.current -= 1;
@@ -111,7 +112,7 @@ function useSourceFilter() {
     })
   ), [enqueueMutation]);
 
-  return { status, error, saving, setEnabled, setScope, setSessionIds, removeSessionId };
+  return { status, errorKind, saving, setEnabled, setScope, setSessionIds, removeSessionId };
 }
 
 export const SettingsExperimentalPage: React.FC = () => {
@@ -222,11 +223,12 @@ export const SourceFilterScriptsPanel: React.FC<{
 
 export const SettingsSourceFilterPage: React.FC = () => {
   const { t, i18n } = useTranslation();
-  const { status, error, saving, setEnabled, setScope, setSessionIds, removeSessionId } = useSourceFilter();
+  const { status, errorKind, saving, setEnabled, setScope, setSessionIds, removeSessionId } = useSourceFilter();
   const [copied, setCopied] = useState(false);
   const [openError, setOpenError] = useState<string | null>(null);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [pickerSaveError, setPickerSaveError] = useState<string | null>(null);
+  const [pickerReloadNonce, setPickerReloadNonce] = useState(0);
   const launchApp = useAppLaunch('deep-link');
   const openRequest = useRef(0);
   // Retire the previous panel's requests during commit, before its replacement can be clicked.
@@ -267,8 +269,13 @@ export const SettingsSourceFilterPage: React.FC = () => {
     try {
       await setSessionIds(sessionIds, { suppressPageError: true });
       setPickerOpen(false);
-    } catch {
-      setPickerSaveError(t('settings.experimental.loadFailed'));
+    } catch (cause) {
+      if (cause instanceof SourceFilterApiError && cause.code === 'invalid_parameter') {
+        setPickerSaveError(t('settings.experimental.sourceFilter.picker.selectionStale'));
+        setPickerReloadNonce((nonce) => nonce + 1);
+      } else {
+        setPickerSaveError(t('settings.experimental.sourceFilter.picker.saveFailed'));
+      }
     }
   };
 
@@ -319,7 +326,11 @@ export const SettingsSourceFilterPage: React.FC = () => {
             />
           )}
         </SettingsPanel>
-        {error && <p role="alert" className="text-[12px] text-destructive">{t('settings.experimental.loadFailed')}</p>}
+        {errorKind && (
+          <p role="alert" className="text-[12px] text-destructive">
+            {t(errorKind === 'save' ? 'settings.experimental.sourceFilter.saveFailed' : 'settings.experimental.loadFailed')}
+          </p>
+        )}
         {openError && <p role="alert" className="text-[12px] text-destructive">{openError}</p>}
 
         {status?.enabled && (
@@ -354,6 +365,7 @@ export const SettingsSourceFilterPage: React.FC = () => {
         initialSelected={status?.selected_sessions ?? []}
         saving={saving}
         saveError={pickerSaveError}
+        reloadNonce={pickerReloadNonce}
         onCancel={() => {
           setPickerSaveError(null);
           setPickerOpen(false);

@@ -68,7 +68,7 @@ export const RememberedSelectionNote: React.FC<{
   const text = selectedCount === eligibleCount
     ? t('settings.experimental.sourceFilter.rememberedSelected', { count: selectedCount })
     : t('settings.experimental.sourceFilter.rememberedSelectedWithActive', {
-        total: selectedCount,
+        count: selectedCount,
         active: eligibleCount,
       });
   return (

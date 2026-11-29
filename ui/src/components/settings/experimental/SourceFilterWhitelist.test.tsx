@@ -147,6 +147,47 @@ describe('Detail page scope, empty state, remembered state, and partial PUTs', (
     await screen.findByText('已记住 2 个选中的会话（其中 1 个生效），重新开启后沿用；关闭期间不影响任何会话。');
   });
 
+  it.each([
+    {
+      selected: [makeEntry({ id: 'ses_arch', title: 'Archived solo', status: 'archived', selectable: false, inactive_reason: 'archived' })],
+      expected: '1 selected session (0 active) is remembered for when you turn this back on. No sessions are affected while off.',
+    },
+    {
+      selected: [
+        makeEntry({ id: 'ses_a', title: 'Alpha' }),
+        makeEntry({ id: 'ses_arch', title: 'Archived', status: 'archived', selectable: false, inactive_reason: 'archived' }),
+      ],
+      expected: '2 selected sessions (1 active) are remembered for when you turn this back on. No sessions are affected while off.',
+    },
+  ])('uses grammatical English singular/plural for remembered inactive selections ($expected)', async ({ selected, expected }) => {
+    apiFetch.mockResolvedValueOnce(jsonResponse(makeStatus({
+      enabled: false,
+      scope: 'selected',
+      selected_sessions: selected,
+    })));
+    await renderPage('en', true);
+    await screen.findByText(expected);
+  });
+
+  it('shows distinct save-failure copy (not load-failure) when scope switch or summary × fails', async () => {
+    const first = makeEntry({ id: 'ses_1', title: 'Competitor research' });
+    apiFetch
+      .mockResolvedValueOnce(jsonResponse(makeStatus({ enabled: true, scope: 'selected', selected_sessions: [first] })))
+      .mockResolvedValueOnce(jsonResponse({ ok: false, error: 'internal_error' }, 500))
+      .mockResolvedValueOnce(jsonResponse({ ok: false, error: 'internal_error' }, 500));
+
+    await renderPage('en', true);
+    await screen.findByText('1 session selected');
+
+    fireEvent.click(screen.getByRole('radio', { name: 'All sessions' }));
+    const scopeAlert = await screen.findByRole('alert');
+    expect(scopeAlert.textContent).toBe("Couldn't save information cocoon settings. Try again.");
+
+    fireEvent.click(screen.getByRole('button', { name: 'Remove Competitor research' }));
+    await waitFor(() => expect(apiFetch).toHaveBeenCalledTimes(3));
+    expect(screen.getByRole('alert').textContent).toBe("Couldn't save information cocoon settings. Try again.");
+  });
+
   it('sends only `{ scope }` on scope switch and only `{ session_ids }` on summary × removal', async () => {
     const first = makeEntry({ id: 'ses_1', title: 'Competitor research' });
     const archived = makeEntry({
@@ -341,19 +382,24 @@ describe('Session whitelist picker dialog contract', () => {
     await screen.findByText('已选 3 个会话');
   });
 
-  it('sends no PUT on cancel and keeps dialog + draft open if Save returns 400 invalid_parameter', async () => {
+  it('sends no PUT on cancel, shows actionable stale copy + reloads candidates on 400 invalid_parameter, and shows save-failed copy on 500', async () => {
     const saved = makeEntry({ id: 'ses_1', title: 'Alpha' });
     const other = makeEntry({ id: 'ses_2', title: 'Beta' });
+    let sessionsFetchCount = 0;
+    let putCount = 0;
 
     apiFetch.mockImplementation(async (path: string, init?: RequestInit) => {
       if (path === '/api/settings/experimental/source-filter' && !init?.method) {
         return jsonResponse(makeStatus({ enabled: true, scope: 'selected', selected_sessions: [saved] }));
       }
       if (path.startsWith('/api/settings/experimental/source-filter/sessions?')) {
+        sessionsFetchCount += 1;
         return jsonResponse({ ok: true, sessions: [saved, other], next_page: null });
       }
       if (path === '/api/settings/experimental/source-filter' && init?.method === 'PUT') {
-        return jsonResponse({ ok: false, error: 'invalid_parameter' }, 400);
+        putCount += 1;
+        if (putCount === 1) return jsonResponse({ ok: false, error: 'invalid_parameter' }, 400);
+        return jsonResponse({ ok: false, error: 'internal_error' }, 500);
       }
       throw new Error(`Unexpected request: ${path}`);
     });
@@ -370,19 +416,73 @@ describe('Session whitelist picker dialog contract', () => {
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
     expect(apiFetch.mock.calls.filter(([, init]) => init?.method === 'PUT')).toHaveLength(0);
 
-    // Reopen (draft resets to saved Alpha only), check Beta, Save -> 400 keeps dialog & draft open.
+    // Reopen (draft resets to saved Alpha only), check Beta, Save -> 400 keeps dialog & draft open,
+    // displays actionable stale-selection wording, and reloads page 1 of candidates.
     fireEvent.click(screen.getByRole('button', { name: 'Choose sessions' }));
     dialog = await screen.findByRole('dialog');
     expect(within(dialog).getByTestId('source-filter-picker-count').textContent).toBe('1 selected');
     fireEvent.click(await within(dialog).findByRole('checkbox', { name: /Beta/ }));
+    const fetchesBeforeSave = sessionsFetchCount;
     fireEvent.click(within(dialog).getByRole('button', { name: 'Save' }));
-    await within(dialog).findByRole('alert');
+    const staleAlert = await within(dialog).findByRole('alert');
+    expect(staleAlert.textContent).toBe('One of the checked sessions can no longer be selected. Search again and try saving.');
     expect(within(dialog).getByTestId('source-filter-picker-count').textContent).toBe('2 selected');
+    await waitFor(() => expect(sessionsFetchCount).toBe(fetchesBeforeSave + 1));
+
+    // A non-400 failure shows generic save-failed copy (not load-failed copy).
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(within(dialog).getByRole('alert').textContent).toBe("Couldn't save. Try again."));
 
     // Cancelling after a failed dialog Save must not leave a stale error banner on the page.
     fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
     expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it.each([
+    { lng: 'zh' as const, choose: '选择会话', searchLabel: '搜索会话', heading: '暂不可选（2）', unavailableBadge: '不可用' },
+    { lng: 'en' as const, choose: 'Choose sessions', searchLabel: 'Search sessions', heading: "Can't be selected (2)", unavailableBadge: 'Unavailable' },
+  ])('groups unavailable Vibey rows and non-Vibey rows under neutral non-selectable heading ($lng)', async ({ lng, choose, searchLabel, heading, unavailableBadge }) => {
+    const unavailableVibey = makeEntry({
+      id: 'ses_unavail_vibey',
+      title: 'Q4 disabled agent',
+      backend: 'vibey',
+      agent_name: 'vibey',
+      status: 'active',
+      selectable: false,
+      inactive_reason: 'unavailable',
+    });
+    const claudeRow = makeEntry({
+      id: 'ses_cc_2',
+      title: 'Q4 claude notes',
+      backend: 'claude',
+      agent_name: 'claude',
+      status: 'active',
+      selectable: false,
+      inactive_reason: 'unsupported_backend',
+    });
+
+    apiFetch.mockImplementation(async (path: string, init?: RequestInit) => {
+      if (path === '/api/settings/experimental/source-filter' && !init?.method) {
+        return jsonResponse(makeStatus({ enabled: true, scope: 'selected' }));
+      }
+      if (path.startsWith('/api/settings/experimental/source-filter/sessions?')) {
+        const q = new URL(path, 'http://fixture').searchParams.get('q') ?? '';
+        return jsonResponse({ ok: true, sessions: q === 'Q4' ? [unavailableVibey, claudeRow] : [], next_page: null });
+      }
+      throw new Error(`Unexpected request: ${path}`);
+    });
+
+    await renderPage(lng, true);
+    fireEvent.click(await screen.findByRole('button', { name: choose }));
+    const dialog = await screen.findByRole('dialog');
+    fireEvent.change(within(dialog).getByRole('searchbox', { name: searchLabel }), { target: { value: 'Q4' } });
+
+    await within(dialog).findByText(heading);
+    const vibeyDisabled = await within(dialog).findByRole('checkbox', { name: /Q4 disabled agent/ });
+    expect((vibeyDisabled as HTMLButtonElement).disabled).toBe(true);
+    expect(vibeyDisabled.textContent).toContain(unavailableBadge);
+    expect(within(dialog).queryByText(/非 Vibey 后端|non-Vibey/i)).toBeNull();
   });
 
   it('ignores stale out-of-order search responses when a newer query resolves first', async () => {
