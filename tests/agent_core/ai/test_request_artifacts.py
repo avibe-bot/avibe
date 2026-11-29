@@ -217,6 +217,58 @@ async def test_a_successful_request_and_a_paused_sub_request_are_not_kept(store)
     assert (store.path(meta["id"]) / REQUEST_FILE).read_bytes() == sent[1].content
 
 
+async def test_a_refusal_response_keeps_its_request_and_response_artifacts_under_failed_retention(store):
+    """A model refusal ends as HTTP 200 SSE ``Done(stop_reason='refusal')``; keep its request/response artifact
+    under the same retention as a provider error while non-refusal ``Done`` responses are still deleted."""
+
+    refusal_events = [
+        {"type": "message_start", "message": {"usage": {"input_tokens": 12}}},
+        {
+            "type": "message_delta",
+            "delta": {
+                "stop_reason": "refusal",
+                "stop_details": {
+                    "category": "reasoning_extraction",
+                    "explanation": "Blocked by classifier.",
+                },
+            },
+            "usage": {"output_tokens": 0},
+        },
+        {"type": "message_stop"},
+    ]
+    refusal_body = "".join(f"data: {json.dumps(event)}\n\n" for event in refusal_events)
+
+    sent, events = await _run(
+        _anthropic_hub_request(),
+        lambda _: httpx.Response(200, headers=_served(), text=refusal_body),
+        store,
+        gateway=True,
+    )
+
+    assert isinstance(events[-1], Done) and events[-1].message.stop_reason == "refusal"
+    (meta,) = _kept(store)
+    assert meta["state"] == "failed"
+    assert meta["outcome"] == {
+        "kind": "refusal",
+        "error_kind": "refusal",
+        "http_status": 200,
+        "exception_type": None,
+    }
+    assert (store.path(meta["id"]) / REQUEST_FILE).read_bytes() == sent[0].content
+    kept_response = (store.path(meta["id"]) / RESPONSE_FILE).read_bytes()
+    assert b"reasoning_extraction" in kept_response
+
+    # Ordinary non-refusal Done responses are still deleted as before.
+    ok_body = _response(_text("answered"), stop_reason="end_turn", input_tokens=10, output_tokens=2)
+    await _run(
+        _anthropic_hub_request(),
+        lambda _: httpx.Response(200, headers=_served(), text=ok_body),
+        store,
+        gateway=True,
+    )
+    assert [entry["id"] for entry in _kept(store)] == [meta["id"]]
+
+
 async def test_a_cancelled_request_is_kept_as_cancelled(store):
     cancel = CancelToken()
 

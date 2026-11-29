@@ -1724,7 +1724,6 @@
   "vibeyAgent": {
     "error": {
       "refusal": "The model provider blocked this request. Send the message again, or rephrase it.",
-      "refusalWithCategory": "The model provider blocked this request ({category}). Send the message again, or rephrase it.",
       "safety": "The model stopped this reply for safety reasons.",
       "emptyResponse": "The model returned an empty reply. Try again or rephrase the request.",
       "interrupted": "{backend}'s run was interrupted before it finished.",
@@ -1749,11 +1748,6 @@
       "modelHubRoute": "Model Hub could not route this step of {backend} to a model. Try again; if it happens again, the service log names the cause.",
       "historyUnreadable": "This session's history can't be loaded, so {backend} can't continue it. Start a new session with /new.",
       "generic": "{backend}'s run failed."
-    },
-    "refusalCategory": {
-      "cyber": "cybersecurity",
-      "bio": "biosecurity",
-      "reasoning_extraction": "reasoning extraction"
     }
   },
   "desktopMini": {

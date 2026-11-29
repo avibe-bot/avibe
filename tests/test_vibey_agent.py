@@ -7054,37 +7054,8 @@ async def test_a_turns_failed_model_request_is_kept_with_its_session_and_turn(en
 
 
 @pytest.mark.parametrize("language", ["en", "zh"])
-def test_refusal_copy_includes_readable_category_and_hides_explanation_urls(language) -> None:
-    from modules.agents.vibey.errors import error_text
-
-    reasoning = error_text(
-        "refusal",
-        language,
-        detail=(
-            "category: reasoning_extraction; explanation: This request was blocked as it seems to violate "
-            "Anthropic's Terms of Service. To learn more, visit https://www.anthropic.com/legal/commercial-terms."
-        ),
-    )
-    cyber = error_text("refusal", language, detail="category: cyber; explanation: blocked")
-    custom = error_text("refusal", language, detail="category: custom_policy_rule; explanation: blocked")
-    plain = error_text("refusal", language, detail=None)
-
-    assert "reasoning_extraction" not in reasoning
-    assert "https://" not in reasoning
-    assert "Terms of Service" not in reasoning
-    assert "custom policy rule" in custom and "custom_policy_rule" not in custom
-    assert "()" not in plain and "（）" not in plain
-    if language == "zh":
-        assert "推理提取限制" in reasoning and "重新发送" in reasoning
-        assert "网络安全" in cyber
-    else:
-        assert "reasoning extraction" in reasoning and "rephrase" in reasoning
-        assert "cybersecurity" in cyber
-
-
-@pytest.mark.parametrize("language", ["en", "zh"])
-async def test_refusal_retry_succeeds_silently_and_second_refusal_shows_readable_category_once(
-    engine, session, tmp_path, published, language
+async def test_refusal_retry_succeeds_silently_and_second_refusal_shows_plain_copy_once(
+    engine, session, tmp_path, published, caplog, language
 ) -> None:
     from modules.agents.vibey.errors import error_text
 
@@ -7094,7 +7065,7 @@ async def test_refusal_retry_succeeds_silently_and_second_refusal_shows_readable
     )
     refusal = AssistantMessage((), ORIGIN, "refusal", error_message=detail)
     # Turn 1: refused once, answered on retry -> user sees only the normal reply, zero errors.
-    # Turn 2: refused twice -> user sees one plain message with readable category, terminal_error populated.
+    # Turn 2: refused twice -> user sees one plain message (no category/URL leaked), log keeps detail.
     harness = _Harness(
         engine,
         tmp_path,
@@ -7103,14 +7074,18 @@ async def test_refusal_retry_succeeds_silently_and_second_refusal_shows_readable
         language=language,
     )
 
-    await harness.agent.handle_message(harness.request("first"))
-    await harness.agent.handle_message(harness.request("second"))
+    with caplog.at_level(logging.WARNING):
+        await harness.agent.handle_message(harness.request("first"))
+        await harness.agent.handle_message(harness.request("second"))
 
-    expected_refusal = error_text("refusal", language, detail=detail)
+    expected_refusal = error_text("refusal", language)
+    assert "reasoning_extraction" not in expected_refusal
+    assert "https://" not in expected_refusal
     assert harness.controller.im_client.sent == ["all good", expected_refusal]
     assert [t["is_error"] for t in harness.controller.terminals] == [False, True]
     assert harness.controller.terminal_errors == [None, expected_refusal]
     assert [row["content_text"] for row in harness.rows("error")] == [expected_refusal]
+    assert any("reasoning_extraction" in record.getMessage() for record in caplog.records)
 
 
 async def test_mid_tool_call_refusal_retries_once_and_uses_localized_copy_on_second_refusal(
@@ -7131,7 +7106,7 @@ async def test_mid_tool_call_refusal_retries_once_and_uses_localized_copy_on_sec
 
     await harness.agent.handle_message(harness.request("check file"))
 
-    expected = error_text("refusal", "zh", detail=detail)
+    expected = error_text("refusal", "zh")
     assert harness.controller.im_client.sent[-1] == f"❌ {expected}"
     assert harness.controller.terminals[-1]["is_error"] is True
     assert harness.controller.terminal_errors[-1] == expected

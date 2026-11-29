@@ -14820,7 +14820,7 @@ def test_visible_error_result_on_workbench_suppresses_duplicate_harness_notice(
             agent_backend="vibey",
         )
         assert requests.claim(run.id) is not None
-        refusal_copy = "模型服务商拦截了这次请求（推理提取限制）。请重新发送消息，或换一种说法。"
+        refusal_copy = "模型服务商拦截了这次请求。请重新发送消息，或换一种说法。"
         context = MessageContext(
             user_id="scheduled",
             channel_id="sesVisible",
@@ -14885,7 +14885,7 @@ def test_suppressed_background_error_result_keeps_fallback_notice_with_readable_
             agent_backend="vibey",
         )
         assert requests.claim(run.id) is not None
-        refusal_copy = "The model provider blocked this request (reasoning extraction). Send the message again, or rephrase it."
+        refusal_copy = "The model provider blocked this request. Send the message again, or rephrase it."
         context = MessageContext(
             user_id="scheduled",
             channel_id="sesHidden",
