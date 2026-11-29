@@ -242,7 +242,13 @@ final class SystemScheduleTests: XCTestCase {
         let coordinator = SystemScheduleCoordinator(platform: platform, store: store, now: { clock })
         let context = claimedContext(owner: owner)
         await scheduled(coordinator, context: context)
-        io.onRead = { clock = self.now.addingTimeInterval(2) }
+        // The cancel's own commit barrier reads first; the cutoff passes
+        // during admission's re-read, inside its checks.
+        var reads = 0
+        io.onRead = {
+            reads += 1
+            if reads == 2 { clock = self.now.addingTimeInterval(2) }
+        }
         var admitted = 0
         let receipt = await coordinator.cancel(makeCancelRequest(), context: context,
             deadline: now.addingTimeInterval(1), onAdmitted: { admitted += 1 }, stillCurrent: { true })
@@ -251,6 +257,7 @@ final class SystemScheduleTests: XCTestCase {
         XCTAssertEqual(platform.cancelWriteCalls, 0)
         XCTAssertEqual(store.record(operationID: "operation-1", instanceID: "instance-1", owner: owner)?.lifecycle,
                        .managedScheduled)
+        XCTAssertGreaterThanOrEqual(reads, 2, "the admission re-read the ledger")
     }
 
     /// An admission write that failed after its rename is written back at
