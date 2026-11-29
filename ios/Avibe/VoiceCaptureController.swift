@@ -1370,6 +1370,12 @@ final class VoiceCaptureController {
         guard sending != take.id else { return }
         sending = take.id
         let deliverGeneration = generation
+        // On disk before its first send: if the App ends while it is on its
+        // way, the next run finds it (what was said is never lost). Every
+        // end of a take (`end`, `forget`) removes it again. Never in the
+        // place of a take already kept: with the outbox full it stays in
+        // memory, as before, until it is kept for real.
+        persist(&take, evicting: false)
         state = .sending(take)
         await take.activity?.update(content(for: take, phase: .sending))
         let result = await send(&take, byUser: true)
@@ -1517,8 +1523,9 @@ final class VoiceCaptureController {
     /// Writes a kept take to the outbox (the first time: its audio moves
     /// there from Caches), so it outlives this run of the App. A take the
     /// outbox cannot take stays in memory, for this run only.
-    private func persist(_ take: inout Take) {
+    private func persist(_ take: inout Take, evicting: Bool = true) {
         guard let outbox = environment.outbox else { return }
+        if !evicting, take.entry == nil, outbox.entries().count >= VoiceCaptureOutbox.maximumEntries { return }
         if var entry = take.entry {
             entry.text = take.text
             entry.retries = take.retries

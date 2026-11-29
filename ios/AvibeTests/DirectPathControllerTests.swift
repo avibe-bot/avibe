@@ -1029,6 +1029,30 @@ final class DirectPathControllerTests: XCTestCase {
     /// its loads then go by WebKit's own path (no route, an open gate). A
     /// host the listener has carried for keeps its route, unless asked with
     /// `force` (the second 重试).
+    /// A native request (the device channel, #4510) takes the route the
+    /// page's store has for its host: the listener with the host's
+    /// fail-over policy, the ordinary path for a host with no route, and
+    /// none at all while a host that needs the listener cannot have it.
+    @MainActor
+    func testANativeRequestTakesThePagesRouteForItsHost() async throws {
+        let baseline = try listeningSockets()
+        let harness = try Harness(timing: DirectPathTiming(listenerWaitSeconds: 30, rebindSeconds: 10), test: self)
+        let controller = harness.controller
+        let url = try XCTUnwrap(URL(string: "https://\(one)"))
+        let unrouted = try XCTUnwrap(URL(string: "https://unrouted.example"))
+        try await harness.signIn()
+        try await harness.select("instance-1")
+        let port = try harness.listenerPort(since: baseline)
+        let route = try XCTUnwrap(harness.currentRoutes.first)
+        XCTAssertEqual(
+            controller.nativeRoute(forInstanceURL: url),
+            .listener(port: port.rawValue, allowsFailover: route.allowFailover)
+        )
+        XCTAssertEqual(controller.nativeRoute(forInstanceURL: unrouted), .normal)
+        controller.setDirectOnly(true, forInstanceURL: unrouted)
+        XCTAssertEqual(controller.nativeRoute(forInstanceURL: unrouted), .unavailable)
+    }
+
     @MainActor
     func testAHostTheListenerCannotCarryLeavesTheRouteOnce() async throws {
         let baseline = try listeningSockets()

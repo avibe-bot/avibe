@@ -1299,6 +1299,20 @@ final class DirectPathController {
         return gate
     }
 
+    /// The route a native foreground request to `url`'s host takes now (the
+    /// device channel, #4510): the one the page's store has for that host,
+    /// so the request meets the path and the failover policy the page's
+    /// requests meet. Read only, like `loadGate`.
+    func nativeRoute(forInstanceURL url: URL) -> DeviceChannelRoute {
+        guard let authority = DirectAuthority(instanceURL: url) else { return .normal }
+        guard loadGate(forInstanceURL: url) == .open else { return .unavailable }
+        let store = websiteDataStore.identifier
+        guard routeOwner.routes(authority.host, store: store), let port = listenerPort else {
+            return .normal
+        }
+        return .listener(port: port, allowsFailover: routeOwner.allowsFailover(authority.host, store: store))
+    }
+
     /// The gate of a host routed to `listener`, from its lifecycle and from
     /// what is known of the port. Read each time: a failure decides the
     /// gate as soon as the lifecycle records it, before this controller has

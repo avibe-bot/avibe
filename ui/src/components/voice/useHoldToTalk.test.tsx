@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { NATIVE_HOLD_GONE } from '../../lib/nativeVoiceCapture';
 import { noteAppVoice } from '../../lib/appVoice';
 import { NATIVE_HOLD_GRACE_MS } from '../../lib/nativeVoiceHold';
+import { VoiceCaptureTrace } from '../../lib/voiceCaptureTrace';
 import { answerVoiceConsent, closeVoiceConsent, noteVoiceStatus, voiceConsentAsking } from '../../lib/voiceConsent';
 import { VoiceTranscriptionError } from '../../lib/voiceTranscription';
 import { MobileBotCenter } from '../MobileChrome';
@@ -25,6 +26,8 @@ type Fake = {
     nativeCapture?: boolean | { adopt: string };
     pressedAt?: number;
     holdMiss?: string;
+    holdStart?: { ms: number; source: 'status' | 'default' };
+    stream?: Promise<MediaStream>;
   };
   done: Promise<string>;
   resolve: (text: string) => void;
@@ -872,9 +875,104 @@ describe('useHoldToTalk', () => {
       native.permission.mockResolvedValue('granted');
       openStream();
       const el = await mount();
+      new VoiceCaptureTrace('hold').finish('cancelled');
+      telemetry.emit.mockClear();
+
+      // Plain tap in the iOS App: counted natively by the App, not in page holdTaps.
+      down(el);
+      await elapse(90);
+      up(el);
+      await flush();
+
       await holdFor(el);
       expect(opened()).toBe(0);
       expect(pipeline.takes[0].input.stream).toBeUndefined();
+      expect(pipeline.takes[0].input.holdStart).toBeUndefined();
+
+      const flushed = new VoiceCaptureTrace('hold').toEvent('sent');
+      expect(flushed).not.toHaveProperty('holdTaps');
+      expect(flushed).not.toHaveProperty('holdStartThresholdMs');
+    });
+
+    it.each([
+      ['browser', false],
+      ['Desktop App', true],
+    ] as const)('records applied threshold and plain-click aggregates on %s without per-click telemetry', async (_label, desktop) => {
+      const key = 'avibe.voice.desktopMicOpened';
+      if (desktop) {
+        Object.defineProperty(window, '__AVIBE_DESKTOP_SHELL__', { configurable: true, value: true });
+        window.localStorage.setItem(key, '1');
+      }
+      try {
+        openStream();
+        noteAppVoice({ app_hold_start_ms: 100 });
+        const el = await mouse();
+        // Start from an empty click batch.
+        new VoiceCaptureTrace('hold').finish('cancelled');
+        telemetry.emit.mockClear();
+
+        // Three plain mouse clicks (40 ms, 90 ms, 110 ms) + one moved-off press (ignored).
+        down(el, 500, 'mouse');
+        await elapse(40);
+        up(el);
+        await flush();
+
+        down(el, 500, 'mouse');
+        await elapse(90);
+        up(el);
+        await flush();
+
+        down(el, 500, 'mouse');
+        await elapse(110);
+        await flush();
+        up(el);
+        await flush();
+
+        // A press that moved past slop is not a lifted click.
+        down(el, 500, 'mouse');
+        await elapse(60);
+        move(el, 470);
+        await flush();
+
+        // No per-click telemetry emitted.
+        expect(telemetry.emit).not.toHaveBeenCalled();
+
+        // Next hold receives the applied threshold & source on its dictation input.
+        down(el, 500, 'mouse');
+        await elapse(350);
+        await flush();
+        expect(pipeline.takes.at(-1)!.input.holdStart).toEqual({ ms: 100, source: 'status' });
+        fireEvent.keyDown(window, { key: 'Escape' });
+        await flush();
+
+        // Flushing the trace carries the aggregate click stats and applied threshold.
+        const flushed = new VoiceCaptureTrace('hold');
+        flushed.holdStart(100, 'status');
+        flushed.finish('sent');
+        const event = telemetry.emit.mock.calls.map(([e]) => e).find((e) => e.event === 'capture_trace');
+        expect(event).toMatchObject({
+          holdStartThresholdMs: 100,
+          holdStartSource: 'status',
+          holdTaps: 3,
+          holdTapsOpen: 1,
+          holdTapsW50: 2,
+          holdTapsW80: 2,
+          holdTapsW100: 1,
+          holdTapsW120: 0,
+          holdTapsMedianMs: 90,
+        });
+
+        // When status sets no override, source is `default` at 50 ms.
+        noteAppVoice({ app_hold_start_ms: null });
+        down(el, 500, 'mouse');
+        await elapse(350);
+        await flush();
+        expect(pipeline.takes.at(-1)!.input.holdStart).toEqual({ ms: 50, source: 'default' });
+        fireEvent.keyDown(window, { key: 'Escape' });
+        await flush();
+      } finally {
+        window.localStorage.removeItem(key);
+      }
     });
   });
 
