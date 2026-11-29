@@ -1151,7 +1151,8 @@ final class NativeHoldCaptureTests: XCTestCase {
         XCTAssertEqual(refit.channelCount, 1)
         // Rates that already agree: the output side as it is.
         let output = try format(48_000, 1)
-        XCTAssertTrue(AudioTapInstall.tapFormat(hardware: format(48_000, 2), output: output) === output)
+        let hardware = try format(48_000, 2)
+        XCTAssertTrue(AudioTapInstall.tapFormat(hardware: hardware, output: output) === output)
     }
 
     /// A take whose input started again goes on, and its timings name the
