@@ -466,6 +466,124 @@ final class DirectPathControllerTests: XCTestCase {
         XCTAssertEqual(harness.probationStore.levels, stored)
     }
 
+    // MARK: No fail-over in the background
+
+    /// At the background an automatic host's route loses fail-over before
+    /// anything is cut, and the App waits there for the route to reach
+    /// WebKit: a GET in flight on a connection the cut ends is sent again
+    /// by WebKit itself, and with fail-over it would go on a connection of
+    /// WebKit's own, which the returned page then rides. The return puts
+    /// fail-over back at once.
+    @MainActor
+    func testTheBackgroundTakesFailoverOffTheRouteBeforeItCutsAndTheReturnPutsItBack() async throws {
+        let listening = try listeningSockets()
+        let harness = try Harness(
+            timing: DirectPathTiming(listenerWaitSeconds: 30, rebindSeconds: 10, backgroundRouteSettleSeconds: 0.3),
+            test: self
+        )
+        try await harness.signIn()
+        try await harness.select("instance-1")
+        let target = try XCTUnwrap(harness.transport.selections.last)
+        let port = try harness.listenerPort(since: listening)
+        harness.transport.report(.usable(generation: "g1"), for: target)
+        let relayed = LoopbackClient(port: port)
+        defer { relayed.close() }
+        let stream = try await establishDirect(relayed, harness: harness)
+        XCTAssertEqual(harness.currentRoutes.map(\.allowFailover), [true])
+        let writes = try ProxyConfigurationWrites.count()
+
+        let clock = ContinuousClock()
+        let left = clock.now
+        harness.enterBackground()
+        // In the background's own turn: the route is written, the wait has
+        // passed, and the connection has not been cut yet.
+        XCTAssertEqual(harness.currentRoutes.map(\.allowFailover), [false])
+        XCTAssertEqual(harness.currentRoutes.first?.matchDomains, [one])
+        XCTAssertGreaterThanOrEqual(left.duration(to: clock.now), .milliseconds(300))
+        XCTAssertFalse(stream.isCancelled)
+        XCTAssertEqual(try ProxyConfigurationWrites.count(), writes + 1)
+        try await eventually { stream.isCancelled }
+        // Nothing gives it back while the App is away.
+        XCTAssertEqual(harness.currentRoutes.map(\.allowFailover), [false])
+
+        harness.enterForeground()
+        XCTAssertEqual(harness.currentRoutes.map(\.allowFailover), [true])
+        XCTAssertEqual(try ProxyConfigurationWrites.count(), writes + 2)
+        try await eventually { harness.controller.listenerState == .ready }
+        XCTAssertEqual(harness.currentRoutes.map(\.allowFailover), [true])
+    }
+
+    /// A request the App itself makes in the background needs fail-over
+    /// (its port is closed there): it says so first, the route gets
+    /// fail-over back in that turn, once, and keeps it for that stay. The
+    /// next stay in the background starts without it again. An Action
+    /// Button take's load says so too, and an automatic host is not thereby
+    /// one whose choice waits for the next launch.
+    @MainActor
+    func testAnAppRequestInTheBackgroundGetsFailoverBackForThatStay() async throws {
+        let harness = try Harness(
+            timing: DirectPathTiming(listenerWaitSeconds: 30, rebindSeconds: 10, backgroundRouteSettleSeconds: 0),
+            test: self
+        )
+        let controller = harness.controller
+        let url = try XCTUnwrap(URL(string: "https://\(one)"))
+        try await harness.signIn()
+        try await harness.select("instance-1")
+        XCTAssertEqual(harness.currentRoutes.map(\.allowFailover), [true])
+
+        // In the foreground it changes nothing.
+        let writes = try ProxyConfigurationWrites.count()
+        controller.noteAppRequest()
+        XCTAssertEqual(try ProxyConfigurationWrites.count(), writes)
+
+        harness.enterBackground()
+        XCTAssertEqual(harness.currentRoutes.map(\.allowFailover), [false])
+        controller.noteAppRequest()
+        XCTAssertEqual(harness.currentRoutes.map(\.allowFailover), [true])
+        XCTAssertEqual(try ProxyConfigurationWrites.count(), writes + 2)
+        controller.noteAppRequest()
+        XCTAssertEqual(try ProxyConfigurationWrites.count(), writes + 2)
+
+        // The return finds it there already; the next stay takes it again.
+        harness.enterForeground()
+        try await eventually { controller.listenerState == .ready }
+        XCTAssertEqual(harness.currentRoutes.map(\.allowFailover), [true])
+        XCTAssertEqual(try ProxyConfigurationWrites.count(), writes + 2)
+        harness.enterBackground()
+        XCTAssertEqual(harness.currentRoutes.map(\.allowFailover), [false])
+
+        // A take's load is the App's own request.
+        controller.noteVoiceLoad(forInstanceURL: url)
+        XCTAssertEqual(harness.currentRoutes.map(\.allowFailover), [true])
+        XCTAssertFalse(controller.directOnlyNeedsRelaunch(forInstanceURL: url))
+    }
+
+    /// 「仅直连和中继」 is as it was: its route has no fail-over in front
+    /// or in the background, and the App's own request does not open it
+    /// (only a voice take does, by its own rule).
+    @MainActor
+    func testAStrictRouteIsUnchangedByTheBackgroundRule() async throws {
+        let harness = try Harness(
+            timing: DirectPathTiming(listenerWaitSeconds: 30, rebindSeconds: 10, backgroundRouteSettleSeconds: 0),
+            test: self
+        )
+        let controller = harness.controller
+        let url = try XCTUnwrap(URL(string: "https://\(one)"))
+        try await harness.signIn()
+        controller.setDirectOnly(true, forInstanceURL: url)
+        try await harness.select("instance-1")
+        XCTAssertEqual(harness.currentRoutes.map(\.allowFailover), [false])
+        let writes = try ProxyConfigurationWrites.count()
+
+        harness.enterBackground()
+        controller.noteAppRequest()
+        XCTAssertEqual(harness.currentRoutes.map(\.allowFailover), [false])
+        harness.enterForeground()
+        try await eventually { controller.listenerState == .ready }
+        XCTAssertEqual(harness.currentRoutes.map(\.allowFailover), [false])
+        XCTAssertEqual(try ProxyConfigurationWrites.count(), writes)
+    }
+
     // MARK: The preference
 
     @MainActor
@@ -1725,9 +1843,13 @@ final class DirectPathControllerTests: XCTestCase {
             reuseAddress: true
         )
         defer { squatter.close() }
-        let routeWrites = try ProxyConfigurationWrites.count()
         let announced = harness.availabilityChanges
+        XCTAssertEqual(harness.currentRoutes.map(\.allowFailover), [false])
         harness.enterForeground()
+        // Fail-over is back at the return, whatever becomes of the port:
+        // one write, and none after it.
+        XCTAssertEqual(harness.currentRoutes.map(\.allowFailover), [true])
+        let routeWrites = try ProxyConfigurationWrites.count()
         // The return's first attempt: recovering, with no failure yet, and
         // held like any return.
         let returned = try XCTUnwrap(harness.controller.listenerRecovery)

@@ -1050,6 +1050,39 @@ final class VoiceCaptureTests: XCTestCase {
         XCTAssertTrue(client.failures.last?.contains("POST /api/sessions/ses_main/messages closed") == true, "\(client.failures)")
     }
 
+    /// Each request of the App's own client tells the direct path first,
+    /// with its store, before its gate is asked or anything is loaded: in
+    /// the background the store's routes have no fail-over until it does
+    /// (`DirectAppRequests`).
+    func testEachRequestTellsTheDirectPathBeforeAnythingElse() async throws {
+        let store = UUID()
+        let target = VoiceCaptureTarget(
+            accountID: "a", instanceID: "i",
+            origin: try XCTUnwrap(WebOrigin.parseConfigured("https://instance-one.example")),
+            storeIdentifier: store
+        )
+        var order: [String] = []
+        let previous = DirectAppRequests.willSend
+        DirectAppRequests.willSend = { order.append("told \($0 == store)") }
+        defer { DirectAppRequests.willSend = previous }
+        // A gate at fault ends the request before any document is made.
+        let client = VoiceCaptureInstanceClient(
+            target: target, gate: { order.append("gate"); return .fault }, isActive: { true }, sleep: { _ in }
+        )
+        defer { client.close() }
+        for _ in 0..<2 {
+            do {
+                _ = try await client.request("GET", "/api/x")
+                XCTFail("the gate was at fault")
+            } catch {
+                XCTAssertEqual(error as? Failure, .directFault)
+            }
+        }
+        XCTAssertEqual(order.first, "told true")
+        XCTAssertEqual(order.filter { $0 == "told true" }.count, 2)
+        XCTAssertEqual(order.firstIndex(of: "gate"), 1)
+    }
+
     /// Avibe already in front at the press: a start that fails there is
     /// said in an alert, told by the failure being new since before the
     /// press's first start.

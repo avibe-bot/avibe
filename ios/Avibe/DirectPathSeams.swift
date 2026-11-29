@@ -413,3 +413,16 @@ typealias DirectInstanceLoadNote = @MainActor () -> Void
 enum VoiceCaptureInstanceLoads {
     static var note: ((WebOrigin, UUID) -> Void)?
 }
+
+/// A request the App itself makes through a WebView of an account store (a
+/// voice take, the Lock Screen card's registration, the account's requests
+/// to the control plane) tells the direct path first, with that store. In
+/// the background the store's routes have no fail-over
+/// (`DirectPathController.noteAppRequest`), and with the App's port closed
+/// such a request arrives only by WebKit's own path. Set by the App's
+/// model; `nil` without a path controller. Called synchronously, before the
+/// request leaves.
+@MainActor
+enum DirectAppRequests {
+    static var willSend: ((UUID?) -> Void)?
+}

@@ -485,6 +485,11 @@ final class MobileAuthTransport: NSObject, MobileAuthTransporting {
         arguments: [String: Any]
     ) async throws -> [String: Any] {
         do {
+            // The App's own request, on the account's store: in the
+            // background its routes have no fail-over until it says so
+            // (`DirectAppRequests`; avibe.bot is sent to an instance's route
+            // when it is that instance's parent domain).
+            DirectAppRequests.willSend?(webView?.configuration.websiteDataStore.identifier)
             try await ensureReady()
             guard
                 let webView,

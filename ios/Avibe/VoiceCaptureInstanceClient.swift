@@ -478,6 +478,9 @@ final class VoiceCaptureInstanceClient: NSObject, WKNavigationDelegate {
             gaveUp(label, "closed")
             throw Failure.closed
         }
+        // The App's own request: in the background the store's routes have
+        // no fail-over until it says so (`DirectAppRequests`).
+        DirectAppRequests.willSend?(target.storeIdentifier)
         try await ensureReady(for: label)
         guard !closed else {
             gaveUp(label, "closed")
