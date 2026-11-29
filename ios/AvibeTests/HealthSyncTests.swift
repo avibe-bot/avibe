@@ -987,6 +987,39 @@ final class HealthSyncTests: XCTestCase {
 
     private func isRecent(_ body: [String: Any]) -> Bool { body["stream"] as? String == "recent" }
 
+    // Observable contract: a HealthKit delivery a minute or more after the
+    // wake began is a new wake for the history retry count, so a process iOS
+    // keeps alive between deliveries still retries and reaches the limit;
+    // callbacks within the same minute stay one wake.
+    @MainActor
+    func testLaterHealthKitDeliveriesAreNewHistoryWakes() async throws {
+        var clock = Date()
+        let fixture = try coordinatorFixture(savedIdentity: true, history: true, now: { clock })
+        fixture.coordinator.protectedDataAvailable = { true }
+        fixture.client.historyOffer = ["version": 1, "from": "2026-11-11", "complete": false, "accepted_seq": 0]
+        fixture.reader.oldest = try localDay("2026-11-01")
+        fixture.reader.historyFailures = ["sleep": "internal"]
+        await fixture.coordinator.resume(foreground: false)
+        try await eventually { fixture.reader.slices.count == 1 }
+        let observer = try XCTUnwrap(fixture.reader.observer)
+        func deliver() async throws {
+            let before = fixture.uploader.uploads.count
+            await observer()
+            try await eventually { fixture.uploader.uploads.count > before }
+            await fixture.uploader.acknowledge(fixture.uploader.uploads.last!)
+        }
+        try await deliver()
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(fixture.reader.slices.count, 1, "the same minute is the same wake")
+        clock.addTimeInterval(61)
+        try await deliver()
+        try await eventually { fixture.reader.slices.count == 2 }
+        clock.addTimeInterval(61)
+        try await deliver()
+        try await eventually { fixture.uploader.uploads.contains { fixture.uploader.payload($0)["stream"] as? String == "history" } }
+        XCTAssertEqual(fixture.reader.slices.count, 3)
+    }
+
     // Observable contract: a type whose oldest-sample discovery fails is
     // retried in later wakes like a failing read, and after three unlocked
     // wakes the walk goes on and sends that metric as a failure, instead of
@@ -3285,10 +3318,10 @@ final class HealthSyncTests: XCTestCase {
     @MainActor
     private func coordinatorFixture(
         directory: URL? = nil, savedIdentity: Bool = false, connectionTimeout: Duration = .seconds(90),
-        history: Bool = false
+        history: Bool = false, now: @escaping () -> Date = Date.init
     ) throws -> HealthCoordinatorFixture {
         let fixture = HealthCoordinatorFixture(directory: try directory ?? temporaryDirectory(), savedIdentity: savedIdentity,
-                                              connectionTimeout: connectionTimeout, history: history)
+                                              connectionTimeout: connectionTimeout, history: history, now: now)
         addTeardownBlock { @MainActor in
             fixture.reader.releaseAuthorization()
             fixture.reader.releaseDisable()

@@ -115,8 +115,16 @@ final class HealthSyncCoordinator: ObservableObject {
     let historyEnabled: Bool
     /// One history slice is read at a time, only while unlocked and idle.
     private var historyTask: Task<Void, Never>?
-    /// A new wake for counting history read failures: each resume.
+    /// A new wake for counting history read failures: each resume, and a
+    /// HealthKit delivery a minute or more after the wake began (the
+    /// registration burst and one delivery's callbacks stay one wake).
     private var wakeID = UUID().uuidString
+    private var wakeStartedAt = Date.distantPast
+    private func beginWake(ifOlderThan age: TimeInterval = 0) {
+        guard now().timeIntervalSince(wakeStartedAt) >= age else { return }
+        wakeID = UUID().uuidString
+        wakeStartedAt = now()
+    }
     /// The connect's recent upload while the foreground send owns it.
     private var foregroundUpload: String?
     /// The wake that last asked for a recent upload to seed the frontier.
@@ -636,7 +644,7 @@ final class HealthSyncCoordinator: ObservableObject {
         }
         restoring = true
         markManifestDue()
-        wakeID = UUID().uuidString
+        beginWake()
         let token = epoch
         defer {
             restoring = false
@@ -790,6 +798,7 @@ final class HealthSyncCoordinator: ObservableObject {
         reader.configure(metrics: confirmedMetrics)
         let enabled = await reader.startObserving { [weak self] in
             guard let self, self.epoch == token, self.identity != nil else { return }
+            self.beginWake(ifOlderThan: 60)
             do {
                 // Return after durable enqueue, leaving transfers to URLSession.
                 _ = try await self.synchronize(waitForUpload: false)
