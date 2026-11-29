@@ -105,15 +105,10 @@ jobs:
           fi
 
       - name: Require tag tooling that implements the admitted policy
-        if: steps.resolve.outputs.enabled == 'true'
+        if: steps.resolve.outputs.enabled == 'true' && needs.release-backstop.outputs.inner_signing == 'true'
         env:
-          REQUIRED: ${{ needs.release-backstop.outputs.inner_signing }}
           SUPPORTED: ${{ steps.resolve.outputs.inner_signing }}
-        run: |
-          case "$REQUIRED:$SUPPORTED" in
-            true:true|false:false|false:) ;;
-            *) echo 'Release source does not support the workflow signing policy' >&2; exit 1 ;;
-          esac
+        run: test "$SUPPORTED" = true
 
   desktop-packages:
     needs: [release-backstop, resolve-desktop-release]

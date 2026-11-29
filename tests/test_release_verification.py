@@ -717,7 +717,7 @@ def test_certum_job_condition_covers_rc_and_stable_only(tag, event, ref, expecte
 
 
 @pytest.mark.parametrize(("tag", "supported", "expected"), [
-    ("gh-v3.2.10rc1", "", True), ("v3.2.10", "false", True), ("v3.2.10", "true", False),
+    ("gh-v3.2.10rc2", "", None), ("gh-v3.2.10rc3", "false", None), ("v3.2.10", "true", None),
     ("gh-v3.2.11rc1", "", False), ("v3.2.11", "false", False), ("v3.2.11", "true", True),
 ])
 def test_workflow_revision_admits_tag_capability_not_tag_selected_policy(tmp_path, tag, supported, expected):
@@ -731,9 +731,13 @@ def test_workflow_revision_admits_tag_capability_not_tag_selected_policy(tmp_pat
                    env={**os.environ, "RELEASE_TAG": tag, "GITHUB_OUTPUT": str(output)})
     required = output.read_text().strip().removeprefix("inner_signing=")
     admit = _step(resolver, "Require tag tooling that implements the admitted policy")
-    assert admit["env"] == {"REQUIRED": "${{ needs.release-backstop.outputs.inner_signing }}",
-                              "SUPPORTED": "${{ steps.resolve.outputs.inner_signing }}"}
-    result = subprocess.run(["bash", "-ec", admit["run"]], env={"SUPPORTED": supported, "REQUIRED": required})
+    assert admit["if"] == "steps.resolve.outputs.enabled == 'true' && needs.release-backstop.outputs.inner_signing == 'true'"
+    assert admit["env"] == {"SUPPORTED": "${{ steps.resolve.outputs.inner_signing }}"}
+    if expected is None:  # The step is skipped; the source output cannot veto an outer-only release.
+        assert required == "false"
+        return
+    assert required == "true"
+    result = subprocess.run(["bash", "-ec", admit["run"]], env={"SUPPORTED": supported})
     assert (result.returncode == 0) is expected
 
 
