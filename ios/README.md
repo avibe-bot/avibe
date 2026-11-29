@@ -575,8 +575,10 @@ the main Bot acts on the user's computer.
   whatever the store holds, until something has been loaded. If the
   instance answers 401 `remote_access_login_required` the session is copied
   once more, once per client, and the request made again. A cookie store that does not answer within
-  3 s fails the request as unreachable (`session no_answer`), never as
-  signed out. The store ends with the view; an account change waits for
+  3 s at the load fails the request as unreachable (`session no_answer`),
+  never as signed out; at the second copy the instance's 401 stands (it
+  refused the request before doing anything with it, so a message POST is
+  not one that "may have arrived"). The store ends with the view; an account change waits for
   the view as before.
 - The client's store has no route of the App, so its requests never pass
   the App's local listener: they go by WebKit's ordinary path (the tunnel),

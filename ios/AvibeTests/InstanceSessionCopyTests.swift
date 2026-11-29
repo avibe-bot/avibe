@@ -225,6 +225,56 @@ final class InstanceSessionCopyTests: XCTestCase {
         XCTAssertNil(failure, String(describing: failure))
     }
 
+    /// The order, and what a cookie store that does not answer makes of a
+    /// request. The session is asked for only once the client's document
+    /// has loaded (a process with no WebView yet is told "no cookies").
+    /// With no answer at the load nothing is asked of the instance and the
+    /// request is unreachable, not signed out. With no answer at the second
+    /// copy the instance's 401 stands: it refused the request before doing
+    /// anything with it, so the request's fate is known.
+    func testTheSessionIsCopiedAfterTheDocumentAndNoAnswerIsNeverARequestOfUnknownFate() async throws {
+        let asked = Asked()
+        let server = try instance(refusals: 1, asked: asked)
+        let base = try await server.start()
+        defer { server.stop() }
+        let store = UUID()
+        var copies = 0
+        var documentsBeforeTheCopy: [Int] = []
+        var answers: [InstanceSessionCopy.Outcome] = [.noAnswer, .none, .noAnswer]
+        var client: VoiceCaptureInstanceClient? = VoiceCaptureInstanceClient(
+            target: try target(base, store: store),
+            sessionCopy: { _, _, _ in
+                copies += 1
+                documentsBeforeTheCopy.append(asked.cookies("/api/csrf-token").count)
+                return answers.removeFirst()
+            }
+        )
+        // No answer at the load: unreachable, and the instance is not asked.
+        do {
+            _ = try await XCTUnwrap(client).request("POST", "/api/x", json: [:])
+            XCTFail("nothing is known of the session")
+        } catch {
+            XCTAssertEqual(error as? VoiceCaptureInstanceClient.Failure, .offline)
+        }
+        XCTAssertEqual(asked.cookies("/api/x").count, 0)
+        XCTAssertTrue(client?.failures.last?.contains("session no_answer") == true, "\(client?.failures ?? [])")
+        // The next request loads again and copies again (no session there);
+        // the instance says so, and the second copy gets no answer: the
+        // 401 is returned, the request is not made again, nothing is thrown.
+        let refused = try await XCTUnwrap(client).request("POST", "/api/x", json: [:])
+        XCTAssertEqual(refused.status, 401)
+        XCTAssertEqual(asked.cookies("/api/x").count, 1)
+        XCTAssertEqual(copies, 3)
+        XCTAssertTrue(client?.failures.last?.contains("session no_answer after 401") == true, "\(client?.failures ?? [])")
+        XCTAssertEqual(documentsBeforeTheCopy, [1, 2, 2], "each first copy follows its document's load")
+
+        client?.close()
+        let owners: [@MainActor () -> Bool] = [{ [weak client] in client != nil }]
+        client = nil
+        let failure = await FixtureStoreRemoval.remove(store) { owners.contains { $0() } }
+        XCTAssertNil(failure, String(describing: failure))
+    }
+
     /// With no session in the account's store there is nothing to copy:
     /// the instance's 401 is the answer, asked once.
     func testWithNoSessionInTheAccountsStoreA401IsTheAnswer() async throws {

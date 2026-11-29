@@ -140,13 +140,22 @@ final class VoiceCaptureInstanceClient: NSObject, WKNavigationDelegate {
     /// has ended, and the copy itself, shared by requests that overlap it.
     private var sessionCopiedAgain: Task<InstanceSessionCopy.Outcome, Never>?
     private var sessionCopiedAgainEnded = false
+    /// Copies the host's session from the account's cookie store to this
+    /// client's (`InstanceSessionCopy.copy`; tests give their own answer).
+    private let sessionCopy: SessionCopy
+
+    typealias SessionCopy = @MainActor (
+        _ account: WKHTTPCookieStore, _ client: WKHTTPCookieStore, _ host: String
+    ) async -> InstanceSessionCopy.Outcome
 
     init(
         target: VoiceCaptureTarget,
-        dictationID: String = "ios-action-\(UUID().uuidString.lowercased())"
+        dictationID: String = "ios-action-\(UUID().uuidString.lowercased())",
+        sessionCopy: @escaping SessionCopy = { await InstanceSessionCopy.copy(from: $0, to: $1, host: $2) }
     ) {
         self.target = target
         self.dictationID = dictationID
+        self.sessionCopy = sessionCopy
     }
 
     private func gaveUp(_ request: String, _ cause: String) {
@@ -390,9 +399,13 @@ final class VoiceCaptureInstanceClient: NSObject, WKNavigationDelegate {
             // The account has no session either: the instance's answer stands.
             return response
         case .noAnswer:
-            // Nothing is known of the account's session: not signed out.
-            gaveUp(label, "session no_answer")
-            throw Failure.offline
+            // Whether the account has a newer session could not be read.
+            // The instance's answer stands here too: it refused this
+            // request before doing anything with it, and that must not
+            // read as a request whose fate is unknown (a message POST
+            // would then count as one that may have arrived).
+            gaveUp(label, "session no_answer after 401")
+            return response
         }
     }
 
@@ -463,10 +476,10 @@ final class VoiceCaptureInstanceClient: NSObject, WKNavigationDelegate {
 
     /// The account's session, copied into `store` (`InstanceSessionCopy`).
     private func copySession(into store: WKWebsiteDataStore) async -> InstanceSessionCopy.Outcome {
-        await InstanceSessionCopy.copy(
-            from: WKWebsiteDataStore(forIdentifier: target.storeIdentifier).httpCookieStore,
-            to: store.httpCookieStore,
-            host: target.origin.host
+        await sessionCopy(
+            WKWebsiteDataStore(forIdentifier: target.storeIdentifier).httpCookieStore,
+            store.httpCookieStore,
+            target.origin.host
         )
     }
 
@@ -576,8 +589,9 @@ final class VoiceCaptureInstanceClient: NSObject, WKNavigationDelegate {
             gaveUp(loadingFor, "closed")
             throw Failure.closed
         }
-        // Nothing is known of the session, so nothing is asked without it:
-        // a 401 here would read as signed out.
+        // Nothing is known of the session and nothing has been asked yet,
+        // so nothing is asked without it: a 401 here would read as signed
+        // out. (Once the instance has answered 401, that answer stands.)
         if copied == .noAnswer {
             gaveUp(loadingFor, "session no_answer")
             throw Failure.offline
