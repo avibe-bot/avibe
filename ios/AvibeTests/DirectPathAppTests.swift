@@ -491,48 +491,6 @@ final class DirectPathAppTests: XCTestCase {
         }
     }
 
-    /// The Action Button's hidden WebView asks the gate through the model
-    /// (`VoiceCaptureLoadGate.provider`), by its take's own host. A take
-    /// kept for an instance that is no longer the one shown still loads
-    /// through the listener that host is routed to, so its gate follows
-    /// that listener: held while the background has it closed, as the
-    /// page's own gate for that instance is. A host that was never opened
-    /// has no route, and a take on another store has none of ours: open.
-    @MainActor
-    func testTheVoiceGateSpeaksForATakesHostWhateverInstanceIsShown() async throws {
-        let transport = StandInDirectTransport()
-        let app = try await makeApp(directTransport: transport)
-        let first = try await select("instance-1", in: app)
-        let routed = try XCTUnwrap(WebOrigin(url: first.instance.url))
-        let neverOpened = try XCTUnwrap(
-            WebOrigin(url: try XCTUnwrap(URL(string: "https://never-opened.example")))
-        )
-        let store = app.websiteDataStore.identifier
-        let gate = try XCTUnwrap(VoiceCaptureLoadGate.provider)
-        XCTAssertEqual(gate(routed, store), .open)
-
-        // Another instance is the one shown now.
-        let second = try await select("instance-2", in: app)
-        let shown = try XCTUnwrap(WebOrigin(url: second.instance.url))
-        XCTAssertEqual(app.route, .browser(second))
-        XCTAssertEqual(gate(routed, store), .open, "its listener serves")
-
-        enterBackground()
-        XCTAssertEqual(
-            gate(routed, store), .held,
-            "not the instance shown, but still routed to the closed listener"
-        )
-        XCTAssertEqual(gate(routed, store), app.directLoadGate(for: first), "as the page's gate for it")
-        XCTAssertEqual(gate(shown, store), app.directLoadGate(for: second))
-        XCTAssertEqual(gate(neverOpened, store), .open, "no route: WebKit's normal path")
-        XCTAssertEqual(gate(routed, UUID()), .open, "another store has no route of ours")
-
-        // The return settles: the listener serves again, or failed.
-        enterForeground()
-        try await eventually { gate(routed, store) != .held }
-        XCTAssertEqual(gate(routed, store), app.directLoadGate(for: first))
-    }
-
     /// A held open belongs to the runtime identity it was made under: an
     /// open that replaces it, or a sign-out, ends it, and the return then
     /// creates nothing for it.
@@ -6043,44 +6001,6 @@ final class DirectPathAppTests: XCTestCase {
         enterForeground()
     }
 
-    /// An Action Button take made before the instance was opened in this
-    /// process goes out with no route: 「仅直连和中继」 then waits for the
-    /// next launch. The stored choice is kept, never set back: the page
-    /// reads it as chosen and pending, and the revert rules do not run.
-    @MainActor
-    func testAVoiceTakeBeforeTheOpenLeavesDirectOnlyPendingNeverReverted() async throws {
-        let transport = StandInDirectTransport()
-        let app = try await makeApp(directTransport: transport)
-        let store = DirectPathPreferenceStore(defaults: try XCTUnwrap(appDefaults))
-        store.set(DirectPathPreference(mode: .direct), accountID: "account-1", origin: instance.serialized)
-
-        // The hidden view's load, on the App's current store.
-        let note = try XCTUnwrap(VoiceCaptureInstanceLoads.note)
-        note(instance, app.websiteDataStore.identifier)
-
-        _ = try await select("instance-1", in: app)
-        let read = try XCTUnwrap(try XCTUnwrap(app.directPreferenceProvider).read(instance))
-        XCTAssertEqual(read.mode, .direct)
-        XCTAssertTrue(read.pendingRelaunch)
-        XCTAssertNil(read.reverted)
-        XCTAssertEqual(
-            store.preference(accountID: "account-1", origin: instance.serialized),
-            DirectPathPreference(mode: .direct)
-        )
-
-        // What would set an enforced choice back changes nothing here.
-        try await eventually(timeout: WebKitReadiness.launchedTransportOperation) {
-            !transport.selections.isEmpty
-        }
-        let target = try XCTUnwrap(transport.selections.last)
-        transport.report(.answeredWithoutLink, for: target)
-        transport.report(.answeredWithoutLink, for: target)
-        XCTAssertEqual(
-            store.preference(accountID: "account-1", origin: instance.serialized),
-            DirectPathPreference(mode: .direct)
-        )
-    }
-
     /// A sign-in page in front is never replaced. A revert made while it
     /// shows sets the choice back and tells the controller, without opening
     /// the instance again.
@@ -6665,7 +6585,7 @@ final class DirectPathAppTests: XCTestCase {
         }
         // Another document of the store has the host loaded, or the App
         // cannot tell: skipped.
-        for document in [DirectOtherDocument.unloaded, .unknown, .voice, .child, .runtime] {
+        for document in [DirectOtherDocument.unloaded, .unknown, .child, .runtime] {
             let shared = await handover(app, instance, other: document)
             XCTAssertEqual(shared, .skipped(.otherDocuments), document.rawValue)
         }
@@ -6716,15 +6636,15 @@ final class DirectPathAppTests: XCTestCase {
         XCTAssertEqual(registry.otherDocument(than: other, host: "instance-one.example"), .runtime)
 
         // One that has the host loaded is named before one with no address
-        // yet, and a voice take before a window.
+        // yet, and a window before a runtime's page.
         let third = WKWebViewConfiguration()
         third.websiteDataStore = store
-        let take = WKWebView(frame: .zero, configuration: third)
-        registry.register(take, as: .voice)
+        let earlier = WKWebView(frame: .zero, configuration: third)
+        registry.register(earlier, as: .runtime)
         XCTAssertEqual(registry.otherDocument(than: page, host: "instance-one.example"), .child)
-        take.loadHTMLString("<p>v</p>", baseURL: URL(string: "https://instance-one.example/"))
-        try await eventually { take.url != nil }
-        XCTAssertEqual(registry.otherDocument(than: page, host: "instance-one.example"), .voice)
+        earlier.loadHTMLString("<p>v</p>", baseURL: URL(string: "https://instance-one.example/"))
+        try await eventually { earlier.url != nil }
+        XCTAssertEqual(registry.otherDocument(than: page, host: "instance-one.example"), .child)
 
         // A WebView of another store does not count.
         let elsewhere = WKWebViewConfiguration()
@@ -6734,7 +6654,7 @@ final class DirectPathAppTests: XCTestCase {
         foreign.loadHTMLString("<p>y</p>", baseURL: URL(string: "https://instance-two.example/"))
         try await eventually { foreign.url != nil }
         XCTAssertEqual(registry.otherDocument(than: page, host: "instance-two.example"), .sole)
-        withExtendedLifetime((page, other, take, foreign)) {}
+        withExtendedLifetime((page, other, earlier, foreign)) {}
     }
 
     @MainActor

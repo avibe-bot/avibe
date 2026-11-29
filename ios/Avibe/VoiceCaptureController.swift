@@ -1214,10 +1214,6 @@ final class VoiceCaptureController {
             case .consentRequired: return Refusal(reason: .consent, needsApp: true)
             case .olderAvibe: return Refusal(reason: .updateAvibe, needsApp: false)
             case .unavailable: return Refusal(reason: .voiceUnavailable, needsApp: false)
-            // The App's local listener cannot serve now (another process holds
-            // its port): it recovers by itself, and the take is sent then.
-            case .directFault:
-                return Refusal(reason: .offline, needsApp: false, transient: true)
             default: return Refusal(reason: .offline, needsApp: false, transient: true)
             }
         } catch {
@@ -1233,7 +1229,7 @@ final class VoiceCaptureController {
         /// Nothing was posted, so sending again is safe: the instance could
         /// not be reached (`offline`), or the take was not turned into text.
         /// `automatic`: sending again by itself can help (the instance was
-        /// unreachable, or the App's listener could not serve yet).
+        /// unreachable).
         case kept(VoiceCaptureAttributes.Reason, automatic: Bool)
         case nothingHeard
         /// The App must ask again (voice consent, sign-in).
@@ -1392,9 +1388,6 @@ final class VoiceCaptureController {
             // A "no" given since: stop, send nothing, keep nothing.
             case .consentRequired: return .needsApp(.consent)
             case .signIn: return .needsApp(.signIn)
-            // The listener recovers by itself: sent again then.
-            case .directFault:
-                return .kept(.offline, automatic: true)
             default:
                 let reason: VoiceCaptureAttributes.Reason =
                     take.text == nil && failure != .offline ? .transcriptionFailed : .offline
@@ -1707,7 +1700,7 @@ final class VoiceCaptureController {
     /// it: the instance could not be reached, or answered 5xx.
     static func answerLost(_ failure: VoiceCaptureInstanceClient.Failure) -> Bool {
         switch failure {
-        case .offline, .directFault: return true
+        case .offline: return true
         case .server(let status, _): return status >= 500
         default: return false
         }
@@ -1971,9 +1964,8 @@ final class VoiceCaptureController {
                 continue
             }
             let unreachable = Refusal(reason: .offline, needsApp: false, transient: true)
-            // Why it was kept: only one an unreachable instance kept (or a
-            // listener that could not serve, kept the same way) is sent
-            // again by itself.
+            // Why it was kept: only one an unreachable instance kept is
+            // sent again by itself.
             let reason = entry.reason.flatMap(VoiceCaptureAttributes.Reason.init(rawValue:)) ?? .offline
             parked.append(Take(
                 id: entry.id, target: target,
@@ -2358,7 +2350,6 @@ enum VoiceCaptureLaunch {
             + "byPress=\(byPress ? 1 : 0) scene=\(everActive ? 1 : 0) presses=\(presses) "
             + "session=\(VoiceCaptureAudioState.active ? 1 : 0) launch=\(launchState) "
             + "prevEnd=\(VoiceCaptureEndSwitch.takeLastDecision() ?? "-")"
-            + VoiceCapturePortChecks.line()
         presses += 1
         let session = AVAudioSession.sharedInstance()
         return facts + " " + audioContext(

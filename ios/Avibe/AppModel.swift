@@ -876,51 +876,14 @@ final class AppModel: ObservableObject {
         }
         _ = nativePushCoordinator
         _ = directPathController
-        // The Action Button's hidden WebView loads through the same local
-        // listener as the page, so it asks the same gate before its load.
-        // And it tells the direct path of each load, as the page's view does,
-        // on the model's current store only (the routes are that store's).
-        VoiceCaptureInstanceLoads.note = { [weak self] origin, storeIdentifier in
-            guard let self, storeIdentifier == self.websiteDataStore.identifier else {
-                return
-            }
-            self.directOnlyControl?.noteVoiceLoad(forInstanceURL: origin.url)
-        }
-        // A request the App itself makes through a WebView of the current
-        // store, in the background: its routes get fail-over back first. A
-        // store this model no longer uses has no route of this process.
+        // A request the account's own WebView makes on the current store,
+        // in the background: its routes get fail-over back first. A store
+        // this model no longer uses has no route of this process.
         DirectAppRequests.begin = { [weak self] storeIdentifier in
             guard let self, storeIdentifier == nil || storeIdentifier == self.websiteDataStore.identifier else {
                 return nil
             }
             return self.directPathController?.beginAppRequest()
-        }
-        VoiceCaptureLoadGate.provider = { [weak self] origin, storeIdentifier in
-            guard let self, let controller = self.directPathController else {
-                return .open
-            }
-            // Asked by the take's own host, with no runtime: a take kept
-            // for an instance that is no longer the one shown still goes
-            // through the listener its host is routed to.
-            return VoiceCaptureLoadGate.gate(
-                for: origin, store: storeIdentifier, currentStore: self.websiteDataStore.identifier
-            ) { url in
-                controller.settleRecordedFault()
-                return controller.loadGate(forInstanceURL: url)
-            }
-        }
-        // And, right before a load in the background, the same gate with the
-        // listener's port asked first (something else may hold it then).
-        VoiceCaptureLoadGate.backgroundProvider = { [weak self] origin, storeIdentifier in
-            guard let self, let controller = self.directPathController else {
-                return .gate(.open)
-            }
-            return await VoiceCaptureLoadGate.backgroundCheck(
-                for: origin, store: storeIdentifier, currentStore: self.websiteDataStore.identifier
-            ) { url in
-                controller.settleRecordedFault()
-                return await controller.backgroundLoadCheck(forInstanceURL: url)
-            }
         }
         runtimeOpenLifecycleObservers = [
             runtimeOpenNotificationCenter.addObserver(
