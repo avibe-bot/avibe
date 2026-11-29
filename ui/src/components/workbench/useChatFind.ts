@@ -450,41 +450,36 @@ export function useChatFind({
   );
 
   // Retain live matches from newly arrived or updated persisted replies in the session-wide
-  // index so jumping away to an older `?around_id=` window never drops them from total/Next.
-  useEffect(() => {
-    if (!open || !query.trim() || !serverSettledForQuery) return;
-    setServerState((prev) => {
-      if (
-        !prev ||
-        !prev.matches ||
-        prev.sessionId !== sessionId ||
-        prev.query !== query ||
-        prev.includeHarness !== showHarnessMessages
-      ) {
-        return prev;
-      }
-      const next = mergeFindMatches(prev.matches, persistedLocalMatches, loadedStoredMessageIds);
-      if (
-        next.length === prev.matches.length &&
-        next.every(
-          (entry, idx) =>
-            entry.message_id === prev.matches![idx].message_id &&
-            entry.count === prev.matches![idx].count,
-        )
-      ) {
-        return prev;
-      }
-      return { ...prev, matches: next };
-    });
+  // index during render so jumping away to an older `?around_id=` window never drops them
+  // from total/Next (and without triggering a cascading setState inside useEffect).
+  const reconciledServerMatches = useMemo(() => {
+    if (!open || !query.trim() || !serverSettledForQuery || !serverState?.matches) {
+      return null;
+    }
+    const next = mergeFindMatches(serverState.matches, persistedLocalMatches, loadedStoredMessageIds);
+    if (
+      next.length === serverState.matches.length &&
+      next.every(
+        (entry, idx) =>
+          entry.message_id === serverState.matches![idx].message_id &&
+          entry.count === serverState.matches![idx].count,
+      )
+    ) {
+      return serverState.matches;
+    }
+    return next;
   }, [
     open,
     query,
     serverSettledForQuery,
-    sessionId,
-    showHarnessMessages,
+    serverState,
     persistedLocalMatches,
     loadedStoredMessageIds,
   ]);
+
+  if (serverState && reconciledServerMatches && reconciledServerMatches !== serverState.matches) {
+    setServerState({ ...serverState, matches: reconciledServerMatches });
+  }
 
   const mergedMatches = useMemo(
     () => mergeFindMatches(matchingServerMatches, localMatches, loadedMessageIds),
