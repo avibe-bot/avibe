@@ -192,22 +192,26 @@ class EngineChannel:
             return "uncommissioned"
         return None
 
-    def _has_recorded_index(self) -> bool:
-        # Presentation only. The record is written on acceptance, not on a
-        # check. Selection and withdrawal still require their original checks.
+    def _awaiting_first_index(self) -> bool:
+        # Only absence of the acceptance record hides controls. Do not read
+        # or authenticate it here: unreadable history must not hide recovery.
+        # Its presence is never authority to select or execute an engine.
         try:
-            return self.store.load() is not None
-        except ChannelError:
-            return False
+            self.store.state_path.lstat()
+        except FileNotFoundError:
+            return True
+        except OSError:
+            pass  # Unknown is not absent.
+        return False
 
     def dependency_participation(self) -> str | None:
         reason = self.opt_out_reason()
         if reason:
             return "opted_out" if reason == "manifest_override" else reason
-        return None if self._has_recorded_index() else "awaiting_first_index"
+        return "awaiting_first_index" if self._awaiting_first_index() else None
 
     def _diagnostic_level(self) -> int:
-        return logging.WARNING if self._has_recorded_index() else logging.DEBUG
+        return logging.DEBUG if self._awaiting_first_index() else logging.WARNING
 
     def refresh(self) -> ChannelStatus:
         """Download, authenticate and record the index. Never raises.

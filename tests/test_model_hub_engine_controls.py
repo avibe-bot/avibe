@@ -157,6 +157,24 @@ async def test_first_accepted_index_exposes_dependency_controls_not_a_routine_pr
     assert (await adapter.engine_status())['update_state'] == 'offline'
 
 
+@pytest.mark.asyncio
+async def test_damaged_accepted_index_does_not_hide_a_journal_block(tmp_path, monkeypatch):
+    from vibe import api
+    from vibe.model_hub_runtime import engine_channel
+
+    owner, supervisor, _ = owner_fixture(tmp_path, monkeypatch)
+    _, signer, _, _ = signed_candidate(owner, tmp_path)
+    assert owner.channel.store.load() is not None
+    owner.journal.save({**owner.journal.load(), "blocked": "engine_withdrawn"})
+    adapter = CLIProxyEngineAdapter(supervisor=supervisor, state_store=object(), routine_adoption=lambda: False)
+    monkeypatch.setattr(engine_channel, "shipped_trust_roots", signer.roots)
+    monkeypatch.setattr("vibe.model_hub_runtime.installer.EngineRuntimeManager", lambda **_: owner.manager)
+    monkeypatch.setattr("vibe.model_hub_client.engine_control_sync", lambda _: None)
+    owner.channel.store.state_path.write_bytes(b"{")
+    for row in (await adapter.engine_status(), api._model_hub_engine_dependency_status()):
+        assert (row["update_state"], row["update_reason"]) == ("blocked", "engine_withdrawn")
+
+
 @pytest.mark.parametrize(("cached", "expected_live"), [
     ("deferred", "deferred"), ("rolling_back", "rolling_back"), ("rolled_back", "rolled_back"),
     ("withdrawing", "withdrawing"), ("activating", "updating"), ("blocked", "blocked"),
