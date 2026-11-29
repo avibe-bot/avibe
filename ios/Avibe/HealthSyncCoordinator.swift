@@ -1257,12 +1257,14 @@ final class HealthSyncCoordinator: ObservableObject {
                     }
                 }
                 self.finishWaiters(id, result: .failure(error))
-                await self.handle(error, expectedEpoch: token)
-                // The entry belonged to a retired grant: learn the current grant
-                // from a fresh manifest, and read again once it arrives.
-                if (error as? HealthSyncError)?.code == "grant_retired", self.epoch == token {
+                // The entry belonged to a retired grant: block its stamp and drop
+                // everything queued under it in this same turn, before any await
+                // lets a drain send the next entry; read again once a new grant
+                // arrives.
+                if (error as? HealthSyncError)?.code == "grant_retired" {
                     self.noteGrantRetired(stamp: stamp)
                 }
+                await self.handle(error, expectedEpoch: token)
                 // A retired payload is progress; a transient failure only retries.
                 if terminal { if self.epoch == token { self.requestConvergence() } } else { self.scheduleRetry(token) }
             }
