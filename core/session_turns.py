@@ -70,6 +70,7 @@ from core.services.agent_steering import (
 )
 from storage import loop_writers, messages_service
 from storage import message_deliveries as delivery_store
+from storage.delivery_states import ENQUEUED_SUBMISSION_STATES
 from storage.agent_transcript import last_response, recovered_watch_ids
 from storage.agent_session_rows import accept_backend_handoff, decode_session_value, reserve_write_lock
 from storage.db import get_cached_sqlite_engine
@@ -8555,14 +8556,7 @@ class SessionTurnManager:
             ),
         )
         result = await self.deliver(request, context=context)
-        enqueued_states = {
-            "queued",
-            "pending_steer",
-            "steering",
-            "reconciling_steer",
-            "interrupt_waiting",
-        }
-        enqueued = result.state in enqueued_states
+        enqueued = result.state in ENQUEUED_SUBMISSION_STATES
         if enqueued:
             from core.inbox_events import bus
 

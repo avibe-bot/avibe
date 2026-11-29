@@ -5,7 +5,7 @@ import json
 import time
 import uuid
 from collections.abc import Mapping
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable, Literal
 
 from sqlalchemy import (
@@ -248,6 +248,66 @@ def get_delivery_by_dedupe(conn: Connection, dedupe_key: str) -> dict[str, Any] 
     return _one(
         conn,
         select(message_deliveries).where(message_deliveries.c.dedupe_key == dedupe_key),
+    )
+
+
+def composer_delivery_key(
+    session_id: str, reader: str, client_id: object, *, text: str, content: dict | None,
+    answer_to: str | None, message_kind: str, voice: bool,
+) -> str | None:
+    if not isinstance(client_id, str) or not client_id.strip():
+        return None
+    # Older clients may recycle ids. Identify the actual input, not transient
+    # send metadata (e.g. a voice retry's capture timing). A media token, not
+    # its presentation URL or thumbnail dimensions, identifies an upload.
+    body = dict(content or {})
+    body["text"] = text
+    if isinstance(body.get("attachments"), list):
+        attachments = body.pop("attachments")
+        if attachments:
+            body["attachments"] = [
+                {"token": a["token"]} if isinstance(a, dict) and a.get("token") else a for a in attachments
+            ]
+    if isinstance(body.get("references"), list):
+        targets = {"session": "session_id", "bot": "handle", "agent": "name"}
+        refs = body.pop("references")
+        for ref in refs:
+            kind = ref.get("kind") if isinstance(ref, dict) else None
+            field = targets.get(kind) if isinstance(kind, str) else None
+            target = {"kind": kind, field: ref[field]} if field and ref.get(field) else ref
+            body.setdefault("references", []).append(target)
+    identity = json.dumps(
+        [session_id, reader, client_id, body, answer_to, message_kind, voice], sort_keys=True, separators=(",", ":"),
+    )
+    return f"composer:v1:{_sha256_text(identity)}"
+
+
+def existing_composer_delivery(conn: Connection, key: str) -> dict[str, Any] | None:
+    """Caller holds the write lock through admission. Only release this key on expiry."""
+    row = get_delivery_by_dedupe(conn, key)
+    if row is not None:
+        submitted = datetime.fromisoformat(row["submitted_at"].replace("Z", "+00:00"))
+        now = datetime.fromisoformat(utc_now_iso().replace("Z", "+00:00"))
+        if now < submitted + timedelta(hours=24):
+            return row
+        conn.execute(update(message_deliveries).where(message_deliveries.c.id == row["id"]).values(dedupe_key=None))
+    return None
+
+
+def reserve_rejected_composer_delivery(conn: Connection, row: dict[str, Any]) -> dict[str, Any] | None:
+    """Retry only our definitive pre-acceptance rejection, not a cancellation or an unknown write."""
+    if row["state"] != "retired":
+        return None
+    events = _history(row["delivery_history_json"])["events"]
+    last = events[-1] if events else {}
+    reason = last.get("reason", "")
+    if last.get("kind") != "retire" or not (
+        reason == "internal_dispatch_unavailable" or reason.startswith("internal_dispatch_rejected_")
+    ):
+        return None
+    return cas_delivery(
+        conn, row["id"], expected_version=row["version"], expected_states=("retired",),
+        values={"state": "reserved", "retired_at": None}, history_event={"kind": "retry_dispatch"},
     )
 
 

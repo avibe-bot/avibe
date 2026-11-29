@@ -165,8 +165,9 @@ final class VoiceCaptureInstanceClient: NSObject, WKNavigationDelegate {
     /// user spoke. False for a caller whose requests are safe to make again
     /// and that makes them again itself (the Lock Screen Turn card).
     private let holdsOffHandover: Bool
-    /// One id per take for its transcription: sending the take again
-    /// repeats it, so the service can tell the same take from a new one.
+    /// One id per take for its transcription (`dictation_id`) and message POST
+    /// (`metadata.client_message_id`): sending the take again repeats it, so
+    /// the service can tell the same take from a new one.
     let dictationID: String
     private var webView: WKWebView?
     private var loadContinuation: CheckedContinuation<Void, Error>?
@@ -373,6 +374,24 @@ final class VoiceCaptureInstanceClient: NSObject, WKNavigationDelegate {
                 ?? Self.mainSessionID)
     }
 
+    /// JSON body for `POST /api/sessions/<id>/messages`. Carries `dictationID`
+    /// as `metadata.client_message_id` so retries of the same take share one
+    /// idempotency key.
+    func messagePayload(
+        _ text: String, capture: String? = nil, timing: String? = nil, earlier: String? = nil,
+        spokenAt: String? = nil
+    ) -> [String: Any] {
+        var metadata: [String: Any] = [
+            "input": "voice",
+            "client_message_id": dictationID,
+        ]
+        if let capture { metadata["capture_attempt"] = capture }
+        if let timing { metadata["capture_timing"] = timing }
+        if let earlier { metadata["capture_earlier"] = earlier }
+        if let spokenAt { metadata["spoken_at"] = spokenAt }
+        return ["text": text, "metadata": metadata]
+    }
+
     /// Posts the words as a spoken message. The reply arrives over the
     /// instance's usual notifications.
     ///
@@ -387,11 +406,9 @@ final class VoiceCaptureInstanceClient: NSObject, WKNavigationDelegate {
         let draft = (before?.status == 200 ? before?.json?["text"] as? String : nil) ?? ""
         let response = try await request(
             "POST", sessionPath + "/messages",
-            json: ["text": text, "metadata": ["input": "voice"]
-                .merging(capture.map { ["capture_attempt": $0] } ?? [:], uniquingKeysWith: { $1 })
-                .merging(timing.map { ["capture_timing": $0] } ?? [:], uniquingKeysWith: { $1 })
-                .merging(earlier.map { ["capture_earlier": $0] } ?? [:], uniquingKeysWith: { $1 })
-                .merging(spokenAt.map { ["spoken_at": $0] } ?? [:], uniquingKeysWith: { $1 })]
+            json: messagePayload(
+                text, capture: capture, timing: timing, earlier: earlier, spokenAt: spokenAt
+            )
         )
         try Self.check(response)
         guard !draft.isEmpty else { return }

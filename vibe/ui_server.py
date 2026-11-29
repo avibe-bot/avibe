@@ -114,7 +114,7 @@ from vibe.service_logging import (
     shutdown_service_logging,
 )
 from vibe import desktop_claim_admission, instance_address, instance_address_responses, service_claim_binding, ui_asset_archive
-from storage.delivery_states import ADMITTED_DELIVERY_STATES
+from storage.delivery_states import ADMITTED_DELIVERY_STATES, ENQUEUED_SUBMISSION_STATES
 
 if TYPE_CHECKING:
     from core.show_runtime import ShowRuntimeUnavailableError
@@ -16011,6 +16011,7 @@ async def sessions_messages_create(session_id: str):
     are derived from durable server state; it never consumes the composer draft.
     """
 
+    from core.agent_input import is_voice_input
     from core.services import sessions as workbench_sessions_service
     from core.web_push_notifications import (
         WEB_PUSH_AUTHORIZATION_CONTEXTS_METADATA,
@@ -16167,6 +16168,41 @@ async def sessions_messages_create(session_id: str):
 
             broker.publish("message.updated", answered)
 
+    def _delivery_response_payload(row: dict) -> dict:
+        from storage import message_deliveries
+
+        payload = message_deliveries.public_delivery_payload(row)
+        if row["state"] in ENQUEUED_SUBMISSION_STATES:
+            payload["queued"] = True
+        if row["state"] == "queued":
+            payload["type"] = "queued"
+        return payload
+
+    def _replay(existing: dict, conn) -> dict:
+        from storage import message_deliveries
+
+        state = existing["state"]
+        # Accepted segments can share one transcript Message. Return its
+        # canonical id, while preserving this segment's delivery_id.
+        accepted = (
+            messages_service.get_message(conn, existing["message_id"], session_id=session_id)
+            if existing.get("message_id") else None
+        )
+        body = accepted or _delivery_response_payload(existing)
+        body.update(
+            delivery_id=existing["id"], delivery_state=state, duplicate=True,
+            draft=_session_draft_payload(message_deliveries.get_draft_state(conn, session_id)),
+            draft_advanced=False,
+        )
+        status = 200 if accepted else 202
+        if state == "reserved":
+            body["dispatch_error"] = "dispatch_pending"
+            status = 503  # No controller acceptance yet; the sender must keep its input.
+        elif state == "retired":
+            body["dispatch_error"] = "dispatch_failed"
+            status = 409
+        return {"_response": {"body": body, "status": status}}
+
     def _persist_user_row() -> dict | None:
         """Atomically persist one unaccepted submission as a Delivery."""
         nonlocal reserved_answer
@@ -16193,7 +16229,29 @@ async def sessions_messages_create(session_id: str):
                     reserved_answer = None
                 elif refused is not None:
                     # Return after the transaction commits the immutable refusal receipt.
-                    return {"_answer_result": refused}
+                    return {"_response": refused}
+            # The notice action has its own durable identity. Ordinary sends take
+            # their 24h key under the same write lock as the new reservation.
+            dedupe_key = message_deliveries.composer_delivery_key(
+                session_id, _notification_user_key_for_context(getattr(g, "authorization_context", None)),
+                (payload.get("metadata") or {}).get("client_message_id"),
+                text=dispatch_text, content=content if isinstance(content, dict) else None,
+                answer_to=answer.request_id if answer else None,
+                message_kind=message_kind, voice=is_voice_input(payload.get("metadata")),
+            ) if reserved_answer is None else None  # Bound answers own operation-level receipts.
+            if dedupe_key is not None:
+                existing = message_deliveries.existing_composer_delivery(conn, dedupe_key)
+                if existing is not None:
+                    retried = message_deliveries.reserve_rejected_composer_delivery(conn, existing)
+                    if retried is None:
+                        return _replay(existing, conn)
+                    # Only the request that reclaimed the definitive rejection may
+                    # wake the controller. This is not a second submit or draft clear.
+                    return {
+                        **_delivery_response_payload(retried),
+                        "draft": _session_draft_payload(message_deliveries.get_draft_state(conn, session_id)),
+                        "draft_advanced": False,
+                    }
             delivery_id = message_deliveries.new_delivery_id()
             message_metadata = resource_access_service.metadata_with_resource_user_context(
                 {
@@ -16260,7 +16318,7 @@ async def sessions_messages_create(session_id: str):
                     envelope=envelope,
                 )
             else:
-                row = admit_input(conn, envelope, delivery_id=delivery_id).delivery
+                row = admit_input(conn, envelope, delivery_id=delivery_id, dedupe_key=dedupe_key).delivery
             if reserved_answer is not None:
                 message_answers.bind(conn, session_id, web_push_user_key, reserved_answer, row["id"])
             if not answer_action and not retry_for:
@@ -16299,8 +16357,8 @@ async def sessions_messages_create(session_id: str):
         if continue_agent is None:
             raise
         return jsonify({"error": str(err)}), 403
-    if message is not None and "_answer_result" in message:
-        result = message["_answer_result"]
+    if message is not None and "_response" in message:
+        result = message["_response"]
         if result.get("publish_answer"):
             _publish_answered_message()
         return jsonify(result["body"]), result["status"]
@@ -16383,7 +16441,7 @@ async def sessions_messages_create(session_id: str):
                 retry_notice = None
         if current is None:
             return dict(message)
-        payload = message_deliveries.public_delivery_payload(current)
+        payload = _delivery_response_payload(current)
         payload["draft"] = message["draft"]
         payload["draft_advanced"] = message["draft_advanced"]
         if retry_notice is not None:
@@ -16400,9 +16458,6 @@ async def sessions_messages_create(session_id: str):
             }
             # An upsert of an existing notice is not new user communication.
             broker.publish("message.updated", retry_notice)
-        if current["state"] == "queued":
-            payload["type"] = "queued"
-            payload["queued"] = True
         return payload
 
     def _retire_unclaimed_delivery(reason: str) -> dict:
