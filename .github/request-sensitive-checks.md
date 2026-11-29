@@ -1,1 +1,1 @@
-Run ui-browser-checks and ios-shell: this PR changes what the chat composer keeps when the page is torn down before a send is answered (the iPhone App case); the new browser spec and the App shell exercise it.
+Run ui-browser-checks: this PR changes the VersionBadge spinner and update popover and adds hosted browser and phone-width specs in ui/e2e/badge-triggers/badges.spec.ts (Desktop Chrome, iPhone 13 Chromium/WebKit, en/zh) that only the browser lanes execute.
