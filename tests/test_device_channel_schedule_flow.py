@@ -8,6 +8,7 @@ from core.handlers import devices, device_schedule
 from core.mobile_health_contract import MobileError
 from storage.db import get_cached_sqlite_engine
 from storage.models import agent_sessions
+from tests.test_device_link_read_proof import channel as channel, enroll
 from tests.test_device_channel_service import candidate, enrollment as enrollment
 from vibe import ui_server, ui_device_channel_routes as routes
 
@@ -41,6 +42,44 @@ def flow(enrollment, monkeypatch):
 
 def create(ctx):
     return devices.create_request(ctx,'alarm.create',{'title':'Wake up','at':(datetime.now(timezone.utc)+timedelta(hours=1)).isoformat()})['request']
+
+
+def test_production_link_proof_serves_cli_and_native_receipt(channel, monkeypatch):
+    from core import inbox_events
+    from storage import mobile_read_proof
+    from vibe import permissions
+
+    from tests.device_channel_fixture import enable_channel
+    enable_channel(monkeypatch)  # exercise the enabled ASGI router, without changing production registration
+    _, _, calls = channel  # Only the external permissions GET is a fixture.
+    token, epoch = enroll(channel)
+    devices.report_manifest(token, {'contract':1,'app_version':'1','os_version':'1','timezone':'UTC',
+                                    'capabilities':{'alarm':'authorized'}})
+    monkeypatch.setattr(inbox_events, 'is_controller_process', lambda: True)
+    monkeypatch.delenv('AVIBE_SESSION_ID', raising=False)
+    calls.clear()
+    ctx = devices.invocation()
+    req = create(ctx)
+    assert len(calls) == 1
+    assert device_schedule.mobile_read_proof is mobile_read_proof
+    client = ui_server.app.test_client()
+    def post(path, data):
+        return client.post(path, json=data, headers={'Authorization':'Bearer '+token})
+    response = post(routes.CLAIM_PATH, {'wait_seconds':0,'allow_create':True,'exclude':[],'request_id':req['id']})
+    assert response.status_code == 200, response.text
+    claim, = response.json()['requests']
+    assert claim['link_epoch'] == epoch and claim['args']['title'] == 'Wake up'
+    result = {k:claim[k] for k in ('id','item_id','generation','lease_token','operation')}
+    result['receipt'] = dict(contract=1, requestId=req['id'], operationId=claim['item_id'], kind='alarm',
+        state='scheduled', systemIdentifier='test-id', fireAt=claim['args']['fire_at'], timeZone='UTC',
+        authorization='authorized', error=None)
+    assert post(routes.RESULT_PATH,result).json() == {'state':'done'}
+    assert devices.list_items(ctx,'alarm')['items'][0]['state'] == 'set' and len(calls) == 1
+    # A recorded contrary owner plus unavailable refresh cannot serve the retained title.
+    mobile_read_proof.observe('other-owner')
+    monkeypatch.setattr(permissions,'_get_current_permissions',lambda _:SimpleNamespace(source='cache'))
+    with pytest.raises(MobileError, match='instance_eligibility_unavailable'):
+        devices.show_request(ctx, req['id'])
 
 
 def test_discovery_reads_registry_not_private_queue(flow, monkeypatch):

@@ -25,7 +25,7 @@ def test_exclusive_private_admission_cannot_outlive_clock(flow, monkeypatch):
     ctx, proof, _, post = flow
     create(ctx)
     clock = [100.0]
-    monkeypatch.setattr(service,'time',SimpleNamespace(time=time.time,monotonic=lambda:clock[0]))
+    monkeypatch.setattr(service,'suspend_elapsed',lambda:clock[0])
     proof.age_seconds = 179.9
     reached = Event()
     real = MobileStore.transaction
@@ -186,6 +186,84 @@ def test_command_acceptance_begins_only_at_confirmed_private_commit(flow, monkey
     with MobileStore(existing_only=True).transaction(read_only=True) as db:
         ids = [r[0] for r in db.execute('SELECT id FROM channel_requests')]
     assert ids == ([accepted['id']] if after else [])
+
+
+@pytest.mark.parametrize('boundary', ['age', 'ttl'])
+def test_deferred_push_checks_time_after_private_writer_acquisition(flow, monkeypatch, boundary):
+    from core import web_push
+    from storage import device_push_registry as pushes, web_push_service
+    ctx, proof, _, _ = flow
+    with get_cached_sqlite_engine().begin() as db:
+        sub = web_push_service.upsert_subscription(db,user_key='remote:person',device_id='registration',payload={
+            'endpoint':'https://avibe.bot/api/push/apns/'+'a'*43,'keys':{'auth':'auth','p256dh':'key'}})
+        pushes.attest(db,sub,'signed','binding','person','phone','fixture@example.invalid','owner')
+    original = MobileStore.transaction
+    entering_handoff = False
+    attempts, sent = [], []
+    elapsed, wall = [100.0], [time.time()]
+    monkeypatch.setattr(service,'suspend_elapsed',lambda:elapsed[0])
+    monkeypatch.setattr(service,'time',SimpleNamespace(time=lambda:wall[0],monotonic=time.monotonic))
+    @contextmanager
+    def blocked(self, **kw):
+        if entering_handoff and kw.get('exclusive'):
+            # A real rollback-journal reader excludes this writer. Advance the
+            # test clock while the conflicting lock is owned, then admit entry.
+            reader = sqlite3.connect(self.path)
+            try:
+                reader.execute('BEGIN')
+                reader.execute('SELECT id FROM channel_requests').fetchall()
+                contender = sqlite3.connect(self.path, timeout=0)
+                try:
+                    with pytest.raises(sqlite3.OperationalError, match='locked'):
+                        contender.execute('BEGIN EXCLUSIVE')
+                finally:
+                    contender.close()
+                attempts.append(True)
+                if boundary == 'age':
+                    elapsed[0] += .2
+                else:
+                    wall[0] += 3700
+            finally:
+                reader.close()
+        with original(self, **kw) as db:
+            yield db
+    monkeypatch.setattr(MobileStore,'transaction',blocked)
+    def relay(**kw):
+        nonlocal entering_handoff
+        entering_handoff = True
+        proof.age_seconds = 179.9
+        try:
+            sent.append(kw['admit_payload']())
+        finally:
+            entering_handoff = False
+    monkeypatch.setattr(web_push,'send_web_push',relay)
+    req = create(ctx)
+    assert attempts == [True] and not sent and not req['notified']
+
+
+def test_cleanup_accepted_then_proof_lost_redacts_both_receipts(flow, monkeypatch):
+    from core import web_push
+    from storage import device_push_registry as pushes, web_push_service
+    ctx, _, provider, post = flow
+    req = create(ctx)
+    claim, = post(routes.CLAIM_PATH, POLL).json()['requests']
+    with get_cached_sqlite_engine().begin() as db:
+        sub = web_push_service.upsert_subscription(db,user_key='remote:person',device_id='registration',payload={
+            'endpoint':'https://avibe.bot/api/push/apns/'+'a'*43,'keys':{'auth':'auth','p256dh':'key'}})
+        pushes.attest(db,sub,'signed','binding','person','phone','fixture@example.invalid','owner')
+    accepted = []
+    def relay(**kw):
+        data, ttl = kw['admit_payload']()
+        payload = json.loads(data)
+        assert ttl > 0 and 'intent' not in payload
+        accepted.append(payload['request_id'])
+        provider.prepare_schedule_proof = lambda: False
+    monkeypatch.setattr(web_push,'send_web_push',relay)
+    receipt = devices.cancel_request(ctx, claim['id'])
+    assert receipt['request']['id'] == req['id'] and receipt['request']['state'] == 'canceled'
+    assert [receipt['cleanup_request']['id']] == accepted and receipt['cleanup_request']['notified']
+    for row in receipt.values():
+        assert set(row) == {'id','capability','operation','state','device_id','device','notified'}
 
 
 def test_recovery_checks_main_witness_first(flow,monkeypatch):

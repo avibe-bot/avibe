@@ -22,6 +22,7 @@ from storage.db import get_cached_sqlite_engine
 from storage.lock import MigrationFileLock, probe_lock_holder, remove_unheld_lock, try_shared_file_lease
 from storage.mobile_store import MobileStore, mobile_store_path
 from storage.models import device_function_settings as settings, state_meta
+from vibe.connection_settings import suspend_elapsed
 from vibe.authorization import AuthorizationContext, current_invocation_authority, instance_owner_context
 
 
@@ -108,7 +109,7 @@ def _release(*, ctx=None, token=None, existing_queue=False, registry_write=False
         config = V2Config.load()
         instance, binding, pairing = _scope(config)
         db.exec_driver_sql('BEGIN IMMEDIATE' if registry_write or not registry_only else 'BEGIN')
-        started = time.monotonic()
+        started = suspend_elapsed()
         proof = mobile_read_proof.validate_schedule_proof_locked(config, db)
         if not proof or (proof.instance_id, proof.binding, proof.pairing_epoch) != (instance, binding, pairing) or not (
                 proof.owner_subject and 0 <= proof.age_seconds < 180):
@@ -129,7 +130,7 @@ def _release(*, ctx=None, token=None, existing_queue=False, registry_write=False
                                         pairing_epoch=pairing, now=now):
             raise MobileError('device_unavailable', 409)
         def confirm(attachment=None):
-            return admission.decide(wall=time.time, monotonic=time.monotonic, proof=proof,
+            return admission.decide(wall=time.time, monotonic=suspend_elapsed, proof=proof,
                                     started=started, attachment=attachment)
 
         if registry_only:
