@@ -294,6 +294,7 @@ scenarios:
       - tests/scenarios/permissions/test_cli_invocation_authority.py::test_permissions_026_health_commands_refuse_represented_nonowners_before_health_work
       - tests/scenarios/permissions/test_cli_invocation_authority.py::test_permissions_026_health_revoke_still_erases_offline
       - tests/scenarios/permissions/test_cli_invocation_authority.py::test_permissions_026_health_authority_failure_precedes_argparse
+      - tests/scenarios/permissions/test_cli_invocation_authority.py::test_permissions_026_health_explicit_context_matches_current_binding_kind
       - tests/scenarios/permissions/test_cli_invocation_authority.py::test_permissions_026_kindless_organization_owner_without_binding_cannot_erase
       - tests/scenarios/permissions/test_cli_invocation_authority.py::test_permissions_026_authority_comes_from_the_caller_env
       - tests/scenarios/permissions/test_cli_invocation_authority.py::test_permissions_026_a_declared_remote_caller_without_provenance_fails_closed

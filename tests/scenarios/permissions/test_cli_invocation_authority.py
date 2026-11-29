@@ -243,6 +243,23 @@ def test_permissions_026_health_authority_failure_precedes_argparse(invoke, monk
     assert 'request_id' in capsys.readouterr().err
 
 
+def test_permissions_026_health_explicit_context_matches_current_binding_kind():
+    from core.mobile_health_authority import require_health_authority
+    from core.mobile_health_contract import MobileError
+
+    def owner(kind):
+        return AuthorizationContext(is_remote=True, subject='owner', instance_id=_INSTANCE_ID,
+                                    instance_role='owner', instance_kind=kind)
+
+    # Same instance id, now bound as an organization. The explicit HTTP caller
+    # doesn't pass through the CLI snapshot restorer that also checks this field.
+    require_health_authority(owner('organization'))
+    require_health_authority(owner(None))
+    with pytest.raises(MobileError) as denied:
+        require_health_authority(owner('personal'))
+    assert (denied.value.code, denied.value.status, denied.value.details) == ('health_owner_session_required', 403, None)
+
+
 def test_permissions_026_kindless_organization_owner_without_binding_cannot_erase(invoke, capsys):
     from config.v2_config import V2Config
 

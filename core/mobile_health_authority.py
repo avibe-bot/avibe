@@ -34,7 +34,8 @@ def require_health_authority(context: AuthorizationContext | None) -> None:
         if (cloud.runtime_credentials() is None or cloud.instance_id != context.instance_id or not binding
                 or binding.get('state') != 'ready' or binding.get('instance_id') != context.instance_id
                 or cloud.instance_kind not in ('personal', 'organization')
-                or binding.get('instance_kind') != cloud.instance_kind):
+                or binding.get('instance_kind') != cloud.instance_kind
+                or (context.instance_kind is not None and context.instance_kind != cloud.instance_kind)):
             raise _refused()
     except Exception:
         # Only authority I/O lives in this boundary. Never turn unknown authority
