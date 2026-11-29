@@ -717,12 +717,12 @@ fn main() {
                     let late = unfocused_window(&handle, "late", true, Step::LaterTurn, what);
                     brought_forward(&late, what);
                     let what = "a window built on screen and without focus, the web view asked directly";
-                    let asked = unfocused_window(&handle, "asked on screen", true, Step::Asked, what);
+                    let asked = unfocused_window(&handle, "asked-on-screen", true, Step::Asked, what);
                     std::thread::sleep(Duration::from_millis(500));
                     native::ask(&asked, "asked on screen, a moment later");
                     brought_forward(&asked, what);
                     let what = "a window built hidden and without focus, the web view asked directly";
-                    let asked = unfocused_window(&handle, "asked hidden", false, Step::Asked, what);
+                    let asked = unfocused_window(&handle, "asked-hidden", false, Step::Asked, what);
                     brought_forward(&asked, what);
                     // The shell's two kinds of window, each with the step at
                     // the shell's moment for it. They are judged at the end,
