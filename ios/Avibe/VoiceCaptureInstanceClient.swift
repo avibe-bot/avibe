@@ -110,6 +110,10 @@ final class VoiceCaptureInstanceClient: NSObject, WKNavigationDelegate {
 
         let available: Bool
         let consent: Consent
+        /// How long the instance takes a repeated `client_message_id` for
+        /// the same send (`client_message_id_hours`); nil for an instance
+        /// that does not say, which may deliver a repeat twice.
+        var dedupeWindow: TimeInterval?
     }
 
     private static let logger = Logger(
@@ -184,8 +188,13 @@ final class VoiceCaptureInstanceClient: NSObject, WKNavigationDelegate {
     /// `GET /api/asr/status`. An instance without the `consent` field
     /// predates the consent question and is refused (`olderAvibe`).
     func status() async throws -> Status {
-        try Self.parseStatus(try await request("GET", "/api/asr/status"))
+        let status = try Self.parseStatus(try await request("GET", "/api/asr/status"))
+        dedupeWindow = status.dedupeWindow
+        return status
     }
+
+    /// What the last `status()` said of repeated sends (`Status.dedupeWindow`).
+    private(set) var dedupeWindow: TimeInterval?
 
     static func parseStatus(_ response: Response) throws -> Status {
         try check(response)
@@ -201,7 +210,15 @@ final class VoiceCaptureInstanceClient: NSObject, WKNavigationDelegate {
         case "declined": consent = .declined
         default: consent = .notAsked
         }
-        return Status(available: body["available"] as? Bool == true, consent: consent)
+        // Whole hours, 1 to 168; anything else says nothing.
+        let hours = (body["client_message_id_hours"] as? NSNumber).flatMap { number -> Int? in
+            guard CFGetTypeID(number) != CFBooleanGetTypeID(), number.doubleValue == Double(number.intValue) else { return nil }
+            return number.intValue
+        }
+        return Status(
+            available: body["available"] as? Bool == true, consent: consent,
+            dedupeWindow: hours.flatMap { (1...168).contains($0) ? TimeInterval($0) * 3600 : nil }
+        )
     }
 
     /// `POST /api/asr/transcribe` with the whole take; the instance relays

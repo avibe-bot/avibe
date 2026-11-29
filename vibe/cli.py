@@ -22243,6 +22243,12 @@ def main():
         except Exception:
             status = 1  # even missing handles or an authority-resolution error has no diagnostic body
         sys.exit(status)
+    if argv[:1] == ["mobile"]:
+        # The whole namespace concerns Health. A refused account gets the same
+        # answer even for malformed leaf arguments; admitted callers keep argparse.
+        from vibe.cli_mobile import dispatch_health_cli
+
+        sys.exit(dispatch_health_cli(argv))
     cache_running_vibe_path()
     if not (argv and argv[0] in (*_INTERNAL_ACTIVATION_COMMANDS, "mcp", "mcp-add", "mcp-discover")):
         parser = build_parser()

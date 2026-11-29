@@ -29,6 +29,9 @@ protocol VoiceCaptureInstance: AnyObject {
     var failures: [String] { get }
     /// The take's one transcription id, kept with it while it is unsent.
     var dictationID: String { get }
+    /// How long the instance takes a repeat of this take's message for the
+    /// same send, as its last `status()` said; nil when it did not say.
+    var dedupeWindow: TimeInterval? { get }
 }
 
 extension VoiceCaptureInstanceClient: VoiceCaptureInstance {}
@@ -1275,9 +1278,36 @@ final class VoiceCaptureController {
         }
         // Once the message POST has been made, its outcome may be unknown
         // (a lost response): it is never repeated, so sending again cannot
-        // deliver the same spoken instruction twice.
+        // deliver the same spoken instruction twice. Unless the instance
+        // said it takes a repeat for the same send (`client_message_id`):
+        // then the same POST, word for word, may be made again.
         var posted = false
+        // This attempt repeats a POST made before: its fate stays unknown,
+        // whatever this attempt is answered.
+        var repeating = false
         do {
+            if let entry = take.entry, entry.resendable(at: environment.now()),
+               let message = entry.postedMessage, let path = entry.postedPath {
+                guard byUser || isRecent(take) else { return .tooLate }
+                posted = true
+                repeating = true
+                let earlier = environment.earlier()
+                try await take.instance.postMessage(
+                    message, to: path, capture: take.capture, timing: timing(of: take),
+                    earlier: earlier.isEmpty ? nil : earlier.joined(separator: " | "),
+                    // Metadata only: a repeat later than the first POST says
+                    // when it was spoken even where the words cannot.
+                    spokenAt: entry.postedSpokenAt ?? lateStamp(of: take)
+                )
+                environment.dropEarlier(earlier)
+                record("deliver: sent again (posted before)")
+                guard generation == sendGeneration else { return .superseded }
+                return .sent(take.text ?? message)
+            }
+            // Begun before and no longer a repeat the instance would know
+            // (past its window, or it never said): it may have arrived, and
+            // a new POST could deliver it twice.
+            if take.entry?.posted == true { return .unknown }
             if take.text == nil {
                 let audio = try Data(contentsOf: audioURL(of: take))
                 take.text = try await take.instance.transcribe(
@@ -1291,12 +1321,26 @@ final class VoiceCaptureController {
             // The requests above may have outlasted the take's window (a
             // slow transcription, the App suspended meanwhile).
             guard byUser || isRecent(take) else { return .tooLate }
+            // Sent later than it was spoken: its first line says when, so
+            // the main Bot does not take it for an instruction given now.
+            let stamp = lateStamp(of: take)
+            let message = stamp == nil
+                ? text
+                : VoiceCaptureLateNote.message(text, spoken: spokenAt(take), now: environment.now())
             // On disk before it is made: after a relaunch the POST is
-            // never made again. A marker that cannot be written means no
-            // POST: it could not be told from one that never began.
+            // never made again, or made again word for word where the
+            // instance takes a repeat for the same send. A marker that
+            // cannot be written means no POST: it could not be told from
+            // one that never began.
             if var entry = take.entry {
                 entry.text = take.text
                 entry.posted = true
+                entry.postedMessage = message
+                entry.postedPath = path
+                entry.postedSpokenAt = stamp
+                entry.resendUntil = take.instance.dedupeWindow.map {
+                    environment.now().addingTimeInterval($0 - Self.resendMargin)
+                }
                 do {
                     try environment.outbox?.update(entry)
                 } catch {
@@ -1307,12 +1351,6 @@ final class VoiceCaptureController {
             }
             posted = true
             let earlier = environment.earlier()
-            // Sent later than it was spoken: its first line says when, so
-            // the main Bot does not take it for an instruction given now.
-            let stamp = lateStamp(of: take)
-            let message = stamp == nil
-                ? text
-                : VoiceCaptureLateNote.message(text, spoken: spokenAt(take), now: environment.now())
             try await take.instance.postMessage(
                 message, to: path, capture: take.capture, timing: timing(of: take),
                 earlier: earlier.isEmpty ? nil : earlier.joined(separator: " | "),
@@ -1328,10 +1366,19 @@ final class VoiceCaptureController {
             // is over, and provably nothing went out, the POST included.
             if failure == .closed { return .superseded }
             guard posted ? generation == sendGeneration : current else { return .superseded }
+            // Made again later, word for word: the instance will not deliver
+            // it twice. Only where the answer was lost on the way (the
+            // instance unreachable, or a 5xx such as its `dispatch_pending`);
+            // any other answer is definitive, and a repeat gets it again.
+            if posted, take.entry?.resendable(at: environment.now()) == true, Self.answerLost(failure) {
+                return .kept(.offline, automatic: true)
+            }
             if posted, failure != .consentRequired, failure != .signIn { return .unknown }
-            if posted, var entry = take.entry {
+            if posted, !repeating, var entry = take.entry {
                 // The instance said no to the POST (sign in, or consent):
-                // it provably did not arrive, so it may be made again.
+                // it provably did not arrive, so it may be made again. (A
+                // repeat stays one: the first POST's fate is still unknown,
+                // and only the same words are the same send.)
                 entry.posted = false
                 try? environment.outbox?.update(entry)
                 take.entry = entry
@@ -1349,6 +1396,7 @@ final class VoiceCaptureController {
         } catch {
             record("deliver: failed \(error)")
             guard posted ? generation == sendGeneration : current else { return .superseded }
+            if posted, take.entry?.resendable(at: environment.now()) == true { return .kept(.offline, automatic: true) }
             return posted ? .unknown : .kept(.transcriptionFailed, automatic: false)
         }
     }
@@ -1643,6 +1691,21 @@ final class VoiceCaptureController {
     /// (Product, 11-20).
     static let automaticWindow: TimeInterval = 10 * 60
 
+    /// How much shorter than the instance's window a repeat of a POST is
+    /// trusted: the phone's clock and the instance's may differ, and the
+    /// instance counts from when the first POST arrived.
+    static let resendMargin: TimeInterval = 60 * 60
+
+    /// The POST's answer did not come back, so a repeat may still deliver
+    /// it: the instance could not be reached, or answered 5xx.
+    static func answerLost(_ failure: VoiceCaptureInstanceClient.Failure) -> Bool {
+        switch failure {
+        case .offline, .directFault: return true
+        case .server(let status, _): return status >= 500
+        default: return false
+        }
+    }
+
     /// When the take was spoken: the end of its recording.
     private func spokenAt(_ take: Take) -> Date {
         take.endedAt ?? take.startedAt
@@ -1892,7 +1955,9 @@ final class VoiceCaptureController {
                 removed = true
                 continue
             }
-            guard !entry.posted else {
+            // A POST begun before is made again only where the instance
+            // takes a repeat for the same send, within its window.
+            guard !entry.posted || entry.resendable(at: environment.now()) else {
                 noteRestored("sendUnknown", entry)
                 outbox.remove(entry)
                 removed = true
