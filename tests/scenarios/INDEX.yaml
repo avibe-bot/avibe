@@ -113,6 +113,7 @@ capabilities:
       - tests/test_model_hub_migration_bearer.py
       - tests/test_model_hub_transport_leases.py
       - tests/test_model_hub_hosted_executor.py
+      - tests/test_model_hub_keenable.py
       - tests/test_model_hub_parallel.py
       - tests/test_model_hub_keyless_catalog.py
       - tests/test_model_hub_search_chain.py
