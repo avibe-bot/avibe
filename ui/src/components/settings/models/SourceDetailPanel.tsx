@@ -21,7 +21,7 @@ import { GuardImpact } from './GuardImpact';
 import { HostedCapabilityChips } from './HostedCapabilityChips';
 import { modelCapabilities } from './hostedTools';
 import { searchServicesActive, serviceVendorForSource, webSearchTool, isSyntheticKeylessSource, keylessEndpoint as catalogKeylessEndpoint } from './searchServices';
-import { SearchServiceSettings, SearchVendorGlyph, ServiceMonthLine } from './SearchServiceParts';
+import { SearchServiceSettings, SearchVendorGlyph, SearchVendorPrivacy, ServiceMonthLine } from './SearchServiceParts';
 import { FetchServiceSettings } from './WebFetchOrder';
 import { webFetchTool, fetchVendorForSource } from './webFetch';
 import { confirmGuardPlan, sendAgreed, unansweredRefusal } from './guardedWrite';
@@ -906,6 +906,7 @@ export const SourceDetailPanel: React.FC<{
           {fetchSettings}
           <div className="model-hub-tool-note flex flex-col gap-2 px-5 py-4">
             {keylessBuiltin && keylessEndpoint && <p>{t('settings.models.searchServices.keylessQueryDestination', { endpoint: keylessEndpoint })}</p>}
+            <SearchVendorPrivacy privacy={serviceVendor?.privacy} />
             <p>{t(keylessBuiltin ? 'settings.models.searchServices.keylessCustody' : 'settings.models.searchServices.custody')}</p>
           </div>
         </div>

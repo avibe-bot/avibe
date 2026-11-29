@@ -178,36 +178,65 @@ def _catalog_path() -> Path:
     return Path(__file__).resolve().parents[1] / "data" / "api_key_vendors.json"
 
 
+_FORBIDDEN_STATIC_HEADERS = frozenset({"authorization", "x-api-key", "cookie", "host", "mcp-session-id"})
+
+
+def _valid_static_headers(headers: object) -> bool:
+    return isinstance(headers, dict) and not any(
+        not isinstance(key, str) or not key.strip() or not isinstance(value, str)
+        or key.strip().lower() in _FORBIDDEN_STATIC_HEADERS
+        or any(c in key + value for c in "\r\n")
+        for key, value in headers.items()
+    )
+
+
 def _validate_search_catalog(item: object, *, protocol: str, built_in: bool = False) -> dict[str, Any] | None:
     if item is None:
         return None
     if not isinstance(item, dict):
         raise ValueError("api-key vendor search catalog is invalid")
     required = {"service_id", "endpoint", "auth", "request", "result", "limits", "price", "free_check", "service_refused_statuses", "outcomes", "billing", "tool_only"}
+    optional = {"headers", "privacy"}
     if protocol != "search":
         required.add("auto_enroll")
     if built_in:
-        required.update({"default_enabled", "default_in_chain", "mcp"})
-    if set(item) != required:
+        required.update({"default_enabled", "default_in_chain"})
+        optional.add("mcp")
+    if not (required <= set(item) <= (required | optional)):
         raise ValueError("api-key vendor search catalog is invalid")
     if built_in:
-        mcp = item.get("mcp")
         if (
             item.get("auth") != "none"
             or type(item.get("default_enabled")) is not bool
             or type(item.get("default_in_chain")) is not bool
-            or not isinstance(mcp, dict)
-            or set(mcp) != {"tool", "required_arguments", "headers"}
-            or not isinstance(mcp.get("tool"), str) or not mcp["tool"].strip()
-            or not isinstance(mcp.get("required_arguments"), list) or not mcp["required_arguments"]
-            or any(not isinstance(key, str) or not key for key in mcp["required_arguments"])
-            or not isinstance(mcp.get("headers"), dict)
-            or any(not isinstance(key, str) or not isinstance(value, str)
-                   or key.lower() in {"authorization", "x-api-key", "cookie", "host", "mcp-session-id"}
-                   or any(c in key + value for c in "\r\n")
-                   for key, value in mcp["headers"].items())
         ):
-            raise ValueError("api-key vendor keyless MCP catalog is invalid")
+            raise ValueError("api-key vendor keyless search catalog is invalid")
+        if "mcp" in item:
+            mcp = item.get("mcp")
+            if (
+                not isinstance(mcp, dict)
+                or set(mcp) != {"tool", "required_arguments", "headers"}
+                or not isinstance(mcp.get("tool"), str) or not mcp["tool"].strip()
+                or not isinstance(mcp.get("required_arguments"), list) or not mcp["required_arguments"]
+                or any(not isinstance(key, str) or not key for key in mcp["required_arguments"])
+                or not _valid_static_headers(mcp.get("headers"))
+            ):
+                raise ValueError("api-key vendor keyless MCP catalog is invalid")
+    if "headers" in item and not _valid_static_headers(item.get("headers")):
+        raise ValueError("api-key vendor search catalog headers are invalid")
+    if "privacy" in item:
+        privacy = item.get("privacy")
+        try:
+            privacy_url = normalize_model_hub_base_url(privacy.get("url")) if isinstance(privacy, dict) else None
+        except ValueError:
+            privacy_url = None
+        if (
+            not isinstance(privacy, dict)
+            or set(privacy) != {"provider", "url"}
+            or not isinstance(privacy.get("provider"), str) or not privacy["provider"].strip()
+            or privacy_url is None or urlsplit(privacy_url).scheme != "https"
+        ):
+            raise ValueError("api-key vendor search catalog privacy is invalid")
     endpoint = normalize_model_hub_base_url(item.get("endpoint"))
     if endpoint is None or urlsplit(endpoint).scheme != "https":
         raise ValueError("api-key vendor search catalog endpoint is invalid")

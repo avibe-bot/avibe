@@ -3011,7 +3011,11 @@ def test_shipped_api_key_vendor_catalog_matches_its_schema() -> None:
 
 
 @pytest.mark.parametrize("vendor,protocol,snippet", [
-    ("deepseek", "openai_chat", "summary"), ("tavily", "search", "content"), ("exa", "search", "highlights"),
+    ("deepseek", "openai_chat", "summary"),
+    ("tavily", "search", "content"),
+    ("exa", "search", "highlights"),
+    ("keenable", "search", "snippet"),
+    ("keenable-public", "search", "snippet"),
 ])
 def test_search_catalog_maps_only_snippets_without_page_text_or_surcharges(vendor, protocol, snippet) -> None:
     """The bundled wire mapping is the owner of what S2 may request: no paid page text.
@@ -3022,7 +3026,7 @@ def test_search_catalog_maps_only_snippets_without_page_text_or_surcharges(vendo
     service = search_service(vendor, protocol)
     assert set(service["request"]) == (
         {"method", "query", "results"} | ({"highlights"} if vendor == "exa" else set())
-        | ({"defaults"} if vendor in {"exa", "tavily"} else set())
+        | ({"defaults"} if vendor in {"exa", "tavily", "keenable", "keenable-public"} else set())
     )
     assert set(service["result"]) == {"results", "url", "title", "snippet", "page_age"} | (
         {"reported_cost"} if vendor == "exa" else set()
@@ -3078,14 +3082,22 @@ def test_search_query_limits_use_only_documented_vendor_bounds() -> None:
     assert {
         entry.id: entry.search["limits"]["query_max_chars"]
         for entry in api_key_vendor_catalog() if entry.search is not None
-    } == {"deepseek": 128, "tavily": None, "exa": None, "exa-mcp": None, "parallel-mcp": None}
+    } == {
+        "deepseek": 128,
+        "tavily": None,
+        "exa": None,
+        "keenable": None,
+        "exa-mcp": None,
+        "parallel-mcp": None,
+        "keenable-public": None,
+    }
 
 
 def test_only_deepseek_search_auto_enrolls_model_sources() -> None:
     enrolled = [entry.id for entry in api_key_vendor_catalog() if entry.search and entry.search.get("auto_enroll")]
     assert enrolled == ["deepseek"]
     assert search_service("deepseek", "openai_chat")["auto_enroll"] is True
-    for vendor in ("tavily", "exa"):
+    for vendor in ("tavily", "exa", "keenable"):
         assert "auto_enroll" not in search_service(vendor, "search")
 
 
@@ -3107,7 +3119,7 @@ def test_model_search_auto_enrollment_matches_schema_and_runtime(auto_enroll) ->
             _validate_search_catalog(row["search"], protocol="openai_chat")
 
 
-@pytest.mark.parametrize("vendor", ["deepseek", "tavily", "exa"])
+@pytest.mark.parametrize("vendor", ["deepseek", "tavily", "exa", "keenable"])
 @pytest.mark.parametrize("results_max", [1, 5, 100, 101, 0, -1, True, 1.5, "100", None])
 def test_search_catalog_results_ceiling_matches_schema_and_runtime(vendor, results_max) -> None:
     catalog = json.loads(Path("vibe/data/api_key_vendors.json").read_text(encoding="utf-8"))
@@ -3124,6 +3136,52 @@ def test_search_catalog_results_ceiling_matches_schema_and_runtime(vendor, resul
     else:
         with pytest.raises(ValueError, match="results maximum"):
             _validate_search_catalog(row["search"], protocol=row["protocol"])
+
+
+@pytest.mark.parametrize(("headers", "valid"), [
+    ({"X-Keenable-Title": "Avibe"}, True),
+    ({}, True),
+    ({"Authorization": "Bearer secret"}, False),
+    ({"x-api-key": "secret"}, False),
+    ({"Cookie": "sid=1"}, False),
+    ({"Host": "evil.invalid"}, False),
+    ({"Mcp-Session-Id": "abc"}, False),
+    ({"X-Test": "bad\r\nvalue"}, False),
+    ({"": "blank-key"}, False),
+    ({"X-Num": 1}, False),
+    (["X-Keenable-Title"], False),
+])
+def test_search_catalog_static_headers_validation(headers, valid) -> None:
+    catalog = json.loads(Path("vibe/data/api_key_vendors.json").read_text(encoding="utf-8"))
+    row = next(row for row in catalog if row["id"] == "keenable-public")
+    row["search"]["headers"] = headers
+    if valid:
+        assert _validate_search_catalog(row["search"], protocol="search", built_in=True)["headers"] == headers
+    else:
+        with pytest.raises(ValueError, match="headers"):
+            _validate_search_catalog(row["search"], protocol="search", built_in=True)
+
+
+@pytest.mark.parametrize(("privacy", "valid"), [
+    ({"provider": "Keenable", "url": "https://docs.keenable.ai/data-privacy"}, True),
+    ({"provider": "", "url": "https://docs.keenable.ai/data-privacy"}, False),
+    ({"provider": "Keenable", "url": "http://docs.keenable.ai/data-privacy"}, False),
+    ({"provider": "Keenable", "url": "javascript:alert(1)"}, False),
+    ({"provider": "Keenable"}, False),
+    ({"provider": "Keenable", "url": "https://docs.keenable.ai/data-privacy", "extra": 1}, False),
+    ("https://docs.keenable.ai/data-privacy", False),
+])
+def test_search_catalog_privacy_metadata_matches_schema_and_runtime(privacy, valid) -> None:
+    catalog = json.loads(Path("vibe/data/api_key_vendors.json").read_text(encoding="utf-8"))
+    row = next(row for row in catalog if row["id"] == "keenable")
+    row["search"]["privacy"] = privacy
+    schema = json.loads(Path("vibe/data/api_key_vendors.schema.json").read_text(encoding="utf-8"))
+    assert Draft7Validator(schema).is_valid([row]) is valid
+    if valid:
+        assert _validate_search_catalog(row["search"], protocol="search")["privacy"] == privacy
+    else:
+        with pytest.raises(ValueError, match="privacy"):
+            _validate_search_catalog(row["search"], protocol="search")
 
 
 @pytest.mark.parametrize(

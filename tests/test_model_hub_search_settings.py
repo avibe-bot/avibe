@@ -484,6 +484,8 @@ async def test_active_service_read_validates_without_paid_calls(tmp_path):
         expected = {"id", "name", "price", "free_tier", "facts", "results_max", "source_ids"}
         if vendor["facts"].get("built_in"):
             expected.add("endpoint")
+        if api_key_vendors.api_key_vendor_entry(vendor["id"]).search.get("privacy") is not None:
+            expected.add("privacy")
         assert set(vendor) == expected
         assert vendor["price"]["extra"] == []
     validator = Draft7Validator({"$ref": CONTRACT + "#/definitions/ServiceExecutor"}, registry=_api_response_registry())
@@ -521,7 +523,9 @@ def test_http_tools_put_and_read_preserve_patch_and_active_contract(tmp_path, mo
                     registry=_api_response_registry()).validate(written)
     web = written["hosted_tools"]["tools"][0]
     assert web["prefer_native"] is False and web["services"] == {TAVILY: {"results": 7, "enabled": False}}
-    assert {vendor["id"] for vendor in web["service_vendors"]} == {"deepseek", "tavily", "exa", "exa-mcp", "parallel-mcp"}
+    assert {vendor["id"] for vendor in web["service_vendors"]} == {
+        "deepseek", "tavily", "exa", "keenable", "exa-mcp", "parallel-mcp", "keenable-public",
+    }
     assert [(row["source_id"], row["kind"]) for row in web["executor_candidates"]] == [
         (EXA, "service"), (DEEPSEEK, "service"), (KEYLESS_EXA_SOURCE_ID, "service"), (MODEL, "model"), (TAVILY, "service"),
     ]

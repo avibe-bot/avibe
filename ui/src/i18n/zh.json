@@ -3223,11 +3223,13 @@
         "keylessCustody": "已添加服务的密钥由模型网关保管；免费内置服务无需密钥，也不会把密钥交给模型或 Agent。",
         "queryDestination": "搜索词会发送给执行搜索的服务。",
         "queryVendor": "搜索词会发送给 {{vendor}}。",
+        "privacyNote": "搜索内容会发送给 {{provider}}，按它的数据政策处理。",
+        "privacyPolicy": "数据与隐私",
         "placement": "新增搜索服务会排在模型代搜之前，已保存的顺序也一样；可在 工具 › 网页搜索 中调整顺序。",
         "noModels": "搜索服务 · 不提供模型",
         "modelsAndSearch": "同一个供应商提供模型和网页搜索",
         "createModelSource": "将在官方接口添加普通 {{vendor}} 供应商，同一个密钥提供模型和网页搜索。",
-        "dialogDescription": "Tavily、Exa 只提供搜索，不提供模型。DeepSeek 通过普通模型供应商提供搜索，与模型共用密钥和健康状态。",
+        "dialogDescription": "搜索服务只提供网页搜索，不提供模型。",
         "added": "已添加",
         "inOrder": "已在搜索顺序中",
         "addedUnused": "已添加 · 未用于搜索",
@@ -3261,13 +3263,16 @@
         "monthReported": "厂商报告 {{usd}}",
         "openUsage": "查看用量",
         "vendorName": {
-          "exa-mcp": "Exa（免费）"
+          "exa-mcp": "Exa（免费）",
+          "keenable-public": "Keenable（免费）"
         },
         "vendor": {
           "deepseek": "通过官方 DeepSeek 供应商搜索，有结果才计费，空结果、失败和超时不计费。",
           "tavily": "为 AI Agent 设计的基础网页搜索，返回与搜索词相关的片段。",
           "exa": "语义网页搜索，查询相关的高亮片段已包含在搜索价格中。",
-          "exa-mcp": "无需密钥的 Exa 搜索，免费但按 IP 限流；无需设置。"
+          "keenable": "为 AI Agent 设计的网页搜索，返回与搜索词相关的片段。",
+          "exa-mcp": "无需密钥的 Exa 搜索，免费但按 IP 限流；无需设置。",
+          "keenable-public": "无需密钥的 Keenable 搜索，免费但按 IP 限流；无需设置。"
         },
         "noKey": "无需密钥",
         "priceFootnote": "价格为 API 标价；模型代搜另计模型 token，实际以账单为准。",

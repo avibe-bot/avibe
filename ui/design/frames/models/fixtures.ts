@@ -313,9 +313,11 @@ export const hostedTools = ({ tavilyAdded = true, tavilyRevoked = false, paralle
         service_vendors: [
           { id: 'tavily', name: 'Tavily', results_max: 20, price: price('search', 8), free_tier: '1,000 credits / month', source_ids: tavilyIds, facts: { tool_only: true, auto_enroll: false, free_check: true } },
           { id: 'exa', name: 'Exa', results_max: 10, price: price('search', 7), free_tier: null, source_ids: [], facts: { tool_only: true, auto_enroll: false, free_check: false } },
+          { id: 'keenable', name: 'Keenable', results_max: 50, price: price('search', 4), free_tier: null, source_ids: [], privacy: { provider: 'Keenable', url: 'https://docs.keenable.ai/data-privacy' }, facts: { tool_only: true, auto_enroll: false, free_check: false } },
           { id: 'deepseek', name: 'DeepSeek', results_max: 50, price: price('search', 0.75), free_tier: null, source_ids: [], facts: { tool_only: false, auto_enroll: true, free_check: true } },
           { id: 'exa-mcp', name: 'Exa (free)', results_max: 100, price: price('search', 0), free_tier: 'Free; IP rate-limited', source_ids: ['src_exakeyless'], endpoint: 'https://mcp.exa.ai/mcp?tools=web_search_advanced_exa,web_fetch_exa', facts: { tool_only: true, auto_enroll: false, free_check: false, built_in: true, requires_setup: false, default_enabled: true } },
           { id: 'parallel-mcp', name: 'Parallel (free)', results_max: 10, price: price('search', 0), free_tier: 'Free; IP rate-limited', source_ids: ['src_parallelkeyless'], endpoint: 'https://mcp.parallel.ai/mcp', facts: { tool_only: true, auto_enroll: false, free_check: false, built_in: true, requires_setup: false, default_enabled: false } },
+          { id: 'keenable-public', name: 'Keenable (free)', results_max: 50, price: price('search', 0), free_tier: 'Free; IP rate-limited', source_ids: ['src_keenablekeyless'], endpoint: 'https://api.keenable.ai/v1/search/public', privacy: { provider: 'Keenable', url: 'https://docs.keenable.ai/data-privacy' }, facts: { tool_only: true, auto_enroll: false, free_check: false, built_in: true, requires_setup: false, default_enabled: false } },
         ],
       },
       {

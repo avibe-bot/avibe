@@ -259,12 +259,12 @@ def _search_chain(
     auto_model_services = [
         source for source in ordered
         if source.protocol != "search"
-        and source.id != KEYLESS_EXA_SOURCE_ID
+        and not is_builtin_search_source_id(source.id)
         and model_hub_search_service(source) is not None
     ]
     model_sources = [
         source for source in ordered
-        if source.id != KEYLESS_EXA_SOURCE_ID
+        if not is_builtin_search_source_id(source.id)
         and model_hub_search_service(source) is None
     ]
     sources = first + [source for source in tool_services if source not in first]
@@ -613,6 +613,7 @@ def _service_vendors(config: ModelHubConfig) -> list[dict[str, Any]]:
             "price": {**service["price"], "extra": [dict(part) for part in service["price"]["extra"]]},
             "free_tier": "Free; IP rate-limited" if vendor.built_in else None,
             **({"endpoint": service["endpoint"]} if vendor.built_in else {}),
+            **({"privacy": dict(service["privacy"])} if isinstance(service.get("privacy"), Mapping) else {}),
             "facts": {
                 "tool_only": service["tool_only"],
                 "auto_enroll": bool(service.get("auto_enroll")),

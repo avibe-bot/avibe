@@ -163,6 +163,16 @@
         "name": { "type": "string", "minLength": 1 },
         "price": { "$ref": "#/definitions/ServiceListPrice" },
         "endpoint": { "type": "string", "format": "uri", "description": "The catalog-owned destination of an anonymous search service." },
+        "privacy": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["provider", "url"],
+          "description": "Optional catalog-declared data-policy provider name and policy link.",
+          "properties": {
+            "provider": { "type": "string", "minLength": 1 },
+            "url": { "type": "string", "format": "uri", "pattern": "^https://" }
+          }
+        },
         "free_tier": { "type": ["string", "null"], "description": "Catalog-verified free-tier description, null when unknown (not a claim of no free tier). The built-in keyless Exa row may state its free IP-rate-limited access." },
         "facts": {
           "type": "object",
