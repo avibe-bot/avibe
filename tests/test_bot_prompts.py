@@ -169,7 +169,7 @@ def test_roster_prompt_matches_plan_drafts_and_teaches_one_reporting_mechanism()
 
 @pytest.mark.parametrize("source,heading", [
     ("bot-main.md", "### The main Bot\n"),
-    ("bot-harness.md", "### Handing out work (every Bot, after the main Bot's section)\n"),
+    ("bot-harness.md", "### How you work (every Bot, after the main Bot's section)\n"),
 ])
 def test_bot_prompts_match_their_plan_drafts(source, heading):
     root = Path(__file__).resolve().parents[1]
@@ -181,23 +181,22 @@ def test_bot_prompts_match_their_plan_drafts(source, heading):
 
 
 @pytest.mark.parametrize("bot", [_MAIN, _CSO], ids=["main", "custom"])
-def test_every_bot_keeps_the_boundary_once_in_the_shared_section(bot):
-    """Owner decisions (bots.md D9): no Bot does the work itself (2026-11-09); a fact one command or read settles
-    is checked first-hand and anything longer is handed out (2026-11-18); a search or anything needing sources or a
-    comparison is not one read (2026-11-19)."""
+def test_every_bot_keeps_the_boundary_once_with_its_reason(bot):
+    """Owner decisions (bots.md D9): a Bot does not do the work itself (2026-11-09); a fact one command or read
+    settles is checked first-hand and anything longer goes to a Session (2026-11-18); a search or a comparison is
+    not one read (2026-11-19). Reworked 2026-11-30 to give the reason instead of the rule."""
     blocks = _blocks(enabled_agents=_ROSTER, bot=bot)
     shared = blocks["bot-harness-prompt"]
-    assert "finding out" not in shared
+    bot_text = "".join(text for module, text in blocks.items() if module.startswith("bot-"))
     for line in (
-        "apart from that you do no work yourself.",
-        "anything that needs getting done goes to a Session",
-        "When one command or one read settles a fact (a PR's state, a Session's last message, a file), check it"
-        " yourself. A search, or anything that needs sources or a comparison, is not one read; hand it to a Session."
-        " Tell the user what you saw; when you pass on what a Session said, say so. Hand anything longer"
-        " to a Session.",
+        "the work itself happens in Sessions you bring in.",
+        "so work done here costs the most, and while you work everyone who writes to you waits.",
+        "Check a fact yourself when one read or command settles it; anything that takes searching, comparing or"
+        " several steps goes to a Session",
+        "say so when you pass on what someone else said.",
     ):
-        assert shared.index(line) < shared.index("`vibe agent run` hands work")
-        assert "".join(text for module, text in blocks.items() if module.startswith("bot-")).count(line) == 1
+        assert bot_text.count(line) == 1 and line in shared
+    assert "you do no work yourself" not in shared
 
 
 @pytest.mark.parametrize("bot", [_MAIN, _CSO], ids=["main", "custom"])
@@ -221,41 +220,33 @@ def test_every_bot_keeps_the_record_based_memory_and_agreement_rules_once(bot):
 
 @pytest.mark.parametrize("bot", [_MAIN, _CSO], ids=["main", "custom"])
 def test_every_bot_keeps_the_brief_and_user_message_rules_once(bot):
-    """Owner-approved wording 2026-11-18 (bots.md D9), folded into "Handing out work"."""
+    """Owner-approved wording 2026-11-18 (bots.md D9), reworked 2026-11-30: what a brief says, and when to write."""
     blocks = _blocks(enabled_agents=_ROSTER, bot=bot)
     shared = blocks["bot-harness-prompt"]
     bot_text = "".join(text for module, text in blocks.items() if module.startswith("bot-"))
     for line in (
-        "In a brief, say what the Session may decide without you.",
-        "When the user writes while you are working, answer them before anything else.",
-        "Before sending them a message, ask whether it changes what they will do or decide; if not, keep it for"
-        " your next message.",
+        "say the goal, what is decided, what it may decide without you, and what to report.",
+        "When they write while you are working, answer them first; otherwise write only what changes what they will"
+        " do or decide.",
     ):
         assert bot_text.count(line) == 1 and line in shared
-    assert shared.index("say the goal, what is decided, and what to report. In a brief") > 0
 
 
 @pytest.mark.parametrize("bot", [_MAIN, _CSO], ids=["main", "custom"])
 def test_every_bot_always_passes_a_model_and_effort(bot):
-    """Owner-approved wording 2026-11-19 (bots.md D9): a run that starts a Session always names its model, and an
-    effort whenever that model offers one; the CLI refuses both for `--session-id` and `--bot`, and refuses any effort
-    for a model without one."""
+    """Owner-approved wording 2026-11-19 (bots.md D9): a run that starts a Session names its model, and an effort
+    whenever that model offers one."""
     shared = _blocks(enabled_agents=_ROSTER, bot=bot)["bot-harness-prompt"]
-    assert (
-        "When you start a Session, always pass `--model`, and `--reasoning-effort` whenever that model offers one,"
-        " choosing from `vibe agent models <agent>`, and when work under way needs another model, switch the Session that holds it with `vibe session update` instead of"
-        " starting over; the `choose-model` Skill helps, and what the user has told you comes first."
-    ) in shared
-    assert "a model that suits the work" not in shared and "Always pass" not in shared and "pass both" not in shared
+    assert "Pass `--model`, and `--reasoning-effort` when the model has one" in shared
+    assert "the `choose-model` Skill helps; what the user told you comes first" in shared
 
 
-def test_bot_harness_prompt_teaches_read_receipts():
-    built = _blocks(enabled_agents=_ROSTER, bot=_CSO)["bot-harness-prompt"]
-    assert "read receipt with its last reply" in built
-    assert "handles your message without writing back" in built
-    assert "following up is yours when you were waiting on it" in built
-    assert "goes idle without answering" not in built
-    assert "--no-reply" in built and "immediate notice" in built
+def test_a_bot_learns_read_receipts_from_the_roster_once():
+    """Since 2026-11-30 the Bot section does not repeat what the roster's Agent rules teach every Session."""
+    blocks = _blocks(enabled_agents=_ROSTER, bot=_CSO)
+    text = "".join(blocks.values())
+    assert text.count("read receipt with the last reply") == 1 and "read receipt" not in blocks["bot-harness-prompt"]
+    assert text.count("`--no-reply`") == 1
 
 
 def test_bots_get_no_messaging_guidance_in_their_system_prompt():
