@@ -7,6 +7,7 @@ import json
 import time
 
 from config.v2_config import V2Config, config_file_lock
+from core import device_channel_release
 from core import device_channel_contract as wire
 from core.handlers.mobile_health import live_owner
 from core.mobile_health_contract import MobileError, object_fields
@@ -34,31 +35,50 @@ def _scope(config):
     return scope
 
 
+def _enabled():
+    if not device_channel_release.SHIPS_V1:
+        raise MobileError('not_found', 404)
+
+
+@contextmanager
+def _scope_write(expected):
+    with config_file_lock(), get_cached_sqlite_engine().begin() as db:
+        db.exec_driver_sql('BEGIN IMMEDIATE')
+        if expected != _scope(V2Config.load()) or registry.device_registry.binding_retired(db, expected[1]):
+            raise MobileError('instance_eligibility_unavailable', 503)
+        yield db
+
+
 @contextmanager
 def _live_transaction():
+    _enabled()
     config = V2Config.load()
     expected = _scope(config)
+    with _scope_write(expected) as db:
+        ticket = registry.reserve_observation(db, expected[1], expected[0])
     started = time.monotonic()
     observed = live_owner(config)
     if not observed.get('owner_subject') or observed['id'] != expected[0]:
         raise MobileError('instance_not_eligible', 403)
-    owner = registry.Owner(expected[1], expected[0], observed['owner_subject'])
-    with config_file_lock(), get_cached_sqlite_engine().begin() as db:
-        db.exec_driver_sql('BEGIN IMMEDIATE')
-        if (expected != _scope(V2Config.load()) or registry.device_registry.binding_retired(db, owner.binding)
-                or not 0 <= time.monotonic() - started < 180):
+    owner = registry.Owner(expected[1], expected[0], observed['owner_subject'], expected[2])
+    # Commit the transition separately: refusing the operation must never roll it back.
+    with _scope_write(expected) as db:
+        registry.observe(db, owner, ticket, int(time.time()))
+    with _scope_write(expected) as db:
+        if not registry.observation_current(db, owner, ticket) or not 0 <= time.monotonic() - started < 180:
             raise MobileError('instance_eligibility_unavailable', 503)
         yield db, owner, int(time.time())
 
 
 def issue_link(viewer, instance, data):
+    _enabled()
     object_fields(data, {'challenge'}, {'mode'})
     if ('mode' in data and data['mode'] != 'rotate') or not isinstance(data['challenge'], str) or not registry.TOKEN.fullmatch(data['challenge']):
         raise MobileError('invalid_payload')
     if not viewer or not viewer[2] or not viewer[3] or not instance:
         raise MobileError('instance_not_eligible', 403)
     binding, subject, _, sid = viewer
-    expected = registry.Owner(binding, instance, subject)
+    expected = registry.Owner(binding, instance, subject, _scope(V2Config.load())[2])
     with get_cached_sqlite_engine().connect() as db:
         registry.issuer(db, expected, sid, int(time.time()))
     with _live_transaction() as (db, owner, now):
@@ -68,12 +88,13 @@ def issue_link(viewer, instance, data):
 
 
 def redeem_link(data, prior):
+    _enabled()
     object_fields(data, {'code', 'credential'})
     registry.digest(data['credential'])
     with get_cached_sqlite_engine().connect() as db:
-        registry.precheck_redeem(db, data['code'], data['credential'], int(time.time()))
+        registry.precheck_redeem(db, data['code'], data['credential'], prior, int(time.time()))
     with _live_transaction() as (db, owner, now):
-        return registry.redeem(db, owner, data['code'], data['credential'], prior, now, store_factory=_existing_store)
+        return registry.redeem(db, owner, data['code'], data['credential'], prior, now)
 
 
 def _existing_store():
@@ -83,6 +104,7 @@ def _existing_store():
 
 
 def report_manifest(token, data):
+    _enabled()
     with get_cached_sqlite_engine().connect() as db:
         registry.known_device(db, token, int(time.time()))
     manifest = wire.manifest(data)

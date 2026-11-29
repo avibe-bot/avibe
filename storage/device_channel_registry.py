@@ -15,7 +15,7 @@ from core.mobile_health_contract import MobileError
 from storage import device_registry
 from storage.models import (
     device_channel_codes as codes, device_channel_links as links, device_channel_digests as digests,
-    device_health_links as legacy, remote_device_sessions as sessions,
+    device_channel_observations as observations, remote_device_sessions as sessions,
 )
 
 IDLE = 60 * 86400
@@ -27,6 +27,34 @@ class Owner:
     binding: str
     instance: str
     subject: str
+    pairing_epoch: str
+
+
+def reserve_observation(conn, binding, instance):
+    key = and_(observations.c.binding == binding, observations.c.instance_id == instance)
+    stmt = insert(observations).values(binding=binding, instance_id=instance, issued=1, applied=0)
+    conn.execute(stmt.on_conflict_do_update(index_elements=['binding', 'instance_id'],
+                                           set_={'issued': observations.c.issued + 1}))
+    return conn.scalar(select(observations.c.issued).where(key))
+
+
+def observe(conn, owner, sequence, now):
+    key = and_(observations.c.binding == owner.binding, observations.c.instance_id == owner.instance)
+    current = conn.execute(select(observations).where(key)).mappings().one()
+    if sequence <= current['applied']:
+        raise MobileError('instance_eligibility_unavailable', 503)
+    if (current['subject'], current['pairing_epoch']) != (owner.subject, owner.pairing_epoch):
+        revoke(conn, and_(links.c.binding == owner.binding, links.c.instance_id == owner.instance), now)
+        conn.execute(codes.update().where(codes.c.binding == owner.binding, codes.c.instance_id == owner.instance)
+                     .values(digest=None))
+    conn.execute(observations.update().where(key).values(applied=sequence, subject=owner.subject,
+                                                         pairing_epoch=owner.pairing_epoch))
+
+
+def observation_current(conn, owner, sequence):
+    return conn.scalar(select(observations.c.applied).where(observations.c.binding == owner.binding,
+                       observations.c.instance_id == owner.instance, observations.c.subject == owner.subject,
+                       observations.c.pairing_epoch == owner.pairing_epoch)) == sequence
 
 
 def digest(value: str) -> str:
@@ -47,9 +75,12 @@ def active_link_locked(conn, *, instance_id, binding, owner_subject, now, device
     """Indexed proof eligibility under the caller's existing registry transaction; never mint a proof here."""
     if not (instance_id and binding and owner_subject) or device_registry.binding_retired(conn, binding):
         return False
-    stmt = select(links.c.epoch).where(scoped(links, Owner(binding, instance_id, owner_subject), device_id),
+    stmt = select(links.c.epoch).where(links.c.binding == binding, links.c.instance_id == instance_id,
+                                      links.c.subject == owner_subject,
                                       links.c.revoked_at.is_(None), links.c.credential_hash.is_not(None),
                                       links.c.last_seen > now - IDLE)
+    if device_id is not None:
+        stmt = stmt.where(links.c.device_id == device_id)
     if epoch is not None:
         stmt = stmt.where(links.c.epoch == epoch)
     return conn.scalar(stmt.limit(1)) is not None
@@ -78,7 +109,8 @@ def known_device(conn, credential, now):
 
 
 def require_owner(row, owner):
-    if not owner.subject or (row['binding'], row['instance_id'], row['subject']) != (owner.binding, owner.instance, owner.subject):
+    if not owner.subject or (row['binding'], row['instance_id'], row['subject'], row['pairing_epoch']) != (
+            owner.binding, owner.instance, owner.subject, owner.pairing_epoch):
         raise MobileError('instance_not_eligible', 403)
 
 
@@ -125,7 +157,7 @@ def issue(conn, owner, sid, now, *, challenge=None, consent=None, rotate=False):
         if not reserved.rowcount:
             raise MobileError('credential_reused', 409)
     values = dict(digest=digest(raw), challenge=challenge, binding=owner.binding, instance_id=owner.instance,
-                  subject=owner.subject, device_id=device, epoch=link['epoch'] if link else None,
+                  subject=owner.subject, pairing_epoch=owner.pairing_epoch, device_id=device, epoch=link['epoch'] if link else None,
                   prior_digest=link['credential_hash'] if link else None, expires_at=now+120, window_start=window,
                   issued=count+1, request_id=consent[0] if consent else None, scope_digest=consent[1] if consent else None,
                   grant_revision=link['grant_revision'] if consent else None)
@@ -139,17 +171,27 @@ def _consume(conn, code):
     conn.execute(codes.update().where(codes.c.digest == code['digest']).values(digest=None))
 
 
-def precheck_redeem(conn, code_value, candidate, now):
+def precheck_redeem(conn, code_value, candidate, prior, now):
     code = known_code(conn, code_value, now)
     candidate_digest = digest(candidate)
     challenge = base64.urlsafe_b64encode(bytes.fromhex(candidate_digest)).decode().rstrip('=')
     if not secrets.compare_digest(challenge, code['challenge']):
         raise MobileError('device_unauthorized', 401)
+    expected = code['prior_digest']
+    if expected is not None:
+        if prior is None or not secrets.compare_digest(digest(prior), expected):
+            raise MobileError('link_exists', 409)
+        active = known_device(conn, prior, now)
+        if active['epoch'] != code['epoch'] or active['pairing_epoch'] != code['pairing_epoch']:
+            raise MobileError('link_changed', 409)
+    elif prior is not None:
+        # Legacy adoption is not available until the old credential consumer is retired.
+        raise MobileError('device_unauthorized', 401)
     return code, candidate_digest
 
 
-def redeem(conn, owner, code_value, candidate, prior, now, *, store_factory):
-    code, candidate_digest = precheck_redeem(conn, code_value, candidate, now)
+def redeem(conn, owner, code_value, candidate, prior, now):
+    code, candidate_digest = precheck_redeem(conn, code_value, candidate, prior, now)
     require_owner(code, owner)
     installation = issuer(conn, owner, code['issuer_sid'], now)
     if installation['device_id'] != code['device_id']:
@@ -164,37 +206,16 @@ def redeem(conn, owner, code_value, candidate, prior, now, *, store_factory):
     active = old and old['revoked_at'] is None
     if active and old['last_seen'] <= now-IDLE:
         raise MobileError('device_revoked', 403)
-    mid = None
     if active:
-        if not prior or not secrets.compare_digest(digest(prior), old['credential_hash']):
-            raise MobileError('link_exists', 409)
-        mid = old['health_device_id']
-    elif prior:
-        prior_digest = digest(prior)
-        mid = conn.scalar(select(digests.c.adoption_id).where(digests.c.digest == prior_digest))
-        if not mid or prior_digest == candidate_digest:
-            raise MobileError('device_unauthorized', 401)
-        assoc = conn.execute(select(legacy).where(legacy.c.mobile_id == mid, legacy.c.binding == owner.binding,
-                            legacy.c.subject == owner.subject, legacy.c.device_id == installation['device_id'],
-                            legacy.c.linked_at.is_not(None), legacy.c.cleanup_pending.is_(None))).mappings().first()
-        if not assoc:
-            raise MobileError('instance_not_eligible', 403)
-        with store_factory().transaction() as private:
-            row = private.execute('SELECT * FROM devices WHERE id=? AND revoked_at IS NULL AND credential_hash=?',
-                                  (mid, prior_digest)).fetchone()
-            if not row or row['instance_id'] != owner.instance or row['owner_subject'] != owner.subject or (
-                    datetime.fromisoformat(row['last_seen']).timestamp() <= now-IDLE):
-                raise MobileError('instance_not_eligible', 403)
-        # Private device ID and historical sequence are unchanged. Old wire is retired before adoption.
-        conn.execute(digests.update().where(digests.c.digest == prior_digest).values(adoption_id=None, state='closed'))
+        require_owner(old, owner)
     epoch = old['epoch'] if active else secrets.token_hex(16)
     common = dict(credential_hash=candidate_digest, last_seen=now, display_name=installation['display_name'])
     if active:
         conn.execute(links.update().where(key).values(**common))
     else:
-        values = dict(instance_id=owner.instance, epoch=epoch, revoked_at=None, manifest=None,
-                      grant_revision=1 if mid else 0, grant_id=secrets.token_hex(16) if mid else None,
-                      health_device_id=mid, poll_id=None, poll_until=None, **common)
+        values = dict(instance_id=owner.instance, pairing_epoch=owner.pairing_epoch, epoch=epoch, revoked_at=None,
+                      manifest=None, grant_revision=0, grant_id=None, health_device_id=None,
+                      poll_id=None, poll_until=None, **common)
         stmt = insert(links).values(binding=owner.binding, subject=owner.subject, device_id=installation['device_id'], **values)
         conn.execute(stmt.on_conflict_do_update(index_elements=['binding','subject','device_id'], set_=values))
     conn.execute(digests.update().where(digests.c.digest == candidate_digest).values(state='installed'))
@@ -244,10 +265,12 @@ def end_signed_scope(conn, binding, subject, *, owner, caller, device_id, keeper
 
 def revoke(conn, predicate, now):
     """Registry write commits before private cleanup. Returned epochs identify only the retired work."""
-    rows = conn.execute(links.update().where(predicate, links.c.revoked_at.is_(None)).values(
-        revoked_at=now, poll_id=None, poll_until=None, grant_id=None, grant_revision=links.c.grant_revision+1,
-        credential_hash=None).returning(links.c.binding, links.c.subject, links.c.device_id, links.c.epoch)).all()
+    match = and_(predicate, links.c.revoked_at.is_(None))
+    rows = conn.execute(select(links.c.binding, links.c.subject, links.c.device_id, links.c.epoch).where(match)).all()
+    if rows:
+        conn.execute(links.update().where(match).values(revoked_at=now, poll_id=None, poll_until=None,
+                     grant_id=None, grant_revision=links.c.grant_revision+1, credential_hash=None))
     for row in rows:
-        conn.execute(codes.delete().where(codes.c.binding == row.binding, codes.c.subject == row.subject,
-                                         codes.c.device_id == row.device_id))
+        conn.execute(codes.update().where(codes.c.binding == row.binding, codes.c.subject == row.subject,
+                                         codes.c.device_id == row.device_id).values(digest=None))
     return rows

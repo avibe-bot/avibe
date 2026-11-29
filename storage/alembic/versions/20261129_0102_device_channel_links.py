@@ -12,11 +12,22 @@ MIGRATION_COMPATIBILITY = "additive"
 
 def upgrade() -> None:
     op.create_table(
+        "device_channel_observations",
+        sa.Column("binding", sa.String(), primary_key=True),
+        sa.Column("instance_id", sa.String(), primary_key=True),
+        sa.Column("issued", sa.Integer(), nullable=False),
+        sa.Column("applied", sa.Integer(), nullable=False),
+        sa.Column("subject", sa.String()),
+        sa.Column("pairing_epoch", sa.String()),
+        if_not_exists=True,
+    )
+    op.create_table(
         "device_channel_links",
         sa.Column("binding", sa.String(), primary_key=True),
         sa.Column("subject", sa.String(), primary_key=True),
         sa.Column("device_id", sa.String(), primary_key=True),
         sa.Column("instance_id", sa.String(), nullable=False),
+        sa.Column("pairing_epoch", sa.String(), nullable=False),
         sa.Column("epoch", sa.String(), nullable=False, unique=True),
         sa.Column("credential_hash", sa.String(), unique=True),
         sa.Column("last_seen", sa.Integer(), nullable=False),
@@ -49,6 +60,7 @@ def upgrade() -> None:
         sa.Column("subject", sa.String(), nullable=False),
         sa.Column("device_id", sa.String(), nullable=False),
         sa.Column("instance_id", sa.String(), nullable=False),
+        sa.Column("pairing_epoch", sa.String(), nullable=False),
         sa.Column("epoch", sa.String()),
         sa.Column("prior_digest", sa.String()),
         sa.Column("request_id", sa.String()),
@@ -64,6 +76,7 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    op.drop_table("device_channel_observations", if_exists=True)
     op.drop_table("device_channel_digests", if_exists=True)
     op.drop_table("device_channel_codes", if_exists=True)
     op.drop_table("device_channel_links", if_exists=True)

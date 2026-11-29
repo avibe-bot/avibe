@@ -72,6 +72,9 @@ async def body(request, *, optional=False, limit=16384):
 def _close(token, code):
     import time
 
+    from core import device_channel_release
+    if not device_channel_release.SHIPS_V1:
+        raise MobileError('not_found', 404)
     # Complete the commit before emitting an ACK; an uncertain commit is retryable.
     with get_cached_sqlite_engine().begin() as main:
         main.exec_driver_sql("BEGIN IMMEDIATE")

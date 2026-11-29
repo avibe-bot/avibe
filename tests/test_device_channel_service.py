@@ -23,6 +23,8 @@ def candidate():
 
 @pytest.fixture
 def enrollment(monkeypatch):
+    from tests.device_channel_fixture import enable_channel
+    enable_channel(monkeypatch)
     ensure_sqlite_state()
     now = int(time.time())
     with get_cached_sqlite_engine().begin() as db:
@@ -79,6 +81,62 @@ def test_ineligible_observation_and_repair_during_get_do_not_issue(enrollment, m
     monkeypatch.setattr(devices,'live_owner',repair)
     with pytest.raises(MobileError,match='instance_eligibility_unavailable'):
         devices.issue_link(enrollment,'instance',{'challenge':challenge})
+
+
+def test_transfer_commits_revocation_even_when_request_is_refused(enrollment, monkeypatch):
+    token, challenge = candidate()
+    code = devices.issue_link(enrollment, 'instance', {'challenge': challenge})['code']
+    devices.redeem_link({'code': code, 'credential': token}, None)
+    replacement, challenge = candidate()
+    pending = devices.issue_link(enrollment, 'instance', {'challenge': challenge, 'mode': 'rotate'})['code']
+    monkeypatch.setattr(devices, 'live_owner', lambda _: {'id': 'instance', 'owner_subject': 'successor'})
+    with pytest.raises(MobileError):
+        devices.issue_link(enrollment, 'instance', {'challenge': candidate()[1]})
+    monkeypatch.setattr(devices, 'live_owner', lambda _: {'id': 'instance', 'owner_subject': 'person'})
+    devices.issue_link(enrollment, 'instance', {'challenge': candidate()[1]})
+    with pytest.raises(MobileError, match='link_revoked'):
+        devices.report_manifest(token, {})
+    with pytest.raises(MobileError, match='device_unauthorized'):
+        devices.redeem_link({'code': pending, 'credential': replacement}, token)
+
+
+def test_older_observation_cannot_authorize_after_newer_transfer(enrollment, monkeypatch):
+    def observe_newer(_):
+        monkeypatch.setattr(devices, 'live_owner', lambda _: {'id': 'instance', 'owner_subject': 'successor'})
+        with pytest.raises(MobileError, match='instance_not_eligible'):
+            devices.issue_link(enrollment, 'instance', {'challenge': candidate()[1]})
+        return {'id': 'instance', 'owner_subject': 'person'}
+
+    monkeypatch.setattr(devices, 'live_owner', observe_newer)
+    with pytest.raises(MobileError, match='instance_eligibility_unavailable'):
+        devices.issue_link(enrollment, 'instance', {'challenge': candidate()[1]})
+
+
+def test_pairing_change_invalidates_pending_issuance(enrollment, monkeypatch):
+    token, challenge = candidate()
+    code = devices.issue_link(enrollment, 'instance', {'challenge': challenge})['code']
+    monkeypatch.setattr(devices, 'pairing_epoch', lambda _: 'next')
+    with pytest.raises(MobileError, match='device_unauthorized'):
+        devices.redeem_link({'code': code, 'credential': token}, None)
+
+
+def test_invalid_prior_never_prepares_proof_or_opens_private_store(enrollment, monkeypatch):
+    token, challenge = candidate()
+    code = devices.issue_link(enrollment, 'instance', {'challenge': challenge})['code']
+    data = {'credential': token, 'code': code}
+    with monkeypatch.context() as guard:
+        guard.setattr(devices, 'live_owner', lambda _: pytest.fail('owner lookup'))
+        guard.setattr(devices, '_existing_store', lambda: pytest.fail('private lookup'))
+        with pytest.raises(MobileError, match='device_unauthorized'):
+            devices.redeem_link(data, candidate()[0])
+    devices.redeem_link(data, None)
+    rotated, challenge = candidate()
+    code = devices.issue_link(enrollment, 'instance', {'challenge': challenge, 'mode': 'rotate'})['code']
+    monkeypatch.setattr(devices, 'live_owner', lambda _: pytest.fail('owner lookup'))
+    monkeypatch.setattr(devices, '_existing_store', lambda: pytest.fail('private lookup'))
+    for prior in (None, candidate()[0]):
+        with pytest.raises(MobileError, match='link_exists'):
+            devices.redeem_link({'code': code, 'credential': rotated}, prior)
 
 
 def test_unknown_bootstrap_neither_prepares_proof_nor_opens_private_store(enrollment, monkeypatch):

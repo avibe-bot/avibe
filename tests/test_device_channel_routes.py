@@ -8,7 +8,30 @@ from vibe import ui_device_channel_routes as routes
 from storage.importer import ensure_sqlite_state
 
 
+def test_inactive_release_registers_no_channel_and_opens_no_storage(monkeypatch):
+    import pytest
+    from core import device_channel_release
+    from core.handlers import devices
+    from core.mobile_health_contract import MobileError
+
+    assert not device_channel_release.SHIPS_V1
+    paths = {route.path for route in ui_server.app.routes}
+    assert paths.isdisjoint({routes.SIGNED_LINK_PATH, routes.REDEEM_PATH, routes.MANIFEST_PATH, routes.LINK_PATH})
+    def unexpected(*args):
+        pytest.fail('disabled service reached storage or owner authority')
+    monkeypatch.setattr(devices, 'get_cached_sqlite_engine', unexpected)
+    monkeypatch.setattr(devices, 'live_owner', unexpected)
+    monkeypatch.setattr(routes, 'get_cached_sqlite_engine', unexpected)
+    for service, args in [(devices.issue_link, (None, None, {})), (devices.redeem_link, ({}, None)),
+                          (devices.report_manifest, ('', {})), (routes._close, ('', None))]:
+        with pytest.raises(MobileError) as refusal:
+            service(*args)
+        assert refusal.value.status == 404
+
+
 def test_candidate_withdrawal_has_no_oracle_and_fails_closed_on_io_error(monkeypatch):
+    from tests.device_channel_fixture import enable_channel
+    enable_channel(monkeypatch)
     ensure_sqlite_state()
     client = ui_server.app.test_client()
     path = "/api/device/v1/link"

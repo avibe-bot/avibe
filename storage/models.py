@@ -1440,11 +1440,18 @@ device_schedule_links = Table(
     Index("ix_dsl_scope", "registry_binding", "registry_subject", "registry_device"),
 )
 
+device_channel_observations = Table(
+    "device_channel_observations", metadata,
+    Column("binding", String, primary_key=True), Column("instance_id", String, primary_key=True),
+    Column("issued", Integer, nullable=False), Column("applied", Integer, nullable=False),
+    Column("subject", String), Column("pairing_epoch", String),
+)
+
 device_channel_links = Table(
     "device_channel_links", metadata,
     Column("binding", String, primary_key=True), Column("subject", String, primary_key=True),
     Column("device_id", String, primary_key=True), Column("instance_id", String, nullable=False),
-    Column("epoch", String, nullable=False, unique=True), Column("credential_hash", String, unique=True),
+    Column("pairing_epoch", String, nullable=False), Column("epoch", String, nullable=False, unique=True), Column("credential_hash", String, unique=True),
     Column("last_seen", Integer, nullable=False), Column("revoked_at", Integer), Column("manifest", Text),
     Column("display_name", String), Column("health_device_id", String, unique=True),
     Column("grant_revision", Integer, nullable=False), Column("grant_id", String, unique=True),
@@ -1464,7 +1471,7 @@ device_channel_codes = Table(
     Column("digest", String, unique=True), Column("challenge", String),
     Column("binding", String, nullable=False), Column("subject", String, nullable=False),
     Column("device_id", String, nullable=False), Column("instance_id", String, nullable=False),
-    Column("epoch", String), Column("prior_digest", String), Column("request_id", String),
+    Column("pairing_epoch", String, nullable=False), Column("epoch", String), Column("prior_digest", String), Column("request_id", String),
     Column("grant_revision", Integer), Column("scope_digest", String),
     Column("expires_at", Integer, nullable=False), Column("window_start", Integer, nullable=False),
     Column("issued", Integer, nullable=False),

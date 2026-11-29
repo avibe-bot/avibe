@@ -96,6 +96,7 @@ from vibe import declared_proxy, ui_network_access
 from vibe.network_position import BindingState, binding_state, position_snapshot
 from vibe.setup_network_stream import serve_setup_connection
 from vibe.http_request_diagnostics import RequestCounterMiddleware, RequestCounters
+from core import device_channel_release
 from vibe.ui_device_channel_routes import CHANNEL_NATIVE_ROUTES, register_device_channel_routes
 from vibe.ui_mobile_routes import register_mobile_routes
 from vibe.ui_connection_routes import register_connection_routes
@@ -220,7 +221,8 @@ class _UIApp(CompatApp):
 
 
 app = _UIApp(title="avibe UI", docs_url=None, redoc_url=None, openapi_url=None)
-register_device_channel_routes(app)
+if device_channel_release.SHIPS_V1:
+    register_device_channel_routes(app)
 register_mobile_routes(app)
 register_connection_routes(app)
 
@@ -2602,7 +2604,7 @@ def enforce_remote_access_cookie():
     docker_probe_request = _is_trusted_docker_loopback_probe()
     from vibe.ui_mobile_routes import canonical_device_route, is_device_route
 
-    channel_route = (request.method, request.path) in CHANNEL_NATIVE_ROUTES
+    channel_route = device_channel_release.SHIPS_V1 and (request.method, request.path) in CHANNEL_NATIVE_ROUTES
     if channel_route or is_device_route(request.method, request.path):
         canonical = (request._request.scope.get('raw_path') == request.path.encode('ascii')
                      and not request._request.scope.get('query_string')) if channel_route else canonical_device_route(request._request)

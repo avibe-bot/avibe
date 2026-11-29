@@ -14,7 +14,7 @@ from storage.importer import ensure_sqlite_state
 from storage.models import device_channel_links as links, remote_device_sessions as sessions
 
 
-OWNER = r.Owner('binding', 'instance', 'subject')
+OWNER = r.Owner('binding', 'instance', 'subject', 'test-pairing')
 
 
 @contextmanager
@@ -25,7 +25,9 @@ def write(engine):
 
 
 @pytest.fixture
-def engine():
+def engine(monkeypatch):
+    from core import device_channel_release
+    monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
     ensure_sqlite_state()
     engine = get_cached_sqlite_engine()
     with write(engine) as db:
@@ -45,7 +47,7 @@ def issue(engine, *, sid='signed', now=100, rotate=False):
 
 def redeem(engine, code, credential, *, old=None, now=101):
     with write(engine) as db:
-        return r.redeem(db, OWNER, code, credential, old, now, store_factory=lambda: pytest.fail('opened private DB'))
+        return r.redeem(db, OWNER, code, credential, old, now)
 
 
 def test_admission_is_one_use_and_rotating_a_bearer_preserves_management_epoch(engine):
@@ -174,6 +176,28 @@ def test_settings_signout_fences_a_link_without_cookie_or_push(engine, bulk):
         assert r.known_device(db, a, 112)['device_id'] == 'first'
         with pytest.raises(MobileError, match='link_revoked'):
             r.known_device(db, b, 112)
+
+
+def test_withdrawal_does_not_restart_the_issuance_window(engine):
+    for offset in range(5):
+        token, code = issue(engine, now=100+offset)
+        redeem(engine, code, token, now=100+offset)
+        with write(engine) as db:
+            r.close_admission(db, token, 100+offset, code=code)
+    with pytest.raises(MobileError, match='link_rate_limited'):
+        issue(engine, now=159)
+    assert issue(engine, now=160)[1]
+
+
+def test_ordinary_signout_without_a_channel_link(engine):
+    from storage import device_registry
+
+    ids, *_ = device_registry.sign_out('binding', 'subject', owner=True, caller='signed',
+                                       device_id='second', now=111, lifetime=1000)
+    assert 'other' in ids
+    with engine.connect() as db:
+        assert db.scalar(select(sessions.c.session_id).where(sessions.c.session_id == 'other')) is None
+        assert db.scalar(select(sessions.c.session_id).where(sessions.c.session_id == 'signed')) == 'signed'
 
 
 def test_code_depends_on_live_issuer_and_expires_at_exact_boundary(engine):
