@@ -3656,34 +3656,16 @@ class ModelHubService:
                 discovered: list[DiscoveredModel] | None
                 if channel == "hub":
                     rollback_credential_ref = cast(str, flow.credential_ref)
-                    observation = await self._observe_provisioned_credential(
-                        vendor,
-                        None,
-                        rollback_credential_ref,
-                        MODEL_PROTOCOLS,
-                    )
-                    # Completed consent supplies credential custody, not proof
-                    # that a model call works. Its vendor fixes the interface.
-                    protocol = observation.protocol or _FIXED_BACKEND_PROTOCOLS.get(
+                    from vibe.model_hub_runtime.adapter import hub_subscription_serving_protocol
+
+                    # Commit consent against the engine's serving interface. This
+                    # selects a protocol, not evidence of a model or inference.
+                    protocol = _FIXED_BACKEND_PROTOCOLS.get(
                         _NATIVE_VENDOR_BACKENDS.get(vendor, vendor),
-                    )
+                    ) or hub_subscription_serving_protocol(vendor)
                     if protocol is None:
                         raise ModelHubError("discovery_failed")
-                    if observation.discovery is ObservationDiscovery.SUCCEEDED:
-                        discovered = list(observation.models)
-                    elif observation.discovery is ObservationDiscovery.FAILED:
-                        discovered = None
-                        state = ModelHubSourceStateConfig(
-                            status="error",
-                            detail_key="models.source.error.unclassified",
-                        )
-                    else:
-                        discovered = None
-                        if observation.authenticated is False:
-                            state = ModelHubSourceStateConfig(
-                                status="needs_action",
-                                detail_key="models.source.needs_action.oauth_expired",
-                            )
+                    discovered = None
                 else:
                     backend = _NATIVE_VENDOR_BACKENDS.get(vendor)
                     protocol = (
@@ -3740,18 +3722,6 @@ class ModelHubService:
                     raise ModelHubError("discovery_failed") from None
                 if channel == "hub":
                     self._mark_source_unverified(source)
-                if (
-                    channel == "hub"
-                    and observation.outcome is not ObservationOutcome.OBSERVED
-                    and observation.authenticated is not False
-                ):
-                    try:
-                        discovered = await self._discover(source)
-                    except ModelHubError as exc:
-                        if exc.code != "discovery_failed":
-                            raise
-                        # Inventory is optional and never verifies the login.
-                        discovered = None
                 if discovered is not None:
                     self._apply_discovered_models(
                         source,
@@ -4038,7 +4008,16 @@ class ModelHubService:
 
         if not flow.credential_ref:
             raise ModelHubError("flow_not_found", status=404)
-        replacement_ref = flow.credential_ref
+        # Engine success is irreversible even if the poll disappears while waiting
+        # for the config lock. Give settlement its own lifetime before that wait.
+        settlement = asyncio.create_task(self._settle_hub_renewal(flow_id, flow.credential_ref))
+        try:
+            return await asyncio.shield(settlement)
+        except asyncio.CancelledError:
+            await await_owned_task(settlement)
+            raise
+
+    async def _settle_hub_renewal(self, flow_id: str, replacement_ref: str) -> dict:
         async with self._mutation_lock:
             binding = self._oauth_binding(flow_id)
             completed = self._completed_reauth_result(binding)
@@ -4055,15 +4034,12 @@ class ModelHubService:
                 old_credential_ref = source.credential_ref
                 if not self._source_matches_binding(source, binding):
                     raise ModelHubError("flow_not_found", status=404)
-                manual = [
-                    model
-                    for model in source.models
-                    if model.provenance == "manual"
-                ]
                 source.credential_ref = replacement_ref
                 self._mark_source_unverified(source)
-                discovered = await self._discover(source)
-                overrides = self._apply_discovered_models(source, manual, discovered)
+                # The old grant's inventory does not describe the new one. Keep
+                # deliberate user choices; discovery runs separately on this generation.
+                source.models = [model for model in source.models if model.provenance == "manual" or model.retired]
+                source.last_discovered_at = None
                 source.state = ModelHubSourceStateConfig(status="standby")
                 interrupted_pairs = self._would_interrupt(config)
                 if (
@@ -4075,17 +4051,15 @@ class ModelHubService:
                 await self._commit_synced(previous, config)
                 committed = True
                 self.quota.forget(source.id)
-                self._record_reasoning_tier_overrides(source, overrides)
                 self._complete_reauth_flow(
                     flow_id,
                     binding,
                     interrupted_pairs,
                 )
             except asyncio.CancelledError:
-                committed = self._persisted_credential(
-                    self.store.load(),
-                    binding.source_id,
-                    replacement_ref,
+                committed = source is not None and source.credential_generation is not None and any(
+                    item.id == binding.source_id and item.credential_ref == replacement_ref
+                    and item.credential_generation == source.credential_generation for item in self.store.load().sources
                 )
                 if not committed:
                     try:

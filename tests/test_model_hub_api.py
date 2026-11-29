@@ -8301,6 +8301,46 @@ def test_hub_reauth_replaces_pending_flow_unknown_to_restarted_adapter(
     assert restarted_adapter.oauth_start_calls == [(source.id, "anthropic")]
 
 
+def test_completed_hub_renewal_survives_poll_cancellation_before_config_lock(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    async def run():
+        service, store, adapter = _service(tmp_path)
+        source = ModelHubSourceConfig(
+            id="src_cancelrenew1", kind="subscription", vendor="anthropic", display_name="QA",
+            protocol="anthropic", supply_channel="hub", billing="monthly", credential_ref="cred_reused",
+            state=ModelHubSourceStateConfig(status="standby"),
+            models=[ModelHubModelConfig(id="prior-inventory", provenance="discovered")],
+        )
+        store.config.sources.append(source)
+        _refresh_fixture_routes(store.config)
+        fid = (await service.reauth_source(source.id, {"acknowledge_irreversible": True}))["flow"]["flow_id"]
+        adapter.flows[fid] = replace(adapter.flows[fid], state="success", credential_ref=source.credential_ref)
+        observed = asyncio.Event()
+        status = adapter.oauth_status
+
+        async def terminal(flow_id):
+            result = await status(flow_id)
+            observed.set()
+            return result
+
+        monkeypatch.setattr(adapter, "oauth_status", terminal)
+        async with service._mutation_lock:
+            poll = asyncio.create_task(service.oauth_status(fid))
+            await asyncio.wait_for(observed.wait(), 2)
+            poll.cancel()
+            await asyncio.sleep(0)
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(poll, 2)
+        current = store.load().sources[0]
+        assert current.credential_generation and current.credential_generation != source.credential_generation
+        assert current.credential_ref == source.credential_ref
+        assert not any(model.id == "prior-inventory" for model in current.models)
+        assert service.oauth_flows.binding(fid).completed
+
+    asyncio.run(run())
+
+
 def test_hub_reauth_refreshes_discovery_when_engine_reuses_credential_ref(
     tmp_path,
 ):
@@ -9692,6 +9732,42 @@ def test_failed_hub_oauth_source_creation_revokes_credential(tmp_path):
     assert adapter.revoked == ["cred_oauth_rollback"]
     assert store.config.sources == []
     assert service.oauth_flows.channel(flow["flow_id"]) is None
+
+
+def test_completed_hub_setup_settles_without_inventory(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    async def run():
+        service, store, adapter = _service(tmp_path)
+        fid = (await service.oauth_start({"vendor": "openai", "channel": "hub"}))["flow"]["flow_id"]
+        adapter.flows[fid] = replace(adapter.flows[fid], state="success", credential_ref="cred_setup_test")
+        listing_started = asyncio.Event()
+        release_listing = asyncio.Event()
+
+        async def stalled(*args, **kwargs):
+            listing_started.set()
+            await release_listing.wait()
+            raise AssertionError("unexpected listing on credential commit")
+
+        monkeypatch.setattr(adapter, "observe_source", stalled)
+        monkeypatch.setattr(adapter, "discover_models", stalled)
+        poll = asyncio.create_task(service.oauth_status(fid))
+        started = asyncio.create_task(listing_started.wait())
+        try:
+            await asyncio.wait({poll, started}, timeout=2, return_when=asyncio.FIRST_COMPLETED)
+            assert poll.done(), "first Hub consent is waiting for inventory before committing the credential"
+            result = await poll
+            assert result["source"]["verification_pending"]
+            assert store.load().sources[0].credential_generation
+            assert not store.load().sources[0].models
+        finally:
+            started.cancel()
+            if not poll.done():
+                poll.cancel()
+            release_listing.set()
+            await asyncio.gather(started, poll, return_exceptions=True)
+
+    asyncio.run(run())
 
 
 def test_completed_hub_oauth_persists_only_a_response_proven_protocol(tmp_path):
