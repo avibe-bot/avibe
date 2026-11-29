@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { WorkbenchMessage } from '@/context/ApiContext';
 
-import { useChatFind } from './useChatFind';
+import { reconcileLatestWithSavedWindow, useChatFind } from './useChatFind';
 
 const mocks = vi.hoisted(() => ({
   api: {
@@ -500,5 +500,135 @@ describe('useChatFind', () => {
       await Promise.resolve();
     });
     expect(onLoadAroundWindow).not.toHaveBeenCalled();
+  });
+
+  it('passes the pre-Find paginated latest slice to onReloadLatest so scrolled-up anchors survive close', async () => {
+    const m1 = makeMsg('m1', 'paginated anchor row');
+    const m2 = makeMsg('m2', 'latest release');
+    const olderMsg = makeMsg('m_old', 'older release');
+
+    mocks.api.findSessionMessages.mockResolvedValue({
+      matches: [
+        { message_id: 'm_old', count: 1 },
+        { message_id: 'm2', count: 1 },
+      ],
+      total: 2,
+    });
+    mocks.api.listSessionMessages.mockResolvedValueOnce({
+      messages: [olderMsg],
+      next_before_id: null,
+      next_after_id: 'm1',
+    });
+
+    const scrollEl = document.createElement('div');
+    const rowEl = document.createElement('div');
+    rowEl.setAttribute('data-message-id', 'm1');
+    scrollEl.appendChild(rowEl);
+    vi.spyOn(scrollEl, 'getBoundingClientRect').mockReturnValue({
+      top: 0, bottom: 500, left: 0, right: 400, width: 400, height: 500, x: 0, y: 0, toJSON: () => ({}),
+    });
+    vi.spyOn(rowEl, 'getBoundingClientRect').mockReturnValue({
+      top: 24, bottom: 80, left: 0, right: 400, width: 400, height: 56, x: 0, y: 24, toJSON: () => ({}),
+    });
+
+    const onReloadLatest = vi.fn().mockResolvedValue(true);
+    const { result } = renderHook(() =>
+      useChatFind({
+        sessionId: 'ses_a',
+        messages: [m1, m2],
+        storedMessages: [m1, m2],
+        olderCursor: 'm_old',
+        showHarnessMessages: true,
+        showPageActive: false,
+        historicalWindow: false,
+        followingTailRef: { current: false },
+        transcriptScrollRef: { current: scrollEl },
+        onLoadAroundWindow: vi.fn(),
+        onReloadLatest,
+      }),
+    );
+
+    act(() => result.current.openFind());
+    act(() => result.current.setQuery('release'));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(150);
+    });
+    act(() => result.current.step(-1));
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    act(() => result.current.closeFind());
+    await act(async () => {
+      await vi.runAllTimersAsync();
+    });
+
+    expect(onReloadLatest).toHaveBeenCalledTimes(1);
+    expect(onReloadLatest).toHaveBeenCalledWith({
+      messages: [m1, m2],
+      nextBeforeId: 'm_old',
+      anchorMessageId: 'm1',
+    });
+  });
+
+  it('reconcileLatestWithSavedWindow preserves paginated anchors, updates live tail, and handles cap/disjoint', () => {
+    const saved = Array.from({ length: 8 }, (_, i) => makeMsg(`m${i + 1}`, `old ${i + 1}`));
+    const freshTail = [
+      makeMsg('m6', 'updated 6'),
+      makeMsg('m7', 'old 7'),
+      makeMsg('m8', 'old 8'),
+      makeMsg('m9', 'new reply 9'),
+    ];
+
+    // 1. Overlapping paginated latest window keeps older prefix + fresh tail + olderCursor.
+    const merged = reconcileLatestWithSavedWindow(
+      { messages: saved, nextBeforeId: 'm0', anchorMessageId: 'm2' },
+      freshTail,
+      'm6',
+      300,
+    );
+    expect(merged).toEqual({
+      kind: 'window',
+      messages: [...saved.slice(0, 5), ...freshTail],
+      nextBeforeId: 'm0',
+      historicalWindow: false,
+    });
+
+    // 2. Over retention cap while anchor stays in newest slice -> trims oldest, updates nextBeforeId.
+    const trimmed = reconcileLatestWithSavedWindow(
+      { messages: saved, nextBeforeId: 'm0', anchorMessageId: 'm6' },
+      freshTail,
+      'm6',
+      6,
+    );
+    expect(trimmed.kind).toBe('window');
+    if (trimmed.kind === 'window') {
+      expect(trimmed.messages.map((m) => m.id)).toEqual(['m4', 'm5', 'm6', 'm7', 'm8', 'm9']);
+      expect(trimmed.nextBeforeId).toBe('m4');
+      expect(trimmed.historicalWindow).toBe(false);
+    }
+
+    // 3. Over retention cap and tail trim would drop anchor -> detaches as historical window keeping anchor.
+    const detached = reconcileLatestWithSavedWindow(
+      { messages: saved, nextBeforeId: 'm0', anchorMessageId: 'm2' },
+      freshTail,
+      'm6',
+      6,
+    );
+    expect(detached.kind).toBe('window');
+    if (detached.kind === 'window') {
+      expect(detached.messages.map((m) => m.id)).toEqual(['m1', 'm2', 'm3', 'm4', 'm5', 'm6']);
+      expect(detached.nextBeforeId).toBe('m0');
+      expect(detached.historicalWindow).toBe(true);
+    }
+
+    // 4. Disjoint live tail (>50 new messages) -> requests around_id reload for the saved anchor.
+    const disjoint = reconcileLatestWithSavedWindow(
+      { messages: saved, nextBeforeId: 'm0', anchorMessageId: 'm2' },
+      [makeMsg('m100', 'brand new')],
+      'm99',
+      300,
+    );
+    expect(disjoint).toEqual({ kind: 'need_around' });
   });
 });

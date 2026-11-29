@@ -1036,6 +1036,47 @@ def test_find_parser_level_footnotes_preserve_literal_containers_refs_and_linear
             "2026-11-29T10:02:00Z",
             msg_id="m_ref_in_fn",
         )
+        # 4. Non-paragraph child blocks (heading, hr, HTML block) in both unused and used
+        # footnote definitions must NOT lazily absorb an unindented line on the next line.
+        _insert_msg(
+            conn,
+            scope_id,
+            "ses_fn_parser",
+            "agent",
+            "[^unused_h]: # UnusedHead\nVisible after unused heading\n\n[^unused_hr]: ---\nVisible after unused hr",
+            "2026-11-29T10:03:00Z",
+            msg_id="m_unused_nonpara",
+        )
+        _insert_msg(
+            conn,
+            scope_id,
+            "ses_fn_parser",
+            "agent",
+            "Ref[^used_h] and[^used_html].\n\n[^used_h]: # UsedHead\nVisible after used heading\n\n[^used_html]: <div>InsideHtml</div>\nVisible after used html",
+            "2026-11-29T10:04:00Z",
+            msg_id="m_used_nonpara",
+        )
+        # 5. Deeply nested footnote definitions plus an unrelated row in the same session:
+        # must honor the parser's configured maxNesting without RecursionError.
+        deep_nested = "[^0]: " + " ".join(f"[^{i}]:" for i in range(1, 40)) + " deep_leaf"
+        _insert_msg(
+            conn,
+            scope_id,
+            "ses_fn_parser",
+            "agent",
+            deep_nested,
+            "2026-11-29T10:05:00Z",
+            msg_id="m_deep_nested_fn",
+        )
+        _insert_msg(
+            conn,
+            scope_id,
+            "ses_fn_parser",
+            "agent",
+            "Unrelated sibling row stays searchable",
+            "2026-11-29T10:06:00Z",
+            msg_id="m_unrelated_sibling",
+        )
 
     with engine.connect() as conn:
         assert messages_service.find_in_session(conn, session_id="ses_fn_parser", query="[^doc]: shown-in-code") == {
@@ -1058,31 +1099,71 @@ def test_find_parser_level_footnotes_preserve_literal_containers_refs_and_linear
             "matches": [],
             "total": 0,
         }
+        assert messages_service.find_in_session(conn, session_id="ses_fn_parser", query="Visible after unused heading") == {
+            "matches": [{"message_id": "m_unused_nonpara", "count": 1}],
+            "total": 1,
+        }
+        assert messages_service.find_in_session(conn, session_id="ses_fn_parser", query="UnusedHead") == {
+            "matches": [],
+            "total": 0,
+        }
+        assert messages_service.find_in_session(conn, session_id="ses_fn_parser", query="Visible after unused hr") == {
+            "matches": [{"message_id": "m_unused_nonpara", "count": 1}],
+            "total": 1,
+        }
+        assert messages_service.find_in_session(conn, session_id="ses_fn_parser", query="Visible after used heading") == {
+            "matches": [{"message_id": "m_used_nonpara", "count": 1}],
+            "total": 1,
+        }
+        assert messages_service.find_in_session(conn, session_id="ses_fn_parser", query="UsedHead") == {
+            "matches": [{"message_id": "m_used_nonpara", "count": 1}],
+            "total": 1,
+        }
+        assert messages_service.find_in_session(conn, session_id="ses_fn_parser", query="Visible after used html") == {
+            "matches": [{"message_id": "m_used_nonpara", "count": 1}],
+            "total": 1,
+        }
+        assert messages_service.find_in_session(conn, session_id="ses_fn_parser", query="<div>InsideHtml</div>") == {
+            "matches": [{"message_id": "m_used_nonpara", "count": 1}],
+            "total": 1,
+        }
 
-    # 4. Assert linear (not quadratic) line inspection across 8 / 16 / 32 / 64 blank lines
+        # Enforce a small maxNesting budget and confirm Find completes cleanly and still finds sibling rows.
+        small_md = messages_service._build_find_markdown()
+        small_md.options.maxNesting = 4
+        monkeypatch.setattr(messages_service, "_FIND_MARKDOWN", small_md)
+        monkeypatch.setattr(
+            messages_service,
+            "_FIND_PROJECTION_CACHE",
+            messages_service._ScanResistantProjectionCache(max_entries=64, max_bytes=1024 * 1024),
+        )
+        assert messages_service.find_in_session(conn, session_id="ses_fn_parser", query="Unrelated sibling row") == {
+            "matches": [{"message_id": "m_unrelated_sibling", "count": 1}],
+            "total": 1,
+        }
+
+    # 6. Assert linear (not quadratic) line inspection across 8 / 16 / 32 / 64 blank lines
     # preceding an indented footnote continuation.
-    orig_is_empty = StateBlock.isEmpty
+    orig_skip = StateBlock.skipEmptyLines
     counts: dict[int, int] = {}
     for blanks in (8, 16, 32, 64):
-        calls = 0
+        scanned = 0
 
-        def _counted_is_empty(self: StateBlock, line: int) -> bool:
-            nonlocal calls
-            calls += 1
-            return orig_is_empty(self, line)
+        def _counted_skip(self: StateBlock, from_pos: int) -> int:
+            nonlocal scanned
+            res = orig_skip(self, from_pos)
+            scanned += (res - from_pos) + 1
+            return res
 
-        monkeypatch.setattr(StateBlock, "isEmpty", _counted_is_empty)
+        monkeypatch.setattr(StateBlock, "skipEmptyLines", _counted_skip)
         doc = "See[^a].\n\n[^a]: first" + ("\n" * (blanks + 1)) + "    second\n\nAfter"
         blocks = messages_service._markdown_visible_blocks(doc)
         assert blocks == ["See1.", "After", "first", "second"]
-        counts[blanks] = calls
+        counts[blanks] = scanned
 
-    delta_8_16 = counts[16] - counts[8]
-    delta_16_32 = counts[32] - counts[16]
-    delta_32_64 = counts[64] - counts[32]
-    assert delta_8_16 == 8
-    assert delta_16_32 == 16
-    assert delta_32_64 == 32
+    assert counts[16] - counts[8] == 8
+    assert counts[32] - counts[16] == 16
+    assert counts[64] - counts[32] == 32
 
 
 def test_find_live_mention_enrichment_is_caller_scoped_and_bot_is_denied_over_http(isolated_state, monkeypatch):

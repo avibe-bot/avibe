@@ -25,15 +25,91 @@ interface WindowSliceSnapshot {
   historicalWindow: boolean;
 }
 
+export interface PreserveLatestWindowOptions {
+  messages: WorkbenchMessage[];
+  nextBeforeId: string | null;
+  anchorMessageId: string | null;
+}
+
+export type ReconciledLatestWindow =
+  | {
+      kind: 'window';
+      messages: WorkbenchMessage[];
+      nextBeforeId: string | null;
+      historicalWindow: boolean;
+    }
+  | { kind: 'need_around' };
+
+/**
+ * Reconcile a freshly loaded live tail (`limit: 50`) with a pre-Find paginated latest window
+ * (`historicalWindow: false`) so restoring reading position keeps an anchor paged above the
+ * newest 50 messages while still adopting newly arrived or edited live-tail rows.
+ */
+export function reconcileLatestWithSavedWindow(
+  savedWindow: PreserveLatestWindowOptions,
+  tailMessages: WorkbenchMessage[],
+  tailNextBeforeId: string | null,
+  maxRetained: number,
+): ReconciledLatestWindow {
+  if (tailMessages.length === 0) {
+    return {
+      kind: 'window',
+      messages: savedWindow.messages,
+      nextBeforeId: savedWindow.nextBeforeId,
+      historicalWindow: false,
+    };
+  }
+  const tailIds = new Set(tailMessages.map((m) => m.id));
+  const firstOverlapIdx = savedWindow.messages.findIndex((m) => tailIds.has(m.id));
+  if (firstOverlapIdx < 0) {
+    return { kind: 'need_around' };
+  }
+  if (firstOverlapIdx === 0) {
+    return {
+      kind: 'window',
+      messages: tailMessages,
+      nextBeforeId: tailNextBeforeId,
+      historicalWindow: false,
+    };
+  }
+  const merged = [...savedWindow.messages.slice(0, firstOverlapIdx), ...tailMessages];
+  if (merged.length <= maxRetained) {
+    return {
+      kind: 'window',
+      messages: merged,
+      nextBeforeId: savedWindow.nextBeforeId,
+      historicalWindow: false,
+    };
+  }
+  const tailSlice = merged.slice(merged.length - maxRetained);
+  if (!savedWindow.anchorMessageId || tailSlice.some((m) => m.id === savedWindow.anchorMessageId)) {
+    return {
+      kind: 'window',
+      messages: tailSlice,
+      nextBeforeId: tailSlice[0]?.id ?? null,
+      historicalWindow: false,
+    };
+  }
+  // Keeping the newest maxRetained rows would drop the reader's saved anchor: retain the
+  // contiguous older slice containing that anchor as a detached historical window.
+  return {
+    kind: 'window',
+    messages: merged.slice(0, maxRetained),
+    nextBeforeId: savedWindow.nextBeforeId,
+    historicalWindow: true,
+  };
+}
+
 interface PreFindReadingPosition {
   followingTail: boolean;
   scrollTop: number;
   historicalWindow: boolean;
   anchorMessageId: string | null;
   anchorOffsetTop: number;
-  /** Snapshot of the raw `messages` state (never pending sends), used only when the pre-Find
-   *  window itself was historical. Latest-window restores always reload live tail. */
-  historicalSnapshot: WindowSliceSnapshot | null;
+  /** Snapshot of the raw `messages` state (never pending sends): restored directly when
+   *  `historicalWindow` was true, or reconciled against the live tail when the reader had
+   *  paginated above the newest 50 messages while still attached to the latest window. */
+  windowSnapshot: WindowSliceSnapshot | null;
 }
 
 interface FindAnchor {
@@ -52,7 +128,7 @@ export interface UseChatFindOptions {
   sessionId: string | undefined;
   /** Rendered transcript rows (including optimistic pending sends) for live local matching. */
   messages: readonly WorkbenchMessage[];
-  /** Raw persisted `messages` state (excluding optimistic pending sends) for historical snapshot restore. */
+  /** Raw persisted `messages` state (excluding optimistic pending sends) for window snapshot restore. */
   storedMessages?: readonly WorkbenchMessage[];
   olderCursor: string | null;
   showHarnessMessages: boolean;
@@ -61,7 +137,7 @@ export interface UseChatFindOptions {
   followingTailRef: React.MutableRefObject<boolean>;
   transcriptScrollRef: React.MutableRefObject<HTMLDivElement | null>;
   onLoadAroundWindow: (window: WindowSliceSnapshot) => void;
-  onReloadLatest: () => Promise<boolean>;
+  onReloadLatest: (preserveWindow?: PreserveLatestWindowOptions | null) => Promise<boolean>;
   onFocusFallback?: () => void;
 }
 
@@ -205,10 +281,19 @@ export function useChatFind({
       const restoreSeq = ++restoreSeqRef.current;
       if (jumped) {
         if (!saved.historicalWindow) {
-          // Latest window (whether pinned to tail or scrolled up): always reload the live tail
-          // so replies delivered while in a historical Find window are never lost, then scroll
-          // back to the saved reading anchor (or bottom if the anchor moved out of the window).
-          void onReloadLatest().then((applied) => {
+          // Latest window: always reload the live tail so replies delivered while in a
+          // historical Find window are never lost. When the reader was scrolled up inside a
+          // paginated latest window, pass the pre-Find slice so the saved reading anchor
+          // above the newest 50 messages is preserved across reconciliation.
+          const preserveWindow: PreserveLatestWindowOptions | null =
+            !saved.followingTail && saved.windowSnapshot && saved.windowSnapshot.messages.length > 0
+              ? {
+                  messages: saved.windowSnapshot.messages,
+                  nextBeforeId: saved.windowSnapshot.nextBeforeId,
+                  anchorMessageId: saved.anchorMessageId,
+                }
+              : null;
+          void onReloadLatest(preserveWindow).then((applied) => {
             if (restoreSeqRef.current !== restoreSeq) return;
             requestAnimationFrame(() => {
               if (restoreSeqRef.current !== restoreSeq) return;
@@ -225,8 +310,8 @@ export function useChatFind({
           });
           return;
         }
-        if (saved.historicalSnapshot && saved.historicalSnapshot.messages.length > 0) {
-          onLoadAroundWindow(saved.historicalSnapshot);
+        if (saved.windowSnapshot && saved.windowSnapshot.messages.length > 0) {
+          onLoadAroundWindow(saved.windowSnapshot);
           requestAnimationFrame(() => {
             if (restoreSeqRef.current !== restoreSeq) return;
             requestAnimationFrame(() => {
@@ -369,13 +454,14 @@ export function useChatFind({
         historicalWindow,
         anchorMessageId: rowAnchor.messageId,
         anchorOffsetTop: rowAnchor.offsetTop,
-        historicalSnapshot: historicalWindow
-          ? {
-              messages: [...storedMessagesRef.current],
-              nextBeforeId: olderCursorRef.current,
-              historicalWindow: true,
-            }
-          : null,
+        windowSnapshot:
+          storedMessagesRef.current.length > 0
+            ? {
+                messages: [...storedMessagesRef.current],
+                nextBeforeId: olderCursorRef.current,
+                historicalWindow,
+              }
+            : null,
       };
       jumpedWindowRef.current = false;
       setFindSession({ sessionId, query: '', anchor: null });

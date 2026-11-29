@@ -725,55 +725,14 @@ class _CjkFriendlyParserInline(ParserInline):
         return state.tokens
 
 
-def _dedent_columns(line: str, max_cols: int, bs_count: int = 0) -> str:
-    """Strip up to ``max_cols`` leading indentation columns (expanding 4-col tabs)."""
-    col = 0
-    idx = 0
-    length = len(line)
-    while idx < length and col < max_cols:
-        ch = line[idx]
-        if ch == " ":
-            col += 1
-            idx += 1
-        elif ch == "\t":
-            tab_w = 4 - ((col + bs_count) % 4)
-            if col + tab_w > max_cols:
-                return " " * (col + tab_w - max_cols) + line[idx + 1 :]
-            col += tab_w
-            idx += 1
-        else:
-            break
-    return line[idx:]
-
-
-def _update_fn_fence_state(
-    dedented: str,
-    fence_char: str | None,
-    fence_len: int,
-) -> tuple[str | None, int, bool]:
-    """Track fenced code state inside a footnote definition so lines after a closed fence
-    never lazily continue the footnote."""
-    stripped = dedented.lstrip(" ")
-    indent = len(dedented) - len(stripped)
-    if fence_char is not None:
-        if (
-            indent <= 3
-            and stripped.startswith(fence_char * fence_len)
-            and stripped.strip() == fence_char * len(stripped.strip())
-        ):
-            return None, 0, True
-        return fence_char, fence_len, False
-    if indent <= 3 and (stripped.startswith("```") or stripped.startswith("~~~")):
-        ch = stripped[0]
-        run_len = len(stripped) - len(stripped.lstrip(ch))
-        if ch != "`" or "`" not in stripped[run_len:]:
-            return ch, run_len, False
-    return None, 0, False
-
-
 def _gfm_footnote_def(state: StateBlock, startLine: int, endLine: int, silent: bool) -> bool:
-    """Parser-level GFM footnote definition block rule (runs after code/fence/html_block/
-    blockquote/list recognition, in strictly O(N) linear time, sharing ``state.env``)."""
+    """Parser-level GFM footnote definition block rule.
+
+    Tokenizes the footnote body directly with ``state.md.block.tokenize`` so child block
+    types (headings, thematic breaks, HTML blocks, fences, paragraphs) govern lazy
+    continuation natively, ``state.level`` honors ``maxNesting``, blank-line runs stay
+    O(N), and document ``state.env["references"]`` is shared with the enclosing parse.
+    """
     if state.is_code_block(startLine):
         return False
     pos = state.bMarks[startLine] + state.tShift[startLine]
@@ -801,60 +760,43 @@ def _gfm_footnote_def(state: StateBlock, startLine: int, endLine: int, silent: b
     body_start = close_idx + 2
     while body_start < max_pos and src[body_start] in (" ", "\t"):
         body_start += 1
-    first_line = src[body_start:max_pos]
 
-    fence_char, fence_len, just_closed_fence = _update_fn_fence_state(first_line, None, 0)
-    fn_lines: list[str] = [first_line]
-    pending_blanks: list[str] = []
-    terminator_rules = state.md.block.ruler.getRules("paragraph")
+    old_bmark = state.bMarks[startLine]
+    old_tshift = state.tShift[startLine]
+    old_scount = state.sCount[startLine]
+    old_bscount = state.bsCount[startLine]
+    old_blk_indent = state.blkIndent
+    old_parent_type = state.parentType
+    old_tokens = state.tokens
+    old_tight = state.tight
 
-    cur = startLine + 1
-    while cur < endLine:
-        if state.isEmpty(cur):
-            pending_blanks.append("")
-            cur += 1
-            continue
-        if state.sCount[cur] - state.blkIndent >= 4:
-            if pending_blanks:
-                fn_lines.extend(pending_blanks)
-                pending_blanks.clear()
-            dedented = _dedent_columns(
-                src[state.bMarks[cur] : state.eMarks[cur]],
-                state.blkIndent + 4,
-                state.bsCount[cur],
-            )
-            fence_char, fence_len, just_closed_fence = _update_fn_fence_state(dedented, fence_char, fence_len)
-            fn_lines.append(dedented)
-            cur += 1
-            continue
-        # Non-blank line with indent < blkIndent + 4:
-        # Buffered blank lines always end the footnote; otherwise allow lazy paragraph
-        # continuation only when the preceding line is an open paragraph line and no
-        # paragraph-interrupting block rule matches at `cur`.
-        if pending_blanks or state.sCount[cur] < state.blkIndent or just_closed_fence or fence_char is not None:
-            break
-        if not fn_lines[-1].strip():
-            break
-        if any(rule(state, cur, endLine, True) for rule in terminator_rules):
-            break
-        dedented = _dedent_columns(
-            src[state.bMarks[cur] : state.eMarks[cur]],
-            state.blkIndent + 4,
-            state.bsCount[cur],
-        )
-        fn_lines.append(dedented)
-        cur += 1
+    fn_tokens: list[Any] = []
+    state.bMarks[startLine] = body_start
+    state.tShift[startLine] = 0
+    state.sCount[startLine] = old_blk_indent + 4
+    state.bsCount[startLine] = 0
+    state.blkIndent = old_blk_indent + 4
+    state.parentType = "footnote"
+    state.tokens = fn_tokens
+    state.level += 1
+    try:
+        state.md.block.tokenize(state, startLine, endLine)
+    finally:
+        state.level -= 1
+        state.bMarks[startLine] = old_bmark
+        state.tShift[startLine] = old_tshift
+        state.sCount[startLine] = old_scount
+        state.bsCount[startLine] = old_bscount
+        state.blkIndent = old_blk_indent
+        state.parentType = old_parent_type
+        state.tokens = old_tokens
+        state.tight = old_tight
 
-    # Every line between the last content line and `cur` was blank, so advancing straight to
-    # `cur` guarantees each blank line is inspected at most once (strictly linear time).
-    state.line = cur
+    if state.line <= startLine:
+        state.line = startLine + 1
 
     footnotes = state.env.setdefault("footnotes", {"defs": {}, "order": [], "ordinals": {}})
     if norm_id not in footnotes["defs"]:
-        fn_src = "\n".join(fn_lines)
-        fn_tokens: list[Any] = []
-        if fn_src.strip():
-            state.md.block.parse(fn_src, state.md, state.env, fn_tokens)
         footnotes["defs"][norm_id] = fn_tokens
     return True
 
