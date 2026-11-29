@@ -656,10 +656,6 @@ extension DirectIrohNetworkMonitoring {
     @MainActor var ignoredUpdates: Int {
         0
     }
-
-    @MainActor func identity() -> Data? {
-        nil
-    }
 }
 
 /// Which network the device is on, as far as a dial is concerned: the
