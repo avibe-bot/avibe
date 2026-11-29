@@ -1067,7 +1067,7 @@ describe('SourceDetailPanel', () => {
 
   it.each((['en', 'zh'] as const).flatMap((lng) => [
     { lng, kind: 'api_key', supply_channel: 'hub', hasTest: true },
-    { lng, kind: 'subscription', supply_channel: 'hub', hasTest: false },
+    { lng, kind: 'subscription', supply_channel: 'hub', hasTest: true },
     { lng, kind: 'subscription', supply_channel: 'native_cli', hasTest: false },
     { lng, kind: 'api_key', supply_channel: 'native_cli', hasTest: false },
   ] as const))('explains saved $kind/$supply_channel status without promising a test entry in $lng', async ({ lng, kind, supply_channel, hasTest }) => {
@@ -1086,13 +1086,15 @@ describe('SourceDetailPanel', () => {
   });
 
   it.each([
-    { kind: 'api_key', status: 'cooldown', offered: true },
-    { kind: 'api_key', status: 'standby', offered: false },
-    { kind: 'subscription', status: 'cooldown', offered: false },
-  ] as const)('offers an immediate test beside a $kind $status state: $offered', async ({ kind, status, offered }) => {
+    { kind: 'api_key', supply_channel: 'hub', status: 'cooldown', offered: true },
+    { kind: 'api_key', supply_channel: 'hub', status: 'standby', offered: false },
+    { kind: 'subscription', supply_channel: 'hub', status: 'cooldown', offered: true },
+    { kind: 'subscription', supply_channel: 'hub', status: 'standby', offered: false },
+    { kind: 'subscription', supply_channel: 'native_cli', status: 'cooldown', offered: false },
+  ] as const)('offers an immediate test beside a $kind/$supply_channel $status state: $offered', async ({ kind, supply_channel, status, offered }) => {
     const locale = i18n.cloneInstance({ lng: 'zh' });
     render(<ToastProvider><I18nextProvider i18n={locale}>
-      <CommittedPanel source={{ ...source, kind, state: status === 'cooldown'
+      <CommittedPanel source={{ ...source, kind, supply_channel, state: status === 'cooldown'
         ? { status, retry_at: null, detail_key: 'models.source.cooldown.server_error' }
         : { status, retry_at: null, detail_key: null } }} trackMutation={immediateTrack} onReauth={noReauth} />
     </I18nextProvider></ToastProvider>);
@@ -1103,10 +1105,12 @@ describe('SourceDetailPanel', () => {
     await userEvent.click(testNow);
     const dialog = await screen.findByRole('dialog');
     expect(dialog.textContent).toContain(locale.t('settings.models.sourceTest.cooldownHint'));
+    expect(dialog.textContent).toContain(locale.t(kind === 'subscription'
+      ? 'settings.models.sourceTest.subscriptionHint'
+      : 'settings.models.sourceTest.hint'));
   });
 
-  // An account has no test request: what lifts its quota pause is the vendor's own
-  // reading, so the pause offers that read and nothing else does.
+  // A subscription paused for quota or rate keeps its quota refresh beside the test entry.
   it('MH-QUOTA-034: offers the quota refresh beside an account paused for quota or rate, and nowhere else', async () => {
     const locale = i18n.cloneInstance({ lng: 'zh' });
     for (const { kind, detail, offered } of [
@@ -1127,6 +1131,9 @@ describe('SourceDetailPanel', () => {
       </I18nextProvider></ToastProvider>);
       const refresh = screen.queryByRole('button', { name: locale.t('settings.models.quota.refreshAccount') });
       expect(Boolean(refresh), `${kind} ${detail}`).toBe(offered);
+      // Hub subscriptions and API keys keep `立即测试` beside the cooldown pill; on a
+      // quota/rate-paused Hub subscription it sits alongside `刷新额度`.
+      expect(Boolean(screen.queryByRole('button', { name: locale.t('settings.models.sourceTest.testNow') })), `${kind} ${detail}`).toBe(true);
       if (refresh) {
         await userEvent.click(refresh);
         expect(refreshQuota).toHaveBeenCalledTimes(1);

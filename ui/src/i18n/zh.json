@@ -2775,6 +2775,7 @@
         "testNow": "立即测试",
         "title": "测试 {{source}}",
         "hint": "会发一次很短的请求，可能产生少量费用。",
+        "subscriptionHint": "会发一次很短的请求，消耗少量订阅额度。",
         "cooldownHint": "测试成功会立即恢复这个供应商。",
         "stillUnavailable": "供应商仍标记为暂不可用。",
         "model": "测试模型",

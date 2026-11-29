@@ -90,7 +90,8 @@ export const SourceTestDialog: React.FC<{
       <DialogContent closeLabel={t('common.close')}>
         <DialogTitle className="min-w-0 break-words pr-6">{t('settings.models.sourceTest.title', { source: source.display_name })}</DialogTitle>
         <DialogDescription>
-          {t('settings.models.sourceTest.hint')}
+          {/* ui/design: models/source-detail/hub-subscription-test */}
+          {t(source.kind === 'subscription' ? 'settings.models.sourceTest.subscriptionHint' : 'settings.models.sourceTest.hint')}
           {source.state.status === 'cooldown' && ` ${t('settings.models.sourceTest.cooldownHint')}`}
         </DialogDescription>
         <Field label={t('settings.models.sourceTest.model')}>
