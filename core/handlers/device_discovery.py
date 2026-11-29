@@ -28,16 +28,15 @@ def _host():
 
 
 def _signed(db, binding, now, subject):
+    # Historical login role alone cannot identify today's owner.
+    if not subject:
+        return {}
     s = links.sessions
     stmt = select(s.c.subject, s.c.device_id, s.c.display_name).where(s.c.binding == binding,
         s.c.kind == 'iphone_app', s.c.identity_source == 'installation', s.c.login_role == 'owner',
         s.c.cookie_exp > now, s.c.expires_at > now, ~select(state_meta.c.key).where(
             state_meta.c.key == literal(REVOKED_BROWSER_SESSION_KEY_PREFIX) + s.c.session_id).exists())
-    if subject:
-        stmt = stmt.where(s.c.subject == subject)
-    rows = db.execute(stmt.order_by(s.c.last_active_at.desc())).all()
-    if not subject and len({r.subject for r in rows}) != 1:
-        return {}
+    rows = db.execute(stmt.where(s.c.subject == subject).order_by(s.c.last_active_at.desc())).all()
     phones = {}
     for r in rows:
         if r.device_id in phones:
@@ -49,6 +48,12 @@ def _signed(db, binding, now, subject):
             item['update_required'] = True
         phones[r.device_id] = item
     return phones
+
+
+def refuse_unlinked(db, binding, subject, device):
+    phone = _signed(db, binding, int(time.time()), subject).get(device)
+    if phone:
+        raise MobileError('app_update_required' if phone.get('update_required') else 'device_not_linked', 409)
 
 
 def list_devices(ctx):
@@ -72,7 +77,7 @@ def list_devices(ctx):
                 links.links.c.instance_id == instance, links.links.c.pairing_epoch == pairing,
                 links.links.c.credential_hash.is_not(None), links.links.c.revoked_at.is_(None),
                 links.links.c.last_seen > now-links.IDLE).limit(1)) is not None
-            phones = {} if active else _signed(db, binding, now, auth.subject)
+            phones = {} if active or not auth.is_remote else _signed(db, binding, now, auth.subject)
     if active:
         with service._release(ctx=ctx, registry_only=True) as (db, _, owner, now, _):
             phones = _signed(db, owner.binding, now, owner.subject)
@@ -81,7 +86,7 @@ def list_devices(ctx):
                 enabled = service._on(db, row)
                 caps = {cap: ('off' if not enabled else 'needs_permission' if perm in ('denied', 'restricted') else 'ready')
                         for cap, perm in manifest.get('capabilities', {}).items() if cap in ('alarm', 'reminder')}
-                live = row['poll_id'] and (row['poll_until'] or 0) > now
+                live = service.present(row, 'alarm.create', time.time())
                 reach = 'live' if live else 'push' if exact_native_target(db, owner.binding, owner.subject, row['device_id']) else 'none'
                 phones[row['device_id']] = {'id': row['device_id'], 'kind': 'iphone', 'name': row['display_name'] or 'iPhone',
                                             'linked': True, 'reach': reach, 'capabilities': caps}

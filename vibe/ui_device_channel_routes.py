@@ -106,6 +106,24 @@ def guard_workbench_document(scope, send):
     return guarded
 
 
+async def _attached_claim(request, operation, token, data):
+    from core.handlers.device_schedule import PollAttachment
+    detached = PollAttachment()
+
+    async def disconnect():
+        while (await request.receive())['type'] != 'http.disconnect':
+            pass
+        detached.set()
+
+    listener = asyncio.create_task(disconnect())
+    try:
+        return await asyncio.to_thread(operation, token, data, detached=detached)
+    finally:
+        detached.set()
+        listener.cancel()
+        await asyncio.gather(listener, return_exceptions=True)
+
+
 def register_device_channel_routes(app):
     async def dispatch(request: Request):
         async def handler():
@@ -137,7 +155,10 @@ def register_device_channel_routes(app):
                     data = await body(request)
                     operation = {CLAIM_PATH: device_schedule.claim_once, PROGRESS_PATH: device_schedule.progress,
                                  RESULT_PATH: device_schedule.result}[path]
-                    result = await asyncio.to_thread(operation, token, data)
+                    if path == CLAIM_PATH:
+                        result = await _attached_claim(request, operation, token, data)
+                    else:
+                        result = await asyncio.to_thread(operation, token, data)
                 elif path == LINK_PATH:
                     token = credential(request)
                     data = await body(request, optional=True, limit=4096)

@@ -5,7 +5,9 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 import json
 import os
+import re
 import secrets
+import threading
 import time
 
 from sqlalchemy import select
@@ -16,9 +18,9 @@ from core.mobile_health_contract import MobileError, integer, object_fields, tex
 from storage import device_channel_registry as links, device_request_store as queue, workbench_sessions_service as sessions
 from storage import mobile_read_proof
 from storage.db import get_cached_sqlite_engine
-from storage.lock import MigrationFileLock, remove_unheld_lock
+from storage.lock import MigrationFileLock, probe_lock_holder, remove_unheld_lock, try_shared_file_lease
 from storage.mobile_store import MobileStore, mobile_store_path
-from storage.models import device_function_settings as settings
+from storage.models import device_function_settings as settings, state_meta
 from vibe.authorization import AuthorizationContext, current_invocation_authority, instance_owner_context
 
 
@@ -59,8 +61,15 @@ def _rows(db, owner, now):
         links.links.c.last_seen > now-links.IDLE).order_by(links.links.c.device_id)).mappings().all()
 
 
+_QUEUE_KEY = 'device_channel_queue_incarnation_v1'
+
+
+def _incarnation(db):
+    return db.scalar(select(state_meta.c.value_json).where(state_meta.c.key == _QUEUE_KEY))
+
+
 @contextmanager
-def _release(*, ctx=None, token=None, existing_queue=False, registry_write=False, registry_only=False):
+def _release(*, ctx=None, token=None, existing_queue=False, registry_write=False, registry_only=False, prepared=False, selected=None, callback=False):
     from core.handlers.devices import _enabled, _scope
     _enabled()
     auth = _caller(ctx) if token is None else None
@@ -71,13 +80,33 @@ def _release(*, ctx=None, token=None, existing_queue=False, registry_write=False
             _session(db, ctx.session_id, auth, edit=True)
             if db.scalar(select(links.links.c.epoch).where(links.links.c.revoked_at.is_(None),
                     links.links.c.last_seen > int(time.time())-links.IDLE).limit(1)) is None:
+                if selected and auth.is_remote:
+                    from core.handlers.device_discovery import refuse_unlinked
+                    instance, binding, _ = _scope(V2Config.load())
+                    if auth.instance_id == instance and not links.device_registry.binding_retired(db, binding):
+                        refuse_unlinked(db, binding, auth.subject, selected)
                 raise MobileError('device_unavailable', 409)
-    if not mobile_read_proof.prepare_schedule_proof():
+        initialize = not registry_only and not existing_queue and _incarnation(db) is None
+    if initialize:
+        # Establish the independent witness BEFORE admitting any request. A crash
+        # after private initialization but before the registry commit admits no work.
+        with _release(ctx=ctx, token=token, registry_only=True, registry_write=True) as (registry, _, _, stamp, _):
+            if _incarnation(registry) is None:
+                identity = queue.install(MobileStore())
+                registry.execute(state_meta.insert().values(key=_QUEUE_KEY, value_json=json.dumps(identity),
+                                                           updated_at=queue._instant(stamp)))
+    if not prepared and not mobile_read_proof.prepare_schedule_proof():
         raise MobileError('instance_eligibility_unavailable', 503)
-    with config_file_lock(), get_cached_sqlite_engine().begin() as db:
+    engine = get_cached_sqlite_engine()
+    if callback:
+        from storage.background import run_update_event_transaction
+        transaction = run_update_event_transaction(engine)
+    else:
+        transaction = engine.begin()
+    with config_file_lock(), transaction as db:
         config = V2Config.load()
         instance, binding, pairing = _scope(config)
-        db.exec_driver_sql('BEGIN IMMEDIATE' if registry_write else 'BEGIN')
+        db.exec_driver_sql('BEGIN IMMEDIATE' if registry_write or not registry_only else 'BEGIN')
         started = time.monotonic()
         proof = mobile_read_proof.validate_schedule_proof_locked(config, db)
         if not proof or (proof.instance_id, proof.binding, proof.pairing_epoch) != (instance, binding, pairing) or not (
@@ -96,24 +125,31 @@ def _release(*, ctx=None, token=None, existing_queue=False, registry_write=False
         if not links.active_link_locked(db, instance_id=instance, binding=binding, owner_subject=owner.subject,
                                         pairing_epoch=pairing, now=now):
             raise MobileError('device_unavailable', 409)
-        if registry_only:
-            yield db, None, owner, now, row
-            return
-        store = MobileStore(existing_only=existing_queue)
-        if not existing_queue:
-            queue.install(store)
-        with store.transaction() as private:
-            # A blocked private writer cannot extend the proof or the idle window.
+        def confirm():
             if proof.age_seconds + time.monotonic() - started >= 180:
                 raise MobileError('instance_eligibility_unavailable', 503)
-            now = int(time.time())
-            if row is not None and row['last_seen'] <= now-links.IDLE:
+            if row is not None and row['last_seen'] <= int(time.time()) - links.IDLE:
                 raise MobileError('link_revoked', 403)
-            yield db, private, owner, now, row
+
+        if registry_only:
+            yield db, None, owner, now, row
+            confirm()
+            return
+        marker = _incarnation(db)
+        if marker is None:
+            raise MobileError('private_storage_unavailable', 503)
+        store = MobileStore(existing_only=True)
+        with store.transaction() as private:
+            queue.require_incarnation(private, json.loads(marker))
+            confirm()
+            yield db, private, owner, int(time.time()), row
+            # Private effects commit while the registry writer and config fence
+            # are still held. A scan or blocked private writer cannot extend age.
+            confirm()
 
 
 def _target(row):
-    return queue.Target(row['epoch'], row['device_id'], row['display_name'] or 'iPhone',row['instance_id'],row['subject'],row['grant_revision'])
+    return queue.Target(row['epoch'], row['device_id'], row['display_name'] or 'iPhone',row['instance_id'],row['subject'],row['grant_revision'],row['binding'])
 
 
 def _on(db, row):
@@ -127,9 +163,44 @@ def _wait_bound(seconds):
     return time.monotonic() + seconds
 
 
+class PollAttachment:
+    """A request-scoped OS handle. A disconnect or worker death withdraws presence."""
+    def __init__(self):
+        self.guard = threading.Lock()
+        self.detached = threading.Event()
+        self.handle = None
+
+    def is_set(self):
+        return self.detached.is_set()
+
+    def attach(self, path):
+        with self.guard:
+            if self.is_set():
+                return False
+            self.handle = try_shared_file_lease(path)
+            return self.handle is not None
+
+    def set(self):
+        with self.guard:
+            self.detached.set()
+            if self.handle is not None:
+                self.handle.close()
+                self.handle = None
+
+
+def _poll_path(poll):
+    return mobile_store_path().parent / 'polls' / (poll.split(':')[1]+'.lock')
+
+
+def present(row, operation, now):
+    poll = row['poll_id'] or ''
+    return bool(re.fullmatch(r'(all|remove):[0-9a-f]{32}', poll) and (row['poll_until'] or 0) > now and
+                (poll.startswith('all:') or operation.endswith('.cancel')) and probe_lock_holder(_poll_path(poll)) == 'held')
+
+
 def _reserve_wait(stack, private, row, request, ctx, until):
     left = until - time.monotonic()
-    if (left <= 0 or not row['poll_id'] or (row['poll_until'] or 0) <= time.time()
+    if (left <= 0 or not present(row, request['operation'], time.time())
             or request['state'] not in queue.PENDING or request['session_id'] != ctx.session_id
             or request['continuation'] not in ('none', 'pending') or request['waiter']):
         return None
@@ -188,13 +259,14 @@ def _after_enqueue(ctx, request):
         return {'request': request}
     from core.web_push import send_web_push, serialize_notification_payload
     from storage.device_push_registry import exact_native_target
+    from vibe.i18n import t
 
     # Pass only an ID from enqueue. Re-read all disclosure facts, including
     # the exact target subscription and the title, under a fresh release.
     with _release(ctx=ctx, existing_queue=True) as (db, private, owner, now, _):
         row, req = _stored_schedule(private, db, owner, now, request['id'])
         if (req['state'] not in queue.PENDING or req['lease_token'] or req['alert_reserved']
-                or req['deadline'] <= now or (row['poll_id'] and (row['poll_until'] or 0) > now)
+                or req['deadline'] <= now or present(row, req['operation'], now)
                 or not _deliverable(db, owner, row, req)):
             return {'request': queue.public(req)}
         sub = exact_native_target(db, owner.binding, owner.subject, row['device_id'])
@@ -213,27 +285,41 @@ def _after_enqueue(ctx, request):
         sub = exact_native_target(db, owner.binding, owner.subject, row['device_id'])
         if (sub is None or (row['epoch'], row['credential_hash'], sub['id'], sub['_delivery_generation']) != reserved_target
                 or req['state'] not in queue.PENDING or req['lease_token'] or not req['alert_reserved']
-                or req['deadline'] <= now or (row['poll_id'] and (row['poll_until'] or 0) > now)
+                or req['deadline'] <= now or present(row, req['operation'], now)
                 or not _deliverable(db, owner, row, req)):
             return {'request': queue.public(req)}
         payload = dict(kind='device.request', operation=req['operation'], request_id=req['id'],
                        device_id=row['device_id'], link_epoch=row['epoch'], instance_id=owner.instance,
                        expires_at=queue._instant(req['deadline']), tag='device:' + req['id'],
-                       title='Avibe', body='Open Avibe to review this request.')
+                       title='Avibe', body=t('mobile.health.notificationBody', getattr(V2Config.load(), 'language', 'en')))
         if req['operation'].endswith('.create'):
             args = json.loads(req['args'])
             payload['intent'] = dict(kind=req['operation'].split('.')[0], title=args['title'], fire_at=args['fire_at'],
                                      time_zone=args['time_zone'], session_id=req['session_id'], instance_id=owner.instance,
                                      link_epoch=row['epoch'])
         try:
-            serialize_notification_payload(payload)
+            encoded = serialize_notification_payload(payload)
         except ValueError:
             return {'request': queue.public(req)}
-        deadline = req['deadline']
-    ttl = int(deadline - time.time())
-    if ttl > 0:
+        intent_facts = (req['operation'], req['args'], req['session_id'], req['deadline'])
+
+    # Only the bounded proof fetch happens here, outside transport/config/DB locks.
+    # The transport receives no title until it calls admit at its local handoff.
+    def admit():
+        with _release(ctx=ctx, existing_queue=True, prepared=True) as (db, private, owner, now, _):
+            row, req = _stored_schedule(private, db, owner, now, request['id'])
+            target = exact_native_target(db, owner.binding, owner.subject, row['device_id'])
+            ttl = int(req['deadline'] - time.time())
+            if (not target or (row['epoch'], row['credential_hash'], target['id'], target['_delivery_generation']) != reserved_target
+                    or (req['operation'], req['args'], req['session_id'], req['deadline']) != intent_facts
+                    or req['state'] not in queue.PENDING or req['lease_token'] or not req['alert_reserved']
+                    or ttl <= 0 or present(row, req['operation'], now) or not _deliverable(db, owner, row, req)):
+                raise MobileError('push_delivery_unavailable', 409)
+            return encoded, ttl
+
+    if mobile_read_proof.prepare_schedule_proof():
         try:
-            send_web_push(subscription=sub, payload=payload, ttl=ttl)
+            send_web_push(subscription=sub, payload=None, admit_payload=admit)
         except Exception:
             # Unknown delivery is not acceptance; never duplicate an attempted alert.
             pass
@@ -249,7 +335,7 @@ def _create_schedule(stack, ctx, operation, args, device, until):
     if operation not in {'alarm.create','reminder.create'}:
         raise MobileError('invalid_operation')
     cap = operation.split('.')[0]
-    with _release(ctx=ctx) as (db, private, owner, now, _):
+    with _release(ctx=ctx, selected=device) as (db, private, owner, now, _):
         eligible = []
         for row in _rows(db, owner, now):
             if device is not None and device != row['device_id']:
@@ -258,6 +344,9 @@ def _create_schedule(stack, ctx, operation, args, device, until):
             if cap in manifest.get('capabilities', {}) and _on(db, row):
                 eligible.append((row, manifest['timezone']))
         if not eligible:
+            if device and not any(r['device_id'] == device for r in _rows(db, owner, now)):
+                from core.handlers.device_discovery import refuse_unlinked
+                refuse_unlinked(db, owner.binding, owner.subject, device)
             raise MobileError('device_unavailable',409)
         if len(eligible) != 1:
             raise MobileError('device_required',409,details={'candidates':[{'id':r['device_id'],'name':r['display_name'] or 'iPhone'} for r,_ in eligible]})
@@ -331,32 +420,43 @@ def _cancel_schedule(stack, ctx, capability, item_id, device, until):
         raise MobileError('item_not_found', 404)
 
 
-def claim_once(token, data):
+def claim_once(token, data, *, detached=None):
     object_fields(data, {'wait_seconds','allow_create','exclude'}, {'request_id'})
     wait = integer(data['wait_seconds'], 0, 25)
     exclude = data['exclude']
     if (type(data['allow_create']) is not bool or not isinstance(exclude,list) or len(exclude)>64
-            or any(not isinstance(t,str) or not links.TOKEN.fullmatch(t) for t in exclude) or len(set(exclude))!=len(exclude)):
+            or any(not isinstance(t, str) or not re.fullmatch(r'(?:[A-Za-z0-9_-]{43}|ssl_[A-Za-z0-9_-]{32})', t)
+                   for t in exclude) or len(set(exclude)) != len(exclude)):
         raise MobileError('invalid_payload')
     if 'request_id' in data:
         text(data['request_id'])
         if wait:
             raise MobileError('invalid_payload')
 
-    poll_id = secrets.token_hex(16) if wait else None
+    poll_id = (('all:' if data['allow_create'] else 'remove:') + secrets.token_hex(16)) if wait else None
+    if detached is None:
+        detached = PollAttachment()
     until = time.monotonic() + wait
     installed = False
     try:
         while True:
-            with _release(token=token, registry_write=bool(poll_id and not installed)) as (db, private, owner, now, row):
-                if installed and row['poll_id'] != poll_id:
+            if detached is not None and detached.is_set():
+                return {'requests': []}
+            with _release(token=token) as (db, private, owner, now, row):
+                if (detached is not None and detached.is_set()) or (installed and row['poll_id'] != poll_id):
                     return {'requests': []}  # superseded by a more recent foreground poll
                 claimed = queue.claim(private, _target(row), now, schedule_only=True, allow_create=data['allow_create'], exclude=exclude,
                                       request_id=data.get('request_id'), allowed=lambda req: _deliverable(db, owner, row, req))
+                if detached is not None and detached.is_set():
+                    # No returned lease: abort the private transaction even if the
+                    # disconnect arrived during candidate selection.
+                    raise MobileError('poll_detached', 409)
                 remaining = until - time.monotonic()
                 if claimed['requests'] or remaining <= 0 or not wait:
                     return claimed
                 if not installed:
+                    if not detached.attach(_poll_path(poll_id)):
+                        return {'requests': []}
                     db.execute(links.links.update().where(links.links.c.epoch == row['epoch']).values(
                         poll_id=poll_id, poll_until=now + wait + 1))
                     installed = True
@@ -364,7 +464,9 @@ def claim_once(token, data):
             # no store transaction, owner proof or bearer-derived target is reused.
             _poll_sleep(min(remaining, 0.35))
     finally:
+        detached.set()
         if installed:
+            remove_unheld_lock(_poll_path(poll_id))
             with get_cached_sqlite_engine().begin() as db:
                 db.execute(links.links.update().where(links.links.c.poll_id == poll_id).values(poll_id=None, poll_until=None))
 
@@ -377,8 +479,10 @@ def _deliverable(db, owner, row, request):
             (request['epoch'], request['instance_id'], request['subject'], request['device_id']) !=
             (row['epoch'], owner.instance, owner.subject, row['device_id'])):
         return False
-    if request['operation'].endswith('.create') and not request['lease_token'] and not _on(db, row):
-        return False
+    if request['operation'].endswith('.create') and not request['lease_token']:
+        manifest = json.loads(row['manifest']) if row['manifest'] else {}
+        if not _on(db, row) or request['operation'].split('.')[0] not in manifest.get('capabilities', {}):
+            return False
     try:
         _session(db, request['session_id'], AuthorizationContext(instance_role='owner', subject=owner.subject,
                  instance_id=owner.instance, is_remote=True))

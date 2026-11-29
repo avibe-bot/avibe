@@ -829,6 +829,7 @@ def resolve_session_id_target(
     *,
     db_path: Optional[Path] = None,
     read_only: bool = False,
+    _serving_conn=None,
 ) -> ResolvedSessionIdTarget:
     """Resolve a stored Session target without changing its routing semantics.
 
@@ -840,12 +841,13 @@ def resolve_session_id_target(
     if not raw:
         raise ValueError("session id is required")
 
-    engine = create_sqlite_engine(
+    from contextlib import nullcontext
+    engine = None if _serving_conn is not None else create_sqlite_engine(
         db_path or paths.get_sqlite_state_path(),
         read_only=read_only,
     )
     try:
-        with engine.connect() as conn:
+        with (nullcontext(_serving_conn) if engine is None else engine.connect()) as conn:
             row = conn.execute(
                 select(
                     agent_sessions.c.id,
@@ -873,7 +875,8 @@ def resolve_session_id_target(
     except SQLAlchemyError as exc:
         raise ValueError(f"agent session id not found: {raw}") from exc
     finally:
-        engine.dispose()
+        if engine is not None:
+            engine.dispose()
 
     if row is None:
         raise UnresolvableSessionTarget(
@@ -1002,6 +1005,7 @@ def enqueue_session_callback(
     parent_run_id: Optional[str] = None,
     metadata: Optional[dict[str, Any]] = None,
     run_id: Optional[str] = None,
+    serving_conn=None,
 ) -> Optional["TaskExecutionRequest"]:
     """Enqueue a callback turn into an existing agent session — the shared entry used by Agent
     Run / watch / scheduled-task callbacks and vault-request auto-resume. Resolves the session's
@@ -1013,7 +1017,8 @@ def enqueue_session_callback(
     session_id = (session_id or "").strip()
     if not session_id or not (message or "").strip():
         return None
-    target = resolve_session_id_target(session_id)
+    target = (resolve_session_id_target(session_id, _serving_conn=serving_conn) if serving_conn is not None
+              else resolve_session_id_target(session_id))
     from core.message_priority import delivery_intent_for_trigger
 
     callback_metadata = dict(metadata or {})
@@ -1040,6 +1045,7 @@ def enqueue_session_callback(
         },
         callback_parent_to_arm=parent_run_id,
         run_id=run_id,
+        **({'serving_conn': serving_conn} if serving_conn is not None else {}),
     )
 
 
@@ -3019,6 +3025,7 @@ class TaskExecutionStore:
         expected_enabled_agent_id: Optional[str] = None,
         callback_parent_to_arm: Optional[str] = None,
         run_id: Optional[str] = None,
+        serving_conn=None,
     ) -> Optional[TaskExecutionRequest]:
         if not (message or "").strip():
             # Refuse at the door: a blank prompt never reaches an agent backend
@@ -3026,7 +3033,7 @@ class TaskExecutionStore:
             # by a terminal result. Every caller (CLI, callback, delivery) has a
             # real message; a blank one is a bug in the caller.
             raise ValueError("agent run requires a non-empty message")
-        if run_id:
+        if run_id and serving_conn is None:
             # The caller fixed this identity before enqueueing, so a repeat after an
             # interruption is the same Run, never a second one.
             existing = self.get_run(run_id)
@@ -3057,6 +3064,11 @@ class TaskExecutionStore:
             session_policy=session_policy,
             metadata=run_metadata,
         )
+        if serving_conn is not None:
+            if not run_id or self._sqlite is None or callback_parent_to_arm or source_kind != 'callback':
+                raise ValueError('invalid_transactional_callback')
+            self._sqlite.admit_callback_run(serving_conn, self.queued_run_payload(request))
+            return request
         normalized_callback_parent = str(callback_parent_to_arm or "").strip()
         if normalized_callback_parent and self._sqlite is not None:
             callback_run_id = self._sqlite.enqueue_callback_run(

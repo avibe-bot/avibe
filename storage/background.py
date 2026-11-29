@@ -4438,6 +4438,17 @@ class SQLiteBackgroundTaskStore:
 
         return _retry_run_update_write(self.engine, write)
 
+    def admit_callback_run(self, conn, payload):
+        """Insert once in the caller's registry writer, never requeue an existing Run."""
+        values = self._run_values(payload)
+        prior = conn.execute(select(agent_runs.c.session_id, agent_runs.c.source_actor).where(
+            agent_runs.c.id == values['id'])).first()
+        if prior is not None:
+            if tuple(prior) != (values['session_id'], values['source_actor']):
+                raise ValueError('callback_run_conflict')
+            return
+        enqueue_run_in_connection(conn, values)
+
     def enqueue_run(
         self,
         payload: dict[str, Any],

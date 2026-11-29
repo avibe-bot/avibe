@@ -29,6 +29,33 @@ def changed():
     publish_definitions_updated(definition_type='device-channel')
 
 
+def _epoch_status(registry, target, now):
+    row = registry.execute(select(links.links.c.epoch, links.links.c.revoked_at, links.links.c.last_seen).where(
+        links.links.c.binding == target['binding'], links.links.c.instance_id == target['instance'],
+        links.links.c.subject == target['subject'], links.links.c.device_id == target['device'])).first()
+    if row is None:
+        return None, None  # no positive witness of either continuity or retirement
+    horizon = row.last_seen + links.IDLE
+    return (row.epoch != target['epoch'] or row.revoked_at is not None or horizon <= now), horizon
+
+
+def _maintain(now):
+    from storage.mobile_store import MobileStore
+    with get_cached_sqlite_engine().begin() as registry:
+        registry.exec_driver_sql('BEGIN IMMEDIATE')
+        marker = service._incarnation(registry)
+        if marker is None:
+            return
+        with MobileStore(existing_only=True).transaction() as private:
+            queue.require_incarnation(private, json.loads(marker))
+            queue.collect(private, now)
+            for target in private.execute('SELECT * FROM channel_epochs').fetchall():
+                retired, _ = _epoch_status(registry, target, now)
+                if retired:
+                    queue.retire(private, target['epoch'], now)
+                    break
+
+
 def next_wake(now):
     """Read only scheduling metadata. An absent store or pre-channel schema needs no job."""
     path = mobile_store_path()
@@ -38,16 +65,22 @@ def next_wake(now):
         return None
     if path.parent.is_symlink() or info.st_nlink != 1 or not stat.S_ISREG(info.st_mode):
         raise MobileError('private_storage_unavailable', 503)
-    with get_cached_sqlite_engine().connect() as db:
-        epochs = db.scalars(select(links.links.c.epoch).where(links.links.c.revoked_at.is_(None),
-            links.links.c.credential_hash.is_not(None), links.links.c.last_seen > now-links.IDLE)).all()
-    if not epochs:
-        return None
-    with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
-        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='channel_requests'").fetchone():
+    with get_cached_sqlite_engine().connect() as registry, closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
+        marker = service._incarnation(registry)
+        if marker is None:
             return None
-        deadlines = []
-        for epoch in epochs:
+        db.row_factory = sqlite3.Row
+        queue.require_incarnation(db, json.loads(marker))
+        gc = queue.collection_due(db)
+        deadlines = [] if gc is None else [gc]
+        for target in db.execute('SELECT * FROM channel_epochs'):
+            retired, horizon = _epoch_status(registry, target, now)
+            if retired:
+                return now
+            if retired is None:
+                continue
+            deadlines.append(horizon)
+            epoch = target['epoch']
             deadline = queue.schedule_deadline(db, epoch)
             if deadline is not None:
                 deadlines.append(deadline)
@@ -73,6 +106,10 @@ def recover(request_store):
     due = next_wake(now)
     if due is None or due > now:
         return due, False
+    _maintain(now)
+    due = next_wake(now)
+    if due is None or due > now:
+        return due, False
     caller = service.Invocation(None, instance_owner_context())
     ready = []
     with service._release(ctx=caller, existing_queue=True) as (db, private, owner, now, _):
@@ -85,7 +122,7 @@ def recover(request_store):
                 ready.append(req['id'])
     delivered = False
     for rid in ready:
-        with service._release(ctx=caller, existing_queue=True) as (db, private, owner, now, _):
+        with service._release(ctx=caller, existing_queue=True, callback=True) as (db, private, owner, now, _):
             row, req = service._stored_schedule(private, db, owner, now, rid)
             if req['operation'] not in wire.SCHEDULE or req['state'] not in _TERMINALS or not req['session_id']:
                 continue
@@ -95,14 +132,18 @@ def recover(request_store):
             except MobileError:
                 private.execute("UPDATE channel_requests SET continuation='consumed' WHERE id=?", (rid,))
                 continue
+            if req['operation'].endswith('.create') and not service._on(db, row):
+                continue
             if not queue.claim_callback(private, req, now, waiter_status=_waiter_status):
                 continue
             facts = {k: req[k] for k in ('id', 'operation', 'state')}
             if req['reason'] in _REASONS:
                 facts['reason'] = req['reason']
             sid, run, epoch = req['session_id'], req['callback_run'], row['epoch']
-        accepted = enqueue_session_callback(request_store, session_id=sid, message=json.dumps(facts),
-                                            source_actor=f'device:{rid}', run_id=run)
+            # Insert into agent_runs using the very registry writer that admitted
+            # this epoch and Session. Mark sent only AFTER that transaction commits.
+            accepted = enqueue_session_callback(request_store, session_id=sid, message=json.dumps(facts),
+                                                source_actor=f'device:{rid}', run_id=run, serving_conn=db)
         if accepted is not None:
             delivered = True
             with service._release(ctx=caller, existing_queue=True) as (_, private, _, _, _):

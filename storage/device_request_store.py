@@ -27,16 +27,21 @@ CREATE TABLE IF NOT EXISTS channel_requests (
  lease_token TEXT, lease_until REAL, receipt TEXT, ended REAL, notified INTEGER NOT NULL DEFAULT 0,
  alert_reserved INTEGER NOT NULL DEFAULT 0, callback_run TEXT NOT NULL UNIQUE,
  continuation TEXT NOT NULL, waiter TEXT, waiter_until REAL,
- removal_prior_state TEXT CHECK(removal_prior_state IN ('set','unknown'))
+ removal_prior_state TEXT CHECK(removal_prior_state IN ('set','unknown')), collect_at REAL
 );
 CREATE INDEX IF NOT EXISTS chq_ready ON channel_requests(epoch,state,created);
 CREATE INDEX IF NOT EXISTS chq_due ON channel_requests(epoch,state,deadline);
-CREATE INDEX IF NOT EXISTS chq_callbacks ON channel_requests(continuation,ended);
+CREATE INDEX IF NOT EXISTS chq_callback_ready ON channel_requests(epoch,ended,id)
+ WHERE ended IS NOT NULL AND continuation IN ('pending','claimed')
+ AND operation IN ('alarm.create','alarm.cancel','reminder.create','reminder.cancel');
+CREATE TABLE IF NOT EXISTS channel_epochs (epoch TEXT PRIMARY KEY, binding TEXT NOT NULL, instance TEXT NOT NULL,
+ subject TEXT NOT NULL, device TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS channel_identity (singleton INTEGER PRIMARY KEY CHECK(singleton=1), incarnation TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS chq_attempt ON channel_requests(epoch,item_id,operation,generation DESC);
 CREATE TABLE IF NOT EXISTS channel_items (
  id TEXT PRIMARY KEY, epoch TEXT NOT NULL, instance_id TEXT NOT NULL,
  subject TEXT NOT NULL, device_id TEXT NOT NULL, capability TEXT NOT NULL,
- args TEXT NOT NULL, state TEXT NOT NULL, updated REAL NOT NULL
+ args TEXT NOT NULL, state TEXT NOT NULL, updated REAL NOT NULL, last_removal INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS chi_device ON channel_items(epoch,capability,state,updated);
 CREATE TABLE IF NOT EXISTS channel_pushes (device_id TEXT NOT NULL, at REAL NOT NULL);
@@ -44,7 +49,7 @@ CREATE INDEX IF NOT EXISTS chp_budget ON channel_pushes(device_id,at);
 """
 
 
-def install(store: MobileStore) -> None:
+def install(store: MobileStore) -> str:
     # Same protected file as Health; predecessor uses named tables, never these.
     # No change to private user_version or to the shape consulted by old writers.
     with store.transaction() as db:
@@ -56,6 +61,26 @@ def install(store: MobileStore) -> None:
             db.execute('ALTER TABLE channel_requests ADD COLUMN lease_until REAL')
         if 'removal_prior_state' not in columns:
             db.execute('ALTER TABLE channel_requests ADD COLUMN removal_prior_state TEXT')
+        if 'collect_at' not in columns:
+            db.execute('ALTER TABLE channel_requests ADD COLUMN collect_at REAL')
+        if 'last_removal' not in {col[1] for col in db.execute('PRAGMA table_info(channel_items)')}:
+            db.execute('ALTER TABLE channel_items ADD COLUMN last_removal INTEGER NOT NULL DEFAULT 0')
+        db.execute('CREATE INDEX IF NOT EXISTS chq_collect ON channel_requests(collect_at,id) WHERE collect_at IS NOT NULL')
+        db.execute("""CREATE TRIGGER IF NOT EXISTS chq_disposition AFTER UPDATE OF ended,continuation ON channel_requests
+                    WHEN NEW.collect_at IS NULL AND NEW.ended IS NOT NULL AND NEW.continuation IN ('sent','consumed','none')
+                    AND NEW.operation IN ('alarm.create','alarm.cancel','reminder.create','reminder.cancel')
+                    BEGIN UPDATE channel_requests SET collect_at=max(NEW.ended, CAST(strftime('%s','now') AS REAL))+604800
+                    WHERE id=NEW.id; END""")
+        db.execute('INSERT OR IGNORE INTO channel_identity VALUES (1,?)', (secrets.token_hex(16),))
+        return db.execute('SELECT incarnation FROM channel_identity WHERE singleton=1').fetchone()[0]
+
+
+def require_incarnation(db, expected):
+    tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name IN "
+                                        "('channel_identity','channel_items','channel_requests','channel_pushes')")}
+    row = db.execute('SELECT incarnation FROM channel_identity WHERE singleton=1').fetchone() if len(tables) == 4 else None
+    if not row or row[0] != expected:
+        raise MobileError('private_storage_unavailable', 503)
 
 
 @dataclass(frozen=True)
@@ -66,6 +91,7 @@ class Target:
     instance: str
     subject: str
     grant_revision: int
+    binding: str = ''
 
 
 def _json(value) -> str:
@@ -89,7 +115,7 @@ def lookup(db, epoch: str, request_id: str):
     return row
 
 
-def _end(db, row, state, reason, now, *, consume=False):
+def _end(db, row, state, reason, now, *, consume=False, os_identifier=None):
     db.execute("UPDATE channel_requests SET state=?,reason=?,ended=?,dedup=NULL,"
                "continuation=CASE WHEN ? THEN 'consumed' ELSE continuation END WHERE id=?",
                (state, reason, now, consume, row["id"]))
@@ -103,7 +129,8 @@ def _end(db, row, state, reason, now, *, consume=False):
         else:
             item_state = 'absent' if state == 'done' else 'unknown'
     else:
-        item_state = 'set' if state == 'done' else 'unknown' if state == 'canceled' and row['lease_token'] else 'absent'
+        uncertain = (state == 'canceled' and row['lease_token']) or (state != 'done' and os_identifier)
+        item_state = 'set' if state == 'done' else 'unknown' if uncertain else 'absent'
     db.execute("UPDATE channel_items SET state=?,updated=? WHERE id=? AND epoch=?",
                (item_state, now, row["item_id"], row["epoch"]))
 
@@ -118,6 +145,9 @@ def expire(db, epoch, now, *, schedule_only=False):
 
 def _enqueue(db, target, operation, args, session, now, deadline, *, request_id, item_id, generation,
              dedup=None, waiter=None, waiter_until=None, removal_prior_state=None):
+    if item_id is not None:
+        db.execute('INSERT OR IGNORE INTO channel_epochs VALUES (?,?,?,?,?)',
+                   (target.epoch, target.binding, target.instance, target.subject, target.device_id))
     db.execute("INSERT INTO channel_requests (id,epoch,device_id,device_name,instance_id,subject,operation,"
                "item_id,generation,session_id,args,dedup,grant_revision,state,created,deadline,callback_run,"
                "continuation,waiter,waiter_until,removal_prior_state) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'waiting_for_device',?,?,?,?,?,?,?)",
@@ -145,7 +175,8 @@ def create(db, target: Target, operation: str, args: dict, session: str | None, 
         deadline = min(deadline, datetime.fromisoformat(args["fire_at"].replace("Z", "+00:00")).timestamp())
         if deadline <= now:
             raise MobileError("fire_time_in_past", 409)
-        db.execute("INSERT INTO channel_items VALUES (?,?,?,?,?,?,?,'pending',?)",
+        db.execute("INSERT INTO channel_items (id,epoch,instance_id,subject,device_id,capability,args,state,updated) "
+                   "VALUES (?,?,?,?,?,?,?,'pending',?)",
                    (item, target.epoch, target.instance, target.subject, target.device_id, operation.split(".")[0],
                     _json(args), now))
     return _enqueue(db, target, operation, args, session, now, deadline, request_id=rid, item_id=item,
@@ -171,10 +202,11 @@ def cancel_item(db, target, capability, item_id, session, now):
         return prev, False
     if item["state"] == "absent":
         raise MobileError("item_not_found", 404)
-    db.execute("UPDATE channel_items SET state='canceling',updated=? WHERE id=?", (now, item_id))
+    generation = max(item['last_removal'], prev['generation'] if prev else 0) + 1
+    db.execute("UPDATE channel_items SET state='canceling',updated=?,last_removal=? WHERE id=?", (now, generation, item_id))
     return _enqueue(db, target, op, {"purpose": "user"}, session, now, now + 86400,
                     request_id="dreq_" + secrets.token_hex(16), item_id=item_id,
-                    generation=prev["generation"] + 1 if prev else 1,
+                    generation=generation,
                     removal_prior_state='set' if item['state'] == 'set' else 'unknown'), True
 
 
@@ -256,6 +288,36 @@ def schedule_deadline(db, epoch):
                       "AND lease_token IS NULL", (epoch, *PENDING)).fetchone()[0]
 
 
+def collection_due(db):
+    return db.execute('SELECT MIN(collect_at) FROM channel_requests WHERE collect_at IS NOT NULL').fetchone()[0]
+
+
+def collect(db, now):
+    rows = db.execute('SELECT id,item_id,epoch FROM channel_requests WHERE collect_at IS NOT NULL AND collect_at<=? '
+                      'ORDER BY collect_at,id LIMIT 100', (now,)).fetchall()
+    for row in rows:
+        db.execute('DELETE FROM channel_requests WHERE id=?', (row['id'],))
+        db.execute("DELETE FROM channel_items WHERE epoch=? AND id=? AND state='absent' AND NOT EXISTS "
+                   '(SELECT 1 FROM channel_requests WHERE epoch=? AND item_id=?)',
+                   (row['epoch'],row['item_id'],row['epoch'],row['item_id']))
+
+
+def retire(db, epoch, now):
+    # Never interpret a lost account proof as retirement. The caller holds a
+    # main writer and has positive evidence for this exact former epoch.
+    scope = "epoch=? AND operation IN ('alarm.create','reminder.create','alarm.cancel','reminder.cancel')"
+    rows = db.execute('SELECT * FROM channel_requests WHERE '+scope+
+                      " AND (ended IS NULL OR continuation IN ('pending','claimed')) LIMIT 100", (epoch,)).fetchall()
+    for row in rows:
+        if row['ended'] is None:
+            _end(db, row, 'canceled', 'link_revoked', now, consume=True)
+        else:
+            db.execute("UPDATE channel_requests SET continuation='consumed',waiter=NULL,waiter_until=NULL WHERE id=?",
+                       (row['id'],))
+    if len(rows) < 100:
+        db.execute('DELETE FROM channel_epochs WHERE epoch=?', (epoch,))
+
+
 def claim_callback(db, row, now, *, waiter_status):
     """Arbitrate under the private writer. Retry a claimed callback with the same run ID."""
     if row['state'] in PENDING or row['continuation'] not in {'pending', 'claimed'} or not row['session_id']:
@@ -287,7 +349,7 @@ def settle(db: sqlite3.Connection, row, *, receipt: dict, state: str, reason: st
     elif row["state"] in PENDING or (row["state"] == "canceled" and row["operation"].endswith(".create")):
         db.execute("UPDATE channel_requests SET receipt=? WHERE id=?", (encoded, row["id"]))
         if row["state"] in PENDING:
-            _end(db, row, state, reason, now)
+            _end(db, row, state, reason, now, os_identifier=receipt.get('systemIdentifier'))
     else:
         raise MobileError("request_terminal", 410)
     return {"state": lookup(db, row["epoch"], row["id"])["state"]}

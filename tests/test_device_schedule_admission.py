@@ -1,0 +1,233 @@
+"""Regression cases at the schedule channel's local admission boundaries."""
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+import json
+from threading import Event
+import time
+
+import pytest
+
+from core.handlers import device_schedule as service, device_schedule_recovery as recovery, devices
+from core.mobile_health_contract import MobileError
+from storage import device_channel_registry as registry, device_request_store as queue
+from storage.db import get_cached_sqlite_engine
+from storage.mobile_store import MobileStore, mobile_store_path
+from storage.models import agent_runs, agent_sessions, device_schedule_links
+from tests.test_device_channel_schedule_flow import create, flow as flow
+from tests.test_device_channel_service import candidate, enrollment as enrollment
+from vibe import ui_device_channel_routes as routes
+from vibe.authorization import AuthorizationContext
+
+
+POLL = {'wait_seconds': 0, 'allow_create': True, 'exclude': []}
+
+
+def test_failed_native_create_with_identifier_stays_removable(flow):
+    ctx, _, _, post = flow
+    req = create(ctx)
+    claim, = post(routes.CLAIM_PATH, POLL).json()['requests']
+    envelope = {k: claim[k] for k in ('id','item_id','generation','lease_token','operation')}
+    envelope['receipt'] = dict(contract=1, requestId=claim['id'], operationId=claim['item_id'], kind='alarm',
+        state='failed', systemIdentifier='retained-os-identifier', fireAt=claim['args']['fire_at'], timeZone='UTC',
+        authorization='authorized', error={'code':'cleanup_pending','message':'Removal is pending.'})
+    assert post(routes.RESULT_PATH, envelope).json() == {'state':'failed'}
+    item, = devices.list_items(ctx, 'alarm')['items']
+    assert (item['id'], item['state'], item['device_id']) == (req['id'], 'unknown', 'phone')
+    assert devices.cancel_item(ctx, 'alarm', item['id'], device='phone')['request']['operation'] == 'alarm.cancel'
+
+
+def test_lost_established_file_is_not_recreated_by_poll(flow):
+    ctx, _, _, post = flow
+    req = create(ctx)
+    path = mobile_store_path()
+    path.rename(path.with_suffix('.saved'))
+    assert post(routes.CLAIM_PATH, POLL).status_code == 503
+    assert post(routes.RESULT_PATH, dict(id=req['id'], item_id=req['id'], operation='alarm.create',
+                generation=1, lease_token='retained', receipt={})).status_code == 503
+    assert not path.exists()
+
+
+def test_callback_and_existence_probes_use_outstanding_index(flow):
+    ctx, _, _, _ = flow
+    create(ctx)
+    predicate = ("epoch=? AND ended IS NOT NULL AND operation IN ('alarm.create','alarm.cancel',"
+                 "'reminder.create','reminder.cancel') AND continuation IN ('pending','claimed')")
+    with MobileStore(existing_only=True).transaction(read_only=True) as db:
+        for projection, suffix in [('id', 'ORDER BY ended,id LIMIT 100'), ('1','LIMIT 1')]:
+            plan = ' '.join(r[3] for r in db.execute(f'EXPLAIN QUERY PLAN SELECT {projection} FROM channel_requests '
+                            f'WHERE {predicate} {suffix}', ('epoch',)))
+            assert 'chq_callback_ready' in plan and 'TEMP B-TREE' not in plan, plan
+
+
+def test_claim_waits_for_registry_admission_and_sees_committed_archive(flow):
+    ctx, _, provider, post = flow
+    req = create(ctx)
+    started = Event()
+    provider.prepare_schedule_proof = lambda: started.set() or True
+    with ThreadPoolExecutor(max_workers=1) as worker, get_cached_sqlite_engine().connect() as other:
+        other.exec_driver_sql('BEGIN IMMEDIATE')
+        other.execute(agent_sessions.update().where(agent_sessions.c.id=='source').values(status='archived'))
+        result = worker.submit(post, routes.CLAIM_PATH, {**POLL, 'request_id':req['id']})
+        try:
+            assert started.wait(3)
+        finally:
+            other.commit()
+        assert result.result(5).json() == {'requests':[]}
+    with MobileStore(existing_only=True).transaction(read_only=True) as db:
+        assert db.execute('SELECT lease_token FROM channel_requests').fetchone()[0] is None
+
+
+def test_age_after_candidate_scan_rolls_back_first_lease(flow, monkeypatch):
+    ctx, proof, _, post = flow
+    create(ctx)
+    claim = queue.claim
+    def scan(*args, **kwargs):
+        result = claim(*args, **kwargs)
+        assert result['requests']
+        proof.age_seconds = 180
+        return result
+    monkeypatch.setattr(queue, 'claim', scan)
+    assert post(routes.CLAIM_PATH, POLL).status_code == 503
+    with MobileStore(existing_only=True).transaction(read_only=True) as db:
+        assert db.execute('SELECT lease_token FROM channel_requests').fetchone()[0] is None
+
+
+def test_manifest_fences_first_claim_not_sticky_or_removal(flow):
+    ctx, _, _, post = flow
+    first = create(ctx)
+    retained, = post(routes.CLAIM_PATH, POLL).json()['requests']
+    second = devices.create_request(ctx,'alarm.create',{'title':'Another', 'at':first['fire_at']})['request']
+    with get_cached_sqlite_engine().begin() as db:
+        db.execute(registry.links.update().values(manifest=json.dumps({'timezone':'UTC','capabilities':{}})))
+    assert not post(routes.CLAIM_PATH,{**POLL,'request_id':second['id']}).json()['requests']
+    assert post(routes.CLAIM_PATH,{**POLL,'request_id':first['id']}).json()['requests'] == [retained]
+    cleanup = devices.cancel_item(ctx,'alarm',first['id'])['request']
+    removal, = post(routes.CLAIM_PATH, {**POLL,'allow_create':False,'request_id':cleanup['id']}).json()['requests']
+    assert removal['item_id'] == first['id']
+
+
+def test_disconnect_notifies_worker_before_it_can_lease(flow, monkeypatch):
+    ctx, _, _, _ = flow
+    disconnected, wake = Event(), Event()
+    class Request:
+        async def receive(self):
+            while not disconnected.is_set():
+                await asyncio.sleep(.001)
+            return {'type':'http.disconnect'}
+    # Capture the test fixture's native credential at its local serving boundary.
+    _, _, _, post = flow
+    original = service.claim_once
+    seen = []
+    def capture(token, data, **kw):
+        seen.append(token)
+        return original(token, data, **kw)
+    monkeypatch.setattr(service,'claim_once',capture)
+    assert post(routes.CLAIM_PATH,POLL).json() == {'requests':[]}
+    def sleeping(_):
+        create(ctx)
+        disconnected.set()
+        assert wake.wait(3)
+    monkeypatch.setattr(service,'_poll_sleep',sleeping)
+    async def run():
+        task = asyncio.create_task(routes._attached_claim(Request(),original,seen[0],{**POLL,'wait_seconds':5}))
+        while not disconnected.is_set():
+            await asyncio.sleep(.001)
+        await asyncio.sleep(.01)
+        wake.set()
+        assert await task == {'requests':[]}
+    asyncio.run(run())
+    with MobileStore(existing_only=True).transaction(read_only=True) as db:
+        assert db.execute('SELECT lease_token FROM channel_requests').fetchone()[0] is None
+
+
+@pytest.mark.parametrize('legacy,code', [(False,'device_not_linked'),(True,'app_update_required')])
+def test_explicit_proven_unlinked_or_legacy_target(flow, legacy, code):
+    _, _, provider, _ = flow
+    ctx = service.Invocation('source',AuthorizationContext(instance_role='owner', subject='person', instance_id='instance', is_remote=True))
+    with get_cached_sqlite_engine().begin() as db:
+        db.execute(registry.links.update().values(revoked_at=1))
+        if legacy:
+            db.execute(device_schedule_links.insert().values(operation_id='prior',registry_binding='binding',
+                       registry_subject='person',registry_device='phone'))
+    provider.prepare_schedule_proof = lambda: pytest.fail('unlinked target fetched proof')
+    with pytest.raises(MobileError, match=code):
+        devices.create_request(ctx,'alarm.create',{},device='phone')
+
+
+def test_retire_delayed_epoch_after_relink_and_collect(flow, enrollment):
+    ctx, _, _, _ = flow
+    old = create(ctx)
+    with get_cached_sqlite_engine().begin() as db:
+        registry.revoke(db, registry.links.c.device_id=='phone', int(time.time()))
+    token, challenge = candidate()
+    admission = devices.issue_link(enrollment,'instance',{'challenge':challenge})
+    devices.redeem_link({'code':admission['code'],'credential':token},None)
+    devices.report_manifest(token, {'contract':1,'app_version':'1','os_version':'1','timezone':'UTC','capabilities':{'alarm':'authorized'}})
+    new = create(ctx)
+    recovery._maintain(time.time())
+    with MobileStore(existing_only=True).transaction() as db:
+        records = {r['id']:r for r in db.execute('SELECT * FROM channel_requests')}
+        assert records[old['id']]['continuation'] == 'consumed' and records[old['id']]['state'] == 'canceled'
+        assert records[old['id']]['epoch'] != records[new['id']]['epoch']
+        assert records[new['id']]['state'] == 'waiting_for_device'
+        at = records[old['id']]['collect_at']
+        assert at >= time.time()+604798
+        queue.collect(db,at-1)
+        assert db.execute('SELECT 1 FROM channel_requests WHERE id=?',(old['id'],)).fetchone()
+        queue.collect(db,at)
+        assert not db.execute('SELECT 1 FROM channel_requests WHERE id=?',(old['id'],)).fetchone()
+        assert db.execute('SELECT 1 FROM channel_requests WHERE id=?',(new['id'],)).fetchone()
+
+
+def test_retire_after_callback_selection_blocks_admission(flow, monkeypatch):
+    from core import scheduled_tasks
+    ctx, _, _, _ = flow
+    create(ctx)
+    with MobileStore(existing_only=True).transaction() as db:
+        db.execute('UPDATE channel_requests SET deadline=0')
+    original = service._release
+    @contextmanager
+    def retired(**kw):
+        if kw.get('callback'):
+            with get_cached_sqlite_engine().begin() as other:
+                registry.revoke(other, registry.links.c.device_id == 'phone', int(time.time()))
+        with original(**kw) as serving:
+            yield serving
+    monkeypatch.setattr(service,'_release',retired)
+    with pytest.raises(MobileError, match='device_unavailable'):
+        recovery.recover(scheduled_tasks.TaskExecutionStore())
+    with get_cached_sqlite_engine().connect() as db:
+        assert not db.execute(agent_runs.select()).first()
+
+
+def test_callback_admission_and_retry_after_committed_run(flow, monkeypatch):
+    from core import scheduled_tasks
+    ctx, _, _, _ = flow
+    req = create(ctx)
+    store = scheduled_tasks.TaskExecutionStore()
+    with MobileStore(existing_only=True).transaction() as db:
+        db.execute('UPDATE channel_requests SET deadline=0')
+    original = service._release
+    @contextmanager
+    def interrupt(**kw):
+        with original(**kw) as serving:
+            yield serving
+        with get_cached_sqlite_engine().connect() as db:
+            if db.scalar(agent_runs.select().with_only_columns(agent_runs.c.id).where(agent_runs.c.source_actor=='device:'+req['id'])):
+                raise InterruptedError
+    monkeypatch.setattr(service,'_release',interrupt)
+    with pytest.raises(InterruptedError):
+        recovery.recover(store)
+    with get_cached_sqlite_engine().begin() as db:
+        row, = db.execute(agent_runs.select()).mappings()
+        db.execute(agent_runs.update().where(agent_runs.c.id==row['id']).values(status='completed'))
+    with MobileStore(existing_only=True).transaction(read_only=True) as db:
+        assert db.execute('SELECT continuation FROM channel_requests').fetchone()[0] == 'claimed'
+    monkeypatch.setattr(service,'_release',original)
+    recovery.recover(store)
+    with get_cached_sqlite_engine().connect() as db:
+        recovered, = db.execute(agent_runs.select()).mappings()
+        assert (recovered['id'], recovered['status']) == (row['id'], 'completed')
+    with MobileStore(existing_only=True).transaction(read_only=True) as db:
+        assert db.execute('SELECT continuation FROM channel_requests').fetchone()[0] == 'sent'
