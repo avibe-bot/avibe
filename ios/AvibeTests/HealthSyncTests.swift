@@ -1097,6 +1097,46 @@ final class HealthSyncTests: XCTestCase {
         XCTAssertEqual(fixture.uploader.payload(fixture.uploader.uploads[1])["grant_id"] as? String, Self.grantA)
     }
 
+    // Observable contract: persisted entries stamped with an older grant are
+    // all dropped before sending, even when the grant was set before the
+    // store loaded (a drain keeps removing foreign heads).
+    @MainActor
+    func testEveryForeignHeadIsDroppedBeforeSending() async throws {
+        let fixture = try coordinatorFixture(savedIdentity: true)
+        let store = try HealthDeviceStore(directory: fixture.directory)
+        _ = try store.enqueue(["device_seq": 3, "grant_id": Self.grantB, "window": [:], "items": [], "failures": []])
+        _ = try store.enqueue(["device_seq": 4, "grant_id": Self.grantB, "window": [:], "items": [], "failures": []])
+        try store.update { $0.sequence = 4 }
+        fixture.coordinator.currentGrantID = Self.grantA
+        await fixture.coordinator.resume(foreground: false)
+        try await eventually { (try? HealthDeviceStore(directory: fixture.directory).state.uploads.isEmpty) == true }
+        XCTAssertTrue(fixture.uploader.uploads.isEmpty, "no foreign-grant payload is sent")
+    }
+
+    // Observable contract: a read in flight when its grant is refused never
+    // enqueues or sends its result under that grant.
+    @MainActor
+    func testAReadInFlightWhenItsGrantIsRefusedSendsNothing() async throws {
+        let fixture = try coordinatorFixture(savedIdentity: true)
+        await fixture.coordinator.resume(foreground: false)
+        fixture.coordinator.currentGrantID = Self.grantA
+        let observer = try XCTUnwrap(fixture.reader.observer)
+        await observer()
+        try await eventually { fixture.uploader.uploads.count == 1 }
+        fixture.reader.holdQueries = true
+        let reads = fixture.reader.days.count
+        let pending = Task { @MainActor in await observer() }
+        try await eventually { fixture.reader.days.count == reads + 1 }
+        await fixture.uploader.fail(fixture.uploader.uploads[0], HealthSyncError.http(409, "grant_retired", nil))
+        try await eventually { (try? HealthDeviceStore(directory: fixture.directory).state.uploads.isEmpty) == true }
+        fixture.reader.holdQueries = false
+        fixture.reader.releaseQuery()
+        await pending.value
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(fixture.uploader.uploads.count, 1)
+        XCTAssertTrue(try HealthDeviceStore(directory: fixture.directory).state.uploads.isEmpty)
+    }
+
     // Observable contract: a grant change while the connect's recent upload
     // is on the foreground connection retires it too; its late ACK clears
     // nothing and the connect result never reads succeeded. Before this

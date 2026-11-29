@@ -1092,7 +1092,8 @@ final class HealthSyncCoordinator: ObservableObject {
             var payload = window.payload(sequence: seq)
             // Read the offer again: a manifest without it may have come back during the query.
             // Data read under a grant that changed meanwhile is never relabelled.
-            guard self.currentGrantID == grant else { throw HealthSyncError.code("grant_retired") }
+            // ... nor enqueued under a grant refused while it was read.
+            guard self.currentGrantID == grant, !self.grantIsRetired else { throw HealthSyncError.code("grant_retired") }
             if let grant { payload["grant_id"] = grant }
             if recent, self.historyAdvertisement != nil {
                 payload["stream"] = "recent"
@@ -1565,12 +1566,18 @@ final class HealthSyncCoordinator: ObservableObject {
         let retired = HealthSyncError.code("grant_retired")
         // Includes the connect's foreground entry: its late ACK then finds no
         // queued entry and clears nothing, and its result already reads failed.
-        for id in headsOnly ? Array(store.state.uploads.prefix(1)) : store.state.uploads {
-            let grant = entryGrant(store.file(id))
-            guard grant != nil || currentGrantID != nil, grant != currentGrantID else { continue }
+        func foreign(_ id: String) -> Bool {
             // An unstamped legacy entry waits for `reconcileAfterAdoption()`.
-            guard grant != nil else { continue }
-            try? discardUpload(id, store: store, error: retired)
+            guard let grant = entryGrant(store.file(id)) else { return false }
+            return grant != currentGrantID
+        }
+        if headsOnly {
+            // Drop foreign heads until the head may be sent or the queue is empty.
+            while let id = store.state.uploads.first, foreign(id) {
+                guard (try? discardUpload(id, store: store, error: retired)) != nil else { break }
+            }
+        } else {
+            for id in store.state.uploads where foreign(id) { try? discardUpload(id, store: store, error: retired) }
         }
         if let id = store.state.history?.uploads.first, let grant = entryGrant(store.file(id)), grant != currentGrantID {
             uploadingIDs.remove(id)
@@ -1843,7 +1850,7 @@ final class HealthSyncCoordinator: ObservableObject {
                         }
                     }
                     guard case .window(let through, let days, let complete) = slice else {
-                        guard self.currentGrantID == grant else { return }
+                        guard self.currentGrantID == grant, !self.grantIsRetired else { return }
                         _ = try store.enqueueHistory { stamped(HealthHistory.completionPayload(metrics: metrics, sequence: $0)) }
                         break
                     }
@@ -1865,7 +1872,7 @@ final class HealthSyncCoordinator: ObservableObject {
                         limit = max(1, days / 2)
                         continue
                     }
-                    guard self.currentGrantID == grant else { return }
+                    guard self.currentGrantID == grant, !self.grantIsRetired else { return }
                     _ = try store.enqueueHistory { stamped(HealthHistory.payload(window, sequence: $0, complete: complete)) }
                     break
                 }
