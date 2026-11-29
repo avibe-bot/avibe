@@ -368,13 +368,27 @@ REQUEST_NEXT = {
     "expired": "Nobody answered in time. Tell the user; ask again only if they want.",
 }
 
+#: Why a signed-in iPhone is not linked to this instance. Reason names are provisional
+#: until the contract's final head; ``vibe device list`` and errors share these texts.
+LINK_NEXT = {
+    "not_linked": (
+        "Ask the user to open this instance once in Avibe on {device} (and to update the App if it asks)."
+    ),
+    "link_exists": (
+        "An older connection of {device} is still registered here. Ask the user to sign {device} out under "
+        "Settings > Devices on this instance, then open this instance in Avibe on {device} again."
+    ),
+}
+
 #: ``reason`` values whose ``next`` says more than the state's.
 REASON_NEXT = {
+    **LINK_NEXT,
     "app_update_required": "Tell the user to update the Avibe App on {device}, then ask again.",
     "permission_denied": "iOS does not allow Avibe this on {device}. The user can allow it in iOS Settings > Avibe.",
 }
 
 ERROR_NEXT = {
+    **LINK_NEXT,
     "device_required": "Several devices can do this: {candidates}. Ask the user which one, then add --device ID.",
     "no_device": (
         "No device of the user can do this. To add an iPhone, the user installs the Avibe App and signs in "
