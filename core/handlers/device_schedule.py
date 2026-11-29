@@ -150,6 +150,47 @@ def list_items(ctx, capability, *, device=None):
         return {'items':items}
 
 
+def _stored_schedule(private, db, owner, now, request_id):
+    text(request_id)
+    request = private.execute('SELECT * FROM channel_requests WHERE id=?', (request_id,)).fetchone()
+    if request is not None and request['operation'] in wire.SCHEDULE:
+        for row in _rows(db, owner, now):
+            if (request['epoch'], request['device_id'], request['instance_id'], request['subject']) == (
+                    row['epoch'], row['device_id'], owner.instance, owner.subject):
+                queue.expire(private, row['epoch'], now)
+                return row, queue.lookup(private, row['epoch'], request_id)
+    raise MobileError('request_not_found', 404)
+
+
+def show_request(ctx, request_id):
+    with _release(ctx=ctx, existing_queue=True) as (db, private, owner, now, _):
+        _, request = _stored_schedule(private, db, owner, now, request_id)
+        return {'request': queue.public(request)}
+
+
+def cancel_request(ctx, request_id):
+    with _release(ctx=ctx, existing_queue=True) as (db, private, owner, now, _):
+        row, _ = _stored_schedule(private, db, owner, now, request_id)
+        return queue.withdraw(private, _target(row), request_id, ctx.session_id, now)
+
+
+def cancel_item(ctx, capability, item_id, *, device=None, wait=0):
+    if capability not in {'alarm', 'reminder'}:
+        raise MobileError('invalid_operation')
+    text(item_id)
+    with _release(ctx=ctx, existing_queue=True) as (db, private, owner, now, _):
+        item = private.execute('SELECT * FROM channel_items WHERE id=? AND capability=?', (item_id, capability)).fetchone()
+        if item is not None:
+            for row in _rows(db, owner, now):
+                if device is not None and device != row['device_id']:
+                    continue
+                if (item['epoch'], item['device_id'], item['instance_id'], item['subject']) == (
+                        row['epoch'], row['device_id'], owner.instance, owner.subject):
+                    req, _ = queue.cancel_item(private, _target(row), capability, item_id, ctx.session_id, now)
+                    return {'request': queue.public(req)}
+        raise MobileError('item_not_found', 404)
+
+
 def claim_once(token, data):
     object_fields(data, {'wait_seconds','allow_create','exclude'}, {'request_id'})
     wait = integer(data['wait_seconds'], 0, 25)

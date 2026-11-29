@@ -91,6 +91,24 @@ def list_items(ctx, capability, *, device=None):
     return device_schedule.list_items(ctx, capability, device=device)
 
 
+def show_request(ctx, request_id):
+    _enabled()
+    from core.handlers import device_schedule
+    return device_schedule.show_request(ctx, request_id)
+
+
+def cancel_request(ctx, request_id):
+    _enabled()
+    from core.handlers import device_schedule
+    return device_schedule.cancel_request(ctx, request_id)
+
+
+def cancel_item(ctx, capability, item_id, *, device=None, wait=0):
+    _enabled()
+    from core.handlers import device_schedule
+    return device_schedule.cancel_item(ctx, capability, item_id, device=device, wait=wait)
+
+
 def issue_link(viewer, instance, data):
     _enabled()
     object_fields(data, {'challenge'}, {'mode'})

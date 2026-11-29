@@ -68,6 +68,14 @@ def test_cli_schedule_through_native_receipt(flow):
     assert (conflict.status_code, conflict.json()) == (409, {'ok':False,'code':'receipt_conflict'})
     item, = devices.list_items(ctx,'alarm')['items']
     assert (item['id'],item['title'],item['state'])==(req['id'],'Wake up','set')
+    shown = devices.show_request(ctx, req['id'])['request']
+    assert (shown['state'], shown['title'], shown['fire_at'], shown['time_zone']) == (
+        'done', 'Wake up', claim['args']['fire_at'], 'UTC')
+    assert devices.cancel_request(ctx, req['id']) == {'request': shown}
+    removal = devices.cancel_item(ctx, 'alarm', req['id'])['request']
+    assert removal['operation'] == 'alarm.cancel' and removal['id'] != req['id']
+    assert 'title' not in removal
+    assert devices.cancel_item(ctx, 'alarm', req['id']) == {'request': removal}
     proof.pairing_epoch = 'retired'
     with pytest.raises(MobileError,match='instance_eligibility_unavailable'):
         devices.list_items(ctx,'alarm')

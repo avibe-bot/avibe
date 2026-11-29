@@ -73,7 +73,11 @@ def _json(value) -> str:
 
 
 def public(row) -> dict:
-    return {"id": row["id"], "operation": row["operation"], "capability": row["operation"].split(".")[0],
+    schedule = {}
+    if row['operation'] in {'alarm.create', 'reminder.create'}:
+        args = json.loads(row['args'])
+        schedule = {field: args[field] for field in ('title', 'fire_at', 'time_zone')}
+    return {**schedule, "id": row["id"], "operation": row["operation"], "capability": row["operation"].split(".")[0],
             "device_id": row["device_id"], "device": row["device_name"], "state": row["state"],
             "notified": bool(row["notified"]), **({"reason": row["reason"]} if row["reason"] else {})}
 
