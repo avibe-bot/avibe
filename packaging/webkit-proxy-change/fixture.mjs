@@ -400,6 +400,10 @@ const control = http.createServer(async (req,res) => {
       const host = url.searchParams.get('host');
       if (!byHost.has(host)) throw new Error('invalid gate host');
       result = gate.set(host, url.searchParams.get('state'));
+    } else if (url.pathname === '/gate-slow') {
+      const host = url.searchParams.get('host');
+      if (!byHost.has(host)) throw new Error('invalid gate host');
+      result = gate.slow(host, Number(url.searchParams.get('ms')));
     } else if (url.pathname === '/gate-mark') {
       result = {ok:true, count:sequence};
     } else if (url.pathname === '/gate-summary') {
@@ -417,6 +421,10 @@ const control = http.createServer(async (req,res) => {
         session:requests.filter(e => e.path === '/api/session')
           .map(e => ({route:e.route, via:e.via, page:e.page, fetchMode:e.fetchMode, connection:e.connection})),
         first:requests.slice(0, 6).map(e => `${e.route} ${e.method} ${e.path}`),
+        // Every path asked on WebKit's own connection, in order, with the
+        // milliseconds since the mark's event (at most 40).
+        own:requests.filter(e => !e.proxyConnection).slice(0, 40).map(e => `${e.method} ${e.path}${e.id ? '?id=' + e.id : ''}`),
+        ownAt:requests.filter(e => !e.proxyConnection).slice(0, 40).map(e => e.time),
         streams:seen.filter(e => e.event === 'gate_stream').map(e => e.via),
         signIn:requests.filter(e => e.path === '/auth/login').length});
     } else if (url.pathname === '/proxy-mode') {

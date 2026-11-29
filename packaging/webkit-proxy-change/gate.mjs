@@ -27,6 +27,9 @@ export function makeGate(distDir, log) {
   // redirected to another origin, which the instance never does).
   const sessions = new Map();
   const stateOf = host => sessions.get(host) ?? 'current';
+  // host -> milliseconds every `/api/` answer but the session's waits, so
+  // that the page's own requests are in flight when the port is closed.
+  const slow = new Map();
   const root = distDir ? path.resolve(distDir) : null;
 
   function file(res, relative) {
@@ -51,6 +54,11 @@ export function makeGate(distDir, log) {
       sessions.set(host, state);
       return log('gate_session', {ok: true, host, mode: state});
     },
+    slow(host, ms) {
+      if (!Number.isInteger(ms) || ms < 0 || ms > 20000) throw new Error('invalid delay');
+      if (ms) slow.set(host, ms); else slow.delete(host);
+      return log('gate_slow', {ok: true, host, ms});
+    },
     request(req, res, details) {
       const via = details.proxyConnection ? 'direct' : 'other';
       const p = details.path;
@@ -58,6 +66,24 @@ export function makeGate(distDir, log) {
         ...details, via, page: req.headers['x-avibe-page'] ?? null,
         fetchMode: req.headers['sec-fetch-mode'] ?? null, fetchDest: req.headers['sec-fetch-dest'] ?? null,
       });
+      // `/api/gate-slow?ms=`: a request the test starts itself and that is
+      // answered late (a long poll). Any other `/api/` read but the
+      // session's waits the host's delay, if it has one.
+      const wait = p === '/api/gate-slow'
+        ? Math.min(20000, Number(new URL(req.url, 'https://gate.invalid').searchParams.get('ms')) || 0)
+        : p.startsWith('/api/') && p !== '/api/session' ? slow.get(details.host) ?? 0 : 0;
+      if (wait > 0 && !req.gateWaited) {
+        req.gateWaited = true;
+        const timer = setTimeout(() => {
+          if (res.destroyed || res.writableEnded) return;
+          try { this.answer(req, res, details, via, p); } catch (error) { log('gate_late_answer_failed', {...details, error: String(error)}); }
+        }, wait);
+        res.on('close', () => clearTimeout(timer));
+        return;
+      }
+      this.answer(req, res, details, via, p);
+    },
+    answer(req, res, details, via, p) {
       const json = (status, body) => {
         res.writeHead(status, {'content-type': 'application/json', 'cache-control': 'private, no-store', 'x-avibe-via': via});
         res.end(JSON.stringify(body));
@@ -89,6 +115,7 @@ export function makeGate(distDir, log) {
       if (p.startsWith('/api/')) {
         if (state !== 'current') { json(401, {ok: false, error: 'remote_access_login_required'}); return; }
         if (p === '/api/csrf-token') { json(200, {csrf_token: 'gate'}); return; }
+        if (p === '/api/gate-slow') { json(200, {ok: true, via}); return; }
         // A host named gate-home-* is an instance whose setup is done, so the
         // page shows an ordinary route and not the setup wizard.
         if (p === '/api/config' && details.host.startsWith('gate-home-')) {

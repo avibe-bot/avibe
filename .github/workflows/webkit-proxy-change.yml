@@ -23,7 +23,7 @@ jobs:
       # Web UI of RC_REF in a WKWebView, through the route, against a stand-in
       # instance (gate.mjs) and a stand-in for the App's bridge.
       MEASURE_ONLY: late
-      RC_REF: 8d74f2eba3e7f1d82abe823f7f9684313755e77f
+      RC_REF: c0e8478fdc85ceeaa3db4990870eda4f2fe36e5e
       GATE_DIST: ${{ github.workspace }}/rc/ui/dist
     steps:
       - name: Check out experiment

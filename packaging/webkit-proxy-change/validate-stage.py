@@ -244,7 +244,9 @@ def validate_late(out: Path, cases_path: Path) -> None:
             "closed", "connections", "mode", "count", "errors", "identities", "originalCount", "unmeasured",
             # The rc gate cells (gate.mjs, gate-bridge.js).
             "requests", "origin", "proxy", "session", "first", "streams", "signIn", "held",
-            "visibility", "href", "title", "text", "handovers")
+            "visibility", "href", "title", "text", "handovers",
+            # A request in flight when the port closes (gateInflight*).
+            "own", "ownAt", "ms", "get", "get2", "post")
     report = {}
     for case in cases:
         rows = [e for e in events if e.get("event") == "client" and e.get("case") == case["id"]]
