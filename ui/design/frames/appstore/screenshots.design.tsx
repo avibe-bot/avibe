@@ -13,11 +13,8 @@ import { botConversationApi, inboxRow, IPHONE_17_PRO_MAX, message } from '../../
 import { HeldComposer } from '../../shell/HeldComposer';
 import { PhoneConversation } from '../../shell/PhoneScreen';
 import { agentsApi, mainRunningFixtures, team, teamFixtures } from '../../shell/teamFixtures';
-import holdMobile from '../composer/hold-mobile.design';
 import healthLanding from '../health/landing.design';
-import inboxPage from '../inbox/inbox-page.design';
 import switcher from '../mobile-app/switcher.design';
-import botConversation from '../mobile/bot-conversation.design';
 import showSharing from '../show-pages/ios-sharing.design';
 import { showPages } from '../show-pages/fixtures';
 import { settingsConfig } from '../settings/fixtures';
@@ -35,60 +32,81 @@ const own = (name: string, title: string, spec: Pick<FrameSpec, 'fixtures' | 'ro
 /** Every type a Health connection reads since #4397 (a request names them; the view's default is the first four). */
 const healthMetrics = ['steps', 'activity', 'workouts', 'sleep', 'heart_rate', 'resting_heart_rate', 'hrv'];
 
-// The same team in English.
+type Lang = 'zh' | 'en';
+const L = <T,>(lang: Lang, zh: T, en: T) => (lang === 'en' ? en : zh);
+
+// Store shots name no model (Product, 11-30): every Agent runs its backend's default, so the
+// composer's trigger shows the real no-model state, 「模型」/"Model", and no effort.
+const noModel = (api: Record<string, unknown>): Record<string, unknown> => Object.fromEntries(Object.entries(api).map(([key, value]) => {
+  if (!value || typeof value !== 'object' || !('agents' in value) || !Array.isArray((value as { agents: unknown }).agents)) return [key, value];
+  const v = value as { agents: Record<string, unknown>[] };
+  return [key, { ...v, agents: v.agents.map((agent) => ({ ...agent, model: null, reasoning_effort: null })) }];
+}));
+
+// The team in each language. Neutral partner work only (Product, 11-30): a launch checklist, a PR
+// ready for review, a weekly report, market news; no vulnerabilities, no real component names.
 const names: Record<string, [string, string]> = {
-  cso: ['Security Lead', 'Dependency and permission audits, weekly report'],
+  cso: ['Security Lead', 'Reviews sign-in and permissions, weekly report'],
   pm: ['Product Manager', 'Backlog and priorities'],
   research: ['Market Researcher', 'Competitors and market news, every Friday'],
 };
-const teamEn = team.map((each) => (names[each.handle] ? { ...each, display_name: names[each.handle][0], role: names[each.handle][1] } : each));
-const mainEn = teamEn.find((each) => each.handle === 'main')!;
-const csoEn = teamEn.find((each) => each.handle === 'cso')!;
-const inboxEn = [
-  inboxRow('ses_main', null, '', 'The security review is the last step before Monday’s launch. Shall I book the Security Lead?', 4, 1),
-  inboxRow('ses_cso', null, 'Security Lead', 'Found 2 high-severity issues in avault’s dependencies. **Upgrading to 0.7.0** fixes both. Open a PR?', 6, 2),
-  inboxRow('ses_demo_cache', 'avibe', 'Fix the broken cache', 'The prefix broke where old tool results are cleaned up. PR #3141 is open for your review.', 12, 3),
-  inboxRow('ses_pm', null, 'Product Manager', 'The backlog is sorted by priority. The top three need your call.', 25, 1),
-  inboxRow('ses_research', null, 'Market Researcher', 'This week: two competitors shipped desktop agents.', 180),
+const teamFor = (lang: Lang) => (lang === 'zh' ? team : team.map((each) => (names[each.handle] ? { ...each, display_name: names[each.handle][0], role: names[each.handle][1] } : each)));
+const inboxFor = (lang: Lang) => [
+  inboxRow('ses_pm', null, L(lang, '产品经理', 'Product Manager'), L(lang, '发布清单整理好了：12 项完成 9 项，**剩下三项**都有负责人和截止时间。', 'The launch checklist is ready: 9 of 12 done, and **the last three** each have an owner and a due date.'), 6, 2),
+  inboxRow('ses_site', 'website', L(lang, '首页改版', 'Homepage redesign'), L(lang, '新首页做好了，PR #128 已就绪，等你 review。', 'The new homepage is built. PR #128 is ready for your review.'), 12, 3),
+  inboxRow('ses_main', null, '', L(lang, '本周周报写好了，要现在发给团队吗？', 'This week’s report is written. Send it to the team now?'), 18, 1),
+  inboxRow('ses_cso', null, L(lang, '首席安全官', 'Security Lead'), L(lang, '新登录流程的审查完成了，可以按计划周一上线。', 'The review of the new sign-in flow is done. It can go live on Monday as planned.'), 40, 1),
+  inboxRow('ses_research', null, L(lang, '市场研究员', 'Market Researcher'), L(lang, '本周行业动态：两家公司发布了桌面 Agent。', 'This week: two companies shipped desktop agents.'), 180),
 ];
-const mainTranscriptEn = [
-  message('ses_main', 'm1', 'user', 'Morning! What’s on today?', 9),
-  message('ses_main', 'm2', 'agent', 'The new onboarding goes live on Monday. The Product Manager is updating the launch checklist, and the new trial sign-in still needs a security review. I’ve handed it to the Security Lead; the result is due today.', 8),
-  message('ses_main', 'm3', 'agent', 'The security review is the last step before Monday’s launch. Shall I book the Security Lead?', 4),
+const mainTranscriptFor = (lang: Lang) => [
+  message('ses_main', 'm1', 'user', L(lang, '早，今天有什么安排？', 'Morning! What’s on today?'), 9),
+  message('ses_main', 'm2', 'agent', L(lang, '新版欢迎流程周一上线：产品经理在收尾发布清单，首页改版的 PR 也等你看一眼。本周周报我已经写好了。', 'The new onboarding goes live on Monday. The Product Manager is wrapping up the launch checklist, and the homepage PR is waiting for your look. I’ve written this week’s report.'), 8),
+  message('ses_main', 'm3', 'agent', L(lang, '要我现在把周报发给团队吗？', 'Shall I send the report to the team now?'), 4),
 ];
-const csoTranscriptEn = [
-  message('ses_cso', 'c1', 'user', 'Please check the new trial sign-in and give me a verdict before Monday.', 40),
-  message('ses_cso', 'c2', 'agent', 'Found 2 high-severity issues in avault’s dependencies. I’ve written up the fix and its impact: the token refresh path needs the upgrade first; sign-in itself is fine.', 12),
+const pmTranscriptFor = (lang: Lang) => [
+  message('ses_pm', 'p1', 'user', L(lang, '帮我整理一下周一发布的清单，今天下班前给我。', 'Please put together Monday’s launch checklist by end of day.'), 40),
+  message('ses_pm', 'p2', 'agent', L(lang, '发布清单整理好了：12 项完成 9 项。剩下的文案定稿、商店截图和发布公告，各有负责人和截止时间。', 'The launch checklist is ready: 9 of 12 are done. The final copy, the store screenshots and the announcement each have an owner and a due date.'), 12),
 ];
-const teamEn_ = { ...teamFixtures, bots: teamEn, inboxSessions: inboxEn };
+const spokenFor = (lang: Lang) => L(lang,
+  { text: '文案定稿交给我，截图让设计周五前出，', stash: '公告等我看过再发' },
+  { text: 'I’ll take the final copy. Ask design for the screenshots by Friday, ', stash: 'and hold the announcement until I’ve read it' });
+const config = (lang: Lang) => ({ '/api/config': { ...settingsConfig, language: lang } });
 
 const designFrames = frames([
-  // 1. A conversation with your AI partner.
-  shot(botConversation, 'main-running', '1-conversation-zh', 'App Store 1 · Conversation · 中文'),
-  own('1-conversation-en', 'App Store 1 · Conversation · English', {
-    route: '/chat/ses_main',
-    fixtures: { ...mainRunningFixtures, bots: teamEn, inboxSessions: inboxEn, api: { ...agentsApi, ...botConversationApi(mainEn, teamEn, mainTranscriptEn, true) } },
-    render: () => <PhoneConversation />,
-  }),
-  // 2. Hold to talk.
-  shot(holdMobile, 'd-recording', '2-hold-to-talk-zh', 'App Store 2 · Hold to talk · 中文'),
-  own('2-hold-to-talk-en', 'App Store 2 · Hold to talk · English', {
-    route: '/chat/ses_cso',
-    fixtures: {
-      ...teamEn_,
-      unreadBySession: { ses_main: 1, ses_demo_cache: 3 },
-      api: { ...agentsApi, ...botConversationApi(csoEn, teamEn, csoTranscriptEn), '/api/asr/status': { available: true }, '/api/cloud/token': { ok: false } },
-    },
-    render: () => (
-      <PhoneConversation overlay={<HeldComposer pointer="touch" to={{ bot: 'cso' }} hold={{ phase: 'recording', text: 'Fix the token refresh first, then run the regression suite. ', stash: 'If anything breaks, check with the Product Manager', seconds: 6 }} />} />
-    ),
-  }),
-  // 3. Inbox.
-  shot(inboxPage, 'phone', '3-inbox-zh', 'App Store 3 · Inbox · 中文'),
-  own('3-inbox-en', 'App Store 3 · Inbox · English', {
-    route: '/inbox',
-    fixtures: workbenchFixtures({ '/api/config': { ...settingsConfig, language: 'en' } }, { bots: teamEn, inboxSessions: inboxEn, unreadBySession: { ses_main: 1, ses_cso: 2, ses_demo_cache: 3, ses_pm: 1 } }),
-    render: phoneShell('/inbox', <InboxPage onOpenSearch={() => {}} />),
+  ...(['en', 'zh'] as const).flatMap((lang): FrameSpec[] => {
+    const bots = teamFor(lang);
+    const main = bots.find((each) => each.handle === 'main')!;
+    const pm = bots.find((each) => each.handle === 'pm')!;
+    const inbox = inboxFor(lang);
+    return [
+      // 1. A conversation with your AI partner, which is still working.
+      own(`1-conversation-${lang}`, `App Store 1 · Conversation · ${lang}`, {
+        route: '/chat/ses_main',
+        fixtures: { ...mainRunningFixtures, bots, inboxSessions: inbox, api: noModel({ ...agentsApi, ...botConversationApi(main, bots, mainTranscriptFor(lang), true), ...config(lang) }) },
+        render: () => <PhoneConversation />,
+      }),
+      // 2. Hold to talk, to the Product Manager.
+      own(`2-hold-to-talk-${lang}`, `App Store 2 · Hold to talk · ${lang}`, {
+        route: '/chat/ses_pm',
+        fixtures: {
+          ...teamFixtures,
+          bots,
+          inboxSessions: inbox,
+          botStatus: {},
+          unreadBySession: { ses_main: 1, ses_site: 3 },
+          api: noModel({ ...agentsApi, ...botConversationApi(pm, bots, pmTranscriptFor(lang)), '/api/asr/status': { available: true }, '/api/cloud/token': { ok: false }, ...config(lang) }),
+        },
+        render: () => (
+          <PhoneConversation overlay={<HeldComposer pointer="touch" to={{ bot: 'pm' }} hold={{ phase: 'recording', ...spokenFor(lang), seconds: 6 }} />} />
+        ),
+      }),
+      // 3. Inbox.
+      own(`3-inbox-${lang}`, `App Store 3 · Inbox · ${lang}`, {
+        route: '/inbox',
+        fixtures: workbenchFixtures(config(lang), { bots, inboxSessions: inbox, unreadBySession: { ses_pm: 2, ses_site: 3, ses_main: 1, ses_cso: 1 } }),
+        render: phoneShell('/inbox', <InboxPage onOpenSearch={() => {}} />),
+      }),
+    ];
   }),
   // 4. A Show Page open in the App (the sharing frame without its menu), a page an agent built for a phone.
   ...(['en', 'zh'] as const).map((lang) => {
