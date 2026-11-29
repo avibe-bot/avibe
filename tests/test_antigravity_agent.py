@@ -1139,3 +1139,40 @@ async def test_genuine_launch_input_changes_replace_same_key_runtime(tmp_path, c
         assert second.client is not first.client and len(h.launches()) == 2
         assert first.retired and not first.client.is_alive
         assert second.native_session_id == first.native_session_id
+
+
+@pytest.mark.asyncio
+async def test_antigravity_refusal_retries_once_when_nothing_shown_and_uses_plain_copy(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    import logging
+
+    from vibe.i18n import t as i18n_t
+
+    async with make_agent_harness(tmp_path, language="zh", name="refusal-retry", record_rpc=True) as h:
+        with caplog.at_level(logging.INFO, logger="modules.agents.antigravity.agent"):
+            await h.agent.handle_message(make_request(message="refuse_once_then_answer", workdir=h.workdir))
+        assert len(h.rpcs("session/prompt")) == 2
+        assert h.controller.events("notify") == []
+        res = h.controller.events("result")
+        assert len(res) == 1 and res[0][1] == "answered after retry" and not res[0][2].get("is_error")
+        assert any("Antigravity refused a request; sending it once more" in r.getMessage() for r in caplog.records)
+        assert any("Antigravity refusal retry answered" in r.getMessage() for r in caplog.records)
+
+        h.controller.emitted.clear()
+        caplog.clear()
+        with caplog.at_level(logging.INFO, logger="modules.agents.antigravity.agent"):
+            await h.agent.handle_message(make_request(message="refuse_always_empty", workdir=h.workdir))
+        assert len(h.rpcs("session/prompt")) == 4  # 2 earlier + 2 (initial + 1 retry)
+        expected = i18n_t("error.antigravityTurnRefused", "zh")
+        assert h.controller.events("notify")[0][1] == f"❌ {expected}"
+        assert h.controller.events("result")[0][2].get("is_error") is True
+        assert h.controller.events("result")[0][2].get("terminal_error") == expected
+        assert h.controller.events("result")[0][2]["output"].metadata.get("error_kind") == "refusal"
+        assert any("Antigravity refusal retry refused again" in r.getMessage() for r in caplog.records)
+
+        # Partial text already produced -> never silently retry.
+        h.controller.emitted.clear()
+        await h.agent.handle_message(make_request(message="stop_reason:refusal", workdir=h.workdir))
+        assert len(h.rpcs("session/prompt")) == 5  # +1 only, no retry
+        assert "partial:refusal" in h.controller.events("assistant")[0][1]

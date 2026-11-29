@@ -1451,21 +1451,27 @@ class VibeyAgent(BaseAgent):
             if failed and not body.strip():
                 # A silent final whose run failed after the commit: like a final without text
                 # of its own (``_display_source``), its row carries the explanation.
-                body = error_text(kind or "empty_response", self._language(), reason=reason)
+                body = error_text(kind or "empty_response", self._language(), reason=reason, detail=diagnostic)
             if failed and source:
                 await self.record_model_hub_native_failure(
                     context, diagnostic or (kind or "failed final"), error_kind=_hub_error_kind(kind)
                 )
             if body.strip():
                 # The same result path as the other backends; the row is already the message.
+                output = replace(terminal_output_for(request), persisted_row_id=run.final_row)
+                if failed:
+                    error_kind = kind or (final.stop_reason if final.stop_reason in _EXPLAINED_STOPS else None)
+                    if error_kind:
+                        output = replace(output, metadata={**output.metadata, "error_kind": error_kind})
                 await self.emit_result_message(
                     context,
                     body,
                     subtype="error" if failed else "success",
                     started_at=request.started_at,
                     request=request,
-                    output=replace(terminal_output_for(request), persisted_row_id=run.final_row),
+                    output=output,
                     citations=citations,
+                    terminal_error=body if failed else None,
                 )
             else:
                 # A reply the model chose to keep silent: the Turn's end with no reply of
@@ -1978,7 +1984,7 @@ class VibeyAgent(BaseAgent):
         # A final that replies without text replies with its Turn's images, so there is nothing to explain.
         if final and not value.strip() and not replied:
             kind = message.stop_reason if message.stop_reason in _EXPLAINED_STOPS else "empty_response"
-            return self._with_images(error_text(kind, self._language()), images)
+            return self._with_images(error_text(kind, self._language(), detail=message.error_message), images)
         body = strip_silent_blocks(value)
         return self._with_images(body, images) if final else body
 
@@ -2466,12 +2472,13 @@ class VibeyAgent(BaseAgent):
         if kind:
             # The kind, never the diagnostic, so a failed Turn can be diagnosed from its notice row.
             output = replace(output, metadata={**output.metadata, "error_kind": kind})
+        user_copy = refusal or error_text(kind, self._language(), reason=reason, detail=diagnostic)
         await emit_backend_failure(
             self.controller,
             request.context,
             BACKEND,
-            diagnostic or (kind or "error"),
-            display_text=f"❌ {refusal or error_text(kind, self._language(), reason=reason)}",
+            user_copy if kind == "refusal" else (diagnostic or (kind or "error")),
+            display_text=f"❌ {user_copy}",
             request=request,
             output=output,
             cause=cause,

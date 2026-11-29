@@ -294,7 +294,7 @@ async def test_model_hub_hears_only_of_failures_the_served_source_produced(engin
     if case == "provider server error":
         scripts = [[ProviderError("server", "upstream failed", False)]]
     elif case == "provider refused":
-        scripts = [[Done(assistant("", stop_reason="refusal"))]]
+        scripts = [[Done(assistant("", stop_reason="refusal"))], [Done(assistant("", stop_reason="refusal"))]]
     elif case == "tool call cut by the output limit past the retries":
         scripts = [_CUT_CALL] * 10
     elif case == "tool calls under a stop":

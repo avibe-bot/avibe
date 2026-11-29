@@ -1700,6 +1700,49 @@ class ConsolidatedMessageDispatcher:
         }
         return replace(output_semantics, metadata=metadata)
 
+    @staticmethod
+    def _output_with_delivered_visible_error(
+        context: MessageContext,
+        output_semantics: MessageOutput,
+        *,
+        is_error: bool,
+        canonical_type: str,
+        persisted_output: Any = None,
+        primary_message_id: str | None = None,
+    ) -> MessageOutput:
+        """Mark an already-delivered visible error result as shown to the conversation.
+
+        When a failed Turn's visible error reply (such as a Vibey refused final row)
+        has been persisted or delivered to an outward conversation, its linked Harness
+        Runs must not post a second failure notice for the same Turn. Only called on
+        the outward path after delivery/persistence succeeded, so suppressed background
+        sessions and failed sends still owe their Harness fallback notice.
+        """
+        if not is_error or canonical_type != "result" or not output_semantics.settles_run:
+            return output_semantics
+        from core.backend_failure import _acknowledges_target, terminal_backend_failure_output
+
+        persisted_row: dict[str, Any] | None = None
+        if isinstance(persisted_output, dict):
+            persisted_row = persisted_output
+        elif persisted_output:
+            persisted_row = {"id": str(primary_message_id or "accepted")}
+        delivered_id = (
+            str(persisted_row.get("id") or "").strip() if persisted_row is not None else ""
+        ) or (str(primary_message_id or "").strip() or None)
+        evidence = DeliveryEvidence(
+            delivered_id=delivered_id,
+            persisted_row=persisted_row,
+            send_returned=bool(persisted_row is not None or delivered_id),
+        )
+        if not _acknowledges_target(context, evidence.ack_evidence):
+            return output_semantics
+        return terminal_backend_failure_output(
+            context,
+            output=output_semantics,
+            delivery=evidence,
+        )
+
     def _run_has_blocking_activity(self, run_id: str) -> bool:
         service = getattr(self.controller, "agent_service", None)
         registry = getattr(service, "activities", None)
@@ -3380,13 +3423,24 @@ class ConsolidatedMessageDispatcher:
                         materialize_citations(persist_text, citations),
                         result_footer if mutates_turn_lifecycle else None,
                     )
+                    duplicate_output_semantics = (
+                        self._output_with_delivered_visible_error(
+                            context,
+                            accepted_output_semantics,
+                            is_error=accepted_is_error,
+                            canonical_type=canonical_type,
+                            persisted_output=accepted_message,
+                        )
+                        if not suppresses_outward_delivery
+                        else accepted_output_semantics
+                    )
                     await self._record_agent_run_terminal_result(
                         context,
                         duplicate_result_text,
                         None,
                         is_error=accepted_is_error,
                         terminal_error=(terminal_error if accepted_is_error else None),
-                        output_semantics=accepted_output_semantics,
+                        output_semantics=duplicate_output_semantics,
                     )
 
                 def settle_accepted_output() -> None:
@@ -3883,13 +3937,20 @@ class ConsolidatedMessageDispatcher:
 
                 writes_on_delivery = self._writes_on_delivery(canonical_type, output_semantics)
                 if not settlement_waits_for_persistence and not writes_on_delivery:
+                    im_output_semantics = self._output_with_delivered_visible_error(
+                        context,
+                        output_semantics,
+                        is_error=is_error,
+                        canonical_type=canonical_type,
+                        primary_message_id=primary_message_id,
+                    )
                     await self._record_agent_run_terminal_result(
                         context,
                         written_result_text,
                         primary_message_id,
                         is_error=is_error,
                         terminal_error=terminal_error,
-                        output_semantics=output_semantics,
+                        output_semantics=im_output_semantics,
                     )
 
                 # Persist the delivered result (cleaned text == what was shown).
@@ -3962,13 +4023,21 @@ class ConsolidatedMessageDispatcher:
                     if target_context.platform == "avibe"
                     else primary_message_id is not None
                 ):
+                    delivered_output_semantics = self._output_with_delivered_visible_error(
+                        context,
+                        output_semantics,
+                        is_error=is_error,
+                        canonical_type=canonical_type,
+                        persisted_output=persisted_output,
+                        primary_message_id=primary_message_id,
+                    )
                     await self._record_agent_run_terminal_result(
                         context,
                         written_result_text,
                         primary_message_id,
                         is_error=is_error,
                         terminal_error=terminal_error,
-                        output_semantics=output_semantics,
+                        output_semantics=delivered_output_semantics,
                     )
 
                 if settlement_waits_for_persistence:
@@ -4010,6 +4079,14 @@ class ConsolidatedMessageDispatcher:
                         )
                     if workbench_run_waits_for_persistence and not durable_output_exists:
                         raise RuntimeError("Workbench run output was not durably persisted")
+                    settlement_output_semantics = self._output_with_delivered_visible_error(
+                        context,
+                        settlement_output_semantics,
+                        is_error=is_error,
+                        canonical_type=canonical_type,
+                        persisted_output=accepted_message,
+                        primary_message_id=primary_message_id,
+                    )
                     try:
                         await self._record_agent_run_terminal_result(
                             context,

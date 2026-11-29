@@ -7720,7 +7720,11 @@ class ScheduledTaskService:
                 run_id=run_id,
             )
         reason = str(notice.get("interrupt_reason") or "").strip()
-        error = str(run.get("error") or "").strip() or self._t("harness.notice.unknownError")
+        error = (
+            str(run.get("error") or "").strip()
+            or str(run.get("result_text") or "").strip()
+            or self._t("harness.notice.unknownError")
+        )
         if reason == SETTLED_BY_RESTARTED:
             # A service restart is a lifecycle event, not a diagnosis. Keep its
             # notification to one calm action and leave internal Run/definition

@@ -421,6 +421,17 @@ class FakeAcpServer:
                 reason = text.split(":", 1)[1]
                 self._send_text(sid, f"partial:{reason}")
                 return self._send_result(req_id, {"stopReason": reason})
+            if text == "refuse_once_then_answer":
+                seen = int(session.get("refusals_seen", 0)) + 1
+                session["refusals_seen"] = seen
+                self._save_state()
+                if seen == 1:
+                    return self._send_result(req_id, {"stopReason": "refusal"})
+                return self._finish_reply(req_id, session, text, "answered after retry")
+            if text == "refuse_always_empty":
+                session["refusals_seen"] = int(session.get("refusals_seen", 0)) + 1
+                self._save_state()
+                return self._send_result(req_id, {"stopReason": "refusal"})
             if text == "stop_reason_missing":
                 self._send_text(sid, "partial:missing")
                 return self._send_result(req_id, {})
