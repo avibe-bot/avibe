@@ -24,7 +24,7 @@ from config.v2_config import V2Config, config_file_lock
 from core.mobile_health_contract import MobileError
 from storage.mobile_store import MobileStore, mobile_store_path
 from vibe.account_session_revoke import pairing_epoch
-from vibe.binding_admission import reset_generation, reset_in_progress
+from vibe.binding_admission import reset_in_progress
 from vibe.connection_settings import suspend_elapsed
 from vibe.device_metadata import binding_key
 from vibe.runtime import current_process_owns_service_instance, process_start_token, service_lock_held_by
@@ -53,12 +53,12 @@ def _slot():
 
 
 @contextmanager
-def _registry(*, timeout=5):
+def _registry(*, timeout=5, writer=True):
     # Both registry checks are primary-key reads. Do not initialize/migrate the
     # main database or load its ORM in a fresh CLI process just to check them.
-    uri = paths.get_sqlite_state_path().as_uri() + '?mode=rw'
+    uri = paths.get_sqlite_state_path().as_uri() + ('?mode=rw' if writer else '?mode=ro')
     with closing(sqlite3.connect(uri, uri=True, isolation_level=None, timeout=timeout)) as conn:
-        conn.execute('BEGIN IMMEDIATE')
+        conn.execute('BEGIN IMMEDIATE' if writer else 'BEGIN')
         yield conn  # no registry writes; close releases the reservation
 
 
@@ -68,7 +68,7 @@ def _optional(fn):
     def attempt(*args, **kwargs):
         try:
             return fn(*args, **kwargs)
-        except (OSError, ValueError, sqlite3.DatabaseError):
+        except (OSError, ValueError, RecursionError, sqlite3.DatabaseError):
             return None
     return attempt
 
@@ -93,10 +93,36 @@ def observe(subject):
 
 def _scope(cfg):
     cloud = cfg.remote_access.vibe_cloud
-    reset = reset_generation()
-    if reset is None or cloud.instance_kind != 'personal' or cloud.runtime_credentials() is None:
+    if reset_in_progress() or cloud.instance_kind != 'personal' or cloud.runtime_credentials() is None:
         return None
-    return [cloud.instance_id, pairing_epoch(cfg), binding_key(cloud.instance_id, cloud.session_secret), reset]
+    epoch = pairing_epoch(cfg)
+    # Permission/rejection writers share the config lock. Treat damaged or
+    # inaccessible evidence as unknown, not as proof of a healthy binding.
+    root = paths.get_state_dir()
+    try:
+        (root / 'pending-pairing.json').lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        return None
+    try:
+        fd = os.open(root / 'remote-binding-rejection.json', os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+                     | getattr(os, 'O_NONBLOCK', 0))
+    except FileNotFoundError:
+        # A dangling link is damaged evidence on platforms without O_NOFOLLOW.
+        if (root / 'remote-binding-rejection.json').is_symlink():
+            return None
+    else:
+        with os.fdopen(fd, 'rb') as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size > 8192:
+                return None
+            record = json.loads(stream.read(8193))
+        if (not isinstance(record, dict) or not _hex_key(record.get('epoch'), 64)
+                or type(record.get('since')) not in (int, float) or not 0 <= record['since'] < 2**63
+                or record['epoch'] == epoch):
+            return None
+    return [cloud.instance_id, epoch, binding_key(cloud.instance_id, cloud.session_secret)]
 
 
 def _pending(conn, mid):
@@ -119,18 +145,21 @@ def _generation(pid):
     return process_start_token(pid) if service_lock_held_by(pid) else None
 
 
+def _hex_key(value, size):
+    return isinstance(value, str) and len(value) == size and all(c in '0123456789abcdef' for c in value)
+
+
 def _well_formed(record):
     def text(value):
         return isinstance(value, str) and bool(value) and value == value.strip()
 
-    def hex_key(value, size):
-        return isinstance(value, str) and len(value) == size and all(c in '0123456789abcdef' for c in value)
+    hex_key = _hex_key
 
     scope = record.get('scope')
     started = record.get('verified')
-    return (set(record) == {'scope', 'device', 'subject', 'pid', 'generation', 'attempt', 'verified', 'grant', 'intent'}
-            and isinstance(scope, list) and len(scope) == 4 and text(scope[0])
-            and (scope[3] == 'initial' or hex_key(scope[3], 32))
+    return (set(record) == {'scope', 'device', 'subject', 'pid', 'generation', 'attempt', 'verified', 'grant', 'intent', 'association'}
+            and isinstance(scope, list) and len(scope) == 3 and text(scope[0])
+            and (record['association'] is None or hex_key(record['association'], 64))
             and (record['intent'] == 'initial' or hex_key(record['intent'], 32)) and hex_key(record['grant'], 64)
             and hex_key(scope[1], 64) and hex_key(scope[2], 64)
             and text(record['device']) and text(record['subject']) and text(record['generation'])
@@ -163,13 +192,14 @@ def reserve(store, config, observed):
         scope = _scope(V2Config.load())
         if not scope or scope != _scope(config) or not observed:
             return None
-        with _registry() as reg, store.transaction() as db:
+        with _registry(timeout=0) as reg, store.transaction(timeout=0) as db:
             dev = MobileStore.read_enrollment(db)
             if (not dev or dev['id'] != observed['id'] or not dev['owner_subject'] or dev['instance_id'] != scope[0]
-                    or _pending(reg, dev['id'])):
+                    or _retired(reg, scope[2]) or _pending(reg, dev['id'])):
                 return None
             record = dict(scope=scope, device=dev['id'], subject=dev['owner_subject'], pid=pid, generation=generation,
-                          intent=_intent_generation(reg, dev['id']), grant=dev['grant'])
+                          intent=_intent_generation(reg, dev['id']), grant=dev['grant'],
+                          association=_association(reg, dev['id']))
             old = _slot()
             if all(old.get(k) == v for k, v in record.items()):
                 record['verified'] = old.get('verified')
@@ -178,11 +208,11 @@ def reserve(store, config, observed):
             return record, suspend_elapsed()
 
 
-def _admitted(record, db, reg):
+def _private_admits(record, db):
     dev = MobileStore.read_enrollment(db)
     return (dev and dev['id'] == record.get('device') and dev['instance_id'] == record['scope'][0]
             and dev['owner_subject'] and dev['owner_subject'] == record.get('subject')
-            and dev['grant'] == record['grant'] and _registry_admits(record, reg)
+            and dev['grant'] == record['grant']
             and MobileStore.read_owner_settled(db, dev['owner_subject']))
 
 
@@ -196,43 +226,83 @@ def publish(store, reservation, identity):
     with config_file_lock():
         if _scope(V2Config.load()) != record['scope']:
             return
-        with _registry() as reg, store.transaction() as db:
-            if _slot() != record or not _admitted(record, db, reg):
+        with _registry(timeout=0) as reg, store.transaction(timeout=0) as db:
+            if _slot() != record or not _registry_admits(record, reg) or not _private_admits(record, db):
                 return
             verified = {**record, 'verified': started}
             if _age(verified) is not None:
                 write_atomic(_path(), json.dumps(verified))
 
 
+class _Miss(Exception):
+    """Discard the staged result and let the caller run the original live path."""
+
+
+class ReadAdmission:
+    def __init__(self, record):
+        self.record = record
+
+    def check_external(self):
+        record = self.record
+        with config_file_lock():
+            if _scope(V2Config.load()) != record['scope'] or _slot() != record:
+                raise _Miss
+            with _registry(writer=False) as reg:
+                # _retired's SELECT, not BEGIN, pins the admission snapshot.
+                if not _registry_admits(record, reg) or _slot() != record or _age(record) is None:
+                    raise _Miss
+
+    def check_producer(self, db, device):
+        # Bind the actual producing row, not just a second active-device lookup.
+        if not device or device['id'] != self.record['device']:
+            raise _Miss
+        self.check_private(db)
+
+    def check_private(self, db):
+        if not _private_admits(self.record, db):
+            raise _Miss
+
+    def check_release(self, db, unchanged):
+        if not unchanged:
+            raise _Miss
+        self.check_private(db)
+        if _age(self.record) is None:
+            raise _Miss
+
+
 @_optional
 def local_result(operation):
-    """A miss is not a denial. Do not open private SQLite for a missing/stale preflight."""
-    hint = _slot()
-    if _age(hint) is None:
+    record = _slot()
+    if _age(record) is None:
         return None
-    with config_file_lock(), _registry() as reg:
-        if (hint != _slot() or _scope(V2Config.load()) != hint['scope'] or _age(hint) is None
-                or not _registry_admits(hint, reg)):
-            return None
-        try:
-            store = MobileStore(existing_only=True)
-        except MobileError:
-            return None
-    # May prune history and publish scheduling hints: never take the shared
-    # registry writer until this finishes. A hint cannot authorize disclosure.
-    store.cleanup()
-    with config_file_lock():
-        scope = _scope(V2Config.load())
-        with _registry() as reg, store.transaction() as db:
-            record = _slot()
-            if not _validated_locked(record, scope, reg, db):
-                return None
-            return operation(store, db)
+    proof = ReadAdmission(record)
+    try:
+        proof.check_external()
+        store = MobileStore(existing_only=True)  # No config/registry lock across any private work.
+        return operation(store, proof)
+    except (_Miss, MobileError, LookupError, TypeError, ArithmeticError):
+        # Even a device-derived error (e.g. an invalid stored timezone) stays
+        # private until authorized. The original live operation owns diagnostics.
+        return None
+
+
+def _retired(reg, binding):
+    execute = getattr(reg, 'exec_driver_sql', None) or reg.execute
+    return execute('SELECT 1 FROM state_meta WHERE key=?', ('remote_access.retired_registry.v1:' + binding,)).fetchone()
+
+
+def _association(reg, mid):
+    import hashlib
+    execute = getattr(reg, 'exec_driver_sql', None) or reg.execute
+    link = execute('SELECT binding,subject,device_id,linked_at FROM device_health_links WHERE mobile_id=?',
+                   (mid,)).fetchone()
+    return hashlib.sha256(json.dumps(list(link)).encode()).hexdigest() if link is not None else None
 
 
 def _registry_admits(record, reg):
     mid = record['device']
-    return not _pending(reg, mid) and _intent_generation(reg, mid) == record['intent']
+    return (not _retired(reg, record['scope'][2]) and not _pending(reg, mid)
+            and _intent_generation(reg, mid) == record['intent'] and _association(reg, mid) == record['association'])
 
 
 @dataclass(frozen=True)
@@ -247,7 +317,7 @@ class OwnerProof:
 def _validated_locked(record, scope, registry, db):
     if not _well_formed(record) or not scope or scope != record['scope'] or reset_in_progress():
         return None
-    if not _admitted(record, db, registry):
+    if not _registry_admits(record, registry) or not _private_admits(record, db):
         return None
     age = _age(record)
     return None if age is None else OwnerProof(scope[0], scope[2], scope[1], record['subject'], age)
@@ -291,7 +361,7 @@ def refresh_service_proof(store=None) -> bool:
     if not leader:
         return flight.result()
     try:
-        if not scheduled and local_result(lambda _store, _db: True):
+        if not scheduled and local_result(_ready_hint):
             ready = True  # Hint only. Admission must use validate_schedule_proof_locked.
         elif not scheduled and not mobile_store_path().is_file():
             ready = False
@@ -299,7 +369,7 @@ def refresh_service_proof(store=None) -> bool:
             store = store or MobileStore(existing_only=True)
             if store.active_device():
                 current_identity(store, service_sweep=True)
-            ready = bool(local_result(lambda _store, _db: True)) if not scheduled else _age(_slot()) is not None
+            ready = bool(local_result(_ready_hint)) if not scheduled else _age(_slot()) is not None
         flight.set_result(ready)
         return ready
     except MobileError as exc:
@@ -316,9 +386,15 @@ def refresh_service_proof(store=None) -> bool:
             _flight = None
 
 
+def _ready_hint(store, proof):
+    with store.transaction(read_only=True) as db:
+        proof.check_private(db)
+    return True  # Hint only; schedule release revalidates inside the caller’s write transaction.
+
+
 def prepare_schedule_proof() -> bool:
     """Outside all locks, only after local schedule/caller/link preflight. Not authority."""
-    if local_result(lambda _store, _db: True):
+    if local_result(_ready_hint):
         return True
     if current_process_owns_service_instance():
         return refresh_service_proof()

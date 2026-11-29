@@ -133,22 +133,50 @@ or push handoff. This interface does not authorize any Health mutation or
 link issue, redeem or rotation. This issuer stage requires an active Health
 enrollment; a schedule-only phone must not be asked for Health consent.
 
-**Hard local fences.** At issue and use compare the paired instance, epoch and
-binding; pending or retired reset operation; exact active enrollment and its
-confirmed metrics; immutable subject, history owner and unresolved legacy
-candidates. The registry transaction records a new generation when it queues
-a full disconnect or deferred owner check for this enrollment. It remains
-after completion or expiry; code-only cleanup and unrelated devices do not
-change it. Retiring a reset marker atomically preserves its operation, even
-when unbind was denied. Neither transition writes the proof artifact. Malformed
-proof never opens private SQLite. Retention cleanup runs outside the registry
-writer; the final check, snapshot and read audit share the serving transaction.
+**Hard local fences.** Match the current paired instance, epoch and binding under
+the config lock. A sealed or damaged reset, pending pairing, current rejection
+or unreadable evidence is a miss. The rejection marker is written by
+`binding_health._set` and also removed by `clear_after_publication`; a malformed
+marker is not evidence of a clean pairing. `device_registry.retire_binding`
+commits a registry tombstone *before* replacement config can be published. A
+tombstone blocks even when the old config and private enrollment are unchanged.
+
+The witness binds the exact enrollment, grant, immutable subject, history owner
+and absence of unresolved live legacy candidates. It also binds the Health
+association (binding, subject, logical device, link time) or its absence.
+`device_functions.promote`, via `describe_in_transaction` or `attach_push`, can
+move the association for one SID or an entire device. A full disconnect or
+deferred owner check records a per-enrollment generation in the same registry
+transaction; completion or expiry cannot revive an old proof. Code-only cleanup
+and unrelated devices do not change that generation. None of these misses
+purges history. The live verifier owns transfer retirement and legacy migration.
+
+**When a plain read is admitted.** A malformed or stale hint cannot open the
+private store. Check config and a read-only registry snapshot, then drop both
+before private open, cleanup, calendar lookup, history collection or reduction.
+Stage every device-derived input, including the relative window, in one private
+snapshot. After releasing that transaction, validate the same proof attempt
+across the first SELECT of a new registry snapshot under the config lock. This
+SELECT is the external admission point. Release both external locks *before*
+acquiring the final writer on the same private connection. With no intervening
+self-write, its `data_version` must match the staged snapshot; recheck the
+producing enrollment, grant, private eligibility and strict age. Only then
+commit the read audit and return. Status uses the same checks without a read
+audit. A change or error discards the staged result and takes the live path
+once, with the usual up-to-three attempts for an optimistic live history read.
+A registry revoke committed before admission blocks the read; one after may
+commit before the private audit or return. This is not atomic across databases,
+and does not change the validation rule for schedule mutations or push.
 
 **Best-effort early invalidation.** Every live permissions GET honors its own
 answer. A contrary or malformed answer attempts an immediate, non-waiting
 veto; inability to record it never changes the permissions result. A recorded
 veto defeats older sweep reservations. A crash, busy writer or failed file
-replacement can lose a veto, not extend the original deadline. On any miss,
+replacement can lose a veto, not extend the original deadline. Sealing a reset
+writes the real marker first, then tries this same optional veto. A completed
+denial or withdrawal with no hard transition may leave the original window
+(including a GET already in flight); no previous reset generation is retained.
+On any miss,
 the ordinary live path (including redacted status preflight, verified transfer
 retirement and `legacy_owner_unproven` preservation) is unchanged.
 

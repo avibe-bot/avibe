@@ -30,6 +30,11 @@ def _stamp(cloud):
 
 def _save(intent):
     write_atomic(gate.reset_intent_path(), json.dumps(intent, sort_keys=True))
+    if intent.get('phase') in ('cloud', 'retire'):
+        # The real marker is authoritative and already sealed. This optional
+        # early veto is not what authorizes, performs or retires the reset.
+        from vibe.permissions import _observe_health_owner
+        _observe_health_owner(None)
 
 
 _CLOUD_PHASES = ('cloud', 'repair', 'invalid_credential', 'ineligible')
@@ -304,7 +309,7 @@ def _advance(record):
             from vibe import binding_unbind
             binding_unbind.save_result(record['target'], 'unbound', host=record.get('host'),
                                        release_at=record.get('release_at'))
-        gate.retire_reset_intent()
+        gate.reset_intent_path().unlink()
         return False
     else:
         raise ClaimError('reset_repair_required')
@@ -501,7 +506,7 @@ def _finish_denial(record):
             request.unlink(missing_ok=True)
         reason = record['phase']
         unbind.save_result(record['source'], 'not_unbound', reason, operation=record['operation'])
-        gate.retire_reset_intent()
+        gate.reset_intent_path().unlink()
         cfg = local._config()
     # A token from before a UI restart matches nothing there, and releases nothing.
     remote._release_direct_lifecycle_after_refused_change(cfg, record.get('direct_stop'))

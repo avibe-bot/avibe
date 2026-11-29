@@ -232,7 +232,10 @@ def test_complete_registered_api_management_inventory():
     # Two Owner unbind methods and four direct-loopback-only RB2 confirmation methods.
     # + 2 Owner-only Settings › Experimental › Source filter methods (local hook scripts).
     # + 2 Member Direct picker removal/restore methods (write and the read of what it hides).
-    assert len(endpoints) == 399
+    # + 1 Viewer session transcript find method (GET /api/sessions/{session_id}/messages/find).
+    assert len(endpoints) == 400
+    assert ("GET", "/api/sessions/{session_id}/messages/find") in endpoints
+    assert http_authorization_policy("GET", "/api/sessions/ses_1/messages/find").minimum_role == "viewer"
     for method in ("GET", "POST"):
         assert (method, "/api/backend/antigravity/auth") in endpoints
         assert http_authorization_policy(method, "/api/backend/antigravity/auth").minimum_role == "member"
@@ -321,6 +324,7 @@ def test_complete_registered_api_management_inventory():
         "GET /api/web-push/live-activities/example": "viewer",
         "PUT /api/web-push/live-activities/example": "viewer",
         "DELETE /api/web-push/live-activities/example": "viewer",
+        "GET /api/sessions/example/messages/find": "viewer",
     })
     actual_read_roles = {}
     owners = {

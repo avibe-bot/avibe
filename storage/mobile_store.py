@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import closing, contextmanager, nullcontext
+from contextlib import closing, contextmanager
 from datetime import date, datetime, timedelta, timezone
 import hashlib
 import json
@@ -18,6 +18,8 @@ from core.mobile_health_contract import (
     METRICS, TERMINAL, MobileError, metrics, object_fields, text, timezone_name,
     validate_result, validate_upload,
 )
+from storage import mobile_health_history as history
+from storage import mobile_health_reads as health_reads
 from storage.lock import MigrationFileLock, probe_lock_holder
 
 SCHEMA_VERSION = 2
@@ -202,12 +204,15 @@ class MobileStore:
                 # The one owner whose health history the store holds; an owner change purges it.
                 conn.execute("CREATE TABLE IF NOT EXISTS history_owner ("
                              "id INTEGER PRIMARY KEY CHECK(id=1), owner TEXT, owner_subject TEXT)")
+                history.install(conn)
                 # Private-store schema owns these indexes (not the shared state's Alembic schema).
                 # Null-subject candidates and exact provenance must not scan historical work.
                 for statement in (
                     "CREATE INDEX IF NOT EXISTS devices_owner_live ON devices(owner_subject,revoked_at)",
                     "CREATE INDEX IF NOT EXISTS devices_active ON devices(revoked_at,created_at DESC)",
                     "CREATE INDEX IF NOT EXISTS requests_owner_state ON requests(owner_subject,state)",
+                    "CREATE INDEX IF NOT EXISTS requests_pending_legacy_expiry ON requests(expires_at) "
+                    "WHERE owner_subject IS NULL AND state IN ('queued','claimed')",
                     "CREATE INDEX IF NOT EXISTS requests_device_owner ON requests(device_id,owner_subject)",
                     "CREATE INDEX IF NOT EXISTS requests_consent_owner ON requests(consent_device_id,owner_subject)",
                     "CREATE INDEX IF NOT EXISTS pairings_owner_expiry ON pairings(owner_subject,expires_at)",
@@ -217,13 +222,13 @@ class MobileStore:
                     conn.execute(statement)
 
     @contextmanager
-    def transaction(self) -> Iterator[sqlite3.Connection]:
-        conn = sqlite3.connect(self.path.absolute().as_uri() + '?mode=rw', uri=True, timeout=5, isolation_level=None)
+    def transaction(self, *, read_only: bool = False, timeout: float = 5) -> Iterator[sqlite3.Connection]:
+        conn = sqlite3.connect(self.path.absolute().as_uri() + '?mode=rw', uri=True, timeout=timeout, isolation_level=None)
         conn.row_factory = sqlite3.Row
         try:
             conn.execute("PRAGMA foreign_keys=ON")
             conn.execute("PRAGMA secure_delete=ON")
-            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("BEGIN" if read_only else "BEGIN IMMEDIATE")
             yield conn
             conn.commit()
         except BaseException:
@@ -250,10 +255,10 @@ class MobileStore:
         }
 
     @staticmethod
-    def _audit(conn, operation, *, caller, session_id=None, names=(), start=None, end=None, device_id=None):
+    def _audit(conn, operation, *, caller, session_id=None, names=(), start=None, end=None, device_id=None, grouping=None):
         conn.execute(
-            "INSERT INTO accesses(at,caller,session_id,operation,metrics,from_day,to_day,device_id) VALUES(?,?,?,?,?,?,?,?)",
-            (_now(), caller, session_id, operation, _json(list(names)), start, end, device_id),
+            "INSERT INTO accesses(at,caller,session_id,operation,metrics,from_day,to_day,device_id,grouping) VALUES(?,?,?,?,?,?,?,?,?)",
+            (_now(), caller, session_id, operation, _json(list(names)), start, end, device_id, grouping),
         )
 
     @staticmethod
@@ -550,9 +555,11 @@ class MobileStore:
                                if key not in {"pairing_code", "request_id"}}
             conn.execute("UPDATE devices SET manifest=?,app_version=? WHERE id=?",
                          (_json(stored_manifest), payload["app_version"], device["id"]))
+            cursor, seq = history.progress(conn, device["id"])
         if consent_changed:
             publish_mobile_schedule_changed()
-        return {"accepted_at": now, "supported_metrics": list(METRICS), "confirmed_metrics": confirmed}
+        return {"accepted_at": now, "supported_metrics": list(METRICS), "confirmed_metrics": confirmed,
+                "health_history": {"version": 1, "accepted_seq": seq, **(cursor or {"from": None, "complete": False})}}
 
     @staticmethod
     def _ensure_active(conn, device_id):
@@ -561,17 +568,27 @@ class MobileStore:
             raise MobileError("device_revoked", 403)
 
     def upload(self, device: dict, payload: dict) -> dict:
-        validate_upload(payload, allowed_metrics=json.loads(device["metrics"]))
+        confirmed = json.loads(device["metrics"])
+        validate_upload(payload, allowed_metrics=confirmed)
         now = _now()
         with self.transaction() as conn:
             self._ensure_active(conn, device["id"])
-            current = conn.execute("SELECT device_seq FROM devices WHERE id=?", (device["id"],)).fetchone()[0]
-            if payload["device_seq"] <= current:
+            current = conn.execute("SELECT device_seq,metrics FROM devices WHERE id=?", (device["id"],)).fetchone()
+            scope = set(json.loads(current["metrics"]))
+            if payload.get("stream") == "history":
+                if set(confirmed) != scope:  # consent may have expanded since authentication
+                    raise MobileError("unsupported_metric")
+                return history.accept(conn, device["id"], payload, now)
+            if payload["device_seq"] <= current["device_seq"]:
                 raise MobileError("stale_seq", 409)
             for item in payload["items"]:
+                # An entirely empty day never replaces a stored day with data: a withdrawn
+                # iOS read permission reads as empty and must not blank history.
                 conn.execute(
                     "INSERT INTO health_days VALUES(?,?,?,?,?) ON CONFLICT(device_id,metric,day) "
-                    "DO UPDATE SET item=excluded.item,received_at=excluded.received_at",
+                    "DO UPDATE SET item=excluded.item,received_at=excluded.received_at "
+                    "WHERE json_extract(excluded.item,'$.availability')!='empty' "
+                    "OR json_extract(health_days.item,'$.availability')='empty'",
                     (device["id"], item["metric"], item["day"], _json(item), now),
                 )
             for name in payload["window"]["metrics"]:
@@ -588,6 +605,10 @@ class MobileStore:
                         "DO UPDATE SET synced_at=excluded.synced_at,last_failure=NULL",
                         (device["id"], name, now),
                     )
+            if (payload.get("stream") == "recent" and not payload["failures"]
+                    and set(payload["window"]["metrics"]) == scope):
+                conn.execute("INSERT INTO health_history(device_id,from_day) VALUES(?,?) "
+                             "ON CONFLICT(device_id) DO NOTHING", (device["id"], payload["window"]["from"]))
             conn.execute("UPDATE devices SET device_seq=? WHERE id=?", (payload["device_seq"], device["id"]))
         return {"accepted_seq": payload["device_seq"], "received_at": now}
 
@@ -971,15 +992,19 @@ class MobileStore:
                                      'UNION ALL SELECT 1 FROM pairings WHERE owner_subject IS NULL AND expires_at>? '
                                      'LIMIT 1', (now, now)).fetchone())
 
-    def status(self, *, conn=None) -> dict:
-        if conn is None:
-            self.cleanup()
-        with self.transaction() if conn is None else nullcontext(conn) as conn:
+    def status(self, *, proof=None) -> dict:
+        self.cleanup()
+        with (self.transaction(read_only=True) if proof else self.transaction()) as conn:
+            version = self._snapshot_version(conn) if proof else None
             device = self.active_device(conn)
+            if proof:
+                proof.check_producer(conn, device)
             if device is None:
                 return {"connected": False, "metrics": {}}
             manifest = json.loads(device["manifest"]) if device["manifest"] else {}
-            return {
+            cursor, _ = history.progress(conn, device["id"])
+            result = {
+                **({"history": cursor} if cursor else {}),
                 "connected": True,
                 "confirmed_metrics": json.loads(device["metrics"]),
                 "device": {"id": device["id"], "name": device["name"], "app_version": device["app_version"],
@@ -992,70 +1017,96 @@ class MobileStore:
                 "background_delivery": manifest.get("background_delivery", False),
                 "live": bool(device["polling_until"] and device["polling_until"] > _now()),
             }
+            if proof:
+                conn.commit()
+                self._release_snapshot(conn, version, proof)
+            return result
 
-    def calendar_today(self, *, conn=None) -> date:
+    @staticmethod
+    def _snapshot_version(conn):
+        return conn.execute('PRAGMA data_version').fetchone()[0]
+
+    @classmethod
+    def _release_snapshot(cls, conn, version, proof):
+        # External admission pins its read snapshot with no private transaction.
+        if proof:
+            proof.check_external()
+        conn.execute('BEGIN IMMEDIATE')
+        unchanged = cls._snapshot_version(conn) == version
+        if proof:
+            proof.check_release(conn, unchanged)
+        return unchanged
+
+    def calendar_today(self) -> date:
         """Relative CLI windows use the phone's local daily calendar."""
+        with self.transaction() as conn:
+            return self._calendar_today(conn)
+
+    def _calendar_today(self, conn) -> date:
         from zoneinfo import ZoneInfo
-        with self.transaction() if conn is None else nullcontext(conn) as conn:
-            device = self.active_device(conn)
-            manifest = json.loads(device["manifest"]) if device and device["manifest"] else {}
-            zone = manifest.get("timezone")
-            if zone is None and device:
-                row = conn.execute(
-                    "SELECT item FROM health_days WHERE device_id=? ORDER BY received_at DESC LIMIT 1",
-                    (device["id"],),
-                ).fetchone()
-                zone = json.loads(row["item"])["timezone"] if row else None
+        device = self.active_device(conn)
+        manifest = json.loads(device["manifest"]) if device and device["manifest"] else {}
+        zone = manifest.get("timezone")
+        if zone is None and device:
+            row = conn.execute(
+                "SELECT item FROM health_days WHERE device_id=? ORDER BY received_at DESC LIMIT 1",
+                (device["id"],),
+            ).fetchone()
+            zone = json.loads(row["item"])["timezone"] if row else None
         now = datetime.fromisoformat(_now())
         return now.astimezone(ZoneInfo(zone) if zone else None).date()
 
-    def read(self, names: list[str], start: str, end: str, *, caller: str, session_id=None,
-             max_age: float | None = None, conn=None) -> dict:
+    def read(self, names: list[str], start: str | None, end: str | None, *, caller: str, session_id=None,
+             max_age: float | None = None, by: str | None = None, proof=None, window=None) -> dict:
         from core.mobile_health_contract import day
         metrics(names)
-        first, last = day(start), day(end)
-        if not 0 <= (last - first).days < 30:
-            raise MobileError("invalid_period")
-        if conn is None:
-            self.cleanup()
-        now = _now()
-        with self.transaction() if conn is None else nullcontext(conn) as conn:
-            device = self.active_device(conn)
-            if not device:
-                raise MobileError("not_connected", 409)
-            manifest = json.loads(device["manifest"]) if device["manifest"] else {}
-            result = {}
-            for name in names:
-                # History follows the owner across replaced or ended phones; the
-                # connected phone's day wins, else the most recently received.
-                indexed = {}
-                for row in conn.execute(
-                    "SELECT h.* FROM health_days h JOIN devices d ON d.id=h.device_id "
-                    "WHERE d.instance_id=? AND d.owner_subject IS ? AND (d.owner_subject IS NOT NULL OR d.owner=?) "
-                    "AND h.metric=? AND h.day>=? AND h.day<=? ORDER BY h.device_id=?, h.received_at",
-                    (device["instance_id"], device["owner_subject"], device["owner"], name, start, end, device["id"]),
-                ):
-                    indexed[row["day"]] = {**json.loads(row["item"]), "received_at": row["received_at"]}
-                items = [
-                    indexed.get(day_value, {
-                        "day": day_value, "timezone": manifest.get("timezone"), "availability": "not_synced",
-                        "closed": False, "value": None, "latest_sample_end_at": None,
-                        "queried_at": None, "received_at": None,
-                    })
-                    for offset in range((last - first).days + 1)
-                    for day_value in [(first + timedelta(days=offset)).isoformat()]
-                ]
-                queried = [item["queried_at"] for item in items if item["queried_at"]]
-                freshness = {"queried_at": min(
-                    queried, key=lambda value: datetime.fromisoformat(value.replace("Z", "+00:00")),
-                ) if queried else None}
-                if max_age is not None:
-                    freshness["stale"] = len(queried) < len(items) or any(
-                        datetime.fromisoformat(now) - datetime.fromisoformat(value.replace("Z", "+00:00"))
-                        > timedelta(seconds=max_age) for value in queried
-                    )
-                result[name] = {"items": items, "freshness": freshness,
-                                "confirmation_required": name not in json.loads(device["metrics"])}
-            self._audit(conn, "health.read", caller=caller, session_id=session_id, names=names,
-                        start=start, end=end, device_id=device["id"])
-            return {"metrics": result}
+        # A cached read stages its calendar here; a live read keeps the shipped
+        # short atomic path and long/grouped three-attempt retry unchanged.
+        optimistic = proof is not None
+        if not optimistic:
+            first, last = day(start), day(end)
+            selected = health_reads.grouping(by, (last - first).days + 1)
+            optimistic = selected != 'day' or (last - first).days >= 30
+        self.cleanup()
+        # The caller's owner check covers this read, as for the short atomic path.
+        # Pin its enrollment and owner across retries; recompute all read inputs
+        # on each attempt, never carry forward a winner or cursor.
+        enrollment = None
+        for _ in range(3 if optimistic and proof is None else 1):
+            with self.transaction(read_only=optimistic) as conn:
+                # Both fences on the same connection: data_version is connection-local.
+                version = self._snapshot_version(conn) if optimistic else None
+                device = self.active_device(conn)
+                if proof:
+                    proof.check_producer(conn, device)
+                    if window is not None:
+                        start, end = window(self._calendar_today(conn))
+                    first, last = day(start), day(end)
+                    selected = health_reads.grouping(by, (last - first).days + 1)
+                if not device:
+                    raise MobileError("not_connected", 409)
+                key = (device["id"], device["instance_id"], device["owner_subject"],
+                       device["owner"] if device["owner_subject"] is None else None)
+                if enrollment is not None and key != enrollment:
+                    raise MobileError("not_connected", 409)
+                enrollment = key
+                if device["owner_subject"] is None and self.has_subject(conn):
+                    raise owner_unavailable("cloud_owner_subject_unsupported")
+                cursor, _ = history.progress(conn, device["id"])
+                snapshot = {name: health_reads.snapshot_metric(conn, device, name, start, end, cursor) for name in names}
+                if optimistic:
+                    conn.commit()  # No private-store lock while reducing a long range.
+                now = datetime.fromisoformat(_now())
+                result = {name: health_reads.read_metric(snapshot.pop(name), device, name, first, last, selected, cursor, max_age, now)
+                          for name in names}
+                if optimistic and not self._release_snapshot(conn, version, proof):
+                    active = self.active_device(conn)
+                    if not active or active["id"] != device["id"]:
+                        raise MobileError("not_connected", 409)
+                    del result
+                    continue
+                self._audit(conn, "health.read", caller=caller, session_id=session_id, names=names,
+                            start=start, end=end, device_id=device["id"], grouping=selected)
+                return {**({"by": selected} if by is not None or selected != "day" else {}),
+                        **({"history": cursor} if cursor else {}), "metrics": result}
+        raise MobileError("health_read_changed", 409)

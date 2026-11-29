@@ -817,6 +817,10 @@
         "title": "Chat 聊天框语音输入",
         "description": "在聊天框开始语音输入，再按同一快捷键完成。"
       },
+      "switchModel": {
+        "title": "切换对话模型",
+        "description": "在对话中打开模型选择器，快速切换模型和思考强度。"
+      },
       "showPageAnnotation": {
         "title": "Show Page 标注模式",
         "description": "进入当前 Show Page 的标注模式。"
@@ -5912,6 +5916,16 @@
     "missingSessionId": "URL 缺少 session id。",
     "transcriptEmpty": "在下方输入消息开始对话",
     "loadingOlder": "正在加载更早的消息",
+    "find": {
+      "menuAction": "在对话中查找",
+      "placeholder": "在对话中查找",
+      "previous": "上一处匹配",
+      "next": "下一处匹配",
+      "close": "关闭查找",
+      "noMatches": "无匹配",
+      "count": "{{current}} / {{total}}",
+      "loadingOlder": "正在加载更早的消息…"
+    },
     "noEarlierMessages": "没有更早的消息了",
     "olderLoadFailed": "加载更早的消息失败，点击重试",
     "offline": {
@@ -6023,7 +6037,16 @@
       "newModelsAvailable_other": "有 {{count}} 个新模型可以添加",
       "noModels": "未找到模型",
       "searchModels": "搜索模型",
+      "clearFilter": "清除模型筛选",
       "noModelMatch": "无匹配模型",
+      "switchShortcutHint": "切换模型（{{shortcut}}）",
+      "switchShortcutHintWithModel": "{{model}} · 切换模型（{{shortcut}}）",
+      "keyboardHintWithEffort": "↑↓ 模型 · ←→ 强度 · Enter 确认 · Esc 取消",
+      "keyboardHint": "↑↓ 模型 · Enter 确认 · Esc 取消",
+      "srSelection": "{{model}}，{{effort}}",
+      "srFilterCount_one": "筛选 {{query}}，{{count}} 个模型",
+      "srFilterCount_other": "筛选 {{query}}，{{count}} 个模型",
+      "srFilterWithSelection": "{{filter}}，{{selection}}",
       "effortOptions": {
         "none": "关闭",
         "minimal": "极简",
@@ -7240,16 +7263,16 @@
     "welcome": {
       "getStarted": "立即开始",
       "title": "各有所长，接力完成",
-      "subtitle": "由 Vibey 统筹，Claude Code、Codex、OpenCode 接力完成",
+      "subtitle": "由内置的 Vibey 统筹，调度你的 AI 助手接力完成",
       "detecting": "检测中…",
       "detectionFailed": "未能检测助手，请重试"
     },
     "details": "查看详情",
     "story": {
       "label": "助手接力协作",
-      "description": "Vibey 规划任务，并通过 Harness 把各部分交给其他助手：Claude Code 编写代码，Codex 评审改动，OpenCode 执行测试，最后由 Vibey 汇总交付",
-      "caption": "规划 · 开发 · 评审 · 测试 · 交付",
-      "returnCaption": "测试通过，回传 Vibey",
+      "description": "Vibey 规划任务，并通过 Harness 把各部分交给你的 AI 助手：Claude Code 负责开发，Codex 负责评审，Antigravity 负责验证，最后由 Vibey 汇总交付",
+      "caption": "规划 · 开发 · 评审 · 验证 · 交付",
+      "returnCaption": "验证通过，回传 Vibey",
       "summary": "汇总结果，完成交付",
       "vibey": {
         "role": "统筹",
@@ -7259,23 +7282,28 @@
       "claude": {
         "role": "开发",
         "working": "编写功能代码",
-        "complete": "功能代码已就绪"
+        "complete": "功能代码已就绪",
+        "waiting": "等待开发任务"
       },
       "codex": {
         "role": "评审",
         "working": "评审代码改动",
-        "complete": "评审通过"
+        "complete": "评审通过",
+        "waiting": "等待代码改动"
       },
       "opencode": {
         "role": "测试",
         "working": "执行测试用例",
-        "complete": "测试全部通过"
+        "complete": "测试全部通过",
+        "waiting": "等待测试任务"
       },
       "antigravity": {
-        "role": "助手",
-        "working": "正在处理任务",
-        "complete": "任务已完成"
-      }
+        "role": "验证",
+        "waiting": "等待验证任务",
+        "working": "正在验证结果",
+        "complete": "验证全部通过"
+      },
+      "overflowHint": "可在下一步按需开启"
     },
     "access": {
       "label": "随时随地安排工作",
@@ -7289,7 +7317,7 @@
     },
     "setup": {
       "title": "选择你的 AI 助手",
-      "subtitle": "启用助手，确认默认模型，即可开始工作",
+      "subtitle": "确认默认模型，按需开启其他助手",
       "install": "安装",
       "notInstalled": "未安装",
       "installFailed": "安装失败",
@@ -7304,20 +7332,17 @@
       "claudeGuide": "通过 Claude 登录或填入 API Key",
       "codexGuide": "通过 ChatGPT 登录，或使用 OpenAI API Key",
       "opencodeGuide": "选择一种方式连接即可",
-      "antigravityGuide": "通过 Google 登录、使用 Gemini API Key 或 Agent Platform",
+      "antigravityGuide": "Google 登录、Gemini API Key 或 Agent Platform",
       "installFirstNamed": "先安装 {{name}}",
       "subscriptionConnectedHint": "订阅已保存，进入工作台即可使用",
       "api_keyConnectedHint": "API Key 已保存，进入工作台即可使用",
-      "forNamed": "用于 {{name}}",
       "configureRoute": "选择模型",
       "defaultModel": "默认模型",
       "defaultModelNamed": "{{name}} 的默认模型，点击更换",
       "noteEnabled": "使用模型网关路由",
       "notEnabled": "未启用",
       "installAndEnable": "安装并启用",
-      "installedNotEnabled": "已安装，未启用",
       "moreAssistants": "更多助手",
-      "moreAssistantsNote": "Claude Code、Codex 和 OpenCode 也能在 Avibe 里工作，现在或以后启用都可以。",
       "moreAssistantsShow": "展开更多助手",
       "moreAssistantsAttention": "需要处理",
       "noteNotEnabled": "启用后即可使用已添加的模型",
@@ -7341,7 +7366,13 @@
       "modelsUnreadable": "未能读取模型",
       "noModelsToPick": "还没有供应商提供模型",
       "suppliersChanged": "该模型的供应商已变化，请重新选择",
-      "modelPickFailed": "未能保存模型，请重试"
+      "modelPickFailed": "未能保存模型，请重试",
+      "otherAssistantsHeading": "其他助手（可随时在设置中调整）",
+      "moreAssistantsHide": "收起更多助手",
+      "moreAssistantsExpand": "展开",
+      "moreAssistantsCollapse": "收起",
+      "backupsShort_one": "· 1 个备选",
+      "backupsShort_other": "· {{count}} 个备选"
     },
     "connection": {
       "method": "连接方式",
@@ -7448,7 +7479,7 @@
       "subtitle": "添加订阅或 API Key，由模型网关统一路由",
       "stageLabel": "供应商接入模型网关，再统一路由到助手",
       "gatewayName": "模型网关",
-      "gatewayTagline": "一次接入，所有助手共用",
+      "gatewayTagline": "一次接入，多个助手共用",
       "gatewayInstalling": "正在安装模型网关…",
       "gatewayStarting": "正在启动模型网关…",
       "gatewayNotReady": "模型网关未就绪，请重试",
@@ -8254,9 +8285,6 @@
       "computerSignInPlain": "登录你的 Avibe 账号，在「实例」里选这个 Avibe。"
     },
     "confirm": {
-      "removeTitle": "退出 {{name}}？",
-      "removeBody": "这台设备会停止同步健康数据，已同步的数据会保留。重新登录后要在它上面再授权一次。",
-      "removeAction": "退出",
       "turnOffTitle": "关闭远程访问？",
       "turnOffFrom": "你正在用 {{device}} 远程打开它。",
       "turnOffLocked_one": "关闭后这台设备和其他 {{count}} 台都打不开，只能回到 {{host}} 上重新开启。",
@@ -8274,15 +8302,11 @@
       "healthOffAction": "关闭健康",
       "removeOthersTitle": "退出其他所有设备？",
       "removeOthersBody": "除了这台设备，其他 {{count}} 台都会退出 {{account}}。",
-      "removeOthersBodyHealth": "除了这台设备，其他 {{count}} 台都会退出 {{account}}。它们同步的健康数据会保留。",
       "removeOthersAction": "全部退出",
       "removeOthersBodyPlain_one": "除了这台设备，其他 {{count}} 台都会退出。",
       "removeOthersBodyPlain_other": "除了这台设备，其他 {{count}} 台都会退出。",
-      "removeOthersBodyHealthPlain_one": "除了这台设备，其他 {{count}} 台都会退出。它们同步的健康数据会保留。",
-      "removeOthersBodyHealthPlain_other": "除了这台设备，其他 {{count}} 台都会退出。它们同步的健康数据会保留。",
       "removeAllRemoteTitle": "退出所有远程设备？",
       "removeAllRemoteBody": "所有远程登录的设备都会退出，包括别人的设备。这台电脑上的页面不受影响。",
-      "removeAllRemoteBodyHealth": "所有远程登录的设备都会退出，包括别人的设备。它们同步过来的健康数据会保留。这台电脑上的页面不受影响。",
       "turnOffLockedAll": "关闭后，所有远程设备（包括这一台）都打不开，只能回到运行 Avibe 的电脑上重新开启。",
       "turnOffKeptMember": "域名会保留。"
     },

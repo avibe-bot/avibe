@@ -5,7 +5,13 @@ import type { TFunction } from 'i18next';
 
 import { isApplePlatform } from './platform';
 
-export type ActionShortcutId = 'voiceInput' | 'showPageAnnotation';
+export type ActionShortcutId = 'voiceInput' | 'showPageAnnotation' | 'switchModel';
+
+export const ACTION_SHORTCUT_IDS: readonly ActionShortcutId[] = [
+  'voiceInput',
+  'switchModel',
+  'showPageAnnotation',
+];
 
 export type ActionShortcut = {
   code: string;
@@ -28,7 +34,15 @@ type WritableStorage = Pick<Storage, 'setItem'>;
 export const ACTION_SHORTCUTS_STORAGE_KEY = 'avibe.action-shortcuts.v1';
 export const ACTION_SHORTCUTS_CHANGED_EVENT = 'avibe:action-shortcuts-changed';
 
-export const DEFAULT_ACTION_SHORTCUTS: Readonly<ActionShortcuts> = {
+export const defaultSwitchModelShortcut = (apple = isApplePlatform()): ActionShortcut => ({
+  code: 'Slash',
+  altKey: false,
+  ctrlKey: !apple,
+  metaKey: apple,
+  shiftKey: false,
+});
+
+export const DEFAULT_ACTION_SHORTCUTS: Readonly<Pick<ActionShortcuts, 'voiceInput' | 'showPageAnnotation'>> = {
   voiceInput: {
     code: 'KeyZ',
     altKey: true,
@@ -64,9 +78,10 @@ const cloneShortcut = (shortcut: ActionShortcut): ActionShortcut => ({
   shiftKey: shortcut.shiftKey,
 });
 
-export const defaultActionShortcuts = (): ActionShortcuts => ({
+export const defaultActionShortcuts = (apple = isApplePlatform()): ActionShortcuts => ({
   voiceInput: cloneShortcut(DEFAULT_ACTION_SHORTCUTS.voiceInput),
   showPageAnnotation: cloneShortcut(DEFAULT_ACTION_SHORTCUTS.showPageAnnotation),
+  switchModel: defaultSwitchModelShortcut(apple),
 });
 
 export function actionShortcutsEqual(left: ActionShortcut, right: ActionShortcut): boolean {
@@ -95,8 +110,45 @@ function isActionShortcut(value: unknown): value is ActionShortcut {
   );
 }
 
-function normalizeActionShortcuts(value: unknown): ActionShortcuts {
-  const defaults = defaultActionShortcuts();
+const switchModelFallbackShortcuts = (apple: boolean): ActionShortcut[] => [
+  defaultSwitchModelShortcut(apple),
+  {
+    code: 'Slash',
+    altKey: false,
+    ctrlKey: !apple,
+    metaKey: apple,
+    shiftKey: true,
+  },
+  {
+    code: 'KeyM',
+    altKey: true,
+    ctrlKey: false,
+    metaKey: false,
+    shiftKey: false,
+  },
+  {
+    code: 'Period',
+    altKey: false,
+    ctrlKey: !apple,
+    metaKey: apple,
+    shiftKey: true,
+  },
+];
+
+function resolveFallbackSwitchModel(
+  existing: readonly ActionShortcut[],
+  apple: boolean,
+): ActionShortcut {
+  const candidates = switchModelFallbackShortcuts(apple);
+  return (
+    candidates.find(
+      (candidate) => !existing.some((taken) => actionShortcutsEqual(taken, candidate)),
+    ) ?? candidates[0]
+  );
+}
+
+function normalizeActionShortcuts(value: unknown, apple = isApplePlatform()): ActionShortcuts {
+  const defaults = defaultActionShortcuts(apple);
   if (!value || typeof value !== 'object' || Array.isArray(value)) return defaults;
   const candidate = value as Partial<Record<ActionShortcutId, unknown>>;
   const voiceInput = isActionShortcut(candidate.voiceInput)
@@ -108,7 +160,25 @@ function normalizeActionShortcuts(value: unknown): ActionShortcuts {
     ? cloneShortcut(candidate.showPageAnnotation)
     : defaults.showPageAnnotation;
   if (actionShortcutsEqual(voiceInput, showPageAnnotation)) return defaults;
-  return { voiceInput, showPageAnnotation };
+
+  const hasExplicitSwitchModel = Object.prototype.hasOwnProperty.call(candidate, 'switchModel');
+  if (hasExplicitSwitchModel && isActionShortcut(candidate.switchModel) && !isReservedActionShortcut('switchModel', candidate.switchModel)) {
+    const switchModel = cloneShortcut(candidate.switchModel);
+    if (
+      actionShortcutsEqual(switchModel, voiceInput)
+      || actionShortcutsEqual(switchModel, showPageAnnotation)
+    ) {
+      return defaults;
+    }
+    return { voiceInput, showPageAnnotation, switchModel };
+  }
+
+  // Persisted v1 settings saved before switchModel existed omit the key (or
+  // carry an invalid entry). Preserve the user's saved voiceInput and
+  // showPageAnnotation bindings and pick a non-conflicting fallback for
+  // switchModel instead of wiping older customizations.
+  const switchModel = resolveFallbackSwitchModel([voiceInput, showPageAnnotation], apple);
+  return { voiceInput, showPageAnnotation, switchModel };
 }
 
 export function readActionShortcuts(storage?: ReadableStorage): ActionShortcuts {
@@ -189,7 +259,7 @@ export function isReservedActionShortcut(
 ): boolean {
   // Both Chat composer implementations submit every non-Shift Enter.
   return (
-    id === 'voiceInput'
+    (id === 'voiceInput' || id === 'switchModel')
     && !shortcut.shiftKey
     && (shortcut.code === 'Enter' || shortcut.code === 'NumpadEnter')
   );

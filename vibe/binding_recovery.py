@@ -123,7 +123,7 @@ def _repair(*, confirm, keep_pairing, expected_hostname=None, allow_cloud=False)
                 # The unusable reset is withdrawn ONLY for this exact, still
                 # durable request. A crash here leaves that request with its
                 # normal recovery owner. The admission file lock never drops.
-                gate.retire_reset_intent()
+                gate.reset_intent_path().unlink()
             else:
                 try:
                     previous = reset._read()

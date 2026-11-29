@@ -732,9 +732,15 @@ def test_release_workflows_split_core_publication_from_desktop_stage():
     for name, job in stage1.items():
         permissions = job.get("permissions", workflow["permissions"])
         assert ("write" in permissions.values()) == (name == "release")
-    assert "Dispatch desktop Stage 2" in {
-        step.get("name") for step in stage1["release"]["steps"]
-    }
+    # RCs publish the Show manifest in release_ai; stable notes can finish before
+    # publish.yml has even uploaded it. Exactly its producer may start Stage 2.
+    assert _step(stage1["release"], "Dispatch desktop Stage 2")["if"] == "startsWith(steps.tag.outputs.tag, 'gh-v')"
+    stable = _job("publish.yml", "dispatch-stable-desktop")
+    assert "finalize-github-release" in stable["needs"]
+    assert stable["if"] == "needs.resolve-tag.outputs.prerelease == 'false'"
+    dispatch = _step(stable, "Dispatch desktop Stage 2")
+    assert dispatch["env"]["RELEASE_TAG"] == "${{ needs.resolve-tag.outputs.tag }}"
+    assert dispatch["env"]["SOURCE_SHA"] == "${{ needs.resolve-tag.outputs.source_sha }}"
     assert set(stage2) == {
         "release-backstop", "resolve-desktop-release", "desktop-packages",
         "certum-windows-sign", "windows-updater-finalize", "stage-desktop",

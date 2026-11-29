@@ -36,17 +36,16 @@ export interface BuiltinAssistantRowProps {
 }
 
 /**
- * A built-in assistant, drawn in the same card frame as the CLI assistants beside it.
- *
- * It is part of the platform: there is nothing to install and no switch, so the state
- * row says so instead of showing a lifecycle. What it needs is a model. With one, the
- * card reads as an enabled assistant does — its route and the model it resolves to.
- * Without one, the card offers the models it could run on right now and writes the
- * pick, so setup can finish on this assistant alone (D3).
+ * The built-in assistant (Vibey), featured as the top horizontal anchor card on
+ * Setup's AI assistants screen (Proposal A). Always on with no switch; with a model
+ * it shows its default model selector inline on the right, and without one it expands
+ * a full-width inline candidate picker underneath so setup can finish on Vibey alone.
  */
-export function BuiltinAssistantRow({ backend, route, block, offer, picking = null, failure = null, onRetryChoice,
-  connectionPending, connectionError, routeError, configuringDisabled = false, onConfigure, onPick, onAllModels,
-  onRetryOffer, onRefreshConnection, onRetryRoute }: BuiltinAssistantRowProps) {
+export function BuiltinAssistantRow({
+  backend, route, block, offer, picking = null, failure = null, onRetryChoice,
+  connectionPending, connectionError, routeError, configuringDisabled = false,
+  onConfigure, onPick, onAllModels, onRetryOffer, onRefreshConnection, onRetryRoute,
+}: BuiltinAssistantRowProps) {
   const { t } = useTranslation();
   const label = getBackendUiMeta(backend).label;
   // A choice that did not stand keeps the offer open whatever the Agent reads as now:
@@ -63,85 +62,129 @@ export function BuiltinAssistantRow({ backend, route, block, offer, picking = nu
             : t('onboarding.setup.noteEnabled');
   const busy = !!picking || !!connectionPending;
   const candidates = offer?.kind === 'ready' ? inlineCandidates(offer.read) : [];
+
   return (
-    <Card className="onboarding-assistant" data-backend={backend} aria-label={label}>
-      <div className="onboarding-card-identity">
-        <span className="onboarding-card-logo"><BackendIcon backend={backend} size={28} variant="brand" aria-hidden="true" /></span>
-        <h3 className="onboarding-card-name">{label}</h3>
-      </div>
-      <div className="onboarding-assistant-state">
-        <Badge variant="success" className="font-medium tracking-normal">
-          <span className="size-2 rounded-full bg-mint" />{t('onboarding.setup.builtinAlwaysOn')}
-        </Badge>
-      </div>
-      <div className="onboarding-assistant-body">
-        <p className="onboarding-assistant-note" data-tone={block ? 'error' : undefined}>{note}</p>
-        <div className="onboarding-assistant-actions">
-          {unset ? (
-            <div className="onboarding-model-offer" role="group" aria-label={t('onboarding.setup.pickModelNamed', { name: label })}
-              aria-busy={offer?.kind === 'loading' || !!picking}>
-              {offer?.kind === 'failed' ? (
-                <p className="onboarding-model-offer-empty">
-                  {t('onboarding.setup.modelsUnreadable')}
-                  {onRetryOffer && <Button variant="link" size="xs" onClick={onRetryOffer}>{t('common.retry')}</Button>}
-                </p>
-              ) : offer?.kind === 'ready' ? (
-                candidates.length === 0
-                  ? <p className="onboarding-model-offer-empty">{t('onboarding.setup.noModelsToPick')}</p>
-                  : candidates.map((candidate, index) => (
-                    <button key={candidate.id} type="button" className="onboarding-model-offer-row"
-                      disabled={busy || configuringDisabled} onClick={() => onPick(candidate)}>
-                      {/* The offer is flagship first, so its first row is the one to suggest.
-                          The tag goes under the name rather than beside it: the card is
-                          narrow, and a tag beside the name would cut the name short. */}
-                      <span className="onboarding-model-offer-name">
-                        <span className="onboarding-model-offer-id">{candidate.display_name?.trim() || candidate.id}</span>
-                        {index === 0 && <span className="onboarding-model-offer-recommended">{t('onboarding.setup.recommended')}</span>}
-                      </span>
-                      {picking === candidate.id
-                        ? <RefreshCw size={14} className="motion-safe:animate-spin" aria-hidden="true" />
-                        : <span className="onboarding-model-offer-supplier">{candidate.suppliers[0].source_name}</span>}
-                    </button>
-                  ))
-              ) : (
-                // Pending keeps the rows' box, so the card does not grow when the read lands.
-                Array.from({ length: INLINE_CANDIDATES }, (_, index) => (
-                  <span key={index} className="onboarding-model-offer-row" aria-hidden="true">
-                    <strong className="onboarding-model-choice-pending" />
-                  </span>
-                ))
-              )}
-              <button type="button" className="onboarding-model-offer-row onboarding-model-offer-all"
-                disabled={busy || configuringDisabled} onClick={onAllModels}>
-                <span>{t('onboarding.setup.allModels')}</span>
-                <ChevronRight size={15} aria-hidden="true" />
-              </button>
+    <Card className="onboarding-assistant onboarding-builtin-card" data-backend={backend} aria-label={label}>
+      <div className="onboarding-builtin-top">
+        <div className="onboarding-card-identity onboarding-builtin-identity">
+          <span className="onboarding-card-logo">
+            <BackendIcon backend={backend} size={32} variant="brand" aria-hidden="true" />
+          </span>
+          <div className="onboarding-builtin-copy">
+            <div className="onboarding-assistant-headline">
+              <h3 className="onboarding-card-name">{label}</h3>
+              <Badge variant="success" className="font-medium tracking-normal">
+                <span className="size-1.5 rounded-full bg-mint" />
+                {t('onboarding.setup.builtinAlwaysOn')}
+              </Badge>
             </div>
-          ) : routeModel || routeUnknown ? (
-            <RouteChoice name={label} route={route} live={!block && !routeUnknown} onOpen={onConfigure}
-              pending={!!connectionPending} disabled={configuringDisabled || busy} />
-          ) : route?.kind === 'route' && !block ? (
-            <button type="button" className="onboarding-method-connected" onClick={onConfigure}
-              disabled={configuringDisabled || busy}>
-              {connectionPending ? <RefreshCw size={16} className="motion-safe:animate-spin" /> : <SlidersHorizontal size={16} />}
-              {t('onboarding.setup.configureRoute')}
-            </button>
-          ) : null}
+            <p className="onboarding-assistant-note" data-tone={block ? 'error' : undefined}>{note}</p>
+          </div>
         </div>
-        {/* A failed pick belongs to the offer it was made from. */}
-        {unset && failure && <div className="onboarding-assistant-error" role="alert">
-          {t(unconfirmed ? 'onboarding.setup.modelPickFailed' : 'onboarding.setup.suppliersChanged')}
-          {unconfirmed && onRetryChoice && <Button variant="link" size="xs" disabled={busy} onClick={onRetryChoice}>{t('common.retry')}</Button>}
-        </div>}
-        {connectionError && <div className="onboarding-assistant-error" role="alert">
-          {connectionError}
-          {onRefreshConnection && <Button variant="link" size="xs" onClick={onRefreshConnection}>{t('common.retry')}</Button>}
-        </div>}
-        {routeError && <div className="onboarding-assistant-error" role="alert">
-          {routeError}
-          {onRetryRoute && <Button variant="link" size="xs" onClick={onRetryRoute}>{t('common.retry')}</Button>}
-        </div>}
+
+        {!unset && (routeModel || routeUnknown ? (
+          <div className="onboarding-builtin-route">
+            <RouteChoice
+              name={label}
+              route={route}
+              live={!block && !routeUnknown}
+              onOpen={onConfigure}
+              pending={!!connectionPending}
+              disabled={configuringDisabled || busy}
+            />
+          </div>
+        ) : route?.kind === 'route' && !block ? (
+          <div className="onboarding-builtin-route">
+            <button
+              type="button"
+              className="onboarding-method-connected"
+              onClick={onConfigure}
+              disabled={configuringDisabled || busy}
+            >
+              {connectionPending ? <RefreshCw size={15} className="motion-safe:animate-spin" /> : <SlidersHorizontal size={15} />}
+              <span>{t('onboarding.setup.configureRoute')}</span>
+            </button>
+          </div>
+        ) : null)}
       </div>
+
+      {unset && (
+        <div
+          className="onboarding-model-offer"
+          role="group"
+          aria-label={t('onboarding.setup.pickModelNamed', { name: label })}
+          aria-busy={offer?.kind === 'loading' || !!picking}
+        >
+          {offer?.kind === 'failed' ? (
+            <p className="onboarding-model-offer-empty">
+              {t('onboarding.setup.modelsUnreadable')}
+              {onRetryOffer && <Button variant="link" size="xs" onClick={onRetryOffer}>{t('common.retry')}</Button>}
+            </p>
+          ) : offer?.kind === 'ready' ? (
+            candidates.length === 0
+              ? <p className="onboarding-model-offer-empty">{t('onboarding.setup.noModelsToPick')}</p>
+              : candidates.map((candidate, index) => (
+                <button
+                  key={candidate.id}
+                  type="button"
+                  className="onboarding-model-offer-row"
+                  disabled={busy || configuringDisabled}
+                  onClick={() => onPick(candidate)}
+                >
+                  <span className="onboarding-model-offer-name">
+                    <span className="onboarding-model-offer-id">{candidate.display_name?.trim() || candidate.id}</span>
+                    {index === 0 && (
+                      <span className="onboarding-model-offer-recommended">{t('onboarding.setup.recommended')}</span>
+                    )}
+                  </span>
+                  {picking === candidate.id
+                    ? <RefreshCw size={14} className="motion-safe:animate-spin" aria-hidden="true" />
+                    : <span className="onboarding-model-offer-supplier">{candidate.suppliers[0].source_name}</span>}
+                </button>
+              ))
+          ) : (
+            Array.from({ length: INLINE_CANDIDATES }, (_, index) => (
+              <span key={index} className="onboarding-model-offer-row" aria-hidden="true">
+                <strong className="onboarding-model-choice-pending" />
+              </span>
+            ))
+          )}
+          <button
+            type="button"
+            className="onboarding-model-offer-row onboarding-model-offer-all"
+            disabled={busy || configuringDisabled}
+            onClick={onAllModels}
+          >
+            <span>{t('onboarding.setup.allModels')}</span>
+            <ChevronRight size={15} aria-hidden="true" />
+          </button>
+        </div>
+      )}
+
+      {unset && failure && (
+        <div className="onboarding-assistant-error" role="alert">
+          {t(unconfirmed ? 'onboarding.setup.modelPickFailed' : 'onboarding.setup.suppliersChanged')}
+          {unconfirmed && onRetryChoice && (
+            <Button variant="link" size="xs" disabled={busy} onClick={onRetryChoice}>{t('common.retry')}</Button>
+          )}
+        </div>
+      )}
+      {connectionError && (
+        <div className="onboarding-assistant-error" role="alert">
+          {connectionError}
+          {onRefreshConnection && (
+            <Button variant="link" size="xs" onClick={onRefreshConnection}>{t('common.retry')}</Button>
+          )}
+        </div>
+      )}
+      {routeError && (
+        <div className="onboarding-assistant-error" role="alert">
+          {routeError}
+          {onRetryRoute && (
+            <Button variant="link" size="xs" onClick={onRetryRoute}>{t('common.retry')}</Button>
+          )}
+        </div>
+      )}
     </Card>
   );
 }

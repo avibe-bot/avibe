@@ -19,7 +19,7 @@ import { awayOnClaim, returnRefusal } from './claimFlow';
 import { DevicesPageView } from './DevicesPageView';
 import { deviceName } from './format';
 import { AVIBE_DOWNLOAD_URL, CONNECTION_PATH, CONNECTION_REBIND_HASH, DEVICES_ACTIVITY_PATH, DEVICES_PATH, NAME_WITH_ORIGINAL_ACCOUNT, instanceUrl } from './paths';
-import { functionOffNeedsConfirm, signOutNeedsConfirm, turnOffNeedsConfirm } from './rules';
+import { functionOffNeedsConfirm, turnOffNeedsConfirm } from './rules';
 import type {
   AddKind, ClaimProblem, Device, DeviceActivity, DevicesConfirm, FunctionKind, Reach,
 } from './types';
@@ -405,7 +405,6 @@ export function DevicesPage() {
   const confirmed = () => {
     if (confirm === 'turn-off') return void switchRemoteAccess(false);
     if (confirm === 'this-computer-only') return void restrictToThisComputer(true);
-    if (confirm === 'remove' && opened) return void signOut(opened);
     if (confirm === 'health-off' && opened) {
       return void act(async () => { await api.revokeHealth(opened.id); });
     }
@@ -516,8 +515,7 @@ export function DevicesPage() {
         const device = devices.find((each) => each.id === id);
         if (!device) return;
         setDetail(id);
-        if (!device.pushOnly && signOutNeedsConfirm(device)) setConfirm('remove');
-        else void signOut(device);
+        void signOut(device);
       }}
       onSignOutOthers={() => setConfirm(snapshot.bulk === 'all_remote' ? 'remove-all-remote' : 'remove-others')}
       onDisconnectHealth={(id) => setConfirm({ unlinkedHealth: id })}

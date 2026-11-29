@@ -51,34 +51,6 @@ def reset_intent_path():
     return paths.get_remote_binding_reset_path()
 
 
-def retire_reset_intent():
-    """Remove the active marker atomically; keep the last sealed operation as a generation."""
-    path = reset_intent_path()
-    os.replace(path, path.with_name('remote-binding-reset.previous'))
-
-
-def reset_generation():
-    """An ongoing/unreadable reset permits no reuse; denial never restores its predecessor."""
-    import json
-    import stat
-    import uuid
-
-    if reset_in_progress():
-        return None
-    path = reset_intent_path().with_name('remote-binding-reset.previous')
-    try:
-        fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
-        with os.fdopen(fd, 'rb') as f:
-            info = os.fstat(f.fileno())
-            if not stat.S_ISREG(info.st_mode) or info.st_size > 16384:
-                return None
-            return uuid.UUID(json.loads(f.read(16385))['operation']).hex
-    except FileNotFoundError:
-        return 'initial'
-    except (ValueError, KeyError, OSError, TypeError, AttributeError, RecursionError):
-        return None
-
-
 def owns_reset_admission():
     """Only the current thread holding reset admission for this root may stop on its behalf."""
     root = os.path.realpath(paths.get_state_dir())

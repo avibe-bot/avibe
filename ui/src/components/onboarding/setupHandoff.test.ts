@@ -31,6 +31,29 @@ it('cancels cleanly and finishes only once after resize/visibility', () => {
   expect(finish).toHaveBeenCalledOnce(); expect(document.querySelector('.onboarding-handoff-layer')).toBeNull();
   stop();
 });
+it('matches flying cards by data-backend across screens with different lineups', () => {
+  vi.useFakeTimers();
+  vi.stubGlobal('matchMedia', vi.fn(() => ({ matches: false, addEventListener() {}, removeEventListener() {} })));
+  const cancel = vi.fn();
+  HTMLElement.prototype.animate = vi.fn(() => ({ cancel }) as unknown as Animation);
+  const source = document.createElement('div');
+  source.innerHTML = ['vibey', 'claude', 'antigravity'].map((b) =>
+    `<div class="onboarding-collaboration-card" data-backend="${b}"><span class="onboarding-card-logo">i</span><strong class="onboarding-card-name">${b}</strong></div>`).join('');
+  const target = document.createElement('div');
+  target.innerHTML = ['vibey', 'claude', 'opencode'].map((b) =>
+    `<div class="setup-destination" data-backend="${b}"><span class="setup-destination-logo">i</span><span class="setup-destination-name">${b}</span></div>`).join('');
+  document.body.append(source, target);
+  for (const child of [source, target, ...document.body.querySelectorAll<HTMLElement>('*')]) {
+    child.getBoundingClientRect = () => new DOMRect(20, 30, 100, 60);
+  }
+  const finish = vi.fn();
+  const stop = playSetupHandoff(document.body, captureSetupCards(source, 'intro'), target, 'providers', finish);
+  expect(target.querySelector('[data-backend="vibey"]')?.getAttribute('data-handoff-target')).toBe('true');
+  expect(target.querySelector('[data-backend="claude"]')?.getAttribute('data-handoff-target')).toBe('true');
+  expect(target.querySelector('[data-backend="opencode"]')?.getAttribute('data-handoff-target')).toBeNull();
+  stop();
+  expect(target.querySelector('[data-handoff-target]')).toBeNull();
+});
 it('bails out for explicit pause, hidden documents, and reduced motion', () => {
   vi.stubGlobal('matchMedia', vi.fn(() => ({ matches: true })));
   expect(setupHandoffAllowed()).toBe(false);

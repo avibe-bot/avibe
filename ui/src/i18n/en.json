@@ -817,6 +817,10 @@
         "title": "Chat voice input",
         "description": "Start dictation in the chat composer, then finish it with the same shortcut."
       },
+      "switchModel": {
+        "title": "Switch conversation model",
+        "description": "Open the model picker in a conversation to choose a model and reasoning effort."
+      },
       "showPageAnnotation": {
         "title": "Show Page annotation mode",
         "description": "Enter annotation mode on the Show Page in front."
@@ -5912,6 +5916,16 @@
     "missingSessionId": "Missing session id in the URL.",
     "transcriptEmpty": "Type a message below to start the conversation",
     "loadingOlder": "Loading earlier messages",
+    "find": {
+      "menuAction": "Find in chat",
+      "placeholder": "Find in chat",
+      "previous": "Previous match",
+      "next": "Next match",
+      "close": "Close find",
+      "noMatches": "No matches",
+      "count": "{{current}} / {{total}}",
+      "loadingOlder": "Loading earlier messages…"
+    },
     "noEarlierMessages": "No earlier messages",
     "olderLoadFailed": "Couldn't load earlier messages — tap to retry",
     "offline": {
@@ -6023,7 +6037,16 @@
       "newModelsAvailable_other": "{{count}} new models you can add",
       "noModels": "No models found",
       "searchModels": "Search models",
+      "clearFilter": "Clear model filter",
       "noModelMatch": "No matching models",
+      "switchShortcutHint": "Switch model ({{shortcut}})",
+      "switchShortcutHintWithModel": "{{model}} · Switch model ({{shortcut}})",
+      "keyboardHintWithEffort": "↑↓ Model · ←→ Effort · Enter Apply · Esc Cancel",
+      "keyboardHint": "↑↓ Model · Enter Apply · Esc Cancel",
+      "srSelection": "{{model}}, {{effort}}",
+      "srFilterCount_one": "Filter {{query}}, {{count}} model",
+      "srFilterCount_other": "Filter {{query}}, {{count}} models",
+      "srFilterWithSelection": "{{filter}}, {{selection}}",
       "effortOptions": {
         "none": "Off",
         "minimal": "Minimal",
@@ -7240,16 +7263,16 @@
     "welcome": {
       "getStarted": "Get started",
       "title": "Different capabilities. One team.",
-      "subtitle": "Vibey coordinates Claude Code, Codex, and OpenCode",
+      "subtitle": "Vibey coordinates your AI assistants to finish the work together.",
       "detecting": "Checking…",
       "detectionFailed": "Could not check your assistants. Try again."
     },
     "details": "View details",
     "story": {
       "label": "Assistants working together",
-      "description": "Vibey plans the work and hands its parts to other agents through the Harness: Claude Code builds it, Codex reviews it, OpenCode tests it, and Vibey summarizes the result",
-      "caption": "Plan · Build · Review · Test · Deliver",
-      "returnCaption": "Tests passed · back to Vibey",
+      "description": "Vibey plans the work and hands its parts to your AI assistants through the Harness: Claude Code builds it, Codex reviews it, Antigravity verifies it, and Vibey summarizes the result",
+      "caption": "Plan · Build · Review · Verify · Deliver",
+      "returnCaption": "Verified · back to Vibey",
       "summary": "Summarizing the delivery",
       "vibey": {
         "role": "Coordinator",
@@ -7257,25 +7280,30 @@
         "complete": "{{count}} tasks handed off"
       },
       "claude": {
-        "role": "Developer",
+        "role": "Build",
         "working": "Writing code",
-        "complete": "Implementation ready"
+        "complete": "Implementation ready",
+        "waiting": "Ready to build"
       },
       "codex": {
-        "role": "Reviewer",
+        "role": "Review",
         "working": "Reviewing the change",
-        "complete": "Review passed"
+        "complete": "Review passed",
+        "waiting": "Ready to review"
       },
       "opencode": {
         "role": "Tester",
         "working": "Running tests",
-        "complete": "All tests passed"
+        "complete": "All tests passed",
+        "waiting": "Ready to test"
       },
       "antigravity": {
-        "role": "Assistant",
-        "working": "Working on the task",
-        "complete": "Task complete"
-      }
+        "role": "Verify",
+        "waiting": "Ready to verify",
+        "working": "Running verification",
+        "complete": "Verification passed"
+      },
+      "overflowHint": "Enable anytime in the next step"
     },
     "access": {
       "label": "Work from anywhere",
@@ -7289,7 +7317,7 @@
     },
     "setup": {
       "title": "Choose your AI assistants",
-      "subtitle": "Enable an assistant, confirm its default model, and start working",
+      "subtitle": "Confirm your default model and enable any assistants you want",
       "install": "Install",
       "notInstalled": "Not installed",
       "installFailed": "Installation failed",
@@ -7304,20 +7332,17 @@
       "claudeGuide": "Sign in with Claude or enter an API key",
       "codexGuide": "Sign in with ChatGPT or use an OpenAI API key",
       "opencodeGuide": "Choose either way to connect",
-      "antigravityGuide": "Sign in with Google, enter a Gemini API key, or use Agent Platform",
+      "antigravityGuide": "Google sign-in, Gemini API key, or Agent Platform",
       "installFirstNamed": "Install {{name}} first",
       "subscriptionConnectedHint": "Subscription saved. Enter the workspace to use it.",
       "api_keyConnectedHint": "API Key saved. Enter the workspace to use it.",
-      "forNamed": "For {{name}}",
       "configureRoute": "Choose a model",
       "defaultModel": "Default model",
       "defaultModelNamed": "Default model for {{name}}, choose another",
       "noteEnabled": "Uses a Model Hub route",
       "notEnabled": "Not enabled",
       "installAndEnable": "Install and enable",
-      "installedNotEnabled": "Installed, not enabled",
       "moreAssistants": "More assistants",
-      "moreAssistantsNote": "Claude Code, Codex and OpenCode can work in Avibe too. Turn them on now or any time later.",
       "moreAssistantsShow": "Show more assistants",
       "moreAssistantsAttention": "Needs attention",
       "noteNotEnabled": "Enable to use your models",
@@ -7341,7 +7366,13 @@
       "modelsUnreadable": "Could not read the models.",
       "noModelsToPick": "No provider supplies a model yet.",
       "suppliersChanged": "This model's providers changed. Pick it again.",
-      "modelPickFailed": "Could not save the model. Try again."
+      "modelPickFailed": "Could not save the model. Try again.",
+      "otherAssistantsHeading": "Other assistants (change anytime in Settings)",
+      "moreAssistantsHide": "Hide more assistants",
+      "moreAssistantsExpand": "Show",
+      "moreAssistantsCollapse": "Hide",
+      "backupsShort_one": "· 1 backup",
+      "backupsShort_other": "· {{count}} backups"
     },
     "connection": {
       "method": "Connection method",
@@ -7448,7 +7479,7 @@
       "subtitle": "Add a subscription or API Key. Model Hub handles routing.",
       "stageLabel": "Providers connect to Model Hub, which routes to assistants",
       "gatewayName": "Model Hub",
-      "gatewayTagline": "Connect once, share with every assistant",
+      "gatewayTagline": "Connect once, share across assistants",
       "gatewayInstalling": "Installing Model Hub…",
       "gatewayStarting": "Starting Model Hub…",
       "gatewayNotReady": "Model Hub is not ready. Try again.",
@@ -8254,9 +8285,6 @@
       "computerSignInPlain": "Sign in with your Avibe account and choose this Avibe under Instances."
     },
     "confirm": {
-      "removeTitle": "Sign out {{name}}?",
-      "removeBody": "This device stops syncing Health; the data it already synced stays. After signing in again, authorize it on the device once more.",
-      "removeAction": "Sign out",
       "turnOffTitle": "Turn off remote access?",
       "turnOffFrom": "You are using it remotely from {{device}}.",
       "turnOffLocked_one": "Once off, this device and {{count}} other cannot open it; turn it back on at {{host}}.",
@@ -8274,15 +8302,11 @@
       "healthOffAction": "Turn off Health",
       "removeOthersTitle": "Sign out all other devices?",
       "removeOthersBody": "Every device but this one, {{count}} in all, is signed out of {{account}}.",
-      "removeOthersBodyHealth": "Every device but this one, {{count}} in all, is signed out of {{account}}. Health data synced from them stays.",
       "removeOthersAction": "Sign out all",
       "removeOthersBodyPlain_one": "Every device but this one, {{count}} in all, is signed out.",
       "removeOthersBodyPlain_other": "Every device but this one, {{count}} in all, is signed out.",
-      "removeOthersBodyHealthPlain_one": "Every device but this one, {{count}} in all, is signed out. Health data synced from them stays.",
-      "removeOthersBodyHealthPlain_other": "Every device but this one, {{count}} in all, is signed out. Health data synced from them stays.",
       "removeAllRemoteTitle": "Sign out all remote devices?",
       "removeAllRemoteBody": "Every device signed in from elsewhere is signed out, other people's included. Pages on this computer are not affected.",
-      "removeAllRemoteBodyHealth": "Every device signed in from elsewhere is signed out, other people's included. Health data they synced here stays. Pages on this computer are not affected.",
       "turnOffLockedAll": "Once off, no remote device can open it, this one included; turn it back on at the computer running Avibe.",
       "turnOffKeptMember": "The domain is kept."
     },

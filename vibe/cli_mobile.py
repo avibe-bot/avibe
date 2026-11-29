@@ -162,11 +162,14 @@ def execute(args) -> dict:
     if args.mobile_group == 'health' and (command == 'status' or (command == 'read' and not args.refresh)):
         from storage.mobile_read_proof import local_result
 
-        def snapshot(store, conn):
+        def snapshot(store, proof):
             if command == 'status':
-                return {'read_allowed': True, **store.status(conn=conn)}
-            names, start, end, max_age = _read_window(args, store.calendar_today(conn=conn))
-            return store.read(names, start, end, caller=caller, session_id=session_id, max_age=max_age, conn=conn)
+                return {'read_allowed': True, **store.status(proof=proof)}
+            names = metrics(args.metric.split(','))
+            if args.wait is not None:
+                raise MobileError('invalid_period')
+            return store.read(names, None, None, caller=caller, session_id=session_id, max_age=_max_age(args.max_age),
+                              proof=proof, window=lambda today: _window(args, today=today))
 
         result = local_result(snapshot)
         if result is not None:

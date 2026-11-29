@@ -92,8 +92,38 @@ describe('SettingsShortcutsPage', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Restore defaults' }));
     expect(readActionShortcuts()).toMatchObject({
       voiceInput: { code: 'KeyZ', altKey: true },
+      switchModel: { code: 'Slash', ctrlKey: true, metaKey: false },
       showPageAnnotation: { code: 'KeyX', altKey: true },
     });
+  });
+
+  it('customizes switchModel, enforces conflicts and reservations, and resets to default', () => {
+    renderPage();
+    const switchModel = screen.getByRole('button', { name: 'Change Switch conversation model shortcut' });
+    expect(switchModel.textContent).toContain('Ctrl+/');
+
+    fireEvent.click(switchModel);
+    // Rejects composer-owned non-Shift Enter and collisions with other action shortcuts.
+    fireEvent.keyDown(switchModel, { code: 'Enter', key: 'Enter', ctrlKey: true });
+    expect(screen.getByRole('alert').textContent).toBe('This shortcut is already used by Avibe.');
+
+    fireEvent.keyDown(switchModel, { code: 'KeyZ', key: 'z', altKey: true });
+    expect(screen.getByRole('alert').textContent).toBe('Already used by Chat voice input.');
+
+    // Accepts a non-conflicting modified chord.
+    fireEvent.keyDown(switchModel, { code: 'KeyM', key: 'm', altKey: true });
+    expect(readActionShortcuts().switchModel).toMatchObject({ code: 'KeyM', altKey: true, ctrlKey: false, metaKey: false });
+    expect(switchModel.textContent).toContain('Alt+M');
+
+    // Another action cannot collide with the customized switchModel chord.
+    const voice = screen.getByRole('button', { name: 'Change Chat voice input shortcut' });
+    fireEvent.click(voice);
+    fireEvent.keyDown(voice, { code: 'KeyM', key: 'm', altKey: true });
+    expect(screen.getByRole('alert').textContent).toBe('Already used by Switch conversation model.');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Restore defaults' }));
+    expect(readActionShortcuts().switchModel).toMatchObject({ code: 'Slash', ctrlKey: true, metaKey: false });
+    expect(switchModel.textContent).toContain('Ctrl+/');
   });
 
   it('uses Apple modifier names on macOS', () => {
@@ -102,6 +132,8 @@ describe('SettingsShortcutsPage', () => {
 
     expect(screen.getByRole('button', { name: 'Change Chat voice input shortcut' }).textContent)
       .toContain('Option+Z');
+    expect(screen.getByRole('button', { name: 'Change Switch conversation model shortcut' }).textContent)
+      .toContain('Command+/');
     expect(screen.getByRole('button', { name: 'Change Show Page annotation mode shortcut' }).textContent)
       .toContain('Option+X');
   });
@@ -215,6 +247,9 @@ describe('SettingsShortcutsPage', () => {
 
     fireEvent.keyDown(voice, { code: 'KeyZ', key: 'z', altKey: true });
     expect(screen.getByRole('alert').textContent).toBe('Already used by Chat voice input.');
+
+    fireEvent.keyDown(voice, { code: 'Slash', key: '/', ctrlKey: true });
+    expect(screen.getByRole('alert').textContent).toBe('Already used by Switch conversation model.');
   });
 
   it('keeps the old shortcut visible when native registration refuses a candidate', async () => {
