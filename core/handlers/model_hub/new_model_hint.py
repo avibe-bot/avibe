@@ -19,26 +19,31 @@ def since_first_listing(listings: dict[str, set[str]]) -> set[str]:
     if not listings:
         return set()
 
-    def valid(raw: object) -> bool:
-        return isinstance(raw, dict) and all(
-            isinstance(raw.get(k), list) and all(isinstance(item, str) for item in raw[k])
-            for k in ("sources", "ids")
-        )
+    listed = set().union(*listings.values())
 
-    def seed(raw: object) -> dict:
-        sources = set(raw["sources"]) if valid(raw) else set()
-        old_ids = set(raw["ids"]) if valid(raw) else set()
-        # A second supplier of a pending hint doesn't make that model old; nor
-        # does an original model become new when another Source starts listing it.
-        existing = set().union(*(ids for src, ids in listings.items() if src in sources))
-        added = set().union(*(ids for src, ids in listings.items() if src not in sources))
-        return {"sources": sorted(sources.union(listings)), "ids": sorted(old_ids | (added - existing))}
+    def valid(raw: object) -> bool:
+        return (isinstance(raw, dict) and isinstance(raw.get("sources"), list)
+                and all(isinstance(src, str) for src in raw["sources"])
+                and isinstance(raw.get("new_by_id"), dict)
+                and all(isinstance(new, bool) for new in raw["new_by_id"].values()))
+
+    def extend(raw: object) -> dict:
+        baseline = raw if valid(raw) else {"sources": [], "new_by_id": {}}
+        sources = set(baseline["sources"])
+        known = dict(baseline["new_by_id"])
+        established = set().union(*(ids for src, ids in listings.items() if src in sources))
+        # Classify a model only once. Its supplier may change while its hint
+        # is pending; attaching that supplier must not restart or end the hint.
+        for mid in listed.difference(known):
+            known[mid] = mid in established
+        return {"sources": sorted(sources.union(listings)), "new_by_id": known}
 
     try:
         baseline = get_state_meta(_BASELINE_KEY)
-        if not valid(baseline) or not listings.keys() <= set(baseline["sources"]):
-            baseline = update_state_meta(_BASELINE_KEY, seed)
-        return set().union(*listings.values()).difference(baseline["ids"])
+        if (not valid(baseline) or not listings.keys() <= set(baseline["sources"])
+                or not listed.issubset(baseline["new_by_id"])):
+            baseline = update_state_meta(_BASELINE_KEY, extend)
+        return {mid for mid in listed if baseline["new_by_id"][mid]}
     except Exception as exc:  # The ordinary Add dialog still works without hint state.
         logger.warning("Vibey model hint baseline unavailable: %s", type(exc).__name__)
         return set()

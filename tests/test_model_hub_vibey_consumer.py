@@ -1995,4 +1995,9 @@ def test_vibey_hint_only_names_newly_listed_first_party_chat_models(tmp_path):
     # second Source for the new model did not silence it.
     source.models.append(ModelHubModelConfig(id="gpt-other-source", provenance="discovered"))
     assert service.agent_model_candidates("vibey")["new_model_ids"] == ["gpt-new"]
+    # Replacing *both* suppliers before a view doesn't withdraw the pending hint.
+    replacement = _seed_source("src_hintmodels3", 3, "gpt-new", "gpt-other-source")
+    config.sources.append(replacement)
+    agent.sources.order = [replacement.id]
+    assert service.agent_model_candidates("vibey")["new_model_ids"] == ["gpt-new"]
     assert "new_model_ids" not in service.agent_model_candidates("codex")
