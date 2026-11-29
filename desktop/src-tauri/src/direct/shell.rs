@@ -875,7 +875,7 @@ pub(crate) fn remote_instance_permission(kind: PermissionKind) -> PermissionResp
 }
 
 /// The browser arguments `wry` gives every WebView2 by default
-/// (`wry` 0.57.0, `src/webview2/mod.rs`): no "mini menu" and no SmartScreen,
+/// (`wry` 0.57.4, `src/webview2/mod.rs`): no "mini menu" and no SmartScreen,
 /// and media that may start without a gesture (its `autoplay`, which is on
 /// and which Tauri leaves on). Giving a window any argument of ours replaces
 /// all of them, so a routed window is given them back; a routed and an

@@ -687,7 +687,7 @@ fn a_view_between_two_documents_keeps_its_session_for_a_while() {
 }
 
 /// A routed window gets back every argument `wry` gives an unrouted one, so
-/// the two differ in the route alone. The constant is `wry` 0.57.0's own
+/// the two differ in the route alone. The constant is `wry` 0.57.4's own
 /// composition (`src/webview2/mod.rs`: its `--disable-features` line, and
 /// `--autoplay-policy=no-user-gesture-required` because its `autoplay` is on
 /// by default and Tauri leaves it on). A change of the `wry` version fails
@@ -712,7 +712,7 @@ fn a_routed_window_keeps_the_arguments_wry_gives_every_window() {
     );
     assert_eq!(
         lines.next().map(str::trim),
-        Some(r#"version = "0.57.0""#),
+        Some(r#"version = "0.57.4""#),
         "wry changed: read its default browser arguments again (src/webview2/mod.rs) and update WRY_DEFAULT_ARGUMENTS"
     );
 }
