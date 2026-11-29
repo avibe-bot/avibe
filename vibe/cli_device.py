@@ -11,6 +11,7 @@ texts that only it knows. Adding one adds an entry; nothing else here changes.
 from __future__ import annotations
 
 import argparse
+import sys
 from dataclasses import dataclass, field
 from textwrap import dedent, fill
 from typing import Callable
@@ -62,8 +63,11 @@ class Capability:
     #: ``"<action>:<state>"`` key applies to one action only, and ``"<state>+notified"``
     #: when the device was sent a notification.
     request_next: dict[str, str] = field(default_factory=dict)
-    #: ``next`` for errors only this capability raises, over ``ERROR_NEXT``.
+    #: ``next`` for errors only this capability raises, over ``ERROR_NEXT``; an
+    #: ``"<code>:<reason>"`` key applies to one reason only.
     error_next: dict[str, str] = field(default_factory=dict)
+    #: ``run(service, ctx, args) -> (kind, body)``: one verb against the service.
+    run: Callable | None = None
 
 
 # --- alarm and reminder -----------------------------------------------------------
@@ -144,7 +148,28 @@ _TIMED_REQUEST_NEXT = {
     "cancel:waiting_for_device": (
         "It stays set until {device} receives the cancel. This Session is called back when it ends."
     ),
+    "cancel:expired": (
+        "This cancel did not reach {device} in time, so nothing was removed and the item keeps its state. "
+        "Run the same cancel again if the user still wants it gone."
+    ),
 }
+
+
+def _run_timed(noun: str):
+    def run(service, ctx, args):
+        if args.device_verb == "create":
+            fields = {"title": args.title, "at": args.at}
+            if args.time_zone:
+                fields["time_zone"] = args.time_zone
+            return "device_request", service.create_request(
+                ctx, f"{noun}.create", fields, device=args.device, wait=args.wait
+            )
+        if args.device_verb == "list":
+            return "device_items", service.list_items(ctx, noun, device=args.device)
+        return "device_request", service.cancel_item(ctx, noun, args.request_id, wait=args.wait)
+
+    return run
+
 
 def _untracked(noun: str, app: str) -> str:
     return (
@@ -179,6 +204,7 @@ ALARM = Capability(
     ),
     request_next=_TIMED_REQUEST_NEXT,
     error_next={"item_not_found": _untracked("alarm", "Clock")},
+    run=_run_timed("alarm"),
 )
 
 REMINDER = Capability(
@@ -208,6 +234,7 @@ REMINDER = Capability(
     ),
     request_next=_TIMED_REQUEST_NEXT,
     error_next={"item_not_found": _untracked("reminder", "Reminders")},
+    run=_run_timed("reminder"),
 )
 
 
@@ -310,6 +337,69 @@ def _health_verbs(verbs) -> None:
     )
 
 
+class InputError(Exception):
+    """An argument the parser accepted but the command cannot use; carries a ``next`` code."""
+
+    def __init__(self, code: str):
+        super().__init__(code)
+        self.code = code
+        self.details: dict = {}
+
+
+def health_window(args) -> dict:
+    """``{"period": ...}`` or ``{"start": ..., "end": ...}``; the service resolves periods on the iPhone's calendar."""
+
+    from datetime import date
+
+    if args.from_day is None and args.to_day is None:
+        return {"period": args.period or "today"}
+    try:
+        start, end = date.fromisoformat(args.from_day or ""), date.fromisoformat(args.to_day or "")
+    except ValueError:
+        raise InputError("invalid_window") from None
+    if start > end:
+        raise InputError("invalid_window")
+    return {"start": start.isoformat(), "end": end.isoformat()}
+
+
+def health_metrics(value: str) -> list[str]:
+    names = [name.strip() for name in value.split(",") if name.strip()]
+    if not names or any(name not in HEALTH_METRICS for name in names):
+        raise InputError("invalid_metric")
+    return list(dict.fromkeys(names))
+
+
+def max_age_seconds(value: str | None) -> float | None:
+    import re
+
+    if value is None:
+        return None
+    match = re.fullmatch(r"(\d+(?:\.\d+)?)([smhd])", value.strip())
+    if not match:
+        raise InputError("invalid_max_age")
+    return float(match[1]) * {"s": 1, "m": 60, "h": 3600, "d": 86400}[match[2]]
+
+
+def _run_health(service, ctx, args):
+    verb = args.device_verb
+    if verb == "status":
+        return "health", service.health_status(ctx)
+    if verb == "connect":
+        return "device_request", service.create_request(ctx, "health.connect", {}, device=args.device, wait=args.wait)
+    if verb == "disconnect":
+        return "health", service.erase_health(ctx) if args.erase else service.disconnect_health(ctx, device=args.device)
+    names = health_metrics(args.metric)
+    window = health_window(args)
+    max_age = max_age_seconds(args.max_age)
+    refresh = None
+    if args.refresh:
+        refresh = service.create_request(ctx, "health.refresh", {"metrics": names}, wait=args.wait)["request"]
+    body = service.health_read(ctx, names, **window, by=args.by, max_age=max_age)
+    if refresh is not None and refresh.get("state") != "done":
+        body = {**body, "refresh": refresh}
+    return "health", body
+
+
 HEALTH = Capability(
     name="health",
     summary="Health data synced from the iPhone",
@@ -349,19 +439,21 @@ HEALTH = Capability(
         "confirmation_required": (
             "Some metrics are not connected yet. Run `vibe device health connect`; the others keep syncing."
         ),
-        "owner_unverified": (
-            "Avibe cannot verify the instance owner right now. Stored data is kept; try again later."
-        ),
-        "reconnect_required": (
+        "instance_eligibility_unavailable:legacy_owner_unproven": (
             "Health has to be reconnected, which deletes the Health data on this instance. Ask the user first; "
             "if they agree, run `vibe device health disconnect --erase`, then `vibe device health connect`."
         ),
+        "invalid_window": "Use --period, or --from and --to as 2026-11-01 with --from not after --to.",
+        "invalid_metric": "Use metrics from: " + ", ".join(HEALTH_METRICS) + ".",
+        "invalid_max_age": "Use --max-age like 30m, 6h or 2d.",
     },
+    run=_run_health,
 )
 
 
 #: Every capability, in the order ``vibe device --help`` lists them.
 CAPABILITIES: tuple[Capability, ...] = (ALARM, REMINDER, HEALTH)
+_BY_NAME = {capability.name: capability for capability in CAPABILITIES}
 
 
 # --- shared next texts ------------------------------------------------------------
@@ -395,24 +487,54 @@ REASON_NEXT = {
     "permission_denied": "iOS does not allow Avibe this on {device}. The user can allow it in iOS Settings > Avibe.",
 }
 
+_UNAVAILABLE = "Avibe could not do this just now, so nothing was sent. Try once more; if it fails again, tell the user."
+
 ERROR_NEXT = {
     **LINK_NEXT,
     "device_required": "Several devices can do this: {candidates}. Ask the user which one, then add --device ID.",
     "device_unavailable": (
-        "That device cannot do this. Run `vibe device list` and tell the user what it shows; do not pick "
-        "another device yourself."
+        "No device of the user can do this now (none linked, switched off in Settings > Devices, or not this "
+        "kind). Run `vibe device list` and tell the user what it shows; do not pick another device yourself."
     ),
-    "no_device": (
-        "No device of the user can do this. To add an iPhone, the user installs the Avibe App and signs in "
-        "to this instance."
+    "request_not_found": (
+        "Avibe has no request {request_id}. Check the id against the output that gave it; a list command such "
+        "as `vibe device alarm list` shows what is set."
     ),
-    "capability_off": "It is switched off for {device} in Settings > Devices. Tell the user; only they can turn it on.",
-    "device_not_found": "No device {device_id}. Run `vibe device list`.",
-    "request_not_found": "No request {request_id}. Run `vibe device {capability} list`.",
+    "item_not_found": "Avibe has no record of that item. Its list command shows what Avibe set.",
+    "request_terminal": "That request has already ended. Run `vibe device request show {request_id}`.",
+    "removal_in_flight": "A cancel for it is already on its way. Follow that request; do not send another.",
     "invalid_time": "Use a time like 2026-12-01T07:00 (device time) or 2026-12-01T07:00+08:00.",
-    "time_in_past": "{at} ({time_zone}) has passed. Check the date with the user.",
+    "ambiguous_or_nonexistent_time": (
+        "That clock time does not exist or happens twice on that day (a daylight-saving change). "
+        "Ask the user which one, then pass --at with an offset, such as 2026-03-29T02:30+01:00."
+    ),
+    "time_zone_offset_mismatch": "The offset in --at does not match --time-zone. Pass only one of them.",
+    "fire_time_in_past": "That time has passed. Check the date with the user.",
+    "session_not_found": "Run this from the conversation that asked for it; this Session cannot use it.",
+    "instance_access_forbidden": "Only the owner's own Agents can use the owner's devices. Tell the user.",
+    "instance_eligibility_unavailable": (
+        "Avibe cannot verify the instance owner right now, so nothing was sent; stored data is kept. "
+        "Try again in a minute."
+    ),
+    "registry_unavailable": _UNAVAILABLE,
+    "private_storage_unavailable": _UNAVAILABLE,
     "service_unavailable": "Avibe is not running, so nothing was sent. Tell the user.",
+    "invalid_wait": f"Use --wait between 0 and {MAX_WAIT:g} seconds.",
 }
+
+#: Guidance attached to a device in ``vibe device list`` for each capability state.
+CAPABILITY_STATE_NEXT = {
+    "needs_permission": (
+        "iOS has refused {capability} for Avibe; the user allows it in iOS Settings > Avibe. A request still "
+        "goes out."
+    ),
+    "not_connected": "{capability}: run `vibe device {capability} connect` if the user wants it.",
+    "off": "{capability} is switched off in Settings > Devices; only the user can turn it on.",
+}
+
+NO_PHONE_NEXT = (
+    "No iPhone is linked. To add one, the user installs the Avibe App, signs in, and opens this instance in it."
+)
 
 
 def next_for_request(capability: Capability | None, request: dict) -> str | None:
@@ -436,8 +558,14 @@ def next_for_request(capability: Capability | None, request: dict) -> str | None
 
 def next_for_error(capability: Capability | None, code: str, fields: dict) -> str:
     own = capability.error_next if capability else {}
-    template = own.get(code) or ERROR_NEXT.get(code) or "Run `vibe device list`."
-    return template.format_map(_Fields(fields))
+    reason = fields.get("reason")
+    template = (
+        (reason and own.get(f"{code}:{reason}"))
+        or own.get(code)
+        or ERROR_NEXT.get(code)
+        or "It did not go through ({code}). Tell the user; do not try another device, capability or a Task."
+    )
+    return template.format_map(_Fields({"code": code, **fields}))
 
 
 def refuse_combination(args) -> dict | None:
@@ -446,6 +574,9 @@ def refuse_combination(args) -> dict | None:
     if getattr(args, "device_command", None) == "health" and getattr(args, "device_verb", None) == "disconnect":
         if args.erase and args.device:
             return error_payload("erase_is_all_devices", next_for_error(HEALTH, "erase_is_all_devices", {}))
+    wait = getattr(args, "wait", None)
+    if wait is not None and not (0 <= wait <= MAX_WAIT):  # also refuses nan
+        return error_payload("invalid_wait", next_for_error(None, "invalid_wait", {}))
     return None
 
 
@@ -468,9 +599,13 @@ class _Fields(dict):
     def __missing__(self, key):
         if key == "device":
             return "the device"
-        if key == "candidates":
-            return "see `vibe device list`"
         return key
+
+    def __getitem__(self, key):
+        value = super().__getitem__(key) if key in self else self.__missing__(key)
+        if key == "candidates" and isinstance(value, list):
+            return ", ".join(f"{item.get('id')} ({item.get('name')})" for item in value) or "see `vibe device list`"
+        return value
 
 
 # --- parser -----------------------------------------------------------------------
@@ -555,6 +690,128 @@ def add_device_parser(subparsers) -> None:
             help="Withdraw it before it ends; a set alarm or reminder is removed with its own cancel",
         )
     )
+
+
+# --- running a command ------------------------------------------------------------
+
+
+def _service():
+    from core.handlers import devices
+
+    return devices
+
+
+def cmd_device(args) -> int:
+    from vibe.cli import _json_text
+
+    payload = execute(args)
+    stream = sys.stdout if payload["ok"] else sys.stderr
+    print(_json_text(payload, stream=stream), file=stream)
+    return 0 if payload["ok"] else 1
+
+
+def execute(args) -> dict:
+    """One ``vibe device`` command as its output envelope, ``next`` included."""
+
+    refused = refuse_combination(args)
+    if refused is not None:
+        return refused
+    capability = _BY_NAME.get(args.device_command)
+    try:
+        service = _service()
+        ctx = service.invocation()
+        if args.device_command == "list":
+            return success_payload("device_list", present_devices(service.list_devices(ctx)))
+        if args.device_command == "request":
+            call = {"show": service.show_request, "cancel": service.cancel_request}.get(args.device_verb)
+            body = call(ctx, args.request_id) if call else service.wait_request(ctx, args.request_id, args.wait)
+            kind = "device_request"
+        else:
+            kind, body = capability.run(service, ctx, args)
+    except Exception as error:  # noqa: BLE001 - only coded refusals become output
+        code = getattr(error, "code", None)
+        if not isinstance(code, str):
+            raise
+        details = dict(getattr(error, "details", None) or {})
+        details.setdefault("request_id", getattr(args, "request_id", None))
+        return error_payload(
+            code,
+            next_for_error(capability, code, details),
+            reason=details.get("reason"),
+            candidates=details.get("candidates"),
+        )
+    return success_payload(kind, present(kind, body))
+
+
+def present(kind: str, body: dict) -> dict:
+    if kind == "device_request":
+        return {
+            key: present_request(value) if key in {"request", "cleanup_request"} else value
+            for key, value in body.items()
+        }
+    if kind == "device_items":
+        return {**body, "items": [_with_local_time(item) for item in body.get("items", [])]}
+    if kind == "health":
+        return present_health(body)
+    return body
+
+
+def present_request(request: dict) -> dict:
+    capability = _BY_NAME.get(str(request.get("capability", "")))
+    shown = _with_local_time(request)
+    text = next_for_request(capability, shown)
+    return {**shown, "next": text} if text else shown
+
+
+def _with_local_time(item: dict) -> dict:
+    """Add ``at``: the UTC ``fire_at`` as clock time in the item's own zone, which is what the user reads."""
+
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    try:
+        instant = datetime.fromisoformat(str(item["fire_at"]).replace("Z", "+00:00"))
+        local = instant.astimezone(ZoneInfo(item["time_zone"]))
+    except (KeyError, TypeError, ValueError, LookupError):
+        return item
+    return {**item, "at": local.isoformat(timespec="minutes")}
+
+
+def present_health(body: dict) -> dict:
+    shown = dict(body)
+    if "refresh" in shown:
+        shown["refresh"] = present_request(shown["refresh"])
+    texts = []
+    if shown.get("connected") is False:
+        texts.append(HEALTH.error_next["not_connected"])
+    metrics = shown.get("metrics") if isinstance(shown.get("metrics"), dict) else {}
+    if any(isinstance(value, dict) and value.get("confirmation_required") for value in metrics.values()):
+        texts.append(HEALTH.error_next["confirmation_required"])
+    if texts:
+        shown["next"] = " ".join(texts)
+    return shown
+
+
+def present_devices(body: dict) -> dict:
+    devices = []
+    for device in body.get("devices", []):
+        fields = {"device": device.get("name") or "the device"}
+        texts = []
+        if device.get("linked") is False:
+            texts.append(LINK_NEXT.get(device.get("reason") or "", LINK_NEXT["device_not_linked"]).format_map(
+                _Fields(fields)
+            ))
+        if device.get("update_required"):
+            texts.append(REASON_NEXT["update_required"].format_map(_Fields(fields)))
+        for name, state in (device.get("capabilities") or {}).items():
+            template = CAPABILITY_STATE_NEXT.get(state)
+            if template:
+                texts.append(template.format_map(_Fields({**fields, "capability": name})))
+        devices.append({**device, "next": " ".join(texts)} if texts else device)
+    shown = {**body, "devices": devices}
+    if not any(device.get("kind") == "iphone" for device in devices):
+        shown["next"] = NO_PHONE_NEXT
+    return shown
 
 
 def leaf_paths(parser_class) -> list[tuple[str, ...]]:

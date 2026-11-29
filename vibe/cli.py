@@ -22177,13 +22177,13 @@ def main():
         except Exception:
             status = 1  # even missing handles or an authority-resolution error has no diagnostic body
         sys.exit(status)
-    cache_running_vibe_path()
     from vibe.cli_device import removed_command_error
 
     removed = removed_command_error(argv)
     if removed is not None:
         print(json.dumps(removed), file=sys.stderr)
         sys.exit(2)
+    cache_running_vibe_path()
     if not (argv and argv[0] in (*_INTERNAL_ACTIVATION_COMMANDS, "mcp", "mcp-add", "mcp-discover")):
         parser = build_parser()
         args = parser.parse_args()
@@ -22257,6 +22257,10 @@ def _dispatch_parsed_command(parser: argparse.ArgumentParser, args) -> None:
         sys.exit(cmd_status())
     if args.command == "skill":
         sys.exit(cmd_skill(args))
+    if args.command == "device":
+        from vibe.cli_device import cmd_device
+
+        sys.exit(cmd_device(args))
     if args.command == "computer":
         try:
             sys.exit(cmd_computer(args))
