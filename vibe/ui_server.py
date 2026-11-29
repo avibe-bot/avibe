@@ -5919,6 +5919,13 @@ def model_hub_agent_model_candidates_get(backend):
 
     try:
         candidates = _model_hub_service().agent_model_candidates(backend)
+        if backend == "vibey" and candidates.get("new_model_ids"):
+            from core.handlers.model_hub.new_model_hint import visible_hint_ids
+
+            account = _vibey_hint_account()
+            candidates = {**candidates, "new_model_ids": (
+                visible_hint_ids(account, candidates["new_model_ids"]) if account else []
+            )}
         return _model_hub_success(candidates=candidates)
     except ModelHubError as exc:
         return _model_hub_error(exc)
@@ -8125,6 +8132,16 @@ def notification_preferences_route():
     return jsonify({"ok": True, "preferences": public})
 
 
+def _vibey_hint_account() -> str | None:
+    """Share the install owner's hint across loopback and paired devices; other members have their own."""
+    context = _request_authorization_context()
+    if context is None or not context.can_manage_instance:
+        return None
+    if not context.is_remote or (context.is_instance_owner and context.instance_access_source == "owner"):
+        return "local"
+    return f"remote:{context.subject}" if context.subject else None
+
+
 @app.route("/api/home/preferences", methods=["GET", "PUT"])
 def home_preferences_route():
     """The account's home preferences: Getting started put off or not needed, and the tips."""
@@ -8141,6 +8158,21 @@ def home_preferences_route():
     payload = request.json
     if not isinstance(payload, dict):
         return jsonify({"ok": False, "error": "invalid_payload"}), 400
+    hint_fields = {"vibey_hint_viewed", "vibey_hint_dismissed"}
+    if hint_fields.intersection(payload):
+        from core.handlers.model_hub.new_model_hint import record_hint_view
+
+        account = _vibey_hint_account()
+        if account is None:
+            return jsonify({"ok": False, "error": "instance_access_forbidden"}), 403
+        if len(payload) != 1:
+            return jsonify({"ok": False, "error": "invalid_preferences"}), 400
+        field = next(iter(payload))
+        try:
+            record_hint_view(account, payload[field], dismiss=field == "vibey_hint_dismissed")
+        except ValueError:
+            return jsonify({"ok": False, "error": "invalid_preferences"}), 400
+        return jsonify({"ok": True, "preferences": public_home_preferences(get_home_preferences(user_key))})
     fields = ("setup_later_on", "setup_not_needed", "tip_hidden_on", "tips_enabled")
     updates = {field: payload[field] for field in fields if field in payload}
     if not updates:

@@ -417,6 +417,14 @@ def _described_as_fit_for_agent_turns(match: Mapping[str, Any]) -> bool:
     )
 
 
+def _first_party_agent_model(match: Mapping[str, Any]) -> bool:
+    return (
+        match.get("match_kind") == "exact"
+        and match.get("first_party") is True
+        and _described_as_fit_for_agent_turns(match)
+    )
+
+
 def _described_as_unfit_for_agent_turns(match: Mapping[str, Any]) -> bool:
     """models.dev says the model takes no tool calls, or takes or answers in something other than text."""
 
@@ -6775,6 +6783,7 @@ class ModelHubService:
             )
 
         provider_ids: list[str] = []
+        hint_listings: dict[str, set[str]] = {}
         # A source inventory (a native subscription lists the full fixed menu)
         # never re-offers a withdrawn built-in, whether or not a row persists;
         # a still-visible pinned row is already in the menu.
@@ -6785,6 +6794,8 @@ class ModelHubService:
             if source is None or not self._eligible_for_agent(source, backend):
                 continue
             for model in source.models:
+                if backend == "vibey" and model.provenance == "discovered" and not model.retired:
+                    hint_listings.setdefault(source_id, set()).add(model.id)
                 if model.retired:
                     continue
                 candidate_id = model.id
@@ -6862,7 +6873,16 @@ class ModelHubService:
                     **protocol_payload(model["id"]),
                 }
             )
-        return {"builtin": builtin, "providers": providers, "in_list": in_list}
+        result = {"builtin": builtin, "providers": providers, "in_list": in_list}
+        if backend == "vibey":
+            from .new_model_hint import since_first_listing
+
+            new_ids = since_first_listing(hint_listings).difference(agent.removed_model_ids)
+            result["new_model_ids"] = [
+                row["id"] for row in providers
+                if row["id"] in new_ids and row["suppliers"] and _first_party_agent_model(described.get(row["id"], {}))
+            ]
+        return result
 
     def list_agents(self) -> list[dict]:
         config = self.store.load()
