@@ -125,9 +125,6 @@ pub struct ConnectionRecord {
     pub schema_version: u8,
     pub profile_id: String,
     pub account_id: Option<String>,
-    /// What a launch opens: this computer, or the instance that was last
-    /// open and has not been left since. An instance stays here through a
-    /// launch that could not open it (`coordinator.rs`, `remembered`).
     pub last_committed: ClientTarget,
 }
 #[derive(Clone)]
