@@ -213,14 +213,40 @@ def test_later_receipt_wins_a_day_only_ended_phones_hold(store, clock):
     store.cancel_request(request["id"])
     clock[0] += timedelta(seconds=1)
     second, request = pair_device(store, installation="phone-b", legacy_initial=True)
-    store.upload(device_for(store, second), upload_payload(day="2026-11-16", names=("steps",), empty=True))
+    store.upload(device_for(store, second), upload_payload(day="2026-11-16"))
     store.cancel_request(request["id"])
     store.revoke(device_id=first["device_id"])
     store.revoke(device_id=second["device_id"])
     clock[0] += timedelta(seconds=1)
     pair_device(store, installation="phone-c", legacy_initial=True)
     item = store.read(["steps"], "2026-11-16", "2026-11-16", caller="codex")["metrics"]["steps"]["items"][0]
-    assert item["availability"] == "empty"
+    with store.transaction() as conn:
+        later = conn.execute("SELECT received_at FROM health_days WHERE device_id=? AND metric='steps'",
+                             (second["device_id"],)).fetchone()[0]
+    assert item["received_at"] == later
+
+
+def test_an_empty_day_never_blanks_a_day_with_data(store, clock):
+    """A withdrawn iOS read permission reads as empty; whole-day replacement still applies otherwise."""
+    paired, request = pair_device(store, installation="phone-a")
+    device = device_for(store, paired)
+    store.upload(device, upload_payload(day="2026-11-16"))
+    store.upload(device, upload_payload(seq=2, day="2026-11-16", empty=True))
+    items = store.read(["steps", "sleep"], "2026-11-16", "2026-11-16", caller="codex")["metrics"]
+    assert items["steps"]["items"][0]["value"] == {"count": 987654321}
+    assert items["sleep"]["items"][0]["availability"] == "ok"
+    # An empty day may be replaced by data, and data by other data.
+    store.upload(device, upload_payload(seq=3, day="2026-11-17", empty=True))
+    store.upload(device, upload_payload(seq=4, day="2026-11-17"))
+    assert store.read(["steps"], "2026-11-17", "2026-11-17", caller="codex")["metrics"]["steps"]["items"][0]["value"]
+    # Across phones too: the connected phone's empty day does not hide an ended phone's data.
+    store.cancel_request(request["id"])
+    clock[0] += timedelta(seconds=1)
+    store.revoke(device_id=paired["device_id"])
+    new, _ = pair_device(store, installation="phone-b", legacy_initial=True)
+    store.upload(device_for(store, new), upload_payload(day="2026-11-16", empty=True))
+    item = store.read(["steps"], "2026-11-16", "2026-11-16", caller="codex")["metrics"]["steps"]["items"][0]
+    assert item["value"] == {"count": 987654321}
 
 
 def test_owner_change_and_explicit_clear_remove_history_of_ended_links(store, clock):
@@ -270,15 +296,13 @@ def test_day_window_is_atomic_monotonic_and_preserves_empty_and_failure(store):
     """Incomplete uploads cannot partially replace data; failures keep prior days."""
     paired, _ = pair_device(store)
     device = device_for(store, paired)
-    first = upload_payload()
+    first = upload_payload(empty=True)
     incomplete = {**first, "items": first["items"][:1]}
     with pytest.raises(MobileError, match="incomplete_window"):
         store.upload(device, incomplete)
     store.upload(device, first)
     with pytest.raises(MobileError, match="stale_seq"):
         store.upload(device, first)
-    empty = upload_payload(seq=2, empty=True)
-    store.upload(device, empty)
     read = store.read(["steps", "sleep"], "2026-11-17", "2026-11-18", caller="codex", max_age=21600)
     for name in ("steps", "sleep"):
         items = read["metrics"][name]["items"]
@@ -1809,15 +1833,15 @@ def test_native_health_push_filters_owner_and_keeps_budget_across_endpoint_rotat
     assert len(sent) == 4 and "987654321" not in json.dumps(sent)
 
 
-def test_replacement_cannot_recover_days_no_longer_readable_on_phone(store):
-    """A retained day outside routine resync is lost if HealthKit cannot backfill it."""
+def test_replacement_keeps_days_no_longer_readable_on_phone(store):
+    """A retained day HealthKit can no longer return survives a replacement's empty backfill."""
     first, setup = pair_device(store)
     store.cancel_request(setup["id"])
     store.upload(device_for(store, first), upload_payload(day="2026-11-01"))
     assert store.read(["steps"], "2026-11-01", "2026-11-01", caller="test")["metrics"]["steps"]["items"][0]["value"]
     second, _ = pair_device(store, legacy_initial=True)
     store.upload(device_for(store, second), upload_payload(day="2026-11-01", empty=True))
-    assert store.read(["steps"], "2026-11-01", "2026-11-01", caller="test")["metrics"]["steps"]["items"][0]["value"] is None
+    assert store.read(["steps"], "2026-11-01", "2026-11-01", caller="test")["metrics"]["steps"]["items"][0]["value"]
 
 
 def heart_manifest(names, **extra):

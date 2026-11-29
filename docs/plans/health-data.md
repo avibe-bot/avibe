@@ -83,8 +83,8 @@ foreground can present system health authorization; the Mac cannot do it.
   data on the instance.
 - Turn Health off for the iPhone on the Devices page: ends the link; history stays.
 - Disable access in iOS Settings › Health › Data Access › Avibe: stops new reads
-  but not the link; the phone's routine eight-day window then uploads those days
-  as empty (whole-day replacement), so older history stays and recent days go blank.
+  but not the link; days synced before stay (an empty day never replaces one with
+  data) and new days arrive empty.
 - Sign out of the app: clears local sync state and device credentials; the
   instance keeps the synced history.
 
@@ -370,6 +370,11 @@ Authentication:
   `device_seq`.
 - Metrics in `failures` have no items in this upload; the instance preserves
   existing data and records `last_failure`.
+- An entirely empty day (`availability: "empty"`) never replaces a stored day
+  with data, and reads prefer a day with data over an empty one from another
+  phone: denied HealthKit reads look empty and must not blank history. A day
+  with partial data replaces as before. Known limit: samples deleted in Apple
+  Health for a whole day stay on the instance until clear.
 - Window rules:
   - Default: today plus the previous seven days.
   - Initial connection backfills 30 days; at most 31 days per upload.

@@ -129,7 +129,7 @@ export type Reach =
 export type AddKind = 'iphone' | 'android' | 'computer';
 /** `remove`: sign the open device out. `health-off`: turn the open device's Health off.
  *  `remove-all-remote`: at the computer itself, every remote device. */
-export type DevicesConfirm = 'remove' | 'health-off' | 'turn-off' | 'remove-others' | 'remove-all-remote' | 'this-computer-only' | { unlinkedHealth: string };
+export type DevicesConfirm = 'health-off' | 'turn-off' | 'remove-others' | 'remove-all-remote' | 'this-computer-only' | { unlinkedHealth: string };
 
 /** Addresses an operator's own reverse proxy serves, whose visitors this Avibe lets in without
  *  signing in (`unauthenticated_proxy_access` of `/api/devices`, the Owner only). `range`: the

@@ -357,10 +357,6 @@ const designFrames = frames([
     { reach: on, devices: [...all('host'), pushOnly], activity, detail: 'push-ipad' }),
 
   // 5. Confirmations: asked only where something is lost.
-  frame('confirm-sign-out-health', '在运行 Avibe 的电脑上退出 iPhone：它停止同步健康，已同步的数据保留，先确认', at(860),
-    { reach: on, devices: all('host'), activity, detail: 'iphone', confirm: 'remove' }),
-  frame('confirm-sign-out-health-remote', '从别的设备上退出 iPhone：它停止同步健康，已同步的数据保留，先确认', at(860),
-    { ...remote, devices: all('mini'), activity, detail: 'iphone', confirm: 'remove' }),
   frame('confirm-health-off', '关闭 iPhone 的健康：同步停止，已同步的数据保留，先确认', at(860),
     { reach: on, devices: all('host'), activity, detail: 'iphone', confirm: 'health-off' }),
   frame('confirm-health-off-phone', '关闭健康 · 375 宽', PHONE, { reach: on, devices: all('host'), activity, detail: 'iphone', confirm: 'health-off' }),
