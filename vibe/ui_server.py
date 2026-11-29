@@ -10320,7 +10320,7 @@ async def device_list():
 @app.post('/api/devices/health/clear', include_in_schema=False)
 async def device_health_clear(starlette_request: FastAPIRequest):
     async def handler():
-        from core.mobile_health_authority import require_health_authority
+        from core.mobile_health_authority import admitted_health_command, require_health_authority
         from core.mobile_health_contract import MobileError
         from storage import device_functions as gates
         from storage.db import get_cached_sqlite_engine
@@ -10329,10 +10329,11 @@ async def device_health_clear(starlette_request: FastAPIRequest):
         from vibe.authorization import current_invocation_authority
 
         context = _request_authorization_context()
-        try:
-            require_health_authority(context)
-        except MobileError as exc:
-            return jsonify({'error': exc.code}), exc.status
+        if context is None:
+            try:
+                require_health_authority(context)
+            except MobileError as exc:
+                return jsonify({'error': exc.code}), exc.status
 
         viewer = _device_viewer()
         if (
@@ -10353,6 +10354,11 @@ async def device_health_clear(starlette_request: FastAPIRequest):
             ):
                 return jsonify({'error': 'device_access_forbidden'}), 403
 
+        try:
+            await asyncio.to_thread(require_health_authority, context)
+        except MobileError as exc:
+            return jsonify({'error': exc.code}), exc.status
+
         def clear():
             if viewer[3]:
                 from core.handlers.mobile_health import context_is_owner, live_owner
@@ -10371,13 +10377,14 @@ async def device_health_clear(starlette_request: FastAPIRequest):
                 else:
                     if not context_is_owner(context, identity):
                         raise DeviceError('device_access_forbidden', 403)
-            try:
-                os.lstat(mobile_store_path())
-            except FileNotFoundError:
-                return {'ok': True, 'purged': True}
-            except OSError:
-                raise MobileError('private_storage_unavailable', 503) from None
-            return {'ok': True, **MobileStore(existing_only=True).revoke(caller='devices')}
+            with admitted_health_command(context):
+                try:
+                    os.lstat(mobile_store_path())
+                except FileNotFoundError:
+                    return {'ok': True, 'purged': True}
+                except OSError:
+                    raise MobileError('private_storage_unavailable', 503) from None
+                return {'ok': True, **MobileStore(existing_only=True).revoke(caller='devices')}
 
         try:
             result = await asyncio.to_thread(clear)
