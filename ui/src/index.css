@@ -1373,14 +1373,19 @@ pre,
 .motion-pop-in {
   animation: motion-grow-in var(--motion-duration-fast) var(--motion-ease-enter) backwards;
 }
+.motion-find-in {
+  animation: motion-drop-in var(--motion-duration-fast) var(--motion-ease-enter) backwards;
+}
 @media (prefers-reduced-motion: reduce) {
   .motion-rise-in,
   .motion-morph-in,
-  .motion-pop-in {
+  .motion-pop-in,
+  .motion-find-in {
     animation: motion-fade-in var(--motion-duration-fast) var(--motion-ease-enter) backwards;
   }
 }
 @keyframes motion-rise { from { translate: 0 var(--motion-offset); } }
+@keyframes motion-drop-in { from { opacity: 0; translate: 0 calc(var(--motion-offset-sm) * -1); } }
 @keyframes motion-morph { from { scale: var(--motion-scale-morph); } }
 
 /* On the individual `translate` and `scale` properties, so they add to whatever

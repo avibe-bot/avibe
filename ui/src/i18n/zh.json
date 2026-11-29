@@ -5916,6 +5916,16 @@
     "missingSessionId": "URL 缺少 session id。",
     "transcriptEmpty": "在下方输入消息开始对话",
     "loadingOlder": "正在加载更早的消息",
+    "find": {
+      "menuAction": "在对话中查找",
+      "placeholder": "在对话中查找",
+      "previous": "上一处匹配",
+      "next": "下一处匹配",
+      "close": "关闭查找",
+      "noMatches": "无匹配",
+      "count": "{{current}} / {{total}}",
+      "loadingOlder": "正在加载更早的消息…"
+    },
     "noEarlierMessages": "没有更早的消息了",
     "olderLoadFailed": "加载更早的消息失败，点击重试",
     "offline": {
@@ -6033,6 +6043,10 @@
       "switchShortcutHintWithModel": "{{model}} · 切换模型（{{shortcut}}）",
       "keyboardHintWithEffort": "↑↓ 模型 · ←→ 强度 · Enter 确认 · Esc 取消",
       "keyboardHint": "↑↓ 模型 · Enter 确认 · Esc 取消",
+      "srSelection": "{{model}}，{{effort}}",
+      "srFilterCount_one": "筛选 {{query}}，{{count}} 个模型",
+      "srFilterCount_other": "筛选 {{query}}，{{count}} 个模型",
+      "srFilterWithSelection": "{{filter}}，{{selection}}",
       "effortOptions": {
         "none": "关闭",
         "minimal": "极简",
@@ -8263,9 +8277,6 @@
       "computerSignInPlain": "登录你的 Avibe 账号，在「实例」里选这个 Avibe。"
     },
     "confirm": {
-      "removeTitle": "退出 {{name}}？",
-      "removeBody": "这台设备会停止同步健康数据，已同步的数据会保留。重新登录后要在它上面再授权一次。",
-      "removeAction": "退出",
       "turnOffTitle": "关闭远程访问？",
       "turnOffFrom": "你正在用 {{device}} 远程打开它。",
       "turnOffLocked_one": "关闭后这台设备和其他 {{count}} 台都打不开，只能回到 {{host}} 上重新开启。",
@@ -8283,15 +8294,11 @@
       "healthOffAction": "关闭健康",
       "removeOthersTitle": "退出其他所有设备？",
       "removeOthersBody": "除了这台设备，其他 {{count}} 台都会退出 {{account}}。",
-      "removeOthersBodyHealth": "除了这台设备，其他 {{count}} 台都会退出 {{account}}。它们同步的健康数据会保留。",
       "removeOthersAction": "全部退出",
       "removeOthersBodyPlain_one": "除了这台设备，其他 {{count}} 台都会退出。",
       "removeOthersBodyPlain_other": "除了这台设备，其他 {{count}} 台都会退出。",
-      "removeOthersBodyHealthPlain_one": "除了这台设备，其他 {{count}} 台都会退出。它们同步的健康数据会保留。",
-      "removeOthersBodyHealthPlain_other": "除了这台设备，其他 {{count}} 台都会退出。它们同步的健康数据会保留。",
       "removeAllRemoteTitle": "退出所有远程设备？",
       "removeAllRemoteBody": "所有远程登录的设备都会退出，包括别人的设备。这台电脑上的页面不受影响。",
-      "removeAllRemoteBodyHealth": "所有远程登录的设备都会退出，包括别人的设备。它们同步过来的健康数据会保留。这台电脑上的页面不受影响。",
       "turnOffLockedAll": "关闭后，所有远程设备（包括这一台）都打不开，只能回到运行 Avibe 的电脑上重新开启。",
       "turnOffKeptMember": "域名会保留。"
     },

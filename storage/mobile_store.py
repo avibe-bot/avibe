@@ -569,9 +569,13 @@ class MobileStore:
             if payload["device_seq"] <= current:
                 raise MobileError("stale_seq", 409)
             for item in payload["items"]:
+                # An entirely empty day never replaces a stored day with data: a withdrawn
+                # iOS read permission reads as empty and must not blank history.
                 conn.execute(
                     "INSERT INTO health_days VALUES(?,?,?,?,?) ON CONFLICT(device_id,metric,day) "
-                    "DO UPDATE SET item=excluded.item,received_at=excluded.received_at",
+                    "DO UPDATE SET item=excluded.item,received_at=excluded.received_at "
+                    "WHERE json_extract(excluded.item,'$.availability')!='empty' "
+                    "OR json_extract(health_days.item,'$.availability')='empty'",
                     (device["id"], item["metric"], item["day"], _json(item), now),
                 )
             for name in payload["window"]["metrics"]:
@@ -1006,13 +1010,15 @@ class MobileStore:
             manifest = json.loads(device["manifest"]) if device["manifest"] else {}
             result = {}
             for name in names:
-                # History follows the owner across replaced or ended phones; the
-                # connected phone's day wins, else the most recently received.
+                # History follows the owner across replaced or ended phones. A day with
+                # data beats an empty one; then the connected phone's day wins, else
+                # the most recently received.
                 indexed = {}
                 for row in conn.execute(
                     "SELECT h.* FROM health_days h JOIN devices d ON d.id=h.device_id "
                     "WHERE d.instance_id=? AND d.owner_subject IS ? AND (d.owner_subject IS NOT NULL OR d.owner=?) "
-                    "AND h.metric=? AND h.day>=? AND h.day<=? ORDER BY h.device_id=?, h.received_at",
+                    "AND h.metric=? AND h.day>=? AND h.day<=? "
+                    "ORDER BY json_extract(h.item,'$.availability')!='empty', h.device_id=?, h.received_at",
                     (device["instance_id"], device["owner_subject"], device["owner"], name, start, end, device["id"]),
                 ):
                     indexed[row["day"]] = {**json.loads(row["item"]), "received_at": row["received_at"]}

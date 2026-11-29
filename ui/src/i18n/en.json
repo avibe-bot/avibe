@@ -5916,6 +5916,16 @@
     "missingSessionId": "Missing session id in the URL.",
     "transcriptEmpty": "Type a message below to start the conversation",
     "loadingOlder": "Loading earlier messages",
+    "find": {
+      "menuAction": "Find in chat",
+      "placeholder": "Find in chat",
+      "previous": "Previous match",
+      "next": "Next match",
+      "close": "Close find",
+      "noMatches": "No matches",
+      "count": "{{current}} / {{total}}",
+      "loadingOlder": "Loading earlier messages…"
+    },
     "noEarlierMessages": "No earlier messages",
     "olderLoadFailed": "Couldn't load earlier messages — tap to retry",
     "offline": {
@@ -6033,6 +6043,10 @@
       "switchShortcutHintWithModel": "{{model}} · Switch model ({{shortcut}})",
       "keyboardHintWithEffort": "↑↓ Model · ←→ Effort · Enter Apply · Esc Cancel",
       "keyboardHint": "↑↓ Model · Enter Apply · Esc Cancel",
+      "srSelection": "{{model}}, {{effort}}",
+      "srFilterCount_one": "Filter {{query}}, {{count}} model",
+      "srFilterCount_other": "Filter {{query}}, {{count}} models",
+      "srFilterWithSelection": "{{filter}}, {{selection}}",
       "effortOptions": {
         "none": "Off",
         "minimal": "Minimal",
@@ -8263,9 +8277,6 @@
       "computerSignInPlain": "Sign in with your Avibe account and choose this Avibe under Instances."
     },
     "confirm": {
-      "removeTitle": "Sign out {{name}}?",
-      "removeBody": "This device stops syncing Health; the data it already synced stays. After signing in again, authorize it on the device once more.",
-      "removeAction": "Sign out",
       "turnOffTitle": "Turn off remote access?",
       "turnOffFrom": "You are using it remotely from {{device}}.",
       "turnOffLocked_one": "Once off, this device and {{count}} other cannot open it; turn it back on at {{host}}.",
@@ -8283,15 +8294,11 @@
       "healthOffAction": "Turn off Health",
       "removeOthersTitle": "Sign out all other devices?",
       "removeOthersBody": "Every device but this one, {{count}} in all, is signed out of {{account}}.",
-      "removeOthersBodyHealth": "Every device but this one, {{count}} in all, is signed out of {{account}}. Health data synced from them stays.",
       "removeOthersAction": "Sign out all",
       "removeOthersBodyPlain_one": "Every device but this one, {{count}} in all, is signed out.",
       "removeOthersBodyPlain_other": "Every device but this one, {{count}} in all, is signed out.",
-      "removeOthersBodyHealthPlain_one": "Every device but this one, {{count}} in all, is signed out. Health data synced from them stays.",
-      "removeOthersBodyHealthPlain_other": "Every device but this one, {{count}} in all, is signed out. Health data synced from them stays.",
       "removeAllRemoteTitle": "Sign out all remote devices?",
       "removeAllRemoteBody": "Every device signed in from elsewhere is signed out, other people's included. Pages on this computer are not affected.",
-      "removeAllRemoteBodyHealth": "Every device signed in from elsewhere is signed out, other people's included. Health data they synced here stays. Pages on this computer are not affected.",
       "turnOffLockedAll": "Once off, no remote device can open it, this one included; turn it back on at the computer running Avibe.",
       "turnOffKeptMember": "The domain is kept."
     },

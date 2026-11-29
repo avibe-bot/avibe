@@ -463,7 +463,7 @@ _VIEWER_HTTP_RULES = tuple(
         r"^/api/workbench/projects-bootstrap$",
         r"^/api/sessions$",
         r"^/api/sessions/[^/]+$",
-        r"^/api/sessions/[^/]+/(?:bootstrap|messages|activity|turn-state)$",
+        r"^/api/sessions/[^/]+/(?:bootstrap|messages(?:/find)?|activity|turn-state)$",
         r"^/api/search/messages$",
         r"^/api/events$",
         r"^/api/inbox$",

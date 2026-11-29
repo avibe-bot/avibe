@@ -160,7 +160,20 @@ describe('action shortcuts', () => {
       showPageAnnotation: custom.showPageAnnotation,
       switchModel: defaultActionShortcuts().switchModel,
     });
-    // Collisions with switchModel fall back cleanly to defaults.
+    // Existing v1 storage where voiceInput already used the new switchModel default
+    // preserves both saved shortcuts and picks a non-conflicting switchModel fallback.
+    const defaultSwitch = defaultActionShortcuts().switchModel;
+    const upgraded = readActionShortcuts({
+      getItem: () => JSON.stringify({
+        voiceInput: defaultSwitch,
+        showPageAnnotation: custom.showPageAnnotation,
+      }),
+    });
+    expect(upgraded.voiceInput).toEqual(defaultSwitch);
+    expect(upgraded.showPageAnnotation).toEqual(custom.showPageAnnotation);
+    expect(upgraded.switchModel).not.toEqual(defaultSwitch);
+    expect(upgraded.switchModel).not.toEqual(custom.showPageAnnotation);
+    // Collisions when switchModel was explicitly stored fall back cleanly to defaults.
     expect(readActionShortcuts({
       getItem: () => JSON.stringify({
         voiceInput: custom.voiceInput,

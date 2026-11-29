@@ -397,7 +397,7 @@ describe('DevicesPage · devices', () => {
     expect(document.body.textContent).not.toContain('一台已不在列表里的设备');
   });
 
-  it('asks before signing out a device that synced Health, then says only 已退出', async () => {
+  it('signs out a device that synced Health at once, like any device, then says only 已退出', async () => {
     vi.spyOn(devicesApi, 'devices').mockResolvedValue(snapshot([macbook, iphone, sara]));
     const signOut = vi.spyOn(devicesApi, 'signOut').mockResolvedValue({
       signedOut: [{ device: 'iPhone' }], healthCleanupPending: true,
@@ -405,27 +405,12 @@ describe('DevicesPage · devices', () => {
     mount();
 
     fireEvent.click(await screen.findByText('iPhone'));
-    fireEvent.click(await screen.findByRole('button', { name: '退出这台设备' }));
-    expect(signOut).not.toHaveBeenCalled();
-    // Signing out ends the device's link; the history it synced stays.
-    await screen.findByRole('button', { name: '退出' });
-    const asked = screen.getByRole('dialog');
-    expect(asked.textContent).toContain('这台设备会停止同步健康数据，已同步的数据会保留。');
     toasts.show.mockClear();
-    fireEvent.click(within(asked).getByRole('button', { name: '退出' }));
-    await waitFor(() => expect(signOut).toHaveBeenCalledWith('iphone'));
-    await waitFor(() => expect(toasts.show).toHaveBeenCalledExactlyOnceWith('已退出「iPhone」', 'success'));
-  });
-
-  it('says from another device too that signing out keeps the Health data', async () => {
-    vi.spyOn(devicesApi, 'devices').mockResolvedValue(snapshot([{ ...macbook, self: undefined }, iphone, { ...chrome, self: true }]));
-    vi.spyOn(devicesApi, 'signOut').mockResolvedValue({ signedOut: [], healthCleanupPending: false });
-    mount('/settings/remote-access', 'owner', true);
-
-    fireEvent.click(await screen.findByText('iPhone'));
+    // Nothing is lost: the history it synced stays, so there is nothing to ask.
     fireEvent.click(await screen.findByRole('button', { name: '退出这台设备' }));
-    await screen.findByRole('button', { name: '退出' });
-    expect(screen.getByRole('dialog').textContent).toContain('这台设备会停止同步健康数据，已同步的数据会保留。');
+    await waitFor(() => expect(signOut).toHaveBeenCalledWith('iphone'));
+    expect(screen.queryByRole('dialog', { name: /退出 iPhone/ })).toBeNull();
+    await waitFor(() => expect(toasts.show).toHaveBeenCalledExactlyOnceWith('已退出「iPhone」', 'success'));
   });
 
   it('turns Health off only after a confirmation, and disconnects an unproven pairing by its own id', async () => {

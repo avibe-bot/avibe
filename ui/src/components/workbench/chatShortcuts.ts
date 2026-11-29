@@ -92,3 +92,37 @@ export function isArchiveSessionKeydown(event: ChordEvent, target: Element | nul
 export function archiveSessionShortcutLabel(): string {
   return isApplePlatform() ? '⇧⌘D' : 'Ctrl+Shift+D';
 }
+
+/**
+ * ⌘F / Ctrl+F — find within the current conversation (avibe-bot/avibe#4238).
+ *
+ * Matched on ``code`` so non-QWERTY layouts still resolve physical F, and
+ * required EXACT: no Shift (⇧⌘F belongs to global/editor search), no Alt,
+ * and only one of meta / ctrl.
+ */
+export function isFindInChatChord(event: ChordEvent): boolean {
+  if (event.altKey || event.shiftKey || event.code !== 'KeyF') return false;
+  return event.metaKey !== event.ctrlKey;
+}
+
+/**
+ * Window-level decision for in-chat Find: our chord, not already consumed, not
+ * behind a foreground window/dialog, and not while the Show Page iframe is on top.
+ */
+export function isFindInChatKeydown(
+  event: ChordEvent,
+  target: Element | null,
+  options?: { showPageActive?: boolean },
+): boolean {
+  return (
+    !event.defaultPrevented &&
+    !options?.showPageActive &&
+    isFindInChatChord(event) &&
+    !inForegroundSurface(target)
+  );
+}
+
+/** Display label for the in-chat Find chord, shown in the desktop ⋯ menu. */
+export function findInChatShortcutLabel(): string {
+  return isApplePlatform() ? '⌘F' : 'Ctrl+F';
+}

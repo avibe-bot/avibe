@@ -553,7 +553,11 @@ describe('ChatPage conversation snapshot', () => {
 
     await act(async () => live.resolve(bootstrap([message('m1', 'cached answer')], { canChat: false })));
     await waitFor(() => expect(composerState()).toBe('absent'));
-    expect(screen.queryByRole('button', { name: 'workbench.sessionActions' })).toBeNull();
+    expect(mocks.sessionActionsWritable.at(-1)).toBe(false);
+    // Read-only Find stays available in the ⋯ menu, while write actions (like pin) are gone.
+    fireEvent.click(screen.getAllByRole('button', { name: 'workbench.sessionActions' })[0]);
+    expect(screen.queryByRole('button', { name: 'pin' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'chat.find.menuAction' })).toBeTruthy();
   });
 
   it('renders the route picker, the actions under messages, and the header actions at first paint, all enabled', async () => {

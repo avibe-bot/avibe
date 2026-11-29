@@ -2,10 +2,13 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
   archiveSessionShortcutLabel,
+  findInChatShortcutLabel,
   inForegroundSurface,
   isArchiveSessionChord,
   isArchiveSessionKeydown,
   isConversationShortcutBlocked,
+  isFindInChatChord,
+  isFindInChatKeydown,
 } from './chatShortcuts';
 
 const chord = (over: Partial<Record<'altKey' | 'ctrlKey' | 'defaultPrevented' | 'metaKey' | 'shiftKey', boolean>> & { code?: string }) => ({
@@ -115,5 +118,52 @@ describe('archiveSessionShortcutLabel', () => {
 describe('isConversationShortcutBlocked', () => {
   it('returns false outside a browser document', () => {
     expect(isConversationShortcutBlocked(null)).toBe(false);
+  });
+});
+
+describe('isFindInChatChord', () => {
+  it('matches ⌘F and Ctrl+F', () => {
+    expect(isFindInChatChord(chord({ code: 'KeyF', metaKey: true }))).toBe(true);
+    expect(isFindInChatChord(chord({ code: 'KeyF', ctrlKey: true }))).toBe(true);
+  });
+
+  it('rejects Shift, Alt, both Ctrl and ⌘, bare F, and other keys', () => {
+    expect(isFindInChatChord(chord({ code: 'KeyF', metaKey: true, shiftKey: true }))).toBe(false);
+    expect(isFindInChatChord(chord({ code: 'KeyF', ctrlKey: true, shiftKey: true }))).toBe(false);
+    expect(isFindInChatChord(chord({ code: 'KeyF', metaKey: true, altKey: true }))).toBe(false);
+    expect(isFindInChatChord(chord({ code: 'KeyF', metaKey: true, ctrlKey: true }))).toBe(false);
+    expect(isFindInChatChord(chord({ code: 'KeyF' }))).toBe(false);
+    expect(isFindInChatChord(chord({ code: 'KeyD', metaKey: true }))).toBe(false);
+  });
+});
+
+describe('isFindInChatKeydown', () => {
+  const findChord = chord({ code: 'KeyF', metaKey: true });
+
+  it('fires when the chat surface owns focus', () => {
+    expect(isFindInChatKeydown(findChord, elWithClosest(() => false))).toBe(true);
+    expect(isFindInChatKeydown(findChord, null)).toBe(true);
+  });
+
+  it('yields to foreground dialogs, app windows, Show Page mode, or already-handled events', () => {
+    expect(isFindInChatKeydown(findChord, elWithClosest((s) => s.includes('[role="dialog"]')))).toBe(false);
+    expect(isFindInChatKeydown(findChord, elWithClosest((s) => s.includes('[role="alertdialog"]')))).toBe(false);
+    expect(isFindInChatKeydown(findChord, elWithClosest((s) => s.includes('[data-window-id]')))).toBe(false);
+    expect(isFindInChatKeydown(findChord, elWithClosest((s) => s.includes('[data-window-owner-id]')))).toBe(false);
+    expect(isFindInChatKeydown(findChord, null, { showPageActive: true })).toBe(false);
+    expect(isFindInChatKeydown({ ...findChord, defaultPrevented: true }, null)).toBe(false);
+  });
+});
+
+describe('findInChatShortcutLabel', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('uses ⌘F on Apple platforms and Ctrl+F elsewhere', () => {
+    vi.stubGlobal('navigator', { platform: 'MacIntel', userAgent: 'Mozilla/5.0 (Macintosh)' });
+    expect(findInChatShortcutLabel()).toBe('⌘F');
+    vi.stubGlobal('navigator', { platform: 'Win32', userAgent: 'Mozilla/5.0 (Windows NT 10.0)' });
+    expect(findInChatShortcutLabel()).toBe('Ctrl+F');
   });
 });

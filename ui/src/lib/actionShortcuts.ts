@@ -110,25 +110,75 @@ function isActionShortcut(value: unknown): value is ActionShortcut {
   );
 }
 
-function normalizeActionShortcuts(value: unknown): ActionShortcuts {
-  const defaults = defaultActionShortcuts();
+const switchModelFallbackShortcuts = (apple: boolean): ActionShortcut[] => [
+  defaultSwitchModelShortcut(apple),
+  {
+    code: 'Slash',
+    altKey: false,
+    ctrlKey: !apple,
+    metaKey: apple,
+    shiftKey: true,
+  },
+  {
+    code: 'KeyM',
+    altKey: true,
+    ctrlKey: false,
+    metaKey: false,
+    shiftKey: false,
+  },
+  {
+    code: 'Period',
+    altKey: false,
+    ctrlKey: !apple,
+    metaKey: apple,
+    shiftKey: true,
+  },
+];
+
+function resolveFallbackSwitchModel(
+  existing: readonly ActionShortcut[],
+  apple: boolean,
+): ActionShortcut {
+  const candidates = switchModelFallbackShortcuts(apple);
+  return (
+    candidates.find(
+      (candidate) => !existing.some((taken) => actionShortcutsEqual(taken, candidate)),
+    ) ?? candidates[0]
+  );
+}
+
+function normalizeActionShortcuts(value: unknown, apple = isApplePlatform()): ActionShortcuts {
+  const defaults = defaultActionShortcuts(apple);
   if (!value || typeof value !== 'object' || Array.isArray(value)) return defaults;
   const candidate = value as Partial<Record<ActionShortcutId, unknown>>;
-  const result: ActionShortcuts = { ...defaults };
-  for (const id of ACTION_SHORTCUT_IDS) {
-    const entry = candidate[id];
-    if (isActionShortcut(entry) && !isReservedActionShortcut(id, entry)) {
-      result[id] = cloneShortcut(entry);
+  const voiceInput = isActionShortcut(candidate.voiceInput)
+    && !isReservedActionShortcut('voiceInput', candidate.voiceInput)
+    ? cloneShortcut(candidate.voiceInput)
+    : defaults.voiceInput;
+  const showPageAnnotation = isActionShortcut(candidate.showPageAnnotation)
+    && !isReservedActionShortcut('showPageAnnotation', candidate.showPageAnnotation)
+    ? cloneShortcut(candidate.showPageAnnotation)
+    : defaults.showPageAnnotation;
+  if (actionShortcutsEqual(voiceInput, showPageAnnotation)) return defaults;
+
+  const hasExplicitSwitchModel = Object.prototype.hasOwnProperty.call(candidate, 'switchModel');
+  if (hasExplicitSwitchModel && isActionShortcut(candidate.switchModel) && !isReservedActionShortcut('switchModel', candidate.switchModel)) {
+    const switchModel = cloneShortcut(candidate.switchModel);
+    if (
+      actionShortcutsEqual(switchModel, voiceInput)
+      || actionShortcutsEqual(switchModel, showPageAnnotation)
+    ) {
+      return defaults;
     }
+    return { voiceInput, showPageAnnotation, switchModel };
   }
-  for (let i = 0; i < ACTION_SHORTCUT_IDS.length; i += 1) {
-    for (let j = i + 1; j < ACTION_SHORTCUT_IDS.length; j += 1) {
-      if (actionShortcutsEqual(result[ACTION_SHORTCUT_IDS[i]], result[ACTION_SHORTCUT_IDS[j]])) {
-        return defaults;
-      }
-    }
-  }
-  return result;
+
+  // Persisted v1 settings saved before switchModel existed omit the key (or
+  // carry an invalid entry). Preserve the user's saved voiceInput and
+  // showPageAnnotation bindings and pick a non-conflicting fallback for
+  // switchModel instead of wiping older customizations.
+  const switchModel = resolveFallbackSwitchModel([voiceInput, showPageAnnotation], apple);
+  return { voiceInput, showPageAnnotation, switchModel };
 }
 
 export function readActionShortcuts(storage?: ReadableStorage): ActionShortcuts {

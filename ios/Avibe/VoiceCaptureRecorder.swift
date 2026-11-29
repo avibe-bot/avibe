@@ -404,7 +404,12 @@ final class VoiceCaptureEngineRecorder: VoiceCaptureStartingEngine, @unchecked S
             interleaved: true
         )
         writer.sync { self.file = file }
-        input.installTap(onBus: 0, bufferSize: 1024, format: format, block: tap(converter))
+        do {
+            try AudioTapInstall.install(on: input, format: format, block: tap(converter))
+        } catch {
+            writer.sync { self.file = nil }
+            throw error
+        }
         engine.prepare()
         do {
             try engine.start()
@@ -429,11 +434,14 @@ final class VoiceCaptureEngineRecorder: VoiceCaptureStartingEngine, @unchecked S
     /// here with what it has, and says so.
     private func inputChanged() {
         guard lock.withLock({ running }), let engine else { return }
+        engine.stop()
         let input = engine.inputNode
         input.removeTap(onBus: 0)
-        let format = input.outputFormat(forBus: 0)
-        if let converter = NativeHoldPCMConverter(input: format) {
-            input.installTap(onBus: 0, bufferSize: 1024, format: format, block: tap(converter))
+        // The output's layout at the hardware's present rate; a refused tap
+        // ends the take.
+        if let format = AudioTapInstall.tapFormat(of: input),
+           let converter = NativeHoldPCMConverter(input: format),
+           (try? AudioTapInstall.install(on: input, format: format, block: tap(converter))) != nil {
             engine.prepare()
             if (try? engine.start()) != nil { return }
             input.removeTap(onBus: 0)

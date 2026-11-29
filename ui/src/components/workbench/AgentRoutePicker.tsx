@@ -168,6 +168,7 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
   const [draftModel, setDraftModel] = useState<string | undefined>(undefined);
   const [draftEffort, setDraftEffort] = useState<string | null | undefined>(undefined);
   const [keyboardNavActive, setKeyboardNavActive] = useState(false);
+  const compactListId = useId();
   const pickerSurfaceRef = useRef<HTMLDivElement | null>(null);
   const modelItemRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
   const returnFocusToComposerRef = useRef(false);
@@ -768,11 +769,17 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
 
     const target = event.target instanceof HTMLElement ? event.target : null;
     const isTextInput = target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement;
-    const isSecondaryAction = Boolean(target?.closest('[data-picker-secondary-action]'));
+    const isButton = Boolean(target?.closest('button'));
+    const ensureSurfaceFocus = () => {
+      if (!isTextInput && target !== pickerSurfaceRef.current) {
+        pickerSurfaceRef.current?.focus({ preventScroll: true });
+      }
+    };
 
     if (!event.ctrlKey && !event.metaKey && !event.altKey) {
       if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
         event.preventDefault();
+        ensureSurfaceFocus();
         if (filteredModels.length === 0) return;
         const currentIndex = resolvedHighlightedModel ? filteredModels.indexOf(resolvedHighlightedModel) : -1;
         const delta = event.key === 'ArrowDown' ? 1 : -1;
@@ -796,6 +803,7 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
         // Always control reasoning effort smoothly without trapping Left/Right
         // inside a text filter cursor.
         event.preventDefault();
+        ensureSurfaceFocus();
         if (loadingModels || effortOptions.length === 0) return;
         const choices: Array<string | null> = [null, ...effortOptions];
         const delta = event.key === 'ArrowRight' ? 1 : -1;
@@ -810,7 +818,9 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
       }
 
       if (event.key === 'Enter' && !event.shiftKey) {
-        if (isSecondaryAction) return;
+        // Preserve native Enter activation for any Tab-focused button (model
+        // rows, effort chips, Agent row, Fast toggle, Add model, hint actions).
+        if (isButton) return;
         event.preventDefault();
         event.stopPropagation();
         commitKeyboardSelection();
@@ -820,13 +830,15 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
       if (!isTextInput && event.key === 'Backspace') {
         if (modelQuery.length === 0) return;
         event.preventDefault();
+        ensureSurfaceFocus();
         setKeyboardNavActive(true);
         setModelQuery((prev) => prev.slice(0, -1));
         return;
       }
 
-      if (!isTextInput && !(isSecondaryAction && event.key === ' ') && isDirectFilterChar(event, modelQuery.length > 0)) {
+      if (!isTextInput && !(isButton && event.key === ' ') && isDirectFilterChar(event, modelQuery.length > 0)) {
         event.preventDefault();
+        ensureSurfaceFocus();
         setKeyboardNavActive(true);
         setModelQuery((prev) => prev + event.key);
       }
@@ -835,7 +847,7 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
 
   // The model list body — search, loading/empty states, rows — is shared; only
   // how a row presents its name differs.
-  const modelListBody = (renderRow: (model: string) => React.ReactNode) => (
+  const modelListBody = (renderRow: (model: string, index: number) => React.ReactNode) => (
     <>
       {showModelSearch ? (
         <div className="sticky top-0 z-10 -mx-1.5 mb-1 bg-panel px-1.5 pb-1 pt-0.5">
@@ -844,10 +856,7 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
             <Input
               variant="bare"
               value={modelQuery}
-              onChange={(e) => {
-                setModelQuery(e.target.value);
-                if (compact) setKeyboardNavActive(true);
-              }}
+              onChange={(e) => setModelQuery(e.target.value)}
               placeholder={t('chat.picker.searchModels')}
               aria-label={t('chat.picker.searchModels')}
               className="h-7 flex-1 text-[11px]"
@@ -856,7 +865,6 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
               <button
                 type="button"
                 tabIndex={-1}
-                data-picker-secondary-action=""
                 aria-label={t('chat.picker.clearFilter')}
                 onClick={() => {
                   setModelQuery('');
@@ -880,7 +888,6 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
             <button
               type="button"
               tabIndex={-1}
-              data-picker-secondary-action=""
               aria-label={t('chat.picker.clearFilter')}
               onClick={() => {
                 setModelQuery('');
@@ -1143,18 +1150,40 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
       applyPatch(patch);
     };
     const displayedEffort = keyboardNavActive ? previewEffort : (currentEffort ?? null);
+    const modelRowId = (index: number) => `${compactListId}-model-${index}`;
+    const highlightedModelIndex = resolvedHighlightedModel ? filteredModels.indexOf(resolvedHighlightedModel) : -1;
+    const activeDescendantId = keyboardNavActive && highlightedModelIndex >= 0 ? modelRowId(highlightedModelIndex) : undefined;
+    const srModelLabel = resolvedHighlightedModel ? modelOptionLabel(resolvedHighlightedModel, modelLabels) : null;
+    const srEffortLabel = effortOptions.length > 0
+      ? (previewEffort ? effortLabel(previewEffort) : defaultEffortLabel)
+      : null;
+    const srSelection = srModelLabel
+      ? (srEffortLabel ? t('chat.picker.srSelection', { model: srModelLabel, effort: srEffortLabel }) : srModelLabel)
+      : '';
+    const srFilter = modelQuery.length > 0
+      ? t('chat.picker.srFilterCount', { query: modelQuery, count: filteredModels.length })
+      : '';
+    const srAnnouncement = !keyboardNavActive
+      ? ''
+      : srFilter && srSelection
+        ? t('chat.picker.srFilterWithSelection', { filter: srFilter, selection: srSelection })
+        : srFilter || srSelection;
     const routeMenu = (
       <div
         ref={pickerSurfaceRef}
         tabIndex={-1}
+        aria-label={t('chat.picker.model')}
+        aria-activedescendant={activeDescendantId}
         data-model-picker-surface=""
         onKeyDown={handleCompactKeyDown}
         className="flex flex-col outline-none"
       >
+        <div className="sr-only" role="status" aria-live="polite" aria-atomic="true">
+          {srAnnouncement}
+        </div>
         {!agentLocked && (
           <button
             type="button"
-            data-picker-secondary-action=""
             onClick={() => setAgentPage(true)}
             className="flex items-center gap-2 px-3 py-2.5 text-left transition-colors hover:bg-wash"
           >
@@ -1162,16 +1191,18 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
           </button>
         )}
         <RouteColumn title={t('chat.picker.model')} className={clsx('max-h-[40vh]', !agentLocked && 'border-t border-border')}>
-          {modelListBody((model) => {
+          {modelListBody((model, index) => {
             const label = modelOptionLabel(model, modelLabels);
             const active = model === currentModel;
             const highlighted = keyboardNavActive && model === resolvedHighlightedModel;
             return (
               <RouteItem
                 key={model}
+                id={modelRowId(index)}
                 active={active}
                 highlighted={highlighted}
                 disabled={loadingModels}
+                aria-current={highlighted ? 'true' : undefined}
                 data-model={model}
                 data-highlighted={highlighted ? 'true' : undefined}
                 buttonRef={(node) => {
@@ -1276,7 +1307,7 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
           </div>
         )}
         {keyboardNavActive && (
-          <div className="border-t border-border px-3 py-1.5 text-[10px] text-muted">
+          <div className="hidden border-t border-border px-3 py-1.5 text-[10px] text-muted md:block">
             {effortOptions.length > 0 ? t('chat.picker.keyboardHintWithEffort') : t('chat.picker.keyboardHint')}
           </div>
         )}
@@ -1512,7 +1543,6 @@ export const PickerExitButton: React.FC<{ label: string; onClick: () => void }> 
     type="button"
     variant="ghost"
     size="sm"
-    data-picker-secondary-action=""
     onClick={onClick}
     className="mt-1 h-auto w-full justify-start gap-1.5 rounded px-2 py-1.5 text-[11px] font-medium text-cyan-ink hover:bg-cyan/[0.08] hover:text-cyan-ink"
   >
@@ -1524,21 +1554,25 @@ export const PickerExitButton: React.FC<{ label: string; onClick: () => void }> 
 // A picker row on the shared Button primitive (variant + className overrides)
 // so it inherits the design system's focus/disabled behavior.
 export const RouteItem: React.FC<{
+  id?: string;
   active: boolean;
   highlighted?: boolean;
   disabled?: boolean;
   buttonRef?: React.Ref<HTMLButtonElement>;
+  'aria-current'?: 'true';
   'data-model'?: string;
   'data-highlighted'?: string;
   onClick: () => void;
   children: React.ReactNode;
-}> = ({ active, highlighted = false, disabled, buttonRef, 'data-model': dataModel, 'data-highlighted': dataHighlighted, onClick, children }) => (
+}> = ({ id, active, highlighted = false, disabled, buttonRef, 'aria-current': ariaCurrent, 'data-model': dataModel, 'data-highlighted': dataHighlighted, onClick, children }) => (
   <Button
     ref={buttonRef}
+    id={id}
     type="button"
     variant="ghost"
     size="sm"
     disabled={disabled}
+    aria-current={ariaCurrent}
     data-model={dataModel}
     data-highlighted={dataHighlighted}
     onClick={onClick}
@@ -1606,7 +1640,6 @@ export const FastToggle: React.FC<{
     <span className="group/fast relative ml-auto">
       <button
         type="button"
-        data-picker-secondary-action=""
         aria-pressed={on}
         aria-describedby={tipId}
         disabled={disabled || !(offered || unconfirmed)}
