@@ -181,6 +181,7 @@ export const VersionBadge: React.FC<{
   };
 
   const lastReadAtRef = React.useRef(0);
+  const resetOutageRef = React.useRef(() => {});
   // A check or setting change asked of a desktop-managed host: its receipt arrives in the version snapshot.
   const [controlRequestId, setControlRequestId] = React.useState<string | null>(null);
   // A settled install receipt ends any wait for the host, however the snapshot was read.
@@ -192,6 +193,7 @@ export const VersionBadge: React.FC<{
   }, []);
   const applyVersionRead = React.useCallback((info: VersionInfo) => {
     lastReadAtRef.current = Date.now();
+    resetOutageRef.current();
     setVersionInfo(info);
     setVersionLoadFailed(false);
     reconcileInstall(info);
@@ -675,6 +677,9 @@ export const VersionBadge: React.FC<{
     receive: receiveVersion,
     resetOutage,
   } = useFollowInstall(versionInfo, applyVersionRead, followEnabled);
+  React.useEffect(() => {
+    resetOutageRef.current = resetOutage;
+  }, [resetOutage]);
   const readCoalescedVersion = useCoalescedVersionRead();
   const readBackgroundVersion = React.useCallback(() => (
     readCoalescedVersion().then((fresh) => {

@@ -96,11 +96,11 @@ export function useFollowInstall(info: VersionInfo | null, onRead: (info: Versio
   }, [reported]);
   // What the callbacks below read, without being rebuilt on every read.
   const latest = useRef({ info, onRead });
-  // The version this page was last known to run before an install; kept synced when another path updates `info`.
-  const known = useRef<string | null>(null);
+  // The version this page was loaded with: the first one it read, kept fixed until reload.
+  const loaded = useRef<string | null>(null);
   useEffect(() => {
     latest.current = { info, onRead };
-    if (info && (known.current === null || !running)) known.current = info.current;
+    if (loaded.current === null && info) loaded.current = info.current;
   });
   // The version the followed install started from, kept until a read shows it ended.
   const started = useRef<string | null>(null);
@@ -112,7 +112,7 @@ export function useFollowInstall(info: VersionInfo | null, onRead: (info: Versio
   }, []);
   const receive = useCallback((fresh: VersionInfo) => {
     // Also when no install was seen on the way: it may have started and ended between two reads.
-    const from = started.current ?? known.current;
+    const from = started.current ?? loaded.current;
     if (from && normalizeVersion(fresh.current) !== normalizeVersion(from)) {
       window.location.reload();
       return;
