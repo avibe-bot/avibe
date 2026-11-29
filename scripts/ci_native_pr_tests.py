@@ -155,6 +155,8 @@ def enumeration(report, target):
             identifier = row["identifier"].removesuffix("()")
             if identifier.split("/")[0] != target or len(identifier.split("/")) != 3:
                 raise ValueError(f"Unexpected {target} test identity: {identifier}")
+            if identifier in result:
+                raise ValueError(f"Duplicate enumerated XCTest: {identifier}")
             result.add(identifier)
         return result
 
@@ -455,7 +457,9 @@ def main():
     env = os.environ
     base, paths = verified_merge_paths(Path.cwd(), env['NATIVE_PATH_RECEIPT'])
     changes = changed_sources(paths, Path.cwd(), base)
-    remaining = 3  # Per PR simulator job, not per scheme.
+    remaining = 3  # Shared by inline tests and both PR shards.
+    deferred = {}
+    sharding = env.get('GITHUB_EVENT_NAME') == 'pull_request' and env.get('PR_FULL_SHARDS') == 'true'
     for target, scheme in SCHEMES.items():
         sources = changes.get(target, [])
         compile_only = target == 'AvibeSheetFixtureTests' and not sources
@@ -508,8 +512,26 @@ def main():
             with Path(env["GITHUB_STEP_SUMMARY"]).open("a") as summary:
                 print(note, file=summary)
             skip = ["-skip-testing:" + MASTER_INTEROP]
+        if sharding and selectors == [target]:
+            from ios.scripts.pr_xctest_shards import catalog
+
+            row = catalog(target, enabled, required)
+            if len(row['enabled']) - len(row['excluded']) >= 2:
+                deferred[target] = row
+                continue
+        if target == 'AvibeSheetFixtureTests' and 'AvibeTests' in deferred:
+            # The deferred app test would otherwise have installed its host.
+            subprocess.run(['xcrun', 'simctl', 'install', env['SIMULATOR_ID'],
+                            temp / 'AvibeDerivedData/Build/Products/Debug-iphonesimulator/Avibe.app'], check=True)
         with fixture_env(required, env, temp) as test_env:
             remaining -= execute_tests(common, target, selectors, required, skip, test_env, temp, remaining)
+    if sharding:
+        if deferred:
+            from ios.scripts.pr_xctest_shards import pack
+
+            pack(temp, deferred, remaining)
+        with open(env['GITHUB_OUTPUT'], 'a') as output:
+            print('route=' + ('split' if deferred else 'inline'), file=output)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,261 @@
+"""The producer catalog, two fresh workers and the verifier; no Apple processes."""
+import json
+import os
+from pathlib import Path
+import plistlib
+import shutil
+import subprocess
+import sys
+
+import pytest
+import yaml
+
+from ios.scripts import pr_xctest_shards as shards
+from scripts import ci_native_pr_tests as native
+
+TARGET = 'AvibeTests'
+OTHER = 'AvibeSheetFixtureTests'
+METHODS = {f'{TARGET}/Shared/test{i}' for i in range(4)}
+INTEROP = native.MASTER_INTEROP + '/testInterop'
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def write_spec(products, target, *, v2=False):
+    host = '__TESTROOT__/Debug-iphonesimulator/' + target + '-Host.app'
+    row = {'BlueprintName': target, 'TestHostPath': host, 'TestBundlePath': f'__TESTHOST__/PlugIns/{target}.xctest'}
+    (products / host.removeprefix('__TESTROOT__/') / 'PlugIns' / (target + '.xctest')).mkdir(parents=True)
+    data = {'TestConfigurations': [{'TestTargets': [row]}]} if v2 else {target: row, '__xctestrun_metadata__': {}}
+    (products / (target + '.xctestrun')).write_bytes(plistlib.dumps(data))
+
+
+def tree(methods, target):
+    return {'testNodes': [{'nodeType': 'Test Plan', 'children': [
+        {'nodeType': 'Unit test bundle' if target == TARGET else 'UI test bundle', 'name': target, 'children': [
+            {'nodeType': 'Test Case', 'nodeIdentifier': m.split('/', 1)[1] + '()', 'result': 'Passed'} for m in methods
+        ]}]}]}
+
+
+@pytest.fixture
+def run(tmp_path, monkeypatch):
+    # Real tar, hash and file transport to two separate directories. Only Apple
+    # processes and the expensive XCTest invocation are replaced by fixtures.
+    producer = tmp_path / 'build'
+    products = producer / shards.PRODUCTS
+    products.mkdir(parents=True)
+    for target in [TARGET, OTHER]:
+        write_spec(products, target, v2=target == OTHER)
+    binary = products / 'test-binary'
+    binary.write_bytes(b'same build for both')
+    binary.chmod(0o755)
+    identity = ['abc123', 'run', 'attempt', 'arch', 'Xcode build', 'SDK']
+    monkeypatch.setattr(shards, 'identity', lambda: identity)
+    output = producer / 'output'
+    monkeypatch.setenv('GITHUB_OUTPUT', str(output))
+    targets = {
+        TARGET: shards.catalog(TARGET, METHODS | shards.OPT_IN | {INTEROP}, METHODS),
+        OTHER: shards.catalog(OTHER, {f'{OTHER}/Shared/test{i}' for i in range(4)}, set()),
+    }
+    shards.pack(producer, targets, 2)
+    name, sha = output.read_text().strip().split('=')
+    assert name == 'plan'
+    monkeypatch.setenv('PLAN_SHA', sha)
+    calls = []
+
+    def execute(products, target, row, methods, result, log, temp):
+        assert binary.read_bytes() == (products / 'test-binary').read_bytes()
+        assert (products / 'test-binary').stat().st_mode & 0o111
+        assert shards.runfile(products, target) == row['runfile']
+        result.mkdir()
+        shards.save(result / 'cases', tree(methods, target))
+        log.write_text('')
+        calls.extend(methods)
+        return subprocess.CompletedProcess([], 0)
+
+    monkeypatch.setattr(shards, 'run_methods', execute)
+    monkeypatch.setattr(shards, 'read_result', lambda result: json.loads((result / 'cases').read_text()))
+    for index in (0, 1):
+        worker = tmp_path / f'worker{index}'
+        shutil.copytree(producer / 'shard-input', worker / 'shard-input')
+        shards.collect(worker, index)
+        shutil.copytree(worker / 'collected', tmp_path / f'results-{index}')
+    assert sorted(calls) == sorted(METHODS | {f'{OTHER}/Shared/test{i}' for i in range(4)})
+    return tmp_path
+
+
+def test_wrong_xctestrun_configuration_and_ambiguous_spec_fail(tmp_path):
+    write_spec(tmp_path, TARGET)
+    file = tmp_path / (TARGET + '.xctestrun')
+    second = tmp_path / 'another.xctestrun'
+    shutil.copyfile(file, second)
+    with pytest.raises(ValueError):
+        shards.runfile(tmp_path, TARGET)
+    second.unlink()
+    spec = plistlib.loads(file.read_bytes())
+    spec[TARGET]['TestHostPath'] = '__TESTROOT__/Release-iphonesimulator/Avibe.app'
+    file.write_bytes(plistlib.dumps(spec))
+    with pytest.raises(ValueError, match='Debug simulator'):
+        shards.runfile(tmp_path, TARGET)
+
+
+def test_worker_invokes_only_the_assigned_methods_on_the_prebuilt_spec(tmp_path, monkeypatch):
+    write_spec(tmp_path, TARGET)
+    spec = shards.runfile(tmp_path, TARGET)
+    monkeypatch.setenv('SIMULATOR_ID', 'pinned-device')
+    calls = []
+    monkeypatch.setattr(native, 'run_logged', lambda cmd, env, log: calls.append((cmd, log)))
+    shards.run_methods(tmp_path, TARGET, {'runfile': spec}, sorted(METHODS), tmp_path / 'real.xcresult', tmp_path / 'driver.log', tmp_path)
+    assert calls == [(['xcodebuild', '-xctestrun', str(tmp_path / spec), '-destination', 'platform=iOS Simulator,id=pinned-device',
+                       '-parallel-testing-enabled', 'NO', '-resultBundlePath', str(tmp_path / 'real.xcresult'),
+                       *['-only-testing:' + s for s in sorted(METHODS)], 'test-without-building'], tmp_path / 'driver.log')]
+
+
+def test_complete_disjoint_proof_and_named_opt_ins(run):
+    plan, pending = shards.inspect(run)
+    assert pending == []
+    assert set(plan['targets'][TARGET]['excluded']) == {INTEROP} | shards.OPT_IN
+    row = shards.catalog(TARGET, METHODS | shards.OPT_IN | {INTEROP}, METHODS | shards.OPT_IN)
+    assert row['excluded'] == [INTEROP]
+    with pytest.raises(ValueError, match='excluded'):
+        shards.catalog(TARGET, METHODS | {INTEROP}, {INTEROP})
+
+
+@pytest.mark.parametrize('fault', ['missing worker', 'wrong index', 'missing xcresult', 'wrong bundle', 'extra target',
+                                   'duplicate', 'missing', 'skipped', 'failed', 'foreign method', 'wrong plan', 'wrong config'])
+def test_incomplete_or_substituted_result_never_passes(run, fault, monkeypatch):
+    out = run / 'results-1'
+    result = out / f'{TARGET}.xcresult/cases'
+    data = json.loads(result.read_text())
+    bundle, = data['testNodes'][0]['children']
+    cases = bundle['children']
+    if fault == 'missing worker':
+        shutil.rmtree(out)
+    elif fault == 'wrong index':
+        shutil.rmtree(out)
+        shutil.copytree(run / 'results-0', out)
+    elif fault == 'missing xcresult':
+        shutil.rmtree(result.parent)
+    elif fault == 'wrong plan':
+        (out / 'plan.json').write_text('{}')
+    elif fault == 'wrong config':
+        monkeypatch.setattr(shards, 'identity', lambda: ['other SHA/attempt/config'])
+    else:
+        if fault == 'wrong bundle':
+            bundle['name'] = OTHER  # Both bundles really have this suite and method.
+        elif fault == 'extra target':
+            data['testNodes'][0]['children'] += tree([OTHER + '/Shared/test0'], OTHER)['testNodes'][0]['children']
+        elif fault == 'duplicate':
+            cases.append(cases[0])
+        elif fault == 'missing':
+            cases.pop()
+        elif fault in ('skipped', 'failed'):
+            cases[0]['result'] = fault.capitalize()
+        elif fault == 'foreign method':
+            cases[0]['nodeIdentifier'] = 'Elsewhere/testElse()'
+        shards.save(result, data)
+    with pytest.raises((ValueError, FileNotFoundError)):
+        shards.inspect(run)
+
+
+def test_no_overlapping_assignments_or_corrupt_products(run):
+    plan, _ = shards.inspect(run)
+    a, b = shards.partitions(plan)
+    for bad in ([a, b[:-1]], [a, b + a[:1]], [[], a + b]):
+        with pytest.raises(ValueError, match='assignments'):
+            shards.check_partition(plan, bad)
+    fresh = run / 'fresh'
+    shutil.copytree(run / 'build/shard-input', fresh / 'shard-input')
+    with (fresh / 'shard-input/products.tgz').open('ab') as handle:
+        handle.write(b'wrong')
+    with pytest.raises(ValueError, match='Wrong test products'):
+        shards.unpack(fresh, plan)
+    assert not (fresh / 'products').exists()
+
+
+def stall(run, index, target, *, driver_complete=True):
+    out = run / f'results-{index}'
+    result = out / (target + '.xcresult/cases')
+    data = json.loads(result.read_text())
+    case = data['testNodes'][0]['children'][0]['children'][0]
+    case['result'] = 'Failed'
+    shards.save(result, data)
+    suite, method = case['nodeIdentifier'].removesuffix('()').split('/')
+    name = f'-[{target}.{suite} {method}]'
+    log = (f"Test Case '{name}' started.\nWebContent process (0xabc) took 35 seconds to launch\n"
+           f"Test.swift:5: error: {name} : Asynchronous wait failed: Exceeded timeout\n"
+           f"Test Case '{name}' failed (65 seconds).\nTest Suite 'Selected tests' failed at 2026-11-28 00:00:00.000.\n")
+    (out / (target + '.log')).write_text(log + ('** TEST EXECUTE FAILED **\n' if driver_complete else ''))
+    status = json.loads((out / 'execution.json').read_text())
+    status['status'][target] = 65
+    shards.save(out / 'execution.json', status)
+    return f'{target}/{suite}/{method}'
+
+
+@pytest.mark.parametrize('mode', ['recover', 'shared budget', 'truncated', 'rerun skipped'])
+def test_only_logged_and_receipted_stalls_spend_shared_budget_once(run, monkeypatch, mode):
+    wanted = [stall(run, 0, TARGET, driver_complete=mode != 'truncated'), stall(run, 1, TARGET)]
+    if mode == 'shared budget':
+        stall(run, 1, OTHER)  # two slots left after producer's inline tests
+    if mode in ('shared budget', 'truncated'):
+        with pytest.raises(ValueError, match='budget|No retry'):
+            shards.inspect(run)
+        return
+    shutil.copytree(run / 'build/shard-input', run / 'shard-input')
+    seen = []
+    def recover(products, target, row, methods, result, log, temp):
+        seen.extend(methods)
+        data = tree(methods, target)
+        if mode == 'rerun skipped':
+            data['testNodes'][0]['children'][0]['children'][0]['result'] = 'Skipped'
+        result.mkdir()
+        shards.save(result / 'cases', data)
+        return subprocess.CompletedProcess([], 0)
+    monkeypatch.setattr(shards, 'run_methods', recover)
+    monkeypatch.setattr(sys, 'argv', ['shards', 'recover'])
+    monkeypatch.setenv('RUNNER_TEMP', str(run))
+    if mode == 'rerun skipped':
+        with pytest.raises(ValueError):
+            shards.main()
+        assert seen == wanted[:1]
+    else:
+        shards.main()
+        assert seen == wanted
+        assert (run / 'ios-simulator-stall.txt').read_text().count('run attempt:') == 2
+
+
+@pytest.mark.parametrize(('event', 'broad', 'split'), [('push', True, False), ('pull_request', False, False), ('pull_request', True, True)])
+def test_route_consumes_existing_selector_only(tmp_path, monkeypatch, event, broad, split):
+    for key in ('SIMULATOR_ID', 'NATIVE_PATH_RECEIPT', 'GITHUB_STEP_SUMMARY', 'GITHUB_OUTPUT'):
+        monkeypatch.setenv(key, str(tmp_path / key))
+    monkeypatch.setenv('RUNNER_TEMP', str(tmp_path))
+    monkeypatch.setenv('GITHUB_EVENT_NAME', event)
+    monkeypatch.setenv('PR_FULL_SHARDS', 'true')
+    monkeypatch.setattr(native, 'verified_merge_paths', lambda *_: ('base', ['test']))
+    monkeypatch.setattr(native, 'changed_sources', lambda *_: {TARGET: [(native.Owners({'Helper'}), True, tmp_path)]} if broad else {})
+    monkeypatch.setattr(native, 'needs_fixture_build', lambda _: False)
+    builds, runs, packages = [], [], []
+    monkeypatch.setattr(subprocess, 'run', lambda cmd, **_: builds.append(cmd[-1]))
+    monkeypatch.setattr(native, 'verify_membership', lambda *_: None)
+    monkeypatch.setattr(native, 'enumerate_tests', lambda *_: (METHODS | native.CONTRACTS, set()))
+    monkeypatch.setattr(native, 'execute_tests', lambda *args: runs.append(args[2]) or 0)
+    monkeypatch.setattr(shards, 'pack', lambda _, targets, remaining: packages.append((targets, remaining)))
+    native.main()
+    assert builds == ['build-for-testing'] and bool(packages) == split and bool(runs) != split
+    if split:
+        assert set(packages[0][0]) == {TARGET} and packages[0][1] == 3
+    elif not broad:
+        assert runs == [sorted(native.CONTRACTS)]
+
+
+def test_workflow_requires_two_workers_and_no_fresh_build_in_workers():
+    jobs = yaml.safe_load((ROOT / '.github/workflows/ios-shell.yml').read_text())['jobs']
+    worker, verdict = jobs['pr-shard'], jobs['pr-full-verdict']
+    assert worker['strategy'] == {'fail-fast': False, 'matrix': {'shard': [0, 1]}}
+    assert worker['needs'] == 'simulator' and worker['runs-on'] == jobs['simulator']['runs-on'] == 'xcode-27'
+    assert worker['if'] == "github.event_name == 'pull_request' && inputs.fast-native && needs.simulator.outputs.route == 'split'"
+    assert verdict['needs'] == ['simulator', 'pr-shard'] and verdict['if'].startswith('always() &&')
+    assert not any(j.get('continue-on-error') for j in (worker, verdict))
+    guard = verdict['steps'][0]['run']
+    for build, workers in [('success', 'success'), ('failure', 'success'), ('success', 'skipped'), ('success', 'cancelled'), ('success', '')]:
+        proc = subprocess.run(['bash', '-c', guard], env={**os.environ, 'BUILD': build, 'WORKERS': workers, 'ROUTE': 'split', 'PLAN_SHA': 'hash'})
+        assert (proc.returncode == 0) == (build == workers == 'success')
+    assert 'build-for-testing' not in str(worker)
