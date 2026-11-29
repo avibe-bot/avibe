@@ -676,6 +676,10 @@ final class WebViewController: UIViewController {
     /// navigation (not the cache). Set at each commit, cleared when the web
     /// content process ends.
     private var primaryDocumentLive = false
+    /// The history entry the cached page was shown in: going back to it
+    /// may restore those bytes from WebKit's back-forward cache, which is
+    /// no live document either.
+    private weak var cachedPageItem: WKBackForwardListItem?
     /// The navigation generation in which the page shown from the cache was
     /// found to be exactly what the instance serves now at its URL
     /// (`checkCachedPageIsCurrent`): a fresh 200, no redirect, the same
@@ -2905,7 +2909,13 @@ extension WebViewController: WKNavigationDelegate {
         NativeHoldCapture.shared.stop(webView: webView)
         retainedWebViewFactory?.resetForNavigationCommit(in: webView)
         if isPrimaryWebView(webView) {
-            primaryDocumentLive = navigation == nil || navigation !== cachedNavigation
+            if navigation != nil, navigation === cachedNavigation {
+                cachedPageItem = webView.backForwardList.currentItem
+                primaryDocumentLive = false
+            } else {
+                primaryDocumentLive = cachedPageItem == nil
+                    || webView.backForwardList.currentItem !== cachedPageItem
+            }
             if navigation !== cachedNavigation, cachedNavigation != nil {
                 // A live document replaced the cached page.
                 leaveCachedPage()

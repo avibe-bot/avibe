@@ -5247,21 +5247,27 @@ extension NavigationPolicyTests {
     @MainActor
     func testOnlyALiveOrPositivelyMatchedDocumentCountsAsLive() async throws {
         let cached = "<!doctype html><title>cached</title>"
-        let rows: [(name: String, cache: Bool, signedIn: Bool, redirects: Bool, holdAfterCache: Bool, live: Bool)] = [
-            ("live load", false, true, false, false, true),
-            ("cached, matched", true, true, false, false, true),
-            ("cached, same bytes behind a redirect", true, true, true, false, false),
-            ("cached, sign-in needed, live load held", true, false, false, true, false),
+        let rows: [(name: String, cache: Bool, signedIn: Bool, redirects: Bool, holdAfterCache: Bool, live: Bool, back: Bool)] = [
+            ("live load", false, true, false, false, true, false),
+            ("cached, matched", true, true, false, false, true, false),
+            ("cached, same bytes behind a redirect", true, true, true, false, false, false),
+            ("cached, sign-in needed, live load held", true, false, false, true, false, false),
+            // Another build replaces the cached page live; going back may
+            // restore the cached bytes from the back-forward cache.
+            ("cached, replaced live, then back", true, true, false, false, true, true),
         ]
         for row in rows {
             let signedIn = row.signedIn
             let redirects = row.redirects
+            let back = row.back
             let server = try LocalHTTPServer { request in
                 switch request.path {
                 case "/api/session":
                     return .json(signedIn ? #"{"authenticated":true}"# : #"{"remote":true,"authenticated":false}"#)
                 case "/" where redirects:
                     return LocalHTTPResponse(status: 302, headers: [("Location", "/landing")], body: Data())
+                case "/" where back:
+                    return .html("<!doctype html><title>new build</title>")
                 case "/", "/landing":
                     return .html(cached)
                 default:
@@ -5298,7 +5304,19 @@ extension NavigationPolicyTests {
             let window = host(controller)
             defer { window.isHidden = true }
             try await waitUntil { events.contains { $0.stage == .finished } }
-            if row.live {
+            if row.back {
+                let webView = try primaryWebView(of: controller)
+                try await waitUntil { events.contains { $0.stage == .finished && !$0.fromCache } }
+                XCTAssertTrue(controller.hasLivePrimaryDocument, row.name)
+                XCTAssertTrue(webView.canGoBack, row.name)
+                let before = events.count
+                webView.goBack()
+                try await waitUntil { events.dropFirst(before).contains { $0.stage == .finished } }
+                // Restored from the back-forward cache: the cached bytes,
+                // never matched, are no live document. Loaded again: live.
+                let title = try await webView.evaluateJavaScript("document.title") as? String
+                XCTAssertEqual(controller.hasLivePrimaryDocument, title != "cached", row.name)
+            } else if row.live {
                 try await waitUntil { controller.hasLivePrimaryDocument }
             } else {
                 // Whatever the instance answered has been answered.

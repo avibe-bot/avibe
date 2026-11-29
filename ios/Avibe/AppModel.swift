@@ -911,9 +911,18 @@ final class AppModel: ObservableObject {
             ) { [weak self] _ in
                 MainActor.assumeIsolated {
                     self?.runtimeOpenWillEnterForeground()
-                    if let self, self.deviceLink.hasPendingWithdrawal {
-                        Task { await self.deviceLink.withdrawPending() }
-                    }
+                }
+            },
+            // Each activation, the first one at launch included: ended
+            // device links not yet confirmed withdrawn go out (#4510).
+            runtimeOpenNotificationCenter.addObserver(
+                forName: UIApplication.didBecomeActiveNotification,
+                object: nil,
+                queue: nil
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, self.deviceLink.hasPendingWithdrawal else { return }
+                    Task { await self.deviceLink.withdrawPending() }
                 }
             }
         ]
