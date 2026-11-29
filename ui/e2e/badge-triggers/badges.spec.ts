@@ -88,6 +88,48 @@ for (const locale of ['en', 'zh'] as const) {
       }
     });
 
+    test(`host-started desktop update spinner and popover (${locale})`, async ({ page }, testInfo) => {
+      const installingCopy = copy('update.status.installing', undefined, locale);
+      const restartingCopy = copy('update.status.restartingHost', undefined, locale);
+      let phase: 'installing' | 'restarting' = 'installing';
+      await page.route('**/api/version', (route) => route.fulfill({ json: {
+        current: '3.2.5rc3', desktop_version: '3.2.5rc3', latest: '3.2.5rc6', has_update: true,
+        managed_by: 'desktop', phase: 'available', prereleases: true, auto_update: true,
+        checked_at: '2026-11-20T07:00:00Z',
+        remote_request: {
+          request_id: 'old-1', target: '3.2.5rc6', phase: 'failed', progress: null,
+          error_code: 'install_failed', updated_at: '2026-11-20T06:30:00Z',
+        },
+        install: { phase, target: '3.2.5rc6', started_at: '2026-11-20T07:03:17Z' },
+      } }));
+
+      await page.goto('/e2e/badge-triggers/fixture.html?state=ready');
+      const version = page.getByTitle('v3.2.5rc3', { exact: true });
+      await expect(version).toBeVisible();
+      await expect(version.locator('.animate-spin')).toBeVisible();
+      await expect(version.locator('.animate-pulse')).toHaveCount(0);
+      const badgeBox = (await version.boundingBox())!;
+      expect(badgeBox.height).toBeLessThan(30);
+
+      await version.click();
+      const dialog = page.getByRole('dialog');
+      await expect(dialog).toBeVisible();
+      await expect(dialog.getByText(installingCopy, { exact: true })).toBeVisible();
+      await expect(dialog.getByRole('button', { name: copy('update.action.update', undefined, locale), exact: true })).toHaveCount(0);
+      await expect(dialog.getByRole('button', { name: copy('update.action.retry', undefined, locale), exact: true })).toHaveCount(0);
+      await expect(dialog.getByText(copy('dashboard.desktopManagedUpdateMemberHint', undefined, locale), { exact: true })).toHaveCount(0);
+      const viewport = page.viewportSize()!;
+      const dialogBox = (await dialog.boundingBox())!;
+      expect(dialogBox.x).toBeGreaterThanOrEqual(0);
+      expect(dialogBox.x + dialogBox.width).toBeLessThanOrEqual(viewport.width + 1);
+      await dialog.screenshot({ path: testInfo.outputPath(`host-installing-${locale}.png`), scale: 'css', animations: 'disabled' });
+
+      // Follow poll transitions from installing to restarting in-place.
+      phase = 'restarting';
+      await expect(dialog.getByText(restartingCopy, { exact: true })).toBeVisible({ timeout: 6000 });
+      await dialog.screenshot({ path: testInfo.outputPath(`host-restarting-${locale}.png`), scale: 'css', animations: 'disabled' });
+    });
+
     test(`badge hit areas preserve adjacent controls and keyboard access (${locale})`, async ({ page, isMobile }) => {
       await page.goto('/e2e/badge-triggers/fixture.html?state=update');
       const version = page.getByTitle('v3.1.4', { exact: true });

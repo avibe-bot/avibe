@@ -56,9 +56,9 @@ export function instanceSection(update: InstanceUpdateState, now: number): Insta
   const changed = accepted && (install.installed_from !== null
     ? normalizeVersion(snapshot.current) !== normalizeVersion(install.installed_from)
     : !(install.target && offered && normalizeVersion(offered) === normalizeVersion(install.target)));
-  // What the instance itself reports as running: a standalone Runtime its own install and restart (`install`),
-  // a desktop-managed host its receipt of the request (`remote_request`). While it does not answer, that last
-  // report stands for an install this shell follows, or for the Runtime's own for a bounded time.
+  // What the instance itself reports as running: an install in `install` (standalone Runtime or host-started
+  // desktop install), or a desktop-managed host's unsettled `remote_request`. While it does not answer, that
+  // last report stands for an install this shell follows, or for a host/Runtime `install` for a bounded time.
   const ownInstall = snapshot.install ? now - Date.parse(snapshot.install.started_at) < OWN_INSTALL_MS : false;
   const reported = installRunning(snapshot) && (reachable || followed || ownInstall);
   // An instance that does not answer, with nothing of ours under way, is a lost connection.

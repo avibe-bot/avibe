@@ -91,8 +91,8 @@ export function remoteRequestSettled(request: DesktopRemoteUpdateRequest | null 
     && (request.phase !== 'completed' || normalizeVersion(current) === normalizeVersion(request.target)));
 }
 
-/** An install or its restart is under way on this Avibe: a standalone Runtime reports it (`install`),
- *  a desktop-managed host relays its desktop app's request (`remote_request`). */
+/** An install or its restart is under way on this Avibe: an install reported in `install` (standalone
+ *  Runtime or host-started desktop install), or a desktop-managed host's unsettled `remote_request`. */
 export function installRunning(info: UpdateSnapshot | null | undefined): boolean {
   if (!info) return false;
   if (info.install) return true;
