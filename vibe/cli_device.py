@@ -301,8 +301,8 @@ def _health_verbs(verbs) -> None:
     disconnect.add_argument(
         "--erase",
         action="store_true",
-        help="Also delete all Health data on this instance, from every iPhone. Only when the user asks to "
-        "delete it or confirms that",
+        help="Also delete the Health data stored on this instance (the Health app keeps its own). Only when "
+        "the user asks to delete it or confirms that",
     )
 
 
