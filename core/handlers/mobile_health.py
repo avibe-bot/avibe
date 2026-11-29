@@ -19,36 +19,25 @@ def live_owner(config=None):
     from vibe.binding_admission import reset_in_progress
     from storage.mobile_store import owner_unavailable
 
-    from storage import mobile_read_proof
     try:
         config = config or V2Config.load()
         cloud = config.remote_access.vibe_cloud
         if reset_in_progress() or cloud.runtime_credentials() is None:
             raise owner_unavailable("cloud_unavailable")
         result = permissions.get_current_permissions(config)
-    except permissions.PermissionsError as exc:
-        outage = isinstance(exc, permissions.PermissionsUnavailableError) or (
-            isinstance(exc, permissions.PermissionsBackendError) and permissions.is_backend_unavailable_status(exc.status))
-        if not outage:
-            mobile_read_proof.observe(None)
-        raise owner_unavailable("cloud_unavailable") from None
-    except (FileNotFoundError, OSError, ValueError):
+    except (permissions.PermissionsError, FileNotFoundError, OSError, ValueError):
         raise owner_unavailable("cloud_unavailable") from None
     if result.source != "live":
         raise owner_unavailable("cloud_unavailable")
     instance = result.projection["instance"]
     record = result.projection["access"].get("owner")
     if not cloud.instance_id or instance["id"] != cloud.instance_id:
-        mobile_read_proof.observe(None)
         raise owner_unavailable("cloud_unavailable")
     if not isinstance(record, dict):
-        mobile_read_proof.observe(None)
         raise owner_unavailable("owner_record_missing")
     subject = record.get("user_id")
     if "user_id" in record and (not isinstance(subject, str) or not subject.strip() or subject != subject.strip()):
-        mobile_read_proof.observe(None)
         raise owner_unavailable("owner_record_missing")
-    mobile_read_proof.observe(subject)
     email = (record.get("email") or "").strip().casefold()
     if subject is None and not email:
         raise owner_unavailable("cloud_owner_subject_unsupported")

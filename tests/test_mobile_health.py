@@ -595,7 +595,7 @@ def mobile_http(monkeypatch, tmp_path, store):
     config.remote_access.vibe_cloud.instance_kind = "personal"
     config.remote_access.vibe_cloud.instance_secret = "fake-test-secret"
     config.save()
-    monkeypatch.setattr(permissions, "get_current_permissions", lambda *_args: SimpleNamespace(
+    monkeypatch.setattr(permissions, "_get_current_permissions", lambda *_args: SimpleNamespace(
         source="live", projection=projection,
     ))
     ui_server._auth_ratelimit.clear()

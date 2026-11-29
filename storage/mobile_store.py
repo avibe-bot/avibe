@@ -955,10 +955,10 @@ class MobileStore:
 
     @staticmethod
     def read_enrollment(conn):
-        row = conn.execute('SELECT id,instance_id,owner_subject,last_seen FROM devices WHERE revoked_at IS NULL '
+        row = conn.execute('SELECT id,instance_id,owner_subject,last_seen,metrics FROM devices WHERE revoked_at IS NULL '
                            'ORDER BY created_at DESC LIMIT 1').fetchone()
         if row and row[3] > _after(_now(), days=-60):
-            return dict(id=row[0], instance_id=row[1], owner_subject=row[2])
+            return dict(id=row[0], instance_id=row[1], owner_subject=row[2], grant=_hash(row[4]))
         return None
 
     @staticmethod

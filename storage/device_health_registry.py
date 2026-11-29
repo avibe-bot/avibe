@@ -68,6 +68,17 @@ def pair(store, payload, identity):
         return result
 
 
+def record_disconnect_intent(conn, mid):
+    """Keep the exact enrollment's last full-disconnect intent past worker cleanup/expiry.
+
+    Same registry transaction as the intent and SID tombstone; no Health storage I/O.
+    """
+    conn.exec_driver_sql('INSERT INTO state_meta(key,value_json,updated_at) VALUES(?,?,?) '
+                         'ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at',
+                         ('device.health.disconnect.' + mid, json.dumps(secrets.token_hex(16)),
+                          datetime.now(timezone.utc).isoformat()))
+
+
 def queue_disconnect(conn, binding, subject, device, *, sids, remove_pairing, codes_only=False):
     """Commit the exact cleanup targets with the session tombstone. No private DB IO."""
     condition = (links.c.code_hash.is_not(None) & links.c.issuer_sid.in_(sids))
@@ -85,9 +96,8 @@ def queue_disconnect(conn, binding, subject, device, *, sids, remove_pairing, co
         intent = case((links.c.cleanup_pending == 1, 1), else_=2) if codes_only else 1
         conn.execute(links.update().where(*scope).values(cleanup_pending=intent, ticket_hash=None))
         if not codes_only:
-            from storage.mobile_read_proof import invalidate_device_locked
             for mid in targets:
-                invalidate_device_locked(mid)
+                record_disconnect_intent(conn, mid)
     return targets
 
 

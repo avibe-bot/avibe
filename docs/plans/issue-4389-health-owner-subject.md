@@ -125,27 +125,35 @@ For schedule consumers, `prepare_schedule_proof()` runs outside locks **after**
 local caller/link preflight. Its boolean result is not authorization. At actual
 release, `validate_schedule_proof_locked(config, registry_conn, health_conn=...)`
 returns the instance/binding/pairing epoch, exact owner subject and age, or a
-miss. It does not take another lock or query Cloud. The caller holds config,
+miss. It uses the caller's transactions, reloads current config inside the
+config fence and never queries Cloud. The caller holds config,
 main registry and the private writer transaction, checks the exact target link,
 current credential, stored operation, policy and ACL, and repeats at poll wake
 or push handoff. This interface does not authorize any Health mutation or
 link issue, redeem or rotation. This issuer stage requires an active Health
 enrollment; a schedule-only phone must not be asked for Health consent.
 
-The config, registry and private-store fences cover the instance and pairing
-epoch, device binding, reset intent, exact active enrollment, immutable owner
-subject, history owner and any unresolved legacy candidates. Queuing a full
-disconnect or deferred owner check invalidates that device's proof immediately;
-code-only cleanup and unrelated devices do not. Health live verifiers, including
-status preflight and non-retiring/deferred checks, invalidate contrary proof
-without deleting data. A sweep reserves its slot before I/O, so an older
-answer cannot publish over a committed invalidation. A fast-path read checks
-proof after cleanup and lock acquisition and audits the result in the same
-private transaction. On a miss the ordinary live path (including the status
-preflight and `legacy_owner_unproven` recovery) is unchanged.
+**Hard local fences.** At issue and use compare the paired instance, epoch and
+binding; pending or retired reset operation; exact active enrollment and its
+confirmed metrics; immutable subject, history owner and unresolved legacy
+candidates. The registry transaction records a new generation when it queues
+a full disconnect or deferred owner check for this enrollment. It remains
+after completion or expiry; code-only cleanup and unrelated devices do not
+change it. Retiring a reset marker atomically preserves its operation, even
+when unbind was denied. Neither transition writes the proof artifact. Malformed
+proof never opens private SQLite. Retention cleanup runs outside the registry
+writer; the final check, snapshot and read audit share the serving transaction.
 
-The accepted exposure is time, not volume: a transfer known only to Cloud may
-leave metadata and retained Health values readable through the CLI for less
+**Best-effort early invalidation.** Every live permissions GET honors its own
+answer. A contrary or malformed answer attempts an immediate, non-waiting
+veto; inability to record it never changes the permissions result. A recorded
+veto defeats older sweep reservations. A crash, busy writer or failed file
+replacement can lose a veto, not extend the original deadline. On any miss,
+the ordinary live path (including redacted status preflight, verified transfer
+retirement and `legacy_owner_unproven` preservation) is unchanged.
+
+The accepted exposure is time, not volume: an unobserved transfer or a lost
+veto can leave metadata and retained Health values readable for less
 than three minutes. Queries can cover earlier phones and span all retained
 history. This grants no sync, refresh or remote access. Same-user arbitrary
 shell code can already read/change private SQLite and can also forge this

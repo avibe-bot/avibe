@@ -10,6 +10,7 @@ from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from functools import wraps
 import json
+import math
 import os
 import secrets
 import sqlite3
@@ -23,7 +24,7 @@ from config.v2_config import V2Config, config_file_lock
 from core.mobile_health_contract import MobileError
 from storage.mobile_store import MobileStore, mobile_store_path
 from vibe.account_session_revoke import pairing_epoch
-from vibe.binding_admission import reset_in_progress
+from vibe.binding_admission import reset_generation, reset_in_progress
 from vibe.connection_settings import suspend_elapsed
 from vibe.device_metadata import binding_key
 from vibe.runtime import current_process_owns_service_instance, process_start_token, service_lock_held_by
@@ -52,11 +53,11 @@ def _slot():
 
 
 @contextmanager
-def _registry():
+def _registry(*, timeout=5):
     # Both registry checks are primary-key reads. Do not initialize/migrate the
     # main database or load its ORM in a fresh CLI process just to check them.
     uri = paths.get_sqlite_state_path().as_uri() + '?mode=rw'
-    with closing(sqlite3.connect(uri, uri=True, isolation_level=None, timeout=5)) as conn:
+    with closing(sqlite3.connect(uri, uri=True, isolation_level=None, timeout=timeout)) as conn:
         conn.execute('BEGIN IMMEDIATE')
         yield conn  # no registry writes; close releases the reservation
 
@@ -72,6 +73,7 @@ def _optional(fn):
     return attempt
 
 
+@_optional
 def invalidate_device_locked(mid):
     """At full disconnect/owner-check intent, even if the worker later expires."""
     if _slot().get('device') == mid:
@@ -79,10 +81,11 @@ def invalidate_device_locked(mid):
 
 
 def observe(subject):
-    """Before returning live Health evidence, durably veto any conflicting slot."""
-    if not _slot():
+    """Best-effort veto only; never delay a general permissions GET for a registry writer."""
+    hint = _slot()
+    if not hint or (subject and hint.get('subject') == subject):
         return
-    with _registry():
+    with _registry(timeout=0):
         record = _slot()
         if record and (not subject or record.get('subject') != subject):
             write_atomic(_path(), '{}')
@@ -90,9 +93,10 @@ def observe(subject):
 
 def _scope(cfg):
     cloud = cfg.remote_access.vibe_cloud
-    if reset_in_progress() or cloud.instance_kind != 'personal' or cloud.runtime_credentials() is None:
+    reset = reset_generation()
+    if reset is None or cloud.instance_kind != 'personal' or cloud.runtime_credentials() is None:
         return None
-    return [cloud.instance_id, pairing_epoch(cfg), binding_key(cloud.instance_id, cloud.session_secret)]
+    return [cloud.instance_id, pairing_epoch(cfg), binding_key(cloud.instance_id, cloud.session_secret), reset]
 
 
 def _pending(conn, mid):
@@ -103,16 +107,42 @@ def _pending(conn, mid):
     ).fetchone() is not None
 
 
+def _intent_generation(conn, mid):
+    execute = getattr(conn, 'exec_driver_sql', None) or conn.execute
+    row = execute('SELECT value_json FROM state_meta WHERE key=?', ('device.health.disconnect.' + mid,)).fetchone()
+    return json.loads(row[0]) if row else 'initial'
+
+
 def _generation(pid):
     if type(pid) is not int or pid <= 0 or not (sys.platform.startswith('linux') or sys.platform in ('darwin', 'win32')):
         return None
     return process_start_token(pid) if service_lock_held_by(pid) else None
 
 
-def _age(record):
+def _well_formed(record):
+    def text(value):
+        return isinstance(value, str) and bool(value) and value == value.strip()
+
+    def hex_key(value, size):
+        return isinstance(value, str) and len(value) == size and all(c in '0123456789abcdef' for c in value)
+
+    scope = record.get('scope')
     started = record.get('verified')
-    if type(started) not in (int, float) or not record.get('generation'):
+    return (set(record) == {'scope', 'device', 'subject', 'pid', 'generation', 'attempt', 'verified', 'grant', 'intent'}
+            and isinstance(scope, list) and len(scope) == 4 and text(scope[0])
+            and (scope[3] == 'initial' or hex_key(scope[3], 32))
+            and (record['intent'] == 'initial' or hex_key(record['intent'], 32)) and hex_key(record['grant'], 64)
+            and hex_key(scope[1], 64) and hex_key(scope[2], 64)
+            and text(record['device']) and text(record['subject']) and text(record['generation'])
+            and type(record['pid']) is int and 0 < record['pid'] <= 2**31 - 1
+            and hex_key(record['attempt'], 32)
+            and type(started) in (int, float) and 0 <= started < 2**63 and math.isfinite(started))
+
+
+def _age(record):
+    if not _well_formed(record):
         return None
+    started = record['verified']
     try:
         if _generation(record.get('pid')) == record['generation']:
             age = suspend_elapsed() - started
@@ -134,11 +164,12 @@ def reserve(store, config, observed):
         if not scope or scope != _scope(config) or not observed:
             return None
         with _registry() as reg, store.transaction() as db:
-            dev = store.active_device(db)
+            dev = MobileStore.read_enrollment(db)
             if (not dev or dev['id'] != observed['id'] or not dev['owner_subject'] or dev['instance_id'] != scope[0]
                     or _pending(reg, dev['id'])):
                 return None
-            record = dict(scope=scope, device=dev['id'], subject=dev['owner_subject'], pid=pid, generation=generation)
+            record = dict(scope=scope, device=dev['id'], subject=dev['owner_subject'], pid=pid, generation=generation,
+                          intent=_intent_generation(reg, dev['id']), grant=dev['grant'])
             old = _slot()
             if all(old.get(k) == v for k, v in record.items()):
                 record['verified'] = old.get('verified')
@@ -151,7 +182,8 @@ def _admitted(record, db, reg):
     dev = MobileStore.read_enrollment(db)
     return (dev and dev['id'] == record.get('device') and dev['instance_id'] == record['scope'][0]
             and dev['owner_subject'] and dev['owner_subject'] == record.get('subject')
-            and not _pending(reg, dev['id']) and MobileStore.read_owner_settled(db, dev['owner_subject']))
+            and dev['grant'] == record['grant'] and _registry_admits(record, reg)
+            and MobileStore.read_owner_settled(db, dev['owner_subject']))
 
 
 @_optional
@@ -178,25 +210,29 @@ def local_result(operation):
     hint = _slot()
     if _age(hint) is None:
         return None
+    with config_file_lock(), _registry() as reg:
+        if (hint != _slot() or _scope(V2Config.load()) != hint['scope'] or _age(hint) is None
+                or not _registry_admits(hint, reg)):
+            return None
+        try:
+            store = MobileStore(existing_only=True)
+        except MobileError:
+            return None
+    # May prune history and publish scheduling hints: never take the shared
+    # registry writer until this finishes. A hint cannot authorize disclosure.
+    store.cleanup()
     with config_file_lock():
         scope = _scope(V2Config.load())
-        if not scope or scope != hint.get('scope'):
-            return None
-        with _registry() as reg:
+        with _registry() as reg, store.transaction() as db:
             record = _slot()
-            if record.get('scope') != scope or _age(record) is None or not isinstance(record.get('device'), str):
+            if not _validated_locked(record, scope, reg, db):
                 return None
-            if _pending(reg, record['device']):
-                return None
-            try:
-                store = MobileStore(existing_only=True)
-            except MobileError:
-                return None  # A surviving hint cannot replace the live status preflight.
-            store.cleanup()
-            with store.transaction() as db:
-                if not _validated_locked(record, scope, reg, db):
-                    return None
-                return operation(store, db)
+            return operation(store, db)
+
+
+def _registry_admits(record, reg):
+    mid = record['device']
+    return not _pending(reg, mid) and _intent_generation(reg, mid) == record['intent']
 
 
 @dataclass(frozen=True)
@@ -209,7 +245,9 @@ class OwnerProof:
 
 
 def _validated_locked(record, scope, registry, db):
-    if not scope or scope != record.get('scope') or not _admitted(record, db, registry) or reset_in_progress():
+    if not _well_formed(record) or not scope or scope != record['scope'] or reset_in_progress():
+        return None
+    if not _admitted(record, db, registry):
         return None
     age = _age(record)
     return None if age is None else OwnerProof(scope[0], scope[2], scope[1], record['subject'], age)
@@ -225,7 +263,10 @@ def validate_schedule_proof_locked(config, registry_conn, *, health_conn=None) -
     """
     if health_conn is None or not health_conn.in_transaction:
         return None
-    return _validated_locked(_slot(), _scope(config), registry_conn, health_conn)
+    scope = _scope(V2Config.load())  # Caller may have loaded its config before acquiring the fence.
+    if not scope or scope != _scope(config):
+        return None
+    return _validated_locked(_slot(), scope, registry_conn, health_conn)
 
 
 _flight_lock = threading.Lock()

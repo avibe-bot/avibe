@@ -183,6 +183,7 @@ def test_rejected_unbind_restores_intent_without_connecting_or_sending(reset_hos
     assert unbind.last_result(cfg, operation=op) == expected
     assert unbind.last_result(cfg, operation='fee333ee-ed9c-42fd-bace-1ee148a67c56') is None
     assert not gate.reset_in_progress()
+    assert gate.reset_generation() == op.replace('-', '')  # Retiring the marker preserves the generation on denial.
     assert remote._connector_requested_path().exists() is requested
     assert reset._stamp(V2Config.load().remote_access.vibe_cloud) == record['source']
     assert workspace.read_text() == 'keep' and local._installation_id() is not None
