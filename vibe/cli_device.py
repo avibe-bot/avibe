@@ -298,11 +298,12 @@ def _health_verbs(verbs) -> None:
         ),
         error_help_command="vibe device health disconnect --help",
     )
+    _add_device(disconnect)
     disconnect.add_argument(
         "--erase",
         action="store_true",
-        help="Also delete the Health data stored on this instance (the Health app keeps its own). Only when "
-        "the user asks to delete it or confirms that",
+        help="Instead stop every iPhone and delete the Health data stored on this instance (the Health app "
+        "keeps its own). Only when the user asks to delete it or confirms that. Not with --device",
     )
 
 
@@ -333,6 +334,10 @@ HEALTH = Capability(
         ),
     },
     error_next={
+        "erase_is_all_devices": (
+            "--erase stops every iPhone and deletes the Health data on this instance, so it takes no --device. "
+            "To stop one iPhone and keep the data, run `vibe device health disconnect --device ID`."
+        ),
         "not_connected": "Health is not connected. Run `vibe device health connect`; the user approves on the iPhone.",
         "confirmation_required": (
             "Some metrics are not connected yet. Run `vibe device health connect`; the others keep syncing."
@@ -407,6 +412,15 @@ def next_for_error(capability: Capability | None, code: str, fields: dict) -> st
     own = capability.error_next if capability else {}
     template = own.get(code) or ERROR_NEXT.get(code) or "Run `vibe device list`."
     return template.format_map(_Fields(fields))
+
+
+def refuse_combination(args) -> dict | None:
+    """Refusals the parser cannot express with a useful ``next``; None when the arguments stand."""
+
+    if getattr(args, "device_command", None) == "health" and getattr(args, "device_verb", None) == "disconnect":
+        if args.erase and args.device:
+            return error_payload("erase_is_all_devices", next_for_error(HEALTH, "erase_is_all_devices", {}))
+    return None
 
 
 def success_payload(kind: str, body: dict) -> dict:
