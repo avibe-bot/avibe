@@ -1028,11 +1028,8 @@ private final class FakeDeviceChannel: DeviceChannelRequesting, @unchecked Senda
         }
     }
 
-    /// Every request, in arrival order. Requests arrive from concurrent
-    /// tasks, so the list is guarded.
-    var requests: [Request] { lock.withLock { recorded } }
-    private var recorded: [Request] = []
-    private let lock = NSLock()
+    /// Every request, in arrival order.
+    private(set) var requests: [Request] = []
     var respond: (Request) throws -> DeviceChannelResponse = { _ in
         DeviceChannelResponse(status: 503, body: nil, retryAfter: nil)
     }
@@ -1105,12 +1102,16 @@ private final class FakeDeviceChannel: DeviceChannelRequesting, @unchecked Senda
         XCTAssertGreaterThanOrEqual(requests.count, count)
     }
 
+    /// On the main actor: concurrent callers (a withdrawal, a challenge, a
+    /// poll) take the log, the pauses, the gate and the instance model one
+    /// at a time.
+    @MainActor
     func send(
         origin: String, route: DeviceChannelRoute, bearer: String?, method: String,
         path: DeviceChannelPath, body: [String: Any]?, timeout: TimeInterval
     ) async throws -> DeviceChannelResponse {
         let request = Request(origin: origin, route: route, bearer: bearer, method: method, path: path, body: body)
-        lock.withLock { recorded.append(request) }
+        requests.append(request)
         if let index = pauses.firstIndex(where: { $0.request == nil && $0.match(request) }) {
             let pause = pauses.remove(at: index)
             pause.request = request
