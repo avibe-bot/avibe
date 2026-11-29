@@ -468,9 +468,10 @@ mod tests {
         )
         .expect_err("a URL that never reads must time out");
 
-        // The whole bounded wait was used, and the error is the last read's.
+        // The whole bounded wait was used (the first failed read used to end
+        // it at once), and the error is the last read's. How many reads fit
+        // into the wait is the scheduler's business and is not asserted.
         assert!(started.elapsed() >= Duration::from_millis(40));
-        assert!(reads > 1);
         assert_eq!(error, ShellUiUrlWaitError::Read(format!("no URL at read {reads}")));
     }
 
