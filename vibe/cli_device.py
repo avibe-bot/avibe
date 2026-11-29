@@ -149,8 +149,8 @@ _TIMED_REQUEST_NEXT = {
         "It stays set until {device} receives the cancel. This Session is called back when it ends."
     ),
     "cancel:expired": (
-        "This cancel did not reach {device} in time, so nothing was removed and the item keeps its state. "
-        "Run the same cancel again if the user still wants it gone."
+        "This cancel attempt expired before it started the removal, so the item keeps its state (set or "
+        "unknown in its list). Run the same cancel again if the user still wants it gone."
     ),
 }
 

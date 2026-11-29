@@ -83,7 +83,7 @@ def test_success_and_error_use_the_standard_envelope(monkeypatch, capsys):
         ("alarm", {"operation": "alarm.cancel", "state": "waiting_for_device", "notified": False},
          "stays set until My iPhone receives the cancel"),
         ("alarm", {"operation": "alarm.cancel", "state": "expired", "notified": False},
-         "nothing was removed and the item keeps its state. Run the same cancel again"),
+         "expired before it started the removal, so the item keeps its state"),
         ("alarm", {"operation": "alarm.create", "state": "declined", "reason": "permission_denied", "notified": True},
          "iOS Settings > Avibe"),
         ("reminder", {"operation": "reminder.create", "state": "failed", "reason": "app_update_required",
