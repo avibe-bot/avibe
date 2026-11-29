@@ -132,6 +132,10 @@ body {
   min-height: 18px;
 }
 
+.origin[hidden] {
+  display: none;
+}
+
 .origin code {
   font-family: var(--font-mono);
   font-size: 12px;
