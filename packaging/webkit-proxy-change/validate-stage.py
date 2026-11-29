@@ -250,7 +250,7 @@ def validate_late(out: Path, cases_path: Path) -> None:
             # What the page showed: alert elements and toasts added since the reset.
             "alerts", "toasts", "alertText", "gapMs",
             # Option 2: a request from a private store, and one to the parent domain.
-            "ownSni", "ownConnections", "withCookie", "parent", "pageCookies", "matched", "copied", "attributes")
+            "ownSni", "ownConnections", "withCookie", "ownCookie", "parent", "pageCookies", "matched", "copied", "attributes")
     report = {}
     for case in cases:
         rows = [e for e in events if e.get("event") == "client" and e.get("case") == case["id"]]

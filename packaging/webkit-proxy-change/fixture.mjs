@@ -437,6 +437,8 @@ const control = http.createServer(async (req,res) => {
         // milliseconds since the mark's event (at most 40).
         own:requests.filter(e => !e.proxyConnection).slice(0, 40).map(e => `${e.method} ${e.path}${e.id ? '?id=' + e.id : ''}`),
         ownAt:requests.filter(e => !e.proxyConnection).slice(0, 40).map(e => e.time),
+        // Whether each of those carried the session cookie.
+        ownCookie:requests.filter(e => !e.proxyConnection).slice(0, 40).map(e => Boolean(e.sessionCookie)),
         // The names WebKit's own connections were opened for (another name
         // than the host's is a coalesced connection), how many requests
         // carried the session cookie on each side, and what the parent

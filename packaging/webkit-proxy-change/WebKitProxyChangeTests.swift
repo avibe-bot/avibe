@@ -122,11 +122,10 @@ private final class Browser: NSObject, WKNavigationDelegate {
     /// stand-in instance says whether and how its request arrived.
     ///
     /// `host`: another host than the case's (the parent domain, as avibe.bot
-    /// is to an instance). `privateStore`: the view is on the store
-    /// `seedPrivateStore()` made, not on the page's.
-    func otherViewLoad(_ path: String, host: String? = nil, privateStore: Bool = false) {
+    /// is to an instance).
+    func otherViewLoad(_ path: String, host: String? = nil) {
         let configuration = WKWebViewConfiguration()
-        configuration.websiteDataStore = privateStore ? (otherStore ?? .nonPersistent()) : store
+        configuration.websiteDataStore = store
         let other = WKWebView(frame: .zero, configuration: configuration)
         other.navigationDelegate = self
         otherView = other
@@ -139,18 +138,31 @@ private final class Browser: NSObject, WKNavigationDelegate {
         otherView = nil
     }
 
-    /// Option 2: a store that exists only in memory, with no route, given
-    /// the one session cookie of the case's host from the page's store
-    /// through WebKit's cookie store. Says how many cookies the page's
-    /// store had, how many matched, how many the private store then holds,
-    /// and the copied cookie's attributes; never its value.
+    /// Option 2, in the App's order. A WebView on a new store that exists
+    /// only in memory, with no route and no cookie, loads a path of the
+    /// host (`/api/csrf-token` needs no session). Nothing waits for it.
+    func privateViewLoad(_ path: String) {
+        let target = WKWebsiteDataStore.nonPersistent()
+        otherStore = target
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = target
+        let other = WKWebView(frame: .zero, configuration: configuration)
+        other.navigationDelegate = self
+        otherView = other
+        other.load(URLRequest(url: URL(string: "https://\(fixture.host)\(path)")!))
+    }
+
+    /// Then that store is given the one session cookie of the case's host
+    /// from the page's store through WebKit's cookie store. Says how many
+    /// cookies the page's store had, how many matched, how many the private
+    /// store then holds of that name, and the copied cookie's attributes;
+    /// never its value.
     func seedPrivateStore() async -> [String: Any] {
+        guard let target = otherStore else { return ["ok": false, "error": "no private store"] }
         let all = await store.httpCookieStore.allCookies()
         let own = all.filter { $0.name == "__Host-vibe_remote_session" && $0.domain == fixture.host }
-        let target = WKWebsiteDataStore.nonPersistent()
         for cookie in own { await target.httpCookieStore.setCookie(cookie) }
-        let copied = await target.httpCookieStore.allCookies()
-        otherStore = target
+        let copied = await target.httpCookieStore.allCookies().filter { $0.name == "__Host-vibe_remote_session" }
         let attributes = copied.first.map {
             "httpOnly=\($0.isHTTPOnly) secure=\($0.isSecure) session=\($0.expiresDate == nil) path=\($0.path) domain=\($0.domain == fixture.host ? "host" : "other")"
         } ?? "none"
@@ -158,46 +170,13 @@ private final class Browser: NSObject, WKNavigationDelegate {
                 "copied": copied.count, "attributes": attributes]
     }
 
-    /// The App launched in the background for a take has no page: the
-    /// session cookie must be readable from the account's persistent store
-    /// with no WebView on it. A persistent store nothing was ever loaded in
-    /// gets a session cookie through the cookie store, and it is read back
-    /// the same way, waited for 5 s at most; what was read seeds a private
-    /// store, whose view the caller then loads. Says whether the read
-    /// answered, in how many ms, and what it found; never a value.
-    /// Not covered: a cookie an earlier process wrote to disk.
-    func seedPrivateStoreFromAColdStore() async -> [String: Any] {
-        let cold = WKWebsiteDataStore(forIdentifier: UUID())
-        var properties: [HTTPCookiePropertyKey: Any] = [
-            .name: "__Host-vibe_remote_session", .value: "gate-cold", .domain: fixture.host, .path: "/",
-            .secure: "TRUE",
-        ]
-        properties[HTTPCookiePropertyKey("HttpOnly")] = "TRUE"
-        guard let cookie = HTTPCookie(properties: properties) else { return ["ok": false, "error": "no cookie made"] }
-        await cold.httpCookieStore.setCookie(cookie)
-        let started = ProcessInfo.processInfo.systemUptime
-        let read: [HTTPCookie]? = await withCheckedContinuation { continuation in
-            var answered = false
-            cold.httpCookieStore.getAllCookies { cookies in
-                guard !answered else { return }
-                answered = true
-                continuation.resume(returning: cookies)
-            }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 5) {
-                guard !answered else { return }
-                answered = true
-                continuation.resume(returning: nil)
-            }
-        }
-        let elapsed = Int((ProcessInfo.processInfo.systemUptime - started) * 1000)
-        guard let read else { return ["ok": false, "error": "the cookie store did not answer in 5 s", "ms": elapsed] }
-        let own = read.filter { $0.name == "__Host-vibe_remote_session" && $0.domain == fixture.host }
-        let target = WKWebsiteDataStore.nonPersistent()
-        for cookie in own { await target.httpCookieStore.setCookie(cookie) }
-        otherStore = target
-        let attributes = own.first.map { "httpOnly=\($0.isHTTPOnly) secure=\($0.isSecure) path=\($0.path)" } ?? "none"
-        return ["ok": own.count == 1, "pageCookies": read.count, "matched": own.count, "ms": elapsed,
-                "attributes": attributes]
+    /// And then the document in that view asks a path, as the App's client
+    /// does. Nothing waits for it.
+    func privateViewFetch(_ path: String) {
+        otherView?.callAsyncJavaScript(
+            "return (await fetch(path, {credentials: 'same-origin', cache: 'no-store'})).status;",
+            arguments: ["path": path], in: nil, in: .defaultClient
+        ) { _ in }
     }
 
     /// The private store is released, as the App releases it with its client.
@@ -1070,9 +1049,13 @@ final class WebKitProxyChangeTests: XCTestCase {
                     await browser.route("direct", allowFailover: true)
                     browser.otherViewLoad("/api/push/gate", host: "webkit-proxy.test")
                 } else {
+                    // The App's order: the document, then the session, then
+                    // a request that needs it.
+                    browser.privateViewLoad("/api/csrf-token")
+                    try await Task.sleep(for: .seconds(2))
                     let seeded = await browser.seedPrivateStore()
                     await browser.record("private-store-seeded", seeded)
-                    browser.otherViewLoad("/api/csrf-token", privateStore: true)
+                    browser.privateViewFetch("/api/gate-own?id=background")
                 }
                 try await Task.sleep(for: .seconds(4))
                 let own = try await control("/gate-summary?host=\(fixture.host)&since=\(mark)")
@@ -1104,7 +1087,11 @@ final class WebKitProxyChangeTests: XCTestCase {
                     // In front: a voice take asks from the private store
                     // while the page is in use.
                     let front = (try await control("/gate-mark"))["count"] as? Int ?? 0
-                    browser.otherViewLoad("/api/csrf-token", privateStore: true)
+                    browser.privateViewLoad("/api/csrf-token")
+                    try await Task.sleep(for: .seconds(2))
+                    let seededInFront = await browser.seedPrivateStore()
+                    await browser.record("private-store-seeded-front", seededInFront)
+                    browser.privateViewFetch("/api/gate-own?id=front")
                     // The page is made to ask too, as on any return.
                     _ = await browser.setVisible(false)
                     try await Task.sleep(for: .milliseconds(300))
@@ -1112,16 +1099,6 @@ final class WebKitProxyChangeTests: XCTestCase {
                     try await Task.sleep(for: .seconds(12))
                     let inFront = try await control("/gate-summary?host=\(fixture.host)&since=\(front)")
                     await browser.record("front-asked", inFront)
-                    if !busy {
-                        // And from a persistent store with no WebView on it.
-                        let coldMark = (try await control("/gate-mark"))["count"] as? Int ?? 0
-                        let cold = await browser.seedPrivateStoreFromAColdStore()
-                        await browser.record("cold-store-seeded", cold)
-                        browser.otherViewLoad("/api/csrf-token?id=cold", privateStore: true)
-                        try await Task.sleep(for: .seconds(4))
-                        let coldAsked = try await control("/gate-summary?host=\(fixture.host)&since=\(coldMark)")
-                        await browser.record("cold-asked", coldAsked)
-                    }
                 }
                 _ = try? await browser.observe("page-after", expression: "window.__gate.snapshot()")
             } catch { failure = error }

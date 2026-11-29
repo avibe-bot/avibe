@@ -42,9 +42,10 @@ final class ProbeApp: UIResponder, UIApplicationDelegate {
 /// written. That process is then killed. `resume`: a new process asks the
 /// same store for its cookies before it has made any WebView, bounded at
 /// 5 s, and says whether WebKit answered, in how many ms, and how many
-/// matched; then again after 2 s; then again after a WebView on a store in
-/// memory loaded a blank document; then again after a WebView on the named
-/// store did. Never a value.
+/// matched; then again right after a WebView on a store in memory was made
+/// (nothing loaded); then again at the moment that view finished loading a
+/// document over the network (the App's order: its hidden client loads its
+/// document, then copies the session). Never a value.
 private struct CookieColdRequest {
     let phase: String
     let storeID: UUID
@@ -67,13 +68,28 @@ private struct CookieColdRequest {
 }
 
 @MainActor
-private final class CookieColdRunner {
+private final class CookieColdRunner: NSObject, WKNavigationDelegate {
+    private var loading: CheckedContinuation<Bool, Never>?
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { finish(true) }
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { finish(false) }
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        finish(false)
+    }
+    private func finish(_ loaded: Bool) {
+        loading?.resume(returning: loaded)
+        loading = nil
+    }
+
     private static let name = "__Host-vibe_remote_session"
     private static let host = "cookie-cold.webkit-proxy.test"
     private let request: CookieColdRequest
     private var views: [WKWebView] = []
 
-    init(request: CookieColdRequest) { self.request = request }
+    init(request: CookieColdRequest) {
+        self.request = request
+        super.init()
+    }
 
     func run() async {
         do {
@@ -97,12 +113,26 @@ private final class CookieColdRunner {
             let store = WKWebsiteDataStore(forIdentifier: request.storeID)
             var result: [String: Any] = ["storeMadeMs": Int((ProcessInfo.processInfo.systemUptime - started) * 1000)]
             result["cold"] = await read(store)
-            try await Task.sleep(for: .seconds(2))
-            result["again"] = await read(store)
-            await blank(on: .nonPersistent())
-            result["afterAViewInMemory"] = await read(store)
-            await blank(on: store)
-            result["afterAViewOnTheStore"] = await read(store)
+            let configuration = WKWebViewConfiguration()
+            configuration.websiteDataStore = .nonPersistent()
+            let view = WKWebView(frame: .zero, configuration: configuration)
+            view.navigationDelegate = self
+            views.append(view)
+            result["afterAViewWasMade"] = await read(store)
+            let loadStarted = ProcessInfo.processInfo.systemUptime
+            let loaded: Bool = await withCheckedContinuation { continuation in
+                loading = continuation
+                view.load(URLRequest(url: request.controlURL.appendingPathComponent("health")))
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .seconds(10))
+                    self?.finish(false)
+                }
+            }
+            // At once, in the turn the load finished in.
+            var atTheLoad = await read(store)
+            atTheLoad["loaded"] = loaded
+            atTheLoad["loadMs"] = Int((ProcessInfo.processInfo.systemUptime - loadStarted) * 1000)
+            result["afterALoadInMemory"] = atTheLoad
             try await record("lifecycle_result", result)
             try await record("lifecycle_done", [:])
         } catch {
@@ -131,16 +161,6 @@ private final class CookieColdRunner {
         let own = cookies.filter { $0.name == Self.name && $0.domain == Self.host }
         return ["answered": true, "ms": ms, "cookies": cookies.count, "matched": own.count,
                 "httpOnly": own.first?.isHTTPOnly ?? false, "secure": own.first?.isSecure ?? false]
-    }
-
-    /// A WebView on `store` loads a blank document and is kept.
-    private func blank(on store: WKWebsiteDataStore) async {
-        let configuration = WKWebViewConfiguration()
-        configuration.websiteDataStore = store
-        let view = WKWebView(frame: .zero, configuration: configuration)
-        views.append(view)
-        view.loadHTMLString("<p>blank</p>", baseURL: nil)
-        try? await Task.sleep(for: .seconds(2))
     }
 
     private func record(_ step: String, _ result: [String: Any]) async throws {

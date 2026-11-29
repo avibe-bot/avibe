@@ -64,9 +64,10 @@ export function makeGate(distDir, log) {
       const p = details.path;
       // The instance's session cookie, as `vibe/remote_access.py` sets it:
       // host-only, HttpOnly, Secure. Only whether a request carried it is
-      // logged.
+      // logged. Given with a page of the instance, never by an `/api/`
+      // answer: a view that only asks the API has it by being given it.
       const sessionCookie = /(^|;\s*)__Host-vibe_remote_session=/.test(req.headers.cookie ?? '');
-      if (!sessionCookie) {
+      if (!sessionCookie && !p.startsWith('/api/')) {
         res.setHeader('set-cookie', '__Host-vibe_remote_session=gate-session; Path=/; Secure; HttpOnly; SameSite=Lax');
       }
       log('gate_request', {
