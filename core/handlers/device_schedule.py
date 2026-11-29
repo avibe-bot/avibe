@@ -191,6 +191,22 @@ def _after_enqueue(ctx, request):
         sub = exact_native_target(db, owner.binding, owner.subject, row['device_id'])
         if sub is None:
             return {'request': queue.public(req)}
+        private.execute('DELETE FROM channel_pushes WHERE at<=?', (now - 3600,))
+        if private.execute('SELECT count(*) FROM channel_pushes WHERE device_id=?', (row['device_id'],)).fetchone()[0] >= 12:
+            return {'request': queue.public(req)}
+        private.execute('INSERT INTO channel_pushes(device_id,at) VALUES(?,?)', (row['device_id'], now))
+        private.execute('UPDATE channel_requests SET alert_reserved=1 WHERE id=?', (req['id'],))
+        reserved_target = (row['epoch'], row['credential_hash'], sub['id'], sub['_delivery_generation'])
+    # The reservation commit may block. It prevents duplicate sends; it is not
+    # permission to disclose the title. Prepare again without holding any lock.
+    with _release(ctx=ctx, existing_queue=True) as (db, private, owner, now, _):
+        row, req = _stored_schedule(private, db, owner, now, request['id'])
+        sub = exact_native_target(db, owner.binding, owner.subject, row['device_id'])
+        if (sub is None or (row['epoch'], row['credential_hash'], sub['id'], sub['_delivery_generation']) != reserved_target
+                or req['state'] not in queue.PENDING or req['lease_token'] or not req['alert_reserved']
+                or req['deadline'] <= now or (row['poll_id'] and (row['poll_until'] or 0) > now)
+                or not _deliverable(db, owner, row, req)):
+            return {'request': queue.public(req)}
         payload = dict(kind='device.request', operation=req['operation'], request_id=req['id'],
                        device_id=row['device_id'], link_epoch=row['epoch'], instance_id=owner.instance,
                        expires_at=queue._instant(req['deadline']), tag='device:' + req['id'],
@@ -204,11 +220,6 @@ def _after_enqueue(ctx, request):
             serialize_notification_payload(payload)
         except ValueError:
             return {'request': queue.public(req)}
-        private.execute('DELETE FROM channel_pushes WHERE at<=?', (now - 3600,))
-        if private.execute('SELECT count(*) FROM channel_pushes WHERE device_id=?', (row['device_id'],)).fetchone()[0] >= 12:
-            return {'request': queue.public(req)}
-        private.execute('INSERT INTO channel_pushes(device_id,at) VALUES(?,?)', (row['device_id'], now))
-        private.execute('UPDATE channel_requests SET alert_reserved=1 WHERE id=?', (req['id'],))
         deadline = req['deadline']
     ttl = int(deadline - time.time())
     if ttl > 0:

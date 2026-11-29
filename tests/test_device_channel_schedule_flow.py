@@ -95,11 +95,42 @@ def test_result_does_not_infer_absence_from_missing_queue(flow):
         assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='channel_requests'").fetchone()
 
 
-def test_push_discloses_only_to_exact_attested_native_target(flow, monkeypatch):
+@pytest.mark.parametrize('fence', ['allow', 'age', 'veto', 'pairing', 'rotate', 'policy', 'archive', 'operation'])
+def test_push_discloses_only_to_exact_attested_native_target(flow, monkeypatch, fence):
     from core import web_push
     from storage import device_push_registry as pushes, web_push_service
 
-    ctx, _, _, _ = flow
+    ctx, proof, provider, _ = flow
+    from storage import device_channel_registry as registry
+    from storage.mobile_store import MobileStore, mobile_store_path
+
+    def prepare():
+        # Inject a change only after the budget reservation has actually committed.
+        if not mobile_store_path().exists():
+            return True
+        with MobileStore(existing_only=True).transaction() as private:
+            if not private.execute("SELECT 1 FROM sqlite_master WHERE name='channel_pushes'").fetchone():
+                return True
+            if not private.execute('SELECT 1 FROM channel_pushes').fetchone():
+                return True
+            if fence == 'operation':
+                private.execute("UPDATE channel_requests SET operation='health.refresh'")
+        if fence == 'age':
+            proof.age_seconds = 180
+        elif fence == 'pairing':
+            proof.pairing_epoch = 'retired'
+        elif fence == 'rotate':
+            with get_cached_sqlite_engine().begin() as db:
+                db.execute(registry.links.update().values(credential_hash='rotated'))
+        elif fence == 'policy':
+            with get_cached_sqlite_engine().begin() as db:
+                db.execute(device_schedule.settings.insert().values(binding='binding', subject='person', device_id='phone', schedule_on=0))
+        elif fence == 'archive':
+            with get_cached_sqlite_engine().begin() as db:
+                db.execute(agent_sessions.update().values(status='archived'))
+        return fence != 'veto'
+
+    provider.prepare_schedule_proof = prepare
     with get_cached_sqlite_engine().begin() as db:
         for marker, logical in [('a', 'phone'), ('b', 'other')]:
             endpoint = 'https://avibe.bot/api/push/apns/' + marker * 43
@@ -108,7 +139,15 @@ def test_push_discloses_only_to_exact_attested_native_target(flow, monkeypatch):
             pushes.attest(db, sub, 'signed', 'binding', 'person', logical, 'fixture@example.invalid', 'owner')
     deliveries = []
     monkeypatch.setattr(web_push, 'send_web_push', lambda **kw: deliveries.append(kw))
+    if fence in {'age', 'veto', 'pairing', 'archive', 'operation'}:
+        with pytest.raises(MobileError):
+            create(ctx)
+        assert not deliveries
+        return
     req = create(ctx)
+    if fence != 'allow':
+        assert not req['notified'] and not deliveries
+        return
     alert, = deliveries
     assert alert['subscription']['endpoint'].endswith('a' * 43)
     assert alert['payload']['request_id'] == req['id'] and alert['payload']['intent']['title'] == req['title']
