@@ -403,11 +403,21 @@ jobs:
             }
             END { printf "%.0f %.0f %.0f\n", total, own, sibling }' "$RUNNER_TEMP/desktop-cache-inventory.tsv")
           # Margin for two observed ~375 MB manifest writes. Not a global reservation.
-          reserve=$((550000000 - sibling)); (( reserve >= 0 )) || reserve=0
-          printf 'Desktop Cargo %s/%s: %s compressed bytes, %s repository bytes in use.\n' "$RUNNER_OS" "$RUNNER_ARCH" "$bytes" "$used" >> "$GITHUB_STEP_SUMMARY"
-          if (( own + bytes <= 550000000 && used + bytes + reserve + 800000000 <= 10000000000 )); then
+          host_limit=550000000
+          headroom=800000000
+          repo_limit=10000000000
+          reserve=$((host_limit - sibling)); (( reserve >= 0 )) || reserve=0
+          reasons=()
+          if (( bytes > host_limit )); then reasons+=(archive-over-host-limit)
+          elif (( own + bytes > host_limit )); then reasons+=(existing-host-entries)
+          fi
+          if (( used + bytes + reserve + headroom > repo_limit )); then reasons+=(repository-headroom); fi
+          reason=$(IFS=,; echo "${reasons[*]:-fits}")
+          printf 'Desktop Cargo %s/%s: compressed_bytes=%s own_bytes=%s sibling_bytes=%s used_bytes=%s sibling_reserve=%s headroom=%s host_limit=%s repo_limit=%s budget=%s\n' \
+            "$RUNNER_OS" "$RUNNER_ARCH" "$bytes" "$own" "$sibling" "$used" "$reserve" "$headroom" "$host_limit" "$repo_limit" "$reason" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [[ "$reason" == fits ]]; then
             echo 'fits=true' >> "$GITHUB_OUTPUT"
-          elif (( bytes > 0 && bytes <= 550000000 && own > 0 )); then
+          elif (( bytes > 0 && bytes <= host_limit && own > 0 )); then
             # Only a measurement travels to maintenance, never the archive.
             printf '%s\n' "$bytes" > "$RUNNER_TEMP/desktop-debug-measurement.txt"
             echo "blocked_bytes=$bytes" >> "$GITHUB_OUTPUT"
