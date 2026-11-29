@@ -814,6 +814,15 @@ final class AppModel: ObservableObject {
             }
             self.directOnlyControl?.noteVoiceLoad(forInstanceURL: origin.url)
         }
+        // A request the App itself makes through a WebView of the current
+        // store, in the background: its routes get fail-over back first. A
+        // store this model no longer uses has no route of this process.
+        DirectAppRequests.begin = { [weak self] storeIdentifier in
+            guard let self, storeIdentifier == nil || storeIdentifier == self.websiteDataStore.identifier else {
+                return nil
+            }
+            return self.directPathController?.beginAppRequest()
+        }
         VoiceCaptureLoadGate.provider = { [weak self] origin, storeIdentifier in
             guard let self, let controller = self.directPathController else {
                 return .open

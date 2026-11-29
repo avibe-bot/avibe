@@ -563,7 +563,10 @@ the main Bot acts on the user's computer.
   held for as long as Avibe is there, so nothing waits: a background take's
   load rests on WebKit's own failover past the closed listener
   (`allowFailover`), a safety net rather than a guarantee, so a failure
-  there stays retryable and is never `direct_fault`. Each request that does not reach the instance is kept as
+  there stays retryable and is never `direct_fault`. In the background the
+  route has fail-over only once the App's own request has asked for it
+  (`DirectAppRequests.begin`, which this client calls before each
+  request; the direct path's section below). Each request that does not reach the instance is kept as
   which request, where it gave up (`loadp <domain> <code>`, `load …`,
   `webcontent`, `nodoc`, `js …`, `fetch0 <error> <ms>/<deadline>`,
   `http <status>`, `direct_fault`, `gate … after <ms>`) and when, for
@@ -833,6 +836,21 @@ conforms to. Without a conforming controller the App offers neither:
   and fenced by the selection and account like any other plan. Once the
   last host under it has left its route (the fallback above), it is refused
   again. The parent of an instance on any other domain is refused as before.
+- **No fail-over while the App is in the background** (automatic hosts,
+  2026-11-29). At the background the App cuts the connections its direct
+  path carries, and WebKit sends a GET that was in flight on one of them
+  again by itself; with fail-over it went on a connection of WebKit's own,
+  which the returned page then rode and no hand-over could close. So the
+  route is written without fail-over first (`closeFailoverForTheBackground`,
+  then a 50 ms wait in place, a guess until a device shows it), and with it
+  again at the return, whatever becomes of the listener. A request the App
+  itself makes in the background (a voice take, the Lock Screen card's
+  registration, the account's requests to avibe.bot) tells the direct path
+  first (`DirectAppRequests.begin` → `beginAppRequest`), and the routes
+  get fail-over back for the rest of that stay; one that began in front
+  and is still under way when the App leaves keeps fail-over for that stay. A return after such a
+  request behaves as before this rule: the connection that request left
+  takes the page.
 - **What does not work under it.** A request the App makes for the instance
   after it left the foreground: the listener is closed there and the route
   has no fail-over. Today that is the Lock Screen card's registration when

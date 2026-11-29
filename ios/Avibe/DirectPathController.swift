@@ -395,6 +395,13 @@ struct DirectPathTiming: Sendable {
     /// (it has just opened) is not cut; what is still busy after it is
     /// closed anyway.
     let cutoverQuietSeconds: TimeInterval
+    /// At the background, how long the App waits between writing its routes
+    /// without fail-over and cutting the connections they carry, so that
+    /// WebKit's network process has the route before it sees the cut
+    /// (`closeFailoverForTheBackground`). A guess: on a simulator a few
+    /// milliseconds were enough and the wait did not need the main thread
+    /// (branch `experiment/webkit-rc6-gate`); no device has shown it.
+    let backgroundRouteSettleSeconds: TimeInterval
 
     init(
         listenerWaitSeconds: TimeInterval,
@@ -404,9 +411,11 @@ struct DirectPathTiming: Sendable {
         retrySeconds: [TimeInterval] = [0.25, 0.5, 1, 2, 5],
         ownCloseSeconds: TimeInterval = 3,
         portProbeSeconds: TimeInterval = 0.3,
-        cutoverQuietSeconds: TimeInterval = 5
+        cutoverQuietSeconds: TimeInterval = 5,
+        backgroundRouteSettleSeconds: TimeInterval = 0.05
     ) {
         self.cutoverQuietSeconds = cutoverQuietSeconds
+        self.backgroundRouteSettleSeconds = backgroundRouteSettleSeconds
         self.strictOpenSeconds = strictOpenSeconds
         self.listenerWaitSeconds = listenerWaitSeconds
         self.rebindSeconds = rebindSeconds
@@ -1493,6 +1502,120 @@ final class DirectPathController {
     /// (`noteVoiceLoad`): it stays so for the rest of this process.
     private var failoverOpenedForTakes: Set<String> = []
 
+    // MARK: No fail-over while the App is in the background
+
+    // When the App leaves the foreground it cuts the connections its direct
+    // path carries. WebKit sends a GET that was in flight on one of them
+    // again by itself, within a tenth of a second, and with fail-over on the
+    // route and the App's port closed it sends it on a connection of its
+    // own. The page is told nothing, and after the return every request of
+    // the page rides that connection, which no hand-over can close
+    // (measured 2026-11-29, docs/plans/remote-direct-ios.md section 8). So
+    // an automatic host's route has no fail-over from just before that cut
+    // until the return: the repeat fails where it is, and the returned page
+    // starts through the App's port.
+    //
+    // A request the App itself makes in the background (a voice take, the
+    // Lock Screen card's registration, the account's requests to the
+    // control plane) comes from another WebView of the same store and needs
+    // fail-over there, as before: it says so first (`beginAppRequest`), and
+    // the routes get fail-over back for the rest of that stay. One that
+    // began in the foreground and is still under way when the App leaves
+    // keeps fail-over for that stay too: its GET would otherwise fail where
+    // WebKit's repeat used to carry it. A return after such a request
+    // behaves as it did before this rule: the connection that request left
+    // takes the page.
+
+    /// The App itself asked for the routes in this stay in the background,
+    /// or had a request under way when the stay began.
+    private var appRequestedInBackground = false
+    /// The App's own requests under way now, and which account's they are:
+    /// an end that arrives after the account changed counts for nothing.
+    private var appRequestsUnderWay = 0
+    private var appRequestEpoch = 0
+
+    /// Whether `host`'s route allows fail-over now. 「仅直连和中继」 is
+    /// unchanged: none, unless a voice take opened it for this process.
+    private func routeAllowsFailover(_ host: String) -> Bool {
+        if requestedStrict.contains(host) {
+            return failoverOpenedForTakes.contains(host)
+        }
+        return !isInBackground || appRequestedInBackground
+    }
+
+    /// Writes the current store's routes as `routeAllowsFailover` says, for
+    /// every host it lists. `true` when a route changed.
+    @discardableResult
+    private func writeFailoverPolicy() -> Bool {
+        guard let port = listenerPort else {
+            return false
+        }
+        let store = websiteDataStore.identifier
+        var changed = false
+        for host in routeOwner.routedHosts(store: store) {
+            let allows = routeAllowsFailover(host)
+            guard routeOwner.allowsFailover(host, store: store) != allows else {
+                continue
+            }
+            routeOwner.rewrite(
+                host, store: store, dataStore: websiteDataStore.dataStore, port: port, allowsFailover: allows
+            )
+            changed = true
+        }
+        return changed
+    }
+
+    /// The first thing the background does, before anything is cut: the
+    /// routes lose fail-over, and the main thread then waits a moment, here,
+    /// so that the cut that follows in this same turn cannot reach WebKit
+    /// before the route does. Waiting in place keeps the order certain: the
+    /// transport closes its connection as soon as this turn returns to it.
+    private func closeFailoverForTheBackground() {
+        // A request of the App's own that is under way keeps fail-over.
+        appRequestedInBackground = appRequestsUnderWay > 0
+        writeFailoverPolicyAndSettle()
+    }
+
+    /// Writes the policy and, when a route changed, waits in place for it to
+    /// reach WebKit before whatever depends on it follows in this turn.
+    private func writeFailoverPolicyAndSettle() {
+        if writeFailoverPolicy(), timing.backgroundRouteSettleSeconds > 0 {
+            Thread.sleep(forTimeInterval: timing.backgroundRouteSettleSeconds)
+        }
+    }
+
+    /// The App itself is about to make a request through a WebView of the
+    /// account's store (`DirectAppRequests`). In the background its routes
+    /// get fail-over back, in this turn, before the request leaves: with the
+    /// App's port closed that is the only way it can arrive. The answer is
+    /// called once, when the request has ended: one still under way when
+    /// the App leaves the foreground keeps fail-over for that stay.
+    func beginAppRequest() -> @MainActor () -> Void {
+        appRequestsUnderWay += 1
+        reopenFailoverForAppRequest()
+        let epoch = appRequestEpoch
+        var ended = false
+        return { [weak self] in
+            guard let self, !ended, self.appRequestEpoch == epoch else {
+                return
+            }
+            ended = true
+            self.appRequestsUnderWay -= 1
+        }
+    }
+
+    /// In the background: fail-over back for the rest of the stay. The same
+    /// short wait follows the write as at the background, for the same
+    /// reason: the request must not reach WebKit before the route does.
+    /// Once per stay, and nothing is on screen then.
+    private func reopenFailoverForAppRequest() {
+        guard isInBackground, !appRequestedInBackground else {
+            return
+        }
+        appRequestedInBackground = true
+        writeFailoverPolicyAndSettle()
+    }
+
     /// The Action Button's hidden view is starting a load of the instance.
     /// A voice message must arrive. Where the host's route has no failover
     /// and the listener does not serve (the background, where it is
@@ -1504,6 +1627,9 @@ final class DirectPathController {
     /// (`noteInstanceLoad`). Only that hidden view calls this: the page's
     /// view never loads while its gate is held.
     func noteVoiceLoad(forInstanceURL url: URL) {
+        // A load of the App's own: an automatic host's route gets fail-over
+        // back if the background took it.
+        reopenFailoverForAppRequest()
         guard let host = DirectAuthority(instanceURL: url)?.host else { return }
         let store = websiteDataStore.identifier
         var serving = false
@@ -1614,8 +1740,9 @@ final class DirectPathController {
                 let strict = self.requestedStrict.contains(host) && !self.hostsNeedingColdStore.contains(host)
                     && self.target?.authority.host == host && self.isUsable && !self.isInBackground
                     && self.listenerState == .ready
-                // A route opened for a voice take is never closed again here.
-                let allowsFailover = !self.requestedStrict.contains(host) || self.failoverOpenedForTakes.contains(host)
+                // A route opened for a voice take is never closed again
+                // here; an automatic host's has none in the background.
+                let allowsFailover = self.routeAllowsFailover(host)
                 if self.routeOwner.rewrite(host, store: store, dataStore: self.websiteDataStore.dataStore,
                                            port: port, allowsFailover: allowsFailover), strict {
                     self.armed.insert(host)
@@ -1666,6 +1793,9 @@ final class DirectPathController {
     /// Every relay of both backends closes; nothing of the old account is
     /// kept. Not a closure: its documents are gone.
     func accountWillChange() {
+        // The App's requests of the old account are no longer counted.
+        appRequestsUnderWay = 0
+        appRequestEpoch += 1
         // Nothing counted for this account is sent after it.
         pathUse.removeAll()
         abandonLateRoute()
@@ -3219,6 +3349,7 @@ final class DirectPathController {
             return
         }
         isInBackground = true
+        closeFailoverForTheBackground()
         firstRouteWake?.cancel()
         firstRouteWake = nil
         leftForegroundAt = ContinuousClock.now
@@ -3289,6 +3420,10 @@ final class DirectPathController {
             return
         }
         isInBackground = false
+        // Fail-over is back at once, whatever becomes of the listener: a
+        // return whose port cannot be bound again still loads.
+        appRequestedInBackground = false
+        writeFailoverPolicy()
         probation.foreground()
         if let wait = firstRouteWait {
             firstRouteWait = FirstRouteWait(runtime: wait.runtime, store: wait.store)

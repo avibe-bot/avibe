@@ -6009,6 +6009,40 @@ final class DirectPathAppTests: XCTestCase {
         XCTAssertEqual(app.runtimeOpenAttempt?.id, reopened)
     }
 
+    /// The model wires the App's own requests to the direct path: in the
+    /// background the current store's route has no fail-over, a request of
+    /// another store changes nothing, and one of this store gets it back.
+    @MainActor
+    func testAnAppRequestInTheBackgroundReopensFailoverForTheCurrentStoreOnly() async throws {
+        let transport = StandInDirectTransport()
+        let app = try await makeApp(directTransport: transport)
+        _ = try await select("instance-1", in: app)
+        func failover() -> [Bool] {
+            app.runtimeWebsiteDataStore.proxyConfigurations.map(\.allowFailover)
+        }
+        try await eventually(timeout: WebKitReadiness.launchedTransportOperation) { failover() == [true] }
+        let begin = try XCTUnwrap(DirectAppRequests.begin)
+        func willSend(_ store: UUID?) {
+            begin(store)?()
+        }
+
+        enterBackground()
+        XCTAssertEqual(failover(), [false])
+        XCTAssertNil(begin(UUID()))
+        XCTAssertEqual(failover(), [false])
+        willSend(app.websiteDataStore.identifier)
+        XCTAssertEqual(failover(), [true])
+
+        enterForeground()
+        XCTAssertEqual(failover(), [true])
+        enterBackground()
+        XCTAssertEqual(failover(), [false])
+        // A request that does not know its store is the current store's.
+        willSend(nil)
+        XCTAssertEqual(failover(), [true])
+        enterForeground()
+    }
+
     /// An Action Button take made before the instance was opened in this
     /// process goes out with no route: 「仅直连和中继」 then waits for the
     /// next launch. The stored choice is kept, never set back: the page

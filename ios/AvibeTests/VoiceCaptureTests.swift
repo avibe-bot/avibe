@@ -1050,6 +1050,43 @@ final class VoiceCaptureTests: XCTestCase {
         XCTAssertTrue(client.failures.last?.contains("POST /api/sessions/ses_main/messages closed") == true, "\(client.failures)")
     }
 
+    /// Each request of the App's own client tells the direct path first,
+    /// with its store, before its gate is asked or anything is loaded, and
+    /// again when it has ended, however it ended: in the background the
+    /// store's routes have no fail-over until it does, and a request still
+    /// under way when the App leaves keeps it (`DirectAppRequests`).
+    func testEachRequestTellsTheDirectPathBeforeAnythingElse() async throws {
+        let store = UUID()
+        let target = VoiceCaptureTarget(
+            accountID: "a", instanceID: "i",
+            origin: try XCTUnwrap(WebOrigin.parseConfigured("https://instance-one.example")),
+            storeIdentifier: store
+        )
+        var order: [String] = []
+        let previous = DirectAppRequests.begin
+        DirectAppRequests.begin = {
+            order.append("told \($0 == store)")
+            return { order.append("ended") }
+        }
+        defer { DirectAppRequests.begin = previous }
+        // A gate at fault ends the request before any document is made.
+        // Not in front: there the gate is read once (in front a fault is
+        // waited on, by the real clock).
+        let client = VoiceCaptureInstanceClient(
+            target: target, gate: { order.append("gate"); return .fault }, isActive: { false }, sleep: { _ in }
+        )
+        defer { client.close() }
+        for _ in 0..<2 {
+            do {
+                _ = try await client.request("GET", "/api/x")
+                XCTFail("the gate was at fault")
+            } catch {
+                XCTAssertEqual(error as? Failure, .directFault)
+            }
+        }
+        XCTAssertEqual(order, ["told true", "gate", "ended", "told true", "gate", "ended"])
+    }
+
     /// Avibe already in front at the press: a start that fails there is
     /// said in an alert, told by the failure being new since before the
     /// press's first start.
