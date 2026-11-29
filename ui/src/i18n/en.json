@@ -7250,16 +7250,16 @@
     "welcome": {
       "getStarted": "Get started",
       "title": "Different capabilities. One team.",
-      "subtitle": "Vibey coordinates Claude Code, Codex, and OpenCode",
+      "subtitle": "Vibey coordinates your AI assistants to finish the work together.",
       "detecting": "Checking…",
       "detectionFailed": "Could not check your assistants. Try again."
     },
     "details": "View details",
     "story": {
       "label": "Assistants working together",
-      "description": "Vibey plans the work and hands its parts to other agents through the Harness: Claude Code builds it, Codex reviews it, OpenCode tests it, and Vibey summarizes the result",
-      "caption": "Plan · Build · Review · Test · Deliver",
-      "returnCaption": "Tests passed · back to Vibey",
+      "description": "Vibey plans the work and hands its parts to your AI assistants through the Harness: Claude Code builds it, Codex reviews it, Antigravity verifies it, and Vibey summarizes the result",
+      "caption": "Plan · Build · Review · Verify · Deliver",
+      "returnCaption": "Verified · back to Vibey",
       "summary": "Summarizing the delivery",
       "vibey": {
         "role": "Coordinator",
@@ -7267,25 +7267,30 @@
         "complete": "{{count}} tasks handed off"
       },
       "claude": {
-        "role": "Developer",
+        "role": "Build",
         "working": "Writing code",
-        "complete": "Implementation ready"
+        "complete": "Implementation ready",
+        "waiting": "Ready to build"
       },
       "codex": {
-        "role": "Reviewer",
+        "role": "Review",
         "working": "Reviewing the change",
-        "complete": "Review passed"
+        "complete": "Review passed",
+        "waiting": "Ready to review"
       },
       "opencode": {
         "role": "Tester",
         "working": "Running tests",
-        "complete": "All tests passed"
+        "complete": "All tests passed",
+        "waiting": "Ready to test"
       },
       "antigravity": {
-        "role": "Assistant",
-        "working": "Working on the task",
-        "complete": "Task complete"
-      }
+        "role": "Verify",
+        "waiting": "Ready to verify",
+        "working": "Running verification",
+        "complete": "Verification passed"
+      },
+      "overflowHint": "Enable anytime in the next step"
     },
     "access": {
       "label": "Work from anywhere",
@@ -7299,7 +7304,7 @@
     },
     "setup": {
       "title": "Choose your AI assistants",
-      "subtitle": "Enable an assistant, confirm its default model, and start working",
+      "subtitle": "Confirm your default model and enable any assistants you want",
       "install": "Install",
       "notInstalled": "Not installed",
       "installFailed": "Installation failed",
@@ -7314,20 +7319,17 @@
       "claudeGuide": "Sign in with Claude or enter an API key",
       "codexGuide": "Sign in with ChatGPT or use an OpenAI API key",
       "opencodeGuide": "Choose either way to connect",
-      "antigravityGuide": "Sign in with Google, enter a Gemini API key, or use Agent Platform",
+      "antigravityGuide": "Google sign-in, Gemini API key, or Agent Platform",
       "installFirstNamed": "Install {{name}} first",
       "subscriptionConnectedHint": "Subscription saved. Enter the workspace to use it.",
       "api_keyConnectedHint": "API Key saved. Enter the workspace to use it.",
-      "forNamed": "For {{name}}",
       "configureRoute": "Choose a model",
       "defaultModel": "Default model",
       "defaultModelNamed": "Default model for {{name}}, choose another",
       "noteEnabled": "Uses a Model Hub route",
       "notEnabled": "Not enabled",
       "installAndEnable": "Install and enable",
-      "installedNotEnabled": "Installed, not enabled",
       "moreAssistants": "More assistants",
-      "moreAssistantsNote": "Claude Code, Codex and OpenCode can work in Avibe too. Turn them on now or any time later.",
       "moreAssistantsShow": "Show more assistants",
       "moreAssistantsAttention": "Needs attention",
       "noteNotEnabled": "Enable to use your models",
@@ -7351,7 +7353,13 @@
       "modelsUnreadable": "Could not read the models.",
       "noModelsToPick": "No provider supplies a model yet.",
       "suppliersChanged": "This model's providers changed. Pick it again.",
-      "modelPickFailed": "Could not save the model. Try again."
+      "modelPickFailed": "Could not save the model. Try again.",
+      "otherAssistantsHeading": "Other assistants (change anytime in Settings)",
+      "moreAssistantsHide": "Hide more assistants",
+      "moreAssistantsExpand": "Show",
+      "moreAssistantsCollapse": "Hide",
+      "backupsShort_one": "· 1 backup",
+      "backupsShort_other": "· {{count}} backups"
     },
     "connection": {
       "method": "Connection method",
@@ -7458,7 +7466,7 @@
       "subtitle": "Add a subscription or API Key. Model Hub handles routing.",
       "stageLabel": "Providers connect to Model Hub, which routes to assistants",
       "gatewayName": "Model Hub",
-      "gatewayTagline": "Connect once, share with every assistant",
+      "gatewayTagline": "Connect once, share across assistants",
       "gatewayInstalling": "Installing Model Hub…",
       "gatewayStarting": "Starting Model Hub…",
       "gatewayNotReady": "Model Hub is not ready. Try again.",

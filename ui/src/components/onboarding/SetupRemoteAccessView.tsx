@@ -35,8 +35,8 @@ export function SetupRemoteAccessView(props: SetupRemoteAccessViewProps) {
             <div data-setup-screen-root="remote-access">
               <div className="onboarding-setup">
                 <header className="onboarding-heading">
-                  <h1 tabIndex={-1}>{t('devices.setup.title')}</h1>
-                  <p>{t('devices.setup.lead')}</p>
+                  <h1 tabIndex={-1} className="text-balance">{t('devices.setup.title')}</h1>
+                  <p className="text-balance">{t('devices.setup.lead')}</p>
                 </header>
                 <div className="mx-auto mb-10 w-full max-w-[560px] overflow-hidden rounded-xl border border-edge bg-surface text-left shadow-elevation-0">
                   <p className="px-5 py-4 text-[13px] leading-relaxed text-muted">
@@ -65,7 +65,7 @@ export function SetupRemoteAccessView(props: SetupRemoteAccessViewProps) {
               </Button>
             )}
             {/* While the request is on its way the page is about to leave for avibe.bot: no skipping past it. */}
-            <Button type="button" variant="link" className="onboarding-action-w" disabled={browser?.busy} onClick={props.onSkip}>
+            <Button type="button" variant="ghost" className="onboarding-action-w onboarding-back-action" disabled={browser?.busy} onClick={props.onSkip}>
               {t(noAction ? 'devices.setup.goOn' : 'devices.setup.skip')}
             </Button>
           </div>

@@ -7250,16 +7250,16 @@
     "welcome": {
       "getStarted": "立即开始",
       "title": "各有所长，接力完成",
-      "subtitle": "由 Vibey 统筹，Claude Code、Codex、OpenCode 接力完成",
+      "subtitle": "由内置的 Vibey 统筹，调度你的 AI 助手接力完成",
       "detecting": "检测中…",
       "detectionFailed": "未能检测助手，请重试"
     },
     "details": "查看详情",
     "story": {
       "label": "助手接力协作",
-      "description": "Vibey 规划任务，并通过 Harness 把各部分交给其他助手：Claude Code 编写代码，Codex 评审改动，OpenCode 执行测试，最后由 Vibey 汇总交付",
-      "caption": "规划 · 开发 · 评审 · 测试 · 交付",
-      "returnCaption": "测试通过，回传 Vibey",
+      "description": "Vibey 规划任务，并通过 Harness 把各部分交给你的 AI 助手：Claude Code 负责开发，Codex 负责评审，Antigravity 负责验证，最后由 Vibey 汇总交付",
+      "caption": "规划 · 开发 · 评审 · 验证 · 交付",
+      "returnCaption": "验证通过，回传 Vibey",
       "summary": "汇总结果，完成交付",
       "vibey": {
         "role": "统筹",
@@ -7269,23 +7269,28 @@
       "claude": {
         "role": "开发",
         "working": "编写功能代码",
-        "complete": "功能代码已就绪"
+        "complete": "功能代码已就绪",
+        "waiting": "等待开发任务"
       },
       "codex": {
         "role": "评审",
         "working": "评审代码改动",
-        "complete": "评审通过"
+        "complete": "评审通过",
+        "waiting": "等待代码改动"
       },
       "opencode": {
         "role": "测试",
         "working": "执行测试用例",
-        "complete": "测试全部通过"
+        "complete": "测试全部通过",
+        "waiting": "等待测试任务"
       },
       "antigravity": {
-        "role": "助手",
-        "working": "正在处理任务",
-        "complete": "任务已完成"
-      }
+        "role": "验证",
+        "waiting": "等待验证任务",
+        "working": "正在验证结果",
+        "complete": "验证全部通过"
+      },
+      "overflowHint": "可在下一步按需开启"
     },
     "access": {
       "label": "随时随地安排工作",
@@ -7299,7 +7304,7 @@
     },
     "setup": {
       "title": "选择你的 AI 助手",
-      "subtitle": "启用助手，确认默认模型，即可开始工作",
+      "subtitle": "确认默认模型，按需开启其他助手",
       "install": "安装",
       "notInstalled": "未安装",
       "installFailed": "安装失败",
@@ -7314,20 +7319,17 @@
       "claudeGuide": "通过 Claude 登录或填入 API Key",
       "codexGuide": "通过 ChatGPT 登录，或使用 OpenAI API Key",
       "opencodeGuide": "选择一种方式连接即可",
-      "antigravityGuide": "通过 Google 登录、使用 Gemini API Key 或 Agent Platform",
+      "antigravityGuide": "Google 登录、Gemini API Key 或 Agent Platform",
       "installFirstNamed": "先安装 {{name}}",
       "subscriptionConnectedHint": "订阅已保存，进入工作台即可使用",
       "api_keyConnectedHint": "API Key 已保存，进入工作台即可使用",
-      "forNamed": "用于 {{name}}",
       "configureRoute": "选择模型",
       "defaultModel": "默认模型",
       "defaultModelNamed": "{{name}} 的默认模型，点击更换",
       "noteEnabled": "使用模型网关路由",
       "notEnabled": "未启用",
       "installAndEnable": "安装并启用",
-      "installedNotEnabled": "已安装，未启用",
       "moreAssistants": "更多助手",
-      "moreAssistantsNote": "Claude Code、Codex 和 OpenCode 也能在 Avibe 里工作，现在或以后启用都可以。",
       "moreAssistantsShow": "展开更多助手",
       "moreAssistantsAttention": "需要处理",
       "noteNotEnabled": "启用后即可使用已添加的模型",
@@ -7351,7 +7353,13 @@
       "modelsUnreadable": "未能读取模型",
       "noModelsToPick": "还没有供应商提供模型",
       "suppliersChanged": "该模型的供应商已变化，请重新选择",
-      "modelPickFailed": "未能保存模型，请重试"
+      "modelPickFailed": "未能保存模型，请重试",
+      "otherAssistantsHeading": "其他助手（可随时在设置中调整）",
+      "moreAssistantsHide": "收起更多助手",
+      "moreAssistantsExpand": "展开",
+      "moreAssistantsCollapse": "收起",
+      "backupsShort_one": "· 1 个备选",
+      "backupsShort_other": "· {{count}} 个备选"
     },
     "connection": {
       "method": "连接方式",
@@ -7458,7 +7466,7 @@
       "subtitle": "添加订阅或 API Key，由模型网关统一路由",
       "stageLabel": "供应商接入模型网关，再统一路由到助手",
       "gatewayName": "模型网关",
-      "gatewayTagline": "一次接入，所有助手共用",
+      "gatewayTagline": "一次接入，多个助手共用",
       "gatewayInstalling": "正在安装模型网关…",
       "gatewayStarting": "正在启动模型网关…",
       "gatewayNotReady": "模型网关未就绪，请重试",

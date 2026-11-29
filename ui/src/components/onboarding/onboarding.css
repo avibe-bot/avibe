@@ -167,17 +167,7 @@
      header's hairline the formula leaves out. One card at a time can be in this state,
      so the lineup reserves it once. */
   --ob-permission-extra: calc(var(--ob-method-h) + var(--ob-method-gap) + 1px);
-  /* One floor under the cards, so a card that grows while its step is read — a
-     sentence that wraps in one language, a state row that arrives with detection, the
-     built-in card opening its model offer — cannot move the action. It reserves the
-     cards only; whatever a step draws under them adds its own height on top, and the
-     shared cell (see `.onboarding-screens`) is what then holds the three steps level. */
-  --ob-stage-h: max(var(--ob-diagram-h),
-    var(--ob-assistant-h) + var(--ob-permission-extra) + var(--ob-hint-row), var(--ob-offer-h));
-  /* The diagram keeps the box the reference draws it in: the story's card plus the
-     band the return wire needs under it — the card plus 64 at every reading. A
-     reservation that has to hold a wrapped sentence on another step does not
-     redraw the story. */
+  --ob-stage-h: 360px;
   --ob-story-band: 64px;
   --ob-diagram-h: calc(var(--ob-card-h) + var(--ob-story-band));
 
@@ -284,7 +274,8 @@
     --ob-sub-lh: 22px;
     --ob-heading-gap: 6px;
     --ob-heading-h: 72px;
-    --ob-band-gap: 32px;
+    --ob-band-gap: 24px;
+    --ob-stage-h: 300px;
     --ob-main-top: 6px;
     --ob-access-pad: 22px;
     --ob-access-lead-fs: 13px;
@@ -444,13 +435,17 @@
      guard resolves. A percentage cannot: `min-height: %` resolves against height. */
   container-type: inline-size;
 }
-/* The composition sits in the middle of whatever room the window leaves under the
-   header, so a tall window reads as one centred frame instead of a screenful of
-   content with an empty half below it. Auto margins rather than `align-items:
-   center`: when the composition is taller than the box, an auto margin resolves to
-   zero, which keeps the top edge reachable and lets the shell scroll as before. */
+/* The composition sits at a stable viewport-derived top anchor on desktop so all three
+   steps share identical coordinates and opening a fold grows strictly downward without
+   sliding the heading or trigger upward under the pointer. On short windows it clamps
+   to `--ob-main-top` and lets the shell scroll normally. */
 .onboarding-shell-content > * {
-  margin-block: auto;
+  margin-block: 0;
+}
+@media (min-width: 760px) {
+  .onboarding-shell-content {
+    padding-top: clamp(var(--ob-main-top), calc((100dvh - var(--ob-header-h) - 700px) / 2), 96px);
+  }
 }
 /* Owner amendment, 2026-09-18: both steps share the same top anchor.
    Normal flow scrolls on short windows; only the lower composition changes. */
@@ -534,6 +529,7 @@
   line-height: var(--ob-h1-lh);
   font-weight: 600;
   letter-spacing: -0.035em;
+  text-wrap: balance;
 }
 .onboarding-heading p {
   margin-top: var(--ob-heading-gap);
@@ -541,40 +537,240 @@
   font-size: var(--ob-sub);
   line-height: var(--ob-sub-lh);
   color: var(--muted);
+  text-wrap: balance;
 }
 
 /* ---- Collaboration story ------------------------------------------------ */
 
-/* The story fills its stage and centres the diagram in it, which is where the stage
-   alone would put it — but it makes the story's box the stage's box, so the return
-   loop below can hang from the cards to the stage's own floor. */
+/* The collaboration story: hub-and-spoke composition (Vibey coordinator on the left,
+   branching relay wires in the center, stacked primary backends + quiet overflow strip
+   on the right). Stacks into one compact screen on phones. */
 .onboarding-story { position: relative; width: 100%; flex: 1; display: flex; align-items: center; justify-content: center; }
-/* The diagram is the card plus the return wire's band beneath it: the reference draws
-   a 296-tall box around a 232-tall card, a 326 around a 262 and a 394 around a 330 —
-   the card plus 64 at every reading. It keeps that box even where the stage around it
-   reserves more for the other step's wrapped card, because the return band is drawn,
-   not padding. The wires inside take their own height from the card (see
-   `.onboarding-wires`), which is what keeps the handoffs on the cards' midline at
-   every tier. */
 .onboarding-collaboration {
   position: relative;
   width: 100%;
-  max-width: var(--ob-content-w);
-  height: var(--ob-diagram-h);
+  max-width: 920px;
   container-type: inline-size;
 }
-/* One equal track per card, `--ob-track-gap` apart: four 242-wide cards in the 1040
-   box, the same fractions at every width, and the count is the markup's own. */
-.onboarding-collaboration-cards, .onboarding-assistants-list, .setup-destinations {
+.onboarding-collaboration--hub {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 52px minmax(0, 1.55fr);
+  align-items: stretch;
+  gap: 0;
+}
+.setup-destinations {
   display: grid;
   grid-auto-flow: column;
   grid-auto-columns: minmax(0, 1fr);
   column-gap: var(--ob-track-gap);
 }
-.onboarding-collaboration-cards {
-  height: var(--ob-card-h);
-  position: relative;
-  z-index: 1;
+.onboarding-collaboration-card.onboarding-collaboration-hub {
+  flex-direction: column;
+  padding: calc(var(--spacing) * 5) calc(var(--spacing) * 5.5);
+  gap: calc(var(--spacing) * 3.5);
+  height: auto;
+  overflow: hidden;
+}
+.onboarding-collaboration-hub .onboarding-card-identity {
+  min-height: 0;
+  padding-bottom: calc(var(--spacing) * 3.5);
+  gap: calc(var(--spacing) * 2.5);
+}
+.onboarding-collaboration-hub .onboarding-story-status {
+  min-height: var(--text-sm--line-height);
+}
+.onboarding-hub-plan {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: calc(var(--spacing) * 3);
+  padding-top: calc(var(--spacing) * 2);
+}
+.onboarding-hub-bar {
+  height: calc(var(--spacing) * 1.75);
+  border-radius: 9999px;
+}
+.onboarding-hub-caption {
+  margin-top: auto;
+  padding-top: calc(var(--spacing) * 3);
+  border-top: 1px solid var(--ob-divider);
+  font-size: var(--text-xs);
+  line-height: 1.5;
+  color: var(--ob-caption);
+  transition: color 300ms;
+}
+.onboarding-hub-caption[data-returning="true"] {
+  color: var(--mint-ink);
+}
+.onboarding-hub-wires {
+  display: flex;
+  align-items: stretch;
+  justify-content: center;
+  pointer-events: none;
+}
+.onboarding-hub-wires > svg {
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}
+.onboarding-hub-connector-mobile {
+  display: none;
+}
+.onboarding-collaboration-spokes {
+  display: flex;
+  flex-direction: column;
+  gap: calc(var(--spacing) * 2.5);
+  min-width: 0;
+}
+.onboarding-collaboration-card.onboarding-collaboration-spoke {
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: calc(var(--spacing) * 3);
+  border-radius: var(--radius-lg);
+  padding: calc(var(--spacing) * 3.25) calc(var(--spacing) * 4);
+  height: auto;
+  overflow: hidden;
+}
+.onboarding-collaboration-card.onboarding-collaboration-spoke > .onboarding-status-glyph {
+  margin-left: 0;
+}
+.onboarding-spoke-main {
+  display: flex;
+  align-items: center;
+  gap: calc(var(--spacing) * 3);
+  flex: 1;
+  min-width: 0;
+}
+.onboarding-spoke-main .onboarding-card-logo,
+.onboarding-spoke-main .onboarding-card-logo > span {
+  width: 26px !important;
+  height: 26px !important;
+}
+.onboarding-spoke-copy {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: calc(var(--spacing) * 0.75);
+}
+.onboarding-spoke-headline {
+  display: flex;
+  align-items: center;
+  gap: calc(var(--spacing) * 2);
+  min-width: 0;
+}
+.onboarding-spoke-headline .onboarding-card-name {
+  font-size: var(--text-sm);
+  line-height: var(--text-sm--line-height);
+  font-weight: 600;
+  white-space: nowrap;
+}
+.onboarding-spoke-role {
+  border-radius: 9999px;
+  background: var(--field);
+  padding: calc(var(--spacing) * 0.25) calc(var(--spacing) * 2);
+  font-size: var(--text-2xs);
+  line-height: var(--text-xs--line-height);
+  font-weight: 600;
+  color: var(--muted);
+}
+.onboarding-spoke-status {
+  min-height: calc(var(--spacing) * 4.5);
+  gap: calc(var(--spacing) * 1.5);
+  font-size: var(--text-xs);
+}
+.onboarding-spoke-status .onboarding-status-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.onboarding-spoke-preview {
+  flex: none;
+  width: 108px;
+  padding-top: 0;
+  display: flex;
+  flex-direction: column;
+  gap: calc(var(--spacing) * 1.25);
+}
+.onboarding-mini-code-row {
+  display: flex;
+  align-items: center;
+  gap: calc(var(--spacing) * 1.5);
+  padding: calc(var(--spacing) * 0.25) calc(var(--spacing) * 1);
+  border-radius: var(--radius-xs);
+}
+.onboarding-mini-code-row[data-diff="removed"] { background: var(--ob-diff-removed); }
+.onboarding-mini-code-row[data-diff="added"] { background: var(--ob-diff-added); }
+.onboarding-mini-bar {
+  display: block;
+  height: calc(var(--spacing) * 1.25);
+  border-radius: 9999px;
+  background: var(--ob-skeleton);
+  flex-shrink: 0;
+}
+.onboarding-mini-bar.onboarding-bar-cyan { background: var(--ob-code-cyan); }
+.onboarding-mini-bar.onboarding-bar-violet { background: var(--ob-code-violet); }
+.onboarding-mini-check-row {
+  display: flex;
+  align-items: center;
+  gap: calc(var(--spacing) * 1.75);
+}
+.onboarding-mini-check {
+  width: 11px;
+  height: 11px;
+  border-radius: var(--radius-xs);
+}
+.onboarding-collaboration-overflow {
+  display: flex;
+  align-items: center;
+  gap: calc(var(--spacing) * 2);
+  border-radius: var(--radius-lg);
+  border: 1px dashed var(--border-strong);
+  padding: calc(var(--spacing) * 2.5) calc(var(--spacing) * 4);
+  font-size: var(--text-xs);
+  line-height: 1.5;
+  color: var(--muted);
+  min-width: 0;
+}
+.onboarding-overflow-item {
+  display: inline-flex;
+  align-items: center;
+  gap: calc(var(--spacing) * 1.5);
+  flex-shrink: 0;
+}
+.onboarding-overflow-name {
+  font-weight: 500;
+  color: color-mix(in srgb, var(--foreground) 85%, transparent);
+}
+.onboarding-overflow-sep {
+  width: 3px;
+  height: 3px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--muted);
+  opacity: 0.7;
+}
+.onboarding-overflow-hint {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* Staggered entrance for hub-and-spoke intro cards in the shared motion language. */
+@media (prefers-reduced-motion: no-preference) {
+  .onboarding-step:not([data-handoff="intro"]) .onboarding-collaboration-hub {
+    animation: onboarding-card-enter var(--motion-duration-slow) var(--motion-ease-enter) both;
+  }
+  .onboarding-step:not([data-handoff="intro"]) .onboarding-collaboration-spoke,
+  .onboarding-step:not([data-handoff="intro"]) .onboarding-collaboration-overflow {
+    animation: onboarding-card-enter var(--motion-duration-slow) var(--motion-ease-enter) both;
+    animation-delay: calc(var(--stagger-index, 1) * var(--motion-stagger));
+  }
+}
+@keyframes onboarding-card-enter {
+  from { opacity: 0; transform: translateY(var(--motion-offset)); }
+  to { opacity: 1; transform: translateY(0); }
 }
 /* One frame, worn by the story card and the connection card. Everything that decides
    where a card sits and how big it is lives here, so the two steps cannot drift apart
@@ -1069,79 +1265,458 @@
   color: var(--foreground);
 }
 
-/* ---- Assistant setup ----------------------------------------------------- */
+/* ---- Assistant setup (Proposal A: featured Vibey + stacked grouped rows + fold) ---- */
 
-/* The connection step has no section bar above its cards: the page heading already
-   names what the cards are, and the reference draws them directly under it. */
-.onboarding-assistants { width: 100%; display: flex; flex-direction: column; }
-/* The assistants keep the identity the intro gave them: this is the story's own grid,
-   track for track, so every assistant occupies the same x and the same width on both
-   steps and the transition between them reads as the cards staying put while their
-   contents change. The container makes `--ob-card-h`'s width guard resolve against
-   this box, exactly as the story's resolves against the diagram.
-   Top-aligned rather than stretched: the built-in card grows to offer its models while
-   the others keep the card's own height, as the reference draws it.
-   Its last row is the readiness caption (`.onboarding-setup-aside`), in flow under the
-   cards it explains, so it can never be drawn over one. The row is there whether or
-   not it has something to say, so the cards stay put when it starts or stops. */
+.onboarding-assistants {
+  width: 100%;
+  max-width: 720px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+}
 .onboarding-assistants-list {
-  align-items: start;
-  row-gap: var(--ob-hint-gap);
+  display: flex;
+  flex-direction: column;
+  gap: calc(var(--spacing) * 4.5);
+  width: 100%;
   container-type: inline-size;
 }
+.onboarding-assistants:has(.onboarding-model-offer) .onboarding-assistants-list {
+  gap: calc(var(--spacing) * 3);
+}
 .onboarding-setup-aside {
-  grid-column: 1 / -1;
+  width: 100%;
   min-height: calc(var(--ob-cap-fs) * 1.5);
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: calc(var(--spacing) * 2);
 }
-/* A screen nobody is reading has no caption to give, and before its first showing its
-   cards sit in their tallest, not-yet-checked state; the row would only add to the share
-   of the shared cell that screen holds. It is there from the moment the screen is the
-   current one — the handoff measures it — so the cards never move on arrival. */
-[data-setup-screen-root][hidden] .onboarding-setup-aside { display: none; }
-/* Side by side, the cards are one row of the lineup's own count, which the shell
-   states. The built-in card offering its models spans the caption's row too, and the
-   caption takes the columns beside it: the offer and the caption share the height the
-   stage reserves instead of stacking. The built-in card stands first in the lineup. */
-@media (min-width: 1024px) {
-  .onboarding-assistants-list {
-    grid-auto-flow: row;
-    grid-template-columns: repeat(var(--ob-cards), minmax(0, 1fr));
-  }
-  .onboarding-assistants-list > .onboarding-assistant:has(.onboarding-model-offer) { grid-row: span 2; }
-  .onboarding-assistants-list:has(> .onboarding-assistant .onboarding-model-offer) > .onboarding-setup-aside {
-    grid-column: 2 / -1;
-  }
-  /* Folded, the CLI assistants share the tracks their own cards take unfolded. */
-  .onboarding-assistants-list > .onboarding-more-assistants { grid-column: 2 / -1; }
+
+/* Built-in Vibey featured card on top */
+.onboarding-builtin-card {
+  border-radius: var(--radius-xl);
+  padding: calc(var(--spacing) * 4.5) calc(var(--spacing) * 5);
+  gap: calc(var(--spacing) * 3.5);
+  min-height: 0;
 }
-/* The folded CLI assistants: each named with whether it is on, and one action that
-   unfolds them. The action keeps its label's width; across three tracks a full-width
-   row would outweigh the primary action under the cards. */
-/* Quieter than an assistant's card: it holds a choice for later, not a card to act on now. */
-.onboarding-more-assistants { background: transparent; border-style: dashed; }
-.onboarding-more-assistants-logo { color: var(--muted); }
-.onboarding-more-assistants-list {
+.onboarding-assistants:has(.onboarding-model-offer) .onboarding-builtin-card {
+  padding: calc(var(--spacing) * 3.5) calc(var(--spacing) * 4.5);
+  gap: calc(var(--spacing) * 2.5);
+}
+.onboarding-builtin-top {
   display: flex;
-  flex-wrap: wrap;
-  gap: 8px 20px;
-  margin-bottom: var(--ob-spacer-2);
+  flex-direction: column;
+  gap: calc(var(--spacing) * 3);
 }
-.onboarding-more-assistants-list > li {
+@media (min-width: 640px) {
+  .onboarding-builtin-top {
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    gap: calc(var(--spacing) * 4);
+  }
+}
+.onboarding-builtin-identity {
+  border-bottom: none;
+  padding-bottom: 0;
+  min-height: 0;
+  flex: 1;
+  min-width: 0;
+  gap: calc(var(--spacing) * 3.5);
+}
+.onboarding-builtin-identity .onboarding-card-logo,
+.onboarding-builtin-identity .onboarding-card-logo > span {
+  width: 32px !important;
+  height: 32px !important;
+}
+.onboarding-builtin-copy {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: calc(var(--spacing) * 0.75);
+}
+.onboarding-builtin-copy .onboarding-card-name {
+  font-size: var(--text-base);
+  line-height: 1.4;
+  font-weight: 600;
+}
+.onboarding-builtin-copy .onboarding-assistant-note {
+  margin-bottom: 0;
+  font-size: var(--ob-note-fs);
+  line-height: 1.5;
+}
+.onboarding-builtin-route {
+  width: 100%;
+  flex-shrink: 0;
+}
+@media (min-width: 640px) {
+  .onboarding-builtin-route {
+    width: auto;
+    min-width: 210px;
+    max-width: 260px;
+  }
+}
+.onboarding-builtin-card .onboarding-model-offer-name {
+  flex-direction: row;
+  align-items: center;
+  gap: calc(var(--spacing) * 2);
+  padding-block: 0;
+}
+.onboarding-builtin-card .onboarding-model-offer-recommended {
+  flex-shrink: 0;
+  border-radius: 9999px;
+  background: var(--mint-soft);
+  padding: calc(var(--spacing) * 0.25) calc(var(--spacing) * 2);
+  font-size: var(--text-2xs);
+  line-height: var(--text-xs--line-height);
+  color: var(--mint-ink);
+}
+
+/* Grouped "Other assistants" section — overflow stays visible so inline lifecycle
+   popovers are never clipped at the container edges; corner radii live on the outer
+   rows so hover fills still follow the group's rounded frame. */
+.onboarding-assistants-section {
+  display: flex;
+  flex-direction: column;
+  gap: calc(var(--spacing) * 2);
+  width: 100%;
+}
+.onboarding-assistants-section-head {
   display: flex;
   align-items: center;
-  gap: 8px;
-  font-size: var(--ob-note-fs);
-  line-height: var(--ob-note-lh);
+  justify-content: space-between;
+  padding: 0 calc(var(--spacing) * 1);
+  font-size: var(--text-xs);
+  line-height: 1.5;
+  font-weight: 500;
+  color: var(--muted);
 }
-.onboarding-more-assistants-name { font-weight: 500; }
-.onboarding-more-assistants-state { color: var(--muted); }
-.onboarding-more-assistants-state[data-state="enabled"] { color: var(--mint-ink); }
-.onboarding-more-assistants-state[data-state="attention"] { color: var(--destructive-ink); }
-.onboarding-more-assistants .onboarding-assistant-actions { align-items: flex-start; }
-.onboarding-more-assistants .onboarding-method-row { width: auto; }
+.onboarding-assistants-group {
+  border-radius: var(--radius-xl);
+  border: 1px solid var(--ob-card-border);
+  background: var(--ob-card);
+  overflow: visible;
+}
+.onboarding-assistants-group > * + * {
+  border-top: 1px solid var(--ob-divider);
+}
+.onboarding-assistants-group > :first-child {
+  border-top-left-radius: calc(var(--radius-xl) - 1px);
+  border-top-right-radius: calc(var(--radius-xl) - 1px);
+}
+.onboarding-assistants-group > :last-child:not(.onboarding-more-disclosure),
+.onboarding-more-disclosure[data-expanded="false"] .onboarding-more-trigger,
+.onboarding-more-panel-rows > :last-child {
+  border-bottom-left-radius: calc(var(--radius-xl) - 1px);
+  border-bottom-right-radius: calc(var(--radius-xl) - 1px);
+}
+
+/* Individual CLI assistant row inside the grouped container */
+.onboarding-assistant-row {
+  position: relative;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  min-height: 0;
+  padding: calc(var(--spacing) * 3.25) calc(var(--spacing) * 4.5);
+  gap: calc(var(--spacing) * 2);
+  box-shadow: none;
+  transition: background-color var(--motion-duration-fast) var(--motion-ease-enter);
+}
+.onboarding-assistants:has(.onboarding-model-offer) .onboarding-assistant-row {
+  padding: calc(var(--spacing) * 2.5) calc(var(--spacing) * 4.5);
+}
+.onboarding-assistant-row:hover,
+.onboarding-assistant-row:focus-within {
+  border-color: transparent;
+  box-shadow: none;
+  background: var(--color-wash);
+}
+.onboarding-assistant-row:focus-within {
+  z-index: 2;
+}
+.onboarding-row-main {
+  border-bottom: none;
+  padding-bottom: 0;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  grid-template-areas:
+    "logo meta enable"
+    ". actions actions";
+  align-items: center;
+  column-gap: calc(var(--spacing) * 3);
+  row-gap: 0;
+}
+@media (min-width: 640px) {
+  .onboarding-row-main {
+    grid-template-columns: auto minmax(0, 1fr) auto auto;
+    grid-template-areas: "logo meta actions enable";
+  }
+}
+.onboarding-row-main > .onboarding-card-logo {
+  grid-area: logo;
+}
+.onboarding-row-main > .onboarding-card-logo,
+.onboarding-row-main > .onboarding-card-logo > span {
+  width: 26px !important;
+  height: 26px !important;
+}
+.onboarding-row-meta {
+  grid-area: meta;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: calc(var(--spacing) * 0.5);
+}
+.onboarding-assistant-headline {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: calc(var(--spacing) * 2);
+  min-width: 0;
+  min-height: calc(var(--spacing) * 6);
+}
+.onboarding-row-meta .onboarding-card-name {
+  font-size: var(--text-sm);
+  line-height: var(--text-sm--line-height);
+  font-weight: 600;
+  white-space: nowrap;
+}
+.onboarding-row-meta .onboarding-assistant-state {
+  min-height: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: calc(var(--spacing) * 1.5);
+}
+.onboarding-row-meta .onboarding-assistant-note {
+  margin-bottom: 0;
+  font-size: var(--text-xs);
+  line-height: 1.5;
+  -webkit-line-clamp: 1;
+  line-clamp: 1;
+}
+.onboarding-row-main > .onboarding-assistant-enable {
+  grid-area: enable;
+  margin-left: 0;
+}
+
+/* Smooth reveal for contextual row controls when a switch turns on */
+.onboarding-row-actions-shell {
+  grid-area: actions;
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  margin-top: 0;
+  transition:
+    grid-template-rows var(--motion-duration-base) var(--motion-ease-enter),
+    opacity var(--motion-duration-base) var(--motion-ease-enter),
+    margin-top var(--motion-duration-base) var(--motion-ease-enter);
+}
+.onboarding-row-actions-shell[data-open="true"] {
+  grid-template-rows: 1fr;
+  opacity: 1;
+  margin-top: calc(var(--spacing) * 2.5);
+}
+.onboarding-row-actions-inner {
+  overflow: hidden;
+  min-height: 0;
+}
+.onboarding-row-actions {
+  margin-top: 0;
+  display: flex;
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: calc(var(--spacing) * 2);
+}
+@media (min-width: 640px) {
+  .onboarding-row-actions-shell,
+  .onboarding-row-actions-shell[data-open="true"] {
+    display: flex;
+    align-items: center;
+    opacity: 1;
+    margin-top: 0;
+    transition: none;
+  }
+  .onboarding-row-actions-inner {
+    overflow: visible;
+  }
+  .onboarding-row-actions {
+    flex-wrap: nowrap;
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .onboarding-row-actions > * {
+      animation: onboarding-control-reveal var(--motion-duration-base) var(--motion-ease-enter) both;
+    }
+  }
+}
+@keyframes onboarding-control-reveal {
+  from { opacity: 0; transform: translateX(6px) scale(0.97); }
+  to { opacity: 1; transform: translateX(0) scale(1); }
+}
+
+.onboarding-row-action-slot {
+  display: inline-flex;
+  align-items: center;
+}
+.onboarding-row-action,
+.onboarding-row-connected {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: calc(var(--spacing) * 8);
+  min-height: calc(var(--spacing) * 8);
+  padding: 0 calc(var(--spacing) * 2.5);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--foreground);
+  font-family: inherit;
+  font-size: var(--text-xs);
+  font-weight: 500;
+  gap: calc(var(--spacing) * 1.5);
+  white-space: nowrap;
+  box-shadow: none;
+  cursor: pointer;
+  transition: border-color var(--motion-duration-fast) var(--motion-ease-enter),
+    background-color var(--motion-duration-fast) var(--motion-ease-enter);
+}
+.onboarding-row-action:hover:not(:disabled),
+.onboarding-row-connected:hover:not(:disabled) {
+  border-color: var(--ob-active-border);
+  background: var(--surface);
+}
+.onboarding-row-action:disabled,
+.onboarding-row-connected:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+.onboarding-row-action > svg { color: var(--muted); flex-shrink: 0; }
+.onboarding-row-connected > svg { color: var(--mint-ink); flex-shrink: 0; }
+.onboarding-row-action.onboarding-method-row--attention {
+  border-color: color-mix(in srgb, var(--gold) 55%, transparent);
+}
+.onboarding-row-errors {
+  padding-left: calc(var(--spacing) * 9.5);
+  display: flex;
+  flex-direction: column;
+  gap: calc(var(--spacing) * 1);
+}
+
+/* Reversible "More assistants" disclosure at the bottom of the group */
+.onboarding-more-disclosure {
+  display: flex;
+  flex-direction: column;
+}
+.onboarding-more-trigger {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: calc(var(--spacing) * 3);
+  padding: calc(var(--spacing) * 2.75) calc(var(--spacing) * 4.5);
+  background: color-mix(in srgb, var(--field) 42%, transparent);
+  color: var(--muted);
+  font-family: inherit;
+  font-size: var(--text-xs);
+  line-height: 1.5;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color var(--motion-duration-fast) var(--motion-ease-enter),
+    color var(--motion-duration-fast) var(--motion-ease-enter);
+}
+.onboarding-assistants:has(.onboarding-model-offer) .onboarding-more-trigger {
+  padding: calc(var(--spacing) * 2.25) calc(var(--spacing) * 4.5);
+}
+.onboarding-more-trigger:hover {
+  background: color-mix(in srgb, var(--field) 72%, transparent);
+  color: var(--foreground);
+}
+.onboarding-more-trigger:focus-visible {
+  outline: 2px solid var(--mint);
+  outline-offset: -2px;
+}
+.onboarding-more-trigger-lead {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: calc(var(--spacing) * 2);
+  min-width: 0;
+}
+.onboarding-more-chevron {
+  flex-shrink: 0;
+  color: var(--muted);
+  transition: transform var(--motion-duration-base) var(--motion-ease-move);
+}
+.onboarding-more-disclosure[data-expanded="true"] .onboarding-more-chevron {
+  transform: rotate(180deg);
+}
+.onboarding-more-title {
+  font-weight: 500;
+  color: color-mix(in srgb, var(--foreground) 86%, transparent);
+}
+.onboarding-more-chips {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: calc(var(--spacing) * 1.5);
+  min-width: 0;
+}
+.onboarding-more-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: calc(var(--spacing) * 1.25);
+  border-radius: 9999px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  padding: calc(var(--spacing) * 0.25) calc(var(--spacing) * 2.25);
+  font-size: var(--text-xs);
+  line-height: 1.4;
+  color: var(--muted);
+}
+.onboarding-more-chip-state[data-state="enabled"] {
+  color: var(--mint-ink);
+  font-weight: 500;
+}
+.onboarding-more-chip-state[data-state="attention"] {
+  color: var(--destructive-ink);
+  font-weight: 500;
+}
+.onboarding-more-action {
+  flex-shrink: 0;
+  font-size: var(--text-xs);
+  color: var(--muted);
+}
+.onboarding-more-panel {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transition:
+    grid-template-rows var(--motion-disclose-close-duration) var(--motion-ease-move),
+    opacity calc(var(--motion-disclose-close-duration) * 0.72) var(--motion-ease-move);
+}
+.onboarding-more-panel[data-open="true"] {
+  grid-template-rows: 1fr;
+  opacity: 1;
+  transition:
+    grid-template-rows var(--motion-disclose-open-duration) var(--motion-ease-enter),
+    opacity calc(var(--motion-disclose-open-duration) * 0.75) var(--motion-ease-enter);
+}
+.onboarding-more-panel-inner {
+  overflow: hidden;
+  min-height: 0;
+}
+.onboarding-more-panel[data-open="true"][data-settled="true"] .onboarding-more-panel-inner {
+  overflow: visible;
+}
+.onboarding-more-panel-rows {
+  border-top: 1px solid var(--ob-divider);
+}
+.onboarding-more-panel-rows > * + * {
+  border-top: 1px solid var(--ob-divider);
+}
 /* The state row is where the story puts its caption: the lifecycle pill on the left
    and, opposite it, the one action the pill offers — update or install — on the right.
    Wrapping is allowed so a long localized pill drops the button to its own line
@@ -1219,17 +1794,18 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: calc(var(--spacing) * 3);
   width: 100%;
-  min-height: calc(var(--ob-method-h) + 16px);
-  padding: 8px 11px;
+  min-height: calc(var(--ob-method-h) + calc(var(--spacing) * 3.5));
+  padding: calc(var(--spacing) * 1.75) calc(var(--spacing) * 3);
   border: 1px solid var(--border-strong);
-  border-radius: 8px;
-  background: var(--ob-card);
+  border-radius: var(--radius-md);
+  background: var(--surface);
   color: var(--foreground);
   font-family: inherit;
   text-align: left;
   cursor: pointer;
+  transition: border-color var(--motion-duration-fast) var(--motion-ease-enter);
 }
 .onboarding-model-choice:hover:not(:disabled) { border-color: var(--ob-active-border); }
 .onboarding-model-choice:disabled { cursor: default; color: var(--muted); }
@@ -1242,17 +1818,17 @@
   display: block;
   width: 110px;
   height: 13px;
-  border-radius: 4px;
+  border-radius: var(--radius-xs);
   background: color-mix(in srgb, var(--muted) 22%, transparent);
 }
 @media (prefers-reduced-motion: no-preference) {
   .onboarding-model-choice-pending { animation: onboarding-choice-pulse 1.4s ease-in-out infinite; }
 }
 @keyframes onboarding-choice-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.45; } }
-.onboarding-model-choice > span { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.onboarding-model-choice > span { display: flex; flex-direction: column; gap: calc(var(--spacing) * 0.75); min-width: 0; }
 .onboarding-model-choice small {
-  font-size: 11px;
-  line-height: 14px;
+  font-size: var(--text-2xs);
+  line-height: var(--text-2xs--line-height);
   color: var(--muted);
   white-space: nowrap;
   overflow: hidden;
@@ -1260,13 +1836,42 @@
 }
 .onboarding-model-choice strong {
   font-size: var(--ob-method-fs);
-  line-height: 18px;
+  line-height: 1.4;
   font-weight: 500;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 .onboarding-model-choice > svg { flex-shrink: 0; color: var(--muted); }
+.onboarding-model-choice.onboarding-model-choice--compact {
+  width: auto;
+  min-height: calc(var(--spacing) * 8);
+  height: calc(var(--spacing) * 8);
+  padding: 0 calc(var(--spacing) * 2.5);
+  gap: calc(var(--spacing) * 1.5);
+  border-radius: var(--radius-md);
+}
+.onboarding-model-choice.onboarding-model-choice--compact > .onboarding-model-choice-compact-text {
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+  gap: calc(var(--spacing) * 1.5);
+  min-width: 0;
+}
+.onboarding-model-choice.onboarding-model-choice--compact strong {
+  font-size: var(--text-xs);
+  line-height: var(--text-xs--line-height);
+  max-width: 150px;
+}
+.onboarding-model-choice.onboarding-model-choice--compact small {
+  font-size: var(--text-2xs);
+  line-height: var(--text-2xs--line-height);
+  color: var(--muted);
+}
+.onboarding-model-choice.onboarding-model-choice--compact .onboarding-model-choice-pending {
+  width: 84px;
+  height: 11px;
+}
 /* A built-in assistant with no model yet offers the first models it could run on, in
    one framed list with the way to the rest under a hairline. Each row is a method row's
    height: the model on the left, who supplies it on the right. */
@@ -1358,12 +1963,18 @@ details.onboarding-assistant-note > summary { cursor: pointer; }
 /* On the card's bottom edge, which is where the reference draws them: the note above
    is what varies in length — one line in Chinese, two in English — and letting that
    decide where the methods start leaves the cards with different floors. */
-.onboarding-assistant-actions {
+.onboarding-assistant-actions:not(.onboarding-row-actions) {
   margin-top: auto;
   display: flex;
   flex-direction: column;
   align-items: stretch;
   gap: var(--ob-method-gap);
+}
+.onboarding-row-actions .onboarding-life-action {
+  height: 32px;
+  min-height: 32px;
+  padding: 0 10px;
+  background: var(--surface);
 }
 .onboarding-method-row {
   width: 100%;
@@ -1397,114 +2008,105 @@ details.onboarding-assistant-error > summary { margin-top: 0; }
    reference's desktop rows to adapt: the content box stops growing on its own, and the
    card answers to the window rather than to a breakpoint, so 1366, 1440 and 1920 are
    three readings of one rule rather than three layouts. */
-/* Five cards in the standard desktop band (1024–1599px, where the content column is
-   <= 1040px) leave 168–189px per track; tighten card horizontal chrome so assistant
-   names and single-row actions stay legible and within the tier's reserved stage floor. */
-@media (min-width: 1024px) and (max-width: 1599px) {
-  .onboarding-shell {
-    --ob-card-ph: 14px;
-    --ob-id-gap: 6px;
-    --ob-card-logo: 24px;
-    --ob-card-name: 14px;
-  }
-  .onboarding-method-row, .onboarding-method-connected {
-    padding-inline: 10px;
-  }
-}
-
-/* Below 1024 the cards cannot stand side by side without breaking an assistant's name
-   mid-word, so the story and the assistants fold into two columns of two. The wires go
-   with the single row — a handoff drawn across a fold describes nothing — exactly as
-   they go on a phone, and the cards keep the frame they have on a desktop. The phone
-   band below folds them once more, into one column. */
+/* Below 1024 the gutter tightens slightly; hub-and-spoke intro stays side by side
+   down to 760px and stacks cleanly on phones below 760px. */
 @media (max-width: 1023px) {
   .onboarding-shell {
     --ob-gutter: 24px;
     --ob-stack-gap: 16px;
-    /* The fold's rows, the first holding the built-in card at its tallest. The shell
-       states the row count from the lineup. */
-    --ob-stage-h: calc(max(var(--ob-card-h), var(--ob-offer-h))
-      + (max(var(--ob-card-h), var(--ob-assistant-h)) + var(--ob-stack-gap)) * (var(--ob-fold-rows) - 1)
-      + var(--ob-permission-extra) + var(--ob-hint-row));
   }
-  .onboarding-collaboration-cards, .onboarding-assistants-list {
-    grid-auto-flow: row;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: var(--ob-stack-gap);
+  .onboarding-collaboration--hub {
+    grid-template-columns: minmax(0, 1fr) 36px minmax(0, 1.45fr);
   }
-  .onboarding-collaboration { height: auto; }
-  .onboarding-collaboration-cards { height: auto; grid-auto-rows: var(--ob-card-h); }
-  .onboarding-wires, .onboarding-return { display: none; }
+  .onboarding-spoke-preview {
+    width: 84px;
+  }
 }
 
-/* "Stack the assistant cards below 760px and allow natural scrolling."
-   Both steps stack, not only the connection's: the two steps are one composition seen
-   twice. What a phone does NOT share with the desktop is the reservation. A desktop
-   holds its action still by giving every screen the tallest screen's height; stacked
-   into one scrolling column, that same floor was the whole lineup's worst case, and
-   every shorter screen was centred inside it with hundreds of pixels of blank above
-   and below. On a phone each screen takes its own height and the action pair is pinned
-   to the bottom of the window instead (see "Phones" near the end of this file). */
 @media (max-width: 759px) {
   .onboarding-shell {
     --ob-gutter: 20px;
-    --ob-header-h: 82px;
-    --ob-header-pad: 22px;
-    /* A stacked card is as tall as the reference draws it, not a share of the window:
-       stacked, the cards ARE the composition, and a short phone should scroll
-       them rather than compress them. */
+    --ob-header-h: 74px;
+    --ob-header-pad: 20px;
     --ob-card-h: 258px;
-    --ob-card-pv: 21px;
-    --ob-card-ph: 25px;
-    --ob-card-gap: 15px;
-    --ob-id-h: 46px;
-    --ob-id-pad: 15px;
-    --ob-id-gap: 12px;
-    --ob-card-logo: 30px;
-    --ob-card-name: 18px;
-    --ob-note-fs: 13px;
-    --ob-note-lh: 22px;
-    --ob-h1: 30px;
-    --ob-h1-lh: 41px;
+    --ob-card-pv: 16px;
+    --ob-card-ph: 16px;
+    --ob-card-gap: 12px;
+    --ob-id-h: 42px;
+    --ob-id-pad: 12px;
+    --ob-id-gap: 10px;
+    --ob-card-logo: 28px;
+    --ob-card-name: 16px;
+    --ob-note-fs: 12.5px;
+    --ob-note-lh: 19px;
+    --ob-h1: 28px;
+    --ob-h1-lh: 36px;
     --ob-sub: 14px;
-    --ob-sub-lh: 22px;
-    --ob-cap-fs: 13px;
-    --ob-heading-gap: 12px;
-    /* Nothing is reserved: the heading is as tall as its own lines, and the stage as
-       tall as what the screen draws. The action no longer depends on either, because
-       it is pinned to the window rather than placed under the composition. */
+    --ob-sub-lh: 21px;
+    --ob-cap-fs: 12.5px;
+    --ob-heading-gap: 8px;
     --ob-heading-h: 0px;
-    --ob-band-gap: 27px;
-    --ob-stack-gap: 16px;
+    --ob-band-gap: 20px;
+    --ob-stack-gap: 14px;
     --ob-stage-h: 0px;
     --ob-main-top: 0px;
     --ob-access-w: 100%;
     --ob-access-pad: 24px;
     --ob-access-lead-fs: 13px;
-    --ob-action-h: 54px;
+    --ob-action-h: 52px;
     --ob-action-fs: 16px;
     --ob-action-icon: 18px;
   }
   .onboarding-brand-mark { width: 38px; height: 38px; }
   .onboarding-brand-wordmark strong { font-size: 20px; line-height: 25px; }
   .onboarding-brand-wordmark span { font-size: 11px; line-height: 17px; }
-  /* The story becomes the stack the connection already is, one card per row. The wires
-     and the return loop are already gone with the side-by-side row (the 1023 band).
-     Each card is the stacked card the reference draws, not a share of a reserved
-     floor: stretched to one, the story's cards were a third empty. */
   .onboarding-story { align-items: stretch; }
-  .onboarding-collaboration { height: auto; display: flex; flex-direction: column; gap: 16px; }
-  .onboarding-collaboration-cards, .onboarding-assistants-list { grid-template-columns: minmax(0, 1fr); }
-  .onboarding-collaboration-cards { grid-auto-rows: var(--ob-card-h); }
-  /* Stacked, an assistant card has no neighbour to stand level with, so it is as tall
-     as what it says; the floor would only push its actions away from its note. */
+  .onboarding-collaboration--hub {
+    display: flex;
+    flex-direction: column;
+    gap: 0;
+    max-width: 100%;
+  }
+  .onboarding-collaboration-card.onboarding-collaboration-hub {
+    padding: calc(var(--spacing) * 3.5) calc(var(--spacing) * 4);
+    gap: calc(var(--spacing) * 2.5);
+  }
+  .onboarding-collaboration-hub .onboarding-card-identity {
+    padding-bottom: calc(var(--spacing) * 2.5);
+  }
+  .onboarding-hub-plan,
+  .onboarding-hub-caption,
+  .onboarding-hub-wires,
+  .onboarding-spoke-preview {
+    display: none;
+  }
+  .onboarding-hub-connector-mobile {
+    display: block;
+    width: 1px;
+    height: calc(var(--spacing) * 3);
+    margin: 0 auto;
+    background: color-mix(in srgb, var(--mint) 42%, transparent);
+  }
+  .onboarding-collaboration-spokes {
+    gap: calc(var(--spacing) * 2);
+  }
+  .onboarding-collaboration-card.onboarding-collaboration-spoke {
+    padding: calc(var(--spacing) * 2.75) calc(var(--spacing) * 3.5);
+  }
+  .onboarding-collaboration-overflow {
+    padding: calc(var(--spacing) * 2.25) calc(var(--spacing) * 3.5);
+  }
+  .onboarding-builtin-card {
+    padding: calc(var(--spacing) * 3.75) calc(var(--spacing) * 4);
+  }
+  .onboarding-assistant-row {
+    padding: calc(var(--spacing) * 3) calc(var(--spacing) * 3.75);
+  }
+  .onboarding-more-trigger {
+    padding: calc(var(--spacing) * 2.75) calc(var(--spacing) * 3.75);
+  }
   .onboarding-assistant { min-height: 0; }
-  /* Six 52px logos cannot sit on one 350px row, so the row folds into two of three —
-     the reference's own mobile arrangement — and gives up the fixed 560 span with it. */
   .onboarding-access-grid { width: min(300px, 100%); grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px 12px; }
-  /* A 30% action inside a phone's content box is a 107px target sitting alone in the
-     middle of the screen. The column it was aligned to is stacked away here, so the
-     fraction has nothing left to point at and the action takes the width instead. */
   .onboarding-action-w { width: 100%; }
 }
 /* A short window scrolls. The card answers to the window through the tiers above, so
@@ -1575,11 +2177,9 @@ details.onboarding-assistant-error > summary { margin-top: 0; }
 .onboarding-handoff-layer * { animation-play-state: paused !important; }
 .onboarding-handoff-card { position: absolute; pointer-events: none; }
 .onboarding-handoff-surface { position: absolute; inset: 0; border: 1px solid; transform-origin: top left; }
-/* The card an identity is flying onto is held until it lands: the moving shell is the
-   one that should be seen crossing, and the two drawn at once read as a double. */
-.onboarding-step[data-handoff="providers"] .setup-destinations,
-.onboarding-step[data-handoff="intro"] .onboarding-collaboration-card,
-.onboarding-step[data-handoff="assistants"] .onboarding-assistant { visibility: hidden; }
+/* Only the cards that have a flying counterpart are held hidden during handoff;
+   unmatched cards on the arriving screen gently fade in instead of popping. */
+.onboarding-step[data-handoff] [data-handoff-target="true"] { visibility: hidden; }
 .onboarding-step[data-handoff] .onboarding-primary-action:disabled { opacity: 1; }
 .onboarding-heading h1:focus { outline: none; }
 .onboarding-flow-error { width: 100%; margin-top: 16px; text-align: center; color: var(--destructive-ink); overflow-wrap: anywhere; }
@@ -1619,10 +2219,14 @@ details.onboarding-assistant-error > summary { margin-top: 0; }
    window wraps the sentence instead of pushing the link off the screen.
    The line wears the providers summary's type, and the link is centred on the sentence
    rather than baseline-aligned: its icon would otherwise lift it above the text. */
-.onboarding-setup-hint-line { display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; gap: 6px; }
+.onboarding-setup-hint-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 4px 10px;
+}
 .onboarding-setup-hint-line, .onboarding-setup-hint-line > * { font-size: var(--ob-cap-fs); line-height: 1.5; }
-.onboarding-setup-hint-line > span { grid-column: 2; }
-.onboarding-setup-hint-line > :not(span) { grid-column: 3; justify-self: start; }
 
 /* ---- Phones: one scrolling column ----------------------------------------- */
 

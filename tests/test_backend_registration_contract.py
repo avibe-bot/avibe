@@ -88,6 +88,9 @@ TYPESCRIPT_DECLARATIONS = {
     ("ui/src/lib/effortOptions.ts", frozenset({"claude", "codex"})): (
         1, "native_subset", "Backends with shared-default reasoning effort metadata.",
     ),
+    ("ui/src/components/onboarding/collaborationTimeline.ts", frozenset({"claude", "codex", "antigravity"})): (
+        1, "native_subset", "Primary CLI assistants ordered first in the Setup wizard; remaining native CLIs fold under More assistants.",
+    ),
 }
 
 

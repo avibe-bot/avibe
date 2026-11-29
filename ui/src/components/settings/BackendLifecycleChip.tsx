@@ -66,6 +66,8 @@ interface BackendLifecycleChipProps {
       upgrade affordance on the state row — so the chip's popover cannot launch a
       second one against the same backend. */
   externallyBusy?: boolean;
+  /** Horizontal alignment of the desktop details popover relative to the badge. */
+  popoverAlign?: 'right' | 'left';
 }
 
 // Map lifecycle visual states to canonical Badge variants from the design
@@ -133,6 +135,7 @@ export const BackendLifecycleChip: React.FC<BackendLifecycleChipProps> = ({
   onVisual,
   refreshKey,
   externallyBusy = false,
+  popoverAlign = 'right',
 }) => {
   const { t } = useTranslation();
   const api = useApi();
@@ -354,7 +357,9 @@ export const BackendLifecycleChip: React.FC<BackendLifecycleChipProps> = ({
           className={clsx(
             'z-50 rounded-lg border border-edge bg-popover text-popover-foreground shadow-elevation-2',
             mobileHeaderPopoverClassName,
-            'md:absolute md:inset-x-auto md:right-0 md:top-full md:mt-2 md:w-72 md:max-h-none md:overflow-visible',
+            popoverAlign === 'left'
+              ? 'md:absolute md:inset-x-auto md:left-0 md:top-full md:mt-2 md:w-72 md:max-h-none md:overflow-visible'
+              : 'md:absolute md:inset-x-auto md:right-0 md:top-full md:mt-2 md:w-72 md:max-h-none md:overflow-visible',
           )}
         >
           <div className="flex items-center justify-between border-b border-border px-4 py-3">
