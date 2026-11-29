@@ -104,6 +104,20 @@ def test_expired_removal_preserves_item_for_bound_retry(queue, capability, prior
         assert new['epoch'] == old['epoch'] and new['item_id'] == row['id']
 
 
+def test_callback_recovery_respects_waiter_and_reuses_run(queue):
+    with queue.transaction() as db:
+        r, _ = q.create(db, PHONE, 'alarm.create', ARGS, 'origin', NOW,
+                        waiter='a' * 32, waiter_until=NOW + 30)
+        q.expire(db, PHONE.epoch, NOW + 1801)
+        row = q.lookup(db, PHONE.epoch, r['id'])
+        assert not q.claim_callback(db, row, NOW + 1801, waiter_status=lambda _: 'held')
+        assert q.claim_callback(db, row, NOW + 1801, waiter_status=lambda _: 'free')
+    with queue.transaction() as db:
+        retry = q.lookup(db, PHONE.epoch, r['id'])
+        assert retry['callback_run'] == r['callback_run'] and retry['waiter'] is None
+        assert q.claim_callback(db, retry, NOW + 1802, waiter_status=lambda _: pytest.fail('no waiter'))
+
+
 def test_health_deadline_applies_after_claim_and_self_withdraw_consumes(queue):
     with queue.transaction() as db:
         args = {'metrics': ['steps']}

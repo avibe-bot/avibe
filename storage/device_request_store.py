@@ -247,6 +247,19 @@ def leased(db, target, rid, token, now):
     return row
 
 
+def claim_callback(db, row, now, *, waiter_status):
+    """Arbitrate under the private writer. Retry a claimed callback with the same run ID."""
+    if row['state'] in PENDING or row['continuation'] not in {'pending', 'claimed'} or not row['session_id']:
+        return False
+    if row['waiter']:
+        status = waiter_status(row['waiter'])
+        if status == 'held' or (status != 'free' and now < (row['waiter_until'] or now)):
+            return False
+    db.execute("UPDATE channel_requests SET continuation='claimed',waiter=NULL,waiter_until=NULL WHERE id=?",
+               (row['id'],))
+    return True
+
+
 def settle(db: sqlite3.Connection, row, *, receipt: dict, state: str, reason: str | None, now: float):
     """Called only after the typed receipt and its exact authenticated attempt pass validation."""
     encoded = _json(receipt)
