@@ -4304,6 +4304,10 @@ def cmd_who(args) -> int:
                 with engine.begin() as conn:
                     set_line(conn, target, None if args.clear else args.line or '', now)
             with engine.connect() as conn:
+                # sqlite3 does not begin a read transaction for a bare SELECT.
+                # Pin one snapshot before even the Bot lookup, through ranking and
+                # row assembly. Closing the connection releases it before rendering.
+                conn.exec_driver_sql("BEGIN")
                 payload = Roster(conn, None if setting else caller, now).snapshot(
                     session_id=target, handle=args.bot, all_rows=args.all)
         finally:

@@ -432,6 +432,43 @@ def test_oversubscribed_peers_only_load_full_rows_for_winners(db):
     assert sorted(hydrated) == sorted(["caller", *(r["session_id"] for r in rows)])
 
 
+def test_cli_ranking_and_detail_share_one_wal_snapshot(tmp_path, monkeypatch, capsys):
+    from contextlib import closing
+    from vibe import cli
+
+    path = tmp_path / "roster.sqlite"
+    reader = create_engine(f"sqlite:///{path}")
+    with reader.begin() as conn:
+        assert conn.exec_driver_sql("PRAGMA journal_mode=WAL").scalar() == "wal"
+        metadata.create_all(conn)
+        at = datetime.now(timezone.utc).isoformat()
+        for sid in ("archiving", "deleting"):
+            session(conn, sid, at=at)
+    committed = []
+
+    def change_after_ranking(conn, cursor, statement, params, context, many):
+        if not committed and "join session_who_lines" in statement.lower():
+            with closing(sqlite3.connect(path)) as writer, writer:
+                writer.execute("DELETE FROM agent_sessions WHERE id='deleting'")
+                writer.execute(
+                    "UPDATE agent_sessions SET status='archived',title='Changed on archive' WHERE id='archiving'"
+                )
+            committed.append(True)
+
+    event.listen(reader, "before_cursor_execute", change_after_ranking)
+    monkeypatch.setattr(cli, "_open_session_engine", lambda *, read_only: reader)
+    monkeypatch.delenv("AVIBE_SESSION_ID", raising=False)
+    parser = cli.build_parser()
+    assert cli.cmd_who(parser.parse_args(["who", "--all", "--json"])) == 0
+    rows = json.loads(capsys.readouterr().out)["sessions"]["recent"]
+    assert committed and {r["title"] for r in rows} == {"Lane archiving", "Lane deleting"}
+    # A later invocation sees the commit; direct lookup still reports a missing id.
+    assert cli.cmd_who(parser.parse_args(["who", "--session-id", "deleting"])) == 1
+    assert "No Session deleting." in capsys.readouterr().err
+    assert cli.cmd_who(parser.parse_args(["who", "--all", "--json"])) == 0
+    assert json.loads(capsys.readouterr().out)["sessions"]["recent"] == []
+
+
 def test_hard_delete_reclaims_own_line_but_archive_retains_it(db):
     from sqlalchemy import select
     from storage.sessions_service import _delete_agent_session_rows, RECLAIM_PAUSE
