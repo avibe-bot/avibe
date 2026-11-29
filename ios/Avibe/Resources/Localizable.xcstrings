@@ -206,7 +206,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "ZH_PENDING_APPLE_OPTION_NAME"
+            "value": "接下来 iOS 会问共享多少数据，选“所有已记录的数据及后续数据”才包含以往的记录。"
           }
         }
       }
