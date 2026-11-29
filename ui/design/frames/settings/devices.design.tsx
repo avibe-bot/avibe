@@ -411,6 +411,16 @@ const designFrames = frames([
         { reach: on, devices: devicesWithoutHealth, activity, bulk: 'all_remote', healthHistory: true }),
       frame('health-clear-no-phone-phone', '没有手机连接健康但仍有健康历史 · 390 宽', PHONE_390,
         { reach: on, devices: devicesWithoutHealth, activity, bulk: 'all_remote', healthHistory: true }),
+      frame('health-clear-unlinked', '已有未关联健康配对：UnlinkedHealthPanel 页脚的「清空健康数据」', at(1200),
+        { reach: on, devices: devicesWithoutHealth, activity, bulk: 'all_remote', unlinkedHealth: [
+          { id: 'p1', device: 'iPhone 13 mini', data: ['steps', 'sleep'], lastSeenAt: ago(9 * DAY) },
+          { id: 'p2', device: '', data: [], lastSeenAt: undefined },
+        ] }),
+      frame('health-clear-unlinked-phone', '已有未关联健康配对 · 390 宽', { width: 390, height: 1450 },
+        { reach: on, devices: devicesWithoutHealth, activity, bulk: 'all_remote', unlinkedHealth: [
+          { id: 'p1', device: 'iPhone 13 mini', data: ['steps', 'sleep'], lastSeenAt: ago(9 * DAY) },
+          { id: 'p2', device: '', data: [], lastSeenAt: undefined },
+        ] }),
     ];
   })(),
   frame('problem-function', '开关没有改成：要先在那台设备上打开这一项', TALL,

@@ -591,8 +591,8 @@ function AddDevice({ kind, host, account, inline = false, actions }: {
 }
 
 /** Health connections no listed device can be proven to own: one row each, disconnected on its own. */
-function UnlinkedHealthPanel({ items, onDisconnect, onClearHealth }: {
-  items: UnlinkedHealth[]; onDisconnect?: (id: string) => void; onClearHealth?: () => void;
+function UnlinkedHealthPanel({ items, canClear = false, onDisconnect, onClearHealth }: {
+  items: UnlinkedHealth[]; canClear?: boolean; onDisconnect?: (id: string) => void; onClearHealth?: () => void;
 }) {
   const { t, i18n } = useTranslation();
   return (
@@ -612,7 +612,7 @@ function UnlinkedHealthPanel({ items, onDisconnect, onClearHealth }: {
           <Button variant="destructive-soft" size="sm" className="shrink-0" onClick={() => onDisconnect?.(item.id)}>{t('devices.unlinkedHealth.disconnect')}</Button>
         </div>
       ))}
-      {onClearHealth && (
+      {canClear && (
         <div className="flex justify-end border-t border-border px-5 py-2.5">
           <Button variant="ghost" size="compact" className="text-destructive-ink" onClick={onClearHealth}>
             {t('devices.health.clearAction')}
@@ -841,6 +841,7 @@ export function DevicesPageView({
       {unlinkedHealth.length > 0 && (
         <UnlinkedHealthPanel
           items={unlinkedHealth}
+          canClear={owner}
           onDisconnect={actions.onDisconnectHealth}
           onClearHealth={owner ? actions.onClearHealth : undefined}
         />

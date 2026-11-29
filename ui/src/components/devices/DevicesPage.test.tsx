@@ -483,6 +483,26 @@ describe('DevicesPage · devices', () => {
     expect(screen.queryByRole('button', { name: '清空健康数据' })).toBeNull();
   });
 
+  it('cannot be cancelled or closed by Escape once a destructive confirmation is in flight', async () => {
+    const iphoneOff: Device = { ...iphone, functions: [{ kind: 'notifications', on: true, canChange: true }] };
+    vi.spyOn(devicesApi, 'devices').mockResolvedValue(snapshot([macbook, iphoneOff], { healthHistory: true }));
+    let finishClear: (() => void) | undefined;
+    vi.spyOn(devicesApi, 'clearHealth').mockImplementation(() => new Promise<void>((resolve) => { finishClear = resolve; }));
+    mount();
+
+    fireEvent.click(await screen.findByRole('button', { name: '清空健康数据' }));
+    fireEvent.click(await screen.findByRole('button', { name: '清空' }));
+
+    const dialog = screen.getByRole('dialog');
+    await waitFor(() => expect((screen.getByRole('button', { name: '取消' }) as HTMLButtonElement).disabled).toBe(true));
+    expect((screen.getByRole('button', { name: '清空' }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.keyDown(dialog, { key: 'Escape' });
+    expect(screen.getByRole('dialog')).toBeTruthy();
+
+    await act(async () => { finishClear?.(); });
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+  });
+
   it('says an answer that never arrived as unknown and reads again, never as a failure', async () => {
     vi.spyOn(devicesApi, 'devices').mockResolvedValue(snapshot([macbook, chrome]));
     vi.spyOn(devicesApi, 'signOut').mockRejectedValue(new LostAnswer());
