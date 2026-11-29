@@ -12250,7 +12250,7 @@ def _model_hub_engine_dependency_status() -> dict:
     from core.handlers.model_hub import ModelHubError
     from vibe.model_hub_client import engine_control_sync
     from vibe.model_hub_runtime.controls import auto_update_enabled, project
-    from vibe.model_hub_runtime.engine_channel import shipped_trust_roots
+    from vibe.model_hub_runtime.engine_channel import EngineChannel
 
     row = _model_hub_engine_files_status()
     cached = row.get("engine_lifecycle") or {}
@@ -12265,8 +12265,7 @@ def _model_hub_engine_dependency_status() -> dict:
         live = None
     if live is None:
         bundled = manager.bundled_manifest()
-        participation = ("opted_out" if manager.manifest_path is not None or manager.manifest_url else
-                         None if shipped_trust_roots().commissioned else "uncommissioned")
+        participation = EngineChannel(manager).dependency_participation()
         fields = project(cached, default=bundled.payload.get("asset_release_tag") if bundled else None,
                          automatic=auto_update_enabled(), participation=participation, live=False)
     else:

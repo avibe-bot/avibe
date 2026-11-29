@@ -220,6 +220,13 @@ def test_avault_sign_is_bounded_and_only_a_signature_counts(tmp_path, body, outc
 # ----- uncommissioned --------------------------------------------------------
 
 
+@pytest.fixture
+def empty_roots(tmp_path, monkeypatch):
+    path = tmp_path / "empty-roots.json"
+    path.write_text(json.dumps({"schema_version": 1, "sequence_floor": 0, "roots": []}))
+    monkeypatch.setattr(producer, "TRUST_ROOTS_PATH", path)
+
+
 def _recording_avault(tmp_path) -> Path:
     script = tmp_path / "avault"
     script.write_text(f"#!/bin/sh\necho \"$*\" >> {tmp_path / 'calls'}\nexit 70\n")
@@ -243,7 +250,7 @@ def _recording_avault(tmp_path) -> Path:
     ],
 )
 def test_while_avibe_ships_no_key_every_producer_step_stops_before_it_does_anything(
-    tmp_path, monkeypatch, capsys, arguments
+    tmp_path, monkeypatch, capsys, arguments, empty_roots
 ) -> None:
     """MH-ENGINE-CHANNEL-009: an uncommissioned channel signs and publishes nothing."""
 
@@ -278,7 +285,7 @@ def _commissioned(tmp_path, monkeypatch, signer: Signer) -> None:
 
 
 def test_an_uncommissioned_channel_lists_no_release_for_the_guard_without_any_request(
-    tmp_path, monkeypatch, capsys
+    tmp_path, monkeypatch, capsys, empty_roots
 ) -> None:
     def forbidden(*_args, **_kwargs):
         raise AssertionError("an uncommissioned channel has no index to read")
@@ -1225,7 +1232,7 @@ def test_a_change_survives_a_failed_publication_and_a_rolled_back_mirror_end_to_
 
 
 def test_baselines_come_from_the_authenticated_published_index_and_what_released_avibe_bundles(
-    tmp_path, monkeypatch, capsys
+    tmp_path, monkeypatch, capsys, empty_roots
 ) -> None:
     bundled = tmp_path / "bundled.json"
     bundled.write_bytes(manifest_bytes(build=3))

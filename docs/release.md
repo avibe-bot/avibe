@@ -329,20 +329,17 @@ The engine channel lets an installed Avibe adopt a newer Model Hub engine
 without an Avibe release. Its design, trust chain and client rules are in
 `docs/plans/model-hub-engine-channel.md`. This section is the release side.
 
-**The channel is not commissioned.** Avibe ships no channel key
-(`vibe/model_hub_runtime/engine_channel_roots.json` has no root), so installed
-clients make no channel request and every publication step stops first. No
-installed Avibe adopts an engine from the channel yet: the client reads and
-checks the index, and the code that would act on it is later work.
-Commissioning is listed at the end of this section and needs the owner.
+Avibe 3.2.8 and 3.2.9rc6 shipped without a channel key and make no channel
+requests. Builds that include `vibe/model_hub_runtime/engine_channel_roots.json`
+from this change can check the index against `model-hub-channel-2026`, starting
+at sequence 1. The signer proved custody by signing a separate statement, not
+an index. The bundled engine does not depend on the channel.
 
 ### Publishing the current manifest
 
-The 3.2.8 complete RC and stable ship no channel trust root. The bundled engine is
-independent of this channel. A later root PR needs the owner's public key ID, compressed
-public key and sequence floor, along with confirmation of signer custody. Never put a
-private key or an export of the signing store in Git. Installing the publication tools
-does not publish an index or commission a client.
+Shipping the public key alone publishes nothing. Without a manifest on `master`,
+the workflow skips signing and uploading. Never put a private key or an export
+of the signing store in Git.
 
 For signer setup, use avault 0.1.11 or newer (required to generate secp256k1 keys) and run `scripts/model_hub_engine_signing_key.py` from a trusted checkout with `python3 -I`; use `--dry-run` to exercise the steps without changing GitHub (discard its public key). Run it alone: no one else writes this secret meanwhile. GitHub’s environment-secret API can create or update, not atomically create only. Use a repository admin login with classic `repo` scope or fine-grained **Environments: write**, not `admin:org`. A lost or leaked key needs a new key, a new key ID and a new Avibe release. If an index has already been published, stop before replacing the bundle: the writer cannot verify the old index with the new root, so the origin transition needs separate review first. Old installations keep trusting the old root until they upgrade; there is no overlap between roots.
 

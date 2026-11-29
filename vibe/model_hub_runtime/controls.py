@@ -42,7 +42,11 @@ def project(status: dict, *, default: str | None, automatic: bool, participation
     channel = status.get("channel") or {}
     active = (status.get("running") or {}).get("asset_release_tag") if live else None
     available = status.get("available")
-    if not live:
+    if participation == "awaiting_first_index":
+        # Shipping trust alone changes no dependency controls, even when a
+        # live or cached lifecycle observation has a higher-priority state.
+        state = reason = "uncommissioned"
+    elif not live:
         # Only a fresh journal read or local policy can override waiting. A
         # controller being reachable is independent of whether it runs an engine.
         blocked = status.get("journal_block_reason")

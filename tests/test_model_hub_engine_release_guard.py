@@ -693,8 +693,19 @@ def test_the_guard_workflow_plans_every_guarded_release_and_recovers_each_throug
     assert "model_hub_engine_channel.py listed" in plan_run
     assert "model_hub_engine_release_guard.py plan" in plan_run
     # Each release is verified and recovered by the tested script, then backed up under its manifest digest.
-    assert job["needs"] == ["plan"] and job["if"] == "always() && needs.plan.result == 'success'"
-    assert job["strategy"] == {"fail-fast": False, "matrix": {"release": "${{ fromJSON(needs.plan.outputs.releases) }}"}}
+    fallback = workflow["jobs"]["packaged-plan"]
+    assert fallback["needs"] == ["plan"] and fallback["if"] == "!cancelled() && needs.plan.result == 'failure'"
+    assert fallback["permissions"] == {"contents": "read"}
+    fallback_run = "\n".join(step.get("run", "") for step in fallback["steps"])
+    assert "release_guard.py plan" in fallback_run and "--listed-dir" not in fallback_run
+    assert job["needs"] == ["plan", "packaged-plan"]
+    assert job["if"] == "!cancelled() && (needs.plan.result == 'success' || needs.packaged-plan.result == 'success')"
+    assert job["strategy"]["fail-fast"] is False
+    assert "needs.plan.result == 'success' && needs.plan.outputs.releases || needs.packaged-plan.outputs.releases" in job["strategy"]["matrix"]["release"]
+    assert fallback["steps"][-1]["with"]["name"] == "model-hub-engine-packaged-manifest"
+    assert job["steps"][1]["with"]["name"] == (
+        "${{ needs.plan.result == 'success' && 'model-hub-engine-guarded-manifests' || 'model-hub-engine-packaged-manifest' }}"
+    )
     assert "guard \\\n" in guard_run and '--manifest "$RUNNER_TEMP/guarded-manifests/$RELEASE.json"' in guard_run
     backup = job["steps"][-1]
     assert backup["with"]["name"] == guard.BACKUP_ARTIFACT_PREFIX + "${{ steps.guard.outputs.sha256 }}"
