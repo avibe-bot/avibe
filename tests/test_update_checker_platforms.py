@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import sys
 import time
 from pathlib import Path
@@ -219,7 +220,29 @@ def test_fetch_update_notification_policy_reads_github_release_body():
     assert info == {"version": "1.0.1", "policy": "none", "error": None}
 
 
-def test_update_notification_returns_false_when_all_admin_dms_fail(monkeypatch, tmp_path, sqlite_schema_db_factory):
+def test_wechat_update_refusal_has_one_recipient_free_diagnostic(caplog, monkeypatch, tmp_path):
+    from modules.im.wechat import WeChatBot, WeChatConfig
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    user_id = "private-recipient"
+    bot = WeChatBot(WeChatConfig(bot_token="test-token"))
+    bot._remember_context_token(user_id, "private-context")
+    controller = _StubController(SimpleNamespace(get_admins=lambda: {f"wechat::{user_id}": True}))
+    controller.im_clients = {"wechat": bot}
+    checker = UpdateChecker(controller, UpdateConfig())
+
+    caplog.set_level(logging.INFO)
+    refusal = AsyncMock(return_value={"ret": -2, "errmsg": "prepare failed"})
+    with patch("modules.im.wechat.wechat_api.send_message", new=refusal) as send:
+        assert asyncio.run(checker._send_update_notification("1.0.0", "1.0.1")) is False
+    send.assert_awaited_once()
+    assert [r.name for r in caplog.records if r.levelno >= logging.WARNING] == ["modules.im.wechat"]
+    assert "code=-2 prepare failed" in caplog.text
+    assert user_id not in caplog.text
+    assert "private-context" not in caplog.text
+
+
+def test_update_notification_returns_false_when_all_admin_dms_fail(monkeypatch, tmp_path, sqlite_schema_db_factory, caplog):
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     sqlite_schema_db_factory(tmp_path / "state" / "vibe.sqlite")
     SettingsStore.reset_instance()
@@ -238,6 +261,7 @@ def test_update_notification_returns_false_when_all_admin_dms_fail(monkeypatch, 
     delivered = asyncio.run(checker._send_update_notification("1.0.0", "1.0.1"))
 
     assert delivered is False
+    assert caplog.text.count("send_dm returned None") == 2
 
 
 def test_failed_update_notification_does_not_defer_idle_auto_update(monkeypatch, tmp_path, sqlite_schema_db_factory):

@@ -788,24 +788,25 @@ class WeChatBotTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(data["tokens"]["user-1"]["context_token"], "ctx-1")
 
     async def test_proactive_dm_prepare_refusal_reports_context_without_replaying(self):
-        bot = self._make_bot()
-        user = "private-recipient"
-        bot._remember_context_token(user, "private-context")
-        observed_at = bot._context_token_observed_at[user]
-        with (
-            patch("modules.im.wechat.time.time", return_value=observed_at + 30 * 3600),
-            patch(
-                "modules.im.wechat.wechat_api.send_message",
-                new=AsyncMock(side_effect=[{"ret": -2, "errmsg": "prepare failed"}, {"message_id": "ok"}]),
-            ) as send,
-            self.assertLogs("modules.im.wechat", level="WARNING") as logs,
-        ):
-            self.assertIsNone(await bot.send_dm(user, "**私**"))
-            send.assert_awaited_once()
-            self.assertEqual(bot._get_context_token_for_user(user), "private-context")
-            bot._remember_context_token(user, "new-context")
-            self.assertEqual(await bot.send_dm(user, "next notification"), "ok")
-            self.assertEqual(send.await_args.args[3], "new-context")
+        with tempfile.TemporaryDirectory() as tmpdir, patch.dict("os.environ", {"AVIBE_HOME": tmpdir}):
+            bot = self._make_bot()
+            user = "private-recipient"
+            bot._remember_context_token(user, "private-context")
+            observed_at = bot._context_token_observed_at[user]
+            with (
+                patch("modules.im.wechat.time.time", return_value=observed_at + 30 * 3600),
+                patch(
+                    "modules.im.wechat.wechat_api.send_message",
+                    new=AsyncMock(side_effect=[{"ret": -2, "errmsg": "prepare failed"}, {"message_id": "ok"}]),
+                ) as send,
+                self.assertLogs("modules.im.wechat", level="WARNING") as logs,
+            ):
+                self.assertIsNone(await bot.send_dm(user, "**私**"))
+                send.assert_awaited_once()
+                self.assertEqual(bot._get_context_token_for_user(user), "private-context")
+                bot._remember_context_token(user, "new-context")
+                self.assertEqual(await bot.send_dm(user, "next notification"), "ok")
+                self.assertEqual(send.await_args.args[3], "new-context")
 
         self.assertEqual(len(logs.output), 1)
         record = logs.output[0]
