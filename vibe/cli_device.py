@@ -241,7 +241,10 @@ def _health_verbs(verbs) -> None:
               not_synced  nothing received for that day. reason history_pending:
                           still arriving. history_unreadable: the iPhone could
                           not read it and it will not come.
-            A null value or sleep part is missing data, never zero.
+            A null value or sleep part is missing data, never zero. An empty day never
+            replaces a stored day: if the user turns off read access in iOS, earlier
+            days stay and new days are empty; a day deleted in Apple Health stays here
+            until disconnect --erase.
             heart_rate: min_bpm, average_bpm, max_bpm. resting_heart_rate: bpm, the
             day's latest estimate. hrv: sdnn_ms, mean SDNN (not RMSSD). Without an
             Apple Watch, heart data is usually empty.
