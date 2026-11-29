@@ -163,26 +163,28 @@ def test_summary_uses_one_snapshot_without_locking_reduction_or_auditing_refusal
     phone = device_for(store, pair_device(store)[0])
     store.upload(phone, upload_payload())
     original = mobile_health_reads._bucket
-    changes = iter(["replace", "disconnect"])
+    changes = iter([2, None, 3, 4, 5, "disconnect"])
 
     def concurrent_commit(*args):
         # A second SQLite connection, in the production journal mode: its commit
         # cannot complete here if the reducer still holds even a shared DB lock.
-        if next(changes) == "replace":
-            store.upload(phone, upload_payload(seq=2, empty=True))
-        else:
+        change = next(changes)
+        if change == "disconnect":
             store.revoke(device_id=phone["id"])
+        elif change is not None:
+            store.upload(phone, upload_payload(seq=change, empty=True))
         return original(*args)
 
     monkeypatch.setattr(mobile_health_reads, "_bucket", concurrent_commit)
     args = (["steps"], "2026-11-01", "2026-11-18")
+    fresh, = store.read(*args, by="month", caller="retried")["metrics"]["steps"]["buckets"]
+    assert fresh["empty_days"] == 1 and fresh["fields"]["count"]["sum"] is None
     with pytest.raises(MobileError, match="health_read_changed"):
-        store.read(*args, by="month", caller="superseded")
-    assert store.read(*args, caller="after")["metrics"]["steps"]["items"][-1]["availability"] == "empty"
+        store.read(*args, by="month", caller="overtaken_three_times")
     with pytest.raises(MobileError, match="not_connected"):
         store.read(*args, by="month", caller="refused")
     with store.transaction() as conn:
-        assert [r[0] for r in conn.execute("SELECT caller FROM accesses WHERE operation='health.read' ORDER BY id")] == ["after"]
+        assert [r[0] for r in conn.execute("SELECT caller FROM accesses WHERE operation='health.read' ORDER BY id")] == ["retried"]
 
 
 def test_promotion_of_secondary_contributor_during_summary_cannot_release_or_audit_its_days(store, monkeypatch):
@@ -202,8 +204,9 @@ def test_promotion_of_secondary_contributor_during_summary_cannot_release_or_aud
         return reduce(*args)
 
     monkeypatch.setattr(mobile_health_reads, "_bucket", promote)
-    with pytest.raises(MobileError, match="health_read_changed"):
+    with pytest.raises(MobileError, match="instance_eligibility_unavailable") as denied:
         store.read(*args, by="month", caller="after")
+    assert denied.value.details == {"reason": "cloud_owner_subject_unsupported"}
     assert store.active_device()["id"] == second["device_id"]
     with store.transaction() as conn:
         assert conn.execute("SELECT count(*) FROM accesses WHERE operation='health.read' AND caller='after'").fetchone()[0] == 0

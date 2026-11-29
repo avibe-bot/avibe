@@ -1018,33 +1018,41 @@ class MobileStore:
         # including when other clients are active. Only long or grouped reads
         # need the optimistic snapshot to let a foreground writer commit.
         optimistic = selected != "day" or (last - first).days >= 30
-        with self.transaction(read_only=optimistic) as conn:
-            # Keep the SAME connection (not the read lock) for both data_version
-            # checks. This fences every private-store commit, including old binaries
-            # and sign-out/owner migration on phones other than the active one.
-            version = conn.execute("PRAGMA data_version").fetchone()[0] if optimistic else None
-            device = self.active_device(conn)
-            if not device:
-                raise MobileError("not_connected", 409)
-            if device["owner_subject"] is None and self.has_subject(conn):
-                raise owner_unavailable("cloud_owner_subject_unsupported")
-            cursor, _ = history.progress(conn, device["id"])
-            snapshot = {name: health_reads.snapshot_metric(conn, device, name, start, end, cursor) for name in names}
-            if optimistic:
-                conn.commit()  # Release the shared lock, not its connection-local version token.
-            now = datetime.fromisoformat(_now())
-            result = {name: health_reads.read_metric(snapshot.pop(name), device, name, first, last, selected, cursor, max_age, now)
-                      for name in names}
-            if optimistic:
-                conn.execute("BEGIN IMMEDIATE")
-            if optimistic and conn.execute("PRAGMA data_version").fetchone()[0] != version:
-                active = self.active_device(conn)
-                if not active or active["id"] != device["id"]:
+        # The caller's owner check covers this read, as for the short atomic path.
+        # Pin its enrollment and owner across retries; recompute all read inputs
+        # on each attempt, never carry forward a winner or cursor.
+        enrollment = None
+        for _ in range(3 if optimistic else 1):
+            with self.transaction(read_only=optimistic) as conn:
+                # Both fences on the same connection: data_version is connection-local.
+                version = conn.execute("PRAGMA data_version").fetchone()[0] if optimistic else None
+                device = self.active_device(conn)
+                if not device:
                     raise MobileError("not_connected", 409)
-                # Force a fresh owner-checked command, never reuse old proof or
-                # publish successful activity for a result we cannot release.
-                raise MobileError("health_read_changed", 409)
-            self._audit(conn, "health.read", caller=caller, session_id=session_id, names=names,
-                        start=start, end=end, device_id=device["id"], grouping=selected)
-        return {**({"by": selected} if by is not None or selected != "day" else {}),
-                **({"history": cursor} if cursor else {}), "metrics": result}
+                key = (device["id"], device["instance_id"], device["owner_subject"],
+                       device["owner"] if device["owner_subject"] is None else None)
+                if enrollment is not None and key != enrollment:
+                    raise MobileError("not_connected", 409)
+                enrollment = key
+                if device["owner_subject"] is None and self.has_subject(conn):
+                    raise owner_unavailable("cloud_owner_subject_unsupported")
+                cursor, _ = history.progress(conn, device["id"])
+                snapshot = {name: health_reads.snapshot_metric(conn, device, name, start, end, cursor) for name in names}
+                if optimistic:
+                    conn.commit()  # No private-store lock while reducing a long range.
+                now = datetime.fromisoformat(_now())
+                result = {name: health_reads.read_metric(snapshot.pop(name), device, name, first, last, selected, cursor, max_age, now)
+                          for name in names}
+                if optimistic:
+                    conn.execute("BEGIN IMMEDIATE")
+                    if conn.execute("PRAGMA data_version").fetchone()[0] != version:
+                        active = self.active_device(conn)
+                        if not active or active["id"] != device["id"]:
+                            raise MobileError("not_connected", 409)
+                        del result
+                        continue
+                self._audit(conn, "health.read", caller=caller, session_id=session_id, names=names,
+                            start=start, end=end, device_id=device["id"], grouping=selected)
+                return {**({"by": selected} if by is not None or selected != "day" else {}),
+                        **({"history": cursor} if cursor else {}), "metrics": result}
+        raise MobileError("health_read_changed", 409)

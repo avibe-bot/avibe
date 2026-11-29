@@ -850,7 +850,8 @@ same owner check and records one access per read (caller/session, device, metric
 names, inclusive dates, operation and grouping; 90 days), never counts, values,
 sample times or bucket payloads. The shipped short daily read and its audit
 stay atomic. A long or grouped read releases its database lock before reduction;
-if another private-store writer commits before its audit, it returns no values
-or successful access (`health_read_changed`, or `not_connected` on link end).
-Retry the owner-checked read, not the previous result. No web route for reading
-days or aggregates.
+if another private-store writer commits before its audit, discard that attempt
+and retry from a fresh snapshot of the same enrollment. Only if all three
+attempts are overtaken does it return `health_read_changed` with no values or
+successful access. Link end returns `not_connected` immediately. No web route
+for reading days or aggregates.
