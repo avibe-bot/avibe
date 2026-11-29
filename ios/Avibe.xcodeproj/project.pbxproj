@@ -197,6 +197,7 @@
 		A15B00000000000000000016 /* TurnActivity.xcstrings in Live Activity Resources */ = {isa = PBXBuildFile; fileRef = A15A00000000000000000004 /* TurnActivity.xcstrings */; };
 		A15B00000000000000000017 /* TurnActivity.xcstrings in Resources */ = {isa = PBXBuildFile; fileRef = A15A00000000000000000004 /* TurnActivity.xcstrings */; };
 		A15B00000000000000000018 /* TurnActivityTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A15A00000000000000000005 /* TurnActivityTests.swift */; };
+		1E00000000000000000000A7 /* system_schedule_contract_vectors.json in Resources */ = {isa = PBXBuildFile; fileRef = 2E00000000000000000000A7 /* system_schedule_contract_vectors.json */; };
 		A15B00000000000000000019 /* contract_vectors.json in Resources */ = {isa = PBXBuildFile; fileRef = A15A00000000000000000006 /* contract_vectors.json */; };
 /* End PBXBuildFile section */
 
@@ -409,6 +410,7 @@
 		A15A00000000000000000003 /* TurnLiveActivity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "TurnLiveActivity.swift"; sourceTree = "<group>"; };
 		A15A00000000000000000004 /* TurnActivity.xcstrings */ = {isa = PBXFileReference; lastKnownFileType = text.json.xcstrings; path = "TurnActivity.xcstrings"; sourceTree = "<group>"; };
 		A15A00000000000000000005 /* TurnActivityTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "TurnActivityTests.swift"; sourceTree = "<group>"; };
+		2E00000000000000000000A7 /* system_schedule_contract_vectors.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = "../tests/fixtures/system_schedule_contract_vectors.json"; sourceTree = "<group>"; };
 		A15A00000000000000000006 /* contract_vectors.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = "../tests/fixtures/live_activity/contract_vectors.json"; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
@@ -477,6 +479,7 @@
 			children = (
 				700000000000000000000002 /* Avibe */,
 				A15A00000000000000000006 /* contract_vectors.json */,
+				2E00000000000000000000A7 /* system_schedule_contract_vectors.json */,
 				200000000000000000000169 /* direct_probation_cases.json */,
 				700000000000000000000009 /* AvibeSheetFixture */,
 				70000000000000000000000A /* AvibeSheetFixtureTests */,
@@ -933,6 +936,7 @@
 					1000000000000000000000C1 /* native-subscription-key.json in Resources */,
 				1000000000000000000000AB /* relay-apns-envelope.json in Resources */,
 				A15B00000000000000000019 /* contract_vectors.json in Resources */,
+				1E00000000000000000000A7 /* system_schedule_contract_vectors.json in Resources */,
 				100000000000000000000169 /* direct_probation_cases.json in Resources */,
 				1000000000000000000000AC /* instance-webpush-receiver.json in Resources */,
 			);
