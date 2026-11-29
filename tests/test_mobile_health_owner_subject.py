@@ -111,6 +111,16 @@ def test_unchanged_owner_check_does_not_walk_ended_devices(store):
     assert statements and not any('revoked_at IS NOT NULL' in sql or 'health_days' in sql for sql in statements)
 
 
+def test_recorded_history_owner_fences_an_old_cloud_on_an_empty_store(store):
+    kwargs = dict(instance=IDENTITY['id'], owner=IDENTITY['owner'], expected_device=None)
+    store.retire_other_identities(**kwargs, owner_subject=SUBJECT)
+    with pytest.raises(MobileError) as exc:
+        store.retire_other_identities(**kwargs)
+    assert exc.value.details == {'reason': 'cloud_owner_subject_unsupported'}
+    with store.transaction() as conn:
+        assert conn.execute('SELECT owner_subject FROM history_owner').fetchone()[0] == SUBJECT
+
+
 def test_owner_change_purges_history_kept_from_ended_links(store):
     """History kept after sign-out never passes to a different subject, even with no live phone."""
     identity = subject_identity()

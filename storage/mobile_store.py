@@ -139,6 +139,17 @@ def publish_mobile_schedule_changed() -> None:
     publish_definitions_updated(definition_type="mobile-health")
 
 
+def health_held() -> bool:
+    """What a full revoke would clear: a linked phone or kept history. Only a
+    store known to be absent or read as empty is "nothing": never under-warn."""
+    try:
+        if not os.path.lexists(mobile_store_path()):
+            return False
+        return MobileStore(existing_only=True).holds_health()
+    except Exception:
+        return True
+
+
 class MobileStore:
     def __init__(self, path: Path | None = None, *, existing_only: bool = False):
         self.path = path or mobile_store_path()
@@ -763,7 +774,7 @@ class MobileStore:
             with self.transaction() as connection:
                 return self.has_subject(connection)
         return any(conn.execute(f"SELECT 1 FROM {table} WHERE owner_subject IS NOT NULL LIMIT 1").fetchone()
-                   for table in ("devices", "pairings", "requests"))
+                   for table in ("devices", "pairings", "requests", "history_owner"))
 
     @staticmethod
     def _migrate_owner(conn, identity, proof_for, now):

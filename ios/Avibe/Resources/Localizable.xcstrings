@@ -232,13 +232,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "To stop syncing, turn off access in iOS Health settings; data already synced stays. To clear it, ask an Agent to disconnect Health and clear the data on this instance."
+            "value": "To stop syncing, turn off Health for this iPhone on the instance's Devices page; data already synced stays. To clear it, ask an Agent to disconnect Health and clear the data on this instance."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "要停止同步，可以在 iOS 健康设置里关闭读取权限，已同步的数据会保留。要清空，可以在会话里让 Agent 断开健康连接并清空实例上的数据。"
+            "value": "要停止同步，可以在实例的设备页关闭这台 iPhone 的健康，已同步的数据会保留。要清空，可以在会话里让 Agent 断开健康连接并清空实例上的数据。"
           }
         }
       }

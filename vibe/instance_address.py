@@ -1090,13 +1090,9 @@ def _device_rows(binding: Binding) -> list[dict[str, Any]]:
 
 
 def _health_held() -> bool:
-    """Unbind clears kept history as well as a linked phone."""
-    try:
-        from storage.mobile_store import MobileStore
+    from storage.mobile_store import health_held
 
-        return MobileStore(existing_only=True).holds_health()
-    except Exception:
-        return False
+    return health_held()
 
 
 def _health_connected() -> bool:

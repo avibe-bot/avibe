@@ -81,8 +81,10 @@ foreground can present system health authorization; the Mac cannot do it.
 
 - Ask Vibey to run `vibe mobile health revoke`: stops sync and deletes health
   data on the instance.
-- Disable access in iOS Settings › Health › Data Access › Avibe: stops new reads;
-  existing instance data stays until revoke.
+- Turn Health off for the iPhone on the Devices page: ends the link; history stays.
+- Disable access in iOS Settings › Health › Data Access › Avibe: stops new reads
+  but not the link; the phone's routine eight-day window then uploads those days
+  as empty (whole-day replacement), so older history stays and recent days blank.
 - Sign out of the app: clears local sync state and device credentials; the
   instance keeps the synced history.
 

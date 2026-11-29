@@ -181,6 +181,18 @@ def test_kept_history_without_a_phone_still_counts_as_held_for_a_reset(store, cl
     assert not store.holds_health()
 
 
+def test_an_unreadable_store_is_never_taken_for_nothing_to_clear(store, monkeypatch):
+    assert not mobile_store.health_held()
+    pair_device(store)
+    assert mobile_store.health_held()
+
+    def locked(*_args, **_kwargs):
+        raise MobileError("private_storage_unavailable", 503)
+
+    monkeypatch.setattr(mobile_store.MobileStore, "holds_health", locked)
+    assert mobile_store.health_held()
+
+
 def test_later_receipt_wins_a_day_only_ended_phones_hold(store, clock):
     first, request = pair_device(store, installation="phone-a")
     store.upload(device_for(store, first), upload_payload(day="2026-11-16"))
