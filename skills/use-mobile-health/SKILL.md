@@ -73,7 +73,8 @@ run `read` to obtain the data.
 Use `revoke` when the user asks to stop synchronization: it revokes devices and
 deletes instance health data. Do not export values to Show Pages, memory, logs,
 or another service. Sync stays bound to the instance owner; synced health data has
-no age limit and is kept until revoked.
+no age limit. It is deleted on revoke, or automatically when the iPhone has not
+connected for 60 days.
 
 中文：用本机命令按需读指标和日期，并说明数据时间。未连接时发起连接，请用户在
 iPhone 授权；空数据不代表零或拒绝。刷新超时使用已有数据，不声称刷新成功。
