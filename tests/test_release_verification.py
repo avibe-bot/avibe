@@ -786,6 +786,74 @@ def test_windows_bundle_can_consume_but_never_mint_a_signature():
     assert final["steps"][final["steps"].index(verify) + 1] == _step(final, "Sign final Windows updater artifact")
 
 
+def test_protected_signers_only_call_admitted_tools(tmp_path):
+    # Inspect the program PowerShell parses, not substrings (which may occur
+    # in comments). Never execute these scripts or load signing credentials.
+    pwsh = shutil.which("pwsh")
+    if not pwsh:
+        pytest.skip("PowerShell parser required")
+    jobs = yaml.safe_load((ROOT / ".github/workflows/desktop-release.yml").read_text())["jobs"]
+    scripts = []
+    for job in (j for j in jobs.values() if j.get("environment") == "windows-signing"):
+        for item in job["steps"]:
+            if "uses" in item:
+                assert item["uses"].partition("@")[0] in {
+                    "actions/checkout", "actions/download-artifact", "actions/setup-python", "actions/upload-artifact"}
+            else:
+                assert item.get("shell", "pwsh") == "pwsh"
+                scripts.append(item["run"])
+    parser = r"""
+    $errors = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseInput([Console]::In.ReadToEnd(), [ref]$null, [ref]$errors)
+    if ($errors.Count) { throw $errors[0].Message }
+    foreach ($call in $ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.CommandAst] }, $true)) {
+        $name = $call.GetCommandName()
+        if (!$name) { throw 'dynamic call inside protected signing job' }
+        if ($name -eq 'python') { $name = "$name $($call.CommandElements[1].Value) $($call.CommandElements[2].Value)" }
+        $name
+    }
+    """
+    observed = subprocess.check_output([pwsh, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", parser],
+                                       input="\n".join(scripts), text=True, cwd=tmp_path, timeout=30,
+                                       env={"PATH": os.environ["PATH"], "HOME": str(tmp_path), "POWERSHELL_TELEMETRY_OPTOUT": "1"})
+    allowed = {"Get-ChildItem", "Get-FileHash", "Copy-Item", "Split-Path", "Join-Path", "Where-Object", "Select-Object",
+               "Get-AuthenticodeSignature", "./scripts/verify-certum.ps1", "python scripts/desktop_release.py record"}
+    allowed.update(f"python scripts/certum_signing.py {cmd}" for cmd in ("download", "sign", "unpack-inner", "sign-inner", "sign-outer"))
+    commands = set(observed.splitlines())
+    assert {"python scripts/certum_signing.py sign", "python scripts/certum_signing.py sign-inner",
+            "python scripts/certum_signing.py sign-outer"} <= commands <= allowed
+
+
+@pytest.mark.parametrize("substituted", [False, True])
+def test_final_updater_handoff_refuses_a_replaced_recorded_installer(tmp_path, substituted):
+    pwsh = shutil.which("pwsh")
+    if not pwsh:
+        pytest.skip("PowerShell required for the final updater handoff")
+    final = _job("desktop-release.yml", "finalize-inner-windows")
+    gate = _step(final, "Verify the exact recorded installer immediately before updater signing")
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    shutil.copyfile(ROOT / "scripts/windows_bundle_receipt.py", scripts / "windows_bundle_receipt.py")
+    installer = tmp_path / "desktop-package/Avibe_3.2.11_x86_64-pc-windows-msvc.exe"
+    installer.parent.mkdir()
+    approved = b"final, outer-signed fixture bytes"
+    installer.write_bytes(approved + (b"changed" if substituted else b""))
+    receipt = tmp_path / "installed-evidence/receipt.json"
+    receipt.parent.mkdir()
+    receipt.write_text(json.dumps({"source_sha": "a" * 40, "target": "x86_64-pc-windows-msvc",
+                                  "installed_sha256": {"avibe-desktop.exe": "b" * 64, "computer-use/cua-driver.exe": "c" * 64}}))
+    result = subprocess.run([pwsh, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", gate["run"]],
+                            env={"PATH": str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"], "HOME": str(tmp_path),
+                                 "POWERSHELL_TELEMETRY_OPTOUT": "1", "RELEASE_VERSION": "3.2.11", "SOURCE_SHA": "a" * 40,
+                                 "SHELL_SHA256": "b" * 64, "DRIVER_SHA256": "c" * 64,
+                                 "INSTALLER_SHA256": hashlib.sha256(approved).hexdigest(),
+                                 "RECEIPT_SHA256": hashlib.sha256(receipt.read_bytes()).hexdigest()},
+                            cwd=tmp_path, capture_output=True, text=True, timeout=30)
+    assert (result.returncode != 0) is substituted, result.stderr
+    if substituted:
+        assert "installer does not match outer signer digest" in result.stderr
+
+
 def test_windows_bundle_invokes_tauri_on_the_existing_signed_shell(tmp_path):
     # Observe the CLI below npm: changing the wrapper is harmless, invoking a
     # build or dropping either byte-preservation flag is not.
