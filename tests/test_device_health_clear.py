@@ -218,3 +218,87 @@ def test_clear_uses_shared_mobile_health_authority_when_present(install, monkeyp
     assert denied.get_json()["error"] == "health_owner_session_required"
     assert len(seen) == 1 and seen[0] is not None
     assert _store_counts(store) == before_counts
+
+
+@pytest.mark.parametrize("via", ["loopback", "remote"])
+def test_owner_can_clear_when_cloud_is_unreachable(install, monkeypatch, via):
+    from vibe import permissions
+
+    store, cookie, _target, _mid, _pending_id = _seed_linked_health_with_history(install)
+    monkeypatch.setattr(
+        permissions,
+        "get_current_permissions",
+        lambda *_: (_ for _ in ()).throw(permissions.PermissionsError("offline")),
+    )
+
+    browser, origin = (client(cookie), ORIGIN) if via == "remote" else (ui_server.app.test_client(), LOCAL_ORIGIN)
+    assert listing(browser, origin)["health_history"] is True
+    response = browser.post("/api/devices/health/clear", base_url=origin, headers=csrf_headers(browser, origin), json={})
+    assert response.status_code == 200, response.get_json()
+    assert response.get_json() == {"ok": True, "purged": True}
+    counts = _store_counts(store)
+    assert counts["active_devices"] == 0 and counts["health_days"] == 0 and counts["pairings"] == 0
+    assert listing(browser, origin)["health_history"] is False
+
+
+def test_maintenance_admin_is_still_refused_when_cloud_is_unreachable(install, monkeypatch):
+    from tests.test_remote_access_vibe_cloud import _session_claims
+    from vibe import permissions, remote_access
+
+    store, _cookie, _target, _mid, _pending_id = _seed_linked_health_with_history(install)
+    before_counts = _store_counts(store)
+    monkeypatch.setattr(
+        permissions,
+        "get_current_permissions",
+        lambda *_: (_ for _ in ()).throw(permissions.PermissionsError("offline")),
+    )
+    claims = {**_session_claims(install, role="owner"), "vibe_instance_access_source": "email"}
+    admin = client(remote_access.make_session_cookie(install, "admin@test.invalid", "admin", session_claims=claims))
+    assert listing(admin)["health_history"] is False
+    denied = admin.post("/api/devices/health/clear", base_url=ORIGIN, headers=csrf_headers(admin, ORIGIN), json={})
+    assert denied.status_code == 403
+    assert denied.get_json()["error"] == "device_access_forbidden"
+    assert _store_counts(store) == before_counts
+
+
+@pytest.mark.parametrize("caller_kind", ["member", "guest", "maintenance_admin", "delegated_header", "bad_csrf"])
+def test_refusal_responses_are_identical_with_and_without_health_data(install, caller_kind):
+    from tests.test_remote_access_vibe_cloud import _session_claims
+    from vibe import remote_access
+
+    def invoke():
+        if caller_kind == "member":
+            c = client(login(install, "member", "member"))
+            return c.post("/api/devices/health/clear", base_url=ORIGIN, headers=csrf_headers(c, ORIGIN), json={})
+        if caller_kind == "guest":
+            c = ui_server.app.test_client()
+            return c.post("/api/devices/health/clear", base_url=ORIGIN, headers={"Origin": ORIGIN}, json={})
+        if caller_kind == "maintenance_admin":
+            claims = {**_session_claims(install, role="owner"), "vibe_instance_access_source": "email"}
+            c = client(remote_access.make_session_cookie(install, "admin@test.invalid", "admin", session_claims=claims))
+            return c.post("/api/devices/health/clear", base_url=ORIGIN, headers=csrf_headers(c, ORIGIN), json={})
+        if caller_kind == "delegated_header":
+            c = ui_server.app.test_client()
+            return c.post(
+                "/api/devices/health/clear",
+                base_url=LOCAL_ORIGIN,
+                headers={**csrf_headers(c, LOCAL_ORIGIN), "X-Avibe-Delegated-Caller": "1"},
+                json={},
+            )
+        c = client(login(install, "owner", "owner"))
+        hdrs = csrf_headers(c, ORIGIN)
+        return c.post("/api/devices/health/clear", base_url=ORIGIN, headers={**hdrs, ui_server.CSRF_HEADER_NAME: "wrong"}, json={})
+
+    # Without any mobile store / Health data on disk:
+    assert not mobile_store_path().exists()
+    without_data = invoke()
+    assert not mobile_store_path().exists()
+
+    # With synced Health history and linked phone:
+    store, _cookie, _target, _mid, _pending_id = _seed_linked_health_with_history(install)
+    before_counts = _store_counts(store)
+    with_data = invoke()
+    assert _store_counts(store) == before_counts
+
+    assert (with_data.status_code, with_data.get_json()) == (without_data.status_code, without_data.get_json())
+    assert with_data.status_code in (401, 403)

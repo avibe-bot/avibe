@@ -10287,7 +10287,18 @@ async def device_list():
             now = int(time.time())
             snap = device_catalog.snapshot(conn, viewer, *scope, now, paths=paths, health_identity=health_identity)
             sign_outs = recent(conn, _device_issuer_scope(viewer) or binding, subject, owner, now)
-        health_history = ((bool(health_identity) if caller else True) and has_health_history()) if owner else False
+        health_history = False
+        if owner and (not caller or getattr(_request_authorization_context(), 'instance_access_source', None) == 'owner'):
+            if not caller or health_identity:
+                health_history = has_health_history()
+            elif has_health_history():
+                from core.handlers.mobile_health import live_owner
+                from core.mobile_health_contract import MobileError
+                try:
+                    live_owner()
+                except MobileError as exc:
+                    if (exc.details or {}).get('reason') == 'cloud_unavailable':
+                        health_history = True
         return (*snap, sign_outs, health_history)
     try:
         rows, _, unlinked, history, health_history = await asyncio.to_thread(load)
@@ -10346,7 +10357,12 @@ async def device_health_clear(starlette_request: FastAPIRequest):
             return jsonify({'error': 'device_access_forbidden'}), 403
         if viewer[3]:
             instance, _ = _device_owner_scope(viewer)
-            if not viewer[0] or not instance or context.instance_id != instance:
+            if (
+                not viewer[0]
+                or not instance
+                or context.instance_id != instance
+                or context.instance_access_source != 'owner'
+            ):
                 return jsonify({'error': 'device_access_forbidden'}), 403
 
         def clear():
@@ -10357,11 +10373,16 @@ async def device_health_clear(starlette_request: FastAPIRequest):
                 with get_cached_sqlite_engine().connect() as conn:
                     conn.exec_driver_sql('BEGIN')
                     gates.live_caller(conn, viewer, int(time.time()))
-                # A remote maintenance admin may hold an email-granted `owner` role without
-                # owning this instance's Health data; verify live Health ownership before purging.
-                identity = live_owner()
-                if not context_is_owner(context, identity):
-                    raise DeviceError('device_access_forbidden', 403)
+                # Verify live Health ownership when avibe.bot is reachable; when avibe.bot
+                # is offline, a signed owner-source session still allows the owner to clear.
+                try:
+                    identity = live_owner()
+                except MobileError as exc:
+                    if (exc.details or {}).get('reason') != 'cloud_unavailable':
+                        raise
+                else:
+                    if not context_is_owner(context, identity):
+                        raise DeviceError('device_access_forbidden', 403)
             try:
                 os.lstat(mobile_store_path())
             except FileNotFoundError:
