@@ -7,6 +7,7 @@ import { HealthLandingView } from '@/components/health/HealthRequest';
 import { InboxPage } from '@/components/workbench/InboxPage';
 
 import dashboardPage from '../../assets/show-page-dashboard-phone.svg';
+import dashboardPageZh from '../../assets/show-page-dashboard-phone-zh.svg';
 import { frames, type FrameSpec } from '../../frame';
 import { botConversationApi, inboxRow, IPHONE_17_PRO_MAX, message } from '../../shell/fixtures';
 import { HeldComposer } from '../../shell/HeldComposer';
@@ -86,7 +87,7 @@ const designFrames = frames([
   shot(inboxPage, 'phone', '3-inbox-zh', 'App Store 3 · Inbox · 中文'),
   own('3-inbox-en', 'App Store 3 · Inbox · English', {
     route: '/inbox',
-    fixtures: workbenchFixtures({}, { bots: teamEn, inboxSessions: inboxEn, unreadBySession: { ses_main: 1, ses_cso: 2, ses_demo_cache: 3, ses_pm: 1 } }),
+    fixtures: workbenchFixtures({ '/api/config': { ...settingsConfig, language: 'en' } }, { bots: teamEn, inboxSessions: inboxEn, unreadBySession: { ses_main: 1, ses_cso: 2, ses_demo_cache: 3, ses_pm: 1 } }),
     render: phoneShell('/inbox', <InboxPage onOpenSearch={() => {}} />),
   }),
   // 4. A Show Page open in the App (the sharing frame without its menu), a page an agent built for a phone.
@@ -102,7 +103,7 @@ const designFrames = frames([
         ...fixtures,
         api: {
           ...api,
-          [`/show/${sid}/`]: dashboardPage,
+          [`/show/${sid}/`]: lang === 'en' ? dashboardPage : dashboardPageZh,
           [`/api/sessions/${sid}`]: { ...(api[`/api/sessions/${sid}`] as object), title },
           [`/api/show-pages/${sid}`]: { ...showPages[0], title },
         },
