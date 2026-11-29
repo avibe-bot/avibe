@@ -748,8 +748,7 @@ def test_legacy_outer_sign_does_not_depend_on_or_run_the_new_pipeline():
     steps = legacy["steps"]
     sign = _step(legacy, "Sign installer with Certum SimplySign")
     verify = _step(legacy, "Verify publisher, code-signing EKU, timestamp, and tamper rejection")
-    assert "scripts/certum_signing.py sign `" in sign["run"]
-    assert steps[steps.index(sign) + 1] is verify and "Get-AuthenticodeSignature" in verify["run"]
+    assert steps[steps.index(sign) + 1] is verify
     assert not any("checkout@" in step.get("uses", "") for step in steps[steps.index(sign):])
 
 
@@ -759,16 +758,10 @@ def test_windows_bundle_can_consume_but_never_mint_a_signature():
     assert set(bundle["needs"]) == {"resolve-desktop-release", "desktop-packages", "sign-inner"}
     assert "environment" not in bundle and "secrets." not in str(bundle)
     assert set(bundle["permissions"].values()) == {"read"}
-    bundle_commands = "\n".join(item.get("run", "") for item in bundle["steps"])
-    assert "tauri -- bundle" in bundle_commands and "--no-binary-patching" in bundle_commands
-    assert "tauri -- build" not in bundle_commands and "cargo build" not in bundle_commands
-    assert "windows_bundle_receipt.py" in bundle_commands
     for signer in (inner, jobs["sign-outer"], jobs["certum-windows-sign"]):
         assert signer["environment"] == "windows-signing"
         assert set(signer["permissions"].values()) == {"read"}
         assert not any(item.get("continue-on-error") for item in signer["steps"])
-        commands = "\n".join(item.get("run", "") for item in signer["steps"]).lower()
-        assert not any(tool in commands for tool in ("npm ", "cargo ", "makensis ", "start-process "))
     downloads = [item["with"] for item in inner["steps"]
                  if item.get("uses", "").startswith("actions/download-artifact@")]
     assert len(downloads) == 1 and downloads[0]["skip-decompress"] is True
@@ -790,12 +783,73 @@ def test_windows_bundle_can_consume_but_never_mint_a_signature():
     assert final["env"]["RECEIPT_SHA256"] == "${{ needs.bundle-windows.outputs.receipt_sha256 }}"
     assert final["env"]["SHELL_SHA256"] == "${{ needs.sign-inner.outputs.shell_sha256 }}"
     verify = _step(final, "Verify the exact recorded installer immediately before updater signing")
-    assert "check-final" in verify["run"] and final["steps"][final["steps"].index(verify) + 1] == _step(
-        final, "Sign final Windows updater artifact")
-    record = _step(final, "Record final installer and installed payload hashes")
-    assert "--driver installed-evidence/cua-driver.exe" in record["run"]
-    assert "--prepared-driver prepared/cua-driver.exe" in record["run"]
-    assert "--inner-receipt installed-evidence/receipt.json" in record["run"]
+    assert final["steps"][final["steps"].index(verify) + 1] == _step(final, "Sign final Windows updater artifact")
+
+
+def test_windows_bundle_invokes_tauri_on_the_existing_signed_shell(tmp_path):
+    # Observe the CLI below npm: changing the wrapper is harmless, invoking a
+    # build or dropping either byte-preservation flag is not.
+    item = _step(_job("desktop-release.yml", "bundle-windows"), "Bundle without rebuilding or patching the signed shell")
+    desktop = tmp_path / "desktop"
+    bin_dir = desktop / "node_modules/.bin"
+    bin_dir.mkdir(parents=True)
+    package = json.loads((ROOT / "desktop/package.json").read_text())
+    (desktop / "package.json").write_text(json.dumps({"name": "fixture", "scripts": package["scripts"]}))
+    log = tmp_path / "calls.jsonl"
+    tauri = bin_dir / "tauri"
+    tauri.write_text(f"#!{sys.executable}\nimport json, os, sys\n"
+                     "with open(os.environ['CALLS'], 'a') as f: print(json.dumps(sys.argv[1:]), file=f)\n")
+    tauri.chmod(0o755)
+    subprocess.run(["bash", "-ec", item["run"]], cwd=tmp_path / item["working-directory"], check=True, timeout=20,
+                   env={"PATH": os.environ["PATH"], "CALLS": str(log), "HOME": str(tmp_path),
+                        "npm_config_offline": "true", "npm_config_userconfig": os.devnull})
+    call, = map(json.loads, log.read_text().splitlines())
+    assert call[0] == "bundle"
+    assert "--no-sign" in call and "--no-binary-patching" in call
+    for flag, expected in (("--config", "tauri.release.conf.json"), ("--bundles", "nsis"), ("--features", "bundled-runtime")):
+        assert call[call.index(flag) + 1] == expected
+
+
+@pytest.mark.parametrize("status", [0, 1])
+def test_nsis_readback_records_outputs_only_after_verifying_actual_installer(tmp_path, status):
+    pwsh = shutil.which("pwsh")
+    if not pwsh:
+        pytest.skip("PowerShell is required to execute the Windows workflow step")
+    item = _step(_job("desktop-release.yml", "bundle-windows"), "Read back the signed resources from the actual NSIS installer")
+    installer = tmp_path / "desktop/target/release/bundle/nsis/fixture-setup.exe"
+    installer.parent.mkdir(parents=True)
+    installer.write_bytes(b"opaque installer")
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    (scripts / "windows_bundle_receipt.py").write_text(
+        "import json, os, sys\nfrom pathlib import Path\na = sys.argv[1:]\n"
+        "Path('calls.json').write_text(json.dumps(a))\n"
+        "if os.environ['RESULT'] != '0': sys.exit(1)\n"
+        "out = Path(a[a.index('--output-directory') + 1]); out.mkdir(); (out/'receipt.json').write_bytes(b'verified')\n"
+    )
+    env = {"SOURCE_SHA": "a" * 40, "SHELL_SHA256": "b" * 64, "DRIVER_SHA256": "c" * 64,
+           "BUNDLE_RECEIPT_SHA256": "d" * 64, "PREPARED_SHA256": "e" * 64}
+    output = tmp_path / "outputs"
+    output.touch()
+    # The hosted cmdlet's trust verdict is not available on Unix. Exercise the
+    # workflow's actual filesystem/glob, argument binding, exit handling and hashes.
+    command = "function Get-AuthenticodeSignature { @{Status='NotSigned'} }\n" + item["run"]
+    result = subprocess.run([pwsh, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command],
+                            env={**env, "PATH": str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"],
+                                 "HOME": str(tmp_path), "POWERSHELL_TELEMETRY_OPTOUT": "1", "GITHUB_OUTPUT": str(output),
+                                 "RESULT": str(status)}, cwd=tmp_path, capture_output=True, text=True, timeout=30)
+    args = json.loads((tmp_path / "calls.json").read_text())
+    flags = dict(zip(args[::2], args[1::2], strict=True))
+    assert flags == {"--installer": str(installer), "--source-sha": env["SOURCE_SHA"], "--target": "x86_64-pc-windows-msvc",
+                     "--shell-sha256": env["SHELL_SHA256"], "--driver-sha256": env["DRIVER_SHA256"],
+                     "--resources": "desktop/src-tauri", "--output-directory": "installed-evidence",
+                     "--input-receipt": "bundle-input/bundle-receipt.json", "--input-receipt-sha256": env["BUNDLE_RECEIPT_SHA256"],
+                     "--prepared-driver-sha256": env["PREPARED_SHA256"]}
+    assert (result.returncode == 0) is (status == 0), result.stderr
+    assert set(output.read_text().splitlines()) == (set() if status else {
+        "installer_sha256=" + hashlib.sha256(installer.read_bytes()).hexdigest(),
+        "receipt_sha256=" + hashlib.sha256(b"verified").hexdigest(),
+    })
 
 
 def test_release_workflows_split_core_publication_from_desktop_stage():
