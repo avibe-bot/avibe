@@ -364,6 +364,61 @@ def test_count_sentinel_is_not_an_exact_open_count(db, tmp_path):
     assert row["open_count"] == 1000 and row["open_count_is_lower_bound"]
 
 
+def test_latest_dispatch_orders_two_senders_by_acceptance_not_submission(db):
+    from storage.session_delegations import record_accepted_exchange
+
+    for sid in ("lead", "peer", "worker"):
+        session(db, sid)
+    for sender, mid, submitted, accepted, goal in [
+        ("peer", "m2", "2026-11-29T11:55:00Z", "2026-11-29T11:56:00Z", "Steer now"),
+        ("lead", "m1", "2026-11-29T11:54:00Z", "2026-11-29T11:57:00Z", "Then do the queued assignment"),
+    ]:
+        run(db, sender, "worker", "agent_run", "succeeded", sender)
+        meta = {
+            "scheduled_provenance": {
+                "platform_specific": {"task_execution_id": sender, "task_trigger_kind": "agent_run"}
+            }
+        }
+        message(db, "worker", mid, "harness", goal, submitted, meta)
+        db.exec_driver_sql("UPDATE messages SET delivered_at=? WHERE id=?", (accepted, mid))
+        record_accepted_exchange(
+            db,
+            message_id=mid,
+            snapshot={"session_id": "worker", "source": "harness", "metadata_json": meta},
+            at=accepted,
+        )
+    assert Roster(db, None, NOW).detail("worker")["doing"] == "Then do the queued assignment"
+
+
+def test_idle_child_is_not_displaced_by_unrelated_machine_activity(db):
+    session(db, "caller")
+    session(db, "child", at="2026-11-29T11:00:00Z")
+    db.exec_driver_sql("INSERT INTO session_delegations VALUES('caller','child','m','r','answered',NULL,'yesterday')")
+    db.exec_driver_sql(
+        "INSERT INTO agent_sessions(id,agent_backend,agent_variant,session_anchor,native_session_id,status,metadata_json,created_at,updated_at,last_active_at) "
+        "VALUES (?,'vibey','default',?,?,'active','{}',?,?,?)",
+        [(str(i), str(i), str(i), AT, AT, AT) for i in range(1001)],
+    )
+    (row,) = Roster(db, "caller", NOW).snapshot()["sessions"]["yours"]
+    assert row["session_id"] == "child"
+
+
+def test_hard_delete_reclaims_own_line_but_archive_retains_it(db):
+    from sqlalchemy import select
+    from storage.sessions_service import _delete_agent_session_rows, RECLAIM_PAUSE
+
+    for sid in ("empty", "retained"):
+        session(db, sid)
+        set_line(db, sid, "Working", NOW)
+    message(db, "retained", "m", "user", "Keep history", AT)
+    assert (
+        _delete_agent_session_rows(db, select(agent_sessions.c.id), reclaim_mode=RECLAIM_PAUSE, reclaim_reason=None)
+        == 2
+    )
+    assert db.exec_driver_sql("SELECT session_id FROM session_who_lines").scalars().all() == ["retained"]
+    assert db.exec_driver_sql("SELECT id,status FROM agent_sessions").all() == [("retained", "archived")]
+
+
 @pytest.mark.no_sqlite_template
 def test_who_migration_preserves_previous_writer_and_downgrades(tmp_path):
     path = tmp_path / "state.sqlite"

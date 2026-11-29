@@ -537,7 +537,6 @@ session_delegations = Table(
     Column("updated_at", String, nullable=False),
     Index("ix_session_delegations_pending", "state", "run_id"),
     Index("ix_delegations_recipient_message", "recipient_session_id", "message_id"),
-    Index("ix_delegations_sender_updated", "sender_session_id", "updated_at"),
     Index("ix_session_delegations_sender_state", "sender_session_id", "state"),
 )
 

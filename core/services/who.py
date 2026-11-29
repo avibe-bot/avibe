@@ -213,16 +213,20 @@ class Roster:
                 run = min(arrivals, key=lambda r: (r["created_at"], r["id"]))
                 return run["source_actor"] if run["source_kind"] == "agent" else None, _snippet(run)
         choices = [first, self.message(sid, "user", author="user"), self.message(sid, "annotation", author="harness")]
-        # Dispatch pairs keep the latest accepted assignment per sender. Message ids
-        # carry acceptance time; an eventual receipt may update the pair but cannot redirect it.
-        choices.append(
+        # One assignment per distinct inbound sender, not one row per historical
+        # dispatch. Read only timestamps by Message PK, then fetch the winner's body.
+        # A queued Message's id predates acceptance; a receipt can change pair.updated_at.
+        assignment = max(
             self.query(
-                "SELECT m.id,coalesce(m.delivered_at,m.created_at) at,m.content_text,m.content_json FROM messages m WHERE m.id=("
-                "SELECT message_id FROM session_delegations WHERE recipient_session_id=? "
-                "ORDER BY message_id DESC LIMIT 1)",
+                "SELECT m.id,coalesce(m.delivered_at,m.created_at) at FROM session_delegations d "
+                "CROSS JOIN messages m WHERE d.recipient_session_id=? AND m.id=d.message_id",
                 sid,
-            ).first()
+            ),
+            key=lambda r: (r["at"], r["id"]),
+            default=None,
         )
+        if assignment:
+            choices.append(self.query(f"SELECT {_MSG_FIELDS} FROM messages WHERE id=?", assignment["id"]).first())
         goal = max((r for r in choices if r), key=lambda r: (r["at"], r["id"]), default=None)
         return parent, _snippet(goal)
 
@@ -468,28 +472,17 @@ class Roster:
                     )
                 )
             yours.update(self.children(self.caller))
-            yours.update(
-                r["recipient_session_id"]
-                for r in self.query(
-                    "SELECT recipient_session_id FROM session_delegations "
-                    "WHERE sender_session_id=? AND updated_at>=? ORDER BY updated_at DESC LIMIT ?",
-                    self.caller,
-                    cutoff,
-                    ALL_LIMIT + 1,
-                )
-            )
-            # Receipt time is not child activity. Probe the accepted pair by both
-            # primary keys for candidates already known to be live or recent.
-            for candidate in live.union(recent):
-                if (
-                    candidate not in yours
-                    and self.query(
-                        "SELECT 1 FROM session_delegations WHERE sender_session_id=? AND recipient_session_id=?",
-                        self.caller,
-                        candidate,
-                    ).first()
-                ):
-                    yours.add(candidate)
+            # Lead with this caller's distinct peers, not a sample of the entire
+            # machine or the time a receipt last touched the pair. Each peer costs
+            # one Session PK lookup, irrespective of the number of dispatches.
+            for r in self.query(
+                "SELECT s.id,s.last_active_at,s.created_at FROM session_delegations d "
+                "CROSS JOIN agent_sessions s WHERE d.sender_session_id=? "
+                "AND s.id=d.recipient_session_id AND s.status='active'",
+                self.caller,
+            ):
+                if r["id"] in live or (r["last_active_at"] or r["created_at"]) >= cutoff:
+                    yours.add(r["id"])
             parent, _ = self.inputs(self.caller)
             if parent and (parent in recent or parent in live):
                 yours.add(parent)
