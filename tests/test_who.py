@@ -272,6 +272,17 @@ def test_cli_set_clear_and_bot_memory_are_local_to_the_test_home(tmp_path, monke
     assert json.loads(invoke("set", "Building", "--json")[1])["session"]["doing"] == "Building"
     assert json.loads(invoke("--session-id", "other", "--json")[1])["session"]["own_line"] is None
     assert "(goal)" in invoke("set", "--clear")[1]
+    # Removing the Bot role retains its active Session for reconnection, but
+    # it must not reappear as an ordinary Session (including direct lookups).
+    with BotService() as service:
+        service.remove_bot("product")
+    assert "ses_product" not in invoke("--all", "--json")[1]
+    assert invoke("--session-id", "ses_product")[0] == 1
+    monkeypatch.setenv("AVIBE_SESSION_ID", "ses_product")
+    assert invoke("set", "No longer a Bot")[0] == 1
+    with BotService() as service:
+        service.set_bot("product", display_name="Product")
+    assert json.loads(invoke("--session-id", "ses_product", "--json")[1])["session"]["ref"] == "@<bot:product>"
 
 
 def test_snippets_follow_acceptance_and_only_show_transcript_labels(db):

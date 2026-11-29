@@ -13,6 +13,7 @@ from sqlalchemy.engine import Connection
 
 from core.bots import bot_display_name, list_bots_in
 from vibe.message_identity import INPUT_TURN_AUTHOR_TYPES
+from storage.agent_session_rows import hidden_bot_session_ids, is_bot_session_id
 from storage.messages_service import normalize_transcript_text
 
 ROW_LIMIT = 12
@@ -111,6 +112,8 @@ def _matters(directory: Path) -> list[str]:
 
 
 def set_line(conn: Connection, session_id: str, line: str | None, now: datetime) -> None:
+    if is_bot_session_id(session_id) and session_id in hidden_bot_session_ids(conn, owner=True):
+        raise ValueError(f"No Session {session_id}.")
     if line is not None:
         if not line.strip():
             raise ValueError("Write the line, or pass --clear to remove it.")
@@ -153,11 +156,23 @@ class Roster:
         self.conn, self.caller, self.now = conn, caller, now
         self.bots = {b.session_id: b for b in list_bots_in(conn)}
         self._sessions = {}
+        self._hidden_bots = None
+
+    def hidden(self, sid):
+        # A retained Bot conversation is hidden, not an ordinary background lane.
+        # Only Bot-namespace candidates outside the current catalog need this lookup.
+        if not is_bot_session_id(sid) or sid in self.bots:
+            return False
+        if self._hidden_bots is None:
+            self._hidden_bots = hidden_bot_session_ids(self.conn, owner=True)
+        return sid in self._hidden_bots
 
     def query(self, sql, *args):
         return self.conn.exec_driver_sql(sql, args).mappings()
 
     def session(self, sid):
+        if self.hidden(sid):
+            return None
         if sid not in self._sessions:
             self._sessions[sid] = self.query(_SESSION, sid).first()
         return self._sessions[sid]
@@ -354,7 +369,7 @@ class Roster:
                 ids[r["session_id"]] = None
                 if len(ids) > COUNT_WINDOW:
                     break
-        return list(ids)
+        return [sid for sid in ids if not self.hidden(sid)]
 
     def detail(self, sid):
         row = self.session(sid)
@@ -511,7 +526,7 @@ class Roster:
                 at = active_at(sid)
                 if at and at < cutoff and self.live_state(sid):
                     live.add(sid)
-        excluded = set(self.bots)
+        excluded = set(self.bots) | {sid for sid in recent | live | yours if self.hidden(sid)}
         if not all_rows:
             excluded.add(self.caller)
         sections = {"yours": [], "live": [], "recent": []}
