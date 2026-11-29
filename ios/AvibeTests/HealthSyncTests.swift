@@ -974,7 +974,6 @@ final class HealthSyncTests: XCTestCase {
         try await eventually { fixture.uploader.uploads.count == 1 }
         let manifests = fixture.client.calls.filter { $0.path.hasSuffix("/manifest") }.count
         fixture.client.historyOffer = ["version": 1, "from": "2026-10-12", "complete": false, "accepted_seq": 1]
-        fixture.coordinator.historyEnabled = true
         await fixture.uploader.fail(fixture.uploader.uploads[0], HealthSyncError.http(409, "history_conflict", nil))
         try await eventually { fixture.uploader.uploads.count == 2 }
         XCTAssertGreaterThan(fixture.client.calls.filter { $0.path.hasSuffix("/manifest") }.count, manifests)
