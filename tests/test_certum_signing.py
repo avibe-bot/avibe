@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import os
 from pathlib import Path
 import struct
 import subprocess
 import sys
+import zipfile
 
 import pytest
 
@@ -278,3 +280,136 @@ def test_sign_inner_cli_exposes_only_a_complete_verified_batch(handoff, monkeypa
     if outcome == "complete":
         for name in NAMES:
             assert (output / name).read_bytes() == signed_pe((handoff["directory"] / name).read_bytes())
+
+
+@pytest.mark.parametrize("command,legacy", [("sign", True), ("sign-outer", False)])
+def test_outer_cli_uses_policy_specific_paths_and_payload_acceptance(handoff, monkeypatch, command, legacy):
+    installer = handoff["directory"] / "setup.exe"
+    installer.write_bytes(unsigned_pe())
+    output = handoff["output_dir"]
+
+    def run(argv, **kw):
+        source = Path(argv[-1])
+        destination = Path(argv[2])
+        assert (source == installer and destination == output) is legacy
+        # A synthetic legacy WIN_CERTIFICATE uses its unpadded record length.
+        # The original outer checker accepts it; the new strict checker must not.
+        signed = bytearray(signed_pe(source.read_bytes()))
+        length = struct.unpack_from("<I", signed, len(unsigned_pe()))[0]
+        del signed[len(unsigned_pe()) + length :]
+        struct.pack_into("<I", signed, 0x98 + 96 + 36, length)
+        (destination / source.name).write_bytes(signed)
+        return subprocess.CompletedProcess(argv, 0)
+
+    monkeypatch.setattr(certum_signing.subprocess, "run", run)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "certum_signing.py",
+            command,
+            "--installer",
+            str(installer),
+            "--signer",
+            str(handoff["signer"]),
+            "--output-directory",
+            str(output),
+        ],
+    )
+    assert certum_signing.main() == (0 if legacy else 1)
+    assert (output / installer.name).exists() is legacy
+
+
+def inner_zip(entries, *, streamed=False, compression=zipfile.ZIP_DEFLATED):
+    class NonSeekable(io.BytesIO):
+        def seek(self, *args):
+            raise io.UnsupportedOperation("stream")
+
+    output = NonSeekable() if streamed else io.BytesIO()
+    with zipfile.ZipFile(output, "w") as bundle:
+        for name, data in entries:
+            bundle.writestr(name, data, compress_type=compression)
+    return output.getvalue()
+
+
+@pytest.mark.parametrize("streamed,compression", [(True, zipfile.ZIP_DEFLATED), (False, zipfile.ZIP_STORED)])
+def test_unpack_cli_authenticates_and_restores_flat_pair(tmp_path, monkeypatch, streamed, compression):
+    entries = [(name, b"fixture:" + name.encode()) for name in reversed(NAMES)]
+    raw = inner_zip(entries, streamed=streamed, compression=compression)
+    archive, output = tmp_path / "artifact.zip", tmp_path / "inner"
+    archive.write_bytes(raw)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "certum_signing.py",
+            "unpack-inner",
+            "--archive",
+            str(archive),
+            "--directory",
+            str(output),
+            "--archive-sha256",
+            hashlib.sha256(raw).hexdigest(),
+        ],
+    )
+    assert certum_signing.main() == 0
+    assert {p.name: p.read_bytes() for p in output.iterdir()} == dict(entries)
+
+
+@pytest.mark.parametrize(
+    "case,reason",
+    [
+        ("replacement", "digest mismatch"),
+        ("duplicate", "exactly two"),
+        ("case-alias", "canonical"),
+        ("subpath", "canonical"),
+        ("link", "unsupported"),
+        ("encrypted", "unsupported"),
+        ("directory", "unsupported"),
+        ("reparse", "unsupported"),
+        ("bad-crc", "CRC"),
+        ("same-bytes", "duplicate file"),
+        ("member-limit", "unsupported"),
+        ("archive-limit", "archive size bound"),
+        ("not-empty", "empty directory"),
+    ],
+)
+def test_unpack_rejects_ambiguous_or_replaced_artifact_without_writes(tmp_path, monkeypatch, case, reason):
+    archive, output = tmp_path / "artifact.zip", tmp_path / "out"
+    output.mkdir()
+    entries = [(NAMES[0], b"shell fixture"), (NAMES[1], b"driver fixture")]
+    expected = None
+    if case == "replacement":
+        expected = hashlib.sha256(inner_zip(entries, compression=zipfile.ZIP_STORED)).hexdigest()
+        entries[1] = (NAMES[1], b"other attempt")
+    if case == "duplicate":
+        entries.append((NAMES[1], b"replacement"))
+    elif case in ("case-alias", "subpath"):
+        entries[1] = (NAMES[1].upper() if case == "case-alias" else "payload/" + NAMES[1], entries[1][1])
+    elif case in ("link", "directory", "reparse"):
+        info = zipfile.ZipInfo(NAMES[1])
+        info.external_attr = {"link": 0o120777 << 16, "directory": 0x10, "reparse": 0x400}[case]
+        entries[1] = (info, entries[1][1])
+    elif case == "same-bytes":
+        entries[1] = (NAMES[1], entries[0][1])
+    elif case == "member-limit":
+        monkeypatch.setattr(certum_signing, "MAX_INNER_FILE", 3)
+    elif case == "archive-limit":
+        monkeypatch.setattr(certum_signing, "MAX_INNER_ARCHIVE", 50)
+    elif case == "not-empty":
+        (output / "sentinel").write_bytes(b"keep me")
+    if case == "duplicate":
+        with pytest.warns(UserWarning, match="Duplicate name"):
+            raw = inner_zip(entries)
+    else:
+        raw = inner_zip(entries, compression=zipfile.ZIP_STORED)
+    if case == "bad-crc":
+        raw = raw.replace(b"driver fixture", b"broken fixture")
+    if case == "encrypted":
+        raw = bytearray(raw)
+        raw[raw.index(b"PK\x01\x02") + 8] |= 1
+    archive.write_bytes(raw)
+    before = {p.name: p.read_bytes() for p in output.iterdir()}
+    with pytest.raises(certum_signing.SigningError, match=reason):
+        certum_signing.unpack_inner(archive, output, expected or hashlib.sha256(raw).hexdigest())
+    assert {p.name: p.read_bytes() for p in output.iterdir()} == before

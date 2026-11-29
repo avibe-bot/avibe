@@ -46,15 +46,20 @@ by pattern. Manual (`workflow_dispatch`) Windows builds stay unsigned
    without running it: both installed PEs must match the signed hashes, the
    runtime manifest must bind the installed `runtime.zip`, and every vendor PE
    hash must equal its input.
-4. `certum-windows-sign` (`windows-signing`) signs only the installer whose hash
+4. `sign-outer` (`windows-signing`) signs only the installer whose hash
    step 3 read back, and verifies it.
-5. `windows-updater-finalize` (`desktop-updater`) records `.SOURCE.json`,
+5. `finalize-inner-windows` (`desktop-updater`) records `.SOURCE.json`,
    `.SIGNATURE`, and `.SHA256SUMS` from the final signed installer and the
    installed-payload receipt, then produces the Minisign update manifest when
    the updater channel is enabled. `stage-desktop` publishes.
 
 On the outer-only line, `desktop-packages` builds the NSIS installer in one
 step and `certum-windows-sign` signs it and records the metadata, as before.
+The dispatch workflow enforces the cutoff using its own commit: a new-line tag
+whose source lacks inner signing cannot enter the old path. New-line transfers
+use producer artifact IDs. The finalizer compares installer and receipt bytes
+with the producer digests, including both hashes from `sign-inner`, before
+signing the update.
 
 Both signing jobs run no npm, build, NSIS, or handed-off binary, and share
 verification code but no token cache. `windows-signing` secrets are mapped to

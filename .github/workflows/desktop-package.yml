@@ -47,6 +47,14 @@ on:
         value: ${{ jobs.package.outputs.shell_sha256 }}
       driver_sha256:
         value: ${{ jobs.package.outputs.driver_sha256 }}
+      bundle_receipt_sha256:
+        value: ${{ jobs.package.outputs.bundle_receipt_sha256 }}
+      inner_input_id:
+        value: ${{ jobs.package.outputs.inner_input_id }}
+      inner_input_archive_sha256:
+        value: ${{ jobs.package.outputs.inner_input_archive_sha256 }}
+      bundle_input_id:
+        value: ${{ jobs.package.outputs.bundle_input_id }}
     inputs:
       inner_signing:
         description: Compile the Windows release without NSIS for the protected inner signing handoff
@@ -94,7 +102,11 @@ jobs:
     environment: desktop-updater
     outputs:
       shell_sha256: ${{ steps.inner.outputs.shell_sha256 }}
-      driver_sha256: ${{ steps.inner.outputs.driver_sha256 }}
+      driver_sha256: ${{ steps.prepared_driver.outputs.driver_sha256 }}
+      bundle_receipt_sha256: ${{ steps.seal_bundle.outputs.bundle_receipt_sha256 }}
+      inner_input_id: ${{ steps.upload_inner.outputs.artifact-id }}
+      inner_input_archive_sha256: ${{ steps.upload_inner.outputs.artifact-digest }}
+      bundle_input_id: ${{ steps.upload_bundle.outputs.artifact-id }}
     env:
       INNER_SIGNING: ${{ matrix.target == 'x86_64-pc-windows-msvc' && inputs.release_tag != '' && inputs.inner_signing }}
       # Never a release: a release build always carries its tag.
@@ -353,6 +365,7 @@ jobs:
         run: rm -rf desktop/target/release/bundle
 
       - name: Prepare and verify pinned Windows Cua Driver as ordinary user
+        id: prepared_driver
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
@@ -387,6 +400,27 @@ jobs:
             --windows-evidence $evidence `
             --summary $env:GITHUB_STEP_SUMMARY
           if ($LASTEXITCODE -ne 0) { throw "Windows Cua Driver provenance/capture binding verification failed" }
+          if ($env:INNER_SIGNING -eq 'true') {
+            $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $driver).Hash.ToLowerInvariant()
+            "driver_sha256=$hash" >> $env:GITHUB_OUTPUT
+          }
+
+      # Seal generated inputs while they still describe the verified driver and
+      # Runtime, before running the shell build or any of its Cargo build scripts.
+      - name: Seal generated Windows bundle inputs
+        if: env.INNER_SIGNING == 'true'
+        id: seal_bundle
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          DRIVER_SHA256: ${{ steps.prepared_driver.outputs.driver_sha256 }}
+        run: |
+          set -euo pipefail
+          python scripts/windows_bundle_receipt.py seal-inputs --directory desktop \
+            --source-sha "$SOURCE_SHA" --target x86_64-pc-windows-msvc --driver-sha256 "$DRIVER_SHA256" \
+            --output desktop/bundle-receipt.json
+          receipt_hash=$(sha256sum -b desktop/bundle-receipt.json | cut -d ' ' -f 1)
+          echo "bundle_receipt_sha256=$receipt_hash" >> "$GITHUB_OUTPUT"
 
       - name: Verify prepared Cua Driver provenance
         if: runner.os == 'macOS'
@@ -423,31 +457,50 @@ jobs:
       - name: Bind Windows payloads to this build attempt
         if: env.INNER_SIGNING == 'true'
         id: inner
-        shell: pwsh
+        shell: bash
+        env:
+          DRIVER_SHA256: ${{ steps.prepared_driver.outputs.driver_sha256 }}
         run: |
-          New-Item -ItemType Directory inner-input | Out-Null
-          Copy-Item desktop/target/release/avibe-desktop.exe inner-input/avibe-desktop.exe
-          Copy-Item desktop/src-tauri/binaries/cua-driver-x86_64-pc-windows-msvc.exe inner-input/cua-driver.exe
-          foreach ($pair in @(@('shell', 'avibe-desktop.exe'), @('driver', 'cua-driver.exe'))) {
-            $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath "inner-input/$($pair[1])").Hash.ToLowerInvariant()
-            "$($pair[0])_sha256=$hash" >> $env:GITHUB_OUTPUT
-          }
+          set -euo pipefail
+          mkdir inner-input
+          cp desktop/target/release/avibe-desktop.exe inner-input/avibe-desktop.exe
+          cp desktop/src-tauri/binaries/cua-driver-x86_64-pc-windows-msvc.exe inner-input/cua-driver.exe
+          printf '%s *inner-input/cua-driver.exe\n' "$DRIVER_SHA256" | sha256sum --check --strict -
+          shell_hash=$(sha256sum -b inner-input/avibe-desktop.exe | cut -d ' ' -f 1)
+          echo "shell_sha256=$shell_hash" >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         if: env.INNER_SIGNING == 'true'
+        id: upload_inner
         with:
           name: windows-inner-input-${{ github.run_attempt }}
-          path: inner-input/
+          path: |
+            inner-input/avibe-desktop.exe
+            inner-input/cua-driver.exe
           if-no-files-found: error
           retention-days: 3
+
+      - name: Recheck generated Windows bundle inputs after compilation
+        if: env.INNER_SIGNING == 'true'
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          DRIVER_SHA256: ${{ steps.prepared_driver.outputs.driver_sha256 }}
+          RECEIPT_SHA256: ${{ steps.seal_bundle.outputs.bundle_receipt_sha256 }}
+        run: |
+          python scripts/windows_bundle_receipt.py check-inputs --directory desktop \
+            --source-sha "$SOURCE_SHA" --target x86_64-pc-windows-msvc --driver-sha256 "$DRIVER_SHA256" \
+            --receipt desktop/bundle-receipt.json --receipt-sha256 "$RECEIPT_SHA256"
 
       # Everything else NSIS consumes is tracked at source_sha. Keep the
       # generated inputs separate: neither signer needs the vendor Runtime.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         if: env.INNER_SIGNING == 'true'
+        id: upload_bundle
         with:
           name: windows-bundle-input-${{ github.run_attempt }}
           path: |
+            desktop/bundle-receipt.json
             desktop/tauri.release.conf.json
             desktop/src-tauri/resources/runtime/runtime.zip
             desktop/src-tauri/resources/runtime/runtime-manifest.json

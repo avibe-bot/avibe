@@ -663,17 +663,24 @@ def verify(directory: Path, tag: str, source_sha: str, *, updater_enabled: bool 
         checksums = "".join(f"{digest(directory / name)}  {name}\n" for name in sorted(names[:4]))
         if (directory / names[4]).read_text(encoding="utf-8") != checksums:
             raise ValueError("Desktop asset hash mismatch")
-        source = read_evidence(directory / names[2])
-        schema_version = source.get("schema_version")
-        supported_schemas = {1, 2, DESKTOP_SOURCE_SCHEMA_VERSION}
+        # Select the parser from the admitted tag and target, never a field in
+        # the evidence. Other records keep the original UTF-8 JSON decoder
+        # (no BOM, last duplicate wins) and numeric schema comparisons.
+        source_path = directory / names[2]
         inner_signed = TARGETS[target][0] == "windows" and requires_inner_signing(tag)
         if inner_signed:
-            # The admitted tag, not the (strippable) record, sets the minimum.
-            supported_schemas = {WINDOWS_INNER_SOURCE_SCHEMA_VERSION}
-        elif TARGETS[target][0] == "windows":
-            supported_schemas.add(WINDOWS_DRIVER_SOURCE_SCHEMA_VERSION)
-        if type(schema_version) is not int or schema_version not in supported_schemas:
-            raise ValueError("Desktop source provenance schema mismatch")
+            source = read_evidence(source_path)
+            schema_version = source.get("schema_version")
+            if type(schema_version) is not int or schema_version != WINDOWS_INNER_SOURCE_SCHEMA_VERSION:
+                raise ValueError("Desktop source provenance schema mismatch")
+        else:
+            source = json.loads(source_path.read_text(encoding="utf-8"))
+            schema_version = source.get("schema_version")
+            supported_schemas = {1, 2, DESKTOP_SOURCE_SCHEMA_VERSION}
+            if TARGETS[target][0] == "windows":
+                supported_schemas.add(WINDOWS_DRIVER_SOURCE_SCHEMA_VERSION)
+            if schema_version not in supported_schemas:
+                raise ValueError("Desktop source provenance schema mismatch")
         expected_source = {"schema_version": schema_version, "tag": tag, "source_sha": source_sha,
                            "version": version, "target": target,
                            "package_version": package_version_from_release_tag(tag)}
@@ -832,6 +839,8 @@ def main() -> None:
     resolver.add_argument("--tag", required=True)
     resolver.add_argument("--source-sha", help="Require this exact backstop-certified tag source")
     resolver.add_argument("--output", type=Path, required=True)
+    policy = sub.add_parser("windows-signing-policy", help="Print the inner-signing requirement for a release tag")
+    policy.add_argument("--tag", required=True)
     build_version = sub.add_parser("verify-macos-build-version")
     build_version.add_argument(
         "--binary",
@@ -880,7 +889,12 @@ def main() -> None:
             consumer.add_argument("--complete", action="store_true")
     args = vars(parser.parse_args())
     command = args.pop("command")
-    if command == "resolve":
+    if command == "windows-signing-policy":
+        # The dispatch-owned checkout need not contain the tag or its resolver.
+        tag = args["tag"]
+        desktop_version_from_tag(tag)  # Noncanonical input is an error, never the outer-only policy.
+        print("true" if requires_inner_signing(tag) else "false")
+    elif command == "resolve":
         # $GITHUB_OUTPUT is shared by the whole step: append, never replace
         # outputs the step already wrote (enabled/updater_enabled).
         resolved = resolve(args["tag"], args["source_sha"])

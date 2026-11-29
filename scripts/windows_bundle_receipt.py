@@ -16,6 +16,7 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import zipfile
 
@@ -25,6 +26,14 @@ SHELL = "avibe-desktop.exe"
 DRIVER = "computer-use/cua-driver.exe"
 ARCHIVE = "runtime/runtime.zip"
 MANIFEST = "runtime/runtime-manifest.json"
+PROVENANCE = "computer-use/driver-provenance.json"
+CONFIG_INPUT = "tauri.release.conf.json"
+# Producer paths are fixed by trusted code, never taken from an artifact.
+INSTALLED_INPUTS = {
+    ARCHIVE: f"src-tauri/resources/{ARCHIVE}",
+    MANIFEST: f"src-tauri/resources/{MANIFEST}",
+    PROVENANCE: f"src-tauri/binaries/cua-driver-{TARGET}.exe.provenance.json",
+}
 # These are NSIS-generated/helper members, not our installed payloads. Don't
 # extract them. An unfamiliar member (even outside the resource dirs) requires review.
 AUXILIARY = {"uninstall.exe"} | {
@@ -57,12 +66,65 @@ def digest(path: Path) -> str:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def input_hashes(directory: Path, source_sha: str, target: str, driver_sha256: str) -> dict[str, str]:
+    if (target != TARGET or not re.fullmatch("[0-9a-f]{40}", source_sha)
+            or not re.fullmatch("[0-9a-f]{64}", driver_sha256)):
+        raise ValueError("invalid bundle input source, target, or prepared driver hash")
+    hashes = {name: digest(directory / name) for name in (CONFIG_INPUT, INSTALLED_INPUTS[ARCHIVE])}
+
+    def metadata(name: str) -> dict:
+        relative = INSTALLED_INPUTS[name]
+        data = regular(directory / relative).read_bytes()
+        hashes[relative] = hashlib.sha256(data).hexdigest()
+        return json.loads(data)
+
+    provenance = metadata(PROVENANCE)
+    if provenance.get("target") != target or provenance.get("prepared_binary_sha256") != driver_sha256:
+        raise ValueError("bundle input provenance does not bind the prepared driver and target")
+    manifest = metadata(MANIFEST)
+    if manifest.get("archive") != "runtime.zip" or manifest.get("archive_sha256") != hashes[INSTALLED_INPUTS[ARCHIVE]]:
+        raise ValueError("bundle input manifest does not bind the runtime ZIP")
+    return hashes
+
+
+def receipt_bytes(source_sha: str, target: str, driver_sha256: str, hashes: dict[str, str]) -> bytes:
+    record = {"source_sha": source_sha, "target": target, "prepared_driver_sha256": driver_sha256, "inputs_sha256": hashes}
+    return (json.dumps(record, sort_keys=True, indent=2) + "\n").encode("utf-8")
+
+
+def seal_inputs(directory: Path, source_sha: str, target: str, driver_sha256: str, output: Path) -> None:
+    hashes = input_hashes(directory, source_sha, target, driver_sha256)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with output.open("xb") as stream:
+        stream.write(receipt_bytes(source_sha, target, driver_sha256, hashes))
+
+
+def pinned_receipt(receipt: Path, receipt_sha256: str) -> bytes:
+    with regular(receipt).open("rb") as stream:
+        raw = stream.read(8193)
+    if len(raw) > 8192 or hashlib.sha256(raw).hexdigest() != receipt_sha256:
+        raise ValueError("receipt does not match producer digest")
+    return raw
+
+
+def check_inputs(directory: Path, source_sha: str, target: str, driver_sha256: str,
+                 receipt: Path, receipt_sha256: str) -> dict[str, str]:
+    # Pin the bytes against a separate producer job output, not a checksum
+    # transported alongside the download. Reconstruct the exact receipt from
+    # these fixed paths and the admitted identities; no untrusted JSON paths.
+    raw = pinned_receipt(receipt, receipt_sha256)
+    hashes = input_hashes(directory, source_sha, target, driver_sha256)
+    if raw != receipt_bytes(source_sha, target, driver_sha256, hashes):
+        raise ValueError("bundle inputs do not match the sealed producer receipt")
+    return hashes
+
+
 def staged_paths(resources: Path) -> dict[str, Path]:
     binary = resources / "binaries" / f"cua-driver-{TARGET}.exe"
     return {
         SHELL: resources.parent / "target/release" / SHELL,
         DRIVER: binary,
-        "computer-use/driver-provenance.json": binary.with_suffix(".exe.provenance.json"),
+        PROVENANCE: binary.with_suffix(".exe.provenance.json"),
         **{f"computer-use/{name}": resources.parent / "cua-driver" / name for name in (
             "policy.yaml", "tools-windows-v0.31.0.json", "LICENSE.md", "sources.json",
         )},
@@ -142,16 +204,48 @@ def read_nsis(installer: Path, dest: Path, expected: dict[str, Path]) -> None:
                    cwd=dest.parent, stdin=subprocess.DEVNULL, capture_output=True, timeout=600)
 
 
-def produce(installer: Path, source_sha: str, target: str, shell_sha256: str, driver_sha256: str,
-            resources: Path, output_directory: Path) -> None:
+def installed_receipt(source_sha: str, target: str, shell_sha256: str, driver_sha256: str) -> dict:
     if (target != TARGET or not re.fullmatch("[0-9a-f]{40}", source_sha)
             or not all(re.fullmatch("[0-9a-f]{64}", h) for h in (shell_sha256, driver_sha256))):
         raise ValueError("invalid release source, target, or signed job digests")
+    return {"source_sha": source_sha, "target": target, "installed_sha256": {SHELL: shell_sha256, DRIVER: driver_sha256}}
+
+
+def check_final(installer: Path, installer_sha256: str, receipt: Path, receipt_sha256: str,
+                shell_sha256: str, driver_sha256: str, source_sha: str, target: str) -> None:
+    expected = installed_receipt(source_sha, target, shell_sha256, driver_sha256)
+    if digest(installer) != installer_sha256:
+        raise ValueError("installer does not match outer signer digest")
+    raw = pinned_receipt(receipt, receipt_sha256)
+
+    def unique_keys(pairs: list) -> dict:
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError("duplicate installed receipt key")
+        return result
+
+    if json.loads(raw, object_pairs_hook=unique_keys) != expected:
+        raise ValueError("installed receipt does not match release identity and signed outputs")
+
+
+def produce(installer: Path, source_sha: str, target: str, shell_sha256: str, driver_sha256: str,
+            resources: Path, output_directory: Path, input_receipt: Path | None = None,
+            input_receipt_sha256: str | None = None, prepared_driver_sha256: str | None = None) -> None:
+    approved = installed_receipt(source_sha, target, shell_sha256, driver_sha256)
     if os.path.lexists(output_directory):
         raise ValueError("receipt output directory must be new")
     staged = staged_paths(resources)
-    expected = {name: digest(path) for name, path in staged.items()}
-    if (expected[SHELL], expected[DRIVER]) != (shell_sha256, driver_sha256):
+    pinned = {}
+    if any(v is not None for v in (input_receipt, input_receipt_sha256, prepared_driver_sha256)):
+        if input_receipt is None or input_receipt_sha256 is None or prepared_driver_sha256 is None:
+            raise ValueError("supply all three compiler input receipt arguments together")
+        sealed = check_inputs(resources.parent, source_sha, target, prepared_driver_sha256,
+                              input_receipt, input_receipt_sha256)
+        pinned = {name: sealed[producer_path] for name, producer_path in INSTALLED_INPUTS.items()}
+    # Compare the NSIS copies of generated resources directly to the producer
+    # evidence, not merely to a second measurement on the bundling runner.
+    expected = {name: pinned[name] if name in pinned else digest(path) for name, path in staged.items()}
+    if any(expected[name] != sha for name, sha in approved["installed_sha256"].items()):
         raise ValueError("staged PEs do not match trusted signed outputs")
     output_directory.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output_directory.parent) as scratch:
@@ -168,8 +262,7 @@ def produce(installer: Path, source_sha: str, target: str, shell_sha256: str, dr
         vendors = vendor_hashes(extracted / ARCHIVE)
         if vendors != vendor_hashes(staged[ARCHIVE]):
             raise ValueError("installed runtime vendor PE hashes changed")
-        receipt = {"source_sha": source_sha, "target": target,
-                   "installed_sha256": {name: installed[name] for name in (SHELL, DRIVER)}}
+        receipt = installed_receipt(source_sha, target, installed[SHELL], installed[DRIVER])
         evidence = root / "evidence"
         evidence.mkdir()
         (extracted / DRIVER).rename(evidence / "cua-driver.exe")
@@ -181,11 +274,35 @@ def produce(installer: Path, source_sha: str, target: str, shell_sha256: str, dr
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    seal, check = (commands.add_parser(name) for name in ("seal-inputs", "check-inputs"))
+    for command in (seal, check):
+        command.add_argument("--directory", type=Path, required=True)
+        for name in ("source-sha", "target", "driver-sha256"):
+            command.add_argument(f"--{name}", required=True)
+    seal.add_argument("--output", type=Path, required=True)
+    check.add_argument("--receipt", type=Path, required=True)
+    check.add_argument("--receipt-sha256", required=True)
+    final = commands.add_parser("check-final")
+    for name in ("installer", "receipt"):
+        final.add_argument(f"--{name}", type=Path, required=True)
+    for name in ("installer-sha256", "receipt-sha256", "source-sha", "target", "shell-sha256", "driver-sha256"):
+        final.add_argument(f"--{name}", required=True)
+    readback = commands.add_parser("readback")
+    readback.add_argument("--input-receipt", type=Path)
+    readback.add_argument("--input-receipt-sha256")
+    readback.add_argument("--prepared-driver-sha256")
     for name in ("installer", "resources", "output-directory"):
-        parser.add_argument(f"--{name}", type=Path, required=True)
+        readback.add_argument(f"--{name}", type=Path, required=True)
     for name in ("source-sha", "target", "shell-sha256", "driver-sha256"):
-        parser.add_argument(f"--{name}", required=True)
-    produce(**vars(parser.parse_args()))
+        readback.add_argument(f"--{name}", required=True)
+    argv = sys.argv[1:]
+    if argv and argv[0].startswith("--") and argv[0] != "--help":
+        argv = ["readback", *argv]  # Keep the existing flag-only invocation.
+    options = vars(parser.parse_args(argv))
+    handlers = {"seal-inputs": seal_inputs, "check-inputs": check_inputs, "readback": produce, "check-final": check_final}
+    handler = handlers[options.pop("command")]
+    handler(**options)
 
 
 if __name__ == "__main__":

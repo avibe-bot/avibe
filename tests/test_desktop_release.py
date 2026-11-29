@@ -234,6 +234,21 @@ def test_resolver_exports_numeric_windows_inner_signing_boundary(tmp_path, monke
     assert f"inner_signing={expected}" in output.read_text().splitlines()
 
 
+@pytest.mark.parametrize(("tag", "expected"), [
+    ("gh-v3.2.10rc999", "false"), ("v3.2.10", "false"), ("gh-v3.2.11rc0", "false"),
+    (INNER_TAG, "true"), ("v3.2.11", "true"), ("gh-v4.0.0rc1", "true"),
+    ("gh-v3.2.11rc01", None), ("v3.2.11rc1", None), ("refs/tags/v3.2.11", None), ("", None),
+])
+def test_windows_signing_policy_cli_does_not_need_a_tag_checkout(tmp_path, tag, expected):
+    result = subprocess.run([sys.executable, str(ROOT / "scripts/desktop_release.py"),
+                             "windows-signing-policy", "--tag", tag], cwd=tmp_path,
+                            capture_output=True, text=True)
+    if expected is None:
+        assert result.returncode != 0 and not result.stdout and "canonical" in result.stderr
+    else:
+        assert result.returncode == 0 and result.stdout == expected + "\n"
+
+
 @pytest.mark.parametrize("tag", [TAG, "v3.1.2"])
 @pytest.mark.parametrize("matching", [True, False])
 def test_resolver_cli_enforces_backstop_sha_before_writing_outputs(tmp_path, tag, matching):
@@ -563,6 +578,49 @@ def test_record_cli_requires_bound_extraction_receipt_and_preserved_driver(tmp_p
     else:
         assert result.returncode == 0, result.stderr
         assert next(output.glob("*.SIGNATURE")).read_text() == INNER_LAYERS
+
+
+@pytest.mark.parametrize(("tag", "target", "schema"), [
+    (TAG, WINDOWS_TARGET, 1), (TAG, WINDOWS_TARGET, 2), (TAG, WINDOWS_TARGET, 3),
+    (TAG, WINDOWS_TARGET, 4), (INNER_TAG, "aarch64-apple-darwin", 3),
+])
+def test_historical_source_parser_keeps_its_published_json_rules(tmp_path, tag, target, schema):
+    # A new Windows policy must not change the legacy decoder, even for macOS on that tag.
+    directory = assemble_assets(tmp_path, tag=tag, inner_signed=(tag == INNER_TAG))
+    version = release.desktop_version_from_tag(tag)
+    names = release.asset_names(version, target)
+    path = directory / names[2]
+    source = json.loads(path.read_text())
+    source["schema_version"] = float(schema)
+    if target == WINDOWS_TARGET and schema < 4:
+        del source["computer_use_driver"]
+    old_signature = "installer-unsigned\n" if schema < 3 else None
+    # Last schema field wins. Historically JSON 4.0 compares equal to schema 4, etc.
+    raw = json.dumps(source).replace('"schema_version": ' + str(float(schema)),
+                                     '"schema_version": 5, "schema_version": ' + str(float(schema)))
+    path.write_text(raw, encoding="utf-8")
+    rewrite_record(directory, target, signature=old_signature, version=version)
+    assert len(release.verify(directory, tag, SOURCE)) == 10
+    # Conversely, Python's original UTF-8 (not UTF-8-SIG) decoder rejects a BOM.
+    path.write_text(raw, encoding="utf-8-sig")
+    rewrite_record(directory, target, version=version)
+    with pytest.raises(json.JSONDecodeError):
+        release.verify(directory, tag, SOURCE)
+
+
+@pytest.mark.parametrize(("schema_fields", "error"), [
+    ('"schema_version": 5.0', "schema mismatch"),
+    ('"schema_version": 4, "schema_version": 5', "Duplicate desktop evidence"),
+    ('"schema_version": 5, "schema_version": 4', "Duplicate desktop evidence"),
+])
+def test_schema_five_decoder_cannot_be_selected_by_record_fields(tmp_path, schema_fields, error):
+    directory = assemble_assets(tmp_path, tag=INNER_TAG, inner_signed=True)
+    path = next(directory.glob("*windows-msvc.SOURCE.json"))
+    raw = path.read_text().replace('"schema_version": 5', schema_fields)
+    path.write_text(raw, encoding="utf-8")
+    rewrite_record(directory, WINDOWS_TARGET, version=release.desktop_version_from_tag(INNER_TAG))
+    with pytest.raises(ValueError, match=error):
+        release.verify(directory, INNER_TAG, SOURCE)
 
 
 @pytest.mark.parametrize("schema", [1, 2])
@@ -1291,7 +1349,7 @@ def test_workflow_signs_every_macos_layer_before_recording():
         for item in jobs["certum-windows-sign"]["steps"]
         if item.get("name") == "Verify publisher, code-signing EKU, timestamp, and tamper rejection"
     )
-    assert "scripts/verify-certum.ps1" in certum_verify["run"]
+    assert "Get-AuthenticodeSignature" in certum_verify["run"]  # legacy path remains inline
     verifier = (ROOT / "scripts/verify-certum.ps1").read_text()
     assert "2.5.29.37" in verifier and "1.3.6.1.5.5.7.3.3" in verifier
     # The desktop upload stays on the repository's one maintained, full-SHA upload-artifact pin.

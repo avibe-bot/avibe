@@ -120,6 +120,67 @@ def test_release_cannot_publish_before_all_targets_and_signed_verification():
         i for i,s in enumerate(finalizer) if s.get('name') == 'Publish GitHub Release')
 
 
+def test_windows_package_handoff_uses_precompile_hashes_and_upload_ids(tmp_path):
+    # Upload IDs must come from these upload steps, not a name lookup. The
+    # driver and generated inputs must be admitted before the shell build can
+    # change them. Ordinary fixture bytes suffice; no desktop tools are run.
+    data = yaml.load((ROOT / '.github/workflows/desktop-package.yml').read_text(), Loader=yaml.BaseLoader)
+    package = data['jobs']['package']
+    steps = package['steps']
+    by_id = {s['id']: s for s in steps if 'id' in s}
+    outputs = {
+        'shell_sha256': 'inner.outputs.shell_sha256',
+        'driver_sha256': 'prepared_driver.outputs.driver_sha256',
+        'bundle_receipt_sha256': 'seal_bundle.outputs.bundle_receipt_sha256',
+        'inner_input_id': 'upload_inner.outputs.artifact-id',
+        'inner_input_archive_sha256': 'upload_inner.outputs.artifact-digest',
+        'bundle_input_id': 'upload_bundle.outputs.artifact-id',
+    }
+    for name, origin in outputs.items():
+        assert package['outputs'][name] == '${{ steps.' + origin + ' }}'
+        assert data['on']['workflow_call']['outputs'][name]['value'] == '${{ jobs.package.outputs.' + name + ' }}'
+    prepared = by_id['prepared_driver']
+    assert prepared['run'].index('verify-driver-prepared') < prepared['run'].index('"driver_sha256=$hash"')
+    seal, stage = by_id['seal_bundle'], by_id['inner']
+    build = next(s for s in steps if '--no-bundle' in s.get('run', ''))
+    recheck = next(s for s in steps if 'windows_bundle_receipt.py check-inputs' in s.get('run', ''))
+    inner, bundle = by_id['upload_inner'], by_id['upload_bundle']
+    sequence = [prepared, seal, build, stage, inner, recheck, bundle]
+    assert sorted(sequence, key=steps.index) == sequence
+    assert all(s['if'] == "env.INNER_SIGNING == 'true'" for s in sequence[1:])
+    for s in (seal, stage, recheck):
+        assert s['env']['DRIVER_SHA256'] == '${{ steps.prepared_driver.outputs.driver_sha256 }}'
+    for s, command in [(seal, 'seal-inputs'), (recheck, 'check-inputs')]:
+        assert s['env']['SOURCE_SHA'] == '${{ inputs.source_sha }}'
+        assert f'windows_bundle_receipt.py {command} --directory desktop' in s['run']
+        assert '--source-sha "$SOURCE_SHA" --target x86_64-pc-windows-msvc --driver-sha256 "$DRIVER_SHA256"' in s['run']
+    assert '--output desktop/bundle-receipt.json' in seal['run']
+    assert recheck['env']['RECEIPT_SHA256'] == '${{ steps.seal_bundle.outputs.bundle_receipt_sha256 }}'
+    assert '--receipt desktop/bundle-receipt.json --receipt-sha256 "$RECEIPT_SHA256"' in recheck['run']
+    assert inner['with']['path'].splitlines() == ['inner-input/avibe-desktop.exe', 'inner-input/cua-driver.exe']
+    assert inner['with'].get('archive', 'true') == 'true'
+    assert set(bundle['with']['path'].splitlines()) == {
+        'desktop/bundle-receipt.json', 'desktop/tauri.release.conf.json',
+        'desktop/src-tauri/resources/runtime/runtime.zip', 'desktop/src-tauri/resources/runtime/runtime-manifest.json',
+        'desktop/src-tauri/binaries/cua-driver-x86_64-pc-windows-msvc.exe.provenance.json',
+    }
+
+    driver = tmp_path / 'desktop/src-tauri/binaries/cua-driver-x86_64-pc-windows-msvc.exe'
+    shell = tmp_path / 'desktop/target/release/avibe-desktop.exe'
+    for path in (driver, shell):
+        path.parent.mkdir(parents=True)
+        path.write_bytes(path.name.encode())
+    output = tmp_path / 'output'
+    env = {**os.environ, 'DRIVER_SHA256': desktop_release.digest(driver), 'GITHUB_OUTPUT': str(output)}
+    subprocess.run(['bash', '-c', stage['run']], cwd=tmp_path, env=env, check=True)
+    assert output.read_text().splitlines() == ['shell_sha256=' + desktop_release.digest(shell)]
+    shutil.rmtree(tmp_path / 'inner-input')
+    output.unlink()
+    driver.write_bytes(b'changed during shell compilation')
+    failed = subprocess.run(['bash', '-c', stage['run']], cwd=tmp_path, env=env, capture_output=True)
+    assert failed.returncode != 0 and not output.exists()
+
+
 def test_signed_gate_refuses_missing_public_key_and_never_accepts_manual_signature(tmp_path, monkeypatch):
     monkeypatch.delenv('AVIBE_DESKTOP_UPDATER_PUBLIC_KEY', raising=False)
     with pytest.raises(ValueError, match='public key'):

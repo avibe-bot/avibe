@@ -45,10 +45,12 @@ def test_release_tooling_never_runs_from_an_unpinned_checkout():
         "signpath-test-build",
         "resolve-desktop-release",
         "build-assets",
+        "release-backstop",
+        "sign-outer",
+        "finalize-inner-windows",
         "sign-inner",
         "bundle-windows",
         "certum-windows-sign",
-        "windows-updater-finalize",
         "stage-desktop",
         "release",
     }
