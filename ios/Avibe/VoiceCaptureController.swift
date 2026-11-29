@@ -1229,7 +1229,7 @@ final class VoiceCaptureController {
         /// Nothing was posted, so sending again is safe: the instance could
         /// not be reached (`offline`), or the take was not turned into text.
         /// `automatic`: sending again by itself can help (the instance was
-        /// unreachable, or the App's listener could not serve yet).
+        /// unreachable).
         case kept(VoiceCaptureAttributes.Reason, automatic: Bool)
         case nothingHeard
         /// The App must ask again (voice consent, sign-in).
@@ -1700,7 +1700,7 @@ final class VoiceCaptureController {
     /// it: the instance could not be reached, or answered 5xx.
     static func answerLost(_ failure: VoiceCaptureInstanceClient.Failure) -> Bool {
         switch failure {
-        case .offline, .directFault: return true
+        case .offline: return true
         case .server(let status, _): return status >= 500
         default: return false
         }
@@ -1964,9 +1964,8 @@ final class VoiceCaptureController {
                 continue
             }
             let unreachable = Refusal(reason: .offline, needsApp: false, transient: true)
-            // Why it was kept: only one an unreachable instance kept (or a
-            // listener that could not serve, kept the same way) is sent
-            // again by itself.
+            // Why it was kept: only one an unreachable instance kept is
+            // sent again by itself.
             let reason = entry.reason.flatMap(VoiceCaptureAttributes.Reason.init(rawValue:)) ?? .offline
             parked.append(Take(
                 id: entry.id, target: target,
