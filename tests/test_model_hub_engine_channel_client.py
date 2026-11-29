@@ -70,17 +70,18 @@ def _index(signer: Signer, sequence: int = 1, *, revoked: list | None = None, **
     return signed(signer, sequence, releases=[item for item in releases if item], revoked=revoked, **fields)
 
 
-def test_this_avibe_ships_no_channel_key_so_the_channel_is_off(tmp_path) -> None:
-    """MH-ENGINE-CHANNEL-005: without a shipped key there is no request, no verifier call, no selection."""
-    # Commissioning the channel is a reviewed change to this document; until
-    # then nothing downloads, verifies, or selects.
-    assert json.loads(engine_channel.SHIPPED_TRUST_ROOTS_PATH.read_text(encoding="utf-8")) == {
-        "schema_version": 1,
-        "sequence_floor": 0,
-        "roots": [],
-    }
+def test_shipped_root_matches_the_public_commissioning_record() -> None:
+    roots = engine_channel.shipped_trust_roots()
+    assert roots.sequence_floor == 1
+    assert [(r.key_id, r.public_key) for r in roots.roots] == [
+        ("model-hub-channel-2026", "031ad32248fe2bc3ee60eb0229d67adfc61bfce2f7dbb84ffe47612aa8db62363d")
+    ]
+
+
+def test_an_avibe_without_a_channel_key_keeps_the_channel_off(tmp_path) -> None:
+    """MH-ENGINE-CHANNEL-005: without a shipped key there is no request, verifier call or selection."""
     verifier = LocalVerifier()
-    channel, fetch = _channel(tmp_path, None, _index(Signer()), verifier=verifier)
+    channel, fetch = _channel(tmp_path, None, _index(Signer()), verifier=verifier, roots=TrustRoots())
 
     status = channel.refresh()
 
