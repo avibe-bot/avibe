@@ -12,6 +12,7 @@ import os
 import tempfile
 import time
 import uuid
+import weakref
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -577,7 +578,7 @@ class AntigravityAgent(BaseAgent):
         )
         self._rules_base_dir = rules_base_dir
         self._sessions: dict[str, _RuntimeSession] = {}
-        self._session_locks: dict[str, asyncio.Lock] = {}
+        self._session_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
         self._selection_states: dict[str, _PersistedSelectionState] = {}
         self._steer_attempts: dict[tuple[str, str, str, str], _SteerAttempt] = {}
         self._renewal_epoch: int = 0
@@ -2232,7 +2233,6 @@ class AntigravityAgent(BaseAgent):
                     await self._settle_turn_stopped(turn)
                 killed = await self._close_session(session, intentional=True, retire_activation=True)
                 process_killed = process_killed or killed
-            self._session_locks.pop(key, None)
         return {"interrupted": interrupted, "process_killed": process_killed}
 
     async def clear_sessions(self, session_key: str) -> int:
@@ -2248,7 +2248,6 @@ class AntigravityAgent(BaseAgent):
                 if session is not None:
                     await self._close_session(session, intentional=True, retire_activation=True)
                     cleared += 1
-            self._session_locks.pop(key, None)
         return cleared or stored_count
 
     async def prepare_resume_binding(
