@@ -3380,15 +3380,15 @@ scenarios:
       - tests/test_model_hub_engine_qualification.py::test_an_artifact_holding_untrusted_reports_is_parsed_as_data
       - tests/test_model_hub_engine_qualification.py::test_an_assembled_authority_result_is_rejected_as_an_untrusted_rehearsal
   - id: MH-ENGINE-CHANNEL-011
-    name: Every engine release the channel lists, withdrawn ones and rollback targets included, stays under the release guard, which restores lost assets from a backup that still verifies and never overwrites published bytes
+    name: The release guard covers shipped engine bundles and live rollback targets, skips historical-only fallback metadata, and restores lost assets without overwriting published bytes
     status: covered
     kind: recovery
     layer: unit
     test:
       - tests/test_model_hub_engine_release_guard.py::test_assets_a_published_release_lost_are_restored_from_a_verified_backup_without_touching_the_rest
       - tests/test_model_hub_engine_release_guard.py::test_published_bytes_that_changed_under_their_names_are_never_overwritten
-      - tests/test_model_hub_engine_release_guard.py::test_the_guard_covers_the_packaged_engine_and_every_release_the_channel_lists
-      - tests/test_model_hub_engine_channel_producer.py::test_the_guard_is_given_every_listed_release_withdrawn_ones_and_rollback_targets_included
+      - tests/test_model_hub_engine_release_guard.py::test_guard_unions_shipped_bundles_with_live_channel_manifests
+      - tests/test_model_hub_engine_channel_producer.py::test_guard_lists_live_rollback_target_but_not_its_withdrawn_predecessor
   - id: MH-ENGINE-CHANNEL-012
     name: A channel sequence is only ever signed over the payload it was committed with, a retry republishes the identical envelope, and concurrent signers never share a sequence
     status: covered

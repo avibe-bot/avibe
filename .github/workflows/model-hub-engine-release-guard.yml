@@ -10,6 +10,7 @@ on:
       - "scripts/model_hub_engine_release_guard.py"
       - "scripts/model_hub_engine_channel.py"
       - "scripts/ci_avault_verifier.py"
+      - "scripts/release_mirror.py"
       - "scripts/release_package_version.py"
       - "scripts/release_asset_download.py"
       - "core/model_hub_engine_manifest.py"
@@ -177,7 +178,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          fetch-depth: 0  # Include shipped stable and RC bundle pins.
+          ref: refs/heads/master  # A manual dispatch may select another ref.
+          fetch-depth: 0  # Read pins from the tags that shipped wheels.
 
       - name: Collect the manifests to guard
         id: plan
@@ -222,9 +224,12 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          ref: refs/heads/master
           fetch-depth: 0  # Same bundle inventory without channel input.
       - id: plan
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           releases="$(python3 scripts/model_hub_engine_release_guard.py plan --output-dir "$RUNNER_TEMP/packaged" | jq -ec '.releases')"

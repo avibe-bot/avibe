@@ -327,28 +327,35 @@ def guard_release(
     return fetch_release_assets(manifest_path, output_dir), True
 
 
-def shipped_bundle_manifests(repo: Path) -> Iterator[bytes]:
+def shipped_bundle_manifests(repo: Path, *, allow_inventory_outage: bool) -> Iterator[bytes]:
     """Read pinned data (never code) from channel-era stable and RC release tags."""
 
-    from core.model_hub_engine_channel import FIRST_CHANNEL_AVIBE_VERSION
+    from core.model_hub_engine_channel import CHANNEL_REPOSITORY, FIRST_CHANNEL_AVIBE_VERSION
+    from scripts.release_mirror import MirrorError, github_releases
     from scripts.release_package_version import package_version_from_release_tag
 
-    def git(*args: str) -> bytes:
-        return subprocess.check_output(["git", "-C", str(repo), *args])
-
     try:
-        tags = git("tag", "--list", "v*", "gh-v*").decode("utf-8", "surrogateescape").splitlines()
-        floor = ".".join(map(str, FIRST_CHANNEL_AVIBE_VERSION))
-        if f"v{floor}" not in tags or git("rev-parse", "--is-shallow-repository").strip() != b"false":
-            raise ReleaseGuardError("shipped bundle inventory requires a full checkout with release tags")
-        for tag in tags:
+        for release in github_releases(CHANNEL_REPOSITORY):
+            if release["draft"] or not release["published_at"]:
+                continue
+            tag = release["tag_name"]
             try:
                 version = package_version_from_release_tag(tag)
             except ValueError:
                 continue
             match = re.fullmatch(r"(\d+\.\d+\.\d+)(?:rc\d+)?(?:\.post\d+)?", version)
-            if match and tuple(map(int, match[1].split("."))) >= FIRST_CHANNEL_AVIBE_VERSION:
-                yield git("show", f"refs/tags/{tag}:{BUNDLED_MANIFEST.as_posix()}")
+            if not match or tuple(map(int, match[1].split("."))) < FIRST_CHANNEL_AVIBE_VERSION:
+                continue
+            wheel = f"avibe_os-{version}-py3-none-any.whl"
+            if any(asset["name"] == wheel and asset["state"] == "uploaded" for asset in release["assets"]):
+                ref = f"refs/tags/{tag}:{BUNDLED_MANIFEST.as_posix()}"
+                yield subprocess.check_output(["git", "-C", str(repo), "show", ref])
+    except MirrorError as exc:
+        if not allow_inventory_outage:
+            raise ReleaseGuardError(f"cannot list published Avibe releases: {exc}") from exc
+        # The primary plan is already red. Don't let an API outage prevent
+        # the independent bundles-only job from checking master's known pin.
+        print(f"warning: release listing unavailable; checking master bundle only: {exc}", file=sys.stderr)
     except subprocess.CalledProcessError as exc:
         raise ReleaseGuardError(f"cannot read shipped bundle inventory: {exc}") from exc
 
@@ -363,7 +370,7 @@ def plan_guarded_releases(packaged_manifest: Path, listed_dir: Path | None, outp
             raise ReleaseGuardError(f"{spec.asset_release_tag} is pinned by two different manifests")
 
     include(load_release_spec(packaged_manifest))
-    for raw in set(shipped_bundle_manifests(repo)):
+    for raw in set(shipped_bundle_manifests(repo, allow_inventory_outage=listed_dir is None)):
         try:
             include(engine_manifest.parse_release_manifest(raw))
         except engine_manifest.EngineManifestError as exc:
