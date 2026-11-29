@@ -238,10 +238,26 @@ fn assert_no_url_before_navigation(view: &Webview) {
     );
 }
 
-/// A window with its own web view, built without focus as the shell builds
-/// its app windows (`visible` false) and the Mini window (`visible` true).
+/// When the shell's step runs for a window it has built.
 #[cfg(target_os = "macos")]
-fn unfocused_window(app: &AppHandle, label: &str, visible: bool) -> WebviewWindow {
+#[derive(Clone, Copy, PartialEq)]
+enum Step {
+    /// Not at all: what wry 0.57.4 leaves by itself.
+    None,
+    /// In the main-thread turn that built the window, as for the Mini window
+    /// (`pet.rs` builds it on the main thread).
+    SameTurn,
+    /// From another thread, so a turn later, as for an app window
+    /// (`app_windows.rs` builds it from an async task).
+    LaterTurn,
+}
+
+/// A window with its own web view, built without focus as the shell builds
+/// its app windows (`visible` false) and the Mini window (`visible` true),
+/// with the shell's step at the given moment.
+#[cfg(target_os = "macos")]
+fn unfocused_window(app: &AppHandle, label: &str, visible: bool, step: Step, what: &str) -> WebviewWindow {
+    use avibe_desktop_lib::macos_first_responder::give_to_page;
     let (sender, receiver) = std::sync::mpsc::channel();
     let handle = app.clone();
     let label = label.to_owned();
@@ -252,10 +268,22 @@ fn unfocused_window(app: &AppHandle, label: &str, visible: bool) -> WebviewWindo
             .focused(false)
             .build()
             .unwrap();
+        if step == Step::SameTurn {
+            give_to_page(&window);
+        }
         sender.send(window).unwrap();
     })
     .unwrap();
-    receiver.recv_timeout(Duration::from_secs(10)).unwrap()
+    let window = receiver.recv_timeout(Duration::from_secs(10)).unwrap();
+    if step == Step::LaterTurn {
+        give_to_page(&window);
+    }
+    let keyboard = native::keyboard(&window);
+    println!(
+        "{what}: built, on screen {}, first responder {} (the web view: {})",
+        keyboard.on_screen, keyboard.holder, keyboard.in_page
+    );
+    window
 }
 
 /// Brings the window forward the way the shell does, then reads who holds
@@ -275,6 +303,18 @@ fn brought_forward(window: &WebviewWindow, what: &str) -> native::Keyboard {
         "{what}: brought forward, key window {}, first responder {} (the web view: {}, the stand-in cover: {})",
         keyboard.key_window, keyboard.holder, keyboard.in_page, keyboard.in_cover
     );
+    if !keyboard.in_page && !keyboard.in_cover {
+        // For the record: whether asking the web view itself to take the
+        // keyboard now, as `Webview::set_focus` does, gives it to it.
+        let page: &Webview = window.as_ref();
+        page.set_focus().unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        let asked = native::keyboard(window);
+        println!(
+            "{what}: after Webview::set_focus, first responder {} (the web view: {})",
+            asked.holder, asked.in_page
+        );
+    }
     keyboard
 }
 
@@ -619,24 +659,32 @@ fn main() {
                 #[cfg(target_os = "macos")]
                 {
                     use avibe_desktop_lib::macos_first_responder::give_to_page;
-                    // For the record, a window without the shell's step.
-                    let plain = unfocused_window(&handle, "plain", false);
-                    brought_forward(&plain, "a window built hidden and without focus, without the shell's step");
-                    // The shell's two kinds of window, with its step.
-                    let app_window = unfocused_window(&handle, "app-window", false);
-                    give_to_page(&app_window);
-                    let hidden = brought_forward(&app_window, "a window built hidden and without focus").in_page;
-                    let summoned = unfocused_window(&handle, "summoned", true);
-                    give_to_page(&summoned);
-                    let on_screen = brought_forward(&summoned, "a window built on screen and without focus").in_page;
+                    // For the record: a window without the shell's step, and
+                    // one built on screen that gets the step a turn late,
+                    // which is not how the shell builds any window.
+                    let what = "a window built hidden and without focus, without the shell's step";
+                    let plain = unfocused_window(&handle, "plain", false, Step::None, what);
+                    brought_forward(&plain, what);
+                    let what = "a window built on screen and without focus, the step a turn later";
+                    let late = unfocused_window(&handle, "late", true, Step::LaterTurn, what);
+                    brought_forward(&late, what);
+                    // The shell's two kinds of window, each with the step at
+                    // the shell's moment for it.
+                    let what = "an app window (built hidden and without focus, the step a turn later)";
+                    let app_window = unfocused_window(&handle, "app-window", false, Step::LaterTurn, what);
+                    let hidden = brought_forward(&app_window, what).in_page;
+                    let what = "the Mini window (built on screen and without focus, the step in the same turn)";
+                    let summoned = unfocused_window(&handle, "summoned", true, Step::SameTurn, what);
+                    let on_screen = brought_forward(&summoned, what).in_page;
                     assert!(
                         hidden && on_screen,
                         "a window built without focus does not give its web view the keyboard once it is \
-                         brought forward (built hidden: {hidden}, built on screen: {on_screen}); typing in it \
+                         brought forward (app window: {hidden}, Mini window: {on_screen}); typing in it \
                          would do nothing until a click"
                     );
                     // A view in the window that already holds the keyboard keeps it.
-                    let covered = unfocused_window(&handle, "covered", false);
+                    let what = "a window whose stand-in cover holds the keyboard";
+                    let covered = unfocused_window(&handle, "covered", false, Step::None, what);
                     assert!(native::cover(&covered), "the stand-in cover did not get the keyboard");
                     give_to_page(&covered);
                     let before = native::keyboard(&covered);
@@ -645,7 +693,7 @@ fn main() {
                         "the shell's step took the keyboard from a view that held it: first responder {}",
                         before.holder
                     );
-                    let after = brought_forward(&covered, "a window whose stand-in cover holds the keyboard");
+                    let after = brought_forward(&covered, what);
                     assert!(
                         after.in_cover,
                         "bringing the window forward took the keyboard from the stand-in cover: first responder {}",
