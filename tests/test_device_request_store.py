@@ -44,6 +44,30 @@ def test_same_session_concurrent_retry_has_one_identity_and_continuation(queue):
         assert q.create(db, OTHER, 'alarm.create', ARGS, 'origin', NOW)[1]
 
 
+@pytest.mark.parametrize('capability', ['alarm', 'reminder'])
+def test_ensure_uses_item_evidence_even_after_request_collection(queue, capability):
+    operation = capability + '.create'
+    with queue.transaction() as db:
+        original, _ = q.create(db, PHONE, operation, ARGS, 'origin', NOW)
+        rid = original['id']
+        claim(db, rid=rid)
+        q.settle(db, q.lookup(db, PHONE.epoch, rid), receipt={'s':'scheduled'}, state='done', reason=None, now=NOW)
+        db.execute("UPDATE channel_requests SET continuation='sent' WHERE id=?", (rid,))
+        q.collect(db, db.execute('SELECT collect_at FROM channel_requests WHERE id=?', (rid,)).fetchone()[0])
+        assert not db.execute('SELECT 1 FROM channel_requests WHERE id=?', (rid,)).fetchone()
+        reused, fresh = q.create(db, PHONE, operation, ARGS, 'origin', NOW)
+        assert not fresh and (reused['id'], reused['state']) == (rid, 'done')
+        cancel, _ = q.cancel_item(db, PHONE, capability, rid, 'different', NOW)
+        for expect, outcome in [('canceling', 'failed'), ('unknown', 'done')]:
+            reused, fresh = q.create(db, PHONE, operation, ARGS, 'origin', NOW)
+            assert not fresh and q.public(reused)['item_state'] == expect and reused['id'] == rid
+            cancel, _ = q.cancel_item(db, PHONE, capability, rid, 'different', NOW)
+            claim(db, rid=cancel['id'])
+            q.settle(db, q.lookup(db, PHONE.epoch, cancel['id']), receipt={'s':outcome}, state=outcome, reason=None, now=NOW)
+        new, fresh = q.create(db, PHONE, operation, ARGS, 'origin', NOW)
+        assert fresh and new['id'] != rid
+
+
 def test_sticky_os_evidence_after_fire_and_cancel_before_late_create(queue):
     with queue.transaction() as db:
         row, _ = q.create(db, PHONE, 'alarm.create', ARGS, 'first', NOW)

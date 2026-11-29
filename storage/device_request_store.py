@@ -67,8 +67,15 @@ def install(store: MobileStore) -> str:
             db.execute('ALTER TABLE channel_requests ADD COLUMN removal_prior_state TEXT')
         if 'collect_at' not in columns:
             db.execute('ALTER TABLE channel_requests ADD COLUMN collect_at REAL')
-        if 'last_removal' not in {col[1] for col in db.execute('PRAGMA table_info(channel_items)')}:
+        item_columns = {col[1] for col in db.execute('PRAGMA table_info(channel_items)')}
+        if 'last_removal' not in item_columns:
             db.execute('ALTER TABLE channel_items ADD COLUMN last_removal INTEGER NOT NULL DEFAULT 0')
+        if 'origin_intent' not in item_columns:
+            db.execute('ALTER TABLE channel_items ADD COLUMN origin_intent TEXT')
+            db.execute('ALTER TABLE channel_items ADD COLUMN origin_session TEXT')
+            db.execute('ALTER TABLE channel_items ADD COLUMN origin_request TEXT')
+        db.execute("CREATE UNIQUE INDEX IF NOT EXISTS chi_origin ON channel_items(origin_intent) "
+                   "WHERE origin_intent IS NOT NULL AND state IN ('pending','set','unknown','canceling')")
         db.execute('CREATE INDEX IF NOT EXISTS chq_collect ON channel_requests(collect_at,id) WHERE collect_at IS NOT NULL')
         db.execute("""CREATE TRIGGER IF NOT EXISTS chq_disposition AFTER UPDATE OF ended,continuation ON channel_requests
                     WHEN NEW.collect_at IS NULL AND NEW.ended IS NOT NULL AND NEW.continuation IN ('sent','consumed','none')
@@ -107,6 +114,8 @@ def public(row) -> dict:
     if row['operation'] in {'alarm.create', 'reminder.create'}:
         args = json.loads(row['args'])
         schedule = {field: args[field] for field in ('title', 'fire_at', 'time_zone')}
+    if 'item_state' in row.keys():
+        schedule['item_state'] = row['item_state']
     return {**schedule, "id": row["id"], "operation": row["operation"], "capability": row["operation"].split(".")[0],
             "device_id": row["device_id"], "device": row["device_name"], "state": row["state"],
             "notified": bool(row["notified"]), **({"reason": row["reason"]} if row["reason"] else {})}
@@ -137,6 +146,11 @@ def _end(db, row, state, reason, now, *, consume=False, os_identifier=None):
         item_state = 'set' if state == 'done' else 'unknown' if uncertain else 'absent'
     db.execute("UPDATE channel_items SET state=?,updated=? WHERE id=? AND epoch=?",
                (item_state, now, row["item_id"], row["epoch"]))
+    if not removal:
+        # Retain only the projection needed to answer an ensure after history GC.
+        final = public(lookup(db, row['epoch'], row['id']))
+        db.execute('UPDATE channel_items SET origin_request=? WHERE id=? AND epoch=? AND origin_session IS NOT NULL',
+                   (_json(final), row['item_id'], row['epoch']))
 
 
 def expire(db, epoch, now, *, schedule_only=False):
@@ -167,7 +181,28 @@ def create(db, target: Target, operation: str, args: dict, session: str | None, 
     if operation not in {"alarm.create", "reminder.create", "health.connect", "health.refresh"}:
         raise MobileError("invalid_operation")
     expire(db, target.epoch, now, schedule_only=operation.endswith('.create'))
-    dedup = hashlib.sha256(_json([target.epoch, session, operation, args]).encode()).hexdigest() if session else None
+    managed = operation.endswith('.create') and session is not None
+    identity = [target.binding, target.instance, target.subject, target.device_id, target.epoch, session, operation, args]
+    dedup = hashlib.sha256(_json(identity).encode()).hexdigest() if session else None
+    if managed:
+        match = db.execute("SELECT id,state,origin_request FROM channel_items WHERE origin_intent=? "
+                           "AND origin_session=? AND epoch=? AND instance_id=? AND subject=? AND device_id=? "
+                           "AND state IN ('pending','set','unknown','canceling')",
+                           (dedup, session, target.epoch, target.instance, target.subject, target.device_id)).fetchone()
+        if match:
+            old = db.execute('SELECT * FROM channel_requests WHERE epoch=? AND item_id=? AND operation=? AND session_id=?',
+                             (target.epoch, match['id'], operation, session)).fetchone()
+            if old is None:
+                # Never recreate just because the seven-day request history was collected.
+                if not match['origin_request']:
+                    raise MobileError('private_storage_unavailable', 503)
+                facts = json.loads(match['origin_request'])
+                old = dict(id=facts['id'], operation=operation, device_id=target.device_id, device_name=facts['device'],
+                           state=facts['state'], reason=facts.get('reason'), notified=facts['notified'], args=_json(args),
+                           session_id=session, continuation='none', waiter=None)
+            if match['state'] in ('unknown','canceling'):
+                old = {**dict(old), 'item_state': match['state']}
+            return old, False
     old = db.execute("SELECT * FROM channel_requests WHERE dedup=?", (dedup,)).fetchone()
     if old:
         return old, False
@@ -179,10 +214,10 @@ def create(db, target: Target, operation: str, args: dict, session: str | None, 
         deadline = min(deadline, datetime.fromisoformat(args["fire_at"].replace("Z", "+00:00")).timestamp())
         if deadline <= now:
             raise MobileError("fire_time_in_past", 409)
-        db.execute("INSERT INTO channel_items (id,epoch,instance_id,subject,device_id,capability,args,state,updated) "
-                   "VALUES (?,?,?,?,?,?,?,'pending',?)",
+        db.execute("INSERT INTO channel_items (id,epoch,instance_id,subject,device_id,capability,args,state,updated,origin_intent,origin_session) "
+                   "VALUES (?,?,?,?,?,?,?,'pending',?,?,?)",
                    (item, target.epoch, target.instance, target.subject, target.device_id, operation.split(".")[0],
-                    _json(args), now))
+                    _json(args), now, dedup, session))
     return _enqueue(db, target, operation, args, session, now, deadline, request_id=rid, item_id=item,
                     generation=1, dedup=dedup, waiter=waiter, waiter_until=waiter_until), True
 
