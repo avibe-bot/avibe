@@ -4201,11 +4201,6 @@ class ModelHubService:
         source = self._source(config, binding.source_id)
         if not self._source_matches_binding(source, binding):
             raise ModelHubError("flow_not_found", status=404)
-        # A retry retires the old flow before admitting its successor. Recheck
-        # under the mutation lock: the engine may reuse the same handle, or
-        # report UNKNOWN without a handle at all.
-        if self.oauth_flows.pending_reauth(source.id) != (flow.flow_id, binding):
-            return previous
         if (
             flow.retained_material_disposition == RetainedMaterialDisposition.FLOW_SOURCE_REF
             and flow.retained_credential_ref != source.credential_ref
@@ -4235,6 +4230,11 @@ class ModelHubService:
         *,
         config: ModelHubConfig | None = None,
     ) -> ModelHubConfig | None:
+        # A retry settles and retires its predecessor before admitting a new
+        # flow. A late poll must neither prune supply nor repeat orphan cleanup:
+        # the engine can already have reused the handle for the successor.
+        if binding.source_id is None or self.oauth_flows.pending_reauth(binding.source_id) != (flow.flow_id, binding):
+            return config
         disposition = flow.retained_material_disposition
         if disposition in {
             RetainedMaterialDisposition.NONE,

@@ -8215,14 +8215,22 @@ def _renewal_fixture(tmp_path):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("reuse_handle", [True, False])
-async def test_late_failed_reauth_does_not_disable_the_renewed_source(tmp_path, reuse_handle):
+@pytest.mark.parametrize("disposition", [
+    RetainedMaterialDisposition.UNKNOWN,
+    RetainedMaterialDisposition.FLOW_SOURCE_REF,
+    RetainedMaterialDisposition.ORPHAN_REF,
+])
+async def test_late_failed_reauth_does_not_disable_the_renewed_source(tmp_path, disposition):
     service, store, adapter, source = _renewal_fixture(tmp_path)
     ack = {"acknowledge_irreversible": True}
     old = (await service.reauth_source(source.id, ack))["flow"]["flow_id"]
+    orphan = disposition == RetainedMaterialDisposition.ORPHAN_REF
+    retained = "cred_orphan" if orphan else (
+        source.credential_ref if disposition == RetainedMaterialDisposition.FLOW_SOURCE_REF else None
+    )
+    adapter.orphan_cleanup_succeeds = True
     adapter.flows[old] = replace(
-        adapter.flows[old], state="failed",
-        retained_material_disposition=RetainedMaterialDisposition.UNKNOWN,
+        adapter.flows[old], state="failed", retained_material_disposition=disposition, retained_credential_ref=retained,
     )
     # One poll has read A's outcome but hasn't settled it. A retry sees the
     # same failure and starts B, which can renew even behind the same handle.
@@ -8239,32 +8247,47 @@ async def test_late_failed_reauth_does_not_disable_the_renewed_source(tmp_path, 
     adapter.oauth_status = delayed_status
     late = asyncio.create_task(service.oauth_status(old))
     await polled.wait()
-    try:
-        new = (await service.reauth_source(source.id, ack))["flow"]["flow_id"]
-        ref = source.credential_ref if reuse_handle else "cred_renewed"
-        adapter.flows[new] = replace(adapter.flows[new], state="success", credential_ref=ref)
-        await service.oauth_status(new)
-        renewed = store.load().sources[0].to_payload()
-        assert renewed["state"]["status"] == "standby"
-    finally:
+    async def deliver_old_poll():
         resume.set()
         with pytest.raises(ModelHubError, match="flow_not_found"):
             await late
+
+    try:
+        new = (await service.reauth_source(source.id, ack))["flow"]["flow_id"]
+        ref = retained if orphan else (
+            "cred_renewed" if disposition == RetainedMaterialDisposition.FLOW_SOURCE_REF else source.credential_ref
+        )
+        adapter.flows[new] = replace(adapter.flows[new], state="success", credential_ref=ref)
+        if orphan:
+            # B already has A's former handle, but sync hasn't bound it yet.
+            await deliver_old_poll()
+        await service.oauth_status(new)
+        renewed = store.load().sources[0].to_payload()
+        assert renewed["state"]["status"] == "standby"
+        if not orphan:
+            await deliver_old_poll()
+    finally:
+        resume.set()
+        await asyncio.gather(late, return_exceptions=True)
     assert store.load().sources[0].to_payload() == renewed
+    assert adapter.orphan_cleanup_calls == ([retained] if orphan else [])
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fail_first", [False, True])
 async def test_cold_catalog_fetch_cannot_hold_up_a_renewal(tmp_path, monkeypatch, fail_first):
     """MH-VIBEY-007: optional startup metadata does not own the renewal lock."""
+    from core.handlers.model_hub.service import _cached_models_dev_catalog
+
     service, store, adapter, source = _renewal_fixture(tmp_path)
+    service.models_dev_catalog = _cached_models_dev_catalog
     flow = (await service.reauth_source(source.id, {"acknowledge_irreversible": True}))["flow"]["flow_id"]
     adapter.flows[flow] = replace(adapter.flows[flow], state="success", credential_ref="cred_renewed")
     loop = asyncio.get_running_loop()
     ready, release = asyncio.Event(), threading.Event()
     attempts = 0
 
-    def unavailable_catalog():
+    def unavailable_catalog(_previous):
         nonlocal attempts
         attempts += 1
         if not fail_first or attempts > 1:
@@ -8272,13 +8295,17 @@ async def test_cold_catalog_fetch_cannot_hold_up_a_renewal(tmp_path, monkeypatch
             release.wait(5)
         raise OSError("catalog unavailable")
 
-    monkeypatch.setattr("vibe.models_dev_catalog.load_models_dev_catalog", unavailable_catalog)
+    monkeypatch.setattr("vibe.models_dev_catalog._fetch_catalog", unavailable_catalog)
     seed = asyncio.create_task(service.seed_vibey_supply())
     # Renew during a hung fetch, or after a failed prefetch once the seed has
     # either finished (correct) or started a second, hanging fetch (regression).
     seed.add_done_callback(lambda _: ready.set())
     try:
         await asyncio.wait_for(ready.wait(), 2)
+        # The descriptions reader used inside supply mutations must not join
+        # the foreground loader's cache lock either.
+        descriptions = asyncio.to_thread(service._models_dev_descriptions, ["claude-opus-4-6"])
+        assert await asyncio.wait_for(descriptions, 2) == {}
         await asyncio.wait_for(service.oauth_status(flow), 2)
         assert store.load().sources[0].credential_ref == "cred_renewed"
     finally:
