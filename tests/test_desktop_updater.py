@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 
 import pytest
 import yaml
@@ -140,23 +141,18 @@ def test_windows_package_handoff_uses_precompile_hashes_and_upload_ids(tmp_path)
         assert package['outputs'][name] == '${{ steps.' + origin + ' }}'
         assert data['on']['workflow_call']['outputs'][name]['value'] == '${{ jobs.package.outputs.' + name + ' }}'
     prepared = by_id['prepared_driver']
-    assert prepared['run'].index('verify-driver-prepared') < prepared['run'].index('"driver_sha256=$hash"')
     seal, stage = by_id['seal_bundle'], by_id['inner']
-    build = next(s for s in steps if '--no-bundle' in s.get('run', ''))
-    recheck = next(s for s in steps if 'windows_bundle_receipt.py check-inputs' in s.get('run', ''))
+    build = next(s for s in steps if s.get('name') == 'Compile Windows shell without NSIS')
+    recheck = next(s for s in steps if s.get('name') == 'Recheck generated Windows bundle inputs after compilation')
     inner, bundle = by_id['upload_inner'], by_id['upload_bundle']
     sequence = [prepared, seal, build, stage, inner, recheck, bundle]
     assert sorted(sequence, key=steps.index) == sequence
     assert all(s['if'] == "env.INNER_SIGNING == 'true'" for s in sequence[1:])
     for s in (seal, stage, recheck):
         assert s['env']['DRIVER_SHA256'] == '${{ steps.prepared_driver.outputs.driver_sha256 }}'
-    for s, command in [(seal, 'seal-inputs'), (recheck, 'check-inputs')]:
+    for s in (seal, recheck):
         assert s['env']['SOURCE_SHA'] == '${{ inputs.source_sha }}'
-        assert f'windows_bundle_receipt.py {command} --directory desktop' in s['run']
-        assert '--source-sha "$SOURCE_SHA" --target x86_64-pc-windows-msvc --driver-sha256 "$DRIVER_SHA256"' in s['run']
-    assert '--output desktop/bundle-receipt.json' in seal['run']
     assert recheck['env']['RECEIPT_SHA256'] == '${{ steps.seal_bundle.outputs.bundle_receipt_sha256 }}'
-    assert '--receipt desktop/bundle-receipt.json --receipt-sha256 "$RECEIPT_SHA256"' in recheck['run']
     assert inner['with']['path'].splitlines() == ['inner-input/avibe-desktop.exe', 'inner-input/cua-driver.exe']
     assert inner['with'].get('archive', 'true') == 'true'
     assert set(bundle['with']['path'].splitlines()) == {
@@ -171,7 +167,31 @@ def test_windows_package_handoff_uses_precompile_hashes_and_upload_ids(tmp_path)
         path.parent.mkdir(parents=True)
         path.write_bytes(path.name.encode())
     output = tmp_path / 'output'
-    env = {**os.environ, 'DRIVER_SHA256': desktop_release.digest(driver), 'GITHUB_OUTPUT': str(output)}
+    env = {'PATH': str(Path(sys.executable).parent) + os.pathsep + os.environ['PATH'], 'HOME': str(tmp_path),
+           'DRIVER_SHA256': desktop_release.digest(driver), 'SOURCE_SHA': 'a' * 40, 'GITHUB_OUTPUT': str(output)}
+    scripts = tmp_path / 'scripts'
+    scripts.mkdir()
+    shutil.copyfile(ROOT / 'scripts/windows_bundle_receipt.py', scripts / 'windows_bundle_receipt.py')
+    config = tmp_path / 'desktop/tauri.release.conf.json'
+    config.write_text('{}')
+    runtime = tmp_path / 'desktop/src-tauri/resources/runtime'
+    runtime.mkdir(parents=True)
+    archive = runtime / 'runtime.zip'
+    archive.write_bytes(b'opaque runtime bytes')
+    (runtime / 'runtime-manifest.json').write_text(json.dumps({'archive': archive.name, 'archive_sha256': desktop_release.digest(archive)}))
+    driver.with_suffix('.exe.provenance.json').write_text(json.dumps({
+        'target': 'x86_64-pc-windows-msvc', 'prepared_binary_sha256': env['DRIVER_SHA256'],
+    }))
+    subprocess.run(['bash', '-ec', seal['run']], cwd=tmp_path, env=env, check=True)
+    receipt = tmp_path / 'desktop/bundle-receipt.json'
+    env['RECEIPT_SHA256'] = desktop_release.digest(receipt)
+    assert output.read_text().splitlines() == ['bundle_receipt_sha256=' + env['RECEIPT_SHA256']]
+    output.unlink()
+    subprocess.run(['bash', '-ec', recheck['run']], cwd=tmp_path, env=env, check=True)
+    config.write_text('{"version":"substituted"}')
+    rejected = subprocess.run(['bash', '-ec', recheck['run']], cwd=tmp_path, env=env, capture_output=True)
+    assert rejected.returncode and b'bundle inputs do not match' in rejected.stderr
+
     subprocess.run(['bash', '-c', stage['run']], cwd=tmp_path, env=env, check=True)
     assert output.read_text().splitlines() == ['shell_sha256=' + desktop_release.digest(shell)]
     shutil.rmtree(tmp_path / 'inner-input')
@@ -179,6 +199,47 @@ def test_windows_package_handoff_uses_precompile_hashes_and_upload_ids(tmp_path)
     driver.write_bytes(b'changed during shell compilation')
     failed = subprocess.run(['bash', '-c', stage['run']], cwd=tmp_path, env=env, capture_output=True)
     assert failed.returncode != 0 and not output.exists()
+
+
+@pytest.mark.parametrize('valid', [True, False])
+def test_windows_prepare_exports_driver_hash_only_after_verification(tmp_path, valid):
+    pwsh = shutil.which('pwsh')
+    if not pwsh:
+        pytest.skip('PowerShell required for the driver preparation step')
+    target = 'x86_64-pc-windows-msvc'
+    driver = tmp_path / f'desktop/src-tauri/binaries/cua-driver-{target}.exe'
+    driver.parent.mkdir(parents=True)
+    driver.write_bytes(b'inert prepared driver')
+    driver.with_suffix('.exe.provenance.json').write_text('{}')
+    (tmp_path / 'avibe-windows-driver-package-evidence').mkdir()
+    snapshot = tmp_path / 'desktop/cua-driver/tools-windows-v0.31.0.json'
+    snapshot.parent.mkdir(parents=True)
+    snapshot.write_text('{}')
+    shutil.copyfile(snapshot, tmp_path / 'tools-windows-v0.31.0.captured.json')
+    output = tmp_path / 'outputs'
+    output.touch()
+    # Neither compile nor run the driver. The workflow must not publish its
+    # digest until the existing ordinary-user evidence verifier succeeds.
+    stubs = '''
+    function pwsh { $global:LASTEXITCODE = 0 }
+    function python {
+        $global:LASTEXITCODE = 0
+        if ($args -contains 'verify-driver-prepared') {
+            if ((Get-Item -LiteralPath $env:GITHUB_OUTPUT).Length -ne 0) { throw 'Hash published before verification' }
+            Set-Content -LiteralPath verified -Value 'called'
+            $global:LASTEXITCODE = [int]$env:VERIFY_EXIT
+        }
+    }
+    '''
+    step = next(s for s in workflow('desktop-package.yml')['package']['steps'] if s.get('id') == 'prepared_driver')
+    result = subprocess.run([pwsh, '-NoProfile', '-NonInteractive', '-Command', stubs + step['run'].replace('${{ matrix.target }}', target)],
+                            cwd=tmp_path, env={'PATH': os.environ['PATH'], 'HOME': str(tmp_path), 'RUNNER_TEMP': str(tmp_path),
+                                               'GITHUB_OUTPUT': str(output), 'VERIFY_EXIT': '0' if valid else '1',
+                                               'POWERSHELL_TELEMETRY_OPTOUT': '1', 'INNER_SIGNING': 'true'},
+                            capture_output=True, text=True, timeout=30)
+    assert (tmp_path / 'verified').is_file()
+    assert (result.returncode == 0) is valid, result.stderr
+    assert output.read_text().splitlines() == (['driver_sha256=' + desktop_release.digest(driver)] if valid else [])
 
 
 def test_signed_gate_refuses_missing_public_key_and_never_accepts_manual_signature(tmp_path, monkeypatch):

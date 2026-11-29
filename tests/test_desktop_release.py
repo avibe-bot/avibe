@@ -1349,7 +1349,9 @@ def test_workflow_signs_every_macos_layer_before_recording():
         for item in jobs["certum-windows-sign"]["steps"]
         if item.get("name") == "Verify publisher, code-signing EKU, timestamp, and tamper rejection"
     )
-    assert "Get-AuthenticodeSignature" in certum_verify["run"]  # legacy path remains inline
+    assert "2.5.29.37" in certum_verify["run"]
+    assert "1.3.6.1.5.5.7.3.3" in certum_verify["run"]
+    assert "Oid.Value -eq '1.3.6.1.5.5.7.3.3'" not in certum_verify["run"]
     verifier = (ROOT / "scripts/verify-certum.ps1").read_text()
     assert "2.5.29.37" in verifier and "1.3.6.1.5.5.7.3.3" in verifier
     # The desktop upload stays on the repository's one maintained, full-SHA upload-artifact pin.
