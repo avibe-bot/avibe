@@ -560,11 +560,12 @@
   grid-auto-columns: minmax(0, 1fr);
   column-gap: var(--ob-track-gap);
 }
-.onboarding-collaboration-hub {
+.onboarding-collaboration-card.onboarding-collaboration-hub {
+  flex-direction: column;
   padding: 20px 22px;
   gap: 14px;
   height: auto;
-  overflow: visible;
+  overflow: hidden;
 }
 .onboarding-collaboration-hub .onboarding-card-identity {
   min-height: 0;
@@ -618,7 +619,7 @@
   gap: 10px;
   min-width: 0;
 }
-.onboarding-collaboration-spoke {
+.onboarding-collaboration-card.onboarding-collaboration-spoke {
   flex-direction: row;
   align-items: center;
   justify-content: space-between;
@@ -627,6 +628,9 @@
   padding: 13px 16px;
   height: auto;
   overflow: hidden;
+}
+.onboarding-collaboration-card.onboarding-collaboration-spoke > .onboarding-status-glyph {
+  margin-left: 0;
 }
 .onboarding-spoke-main {
   display: flex;
@@ -2040,7 +2044,7 @@ details.onboarding-assistant-error > summary { margin-top: 0; }
     gap: 0;
     max-width: 100%;
   }
-  .onboarding-collaboration-hub {
+  .onboarding-collaboration-card.onboarding-collaboration-hub {
     padding: 14px 16px;
     gap: 10px;
   }
@@ -2063,7 +2067,7 @@ details.onboarding-assistant-error > summary { margin-top: 0; }
   .onboarding-collaboration-spokes {
     gap: 8px;
   }
-  .onboarding-collaboration-spoke {
+  .onboarding-collaboration-card.onboarding-collaboration-spoke {
     padding: 11px 14px;
   }
   .onboarding-collaboration-overflow {

@@ -175,17 +175,27 @@ function HubSpokeWires({ stage, handoff }: { stage: HTMLElement | null; handoff:
   const measure = useCallback(() => {
     const band = bandRef.current;
     if (!band || !stage) return;
-    const box = band.getBoundingClientRect();
+    const width = band.offsetWidth;
+    const height = band.offsetHeight;
     const hub = stage.querySelector<HTMLElement>('.onboarding-collaboration-hub');
     const spokes = Array.from(stage.querySelectorAll<HTMLElement>('.onboarding-collaboration-spoke'));
-    if (!hub || spokes.length === 0 || box.width === 0 || box.height === 0) return;
-    const midY = (el: HTMLElement) => {
-      const rect = el.getBoundingClientRect();
-      return round(rect.top + rect.height / 2 - box.top);
+    if (!hub || spokes.length === 0 || width === 0 || height === 0) return;
+    // Measure layout-space positions relative to `stage` so CSS entrance transforms
+    // on the hub/spoke cards never skew the SVG wire endpoints.
+    const topInStage = (el: HTMLElement) => {
+      let top = 0;
+      let node: HTMLElement | null = el;
+      while (node && node !== stage) {
+        top += node.offsetTop;
+        node = node.offsetParent as HTMLElement | null;
+      }
+      return top;
     };
+    const bandTop = topInStage(band);
+    const midY = (el: HTMLElement) => round(topInStage(el) + el.offsetHeight / 2 - bandTop);
     const next: WireGeometry = {
-      width: round(box.width),
-      height: round(box.height),
+      width: round(width),
+      height: round(height),
       hubY: midY(hub),
       spokeYs: spokes.map(midY),
     };
