@@ -7285,7 +7285,7 @@ class ModelHubService:
 
     def _unadded_subscription_models(self, config: ModelHubConfig) -> Iterable[tuple[BackendName, str]]:
         sources = {source.id: source for source in config.sources if source.kind == "subscription"}
-        for backend in ("codex", "claude"):
+        for backend in _NATIVE_VENDOR_BACKENDS.values():
             agent = config.agents[backend]
             if agent.mode != "hub":
                 continue
