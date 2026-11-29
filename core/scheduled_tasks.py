@@ -8427,11 +8427,7 @@ class ScheduledTaskService:
                 # recorded when the request row was created — the same rule
                 # a Run's callback follows. Re-deriving it inside the
                 # daemon would resume a remote caller's session as local.
-                from storage.resource_access_service import RESOURCE_USER_CONTEXT_METADATA_KEY
-
-                requester_context = vault_service.request_authorization_snapshot(current)
-                if requester_context:
-                    callback_metadata[RESOURCE_USER_CONTEXT_METADATA_KEY] = requester_context
+                vault_service.request_authority(current).write_metadata(callback_metadata)
                 # The claim recorded this Run id before enqueueing, so a pass that stopped
                 # between enqueue and the ``sent`` mark finds its Run instead of adding one.
                 enqueue_session_callback(
