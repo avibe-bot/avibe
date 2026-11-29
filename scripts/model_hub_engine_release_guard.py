@@ -41,7 +41,8 @@ from core.model_hub_engine_manifest import (  # noqa: E402,F401
     ReleaseSpec,
 )
 
-DEFAULT_MANIFEST = REPO_ROOT / "vibe" / "model_hub_runtime" / "cliproxyapi_manifest.json"
+BUNDLED_MANIFEST = Path("vibe/model_hub_runtime/cliproxyapi_manifest.json")
+DEFAULT_MANIFEST = REPO_ROOT / BUNDLED_MANIFEST
 #: A verified copy of one release's assets, kept as a workflow artifact and
 #: named by the digest of the manifest that pins it.
 BACKUP_ARTIFACT_PREFIX = "model-hub-engine-release-backup-"
@@ -326,22 +327,51 @@ def guard_release(
     return fetch_release_assets(manifest_path, output_dir), True
 
 
-def plan_guarded_releases(packaged_manifest: Path, listed_dir: Path | None, output_dir: Path) -> list[str]:
-    """Collect the manifest of every release the guard keeps available.
+def shipped_bundle_manifests(repo: Path) -> Iterator[bytes]:
+    """Read pinned data (never code) from channel-era stable and RC release tags."""
 
-    That is the engine Avibe packages, and every release the signed channel
-    index lists, withdrawn ones and rollback targets included. One release has
-    one manifest: the same tag with other bytes is an error, not a choice.
-    """
+    from core.model_hub_engine_channel import FIRST_CHANNEL_AVIBE_VERSION
+    from scripts.release_package_version import package_version_from_release_tag
+
+    def git(*args: str) -> bytes:
+        return subprocess.check_output(["git", "-C", str(repo), *args])
+
+    try:
+        tags = git("tag", "--list", "v*", "gh-v*").decode("utf-8", "surrogateescape").splitlines()
+        floor = ".".join(map(str, FIRST_CHANNEL_AVIBE_VERSION))
+        if f"v{floor}" not in tags or git("rev-parse", "--is-shallow-repository").strip() != b"false":
+            raise ReleaseGuardError("shipped bundle inventory requires a full checkout with release tags")
+        for tag in tags:
+            try:
+                version = package_version_from_release_tag(tag)
+            except ValueError:
+                continue
+            match = re.fullmatch(r"(\d+\.\d+\.\d+)(?:rc\d+)?(?:\.post\d+)?", version)
+            if match and tuple(map(int, match[1].split("."))) >= FIRST_CHANNEL_AVIBE_VERSION:
+                yield git("show", f"refs/tags/{tag}:{BUNDLED_MANIFEST.as_posix()}")
+    except subprocess.CalledProcessError as exc:
+        raise ReleaseGuardError(f"cannot read shipped bundle inventory: {exc}") from exc
+
+
+def plan_guarded_releases(packaged_manifest: Path, listed_dir: Path | None, output_dir: Path, *, repo: Path) -> list[str]:
+    """Union shipped bundles, the checkout's pin and live authenticated channel releases."""
 
     manifests: dict[str, bytes] = {}
-    sources = [packaged_manifest]
-    if listed_dir is not None:
-        sources += sorted(path for path in listed_dir.glob("*.json") if path.is_file() and not path.is_symlink())
-    for source in sources:
-        spec = load_release_spec(source)
+
+    def include(spec: ReleaseSpec) -> None:
         if manifests.setdefault(spec.asset_release_tag, spec.manifest_bytes) != spec.manifest_bytes:
             raise ReleaseGuardError(f"{spec.asset_release_tag} is pinned by two different manifests")
+
+    include(load_release_spec(packaged_manifest))
+    for raw in set(shipped_bundle_manifests(repo)):
+        try:
+            include(engine_manifest.parse_release_manifest(raw))
+        except engine_manifest.EngineManifestError as exc:
+            raise ReleaseGuardError(str(exc)) from exc
+    if listed_dir is not None:
+        for path in sorted(listed_dir.glob("*.json")):
+            if path.is_file() and not path.is_symlink():
+                include(load_release_spec(path))
     output_dir.mkdir(parents=True, exist_ok=True)
     for tag, manifest_bytes in manifests.items():
         (output_dir / f"{tag}.json").write_bytes(manifest_bytes)
@@ -436,7 +466,7 @@ def _build_parser() -> argparse.ArgumentParser:
     guard.add_argument("--output-dir", type=Path, required=True)
     guard.add_argument("--work-dir", type=Path, required=True)
     plan = subparsers.add_parser(
-        "plan", help="Collect the manifests of the packaged engine and of every channel-listed release.",
+        "plan", help="Collect manifests for shipped bundles and live channel releases.",
     )
     plan.add_argument("--listed-dir", type=Path)
     plan.add_argument("--output-dir", type=Path, required=True)
@@ -456,7 +486,7 @@ def main(argv: list[str] | None = None) -> int:
             print(manifest_go_version(args.manifest))
             return 0
         elif args.command == "plan":
-            tags = plan_guarded_releases(args.manifest, args.listed_dir, args.output_dir)
+            tags = plan_guarded_releases(args.manifest, args.listed_dir, args.output_dir, repo=REPO_ROOT)
             print(json.dumps({"ok": True, "releases": tags}))
             return 0
         elif args.command == "guard":

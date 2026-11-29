@@ -10,6 +10,7 @@ on:
       - "scripts/model_hub_engine_release_guard.py"
       - "scripts/model_hub_engine_channel.py"
       - "scripts/ci_avault_verifier.py"
+      - "scripts/release_package_version.py"
       - "scripts/release_asset_download.py"
       - "core/model_hub_engine_manifest.py"
       - "core/model_hub_engine_channel.py"
@@ -157,11 +158,9 @@ jobs:
           python3 scripts/model_hub_engine_release_guard.py fetch \
             --output-dir "$RUNNER_TEMP/model-hub-engine-published"
 
-  # Every release this guard keeps available: the engine Avibe packages, and
-  # every release the signed engine channel index lists, withdrawn ones and
-  # rollback targets included. The index is authenticated against the keys
-  # Avibe ships before a manifest is taken from it. While the channel is not
-  # commissioned, the list is the packaged engine alone.
+  # Guard master and shipped bundles even when the signed channel withdraws
+  # them. The authenticated index adds live releases and rollback targets, not
+  # former targets retained only to explain an earlier withdrawal.
   plan:
     name: List guarded releases
     if: >-
@@ -177,6 +176,8 @@ jobs:
       releases: ${{ steps.plan.outputs.releases }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0  # Include shipped stable and RC bundle pins.
 
       - name: Collect the manifests to guard
         id: plan
@@ -207,7 +208,7 @@ jobs:
           retention-days: 1
 
   # A failed channel read or verifier download remains a failed job. Recover
-  # the packaged release from a fresh checkout, never from partial plan output.
+  # bundled releases from a fresh checkout, never from partial plan output.
   packaged-plan:
     name: Plan bundled recovery after channel guard failure
     needs: [plan]
@@ -220,6 +221,8 @@ jobs:
       releases: ${{ steps.plan.outputs.releases }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0  # Same bundle inventory without channel input.
       - id: plan
         shell: bash
         run: |
