@@ -674,8 +674,7 @@ final class DirectPathAppTests: XCTestCase {
 
     /// The instance's side of the device channel for these checks: it
     /// confirms the stored link's manifest, hands queued claims to the held
-    /// poll and takes receipts. Read by the loopback-free fake off the main
-    /// actor, hence the lock.
+    /// poll and takes receipts.
     private final class ClaimingInstance: @unchecked Sendable {
         private let lock = NSLock()
         private var queue: [[String: Any]] = []
@@ -715,7 +714,9 @@ final class DirectPathAppTests: XCTestCase {
         store.records = [Self.linkRecord(bearer: "bearer-one-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", epoch: 3)]
         let instance = ClaimingInstance()
         let channel = FakeDeviceChannel()
-        channel.latency = .milliseconds(20)
+        // Unlike a real held poll an empty claim answers at once: the
+        // latency keeps the loop from spinning.
+        channel.latency = .milliseconds(100)
         channel.respond = { instance.answer($0) }
         let app = try await makeApp(
             directTransport: nil,
@@ -725,6 +726,8 @@ final class DirectPathAppTests: XCTestCase {
         )
         let runtime = try await select("instance-1", in: app)
         let page = try await showRuntimePage(app, runtime)
+        // The held poll ends with the row: no instance stays open.
+        addTeardownBlock { @MainActor in app.showInstancePicker() }
         return (app, instance, store, channel, page)
     }
 
