@@ -8,8 +8,6 @@ import json
 import re
 from urllib.parse import quote, urlsplit
 
-from vibe import remote_access
-
 _REF = re.compile(r"asr1_[A-Za-z0-9_-]{43}\Z", re.ASCII)
 
 
@@ -35,6 +33,8 @@ def pairing_epoch(config):
 
 def dispatch(credentials, reference):
     """Exactly one request, no redirects, no unbounded bodies/errors, no target in URL."""
+    from vibe import remote_access
+
     base, instance, secret = credentials
     if not _REF.fullmatch(reference) or instance in {'.', '..'}:
         return None

@@ -1,0 +1,404 @@
+"""Service-issued, read-only proof. The registry writer lock serializes the single slot.
+
+A sweep reserves its slot before network I/O. Contrary evidence removes that
+reservation too: a late success cannot resurrect an invalidated observation.
+"""
+from __future__ import annotations
+
+from concurrent.futures import Future
+from contextlib import closing, contextmanager
+from dataclasses import dataclass
+from functools import wraps
+import json
+import math
+import os
+import secrets
+import sqlite3
+import stat
+import sys
+import threading
+
+from config import paths
+from config.atomic_io import write_atomic
+from config.v2_config import V2Config, config_file_lock
+from core.mobile_health_contract import MobileError
+from storage.mobile_store import MobileStore, mobile_store_path
+from vibe.account_session_revoke import pairing_epoch
+from vibe.binding_admission import reset_in_progress
+from vibe.connection_settings import suspend_elapsed
+from vibe.device_metadata import binding_key
+from vibe.runtime import current_process_owns_service_instance, process_start_token, service_lock_held_by
+
+MAX_AGE = 180
+
+
+def _path():
+    return mobile_store_path().with_name('owner-read-proof.v1')
+
+
+def _slot():
+    path = _path()
+    if path.parent.is_symlink():
+        return {}
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
+        with os.fdopen(fd, 'rb') as f:
+            info = os.fstat(f.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 8192:
+                return {}
+            record = json.loads(f.read(8193))
+            return record if isinstance(record, dict) else {}
+    except (OSError, ValueError, RecursionError):
+        return {}
+
+
+@contextmanager
+def _registry(*, timeout=5, writer=True):
+    # Both registry checks are primary-key reads. Do not initialize/migrate the
+    # main database or load its ORM in a fresh CLI process just to check them.
+    uri = paths.get_sqlite_state_path().as_uri() + ('?mode=rw' if writer else '?mode=ro')
+    with closing(sqlite3.connect(uri, uri=True, isolation_level=None, timeout=timeout)) as conn:
+        conn.execute('BEGIN IMMEDIATE' if writer else 'BEGIN')
+        yield conn  # no registry writes; close releases the reservation
+
+
+def _optional(fn):
+    """Failure of an optimization must not skip the ordinary live operation."""
+    @wraps(fn)
+    def attempt(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except (OSError, ValueError, RecursionError, sqlite3.DatabaseError):
+            return None
+    return attempt
+
+
+@_optional
+def invalidate_device_locked(mid):
+    """At full disconnect/owner-check intent, even if the worker later expires."""
+    if _slot().get('device') == mid:
+        write_atomic(_path(), '{}')
+
+
+def observe(subject):
+    """Best-effort veto only; never delay a general permissions GET for a registry writer."""
+    hint = _slot()
+    if not hint or (subject and hint.get('subject') == subject):
+        return
+    with _registry(timeout=0):
+        record = _slot()
+        if record and (not subject or record.get('subject') != subject):
+            write_atomic(_path(), '{}')
+
+
+def _scope(cfg):
+    cloud = cfg.remote_access.vibe_cloud
+    if reset_in_progress() or cloud.instance_kind != 'personal' or cloud.runtime_credentials() is None:
+        return None
+    epoch = pairing_epoch(cfg)
+    # Permission/rejection writers share the config lock. Treat damaged or
+    # inaccessible evidence as unknown, not as proof of a healthy binding.
+    root = paths.get_state_dir()
+    try:
+        (root / 'pending-pairing.json').lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        return None
+    try:
+        fd = os.open(root / 'remote-binding-rejection.json', os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+                     | getattr(os, 'O_NONBLOCK', 0))
+    except FileNotFoundError:
+        # A dangling link is damaged evidence on platforms without O_NOFOLLOW.
+        if (root / 'remote-binding-rejection.json').is_symlink():
+            return None
+    else:
+        with os.fdopen(fd, 'rb') as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size > 8192:
+                return None
+            record = json.loads(stream.read(8193))
+        if (not isinstance(record, dict) or not _hex_key(record.get('epoch'), 64)
+                or type(record.get('since')) not in (int, float) or not 0 <= record['since'] < 2**63
+                or record['epoch'] == epoch):
+            return None
+    return [cloud.instance_id, epoch, binding_key(cloud.instance_id, cloud.session_secret)]
+
+
+def _pending(conn, mid):
+    execute = getattr(conn, 'exec_driver_sql', None) or conn.execute
+    return execute(
+        'SELECT 1 FROM device_health_links WHERE mobile_id=? AND cleanup_pending=1 '
+        'UNION ALL SELECT 1 FROM device_health_owner_checks WHERE mobile_id=? LIMIT 1', (mid, mid),
+    ).fetchone() is not None
+
+
+def _intent_generation(conn, mid):
+    execute = getattr(conn, 'exec_driver_sql', None) or conn.execute
+    row = execute('SELECT value_json FROM state_meta WHERE key=?', ('device.health.disconnect.' + mid,)).fetchone()
+    return json.loads(row[0]) if row else 'initial'
+
+
+def _generation(pid):
+    if type(pid) is not int or pid <= 0 or not (sys.platform.startswith('linux') or sys.platform in ('darwin', 'win32')):
+        return None
+    return process_start_token(pid) if service_lock_held_by(pid) else None
+
+
+def _hex_key(value, size):
+    return isinstance(value, str) and len(value) == size and all(c in '0123456789abcdef' for c in value)
+
+
+def _well_formed(record):
+    def text(value):
+        return isinstance(value, str) and bool(value) and value == value.strip()
+
+    hex_key = _hex_key
+
+    scope = record.get('scope')
+    started = record.get('verified')
+    return (set(record) == {'scope', 'device', 'subject', 'pid', 'generation', 'attempt', 'verified', 'grant', 'intent', 'association'}
+            and isinstance(scope, list) and len(scope) == 3 and text(scope[0])
+            and (record['association'] is None or hex_key(record['association'], 64))
+            and (record['intent'] == 'initial' or hex_key(record['intent'], 32)) and hex_key(record['grant'], 64)
+            and hex_key(scope[1], 64) and hex_key(scope[2], 64)
+            and text(record['device']) and text(record['subject']) and text(record['generation'])
+            and type(record['pid']) is int and 0 < record['pid'] <= 2**31 - 1
+            and hex_key(record['attempt'], 32)
+            and type(started) in (int, float) and 0 <= started < 2**63 and math.isfinite(started))
+
+
+def _age(record):
+    if not _well_formed(record):
+        return None
+    started = record['verified']
+    try:
+        if _generation(record.get('pid')) == record['generation']:
+            age = suspend_elapsed() - started
+            return age if 0 <= age < MAX_AGE else None
+    except (OSError, OverflowError, ValueError, AttributeError):
+        pass
+    return None
+
+
+@_optional
+def reserve(store, config, observed):
+    """Only a paired service sweep reserves; preserve a still-valid prior proof during I/O."""
+    pid = os.getpid()
+    generation = _generation(pid)
+    if not generation:
+        return None
+    with config_file_lock():
+        scope = _scope(V2Config.load())
+        if not scope or scope != _scope(config) or not observed:
+            return None
+        with _registry(timeout=0) as reg, store.transaction(timeout=0) as db:
+            dev = MobileStore.read_enrollment(db)
+            if (not dev or dev['id'] != observed['id'] or not dev['owner_subject'] or dev['instance_id'] != scope[0]
+                    or _retired(reg, scope[2]) or _pending(reg, dev['id'])):
+                return None
+            record = dict(scope=scope, device=dev['id'], subject=dev['owner_subject'], pid=pid, generation=generation,
+                          intent=_intent_generation(reg, dev['id']), grant=dev['grant'],
+                          association=_association(reg, dev['id']))
+            old = _slot()
+            # Only carry an already-admissible timestamp, never repair invalid
+            # evidence into a positive reservation while a live check is pending.
+            if (_age(old) is not None and all(old[k] == v for k, v in record.items())
+                    and MobileStore.read_owner_settled(db, dev['owner_subject'])):
+                record['verified'] = old['verified']
+            record['attempt'] = secrets.token_hex(16)
+            write_atomic(_path(), json.dumps(record))
+            return record, suspend_elapsed()
+
+
+def _private_admits(record, db):
+    dev = MobileStore.read_enrollment(db)
+    return (dev and dev['id'] == record.get('device') and dev['instance_id'] == record['scope'][0]
+            and dev['owner_subject'] and dev['owner_subject'] == record.get('subject')
+            and dev['grant'] == record['grant']
+            and MobileStore.read_owner_settled(db, dev['owner_subject']))
+
+
+@_optional
+def publish(store, reservation, identity):
+    if not reservation:
+        return
+    record, started = reservation
+    if identity['owner_subject'] != record['subject'] or identity['id'] != record['scope'][0]:
+        return
+    with config_file_lock():
+        if _scope(V2Config.load()) != record['scope']:
+            return
+        with _registry(timeout=0) as reg, store.transaction(timeout=0) as db:
+            if _slot() != record or not _registry_admits(record, reg) or not _private_admits(record, db):
+                return
+            verified = {**record, 'verified': started}
+            if _age(verified) is not None:
+                write_atomic(_path(), json.dumps(verified))
+
+
+class _Miss(Exception):
+    """Discard the staged result and let the caller run the original live path."""
+
+
+class ReadAdmission:
+    def __init__(self, record):
+        self.record = record
+
+    def check_external(self):
+        record = self.record
+        with config_file_lock():
+            if _scope(V2Config.load()) != record['scope'] or _slot() != record:
+                raise _Miss
+            with _registry(writer=False) as reg:
+                # _retired's SELECT, not BEGIN, pins the admission snapshot.
+                if not _registry_admits(record, reg) or _slot() != record or _age(record) is None:
+                    raise _Miss
+
+    def check_producer(self, db, device):
+        # Bind the actual producing row, not just a second active-device lookup.
+        if not device or device['id'] != self.record['device']:
+            raise _Miss
+        self.check_private(db)
+
+    def check_private(self, db):
+        if not _private_admits(self.record, db):
+            raise _Miss
+
+    def check_release(self, db):
+        self.check_private(db)
+        if _age(self.record) is None:
+            raise _Miss
+
+
+@_optional
+def local_result(operation):
+    record = _slot()
+    if _age(record) is None:
+        return None
+    proof = ReadAdmission(record)
+    try:
+        proof.check_external()
+        store = MobileStore(existing_only=True)  # No config/registry lock across any private work.
+        return operation(store, proof)
+    except Exception:
+        # The entire optional producer (private open, parsing, reduction and
+        # commit) is speculative. Only the live path may return a diagnostic.
+        # Do not log device-derived exceptions or intercept process cancellation.
+        return None
+
+
+def _retired(reg, binding):
+    execute = getattr(reg, 'exec_driver_sql', None) or reg.execute
+    return execute('SELECT 1 FROM state_meta WHERE key=?', ('remote_access.retired_registry.v1:' + binding,)).fetchone()
+
+
+def _association(reg, mid):
+    import hashlib
+    execute = getattr(reg, 'exec_driver_sql', None) or reg.execute
+    link = execute('SELECT binding,subject,device_id,linked_at FROM device_health_links WHERE mobile_id=?',
+                   (mid,)).fetchone()
+    return hashlib.sha256(json.dumps(list(link)).encode()).hexdigest() if link is not None else None
+
+
+def _registry_admits(record, reg):
+    mid = record['device']
+    return (not _retired(reg, record['scope'][2]) and not _pending(reg, mid)
+            and _intent_generation(reg, mid) == record['intent'] and _association(reg, mid) == record['association'])
+
+
+@dataclass(frozen=True)
+class OwnerProof:
+    instance_id: str
+    binding: str
+    pairing_epoch: str
+    owner_subject: str
+    age_seconds: float
+
+
+def _validated_locked(record, scope, registry, db):
+    if not _well_formed(record) or not scope or scope != record['scope'] or reset_in_progress():
+        return None
+    if not _registry_admits(record, registry) or not _private_admits(record, db):
+        return None
+    age = _age(record)
+    return None if age is None else OwnerProof(scope[0], scope[2], scope[1], record['subject'], age)
+
+
+@_optional
+def validate_schedule_proof_locked(config, registry_conn, *, health_conn=None) -> OwnerProof | None:
+    """Schedule only. Caller holds config → registry BEGIN IMMEDIATE → private writer.
+
+    Do not carry the result outside the releasing transaction. While the witness
+    is a Health enrollment, its private writer transaction must still be held.
+    No network, new transactions, migration or value-row access.
+    """
+    if health_conn is None or not health_conn.in_transaction:
+        return None
+    scope = _scope(V2Config.load())  # Caller may have loaded its config before acquiring the fence.
+    if not scope or scope != _scope(config):
+        return None
+    return _validated_locked(_slot(), scope, registry_conn, health_conn)
+
+
+_flight_lock = threading.Lock()
+_flight: Future | None = None
+
+
+def refresh_service_proof(store=None) -> bool:
+    """Controller only. An eligibility sweep and overlapping misses share its one GET."""
+    from core.handlers.mobile_health import current_identity
+
+    global _flight
+    scheduled = store is not None
+    if not scheduled and not current_process_owns_service_instance():
+        return False
+    with _flight_lock:
+        flight = _flight
+        if flight is None:
+            flight = _flight = Future()
+            leader = True
+        else:
+            leader = False
+    if not leader:
+        return flight.result()
+    try:
+        if not scheduled and local_result(_ready_hint):
+            ready = True  # Hint only. Admission must use validate_schedule_proof_locked.
+        elif not scheduled and not mobile_store_path().is_file():
+            ready = False
+        else:
+            store = store or MobileStore(existing_only=True)
+            if store.active_device():
+                current_identity(store, service_sweep=True)
+            ready = bool(local_result(_ready_hint)) if not scheduled else _age(_slot()) is not None
+        flight.set_result(ready)
+        return ready
+    except MobileError as exc:
+        if exc.code == 'instance_eligibility_unavailable':
+            flight.set_result(False)
+            return False
+        flight.set_exception(exc)
+        raise
+    except BaseException as exc:
+        flight.set_exception(exc)
+        raise
+    finally:
+        with _flight_lock:
+            _flight = None
+
+
+def _ready_hint(store, proof):
+    with store.transaction(read_only=True) as db:
+        proof.check_private(db)
+    return True  # Hint only; schedule release revalidates inside the caller’s write transaction.
+
+
+def prepare_schedule_proof() -> bool:
+    """Outside all locks, only after local schedule/caller/link preflight. Not authority."""
+    if local_result(_ready_hint):
+        return True
+    if current_process_owns_service_instance():
+        return refresh_service_proof()
+    from vibe.internal_client import prepare_schedule_proof_sync
+    return prepare_schedule_proof_sync()

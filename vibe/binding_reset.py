@@ -30,6 +30,11 @@ def _stamp(cloud):
 
 def _save(intent):
     write_atomic(gate.reset_intent_path(), json.dumps(intent, sort_keys=True))
+    if intent.get('phase') in ('cloud', 'retire'):
+        # The real marker is authoritative and already sealed. This optional
+        # early veto is not what authorizes, performs or retires the reset.
+        from vibe.permissions import _observe_health_owner
+        _observe_health_owner(None)
 
 
 _CLOUD_PHASES = ('cloud', 'repair', 'invalid_credential', 'ineligible')

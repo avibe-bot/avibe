@@ -144,12 +144,36 @@ def _owner_diagnostic(error):
     return details
 
 
+def _read_window(args, today):
+    names = metrics(args.metric.split(","))
+    start, end = _window(args, today=today)
+    max_age = _max_age(args.max_age)
+    if args.wait is not None and not args.refresh:
+        raise MobileError("invalid_period")
+    return names, start, end, max_age
+
+
 def execute(args) -> dict:
     # A remotely initiated Agent still runs this local binary. All instance
     # Agents may read; caller environment is audit identity, not an allowlist.
     caller = os.environ.get("AVIBE_AGENT_NAME") or os.environ.get("AVIBE_CALLER_BACKEND") or "local"
     session_id = os.environ.get("AVIBE_SESSION_ID")
     command = args.mobile_command
+    if args.mobile_group == 'health' and (command == 'status' or (command == 'read' and not args.refresh)):
+        from storage.mobile_read_proof import local_result
+
+        def snapshot(store, proof):
+            if command == 'status':
+                return {'read_allowed': True, **store.status(proof=proof)}
+            names = metrics(args.metric.split(','))
+            if args.wait is not None:
+                raise MobileError('invalid_period')
+            return store.read(names, None, None, caller=caller, session_id=session_id, max_age=_max_age(args.max_age),
+                              proof=proof, window=lambda today: _window(args, today=today))
+
+        result = local_result(snapshot)
+        if result is not None:
+            return {'kind': 'mobile_health', **result}
     if args.mobile_group == "health" and command == "status":
         try:
             live_owner()  # Unresolved diagnostics must not create or open the private store.
@@ -187,11 +211,7 @@ def execute(args) -> dict:
         if request is None:
             return {"kind": "mobile_health", **store.status()}
         return {"kind": "mobile_request", "request": request}
-    names = metrics(args.metric.split(","))
-    start, end = _window(args, today=store.calendar_today())
-    max_age = _max_age(args.max_age)
-    if args.wait is not None and not args.refresh:
-        raise MobileError("invalid_period")
+    names, start, end, max_age = _read_window(args, store.calendar_today())
     existing = store.read(names, start, end, caller=caller, session_id=session_id, max_age=max_age)
     if args.refresh:
         args.wait = 20 if args.wait is None else args.wait

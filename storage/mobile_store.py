@@ -211,6 +211,8 @@ class MobileStore:
                     "CREATE INDEX IF NOT EXISTS devices_owner_live ON devices(owner_subject,revoked_at)",
                     "CREATE INDEX IF NOT EXISTS devices_active ON devices(revoked_at,created_at DESC)",
                     "CREATE INDEX IF NOT EXISTS requests_owner_state ON requests(owner_subject,state)",
+                    "CREATE INDEX IF NOT EXISTS requests_pending_legacy_expiry ON requests(expires_at) "
+                    "WHERE owner_subject IS NULL AND state IN ('queued','claimed')",
                     "CREATE INDEX IF NOT EXISTS requests_device_owner ON requests(device_id,owner_subject)",
                     "CREATE INDEX IF NOT EXISTS requests_consent_owner ON requests(consent_device_id,owner_subject)",
                     "CREATE INDEX IF NOT EXISTS pairings_owner_expiry ON pairings(owner_subject,expires_at)",
@@ -220,8 +222,8 @@ class MobileStore:
                     conn.execute(statement)
 
     @contextmanager
-    def transaction(self, *, read_only: bool = False) -> Iterator[sqlite3.Connection]:
-        conn = sqlite3.connect(self.path.absolute().as_uri() + '?mode=rw', uri=True, timeout=5, isolation_level=None)
+    def transaction(self, *, read_only: bool = False, timeout: float = 5) -> Iterator[sqlite3.Connection]:
+        conn = sqlite3.connect(self.path.absolute().as_uri() + '?mode=rw', uri=True, timeout=timeout, isolation_level=None)
         conn.row_factory = sqlite3.Row
         try:
             conn.execute("PRAGMA foreign_keys=ON")
@@ -972,65 +974,131 @@ class MobileStore:
         if expired:
             publish_mobile_schedule_changed()
 
-    def status(self) -> dict:
+    @staticmethod
+    def read_enrollment(conn):
+        row = conn.execute('SELECT id,instance_id,owner_subject,last_seen,metrics FROM devices WHERE revoked_at IS NULL '
+                           'ORDER BY created_at DESC LIMIT 1').fetchone()
+        if row and row[3] > _after(_now(), days=-60):
+            return dict(id=row[0], instance_id=row[1], owner_subject=row[2], grant=_hash(row[4]))
+        return None
+
+    @staticmethod
+    def read_owner_settled(conn, subject):
+        now = _now()
+        return (conn.execute('SELECT 1 FROM history_owner WHERE id=1 AND owner_subject=?', (subject,)).fetchone()
+                and not conn.execute('SELECT 1 FROM devices WHERE owner_subject IS NULL AND revoked_at IS NULL '
+                                     'UNION ALL SELECT 1 FROM requests WHERE owner_subject IS NULL '
+                                     "AND state IN ('queued','claimed') AND expires_at>? "
+                                     'UNION ALL SELECT 1 FROM pairings WHERE owner_subject IS NULL AND expires_at>? '
+                                     'LIMIT 1', (now, now)).fetchone())
+
+    def status(self, *, proof=None) -> dict:
         self.cleanup()
-        with self.transaction() as conn:
-            device = self.active_device(conn)
-            if device is None:
-                return {"connected": False, "metrics": {}}
-            manifest = json.loads(device["manifest"]) if device["manifest"] else {}
-            cursor, _ = history.progress(conn, device["id"])
-            return {
-                **({"history": cursor} if cursor else {}),
-                "connected": True,
-                "confirmed_metrics": json.loads(device["metrics"]),
-                "device": {"id": device["id"], "name": device["name"], "app_version": device["app_version"],
-                           "last_contact_at": device["last_seen"]},
-                "metrics": {
-                    row["metric"]: {"synced_at": row["synced_at"],
-                                    "last_failure": json.loads(row["last_failure"]) if row["last_failure"] else None}
-                    for row in conn.execute("SELECT * FROM metric_sync WHERE device_id=?", (device["id"],))
-                },
-                "background_delivery": manifest.get("background_delivery", False),
-                "live": bool(device["polling_until"] and device["polling_until"] > _now()),
-            }
+        for _ in self._attempts(proof is not None, proof):
+            with (self.transaction(read_only=True) if proof else self.transaction()) as conn:
+                version = self._snapshot_version(conn) if proof else None
+                device = self.active_device(conn)
+                if proof:
+                    proof.check_producer(conn, device)
+                if device is None:
+                    return {"connected": False, "metrics": {}}
+                result = self._status_snapshot(conn, device)
+                if proof:
+                    conn.commit()
+                    if not self._release_snapshot(conn, version, proof):
+                        continue
+                return result
+        raise MobileError("health_read_changed", 409)
+
+    @staticmethod
+    def _status_snapshot(conn, device):
+        manifest = json.loads(device["manifest"]) if device["manifest"] else {}
+        cursor, _ = history.progress(conn, device["id"])
+        return {
+            **({"history": cursor} if cursor else {}),
+            "connected": True,
+            "confirmed_metrics": json.loads(device["metrics"]),
+            "device": {"id": device["id"], "name": device["name"], "app_version": device["app_version"],
+                       "last_contact_at": device["last_seen"]},
+            "metrics": {
+                row["metric"]: {"synced_at": row["synced_at"],
+                                "last_failure": json.loads(row["last_failure"]) if row["last_failure"] else None}
+                for row in conn.execute("SELECT * FROM metric_sync WHERE device_id=?", (device["id"],))
+            },
+            "background_delivery": manifest.get("background_delivery", False),
+            "live": bool(device["polling_until"] and device["polling_until"] > _now()),
+        }
+
+    @staticmethod
+    def _attempts(optimistic, proof):
+        for attempt in range(3 if optimistic else 1):
+            if attempt and proof:
+                # Original preflight ran before private open. Repeat it outside
+                # *all* private transactions, against that same proof attempt.
+                proof.check_external()
+            yield attempt
+
+    @staticmethod
+    def _snapshot_version(conn):
+        return conn.execute('PRAGMA data_version').fetchone()[0]
+
+    @classmethod
+    def _release_snapshot(cls, conn, version, proof):
+        # External admission pins its read snapshot with no private transaction.
+        if proof:
+            proof.check_external()
+        conn.execute('BEGIN IMMEDIATE')
+        unchanged = cls._snapshot_version(conn) == version
+        if proof:
+            proof.check_release(conn)  # Authority or age change is a miss, never a retry.
+        return unchanged
 
     def calendar_today(self) -> date:
         """Relative CLI windows use the phone's local daily calendar."""
-        from zoneinfo import ZoneInfo
         with self.transaction() as conn:
-            device = self.active_device(conn)
-            manifest = json.loads(device["manifest"]) if device and device["manifest"] else {}
-            zone = manifest.get("timezone")
-            if zone is None and device:
-                row = conn.execute(
-                    "SELECT item FROM health_days WHERE device_id=? ORDER BY received_at DESC LIMIT 1",
-                    (device["id"],),
-                ).fetchone()
-                zone = json.loads(row["item"])["timezone"] if row else None
+            return self._calendar_today(conn)
+
+    def _calendar_today(self, conn) -> date:
+        from zoneinfo import ZoneInfo
+        device = self.active_device(conn)
+        manifest = json.loads(device["manifest"]) if device and device["manifest"] else {}
+        zone = manifest.get("timezone")
+        if zone is None and device:
+            row = conn.execute(
+                "SELECT item FROM health_days WHERE device_id=? ORDER BY received_at DESC LIMIT 1",
+                (device["id"],),
+            ).fetchone()
+            zone = json.loads(row["item"])["timezone"] if row else None
         now = datetime.fromisoformat(_now())
         return now.astimezone(ZoneInfo(zone) if zone else None).date()
 
-    def read(self, names: list[str], start: str, end: str, *, caller: str, session_id=None,
-             max_age: float | None = None, by: str | None = None) -> dict:
+    def read(self, names: list[str], start: str | None, end: str | None, *, caller: str, session_id=None,
+             max_age: float | None = None, by: str | None = None, proof=None, window=None) -> dict:
         from core.mobile_health_contract import day
         metrics(names)
-        first, last = day(start), day(end)
-        selected = health_reads.grouping(by, (last - first).days + 1)
+        # A cached read stages its calendar here; a live read keeps the shipped
+        # short atomic path and long/grouped three-attempt retry unchanged.
+        optimistic = proof is not None
+        if not optimistic:
+            first, last = day(start), day(end)
+            selected = health_reads.grouping(by, (last - first).days + 1)
+            optimistic = selected != 'day' or (last - first).days >= 30
         self.cleanup()
-        # The shipped daily window is small: keep its original atomic read/audit,
-        # including when other clients are active. Only long or grouped reads
-        # need the optimistic snapshot to let a foreground writer commit.
-        optimistic = selected != "day" or (last - first).days >= 30
         # The caller's owner check covers this read, as for the short atomic path.
         # Pin its enrollment and owner across retries; recompute all read inputs
         # on each attempt, never carry forward a winner or cursor.
         enrollment = None
-        for _ in range(3 if optimistic else 1):
+        for _ in self._attempts(optimistic, proof):
             with self.transaction(read_only=optimistic) as conn:
                 # Both fences on the same connection: data_version is connection-local.
-                version = conn.execute("PRAGMA data_version").fetchone()[0] if optimistic else None
+                version = self._snapshot_version(conn) if optimistic else None
                 device = self.active_device(conn)
+                if proof:
+                    proof.check_producer(conn, device)
+                    if window is not None:
+                        start, end = window(self._calendar_today(conn))
+                    first, last = day(start), day(end)
+                    selected = health_reads.grouping(by, (last - first).days + 1)
                 if not device:
                     raise MobileError("not_connected", 409)
                 key = (device["id"], device["instance_id"], device["owner_subject"],
@@ -1047,14 +1115,12 @@ class MobileStore:
                 now = datetime.fromisoformat(_now())
                 result = {name: health_reads.read_metric(snapshot.pop(name), device, name, first, last, selected, cursor, max_age, now)
                           for name in names}
-                if optimistic:
-                    conn.execute("BEGIN IMMEDIATE")
-                    if conn.execute("PRAGMA data_version").fetchone()[0] != version:
-                        active = self.active_device(conn)
-                        if not active or active["id"] != device["id"]:
-                            raise MobileError("not_connected", 409)
-                        del result
-                        continue
+                if optimistic and not self._release_snapshot(conn, version, proof):
+                    active = self.active_device(conn)
+                    if not active or active["id"] != device["id"]:
+                        raise MobileError("not_connected", 409)
+                    del result
+                    continue
                 self._audit(conn, "health.read", caller=caller, session_id=session_id, names=names,
                             start=start, end=end, device_id=device["id"], grouping=selected)
                 return {**({"by": selected} if by is not None or selected != "day" else {}),
