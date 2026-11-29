@@ -376,10 +376,17 @@ final class VoiceCaptureInstanceClient: NSObject, WKNavigationDelegate {
         // instance refused the first before doing anything with it), and
         // into the store of the document that is current by then (one
         // whose process ended meanwhile is loaded again, with its own copy).
+        //
+        // From here the request's fate is known, refused, until it is made
+        // again: whatever keeps it from being made again leaves the
+        // instance's answer standing, and is never thrown as unreachable (a
+        // message POST would then count as one that may have arrived).
         guard Self.asksForTheSessionAgain(response), !closed else {
             return response
         }
-        try await ensureReady(for: label)
+        guard try await readyAgain(for: label) else {
+            return response
+        }
         guard !closed, let webView else {
             gaveUp(label, "closed")
             throw Failure.closed
@@ -391,19 +398,31 @@ final class VoiceCaptureInstanceClient: NSObject, WKNavigationDelegate {
         }
         switch copied {
         case .copied:
-            try await ensureReady(for: label)
+            guard try await readyAgain(for: label) else {
+                return response
+            }
             return try await fetch(label, method, path, bodyString, deadline)
         case .none:
             // The account has no session either: the instance's answer stands.
             return response
         case .noAnswer:
             // Whether the account has a newer session could not be read.
-            // The instance's answer stands here too: it refused this
-            // request before doing anything with it, and that must not
-            // read as a request whose fate is unknown (a message POST
-            // would then count as one that may have arrived).
             gaveUp(label, "session no_answer after 401")
             return response
+        }
+    }
+
+    /// Whether the document is ready for a request that is to be made
+    /// again. `false` when it could not be made ready (its process ended
+    /// and the load failed); a closed client still says so.
+    private func readyAgain(for label: String) async throws -> Bool {
+        do {
+            try await ensureReady(for: label)
+            return true
+        } catch Failure.closed {
+            throw Failure.closed
+        } catch {
+            return false
         }
     }
 
