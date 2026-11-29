@@ -26,5 +26,9 @@
   "6b": {
     "en": "Health data, synced to your own Avibe",
     "zh": "健康数据，同步到你自己的 Avibe"
+  },
+  "6b-alt": {
+    "en": "Ask how you slept this week",
+    "zh": "问问 Agent，这周睡得怎么样"
   }
 }

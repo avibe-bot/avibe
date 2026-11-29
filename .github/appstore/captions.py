@@ -48,6 +48,10 @@ def main(shots_dir, lang, out_dir):
             continue
         compose(path, caption, os.path.join(out_dir, f"{lang}-{number}.png"))
         print("composed", lang, number, name)
+        alt = CAPTIONS.get(f"{number}-alt", {}).get(lang)
+        if alt:
+            compose(path, alt, os.path.join(out_dir, f"{lang}-{number}-alt.png"))
+            print("composed", lang, number, "alt", name)
 
 if __name__ == "__main__":
     main(*sys.argv[1:4])

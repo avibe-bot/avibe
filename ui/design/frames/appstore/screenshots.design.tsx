@@ -78,10 +78,13 @@ const spokenFor = (lang: Lang) => L(lang,
 // Shot 6b (an alternative for the owner): the main Bot answers from synced Health data. Synthetic
 // numbers, a friendly tone, one gentle suggestion; no medical claims.
 const healthChatFor = (lang: Lang) => [
-  message('ses_main', 'h1', 'user', L(lang, '这周我睡得怎么样，走得够吗？', 'How did I sleep and move this week?'), 3),
+  message('ses_main', 'h1', 'user', L(lang, '这周我睡得怎么样，走得够吗？', 'How did I sleep and move this week?'), 6),
   message('ses_main', 'h2', 'agent', L(lang,
     '看了你同步过来的健康数据：\n\n- 昨晚睡了 **7 小时 12 分**，比这周平均多 25 分钟。\n- 这周日均 **8,460 步**，周三最多，走了 11,200 步。\n\n周末可以找一天出去多走走，把这周的步数再往上提一点。',
-    'Here’s what your synced Health data shows:\n\n- Last night you slept **7 h 12 min**, 25 minutes more than your average this week.\n- You averaged **8,460 steps** a day; Wednesday was your best at 11,200.\n\nMaybe plan a longer walk one day this weekend to round off the week?'), 2),
+    'Here’s what your synced Health data shows:\n\n- Last night you slept **7 h 12 min**, 25 minutes more than your average this week.\n- You averaged **8,460 steps** a day; Wednesday was your best at 11,200.\n\nMaybe plan a longer walk one day this weekend to round off the week?'), 5),
+  // The follow-up: the Agent sets a reminder (a Harness Task), something it really does.
+  message('ses_main', 'h3', 'user', L(lang, '好，周六上午帮我留一小时散步', 'OK, keep an hour free on Saturday morning for a walk'), 2),
+  message('ses_main', 'h4', 'agent', L(lang, '已经记下：周六 9:00–10:00 散步。前一晚我会提醒你。', 'Done: Saturday 9:00–10:00, walk. I’ll remind you the evening before.'), 1),
 ];
 const config = (lang: Lang) => ({ '/api/config': { ...settingsConfig, language: lang } });
 
