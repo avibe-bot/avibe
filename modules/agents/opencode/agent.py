@@ -1476,6 +1476,16 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             await asyncio.wait(cancelled, timeout=2.0)
 
     async def handle_message(self, request: AgentRequest) -> None:
+        # A native Task may create a Session outside the parent's caller binding.
+        # Decide before even locking the Session: a refused request must not
+        # interrupt/reuse an existing owner turn or acquire a native generation.
+        from core.caller_context import start_authority_for_context
+
+        actor = start_authority_for_context(request.context)
+        if not await asyncio.to_thread(actor.permits_opencode_start):
+            text = str(i18n_t("error.opencodeOwnerOnly", self.controller.config.language))
+            await emit_backend_failure(self.controller, request.context, self.name, text, display_text=text, request=request)
+            return
         lock = self._session_manager.get_session_lock(request.base_session_id)
         task: Optional[asyncio.Task] = None
 

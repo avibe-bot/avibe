@@ -25,12 +25,12 @@ STOP_LINE = (
 FAILED_LINE = "The previous Turn failed before handling the messages below."
 
 
-def _merge(manager, text, *, harness=True):
+def _merge(manager, text, *, harness=True, metadata=None):
     """One input accepted into the running Turn: a report from elsewhere, or the person's own."""
     manager._steer = AsyncMock(return_value=steer_result(SteerOutcome.ACCEPTED))
     source = {"source": "harness", "author": "harness", "message_type": "harness"} if harness else {}
     accepted = asyncio.run(manager.deliver(
-        DeliveryRequest(session_id="ses_fsm", priority="p1", content=text, **source), context=_context(),
+        DeliveryRequest(session_id="ses_fsm", priority="p1", content=text, metadata=metadata or {}, **source), context=_context(),
     ))
     assert accepted.state == "accepted"
     return str(accepted.delivery_id)
@@ -72,11 +72,12 @@ def _run_delivery(conn, run_id):
     return conn.execute(select(agent_runs.c.delivery_id).where(agent_runs.c.id == run_id)).scalar_one()
 
 
-def _start_next(conn):
-    """The queue's next Turn takes everything waiting, as a drain would."""
-    from core.session_turns import _segment_dispatch_text
+def _start_next(conn, *, fifo_segment=False):
+    """Claim the waiting inputs, optionally using the dispatcher's real FIFO segmentation."""
+    from core.session_turns import _collect_delivery_segment, _segment_dispatch_text
 
-    payloads = store.list_queued(conn, "ses_fsm")
+    payloads = (_collect_delivery_segment(store.claimable_fifo_prefix(conn, "ses_fsm"))
+                if fifo_segment else store.list_queued(conn, "ses_fsm"))
     queue = [store.get_delivery(conn, row["id"]) for row in payloads]
     turn_id = store.new_turn_id()
     store.claim_start_batch(
@@ -886,26 +887,33 @@ def test_a_retry_that_reuses_a_carried_input_releases_the_parked_ones(managers):
 
 
 
-def test_notices_split_by_authority_and_skip_internal_notices(managers):
-    """Two reports from one Session with different authority get separate notices,
-    each with its own Run's authority; an internal notice is named to nobody."""
+@pytest.mark.parametrize("run_snapshot", [{"sub": "different-user"}, {}])
+def test_notices_split_by_authority_and_skip_internal_notices(managers, run_snapshot):
+    """The linked Delivery, not a Run's conflicting projection, authorizes the notice."""
     from tests.test_session_delivery_fsm import _seed_session
 
     manager, _, engine, _, _ = managers
     _seed_session(engine, "ses_sender")
     turn_id, _ = asyncio.run(_activate(manager))
-    local, remote = _merge(manager, "local report"), _merge(manager, "remote report")
+    member = {"sub": "u1", "vibe_instance_role": "member"}
+    local = _merge(manager, "local report")
+    remote = _merge(manager, "remote report", metadata={"resource_user_context": member})
     internal = _merge(manager, "Not handled yet: ...")
     _run(engine, "run-local", local, callback_session_id="ses_sender")
     _run(engine, "run-remote", remote, callback_session_id="ses_sender",
-         metadata_json=json.dumps({"resource_user_context": {"user_key": "remote:u1"}}))
+         metadata_json=json.dumps({"resource_user_context": run_snapshot}))
     _run(engine, "run-internal", internal, source_kind="callback", source_actor="x:turn-carry-parked",
          metadata_json=json.dumps({"source_session_id": "ses_sender"}))
     _fail_through_manager(manager, turn_id, "auth")
-    with engine.begin() as conn:
-        successor = _start_next(conn)
-    _fail_through_manager(manager, successor, "auth")
+    # A real drain never starts these different actors in one native Turn.
+    for _ in range(3):
+        with engine.begin() as conn:
+            if not store.list_queued(conn, "ses_fsm"):
+                break
+            successor = _start_next(conn, fifo_segment=True)
+        _fail_through_manager(manager, successor, "auth")
     with engine.connect() as conn:
+        assert not store.list_queued(conn, "ses_fsm")
         notices = conn.execute(
             select(agent_runs.c.prompt, agent_runs.c.metadata_json)
             .where(agent_runs.c.session_id == "ses_sender", agent_runs.c.source_actor.like("%:turn-carry-%"))
@@ -914,12 +922,13 @@ def test_notices_split_by_authority_and_skip_internal_notices(managers):
     by_input = {
         prompt.rsplit(": ", 1)[-1]: json.loads(metadata).get("resource_user_context") for prompt, metadata in notices
     }
-    assert by_input == {local: None, remote: {"user_key": "remote:u1"}}
+    assert by_input == {local: None, remote: member}
     exhausted = [json.loads(m) for m in owner if json.loads(m).get("event") == "turn_carry_exhausted"]
     assert exhausted and internal not in exhausted[0]["input_ids"]
 
 
-def test_a_task_from_another_session_tells_its_creator(managers):
+@pytest.mark.parametrize("receipt_conflict", [False, True])
+def test_a_task_from_another_session_tells_its_creator(managers, receipt_conflict):
     from tests.test_session_delivery_fsm import _seed_session
 
     manager, _, engine, _, _ = managers
@@ -930,12 +939,26 @@ def test_a_task_from_another_session_tells_its_creator(managers):
     manager._steer = AsyncMock(return_value=steer_result(SteerOutcome.ACCEPTED))
     report = str(asyncio.run(manager.deliver(DeliveryRequest(
         session_id="ses_fsm", priority="p1", content="task output", source="harness", author="harness",
-        message_type="harness", metadata={"resource_user_context": {"user_key": "remote:creator"}},
+        message_type="harness", metadata={"resource_user_context": {"sub": "creator", "vibe_instance_role": "member"}},
     ), context=_context())).delivery_id)
     _run(engine, "run-task", report, run_type="scheduled", source_kind="scheduler", source_actor="task_1",
          metadata_json=json.dumps({"created_by": {"kind": "caller_context", "caller": {"session_id": "ses_creator"}}}))
+    if receipt_conflict:
+        from storage.models import message_deliveries
+        with engine.begin() as conn:
+            original = store.get_delivery(conn, report)
+            history = json.loads(original["delivery_history_json"])
+            history["events"][0]["authority_origin"] = "local"
+            conn.execute(message_deliveries.update().where(message_deliveries.c.id == report).values(
+                delivery_history_json=json.dumps(history)))
     _fail_through_manager(manager, turn_id, "auth")
     with engine.begin() as conn:
+        [carried] = store.list_queued(conn, "ses_fsm")
+        row = store.get_delivery(conn, carried["id"])
+        expected = {} if receipt_conflict else {"sub": "creator", "vibe_instance_role": "member"}
+        assert json.loads(row["delivery_history_json"])["events"][0]["authority_origin"] == (
+            "refused" if receipt_conflict else "represented")
+        assert store.execution_authority(conn, row).snapshot == expected
         successor = _start_next(conn)
     _fail_through_manager(manager, successor, "auth")
     assert _notices_to(engine, "ses_creator") == [
@@ -945,7 +968,7 @@ def test_a_task_from_another_session_tells_its_creator(managers):
         metadata = conn.execute(
             select(agent_runs.c.metadata_json).where(agent_runs.c.source_actor == "run-task:turn-carry-exhausted")
         ).scalar_one()
-    assert json.loads(metadata)["resource_user_context"] == {"user_key": "remote:creator"}
+    assert json.loads(metadata)["resource_user_context"] == expected
 
 
 

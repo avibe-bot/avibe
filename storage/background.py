@@ -57,6 +57,7 @@ from storage.models import (
     scopes,
 )
 from storage.pagination import PageRequest, PageResult, page_result_from_limit_plus_one
+from core.delivery_authority import DeliveryAuthority, REFUSED, stored_object
 from core.watch_protocol import NO_EVENT_EXIT_CODE
 from storage.sqlite_semantics import sqlite_cast_integer
 from storage.session_reclaim import (
@@ -3495,13 +3496,18 @@ def _capture_run_backend(conn: Any, values: dict[str, Any]) -> Optional[str]:
     return agent_name if agent_name in AGENT_BACKENDS else None
 
 
-def enqueue_run_in_connection(conn: Any, values: dict[str, Any]) -> None:
+def enqueue_run_in_connection(
+    conn: Any, values: dict[str, Any], *, admission: DeliveryAuthority = REFUSED,
+) -> None:
     """Write one ``agent_runs`` outbox row in a CALLER'S transaction.
 
     The event snapshot is deferred to the transaction, so subscribers are told about
     a run only once the row they would read is committed.
     """
 
+    # The admission belongs to the first insert. Neither a serialized field on
+    # the input nor a bookkeeping upsert may substitute a different actor.
+    values = {key: value for key, value in values.items() if key != "admission_authority_json"}
     existing = conn.execute(
         select(agent_runs.c.id, agent_runs.c.agent_backend)
         .where(agent_runs.c.id == values["id"])
@@ -3518,7 +3524,7 @@ def enqueue_run_in_connection(conn: Any, values: dict[str, Any]) -> None:
             update_values.pop("message", None)
         conn.execute(update(agent_runs).where(agent_runs.c.id == values["id"]).values(**update_values))
     else:
-        conn.execute(insert(agent_runs).values(**values))
+        conn.execute(insert(agent_runs).values(**values, admission_authority_json=admission.encode_run_pin(values["id"])))
     _defer_run_ids_updated_from_connection(conn, [values["id"]])
 
 
@@ -4219,6 +4225,21 @@ class SQLiteBackgroundTaskStore:
             ).first()
             if unsettled is not None:
                 return False
+            # Pin the definition this firing observed under the writer lock.
+            # A normalized cycle stamp or a hook payload is not an admission.
+            raw = conn.execute(select(run_definitions.c.metadata_json).where(
+                run_definitions.c.id == values["id"], run_definitions.c.definition_type == "watch",
+            )).scalar_one_or_none()
+            metadata = stored_object(raw)
+            admission = DeliveryAuthority.from_metadata(metadata)
+            if metadata is not None and WATCH_TARGET_METADATA_KEY in metadata:
+                from core.watches import JOB_WATCH_AUTHORIZATION_METADATA_KEY, JOB_WATCH_LOCAL_AUTHORIZATION
+
+                if watch_job_target(metadata) is None or (
+                    not admission.represented
+                    and metadata.get(JOB_WATCH_AUTHORIZATION_METADATA_KEY) != JOB_WATCH_LOCAL_AUTHORIZATION
+                ):
+                    admission = REFUSED
             if not upsert_definition_in_connection(
                 conn, values, expect=expect, definition_type="watch", extra_predicates=extra_predicates,
             ):
@@ -4226,7 +4247,7 @@ class SQLiteBackgroundTaskStore:
             _pin_run_to_definition_agent(
                 conn, run_values, agent_name=values.get("agent_name")
             )
-            enqueue_run_in_connection(conn, run_values)
+            enqueue_run_in_connection(conn, run_values, admission=admission)
         return True
 
     def upsert_scheduled_task_with_queued_run(
@@ -4522,7 +4543,16 @@ class SQLiteBackgroundTaskStore:
             if callback_run_id is None and parent_refuses_new_child:
                 return None
             if callback_run_id is None:
-                enqueue_run_in_connection(conn, values)
+                from storage.message_deliveries import run_authority
+
+                admitted = run_authority(conn, parent_run_id, expected_turn_id=terminal_turn_id or None)
+                callback_metadata = stored_object(values["metadata_json"])
+                if callback_metadata is None:
+                    admitted = REFUSED
+                    callback_metadata = {}
+                admitted.write_metadata(callback_metadata)
+                values["metadata_json"] = _json_dumps(callback_metadata)
+                enqueue_run_in_connection(conn, values, admission=admitted)
                 callback_run_id = str(values["id"])
             parent_update = conn.execute(
                 update(agent_runs)
@@ -4652,6 +4682,7 @@ class SQLiteBackgroundTaskStore:
                 current_name = str(definition["agent_name"] or "").strip() or None
                 identity = _resolve_agent_identity_by_name(conn, current_name)
                 message = definition["message"] or definition["prompt"]
+                admission = DeliveryAuthority.from_metadata(stored_object(definition["metadata_json"]))
                 metadata = _json_loads(definition["metadata_json"], {})
                 if not isinstance(metadata, dict):
                     metadata = {}
@@ -4834,7 +4865,7 @@ class SQLiteBackgroundTaskStore:
                         if notice_metadata.get(OWED_FAILURE_NOTICE_KEY):
                             notice_metadata[OWED_FAILURE_NOTICE_KEY]["schedule_missed"] = True
                             values["metadata_json"] = _json_dumps(notice_metadata)
-            enqueue_run_in_connection(conn, values)
+            enqueue_run_in_connection(conn, values, admission=admission if definition is not None else REFUSED)
         return {
             "agent_name": values["agent_name"],
             "agent_id": values["agent_id"],
@@ -5489,6 +5520,13 @@ class SQLiteBackgroundTaskStore:
             return conn.execute(
                 select(message_deliveries.c.state).where(message_deliveries.c.id == delivery_id)
             ).scalar_one_or_none() == "accepted"
+
+    def get_run_authority(self, run_id: str) -> DeliveryAuthority:
+        """Private dispatch read, independent of the Run's public projection."""
+        from storage.message_deliveries import run_authority
+
+        with self.engine.begin() as conn:
+            return run_authority(conn, run_id)
 
     def get_run(self, run_id: str) -> Optional[dict[str, Any]]:
         from core.notification_categories import category_expression

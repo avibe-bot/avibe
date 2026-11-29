@@ -12,8 +12,8 @@ from core.message_output import DEFAULT_RESULT_MAX_CHARS
 from core.runtime_work import RuntimeWorkItem, RuntimeWorkLane
 from storage.agent_session_rows import reserve_write_lock
 from storage.background import enqueue_run_in_connection, run_update_event_transaction
+from storage.message_deliveries import run_authority
 from storage.models import agent_sessions, session_delegations
-from storage.resource_access_service import RESOURCE_USER_CONTEXT_METADATA_KEY
 from storage.session_delegations import IDLE_NOTICE_ACTOR_PREFIX, candidate_query, dispatched_turn_reply, eligible_pair
 
 if TYPE_CHECKING:
@@ -103,9 +103,8 @@ class DelegationSafetyNet:
                 "source_session_title": title or recipient,
                 "delivery_intent": delivery_intent_for_trigger("callback"),
             }
-            authority = pair["metadata"].get(RESOURCE_USER_CONTEXT_METADATA_KEY)
-            if isinstance(authority, dict):
-                metadata[RESOURCE_USER_CONTEXT_METADATA_KEY] = authority
+            authority = run_authority(conn, pair["run_id"], expected_session_id=recipient, require_delivery=True)
+            authority.write_metadata(metadata)
             now = datetime.now(timezone.utc).isoformat()
             notice_id = uuid4().hex[:12]
             enqueue_run_in_connection(conn, {
@@ -117,7 +116,7 @@ class DelegationSafetyNet:
                 "model": target.model, "reasoning_effort": target.reasoning_effort,
                 "prompt": notice_message(recipient, dispatched_turn_reply(conn, str(pair["run_id"]))),
                 "metadata_json": json.dumps(metadata), "created_at": now, "updated_at": now,
-            })
+            }, admission=authority)
             # Once and outbox commit together. The queued notice now wakes A;
             # it is not an unanswered delegation from B to A.
             conn.execute(update(session_delegations).where(

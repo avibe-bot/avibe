@@ -1302,16 +1302,16 @@ def _require_request_session_authority(conn: Connection, session_id: Any, contex
         raise VaultSecretAccessError("Vault request session access is not permitted.") from exc
 
 
+def request_authority(row: dict[str, Any]):
+    """Only SQL NULL is an absent requester; serialized null is damaged evidence."""
+    from core.delivery_authority import LOCAL, DeliveryAuthority, stored_object
+
+    raw = row.get("requester")
+    return LOCAL if raw is None else DeliveryAuthority.from_metadata(stored_object(raw))
+
+
 def request_authorization_snapshot(row: dict[str, Any]) -> dict[str, Any] | None:
-    """The trusted authority stored with a request, for its deferred consumers."""
-
-    from storage.resource_access_service import RESOURCE_USER_CONTEXT_METADATA_KEY
-
-    requester, _ = _request_json_payloads(row)
-    if not isinstance(requester, dict):
-        return None
-    snapshot = requester.get(RESOURCE_USER_CONTEXT_METADATA_KEY)
-    return dict(snapshot) if isinstance(snapshot, dict) else None
+    return request_authority(row).snapshot
 
 
 def _public_requester_payload(requester: Any) -> Any:
@@ -2966,7 +2966,7 @@ def _require_current_protected_bitcoin_identity(
     requester = _loads(request_row.get("requester"))
     original_context = resource_access_service.resource_user_context_from_metadata(requester)
     if original_context is None:
-        if resource_access_service.metadata_has_remote_resource_context(requester):
+        if request_authority(request_row).represented:
             raise VaultSecretAccessError("original Vault requester authority is no longer available")
         original_context = default_authorization_context()
     _require_secret_resource_access(conn, current, original_context)

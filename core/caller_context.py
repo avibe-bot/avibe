@@ -548,6 +548,15 @@ def caller_context_from_platform_payload(
         is_remote = True
         resource_user_context = harness_resource_context
 
+    # Durable dispatch already resolved this from host-owned records. Metadata
+    # overlays can change routing/display but cannot replace the admitted actor.
+    from core.delivery_authority import DeliveryAuthority
+
+    admitted = getattr(message, "delivery_authority", None)
+    if isinstance(admitted, DeliveryAuthority):
+        is_remote = admitted.represented
+        resource_user_context = admitted.snapshot
+
     return CallerContext(
         session_id=session_id,
         run_id=run_id or None,
@@ -564,6 +573,29 @@ def caller_context_from_platform_payload(
         is_remote=is_remote,
         resource_user_context=resource_user_context,
     )
+
+
+def start_authority_for_context(message: object):
+    """Prefer the typed admission. Only unlinked callers use released provenance."""
+    from core.delivery_authority import DeliveryAuthority, LOCAL, REFUSED, RESOURCE_KEY
+
+    admitted = getattr(message, "delivery_authority", None)
+    if isinstance(admitted, DeliveryAuthority):
+        return admitted
+    payload = getattr(message, "platform_specific", None)
+    if not isinstance(payload, Mapping):
+        payload = {}
+    if admitted is not None or "delivery_start_attempt_id" in payload:
+        return REFUSED
+    caller = caller_context_from_platform_payload(payload, message=message)
+    if caller and caller.is_remote:
+        return DeliveryAuthority.from_claims(caller.resource_user_context)
+    metadata = payload.get("message_metadata", {})
+    if (not isinstance(metadata, Mapping) or RESOURCE_KEY in metadata or
+            str(getattr(message, "user_id", "") or "").startswith("remote:") and
+            (getattr(message, "platform", None) or payload.get("platform")) == "avibe"):
+        return REFUSED
+    return LOCAL
 
 
 def caller_env_for_platform_payload(
@@ -586,6 +618,12 @@ def caller_env_for_platform_payload(
         fallback_platform=fallback_platform,
     )
     if context is None:
+        # A missing route disables callbacks; it cannot erase the admitted actor.
+        from core.delivery_authority import DeliveryAuthority
+
+        actor = getattr(message, "delivery_authority", None)
+        if isinstance(actor, DeliveryAuthority) and actor.represented:
+            return {AVIBE_CALLER_REMOTE_ENV: "1", AVIBE_CALLER_RESOURCE_CONTEXT_ENV: "{}"}
         return {}
     if session_stable_only:
         context = context.session_stable()

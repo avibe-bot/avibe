@@ -724,6 +724,13 @@ def test_fifo_segment_starts_one_turn_and_materializes_one_merged_message(manage
     assert stored["delivered_at"] == accepted[0]["materialized_at"]
 
 
+def _fifo_actor(author_id):
+    # Match the principal a real Workbench admission records alongside the display author.
+    from tests.test_internal_server import _authorized_remote_message_metadata
+
+    return _authorized_remote_message_metadata(subject=author_id.removeprefix("remote:"), role="owner", issued_at=1_790_000_000)
+
+
 def test_fifo_segment_never_mixes_dictated_and_typed_inputs(managers) -> None:
     """A batch is dictated or typed, never both: each Turn's input says how its words were entered, and a
     merged Message keeps the voice mark only for words that were spoken."""
@@ -737,7 +744,7 @@ def test_fifo_segment_never_mixes_dictated_and_typed_inputs(managers) -> None:
             manager.deliver(
                 DeliveryRequest(
                     session_id="ses_fsm", priority="p3", content=text, author_id="remote:alice",
-                    message_kind="original", metadata=metadata,
+                    message_kind="original", metadata={**_fifo_actor("remote:alice"), **(metadata or {})},
                 ),
                 context=_context(),
             )
@@ -813,6 +820,7 @@ def test_fifo_segment_merges_only_one_authenticated_author(managers) -> None:
                     priority="p3",
                     content=text,
                     author_id=user_id,
+                    metadata=_fifo_actor(user_id),
                     message_kind="original",
                 ),
                 context=_context(),
@@ -850,6 +858,7 @@ def test_fifo_segment_does_not_merge_different_message_authors(managers) -> None
                     content=text,
                     author_id=author_id,
                     author_name=author_name,
+                    metadata=_fifo_actor(author_id),
                 ),
                 context=_context(),
             )
@@ -895,7 +904,7 @@ def test_core_message_kind_separates_original_and_quick_reply_segments() -> None
 def test_scheduled_segment_key_keeps_source_sessions_separate() -> None:
     def row(source_session_id: str) -> dict:
         return {
-            "source": "harness",
+            "source": "harness", "author": "harness", "type": "harness",
             "metadata": {
                 SCHEDULED_PROVENANCE_KEY: {
                     "platform_specific": {

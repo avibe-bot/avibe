@@ -269,9 +269,13 @@ def reserve_retry(
         if vibey_resume:
             # Vibey resumes its committed transcript. Keep the Delivery as the
             # durable ownership record, but do not create a visible user input.
-            metadata = json.loads(str(envelope.snapshot().get("metadata_json") or "{}"))
-            if not isinstance(metadata, dict):
-                metadata = {}
+            from core.delivery_authority import authority_metadata, record_authority
+
+            click = envelope.snapshot()
+            metadata = authority_metadata(click.get("metadata_json"))
+            # Changing the transcript author to Harness cannot resolve a conflict
+            # that the immutable clicker's author and claims had at admission.
+            record_authority(click).write_metadata(metadata)
             metadata.update(
                 {
                     deliveries.VIBEY_RESUME_METADATA_KEY: True,

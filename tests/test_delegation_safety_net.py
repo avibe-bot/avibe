@@ -458,14 +458,27 @@ def test_earlier_runs_callback_defers_the_latest_no_callback_message(harness):
 
 
 def test_success_without_opt_in_callback_gets_safety_net_and_preserves_authority(harness):
-    from storage.resource_access_service import RESOURCE_USER_CONTEXT_METADATA_KEY
+    from core.delivery_authority import DeliveryAuthority
+    from storage.resource_access_service import RESOURCE_USER_CONTEXT_METADATA_KEY as key
+
     h = harness
-    authority = {"user_id": "example", "role": "member"}
-    run = _send(h, callback_session_id="sesA", metadata={"callback_mode": "failure", RESOURCE_USER_CONTEXT_METADATA_KEY: authority})
-    _accept(h, run)
+    authority = {"sub": "example", "vibe_instance_role": "member"}
+    run = _send(h, callback_session_id="sesA", metadata={"callback_mode": "failure", key: authority})
+    _accept(h, run, provenance={run.id: {"platform_specific": {
+        "task_trigger_kind": "agent_run", "task_execution_id": run.id,
+        "source_kind": run.source_kind, "source_actor": run.source_actor,
+        "message_metadata": {key: authority},
+    }}})
+    # Bookkeeping after acceptance cannot replace the linked input's actor.
+    with h.engine.begin() as conn:
+        conn.execute(update(agent_runs).where(agent_runs.c.id == run.id).values(metadata_json=json.dumps({
+            "callback_mode": "failure", key: {"sub": "other", "vibe_instance_role": "owner"},
+        })))
     assert h.service._enqueue_callback_run(h.requests.get_run(run.id)) is None
     assert h.lane._notify(_pair(h))
-    assert json.loads(_notices(h)[0]["metadata_json"])[RESOURCE_USER_CONTEXT_METADATA_KEY] == authority
+    [notice] = _notices(h)
+    assert json.loads(notice["metadata_json"])[key] == authority
+    assert DeliveryAuthority.decode_run_pin(notice["admission_authority_json"], notice["id"]).snapshot == authority
 
 
 def test_failed_callback_is_not_a_return_and_unavailable_pairs_retire(harness):

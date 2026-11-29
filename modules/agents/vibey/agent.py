@@ -37,7 +37,6 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any, AsyncIterator, Callable, Mapping, Optional, Sequence
 
 import httpx
@@ -1772,12 +1771,13 @@ class VibeyAgent(BaseAgent):
         A remote Turn without a usable snapshot, or a job whose Turn cannot be found, is
         handed over as unverifiable: owned, but never followed up.
         """
-        from core.caller_context import caller_context_from_platform_payload
         from storage.resource_access_service import (
             RESOURCE_USER_CONTEXT_METADATA_KEY,
             ResourceAccessError,
             resource_user_context_from_metadata,
         )
+
+        from core.delivery_authority import REFUSED, stored_object
 
         call = call_instance(meta)
         if call is None:
@@ -1791,26 +1791,22 @@ class VibeyAgent(BaseAgent):
                     messages.c.context_seq == call.response_seq,
                 )
             ).first()
-            origin = self._turn_initial_input(
-                conn, session_id, call.response_seq, turn_id=_json_object(owner.metadata_json).get("turn_id")
-            ) if owner else None
-        if owner is None or origin is None:
+            provenance = stored_object(owner.metadata_json) if owner else None
+            admitted = REFUSED
+            if provenance is not None:
+                if "turn_id" not in provenance:
+                    admitted = self._job_input_authority(conn, session_id, call.response_seq)
+                elif isinstance(provenance["turn_id"], str) and provenance["turn_id"].strip():
+                    admitted = self._job_input_authority(conn, session_id, call.response_seq, turn_id=provenance["turn_id"])
+        if owner is None or admitted is None:
             return {"unverifiable_remote": True}
         route: dict[str, Any] = {"agent_name": owner.author_name} if owner.author_name else {}
-        metadata = _json_object(origin["metadata_json"])
-        caller = caller_context_from_platform_payload(
-            {"agent_session_id": session_id, "platform": origin["platform"], "message_metadata": metadata},
-            message=SimpleNamespace(
-                platform=origin["platform"], user_id=origin["author_id"] or "", channel_id=None,
-                message_id=None, thread_id=None,
-            ),
-        )
-        if caller is None or not caller.is_remote:
+        if not admitted.represented:
             return route
         try:
             context = (
-                resource_user_context_from_metadata({RESOURCE_USER_CONTEXT_METADATA_KEY: caller.resource_user_context})
-                if caller.resource_user_context
+                resource_user_context_from_metadata({RESOURCE_USER_CONTEXT_METADATA_KEY: admitted.snapshot})
+                if admitted.snapshot
                 else None
             )
         except ResourceAccessError:
@@ -1820,20 +1816,15 @@ class VibeyAgent(BaseAgent):
         return {**route, "user_context": context}
 
     @staticmethod
-    def _turn_initial_input(
+    def _job_input_authority(
         conn: Any, session_id: str, before_seq: int, *, turn_id: Optional[str] = None
-    ) -> Optional[dict]:
-        """The response's durable Turn input; legacy responses use context order."""
+    ):
+        """The response's durable initial batch; only unlinked legacy responses use context order."""
+        from core.delivery_authority import record_authority
+
         if turn_id is not None:
-            row = conn.execute(
-                select(messages.c.platform, messages.c.author_id, messages.c.metadata_json)
-                .select_from(
-                    session_turns.join(message_deliveries, message_deliveries.c.id == session_turns.c.initial_delivery_id)
-                    .join(messages, messages.c.id == message_deliveries.c.message_id)
-                )
-                .where(session_turns.c.id == turn_id, session_turns.c.session_id == session_id)
-            ).mappings().first()
-            return dict(row) if row is not None else None
+            turn = delivery_store.get_turn(conn, turn_id)
+            return delivery_store.turn_authority(conn, turn) if turn and turn["session_id"] == session_id else None
         latest = conn.execute(
             select(messages.c.id)
             .where(
@@ -1854,19 +1845,10 @@ class VibeyAgent(BaseAgent):
             .where(message_deliveries.c.message_id == latest, message_deliveries.c.turn_id.is_not(None))
             .limit(1)
         ).scalar()
-        initial_id = latest
         if turn_id is not None:
-            initial_id = conn.execute(
-                select(message_deliveries.c.message_id)
-                .select_from(
-                    session_turns.join(message_deliveries, message_deliveries.c.id == session_turns.c.initial_delivery_id)
-                )
-                .where(session_turns.c.id == turn_id)
-            ).scalar() or latest
-        row = conn.execute(
-            select(messages.c.platform, messages.c.author_id, messages.c.metadata_json).where(messages.c.id == initial_id)
-        ).mappings().first()
-        return dict(row) if row is not None else None
+            return VibeyAgent._job_input_authority(conn, session_id, before_seq, turn_id=turn_id)
+        row = conn.execute(select(messages).where(messages.c.id == latest, messages.c.session_id == session_id)).mappings().first()
+        return record_authority(row) if row is not None else None
 
     def _unconsumed_inputs(self, session_id: str) -> list[tuple[str, str, list[FileAttachment], dict[str, Any]]]:
         """Inputs accepted into a ``vibey`` Turn but never consumed, in acceptance order.

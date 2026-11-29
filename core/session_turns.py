@@ -2255,14 +2255,15 @@ class SessionTurnManager:
     ) -> str | None:
         """Recheck deferred remote chat authority immediately before execution."""
 
-        if not delivery_store.delivery_has_remote_resource_context(delivery):
+        admitted = delivery_store.execution_authority(conn, delivery)
+        if not admitted.represented:
             return None
 
         from core.services import sessions as workbench_sessions_service
         from core.vibe_agents import ensure_session_agent_access
         from storage import project_access_service, resource_access_service
 
-        metadata = delivery_store.delivery_payload(delivery).get("metadata")
+        metadata = {resource_access_service.RESOURCE_USER_CONTEXT_METADATA_KEY: admitted.snapshot}
         try:
             context = resource_access_service.resource_user_context_from_metadata(metadata)
         except resource_access_service.ResourceAccessError as error:
@@ -2590,6 +2591,7 @@ class SessionTurnManager:
 
         with self._sqlite_engine().connect() as conn:
             payload = delivery_store.execution_delivery_payload(conn, delivery)
+            context.delivery_authority = delivery_store.execution_authority(conn, delivery)
         context.platform = str(payload.get("platform") or context.platform or "avibe")
         native_message_id = str(payload.get("native_message_id") or "").strip()
         context.message_id = (
@@ -2724,6 +2726,8 @@ class SessionTurnManager:
         harness_sources = _batch_harness_sources(first, payloads)
         harness_hints = []
         with self._sqlite_engine().connect() as conn:
+            if any(delivery_store.execution_authority(conn, row) != context.delivery_authority for row in deliveries[1:]):
+                raise ValueError("incompatible initial Delivery authorities")
             specs = resolve_attachment_specs(
                 conn,
                 session_id=str(deliveries[0]["session_id"]),
@@ -5203,7 +5207,7 @@ class SessionTurnManager:
         never a cause of another notice, nor new work that releases parked inputs.
         """
         from storage.background import definition_owner_session_id
-        from storage.resource_access_service import RESOURCE_USER_CONTEXT_METADATA_KEY
+        from core.delivery_authority import DeliveryAuthority, stored_object
 
         runs_by_kind = {
             "parked": dict(settled.get("parked_runs") or {}),
@@ -5239,19 +5243,15 @@ class SessionTurnManager:
             )
         # One notice per kind, sender and authority: a notice never carries more
         # authority, or names more inputs, than each Run it answers (#4010 review).
-        owed: dict[tuple[str, str, str], dict[str, Any]] = {}
+        owed: dict[tuple[str, str, DeliveryAuthority], dict[str, Any]] = {}
         for kind, runs in runs_by_kind.items():
             for run_id, carried in runs.items():
                 input_id = carried["input"]
                 run = rows.get(run_id)
                 if run is None or delivery_store.is_carry_notice_run(run["source_actor"]):
                     continue
-                try:
-                    run_metadata = json.loads(run["metadata_json"] or "{}")
-                except (TypeError, ValueError):
-                    run_metadata = {}
-                if not isinstance(run_metadata, dict):
-                    run_metadata = {}
+                decoded = stored_object(run["metadata_json"])
+                run_metadata = decoded if decoded is not None else {}
                 # Who waits on it: the failure-callback target, else the Session that
                 # sent it: an Agent Run's actor, a callback's source Session, or the
                 # Session that created the Task or Watch.
@@ -5264,11 +5264,10 @@ class SessionTurnManager:
                 ).strip()
                 if not sender or sender == session_id:
                     continue
-                # The authority the input was admitted with (a scheduled Task's Run
-                # does not keep it), else its Run's own (#4010 review).
-                authority = carried.get("authority") or run_metadata.get(RESOURCE_USER_CONTEXT_METADATA_KEY)
-                authority = authority if isinstance(authority, dict) else None
-                key = (kind, sender, json.dumps(authority, sort_keys=True))
+                # Bookkeeping can identify the destination, not its caller. The
+                # carry decision was read from this particular source Delivery.
+                authority = carried["authority"]
+                key = (kind, sender, authority)
                 entry = owed.setdefault(key, {"run_ids": [], "inputs": [], "authority": authority})
                 entry["run_ids"].append(run_id)
                 entry["inputs"].append(input_id)
@@ -5289,8 +5288,7 @@ class SessionTurnManager:
                 else delivery_store.TURN_CARRY_EXHAUSTED_NOTICE.format(inputs=inputs)
             )
             metadata: dict[str, Any] = {"source_session_id": session_id, "turn_carry_run_ids": entry["run_ids"]}
-            if entry["authority"] is not None:
-                metadata[RESOURCE_USER_CONTEXT_METADATA_KEY] = entry["authority"]
+            entry["authority"].write_metadata(metadata)
             first = entry["run_ids"][0]
             enqueue_run_in_connection(conn, {
                 "id": uuid.uuid4().hex[:12], "run_type": "agent_run", "status": "queued",
@@ -5303,7 +5301,7 @@ class SessionTurnManager:
                 "reasoning_effort": target.reasoning_effort,
                 "prompt": prompt,
                 "metadata_json": json.dumps(metadata), "created_at": now, "updated_at": now,
-            })
+            }, admission=entry["authority"])
 
     def _terminalize_durable_turn(
         self,

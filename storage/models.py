@@ -428,6 +428,7 @@ agent_runs = Table(
     metadata,
     Column("id", String, primary_key=True),
     Column("definition_id", String, nullable=True),
+    Column("admission_authority_json", Text, nullable=True, server_default="legacy_unpinned_v0"),
     Column("run_type", String, nullable=False),
     Column("status", String, nullable=False),
     Column("source_kind", String, nullable=True),

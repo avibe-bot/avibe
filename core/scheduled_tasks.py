@@ -9143,6 +9143,9 @@ class ScheduledTaskService:
                 metadata_allows_harness_runtime,
             )
 
+            if request.request_type == "watch" and self.request_store.sqlite_backend is not None:
+                admitted = await self._store_step(self.request_store.sqlite_backend.get_run_authority, request.id)
+                request = replace(request, metadata=admitted.dispatch_metadata(request.metadata))
             if (
                 request.request_type not in {"task_run", "scheduled"}
                 and not metadata_allows_harness_runtime(request.metadata)
@@ -10112,7 +10115,14 @@ class ScheduledTaskService:
         failure_code: Optional[str] = None
         session_id = task.session_id
         session_key = task.session_key
-        if not metadata_allows_harness_runtime(task.metadata):
+        # A shell command still belongs to the definition. An Agent fire belongs
+        # to the actor captured when its Run was enqueued, not to a later edit.
+        dispatch_metadata = task.metadata
+        backend = self.request_store.sqlite_backend
+        if not task.has_command and backend is not None:
+            actor = await self._store_step(backend.get_run_authority, execution_id)
+            dispatch_metadata = actor.dispatch_metadata(task.metadata)
+        if not metadata_allows_harness_runtime(dispatch_metadata):
             error = HARNESS_ACCESS_FORBIDDEN_CODE
             if not await self._store_step(self.store.suspend_task, task.id, error=error):
                 logger.warning(
@@ -10126,7 +10136,7 @@ class ScheduledTaskService:
                 session_id=session_id,
                 failure_code=HARNESS_ACCESS_FORBIDDEN_CODE,
             )
-        user_context = self._resource_user_context(task.metadata)
+        user_context = self._resource_user_context(dispatch_metadata)
         binding_change: Optional[SessionBindingChange] = None
         # HFR-276: an earlier fire of THIS definition may have reserved a replacement
         # session it could not give back. The id is recorded on the definition, so the
@@ -10153,7 +10163,7 @@ class ScheduledTaskService:
                     agent_name=task.agent_name,
                     agent_id=agent_id,
                     deliver_key=task.deliver_key,
-                    metadata=task.metadata,
+                    metadata=dispatch_metadata,
                     workdir=task.cwd,
                     user_context=user_context,
                 )
@@ -10168,7 +10178,7 @@ class ScheduledTaskService:
                 task_id=task.id,
                 trigger_kind="scheduled",
                 agent_name=task.agent_name,
-                metadata=task.metadata,
+                metadata=dispatch_metadata,
                 user_context=user_context,
                 _capture_dispatch_result=True,
                 **({"agent_id": agent_id} if agent_id else {}),
@@ -10185,7 +10195,8 @@ class ScheduledTaskService:
             # re-reserve one, anything else is user-pinned and gets paused. Either
             # way the user is told exactly once.
             logger.error("Scheduled task %s has an unresolvable session binding: %s", task.id, exc)
-            binding_change = await self._store_step(self._recover_pinned_session_binding, task, exc)
+            binding_change = await self._store_step(self._recover_pinned_session_binding, task, exc,
+                                                    dispatch_metadata=dispatch_metadata)
             error = binding_change.detail
             failure_code = FAILURE_CODE_UNRESOLVABLE_TARGET
             if binding_change.action == "rebound" and binding_change.new_session_id:
@@ -10206,7 +10217,7 @@ class ScheduledTaskService:
                         task_id=task.id,
                         trigger_kind="scheduled",
                         agent_name=task.agent_name,
-                        metadata=task.metadata,
+                        metadata=dispatch_metadata,
                         user_context=user_context,
                         _capture_dispatch_result=True,
                         **(
@@ -10981,6 +10992,7 @@ class ScheduledTaskService:
         self,
         task: ScheduledTask,
         exc: UnresolvableSessionTarget,
+        *, dispatch_metadata: dict[str, Any] | None = None,
     ) -> SessionBindingChange:
         previous = str(exc.session_id or task.session_id or "") or None
         snapshot = None
@@ -10998,7 +11010,10 @@ class ScheduledTaskService:
         # reserved its own session and may reserve another; ``create_per_run``
         # never reaches here because it reserves before every fire.
         if task.session_policy == "create_once" and (scope_id or task.deliver_key):
-            rebound = self._rebind_create_once_session(task, snapshot)
+            # Only the reservation uses the fire's actor. Rebinding the saved
+            # definition must not write that actor over a newer definition.
+            reservation = replace(task, metadata=dispatch_metadata) if dispatch_metadata is not None else task
+            rebound = self._rebind_create_once_session(reservation, snapshot)
             if rebound is not None:
                 new_session_id, settings_preserved = rebound
                 if not settings_preserved:

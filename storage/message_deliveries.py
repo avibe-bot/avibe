@@ -29,6 +29,7 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.sql.selectable import TextualSelect
 
 from core.agent_input import HARNESS_SOURCE_FIELDS, is_voice_input
+from core.delivery_authority import REFUSED, DeliveryAuthority, authority_metadata, metadata_object, record_authority, scheduler_input
 from core.input_source import source_label
 from core.delivery_target import normalize_message_kind
 from storage.delivery_states import (
@@ -163,7 +164,13 @@ def _json_object(value: Any) -> dict[str, Any]:
 
 def _history(value: Any) -> dict[str, Any]:
     parsed = _json_object(value)
-    events = parsed.get("events")
+    if type(parsed.get("version")) is not int or parsed["version"] != 1:
+        events = None
+    else:
+        events = parsed.get("events")
+        if isinstance(events, list) and any(not isinstance(e, dict) or not isinstance(e.get("kind"), str)
+                                            or not e["kind"].strip() for e in events):
+            events = None
     return {
         "version": 1,
         "events": list(events) if isinstance(events, list) else [],
@@ -172,6 +179,10 @@ def _history(value: Any) -> dict[str, Any]:
 
 def _append_history_value(value: Any, event: dict[str, Any]) -> str:
     history = _history(value)
+    if not history["events"]:
+        # A released history has an original event. Never repair an unreadable
+        # history into an apparently unmarked (legacy) admission during append.
+        history["events"].append({"kind": "unreadable_admission", **REFUSED.receipt()})
     history["events"].append({"at": utc_now_iso(), **event})
     return _canonical_json(history)
 
@@ -203,6 +214,7 @@ def message_snapshot(
     if source == "harness" and author == "user" and resolved_type == "user":
         author = "harness"
         resolved_type = "harness"
+    metadata = metadata_object(metadata) if metadata is not None else {}
     if source == "user":
         metadata = metadata_without_delegated_owner(metadata)
         metadata.pop("scheduled_provenance", None)
@@ -577,7 +589,12 @@ def claimable_fifo_prefix(conn: Connection, session_id: str) -> list[dict[str, A
             if current["state"] != "queued":
                 break
             if can_start_carried_batch(conn, session_id, [current]):
-                prefix.append(delivery_payload(current))
+                payload = delivery_payload(current)
+                # Not part of the public Delivery projection. A broken origin receipt
+                # must not borrow the neighboring FIFO head's authority.
+                admitted = execution_authority(conn, current)
+                payload["_admitted_origin"] = admitted.origin.value
+                prefix.append(payload)
     return prefix
 
 
@@ -658,6 +675,120 @@ def execution_delivery_payload(conn: Connection, delivery: dict[str, Any]) -> di
     return _delivery_payload_from_snapshot(delivery, snapshot) if snapshot else delivery_payload(delivery)
 
 
+def _record_decision(row: Mapping[str, Any], record: Mapping[str, Any]) -> DeliveryAuthority:
+    """Classify the immutable input; never consult a Run, queue or Session owner."""
+    if not record or record.get("session_id") != row.get("session_id"):
+        return REFUSED
+    metadata = authority_metadata(record.get("metadata_json"))
+    events = _history(row.get("delivery_history_json"))["events"]
+    expected = "_delivery_actor_version" in metadata
+    if expected and (type(metadata["_delivery_actor_version"]) is not int or metadata["_delivery_actor_version"] != 1):
+        return REFUSED
+    actor = record_authority(record).checked_against(events, required=expected)
+    if events and "authority_schema" in events[0] and (
+        not expected or events[0].get("authority_delivery_id") != row.get("id")
+        or events[0].get("authority_session_id") != row.get("session_id")
+    ):
+        return REFUSED
+    return actor
+
+
+def execution_authority(conn: Connection, row: dict[str, Any]) -> DeliveryAuthority:
+    """Resolve an exact Delivery, before native acceptance or after materialization."""
+    if not row.get("message_id"):
+        if row.get("state") == "accepted":
+            return REFUSED
+        try:
+            record = _verified_snapshot(row)
+        except (TypeError, ValueError, RuntimeError):
+            return REFUSED
+    else:
+        if row.get("state") != "accepted" or not row.get("turn_id"):
+            return REFUSED
+        record = message_for_delivery(conn, row)
+        if not record:
+            return REFUSED
+        # Initial and steered FIFO batches may share a Message. It names its
+        # constituent Deliveries and the first Delivery owns its primary key.
+        members = authority_metadata(record.get("metadata_json")).get("merged_delivery_ids", [record["id"]])
+        if not isinstance(members, list) or not members or members[0] != record["id"] or row["id"] not in members:
+            return REFUSED
+        leader = get_delivery(conn, record["id"])
+        if (not leader or leader.get("message_id") != record["id"] or leader.get("turn_id") != row["turn_id"]
+                or leader.get("turn_role") != row.get("turn_role") or leader.get("session_id") != row.get("session_id")):
+            return REFUSED
+        if row.get("turn_role") == "initial":
+            turn = get_turn(conn, row["turn_id"])
+            if not turn or turn["session_id"] != row["session_id"] or turn["initial_delivery_id"] != record["id"]:
+                return REFUSED
+    return _record_decision(row, record)
+
+
+def run_authority(
+    conn: Connection, run_id: str, *, require_delivery: bool = False,
+    expected_session_id: str | None = None, expected_turn_id: str | None = None,
+) -> DeliveryAuthority:
+    """Resolve this Run's exact input. Never let a pin override a Delivery.
+
+    ``require_delivery`` is for continuations that could only have arisen after
+    dispatch. A lost link there is not work still waiting for its first input.
+    """
+    link = conn.execute(select(agent_runs.c.delivery_id, agent_runs.c.session_id)
+                        .where(agent_runs.c.id == run_id)).mappings().first()
+    if link is None or (expected_session_id is not None and link["session_id"] != expected_session_id):
+        return REFUSED
+    if link["delivery_id"] is not None:
+        delivery = get_delivery(conn, link["delivery_id"])
+        if not delivery or not link["session_id"] or delivery["session_id"] != link["session_id"]:
+            return REFUSED
+        if expected_turn_id is not None and delivery.get("turn_id") != expected_turn_id:
+            return REFUSED
+        return execution_authority(conn, delivery)
+    if require_delivery or expected_turn_id is not None:
+        return REFUSED
+    pin = conn.execute(select(agent_runs.c.admission_authority_json)
+                       .where(agent_runs.c.id == run_id)).scalar_one()
+    if pin != "legacy_unpinned_v0":
+        return DeliveryAuthority.decode_run_pin(pin, run_id)
+    # A released writer never supplied a pin. Resolve only evidence the old
+    # producer actually saved; an unreadable container is not a local actor.
+    from storage.background import TASK_FAILURE_OWNER_KEY
+    from storage.models import run_definitions
+
+    old = conn.execute(select(agent_runs.c.run_type, agent_runs.c.definition_id, agent_runs.c.metadata_json)
+                       .where(agent_runs.c.id == run_id)).mappings().one()
+    metadata = authority_metadata(old["metadata_json"])
+    actor = DeliveryAuthority.from_metadata(metadata)
+    if old["run_type"] == "scheduled" and TASK_FAILURE_OWNER_KEY in metadata:
+        owner = metadata[TASK_FAILURE_OWNER_KEY]
+        if (not isinstance(owner, dict) or owner.get("run_id") != run_id
+                or not owner.get("session_id") or "resource_user_context" not in owner):
+            return REFUSED
+        saved = DeliveryAuthority.from_metadata({} if owner["resource_user_context"] is None else owner)
+        return actor.agree(saved) if "resource_user_context" in metadata else saved
+    if old["run_type"] in {"scheduled", "task_run"} and old["definition_id"] and not actor.represented:
+        # Earlier scheduled writers omitted the actor on the Run. For an old
+        # fire with no immutable evidence, preserve its definition's checks;
+        # never interpret a missing or unreadable expected definition as local.
+        raw = conn.execute(select(run_definitions.c.metadata_json).where(
+            run_definitions.c.id == old["definition_id"], run_definitions.c.definition_type == "scheduled",
+        )).scalar_one_or_none()
+        return DeliveryAuthority.from_metadata(authority_metadata(raw))
+    return actor
+
+
+def turn_authority(conn: Connection, turn: Mapping[str, Any]) -> DeliveryAuthority:
+    rows = initial_deliveries_for_turn(conn, str(turn["id"]))
+    if not rows or rows[0]["id"] != turn["initial_delivery_id"]:
+        return REFUSED
+    admitted = execution_authority(conn, rows[0])
+    if rows[0]["session_id"] != turn["session_id"] or any(
+        row["session_id"] != turn["session_id"] or execution_authority(conn, row) != admitted for row in rows[1:]
+    ):
+        return REFUSED
+    return admitted
+
+
 def delivery_has_remote_resource_context(row: dict[str, Any]) -> bool:
     """Return whether an immutable Delivery snapshot records remote origin."""
 
@@ -670,7 +801,7 @@ def delivery_has_remote_resource_context(row: dict[str, Any]) -> bool:
 
 def scheduled_delivery_provenance(payload: Mapping[str, Any]) -> dict[str, Any] | None:
     """Only a host harness Delivery can restore scheduling authority."""
-    if payload.get("source") != "harness":
+    if not scheduler_input(payload):
         return None
     metadata = payload.get("metadata")
     provenance = metadata.get("scheduled_provenance") if isinstance(metadata, Mapping) else None
@@ -740,23 +871,6 @@ _MESSAGE_MERGE_IDENTITY_FIELDS = (
 )
 
 
-def admitted_authority(snapshot: Any) -> dict[str, Any] | None:
-    """The authority an input was admitted with, from its immutable snapshot.
-
-    A scheduled Task's Run does not keep it (its definition's current authority is
-    passed to the admitted input instead), so a notice about the input takes it here.
-    """
-    metadata = _json_object(_json_object(snapshot).get("metadata_json"))
-    provenance = metadata.get("scheduled_provenance")
-    spec = provenance.get("platform_specific") if isinstance(provenance, Mapping) else None
-    nested = spec.get("message_metadata") if isinstance(spec, Mapping) else None
-    for value in (metadata, nested):
-        context = value.get("resource_user_context") if isinstance(value, Mapping) else None
-        if isinstance(context, dict):
-            return context
-    return None
-
-
 def _delegated_authority_merge_identity(metadata: Mapping[str, Any]) -> str:
     provenance = metadata.get("scheduled_provenance")
     spec = provenance.get("platform_specific") if isinstance(provenance, Mapping) else None
@@ -765,7 +879,7 @@ def _delegated_authority_merge_identity(metadata: Mapping[str, Any]) -> str:
     # Execution IDs and unrelated metadata must not disable normal coalescing.
     return _canonical_json([
         {"resource_user_context": value.get("resource_user_context")}
-        if isinstance(value, Mapping) else None
+        if isinstance(value, Mapping) and "resource_user_context" in value else None
         for value in (metadata, nested)
     ])
 
@@ -784,6 +898,7 @@ def message_merge_identity(value: dict[str, Any]) -> tuple[Any, ...]:
     return (
         *(value.get(field) for field in _MESSAGE_MERGE_IDENTITY_FIELDS[:-1]),
         kind,
+        value.get("_admitted_origin"),
         # Queue projections normalize message_kind before collection, so do not
         # use that field's presence to detect a released pre-author_id row here.
         # Preserve its effective author before merging discards later metadata.
@@ -919,13 +1034,21 @@ def insert_delivery(
     current_receipt_outcome: str | None = None,
     current_receipt: dict[str, Any] | None = None,
     history_event: dict[str, Any] | None = None,
+    authority: DeliveryAuthority | None = None,
     now: str | None = None,
 ) -> dict[str, Any]:
     timestamp = now or utc_now_iso()
+    # The witness lives inside the hashed input and follows the accepted
+    # Message. It is stamped here, never trusted from producer metadata.
+    candidate = record_authority(snapshot)
+    metadata = authority_metadata(snapshot.get("metadata_json"))
+    metadata["_delivery_actor_version"] = 1
+    snapshot = {**snapshot, "metadata_json": _canonical_json(metadata)}
     serialized_snapshot = _canonical_json(snapshot)
-    history = {"version": 1, "events": []}
-    if history_event:
-        history["events"].append({"at": timestamp, **history_event})
+    origin = candidate if authority is None else authority.agree(candidate)
+    event = {"at": timestamp, **(history_event or {"kind": "submitted"}), **origin.receipt(),
+             "authority_session_id": session_id, "authority_delivery_id": delivery_id}
+    history = {"version": 1, "events": [event]}
     values = {
         "id": delivery_id,
         "session_id": session_id,
@@ -1637,6 +1760,9 @@ def _insert_message(
 def _merged_initial_snapshot(deliveries: list[dict[str, Any]]) -> dict[str, Any]:
     snapshots = [_verified_snapshot(delivery) for delivery in deliveries]
     expected_identity = message_merge_identity(snapshots[0])
+    origins = [_record_decision(row, snapshot) for row, snapshot in zip(deliveries, snapshots)]
+    if any(origin != origins[0] for origin in origins[1:]):
+        raise RuntimeError("Delivery batch contains incompatible admission origins")
     if any(message_merge_identity(snapshot) != expected_identity for snapshot in snapshots[1:]):
         raise RuntimeError("Delivery batch contains incompatible Message identities")
     first = dict(snapshots[0])
@@ -1659,6 +1785,10 @@ def _merged_initial_snapshot(deliveries: list[dict[str, Any]]) -> dict[str, Any]
     if attachments:
         merged_content["attachments"] = attachments
     metadata = _json_object(first.get("metadata_json"))
+    # A materialized Message replaces the snapshots. The meet was checked above;
+    # do not let normalizing broken legacy metadata erase that decision.
+    if origins[0].represented:
+        origins[0].write_metadata(metadata)
     web_push_user_keys: list[str] = []
     authorization_contexts: dict[str, dict[str, Any]] = {}
     for snapshot in snapshots:
@@ -1722,6 +1852,8 @@ def _merged_initial_snapshot(deliveries: list[dict[str, Any]]) -> dict[str, Any]
     first["content_text"] = visible_text or None
     first["content_json"] = _canonical_json(merged_content)
     first["metadata_json"] = _canonical_json(metadata)
+    if record_authority(first) != origins[0]:
+        raise RuntimeError("materialization would change the admitted actor")
     return first
 
 
@@ -2372,11 +2504,15 @@ def _carriable_run_ids(conn: Connection, delivery: dict[str, Any]) -> list[str] 
     return [str(row["id"]) for row in rows if row["status"] in {"queued", "pending", "running", "processing"}]
 
 
-def _rebind_runs(conn: Connection, run_ids: list[str], delivery_id: str, *, source_turn_id: str) -> None:
+def _rebind_runs(conn: Connection, run_ids: list[str], delivery_id: str, *, source_turn_id: str,
+                 admitted: DeliveryAuthority) -> None:
     for run_id in run_ids:
-        metadata = _json_object(conn.execute(
+        metadata = authority_metadata(conn.execute(
             select(agent_runs.c.metadata_json).where(agent_runs.c.id == run_id)
         ).scalar_one_or_none())
+        # The Run copy is for old readers. It does not revise what its exact
+        # source Delivery authorized, including a durable refusal.
+        admitted.write_metadata(metadata)
         metadata[TURN_CARRY_METADATA_KEY] = {"source_turn_id": source_turn_id}
         conn.execute(update(agent_runs).where(agent_runs.c.id == run_id).values(
             delivery_id=delivery_id, metadata_json=_canonical_json(metadata),
@@ -2418,6 +2554,14 @@ def carry_accepted_inputs(
             (event.pop(_CARRY_ENVELOPE_KEY) for event in history["events"] if _CARRY_ENVELOPE_KEY in event), None
         )
         prior = turn_carry(row) or {}
+        # Compare the accepted Message + original history with the retained
+        # per-input envelope before normalizing metadata or removing native IDs.
+        admitted = execution_authority(conn, row)
+        if envelope is not None and (not isinstance(envelope, list) or len(envelope) != 2
+                                     or not isinstance(envelope[0], str) or _sha256_text(envelope[0]) != row["snapshot_sha256"]):
+            # The retained bytes are input to the successor, not a replacement
+            # authority source. Do not carry anything with a broken digest.
+            raise RuntimeError("carried Delivery snapshot integrity check failed")
         eligible = provider_failed or (row["id"] != turn["initial_delivery_id"] and not prior)
         if (
             envelope is not None and prior and not eligible
@@ -2426,7 +2570,7 @@ def carry_accepted_inputs(
             # Its one carry is spent and the next Turn failed too.
             exhausted_input_ids.append(str(prior.get("original_id") or row["id"]))
             exhausted_runs.update({
-                run_id: {"input": str(prior.get("original_id") or row["id"]), "authority": admitted_authority(envelope[0])}
+                run_id: {"input": str(prior.get("original_id") or row["id"]), "authority": admitted}
                 for run_id in agent_run_ids_for_delivery(conn, row)
             })
         if envelope is not None and reason is not None and eligible and (run_ids := _carriable_run_ids(conn, row)) is not None:
@@ -2434,6 +2578,7 @@ def carry_accepted_inputs(
             depth = int(prior.get("depth", 0)) + 1 if provider_failed and prior.get("provider") else 1
             snapshot = _json_object(envelope[0])
             metadata = _json_object(snapshot.get("metadata_json"))
+            admitted.write_metadata(metadata)
             metadata[TURN_CARRY_METADATA_KEY] = reason
             # Its Message is new, and a native identity (``agent_run:<id>``, an IM
             # message id) belongs to one Message: the carry has none. The original is
@@ -2448,6 +2593,7 @@ def carry_accepted_inputs(
             insert_delivery(
                 conn, delivery_id=carried_id, session_id=str(row["session_id"]), priority="p3", state="queued",
                 snapshot=snapshot, dispatch_text=str(envelope[1] or ""), now=row["submitted_at"],
+                authority=admitted,
                 history_event=next(
                     (event for event in history["events"] if event.get("kind") == "admission"), None
                 ),
@@ -2462,13 +2608,13 @@ def carry_accepted_inputs(
                     "wait_for_input": provider_failed and depth > 3,
                 },
             )
-            _rebind_runs(conn, run_ids, carried_id, source_turn_id=turn_id)
+            _rebind_runs(conn, run_ids, carried_id, source_turn_id=turn_id, admitted=admitted)
             if late:
                 conn.info[LATE_CARRY_CREATED_KEY] = True
             if provider_failed and depth == 4:
                 # Parked from now on; its senders are told once, here.
                 parked_runs.update({
-                    run_id: {"input": str(prior.get("original_id") or row["id"]), "authority": admitted_authority(envelope[0])}
+                    run_id: {"input": str(prior.get("original_id") or row["id"]), "authority": admitted}
                     for run_id in run_ids
                 })
         if envelope is not None:
