@@ -799,13 +799,16 @@ final class DeviceRequestsTests: XCTestCase {
         var gaps: [TimeInterval] = []
         var last = clock
         for _ in 0..<4 {
-            let count = channel.requests.count
+            let count = channel.requests.filter { $0.path == .manifest }.count
             // Step a second at a time until the next manifest goes out.
             var waited: TimeInterval = 0
-            while channel.requests.count == count, waited < 120 {
+            while channel.requests.filter({ $0.path == .manifest }).count == count, waited < 120 {
                 clock = clock.addingTimeInterval(1)
                 waited += 1
                 try await Task.sleep(for: .milliseconds(20))
+            }
+            guard channel.requests.filter({ $0.path == .manifest }).count > count else {
+                return XCTFail("no further manifest after \(waited) s: \(gaps)")
             }
             gaps.append(clock.timeIntervalSince(last))
             last = clock
@@ -813,6 +816,61 @@ final class DeviceRequestsTests: XCTestCase {
         XCTAssertFalse(channel.requests.contains { $0.path == .claim })
         XCTAssertTrue(zip(gaps, gaps.dropFirst()).allSatisfy { $0.0 <= $0.1 }, "\(gaps)")
         XCTAssertGreaterThanOrEqual(gaps.last ?? 0, 4, "\(gaps)")
+    }
+
+    /// An older manifest reply that arrives after a newer one was accepted
+    /// leaves the newer one's cleared failure count alone.
+    func testASupersededManifestReplyLeavesTheFailureCountAlone() async throws {
+        let one = try use().bearer
+        channel.respond = { request in
+            request.path == .manifest && request.bearer == one
+                ? DeviceChannelResponse(status: 500, body: nil, retryAfter: nil)
+                : Self.ordinary(request)
+        }
+        let loop = makeLoop(handler: .some(nil))
+        for _ in 0..<3 {
+            await loop.manifestChanged()
+            clock = clock.addingTimeInterval(120)
+        }
+        XCTAssertEqual(loop.failureCount(of: "instance-1"), 3)
+        channel.respond = { Self.ordinary($0) }
+        let held = channel.pause { $0.path == .manifest && $0.bearer == one }
+        let older = Task { @MainActor in await loop.manifestChanged() }
+        try await eventually { self.channel.requests.filter { $0.path == .manifest && $0.bearer == one }.count == 4 }
+        await loop.manifestChanged()
+        XCTAssertEqual(loop.failureCount(of: "instance-1"), 0, "the newer reply was accepted")
+        await held.deliver()
+        await older.value
+        XCTAssertEqual(loop.failureCount(of: "instance-1"), 0, "the older reply restores nothing")
+    }
+
+    /// While the open instance's manifest keeps failing, another instance's
+    /// receipt still goes out when it is due.
+    func testAnotherInstancesReceiptIsNotHeldBackByAFailingManifest() async throws {
+        var resultFails = true
+        channel.respond = { request in
+            if request.path == .manifest, request.bearer == (try? self.use("instance-1"))?.bearer {
+                return DeviceChannelResponse(status: 503, body: nil, retryAfter: 1)
+            }
+            if request.path == .result, resultFails {
+                return DeviceChannelResponse(status: 200, body: ["state": "waiting_for_device"], retryAfter: nil)
+            }
+            return Self.ordinary(request)
+        }
+        let loop = makeLoop()
+        let other = try XCTUnwrap(DeviceRequestClaim.parse(
+            claimBody(instance: "instance-2", lease: "lease-2"), link: try use("instance-2")
+        ))
+        _ = await DeviceRequestReporterProbe.settle(loop, other, ["state": "scheduled"])
+        XCTAssertEqual(try results.load().count, 1, "kept, retried later")
+        resultFails = false
+        await loop.linked(instanceID: "instance-1")
+        for _ in 0..<10 where !(try results.load().isEmpty) {
+            clock = clock.addingTimeInterval(2)
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertTrue(try results.load().isEmpty, "instance-2's receipt went out: \(channel.requests.map { "\($0.path)" })")
+        XCTAssertFalse(channel.requests.contains { $0.path == .claim && $0.bearer == (try? self.use())?.bearer })
     }
 
     func testAReceiptOfASignedOutLinkIsRetiredAfterItsWithdrawal() async throws {

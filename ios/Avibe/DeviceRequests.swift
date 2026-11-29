@@ -326,9 +326,12 @@ final class DeviceRequestLoop {
     private var stopped: [String: (bearer: String, reason: DeviceRequestStop)] = [:]
     /// The credentials whose manifest went out since the last activation.
     private var manifestSent: Set<String> = []
-    /// Credentials whose last manifest did not get through: owed until one
-    /// does, whatever confirmed the link meanwhile.
-    private var manifestOwed: Set<String> = []
+    /// Per instance, the link (by device and epoch, never its bearer) whose
+    /// last manifest did not get through: owed until one does, whatever
+    /// confirmed the link meanwhile. A newer link replaces it.
+    private var manifestOwed: [String: String] = [:]
+
+    private static func debtKey(_ link: DeviceLinkUse) -> String { "\(link.deviceID)#\(link.linkEpoch)" }
     /// No request to an instance before then (Retry-After, backoff), with
     /// the version of that floor: a reply to a request sent before a newer
     /// floor was set never lifts it.
@@ -339,6 +342,8 @@ final class DeviceRequestLoop {
     /// how many times it was.
     private var resultRetry: [DeviceLeaseKey: (at: Date, count: Int)] = [:]
     var pendingResultRetries: Int { resultRetry.count }
+    /// Transient failures counted for an instance's backoff (tests).
+    func failureCount(of instanceID: String) -> Int { failures[instanceID] ?? 0 }
     /// The order manifests were sent in, per instance: an older reply never
     /// overwrites a newer one.
     private var manifestOrder = 0
@@ -495,12 +500,15 @@ final class DeviceRequestLoop {
             // A link not yet confirmed, or whose last manifest did not reach
             // its instance (a redeem confirms a link before its first
             // manifest goes out), sends the manifest first.
-            if !links.isCurrent(link) || manifestOwed.contains(link.bearer) {
+            if !links.isCurrent(link) || manifestOwed[link.instanceID] == Self.debtKey(link) {
                 await refreshManifest(link)
-                if !links.isCurrent(link) || manifestOwed.contains(link.bearer), notBefore[link.instanceID] == nil {
+                if !links.isCurrent(link) || manifestOwed[link.instanceID] == Self.debtKey(link),
+                   notBefore[link.instanceID] == nil {
                     // Not answered as it should be: asked again after a while.
                     backOff(link)
                 }
+                // Other instances' due receipts do not wait on this one.
+                if (try? results.load())?.isEmpty == false { await flushResults() }
                 continue
             }
             let claims = await claim(
@@ -802,7 +810,7 @@ final class DeviceRequestLoop {
         manifestOrder += 1
         let order = manifestOrder
         manifestLatest[link.instanceID] = order
-        manifestOwed.insert(link.bearer)
+        manifestOwed[link.instanceID] = Self.debtKey(link)
         let failuresBefore = failures[link.instanceID]
         guard let response = await send(
             link, method: "PUT", path: .manifest, body: currentManifest(), timeout: Self.shortTimeout,
@@ -817,15 +825,17 @@ final class DeviceRequestLoop {
               DeviceRequestClaim.integer(response["link_epoch"]) == link.linkEpoch
         else {
             // A 2xx that is not this link's answer is no success: the backoff
-            // keeps growing from where it was.
-            if let failuresBefore, (failures[link.instanceID] ?? 0) < failuresBefore {
+            // keeps growing from where it was. A superseded reply leaves the
+            // count to the newer attempt.
+            if manifestLatest[link.instanceID] == order, let failuresBefore,
+               (failures[link.instanceID] ?? 0) < failuresBefore {
                 failures[link.instanceID] = failuresBefore
             }
             return
         }
         links.confirm(link, epoch: link.linkEpoch)
         manifestSent.insert(link.bearer)
-        manifestOwed.remove(link.bearer)
+        if manifestOwed[link.instanceID] == Self.debtKey(link) { manifestOwed[link.instanceID] = nil }
         let grant = (response["grant_id"] as? String).flatMap { Self.isGrantID($0) ? $0 : nil }
         healthProjections[link.instanceID] = HealthProjection(
             link: link, grantID: grant, history: response["history"] as? [String: Any]
