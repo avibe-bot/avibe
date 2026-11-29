@@ -14,7 +14,7 @@ import stat
 from typing import Iterator, Literal
 
 from config import paths
-from core.mobile_health_authority import require_health_command_authority
+from core.mobile_health_authority import health_command_context, require_health_command_authority, require_health_subject
 from core.mobile_health_contract import (
     METRICS, TERMINAL, MobileError, metrics, object_fields, text, timezone_name,
     validate_result, validate_upload,
@@ -115,6 +115,35 @@ def _json(value) -> str:
 
 def mobile_store_path() -> Path:
     return paths.get_state_dir() / "mobile" / "mobile.sqlite3"
+
+
+def _check_retained_owner(conn, context):
+    from core.mobile_health_authority import require_health_evidence
+
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='history_owner'").fetchone():
+        held = conn.execute('SELECT owner_subject,owner FROM history_owner WHERE id=1').fetchone()
+        if held:
+            require_health_evidence(context, context.instance_id, held[0], held[1])
+    # Released v1 enrollments predate owner_subject. Do not migrate just to authorize.
+    modern = conn.execute('PRAGMA user_version').fetchone()[0] >= 2
+    row = conn.execute('SELECT instance_id,' + ('owner_subject' if modern else 'NULL') +
+                       ',owner FROM devices WHERE revoked_at IS NULL ORDER BY created_at DESC LIMIT 1').fetchone()
+    if row:
+        require_health_evidence(context, *row)
+
+
+def check_retained_health_owner(context):
+    """Read only existing local authority evidence, never Health values, before dispatch."""
+    path = mobile_store_path()
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return
+    if path.parent.is_symlink() or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise MobileError('private_storage_unavailable', 503)
+    with closing(sqlite3.connect(f'{path.as_uri()}?mode=ro', uri=True)) as conn:
+        conn.execute('BEGIN')
+        _check_retained_owner(conn, context)
 
 
 def mobile_job_mode() -> Literal["paired", "callbacks"] | None:
@@ -238,6 +267,15 @@ class MobileStore:
         finally:
             conn.close()
 
+    @contextmanager
+    def _command_transaction(self, **kwargs):
+        """Pin the retained owner and active enrollment before a command can read or write."""
+        with self.transaction(**kwargs) as conn:
+            context = health_command_context()
+            if context.is_remote:
+                _check_retained_owner(conn, context)
+            yield conn
+
     def waiter_path(self, waiter_id: str) -> Path:
         if len(waiter_id) != 32 or any(char not in "0123456789abcdef" for char in waiter_id):
             raise MobileError("invalid_payload")
@@ -288,12 +326,13 @@ class MobileStore:
     ) -> tuple[dict | None, bool]:
         """Select work atomically; None means confirmed scope already has upload ACKs."""
         require_health_command_authority()
+        require_health_subject(identity['id'], identity.get('owner_subject'), identity.get('owner'))
         if operation == "health.refresh":
             metrics(list(names))
         if operation not in {"health.connect", "health.refresh"}:
             raise MobileError("invalid_payload")
         now = _now()
-        with self.transaction() as conn:
+        with self._command_transaction() as conn:
             self._expire(conn, now)
             device = self.active_device(conn)
             if device and not owner_matches(device, identity):
@@ -694,12 +733,13 @@ class MobileStore:
 
     def show_request(self, request_id: str) -> dict:
         require_health_command_authority()
-        with self.transaction() as conn:
-            self._expire(conn, _now())
+        with self._command_transaction() as conn:
             row = conn.execute("SELECT * FROM requests WHERE id=?", (request_id,)).fetchone()
             if row is None:
                 raise MobileError("request_not_found", 404)
-            return self._request(row)
+            require_health_subject(row['instance_id'], row['owner_subject'], row['owner'])
+            self._expire(conn, _now())
+            return self._request(conn.execute("SELECT * FROM requests WHERE id=?", (request_id,)).fetchone())
 
     def request_for_identity(self, request_id: str, identity: dict) -> dict:
         with self.transaction() as conn:
@@ -741,10 +781,11 @@ class MobileStore:
 
     def arm_wait(self, request_id: str, waiter_id: str, seconds: float) -> bool:
         require_health_command_authority()
-        with self.transaction() as conn:
+        with self._command_transaction() as conn:
             row = conn.execute("SELECT * FROM requests WHERE id=?", (request_id,)).fetchone()
             if row is None:
                 raise MobileError("request_not_found", 404)
+            require_health_subject(row['instance_id'], row['owner_subject'], row['owner'])
             if row["callback_state"] != "pending":
                 return False
             now = _now()
@@ -943,7 +984,7 @@ class MobileStore:
         With device_id: end that device's link; the owner's history stays."""
         require_health_command_authority()
         now = _now()
-        with self.transaction() as conn:
+        with self._command_transaction() as conn:
             ids = ([device_id] if device_id else [
                 row["id"] for row in conn.execute("SELECT id FROM devices WHERE revoked_at IS NULL")
             ])
@@ -964,7 +1005,7 @@ class MobileStore:
         # Health days have no age limit. An unused credential is revoked, but its
         # history stays; only revoke() without a device or an owner change clears it.
         now = _now()
-        with self.transaction() as conn:
+        with self._command_transaction() as conn:
             self._expire(conn, now)
             expired = conn.execute("SELECT id FROM devices WHERE revoked_at IS NULL AND last_seen<=?",
                                    (_after(now, days=-60),)).fetchall()
@@ -1001,7 +1042,7 @@ class MobileStore:
         require_health_command_authority()
         self.cleanup()
         for _ in self._attempts(proof is not None, proof):
-            with (self.transaction(read_only=True) if proof else self.transaction()) as conn:
+            with self._command_transaction(read_only=proof is not None) as conn:
                 version = self._snapshot_version(conn) if proof else None
                 device = self.active_device(conn)
                 if proof:
@@ -1062,7 +1103,7 @@ class MobileStore:
     def calendar_today(self) -> date:
         """Relative CLI windows use the phone's local daily calendar."""
         require_health_command_authority()
-        with self.transaction() as conn:
+        with self._command_transaction() as conn:
             return self._calendar_today(conn)
 
     def _calendar_today(self, conn) -> date:
@@ -1097,7 +1138,7 @@ class MobileStore:
         # on each attempt, never carry forward a winner or cursor.
         enrollment = None
         for _ in self._attempts(optimistic, proof):
-            with self.transaction(read_only=optimistic) as conn:
+            with self._command_transaction(read_only=optimistic) as conn:
                 # Both fences on the same connection: data_version is connection-local.
                 version = self._snapshot_version(conn) if optimistic else None
                 device = self.active_device(conn)

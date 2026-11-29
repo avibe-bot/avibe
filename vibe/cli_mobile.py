@@ -13,7 +13,7 @@ from core.handlers.mobile_health import (
     current_identity, live_owner, owner_error_details, notify_phone, publish_request_card, wait_for_request,
 )
 from core.mobile_health_authority import (
-    HEALTH_AUTHORITY_REQUIRED, HEALTH_AUTHORITY_MESSAGE, HEALTH_AUTHORITY_NEXT, require_health_command_authority,
+    HEALTH_AUTHORITY_REQUIRED, HEALTH_AUTHORITY_MESSAGE, HEALTH_AUTHORITY_NEXT, require_health_subject,
 )
 from core.mobile_health_contract import METRICS, MobileError, metrics
 from storage.lock import MigrationFileLock, remove_unheld_lock
@@ -159,7 +159,13 @@ def _read_window(args, today):
 
 
 def execute(args) -> dict:
-    require_health_command_authority()  # Before cache, live eligibility, private storage or waiter side effects.
+    from core.mobile_health_authority import admitted_health_command, health_command_context
+
+    with admitted_health_command(health_command_context()):
+        return _execute(args)
+
+
+def _execute(args) -> dict:
     caller = os.environ.get("AVIBE_AGENT_NAME") or os.environ.get("AVIBE_CALLER_BACKEND") or "local"
     session_id = os.environ.get("AVIBE_SESSION_ID")
     command = args.mobile_command
@@ -180,7 +186,8 @@ def execute(args) -> dict:
             return {'kind': 'mobile_health', **result}
     if args.mobile_group == "health" and command == "status":
         try:
-            live_owner()  # Unresolved diagnostics must not create or open the private store.
+            owner = live_owner()  # Unresolved diagnostics must not create or open the private store.
+            require_health_subject(owner['id'], owner.get('owner_subject'), owner.get('owner'))
             store = MobileStore()
             current_identity(store)
         except MobileError as error:
@@ -231,16 +238,33 @@ def execute(args) -> dict:
     return {"kind": "mobile_health", **existing}
 
 
+def dispatch_health_cli(argv: list[str]) -> int:
+    from core.mobile_health_authority import admitted_health_command, resolve_health_command_context
+    from vibe.cli import build_parser, cache_running_vibe_path
+
+    try:
+        with admitted_health_command(resolve_health_command_context()):
+            cache_running_vibe_path()
+            return cmd_mobile(build_parser().parse_args(argv))
+    except MobileError as error:
+        return _print_error(error)
+
+
+def _print_error(error: MobileError) -> int:
+    from vibe.cli import _json_text
+
+    payload = {"schema_version": 1, "ok": False, "kind": "error", **_owner_diagnostic(error)}
+    if error.details is not None:
+        payload["details"] = error.details
+    print(_json_text(payload, stream=sys.stdout))
+    return 1
+
+
 def cmd_mobile(args) -> int:
     from vibe.cli import _json_text
     try:
         result = execute(args)
-        payload = {"schema_version": 1, "ok": True, **result}
-        code = 0
     except MobileError as error:
-        payload = {"schema_version": 1, "ok": False, "kind": "error", **_owner_diagnostic(error)}
-        if error.details is not None:
-            payload["details"] = error.details
-        code = 1
-    print(_json_text(payload, stream=sys.stdout))
-    return code
+        return _print_error(error)
+    print(_json_text({"schema_version": 1, "ok": True, **result}, stream=sys.stdout))
+    return 0
