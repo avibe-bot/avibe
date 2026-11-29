@@ -1,5 +1,5 @@
-// Proposed design frames for Settings › Experimental › Information cocoon session whitelist
-// (docs/plans/vibey-source-filter-session-whitelist.md).
+// Approved design frames for Settings › Experimental › Information cocoon session whitelist
+// (owner approved 2026-11-29; docs/plans/vibey-source-filter-session-whitelist.md).
 //
 // Keeps the shipped global frames in `source-filter.design.tsx` intact. All fixtures here are
 // synthetic demo sessions (no personal history, secrets, mnemonics, passphrases, or quiz content).
@@ -177,7 +177,7 @@ const listFrame = (
   name,
   title,
   ...size(device, height),
-  status: 'proposed',
+  status: 'approved',
   route: '/settings/experimental',
   fixtures: baseFixtures,
   render: settingsPage('experimental', <ProposedSettingsExperimentalListPage {...props} />),
@@ -193,7 +193,7 @@ const detailFrame = (
   name,
   title,
   ...size(device, height),
-  status: 'proposed',
+  status: 'approved',
   route: '/settings/experimental/source-filter',
   fixtures: baseFixtures,
   render: settingsPage('experimental/source-filter', <ProposedSettingsSourceFilterPage state={state} />),

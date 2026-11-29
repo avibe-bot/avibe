@@ -1,6 +1,6 @@
-# Information cocoon: session whitelist (design proposal)
+# Information cocoon: session whitelist (design)
 
-Status: **proposed** (direction, copy, and save contract confirmed by Product; visuals pending owner sign-off; design only, no backend or production UI changes yet).
+Status: **approved** (owner approved on 2026-11-29; direction, copy, and save contract confirmed by Product; ready for implementation, design-only PR with no backend or production UI changes).
 Related: [`vibey-source-filter-hooks.md`](vibey-source-filter-hooks.md), design frames in `ui/design/frames/settings/source-filter-whitelist.design.tsx`.
 
 ## Problem

@@ -1,6 +1,6 @@
-# 信息茧房：会话白名单（设计提案）
+# 信息茧房：会话白名单（设计）
 
-状态：**提案中（proposed）**（方向、文案与保存契约已由产品伙伴确认；视觉待所有者看稿；仅设计稿与方案说明，暂不改后端与生产页面）。
+状态：**已定稿（approved）**（所有者于 2026-11-29 拍板按此版实现；方向、文案与保存契约已由产品伙伴确认；本 PR 仅含设计稿与方案说明，暂不改后端与生产页面）。
 关联文档：[`vibey-source-filter-hooks.zh.md`](vibey-source-filter-hooks.zh.md)；设计帧：`ui/design/frames/settings/source-filter-whitelist.design.tsx`。
 
 ## 背景与问题
