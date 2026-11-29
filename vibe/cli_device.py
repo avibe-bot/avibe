@@ -83,9 +83,9 @@ def _timed_item(noun: str, *, app: str, example: str, at_help: str, title_help: 
                 f"""
                 The output echoes the resolved time and zone ("at", "time_zone"): say the
                 date when you confirm it to the user. The {noun} is set only when state
-                is done. If it is not done when this returns, this Session is called back
-                once when the request ends. The same create again while it is unfinished
-                returns the same request.
+                is done. The result comes once: in this output if the request has ended,
+                otherwise in one callback to this Session when it ends. Asking again for
+                the same {noun} (same title and time) returns the one that exists.
 
                 Example:
                   {example}
@@ -171,6 +171,14 @@ def _run_timed(noun: str):
     return run
 
 
+def _execution_unknown(noun: str) -> str:
+    return (
+        f"Avibe could not confirm whether this was saved: nothing may have happened, or it may have been sent. "
+        f"Run `vibe device {noun} list` before anything else, and repeat the command only if the list shows it "
+        f"did not take effect."
+    )
+
+
 def _untracked(noun: str, app: str) -> str:
     return (
         f"Avibe has no record of that {noun}. Check `vibe device {noun} list`; if the one the user means is "
@@ -203,7 +211,7 @@ ALARM = Capability(
         title_help="Label shown when it rings",
     ),
     request_next=_TIMED_REQUEST_NEXT,
-    error_next={"item_not_found": _untracked("alarm", "Clock")},
+    error_next={"item_not_found": _untracked("alarm", "Clock"), "execution_unknown": _execution_unknown("alarm")},
     run=_run_timed("alarm"),
 )
 
@@ -233,7 +241,8 @@ REMINDER = Capability(
         title_help="What to do, as the user will read it",
     ),
     request_next=_TIMED_REQUEST_NEXT,
-    error_next={"item_not_found": _untracked("reminder", "Reminders")},
+    error_next={"item_not_found": _untracked("reminder", "Reminders"),
+                "execution_unknown": _execution_unknown("reminder")},
     run=_run_timed("reminder"),
 )
 
@@ -639,8 +648,9 @@ _ROOT_EPILOG = _text(
     """
     A command that needs the device returns a request. Its state goes from
     waiting_for_device and waiting_for_user to done, declined, failed, expired
-    or canceled. Only done means it happened. If it has not ended when the
-    command returns, this Session is called back once when it does. Every state
+    or canceled. Only done means it happened. The result comes once: in the
+    output if the request has ended, otherwise in one callback to this Session
+    when it ends. Every state
     that is not final, and every error, has "next": the command to run or what
     to tell the user. `vibe device alarm --help` (or reminder, health) explains
     that capability.
