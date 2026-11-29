@@ -994,33 +994,49 @@ class MobileStore:
 
     def status(self, *, proof=None) -> dict:
         self.cleanup()
-        with (self.transaction(read_only=True) if proof else self.transaction()) as conn:
-            version = self._snapshot_version(conn) if proof else None
-            device = self.active_device(conn)
-            if proof:
-                proof.check_producer(conn, device)
-            if device is None:
-                return {"connected": False, "metrics": {}}
-            manifest = json.loads(device["manifest"]) if device["manifest"] else {}
-            cursor, _ = history.progress(conn, device["id"])
-            result = {
-                **({"history": cursor} if cursor else {}),
-                "connected": True,
-                "confirmed_metrics": json.loads(device["metrics"]),
-                "device": {"id": device["id"], "name": device["name"], "app_version": device["app_version"],
-                           "last_contact_at": device["last_seen"]},
-                "metrics": {
-                    row["metric"]: {"synced_at": row["synced_at"],
-                                    "last_failure": json.loads(row["last_failure"]) if row["last_failure"] else None}
-                    for row in conn.execute("SELECT * FROM metric_sync WHERE device_id=?", (device["id"],))
-                },
-                "background_delivery": manifest.get("background_delivery", False),
-                "live": bool(device["polling_until"] and device["polling_until"] > _now()),
-            }
-            if proof:
-                conn.commit()
-                self._release_snapshot(conn, version, proof)
-            return result
+        for _ in self._attempts(proof is not None, proof):
+            with (self.transaction(read_only=True) if proof else self.transaction()) as conn:
+                version = self._snapshot_version(conn) if proof else None
+                device = self.active_device(conn)
+                if proof:
+                    proof.check_producer(conn, device)
+                if device is None:
+                    return {"connected": False, "metrics": {}}
+                result = self._status_snapshot(conn, device)
+                if proof:
+                    conn.commit()
+                    if not self._release_snapshot(conn, version, proof):
+                        continue
+                return result
+        raise MobileError("health_read_changed", 409)
+
+    @staticmethod
+    def _status_snapshot(conn, device):
+        manifest = json.loads(device["manifest"]) if device["manifest"] else {}
+        cursor, _ = history.progress(conn, device["id"])
+        return {
+            **({"history": cursor} if cursor else {}),
+            "connected": True,
+            "confirmed_metrics": json.loads(device["metrics"]),
+            "device": {"id": device["id"], "name": device["name"], "app_version": device["app_version"],
+                       "last_contact_at": device["last_seen"]},
+            "metrics": {
+                row["metric"]: {"synced_at": row["synced_at"],
+                                "last_failure": json.loads(row["last_failure"]) if row["last_failure"] else None}
+                for row in conn.execute("SELECT * FROM metric_sync WHERE device_id=?", (device["id"],))
+            },
+            "background_delivery": manifest.get("background_delivery", False),
+            "live": bool(device["polling_until"] and device["polling_until"] > _now()),
+        }
+
+    @staticmethod
+    def _attempts(optimistic, proof):
+        for attempt in range(3 if optimistic else 1):
+            if attempt and proof:
+                # Original preflight ran before private open. Repeat it outside
+                # *all* private transactions, against that same proof attempt.
+                proof.check_external()
+            yield attempt
 
     @staticmethod
     def _snapshot_version(conn):
@@ -1034,7 +1050,7 @@ class MobileStore:
         conn.execute('BEGIN IMMEDIATE')
         unchanged = cls._snapshot_version(conn) == version
         if proof:
-            proof.check_release(conn, unchanged)
+            proof.check_release(conn)  # Authority or age change is a miss, never a retry.
         return unchanged
 
     def calendar_today(self) -> date:
@@ -1072,7 +1088,7 @@ class MobileStore:
         # Pin its enrollment and owner across retries; recompute all read inputs
         # on each attempt, never carry forward a winner or cursor.
         enrollment = None
-        for _ in range(3 if optimistic and proof is None else 1):
+        for _ in self._attempts(optimistic, proof):
             with self.transaction(read_only=optimistic) as conn:
                 # Both fences on the same connection: data_version is connection-local.
                 version = self._snapshot_version(conn) if optimistic else None

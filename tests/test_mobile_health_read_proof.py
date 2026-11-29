@@ -336,18 +336,36 @@ def test_preloaded_config_cannot_validate_across_pairing_rotation(store, paired_
             assert mobile_read_proof.validate_schedule_proof_locked(before, reg, health_conn=db) is None
 
 
-def test_malformed_proof_cannot_open_or_clean_private_store(store, paired_service, monkeypatch):
+@pytest.mark.parametrize('invalid', ['missing_subject', 'missing_attempt', 'unknown_field', 'expired'])
+def test_rejected_proof_stays_non_authorizing_across_offline_sweep(store, paired_service, monkeypatch, invalid):
     import json
+    ticks, _, _ = paired_service
     sweep()
-    path = mobile_read_proof._path()
-    record = json.loads(path.read_bytes())
-    del record['subject']
-    path.write_text(json.dumps(record))
-    def unexpected(*args, **kwargs):
-        pytest.fail('invalid attestation reached private SQLite')
-    monkeypatch.setattr(mobile_read_proof, 'MobileStore', unexpected)
+    # Isolated in-memory slot. Exercise both consumers of old evidence (CLI
+    # and reservation), not just the schema validator in isolation.
+    slot = [mobile_read_proof._slot().copy()]
+    if invalid.startswith('missing_'):
+        del slot[0][invalid.removeprefix('missing_')]
+    elif invalid == 'unknown_field':
+        slot[0]['unknown'] = True
+    else:
+        ticks[0] += 180
+    monkeypatch.setattr(mobile_read_proof, '_slot', lambda: slot[0].copy())
+    monkeypatch.setattr(mobile_read_proof, 'write_atomic', lambda _, data: slot.__setitem__(0, json.loads(data)))
+    with monkeypatch.context() as unavailable:
+        calls = offline(unavailable)
+        def denied_without_private_open():
+            with monkeypatch.context() as no_private:
+                no_private.setattr(mobile_read_proof, 'MobileStore', lambda *a, **kw: pytest.fail('opened private SQLite'))
+                assert not run('status')['read_allowed']
+        denied_without_private_open()
+        sweep()
+        assert 'verified' not in slot[0]
+        denied_without_private_open()
+        assert len(calls) == 3
+    sweep()  # A fresh live observation, not the rejected record, can authorize again.
     calls = offline(monkeypatch)
-    assert not run('status')['read_allowed'] and len(calls) == 1
+    assert run('status')['read_allowed'] and not calls
 
 
 @pytest.mark.parametrize('command', ['status', 'read'])
@@ -384,7 +402,7 @@ def test_release_orders_a_real_retirement_at_final_registry_select(store, paired
 
 
 @pytest.mark.parametrize('command', ['status', 'read'])
-@pytest.mark.parametrize('change', ['promote', 'private_calendar', 'grant', 'expired'])
+@pytest.mark.parametrize('change', ['promote', 'grant', 'expired'])
 def test_final_fences_discard_staged_device_result(store, paired_service, monkeypatch, command, change):
     from storage import device_functions
 
@@ -413,9 +431,6 @@ def test_final_fences_discard_staged_device_result(store, paired_service, monkey
                 code = store.issue_pairing(expansion['id'], identity)
                 store.manifest(store.active_device(), heart_manifest(list(METRICS), pairing_code=code['pairing_code'],
                                                                       request_id=expansion['id']))
-            elif change == 'private_calendar':
-                with store.transaction() as db:
-                    db.execute('UPDATE devices SET manifest=? WHERE id=?', ('{"timezone":"Pacific/Honolulu"}', mid))
     monkeypatch.setattr(mobile_read_proof.ReadAdmission, 'check_external', between_snapshots)
     if command == 'status':
         assert not run(command)['read_allowed']
@@ -423,6 +438,73 @@ def test_final_fences_discard_staged_device_result(store, paired_service, monkey
         with pytest.raises(MobileError, match='instance_eligibility_unavailable'):
             run(command)
     assert len(checks) == 2 and len(calls) == 1
+    with store.transaction() as db:
+        assert not db.execute("SELECT 1 FROM accesses WHERE operation='health.read'").fetchone()
+
+
+@pytest.mark.parametrize('command', ['status', 'read'])
+@pytest.mark.parametrize('writes', [1, 2, 3])
+def test_benign_commits_restage_under_same_proof_with_bounded_retries(store, paired_service, monkeypatch, command, writes):
+    sweep()
+    calls = offline(monkeypatch)
+    original = mobile_read_proof.ReadAdmission.check_external
+    attempts = []
+    def between_snapshots(proof):
+        original(proof)
+        attempts.append(proof)
+        if len(attempts) % 2 == 0 and len(attempts) // 2 <= writes:
+            with store.transaction() as db:
+                db.execute('UPDATE devices SET polling_until=?', (f'2099-01-0{len(attempts)}',))
+    monkeypatch.setattr(mobile_read_proof.ReadAdmission, 'check_external', between_snapshots)
+    if writes == 3 and command == 'read':
+        with pytest.raises(MobileError, match='instance_eligibility_unavailable'):
+            run(command)
+    else:
+        result = run(command)
+        if command == 'status':
+            assert result['read_allowed'] is (writes < 3)
+            if writes < 3:
+                assert result['live']  # Restaged after the polling update.
+        else:
+            assert result['metrics']
+    assert len(set(attempts)) == 1 and len(attempts) == 2 * min(writes + 1, 3)
+    assert len(calls) == int(writes == 3)
+    with store.transaction() as db:
+        assert db.execute("SELECT count(*) FROM accesses WHERE operation='health.read'").fetchone()[0] == int(
+            command == 'read' and writes < 3)
+
+
+def test_retry_recomputes_the_relative_calendar_before_audit(store, paired_service, monkeypatch):
+    sweep()
+    calls = offline(monkeypatch)
+    original = mobile_read_proof.ReadAdmission.check_external
+    checks = []
+    def change_calendar(proof):
+        original(proof)
+        checks.append(True)
+        if len(checks) == 2:
+            with store.transaction() as db:
+                db.execute('UPDATE devices SET manifest=?', ('{"timezone":"Pacific/Honolulu"}',))
+    monkeypatch.setattr(mobile_read_proof.ReadAdmission, 'check_external', change_calendar)
+    assert run('read')['metrics'] and len(checks) == 4 and not calls
+    with store.transaction() as db:
+        days = [r[0] for r in db.execute("SELECT to_day FROM accesses WHERE operation='health.read'")]
+        assert days == [store._calendar_today(db).isoformat()]
+
+
+@pytest.mark.parametrize('command', ['status', 'read'])
+def test_wrong_manifest_shape_never_escapes_staging(store, paired_service, monkeypatch, command):
+    sweep()
+    with store.transaction() as db:
+        db.execute('UPDATE devices SET manifest=?', ('[]',))
+    calls = offline(monkeypatch)
+    if command == 'status':
+        result = run(command)
+        assert not result['read_allowed'] and 'device' not in result
+    else:
+        with pytest.raises(MobileError, match='instance_eligibility_unavailable'):
+            run(command)
+    assert len(calls) == 1
     with store.transaction() as db:
         assert not db.execute("SELECT 1 FROM accesses WHERE operation='health.read'").fetchone()
 

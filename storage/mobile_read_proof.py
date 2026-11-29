@@ -201,8 +201,11 @@ def reserve(store, config, observed):
                           intent=_intent_generation(reg, dev['id']), grant=dev['grant'],
                           association=_association(reg, dev['id']))
             old = _slot()
-            if all(old.get(k) == v for k, v in record.items()):
-                record['verified'] = old.get('verified')
+            # Only carry an already-admissible timestamp, never repair invalid
+            # evidence into a positive reservation while a live check is pending.
+            if (_age(old) is not None and all(old[k] == v for k, v in record.items())
+                    and MobileStore.read_owner_settled(db, dev['owner_subject'])):
+                record['verified'] = old['verified']
             record['attempt'] = secrets.token_hex(16)
             write_atomic(_path(), json.dumps(record))
             return record, suspend_elapsed()
@@ -262,9 +265,7 @@ class ReadAdmission:
         if not _private_admits(self.record, db):
             raise _Miss
 
-    def check_release(self, db, unchanged):
-        if not unchanged:
-            raise _Miss
+    def check_release(self, db):
         self.check_private(db)
         if _age(self.record) is None:
             raise _Miss
@@ -280,9 +281,10 @@ def local_result(operation):
         proof.check_external()
         store = MobileStore(existing_only=True)  # No config/registry lock across any private work.
         return operation(store, proof)
-    except (_Miss, MobileError, LookupError, TypeError, ArithmeticError):
-        # Even a device-derived error (e.g. an invalid stored timezone) stays
-        # private until authorized. The original live operation owns diagnostics.
+    except Exception:
+        # The entire optional producer (private open, parsing, reduction and
+        # commit) is speculative. Only the live path may return a diagnostic.
+        # Do not log device-derived exceptions or intercept process cancellation.
         return None
 
 
