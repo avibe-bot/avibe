@@ -21,6 +21,8 @@ final class DeviceLinkTests: XCTestCase {
     private var randomCount = 0
     private var live = true
     private var clock = Date(timeIntervalSince1970: 1_000_000)
+    private var active = true
+    private var route: DeviceChannelRoute = .normal
 
     override func setUp() async throws {
         let suite = "DeviceLinkTests.\(UUID().uuidString)"
@@ -33,23 +35,31 @@ final class DeviceLinkTests: XCTestCase {
         live = true
     }
 
-    private func makeCoordinator() -> DeviceLinkCoordinator {
-        DeviceLinkCoordinator(
+    /// A coordinator as after launch, once avibe.bot confirmed account-1
+    /// (`confirmed: false`: before that answer).
+    private func makeCoordinator(confirmed: Bool = true) -> DeviceLinkCoordinator {
+        let coordinator = DeviceLinkCoordinator(
             store: store,
             defaults: defaults,
             client: channel,
             shellVersion: shellVersion,
-            route: { _ in .normal },
+            route: { [weak self] _ in self?.route ?? .unavailable },
             manifestBody: { ["contract": 1] },
-            adoption: { [unowned self] _, _ in self.adoption },
-            random: { [unowned self] bytes in
+            adoption: { [weak self] _, _ in self?.adoption ?? .blocked },
+            random: { [weak self] bytes in
+                guard let self else { return nil }
                 self.randomCount += 1
                 // Deterministic and distinct, in the real lengths.
                 let seed = Data(SHA256.hash(data: Data("r\(self.randomCount)".utf8)))
                 return DeviceLinkEncoding.base64url(seed.prefix(bytes))
             },
-            now: { [unowned self] in self.clock }
+            now: { [weak self] in self?.clock ?? Date() },
+            isActive: { [weak self] in self?.active ?? false }
         )
+        if confirmed {
+            coordinator.authenticated(accountID: "account-1", instanceIDs: ["instance-1", "instance-2"])
+        }
+        return coordinator
     }
 
     private func context(
@@ -66,7 +76,7 @@ final class DeviceLinkTests: XCTestCase {
         )
     }
 
-    private var isLive: @MainActor () -> Bool { { [unowned self] in self.live } }
+    private var isLive: @MainActor () -> Bool { { [weak self] in self?.live ?? false } }
 
     private func answer(_ outcome: DeviceLinkOutcome) throws -> [String: Any] {
         guard case .answer(let answer) = outcome else {
@@ -436,7 +446,88 @@ final class DeviceLinkTests: XCTestCase {
         }
     }
 
+    func testARedeemNeverGoesAroundTheInstancesRoute() async throws {
+        let coordinator = makeCoordinator()
+        let (attempt, _) = try await challenge(coordinator, context())
+        route = .unavailable
+        let body = try answer(await coordinator.redeem(context(), attempt: attempt, code: code, isCurrent: isLive))
+        XCTAssertEqual(body["reason"] as? String, "unavailable")
+        XCTAssertTrue(channel.requests.isEmpty)
+        XCTAssertEqual(store.records.first?.candidate?.sent, false)
+
+        route = .listener(port: 4711, allowsFailover: false)
+        let (next, _) = try await challenge(coordinator, context())
+        channel.respond = { _ in DeviceChannelResponse(status: 200, body: self.linkedBody(), retryAfter: nil) }
+        _ = try answer(await coordinator.redeem(context(), attempt: next, code: code, isCurrent: isLive))
+        XCTAssertEqual(channel.requests.first?.route, .listener(port: 4711, allowsFailover: false))
+    }
+
+    /// The window in which a carried candidate may still be installed runs
+    /// from the redeem, not from the challenge: a page may take its time.
+    func testALateRedeemsCandidateStaysWithdrawableUntilItsOwnCodeCannotRedeem() async throws {
+        let coordinator = makeCoordinator()
+        let (attempt, _) = try await challenge(coordinator, context())
+        let bearer = try XCTUnwrap(store.records.first?.candidate?.bearer)
+        clock = clock.addingTimeInterval(170)
+        channel.respond = { _ in throw URLError(.timedOut) }
+        _ = try answer(await coordinator.redeem(context(), attempt: attempt, code: code, isCurrent: isLive))
+        clock = clock.addingTimeInterval(30)
+        channel.respond = { _ in DeviceChannelResponse(status: 401, body: nil, retryAfter: nil) }
+        coordinator.signedOut()
+        await coordinator.withdrawPending()
+        XCTAssertEqual(store.revokes.map(\.bearer), [bearer], "200 s after the challenge, 30 s after the redeem")
+        clock = clock.addingTimeInterval(DeviceLinkCandidate.codeLifetime)
+        await coordinator.withdrawPending()
+        XCTAssertTrue(store.revokes.isEmpty)
+    }
+
     // MARK: Account changes
+
+    func testNothingIsUsedUntilTheAccountIsConfirmedAfterLaunch() async throws {
+        store.records = [linkedRecord(shellVersion: shellVersion)]
+        let coordinator = makeCoordinator(confirmed: false)
+        guard case .forbidden = await coordinator.challenge(context(), isCurrent: isLive) else {
+            return XCTFail("the account state is unknown until avibe.bot answers")
+        }
+        XCTAssertTrue(channel.requests.isEmpty)
+        coordinator.authenticated(accountID: "account-1", instanceIDs: ["instance-1"])
+        let body = try answer(await coordinator.challenge(context(), isCurrent: isLive))
+        XCTAssertEqual(body["state"] as? String, "linked")
+    }
+
+    func testAWithdrawalWaitsForTheFrontAndTheInstancesRoute() async throws {
+        store.records = [linkedRecord(shellVersion: shellVersion)]
+        let coordinator = makeCoordinator()
+        channel.respond = { _ in DeviceChannelResponse(status: 204, body: nil, retryAfter: nil) }
+        active = false
+        coordinator.signedOut()
+        await coordinator.withdrawPending()
+        XCTAssertTrue(channel.requests.isEmpty)
+        active = true
+        route = .unavailable
+        await coordinator.withdrawPending()
+        XCTAssertTrue(channel.requests.isEmpty)
+        XCTAssertEqual(store.revokes.count, 1)
+        route = .listener(port: 4711, allowsFailover: false)
+        await coordinator.withdrawPending()
+        XCTAssertEqual(channel.requests.last?.route, .listener(port: 4711, allowsFailover: false))
+        XCTAssertTrue(store.revokes.isEmpty)
+    }
+
+    func testAWithdrawalUnderAnEarlierAddressStillBlocksANewLink() async throws {
+        let coordinator = makeCoordinator()
+        let moved = linkedRecord(shellVersion: shellVersion)
+        store.records = [DeviceLinkRecord(
+            accountID: moved.accountID, instanceID: moved.instanceID, origin: "https://old-address.example",
+            installationID: moved.installationID, current: moved.current, candidate: nil
+        )]
+        for _ in 0..<2 {
+            let body = try answer(await coordinator.challenge(context(), isCurrent: isLive))
+            XCTAssertEqual(body["reason"] as? String, "revoke_pending")
+        }
+        XCTAssertTrue(channel.requests.allSatisfy { $0.method == "DELETE" && $0.origin == "https://old-address.example" })
+        XCTAssertNil(store.records.first?.candidate)
+    }
 
     func testSignOutEndsEveryLinkButKeepsTheV1Marks() async throws {
         let coordinator = makeCoordinator()
@@ -484,6 +575,7 @@ final class DeviceLinkTests: XCTestCase {
         store.locked = true
         coordinator.signedOut()
         store.locked = false
+        coordinator.authenticated(accountID: "account-1", instanceIDs: ["instance-1"])
         // The old link is not used: it is withdrawn first.
         let body = try answer(await coordinator.challenge(context(), isCurrent: isLive))
         XCTAssertEqual(body["reason"] as? String, "revoke_pending")
@@ -575,6 +667,7 @@ final class DeviceLinkTests: XCTestCase {
             store: keychain, defaults: defaults, client: channel, shellVersion: shellVersion,
             route: { _ in .normal }, manifestBody: { [:] }, adoption: { _, _ in .none }
         )
+        coordinator.authenticated(accountID: "account-1", instanceIDs: [])
         let body = try answer(await coordinator.challenge(context(), isCurrent: isLive))
         XCTAssertEqual(body["state"] as? String, "challenge")
         XCTAssertEqual(try keychain.load().links.count, 1)

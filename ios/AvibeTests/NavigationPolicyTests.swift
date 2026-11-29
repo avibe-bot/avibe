@@ -5239,6 +5239,83 @@ extension NavigationPolicyTests {
         }
     }
 
+    /// What counts as the instance's own live document for the device
+    /// link's admission (#4510): a live commit, or the cached page once the
+    /// instance positively served the same bytes at its own URL in this
+    /// navigation generation. Connecting, a redirect to the same bytes, or a
+    /// cached page left behind by a held live load does not count.
+    @MainActor
+    func testOnlyALiveOrPositivelyMatchedDocumentCountsAsLive() async throws {
+        let cached = "<!doctype html><title>cached</title>"
+        let rows: [(name: String, cache: Bool, signedIn: Bool, redirects: Bool, holdAfterCache: Bool, live: Bool)] = [
+            ("live load", false, true, false, false, true),
+            ("cached, matched", true, true, false, false, true),
+            ("cached, same bytes behind a redirect", true, true, true, false, false),
+            ("cached, sign-in needed, live load held", true, false, false, true, false),
+        ]
+        for row in rows {
+            let signedIn = row.signedIn
+            let redirects = row.redirects
+            let server = try LocalHTTPServer { request in
+                switch request.path {
+                case "/api/session":
+                    return .json(signedIn ? #"{"authenticated":true}"# : #"{"remote":true,"authenticated":false}"#)
+                case "/" where redirects:
+                    return LocalHTTPResponse(status: 302, headers: [("Location", "/landing")], body: Data())
+                case "/", "/landing":
+                    return .html(cached)
+                default:
+                    return .status(404)
+                }
+            }
+            let baseURL = try await server.start()
+            defer { server.stop() }
+            let origin = try XCTUnwrap(WebOrigin(url: baseURL, requiresHTTPS: false))
+            let page = RuntimeCachedPage(
+                url: origin.url,
+                headers: ["Content-Type": "text/html; charset=utf-8"],
+                body: Data(cached.utf8),
+                capturedAt: Date()
+            )
+            var gate = DirectLoadGate.open
+            var connected = 0
+            var events: [RuntimeNavigationEvent] = []
+            let holdAfterCache = row.holdAfterCache
+            let controller = WebViewController(
+                instanceOrigin: origin,
+                websiteDataStore: .nonPersistent(),
+                directLoadGate: { gate },
+                runtimeNavigationChanged: { event in
+                    events.append(event)
+                    if holdAfterCache, event.stage == .finished, event.fromCache { gate = .held }
+                },
+                pageCache: row.cache ? RuntimePageCacheAccess(load: { page }, store: { _ in }) : nil,
+                cachedPageConnected: { connected += 1 },
+                didStartLoading: {},
+                didFinishLoading: {},
+                didFailLoading: {}
+            )
+            let window = host(controller)
+            defer { window.isHidden = true }
+            try await waitUntil { events.contains { $0.stage == .finished } }
+            if row.live {
+                try await waitUntil { controller.hasLivePrimaryDocument }
+            } else {
+                // Whatever the instance answered has been answered.
+                try await waitUntil { connected == 1 || events.contains { $0.stage == .started && !$0.fromCache } }
+                let clock = ContinuousClock()
+                let settled = clock.now.advanced(by: .seconds(2))
+                while clock.now < settled {
+                    XCTAssertFalse(controller.hasLivePrimaryDocument, row.name)
+                    try await Task.sleep(for: .milliseconds(50))
+                }
+                let webView = try primaryWebView(of: controller)
+                let title = try await webView.evaluateJavaScript("document.title") as? String
+                XCTAssertEqual(title, "cached", row.name)
+            }
+        }
+    }
+
     /// A cached page of another build than the instance's is replaced by the
     /// live page through the load gate: held while the gate is held, with the
     /// cached page on screen and nothing failed, then made once when it

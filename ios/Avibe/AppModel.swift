@@ -452,7 +452,8 @@ final class AppModel: ObservableObject {
             let identity: HealthDeviceIdentity?
             do { identity = try self.healthCredentials.load() } catch { return .blocked }
             return identity?.accountID == accountID && identity?.instanceID == instanceID ? .blocked : .none
-        }
+        },
+        isActive: { UIApplication.shared.applicationState == .active }
     )
     private var pendingRuntimeReleaseBarriers: [
         WebsiteDataStoreReleaseBarrier

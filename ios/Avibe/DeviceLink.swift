@@ -66,12 +66,18 @@ struct DeviceLinkCandidate: Codable, Equatable {
     /// A redeem carried it and no answer came back: the instance may have
     /// installed it. Asked about once (manifest) before another is made.
     var sent: Bool
-    /// When its challenge went out. Its code lives 120 s from about then;
-    /// past `redeemableUntil` no redeem can install this bearer any more.
+    /// When its challenge went out.
     let issuedAt: Date
+    /// When the redeem that carries it was sent. Its code was issued before
+    /// that and lives 120 s, so past `redeemableUntil` no redeem can
+    /// install this bearer any more.
+    var sentAt: Date?
 
-    var redeemableUntil: Date { issuedAt.addingTimeInterval(DeviceLinkCandidate.codeLifetime) }
-    /// The code's 120 s, and room for a redeem the instance handles late.
+    var redeemableUntil: Date {
+        (sentAt ?? issuedAt).addingTimeInterval(DeviceLinkCandidate.codeLifetime)
+    }
+    /// The code's 120 s, the redeem's own deadline, and room for an
+    /// instance that handles it late.
     static let codeLifetime: TimeInterval = 180
 }
 
@@ -434,6 +440,9 @@ final class DeviceLinkCoordinator {
     private let adoption: @MainActor (_ accountID: String, _ instanceID: String) -> DeviceLinkAdoption
     private let random: (Int) -> String?
     private let now: () -> Date
+    /// Whether the App is in front: withdrawals go out only then, when the
+    /// instance's route can be read for what it is.
+    private let isActive: @MainActor () -> Bool
 
     /// Bindings with a call running.
     private var busy: Set<String> = []
@@ -444,9 +453,9 @@ final class DeviceLinkCoordinator {
     /// one writes nothing.
     private(set) var eraseGeneration = 0
     /// The account session lapsed, or its state is unknown (a second factor
-    /// pending, no answer): no link is used, and none is dropped, until
-    /// avibe.bot confirms the same account again.
-    private(set) var suspended = false
+    /// pending, no answer yet since launch): no link is used, and none is
+    /// dropped, until avibe.bot confirms the account.
+    private(set) var suspended = true
     private let pendingEraseKey = "deviceLink.erasePending"
     private let defaults: UserDefaults
 
@@ -459,9 +468,11 @@ final class DeviceLinkCoordinator {
         manifestBody: @escaping @MainActor () -> [String: Any],
         adoption: @escaping @MainActor (String, String) -> DeviceLinkAdoption,
         random: @escaping (Int) -> String? = DeviceLinkEncoding.random(bytes:),
-        now: @escaping () -> Date = Date.init
+        now: @escaping () -> Date = Date.init,
+        isActive: @escaping @MainActor () -> Bool = { true }
     ) {
         self.now = now
+        self.isActive = isActive
         self.store = store
         self.defaults = defaults
         self.marks = DeviceChannelV1Marks(defaults: defaults)
@@ -561,13 +572,15 @@ final class DeviceLinkCoordinator {
         case .locked: return Self.unavailable("keychain_locked")
         case .unavailable: return Self.unavailable("local_state_unavailable")
         }
-        if state.revokes.contains(where: { $0.origin == context.origin && $0.instanceID == context.instanceID }) {
+        // Matched on the instance alone: a link it holds under an earlier
+        // address is still a link of this iPhone there.
+        if state.revokes.contains(where: { $0.instanceID == context.instanceID }) {
             // An ended link this instance has not confirmed withdrawn comes
             // first: no new one is attempted while it may still be live.
             await withdrawPending()
             guard generation == eraseGeneration, isCurrent() else { return .forbidden }
             guard case .state(let after) = load() else { return Self.unavailable("local_state_unavailable") }
-            guard !after.revokes.contains(where: { $0.origin == context.origin && $0.instanceID == context.instanceID })
+            guard !after.revokes.contains(where: { $0.instanceID == context.instanceID })
             else {
                 return Self.unavailable("revoke_pending")
             }
@@ -725,6 +738,7 @@ final class DeviceLinkCoordinator {
         guard route != .unavailable else { return Self.failed("unavailable") }
         // From here the instance may install it: kept until known either way.
         record.candidate?.sent = true
+        record.candidate?.sentAt = now()
         guard write(record, replacing: context) else { return Self.failed("unavailable") }
 
         let response = try? await client.send(
@@ -807,7 +821,8 @@ final class DeviceLinkCoordinator {
     /// Signed out by the person: every link ends now, and its bearer is
     /// kept only to withdraw it from its instance (`DeviceLinkRevoke`).
     func signedOut() {
-        suspended = false
+        // No account now: nothing is used until one is confirmed.
+        suspended = true
         eraseGeneration += 1
         attempts.removeAll()
         let ended = update { state in state.links.forEach { state.retire($0) } }
@@ -847,22 +862,30 @@ final class DeviceLinkCoordinator {
     /// launch, when the network returns, after a link ends, and before a
     /// new link to an instance that has one pending.
     func withdrawPending() async {
-        if let withdrawing {
-            await withdrawing.value
-            return
+        // A pass already running may have read the state before this call:
+        // it is waited for, and a pass of this call's own follows.
+        while let running = withdrawing {
+            await running.value
         }
-        let pass = Task { @MainActor in await self.withdrawOnce() }
+        // Cleared by the pass itself as it ends, so a waiter never finds a
+        // finished pass still registered.
+        let pass = Task { @MainActor in
+            await self.withdrawOnce()
+            self.withdrawing = nil
+        }
         withdrawing = pass
         await pass.value
-        withdrawing = nil
     }
 
     private func withdrawOnce() async {
-        guard case .state(let state) = load(), !state.revokes.isEmpty else { return }
+        guard isActive(), case .state(let state) = load(), !state.revokes.isEmpty else { return }
         for revoke in state.revokes {
+            // Never around the instance's route policy: a held or foreign
+            // port waits for the next pass.
             let route = route(revoke.origin)
+            guard route != .unavailable, isActive() else { continue }
             let response = try? await client.send(
-                origin: revoke.origin, route: route == .unavailable ? .normal : route,
+                origin: revoke.origin, route: route,
                 bearer: revoke.bearer, method: "DELETE", path: .link, body: nil,
                 timeout: Self.manifestSeconds
             )
