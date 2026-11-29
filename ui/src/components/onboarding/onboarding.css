@@ -2186,10 +2186,14 @@ details.onboarding-assistant-error > summary { margin-top: 0; }
    window wraps the sentence instead of pushing the link off the screen.
    The line wears the providers summary's type, and the link is centred on the sentence
    rather than baseline-aligned: its icon would otherwise lift it above the text. */
-.onboarding-setup-hint-line { display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; gap: 6px; }
+.onboarding-setup-hint-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 4px 10px;
+}
 .onboarding-setup-hint-line, .onboarding-setup-hint-line > * { font-size: var(--ob-cap-fs); line-height: 1.5; }
-.onboarding-setup-hint-line > span { grid-column: 2; }
-.onboarding-setup-hint-line > :not(span) { grid-column: 3; justify-self: start; }
 
 /* ---- Phones: one scrolling column ----------------------------------------- */
 
