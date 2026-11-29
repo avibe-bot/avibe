@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+from datetime import datetime, timezone
+import json
+import os
+
 import pytest
 
 from tests.ui_server_test_helpers import (
@@ -320,6 +324,32 @@ def test_desktop_update_request_preconditions(
     )
     assert response.status_code == status
     assert response.get_json()["error"] == expected
+
+
+def test_other_surface_sees_local_install_without_enqueuing_another_action(monkeypatch, tmp_path):
+    monkeypatch.setenv("AVIBE_DESKTOP_MANAGED_RUNTIME", "1")
+    monkeypatch.setenv("AVIBE_COMPUTER_USE_STATE_DIR", str(tmp_path))
+    now = datetime.now(timezone.utc).isoformat()
+    (tmp_path / "update-status.json").write_text(json.dumps({
+        "schema_version": 1, "current": "3.2.3", "latest": TARGET, "has_update": True,
+        "host_actions": ["check", "install"],
+        "install": {"target": TARGET, "started_at": now, "shell_pid": os.getpid(), "restarting_at": None},
+    }), encoding="utf-8")
+    client = app.test_client()
+    base = "http://127.0.0.1"
+    snapshot = client.get("/api/version", base_url=base).get_json()
+    assert snapshot["managed_by"] == "desktop" and snapshot["remote_request"] is None
+    assert snapshot["install"] == {"phase": "installing", "target": TARGET, "started_at": now}
+
+    async def no_interruptions():
+        return UpgradeInterruptions(0, 0, 0)
+
+    monkeypatch.setattr("vibe.upgrade_interruptions.count_upgrade_interruptions", no_interruptions)
+    for path, body in [("/api/desktop/update/request", {"target_version": TARGET}), ("/api/update/check", {})]:
+        response = client.post(path, json=body, base_url=base, headers=csrf_headers(client, base))
+        assert response.status_code == 409 and response.get_json()["error"] == "update_in_progress"
+    assert not (tmp_path / "desktop-update-request.json").exists()
+    assert not (tmp_path / "desktop-update-control.json").exists()
 
 
 def test_desktop_update_request_expires_when_shell_does_not_ack(monkeypatch, tmp_path) -> None:

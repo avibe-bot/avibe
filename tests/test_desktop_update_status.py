@@ -1,3 +1,5 @@
+from datetime import datetime, timedelta, timezone
+import os
 from pathlib import Path
 
 import pytest
@@ -43,6 +45,7 @@ def test_old_status_defaults_remote_fields_without_losing_update() -> None:
         "auto_update": None,
         "remote_install_allowed": False,
         "remote_request": None,
+        "install": None,
         "host_actions": [],
         "control_request": None,
     }
@@ -57,6 +60,24 @@ CHECK_RECORD = {
     "has_update": False,
     "checked_at": "2026-11-13T06:34:00Z",
 }
+
+
+def test_only_a_live_local_install_or_bounded_handoff_can_mask_the_offer():
+    now = datetime.now(timezone.utc)
+    start = now.isoformat()
+    record = {**CHECK_RECORD, "latest": "3.2.6", "has_update": True}
+    writer = {"target": "3.2.6", "started_at": start, "shell_pid": os.getpid(), "restarting_at": None}
+    for changes, phase in [
+        ({}, "installing"),
+        ({"started_at": "1970-01-01T00:00:00Z"}, None),  # PID reused
+        ({"shell_pid": -1}, None),
+        ({"target": {}}, None),
+        ({"restarting_at": start}, "restarting"),
+        ({"started_at": (now - timedelta(hours=1)).isoformat(), "restarting_at": (now - timedelta(minutes=10)).isoformat()}, None),
+    ]:
+        parsed = parse_desktop_update_status({**record, "install": {**writer, **changes}})
+        assert parsed["has_update"] and parsed["phase"] == "available"
+        assert parsed["install"] == ({"target": "3.2.6", "started_at": start, "phase": phase} if phase else None)
 
 
 def test_the_check_result_version_channel_and_time_are_relayed() -> None:
@@ -131,6 +152,7 @@ def test_remote_status_is_relayed_and_bad_remote_fields_degrade_independently() 
         "auto_update": None,
         "remote_install_allowed": True,
         "remote_request": payload["remote_request"],
+        "install": None,
         "host_actions": [],
         "control_request": None,
     }
@@ -147,6 +169,7 @@ def test_remote_status_is_relayed_and_bad_remote_fields_degrade_independently() 
         "auto_update": None,
         "remote_install_allowed": False,
         "remote_request": None,
+        "install": None,
         "host_actions": [],
         "control_request": None,
     }
