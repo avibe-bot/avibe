@@ -8200,7 +8200,8 @@ def test_native_reauth_logout_spawn_failure_restores_prior_supply(tmp_path):
     )
 
 
-def test_hub_reauth_requires_acknowledgement_then_materializes(tmp_path):
+@pytest.mark.parametrize("entrypoint", ["poll", "retry-start", "submit"])
+def test_hub_reauth_requires_acknowledgement_then_materializes(tmp_path, entrypoint):
     service, store, adapter = _service(tmp_path)
     source = ModelHubSourceConfig(
         id="src_huboauth01",
@@ -8245,6 +8246,17 @@ def test_hub_reauth_requires_acknowledgement_then_materializes(tmp_path):
             "credential_ref": "cred_hub_new",
         }
     )
+    if entrypoint == "retry-start":
+        retry = asyncio.run(service.reauth_source(source.id, {"acknowledge_irreversible": True}))
+        assert retry["flow"]["state"] == "success"
+        assert service.oauth_flows.binding(flow["flow_id"]).completed
+    elif entrypoint == "submit":
+        async def cannot_submit_again(*args):
+            raise AssertionError("terminal grant was resubmitted")
+
+        adapter.submit_oauth = cannot_submit_again
+        asyncio.run(service.oauth_submit({"flow_id": flow["flow_id"], "value": "unused"}))
+        assert service.oauth_flows.binding(flow["flow_id"]).completed
     result = asyncio.run(service.oauth_status(flow["flow_id"]))
 
     assert result["recovered"] is True
@@ -9202,6 +9214,7 @@ def test_orphaned_hub_reauth_fails_when_ref_cleanup_is_not_durable(tmp_path):
     assert exc_info.value.code == "engine_down"
     assert adapter.revoked[-1] == "cred_hub_orphan"
     assert service.revocations.list() == []
+    assert service.oauth_flows.binding(flow["flow_id"]) is not None
 
 
 @pytest.mark.parametrize(
@@ -9326,6 +9339,21 @@ def test_hub_reauth_returns_terminal_tail_when_registry_completion_fails(
     assert store.config.sources[0].credential_generation is not None
     assert service.inventory_receipts.read(store.config.sources[0]) is None
     assert completion_calls == (2 if registry_failure == "missing" else 1)
+
+    # An observed listing can land before the registry is writable again.
+    # Replaying the committed grant must not create a different identity.
+    async def replay():
+        committed = store.config.sources[0]
+        generation = committed.credential_generation
+        await service.inventory_receipts.publish(
+            committed, service.inventory_receipts.ticket(), [DiscoveredModel(id="observed-between-polls")],
+        )
+        service.oauth_flows.complete = original_complete
+        await service.oauth_status(flow["flow_id"])
+        assert store.config.sources[0].credential_generation == generation
+        assert service.inventory_receipts.read(store.config.sources[0]) == ("observed-between-polls",)
+
+    asyncio.run(replay())
 
 
 def test_failed_same_handle_hub_reauth_sync_requires_user_action(tmp_path, caplog):

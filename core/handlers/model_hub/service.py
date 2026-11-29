@@ -3408,7 +3408,9 @@ class ModelHubService:
         if source.protocol == "search":
             _maintain_search_service_order(config, source.id, add=True)
         self._apply_source_placement(config, source)
-        seeded = config.vibey_supply_pending and await self._seed_vibey(config)
+        defer_seed = (source.kind == "subscription" and source.supply_channel == "hub"
+                      and source.verification_pending and not source.last_discovered_at)
+        seeded = config.vibey_supply_pending and not defer_seed and await self._seed_vibey(config, fetch_catalog=False)
         await self._commit_synced(previous, config)
         if seeded:
             await self._announce_vibey_seed()
@@ -4068,7 +4070,16 @@ class ModelHubService:
                 if not self._source_matches_binding(source, binding):
                     raise ModelHubError("flow_not_found", status=404)
                 source.credential_ref = replacement_ref
-                self._mark_source_unverified(source)
+                # The config and flow registry are separate durable writes. A
+                # poll replay after config commit must recognize this same grant.
+                generation = "vp_" + uuid.uuid5(uuid.NAMESPACE_URL, f"avibe:hub-reauth:{source.id}:{flow_id}").hex
+                if source.credential_generation == generation and old_credential_ref == replacement_ref:
+                    committed = True
+                    interrupted_pairs = self._would_interrupt(config)
+                    self._complete_reauth_flow(flow_id, binding, interrupted_pairs)
+                    return {"source": self._source_payload(source), "recovered": binding.recovered is True,
+                            "interrupted_pairs": interrupted_pairs}
+                source.verification_pending = source.credential_generation = generation
                 # The old grant's inventory does not describe the new one. Keep
                 # deliberate user choices; discovery runs separately on this generation.
                 source.models = [model for model in source.models if model.provenance == "manual" or model.retired]
@@ -4112,7 +4123,18 @@ class ModelHubService:
                                 old_credential_ref,
                                 old_revocation_recorded=old_revocation_recorded,
                             )
-                    finally:
+                    except CredentialCleanupUnsettledError:
+                        # The flow is still the only durable cleanup owner.
+                        raise
+                    except ModelHubError:
+                        # The fail-closed config can be durable even when syncing
+                        # its runtime projection failed. Do not replay the grant.
+                        saved = next((s for s in self.store.load().sources if s.id == binding.source_id), None)
+                        if (replacement_ref == old_credential_ref and saved and saved.verification_pending
+                                and saved.state.detail_key == "models.source.needs_action.oauth_expired"):
+                            self.oauth_flows.forget(flow_id)
+                        raise
+                    else:
                         try:
                             self.oauth_flows.forget(flow_id)
                         except OSError:
@@ -4136,15 +4158,27 @@ class ModelHubService:
                                 old_credential_ref,
                                 old_revocation_recorded=old_revocation_recorded,
                             )
-                    finally:
+                    except CredentialCleanupUnsettledError:
+                        # The flow is still the only durable cleanup owner.
+                        raise
+                    except ModelHubError:
+                        # The fail-closed config can be durable even when syncing
+                        # its runtime projection failed. Do not replay the grant.
+                        saved = next((s for s in self.store.load().sources if s.id == binding.source_id), None)
+                        if (replacement_ref == old_credential_ref and saved and saved.verification_pending
+                                and saved.state.detail_key == "models.source.needs_action.oauth_expired"):
+                            self.oauth_flows.forget(flow_id)
+                        raise
+                    else:
                         try:
                             self.oauth_flows.forget(flow_id)
                         except OSError:
                             pass
                 raise
             finally:
+                durable = next((s for s in self.store.load().sources if s.id == binding.source_id), None)
                 self._log_settlement(flow_id, timing, "reauthorization", binding.vendor,
-                    source.credential_generation if source else None, "success" if committed else "failure")
+                    durable.credential_generation if durable else None, "success" if committed else "failure")
 
             if old_credential_ref and old_credential_ref != replacement_ref:
                 try:
@@ -4210,6 +4244,8 @@ class ModelHubService:
         source = self._source(config, binding.source_id)
         if not self._source_matches_binding(source, binding):
             raise ModelHubError("flow_not_found", status=404)
+        self._mark_source_unverified(source)
+        source.last_discovered_at = None
         source.models = [
             model
             for model in source.models
@@ -4305,6 +4341,19 @@ class ModelHubService:
         return config
 
     async def _materialize_completed_oauth(
+        self, flow_id: str, binding: OAuthFlowBinding, flow: OAuthFlowState,
+    ) -> tuple[OAuthFlowState, dict | None]:
+        work = self._apply_oauth_result(flow_id, binding, flow)
+        if binding.channel != "hub" or flow.state not in {"success", "failed", "cancelled"}:
+            return await work
+        owner = asyncio.create_task(work, name="hub-terminal-settlement")
+        try:
+            return await asyncio.shield(owner)
+        except asyncio.CancelledError:
+            await await_owned_task(owner)
+            raise
+
+    async def _apply_oauth_result(
         self,
         flow_id: str,
         binding: OAuthFlowBinding,
@@ -4320,9 +4369,10 @@ class ModelHubService:
                     try:
                         await self._materialize_failed_hub_flow(binding, flow)
                     finally:
+                        durable = next((s for s in self.store.load().sources if s.id == binding.source_id), None)
                         self._log_settlement(flow_id, timing,
                             "reauthorization" if binding.intent == "reauth" else "setup",
-                            binding.vendor, None, flow.state)
+                            binding.vendor, durable.credential_generation if durable else None, flow.state)
             return flow, None
         if binding.source_id is None or binding.vendor is None:
             raise ModelHubError("flow_not_found", status=404)
@@ -4985,39 +5035,45 @@ class ModelHubService:
                     **({"auth_scheme": auth_scheme} if auth_scheme is not None else {}),
                 )
             )
-            committed = False
-            old_revocation_recorded = False
-            try:
-                source.credential_ref = replacement_ref
-                self._mark_source_unverified(source)
-                source.masked_credential = _mask_credential(key)
-                search_balance = False
-                if _search_service_for_source(source) is not None:
-                    outcome = await self._search_free_check(source)
-                    if outcome == "invalid":
-                        raise ModelHubError(
-                            "discovery_failed",
-                            status=422,
-                            detail="modelHub.errors.authentication_failed",
-                        )
-                    source.verification_pending = None
-                    if outcome in {"balance", "limit"}:
-                        search_balance = True
-                        source.state = ModelHubSourceStateConfig(
-                            status="needs_action",
-                            detail_key=(
-                                "models.source.needs_action.balance_exhausted"
-                                if outcome == "balance"
-                                else "models.source.needs_action.spend_limit_reached"
-                            ),
-                        )
-                    elif outcome == "unknown":
-                        self._mark_source_unverified(source)
-                discovered = (
-                    [DiscoveredModel(id=model.id) for model in source.models if not model.retired]
-                    if search_balance
-                    else await self._check_api_key_models(source)
-                )
+            basis = self._source(previous, source_id).to_payload()
+        committed = False
+        old_revocation_recorded = False
+        try:
+            source.credential_ref = replacement_ref
+            self._mark_source_unverified(source)
+            source.masked_credential = _mask_credential(key)
+            search_balance = False
+            if _search_service_for_source(source) is not None:
+                outcome = await self._search_free_check(source)
+                if outcome == "invalid":
+                    raise ModelHubError(
+                        "discovery_failed",
+                        status=422,
+                        detail="modelHub.errors.authentication_failed",
+                    )
+                source.verification_pending = None
+                if outcome in {"balance", "limit"}:
+                    search_balance = True
+                    source.state = ModelHubSourceStateConfig(
+                        status="needs_action",
+                        detail_key=(
+                            "models.source.needs_action.balance_exhausted"
+                            if outcome == "balance"
+                            else "models.source.needs_action.spend_limit_reached"
+                        ),
+                    )
+                elif outcome == "unknown":
+                    self._mark_source_unverified(source)
+            discovered = (
+                [DiscoveredModel(id=model.id) for model in source.models if not model.retired]
+                if search_balance
+                else await self._check_api_key_models(source)
+            )
+            async with self._mutation_lock:
+                previous = self.store.load()
+                if self._source(previous, source_id).to_payload() != basis:
+                    raise ModelHubError("mapping_target_unavailable", status=409)
+                config = self._replace_source(self._clone_config(previous), source)
                 if old_credential_ref != replacement_ref:
                     if any(
                         pending.source_id == source.id
@@ -5055,46 +5111,48 @@ class ModelHubService:
                         confirmed_interruptions=payload.get("would_interrupt"),
                     )
                 committed = True
-            except asyncio.CancelledError:
-                committed = self._persisted_credential(
-                    self.store.load(),
+                if discovered is not None and not source.verification_pending and not search_balance:
+                    self.inventory_receipts.publish(source, self.inventory_receipts.ticket(), discovered)
+        except asyncio.CancelledError:
+            committed = self._persisted_credential(
+                self.store.load(),
+                source.id,
+                replacement_ref,
+            )
+            if not committed:
+                await _rollback_replacement_before_settling(
+                    self,
                     source.id,
                     replacement_ref,
+                    old_credential_ref,
+                    old_revocation_recorded=old_revocation_recorded,
                 )
-                if not committed:
-                    await _rollback_replacement_before_settling(
-                        self,
-                        source.id,
-                        replacement_ref,
-                        old_credential_ref,
-                        old_revocation_recorded=old_revocation_recorded,
-                    )
-                raise
-            except Exception:
-                if not committed:
-                    await self._rollback_replacement(
-                        source.id,
-                        replacement_ref,
-                        old_credential_ref,
-                        old_revocation_recorded=old_revocation_recorded,
-                    )
-                raise
+            raise
+        except Exception:
+            if not committed:
+                await self._rollback_replacement(
+                    source.id,
+                    replacement_ref,
+                    old_credential_ref,
+                    old_revocation_recorded=old_revocation_recorded,
+                )
+            raise
 
-            if old_credential_ref != replacement_ref:
+        if old_credential_ref != replacement_ref:
+            try:
+                await self.adapter.revoke_api_key_credential(old_credential_ref)
+            except Exception:
+                pass
+            else:
                 try:
-                    await self.adapter.revoke_api_key_credential(old_credential_ref)
-                except Exception:
+                    self.revocations.remove(source.id, old_credential_ref)
+                except OSError:
                     pass
-                else:
-                    try:
-                        self.revocations.remove(source.id, old_credential_ref)
-                    except OSError:
-                        pass
-            return {
-                "source": self._source_payload(source),
-                "removed_hops": removed_hops,
-                "interrupted": interrupted,
-            }
+        return {
+            "source": self._source_payload(source),
+            "removed_hops": removed_hops,
+            "interrupted": interrupted,
+        }
 
     async def patch_source(self, source_id: str, payload: dict) -> dict:
         if (
@@ -5125,87 +5183,95 @@ class ModelHubService:
             base_url_changed = (
                 "base_url" in payload and source.base_url != base_url
             )
-            if base_url_changed:
-                if (
-                    source.kind != "api_key"
-                    or source.protocol == "search"
-                    or source.supply_channel != "hub"
-                    or not source.credential_ref
-                ):
-                    raise ModelHubError("discovery_failed")
-                old_credential_ref = source.credential_ref
-                replacement_ref = await (
-                    _acquire_credential_ref_with_cancellation_ownership(
-                        self,
-                        self.adapter.retarget_api_key_credential(
-                            old_credential_ref,
-                            source.vendor,
-                            source.protocol,
-                            base_url,
-                        ),
-                        source.id,
-                    )
-                )
-                committed = False
-                old_revocation_recorded = False
-                try:
-                    source.credential_ref = replacement_ref
-                    self._mark_source_unverified(source)
-                    source.base_url = base_url
-                    discovered = await self._check_api_key_models(source)
-                    self.revocations.add(source.id, old_credential_ref)
-                    old_revocation_recorded = True
-                    removed_hops, interrupted = await self._finalize_source_discovery(
-                        previous,
-                        config,
-                        source,
-                        discovered,
-                        force=force,
-                        confirmed_remove_hops=payload.get("would_remove_hops"),
-                        confirmed_interruptions=payload.get("would_interrupt"),
-                    )
-                    committed = True
-                except asyncio.CancelledError:
-                    committed = self._persisted_credential(
-                        self.store.load(),
-                        source.id,
-                        replacement_ref,
-                    )
-                    if not committed:
-                        await _rollback_replacement_before_settling(
-                            self,
-                            source.id,
-                            replacement_ref,
-                            old_credential_ref,
-                            old_revocation_recorded=old_revocation_recorded,
-                        )
-                    raise
-                except Exception:
-                    if not committed:
-                        await self._rollback_replacement(
-                            source.id,
-                            replacement_ref,
-                            old_credential_ref,
-                            old_revocation_recorded=old_revocation_recorded,
-                        )
-                    raise
-
-                try:
-                    await self.adapter.revoke_credential(old_credential_ref)
-                except Exception:
-                    pass
-                else:
-                    try:
-                        self.revocations.remove(source.id, old_credential_ref)
-                    except OSError:
-                        pass
-            else:
+            if not base_url_changed:
                 await self._commit_synced(previous, config)
-            return {
-                "source": self._source_payload(source),
-                "removed_hops": removed_hops,
-                "interrupted": interrupted,
-            }
+                return {"source": self._source_payload(source), "removed_hops": [], "interrupted": []}
+            if (
+                source.kind != "api_key"
+                or source.protocol == "search"
+                or source.supply_channel != "hub"
+                or not source.credential_ref
+            ):
+                raise ModelHubError("discovery_failed")
+            old_credential_ref = source.credential_ref
+            replacement_ref = await (
+                _acquire_credential_ref_with_cancellation_ownership(
+                    self,
+                    self.adapter.retarget_api_key_credential(
+                        old_credential_ref,
+                        source.vendor,
+                        source.protocol,
+                        base_url,
+                    ),
+                    source.id,
+                )
+            )
+            basis = self._source(previous, source_id).to_payload()
+        committed = False
+        old_revocation_recorded = False
+        try:
+            source.credential_ref = replacement_ref
+            self._mark_source_unverified(source)
+            source.base_url = base_url
+            discovered = await self._check_api_key_models(source)
+            async with self._mutation_lock:
+                previous = self.store.load()
+                if self._source(previous, source_id).to_payload() != basis:
+                    raise ModelHubError("mapping_target_unavailable", status=409)
+                config = self._replace_source(self._clone_config(previous), source)
+                self.revocations.add(source.id, old_credential_ref)
+                old_revocation_recorded = True
+                removed_hops, interrupted = await self._finalize_source_discovery(
+                    previous,
+                    config,
+                    source,
+                    discovered,
+                    force=force,
+                    confirmed_remove_hops=payload.get("would_remove_hops"),
+                    confirmed_interruptions=payload.get("would_interrupt"),
+                )
+                committed = True
+                if discovered is not None and not source.verification_pending:
+                    self.inventory_receipts.publish(source, self.inventory_receipts.ticket(), discovered)
+        except asyncio.CancelledError:
+            committed = self._persisted_credential(
+                self.store.load(),
+                source.id,
+                replacement_ref,
+            )
+            if not committed:
+                await _rollback_replacement_before_settling(
+                    self,
+                    source.id,
+                    replacement_ref,
+                    old_credential_ref,
+                    old_revocation_recorded=old_revocation_recorded,
+                )
+            raise
+        except Exception:
+            if not committed:
+                await self._rollback_replacement(
+                    source.id,
+                    replacement_ref,
+                    old_credential_ref,
+                    old_revocation_recorded=old_revocation_recorded,
+                )
+            raise
+
+        try:
+            await self.adapter.revoke_credential(old_credential_ref)
+        except Exception:
+            pass
+        else:
+            try:
+                self.revocations.remove(source.id, old_credential_ref)
+            except OSError:
+                pass
+        return {
+            "source": self._source_payload(source),
+            "removed_hops": removed_hops,
+            "interrupted": interrupted,
+        }
 
     async def _reenable_search_service(self, source_id: str, payload: object) -> dict:
         """One shared free check, or one fail-closed trial, fenced against later attempts and identity changes."""
@@ -5738,6 +5804,7 @@ class ModelHubService:
             raise ModelHubError("discovery_failed")
         ticket = self.inventory_receipts.ticket()
         basis = source_identity(observed), observed.last_discovered_at
+        baseline_ticket = self.inventory_receipts.accepted_ticket(observed)
         failure = None
         try:
             model_ids = await self._discover(observed)
@@ -5747,13 +5814,17 @@ class ModelHubService:
             previous = self.store.load()
             config = self._clone_config(previous)
             source = self._source(config, source_id)
-            if (source_identity(source), source.last_discovered_at) != basis:
+            accepted = self.inventory_receipts.accepted_ticket(source)
+            if (source_identity(source) != basis[0] or accepted >= ticket or
+                    (source.last_discovered_at != basis[1] and accepted == baseline_ticket)):
                 raise ModelHubError("mapping_target_unavailable", status=409)
             try:
                 if failure is not None:
                     raise failure
-                if model_ids is not None and source.credential_ref:
-                    self.inventory_receipts.publish(source, ticket, model_ids)
+                if (model_ids is not None and source.credential_ref and
+                        (source.kind != "api_key" or not source.verification_pending)):
+                    if self.inventory_receipts.publish(source, ticket, model_ids) is None:
+                        raise ModelHubError("discovery_failed")
                 removed_hops, would_interrupt = await self._finalize_source_discovery(
                     previous,
                     config,
@@ -5978,6 +6049,7 @@ class ModelHubService:
         if observed is None or not self._background_discovery_eligible(observed):
             return
         basis = (source_identity(observed), observed.last_discovered_at)
+        baseline_ticket = self.inventory_receipts.accepted_ticket(observed)
         ticket = self.inventory_receipts.ticket()
         marked: frozenset[str] | None = None
         try:
@@ -6003,9 +6075,11 @@ class ModelHubService:
                     (item for item in previous.sources if item.id == source_id),
                     None,
                 )
-                if current is None or (
-                    source_identity(current), current.last_discovered_at,
-                ) != basis:
+                if current is None:
+                    return
+                accepted = self.inventory_receipts.accepted_ticket(current)
+                if (source_identity(current) != basis[0] or accepted >= ticket or
+                        (current.last_discovered_at != basis[1] and accepted == baseline_ticket)):
                     # The listing describes a Source another owner has changed
                     # since; the next tick lists the current one.
                     return
@@ -6021,16 +6095,26 @@ class ModelHubService:
                 if proved_protocol is not None:
                     source.protocol = proved_protocol
                 overrides = self._merge_discovered_models(source, discovered)
-                if source.protocol == current.protocol:
-                    self.inventory_receipts.publish(current, ticket, discovered)
+                admissible = source.kind != "api_key" or not source.verification_pending
+                if admissible and source.protocol == current.protocol:
+                    if self.inventory_receipts.publish(current, ticket, discovered) is None:
+                        return
                 disowned = (marked or frozenset()) - {
                     canonical_model_id(model.id) for model in discovered
                 }
                 if disowned:
                     _drop_discovered_models(source, disowned)
-                if source.protocol != current.protocol or self._inventory_fingerprint(source) != self._inventory_fingerprint(current):
+                first_listing = (source.kind == "subscription" and current.verification_pending
+                                 and not current.last_discovered_at and bool(discovered))
+                if first_listing:
+                    self._apply_source_placement(updated, source)
+                if (first_listing or source.protocol != current.protocol
+                        or self._inventory_fingerprint(source) != self._inventory_fingerprint(current)):
                     if not self._moves_supply(previous, updated):
+                        seeded = first_listing and updated.vibey_supply_pending and await self._seed_vibey(updated, fetch_catalog=False)
                         await self._commit_synced(previous, updated)
+                        if seeded:
+                            await self._announce_vibey_seed()
                         if source.protocol != current.protocol:
                             self.inventory_receipts.publish(source, ticket, discovered)
                         self._record_reasoning_tier_overrides(source, overrides)
@@ -10267,6 +10351,22 @@ class ModelHubService:
         except (MigrationConflictError, TakeoverStateError, NativeOAuthError, OSError):
             raise ModelHubError("migration_recovery_pending", status=409) from None
 
+        while True:
+            result = await self._start_or_resume_reauth(source_id)
+            if isinstance(result, dict):
+                return result
+            flow_id, binding, terminal = result
+            flow, _ = await self._materialize_completed_oauth(flow_id, binding, terminal)
+            if flow.state == "success":
+                return {"flow": self._flow_payload(flow, binding)}
+            async with self._mutation_lock:
+                if self.oauth_flows.binding(flow_id) == binding:
+                    try:
+                        self.oauth_flows.forget(flow_id)
+                    except OSError:
+                        raise ModelHubError("engine_down", status=503) from None
+
+    async def _start_or_resume_reauth(self, source_id: str) -> dict | tuple[str, OAuthFlowBinding, OAuthFlowState]:
         async with self._mutation_lock:
             config = self.store.load()
             source = self._source(config, source_id)
@@ -10294,6 +10394,8 @@ class ModelHubService:
                     elif error.code not in {"flow_expired", "flow_not_found"}:
                         raise
                 else:
+                    if pending_binding.channel == "hub" and pending_flow.state in {"success", "failed", "cancelled"}:
+                        return pending_flow_id, pending_binding, pending_flow
                     if pending_flow.state not in {"failed", "cancelled"}:
                         return {
                             "flow": _oauth_payload(
@@ -10302,19 +10404,6 @@ class ModelHubService:
                                 intent="reauth",
                             )
                         }
-                    if self._is_hub_unsuccessful_terminal(
-                        pending_binding,
-                        pending_flow,
-                    ):
-                        config = (
-                            await self._materialize_failed_hub_reauth(
-                                pending_binding,
-                                pending_flow,
-                                config=config,
-                            )
-                            or config
-                        )
-                        source = self._source(config, source_id)
                     try:
                         self.oauth_flows.forget(pending_flow_id)
                     except OSError:
@@ -10615,10 +10704,13 @@ class ModelHubService:
             return self._oauth_result(flow_id, completed)
         current = await self._oauth_status(flow_id, binding.channel)
         self._raise_if_flow_expired(flow_id, current)
-        flow = await self._oauth_call(
-            self._oauth_adapter(binding.channel).submit_oauth(flow_id, value),
-            flow_id=flow_id,
-        )
+        if binding.channel == "hub" and current.state in {"success", "failed", "cancelled"}:
+            flow = current
+        else:
+            flow = await self._oauth_call(
+                self._oauth_adapter(binding.channel).submit_oauth(flow_id, value),
+                flow_id=flow_id,
+            )
         flow, repair_result = await self._materialize_completed_oauth(
             flow_id,
             binding,

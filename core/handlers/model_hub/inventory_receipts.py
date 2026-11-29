@@ -47,6 +47,10 @@ class InventoryReceipts:
         except (KeyError, TypeError, ValueError, OSError, RecursionError):
             return None
 
+    def accepted_ticket(self, source) -> int:
+        """Latest complete observation admitted for this exact Source identity."""
+        return self._accepted.get(self._path(source), 0)
+
     def publish(self, source, ticket: int, models) -> asyncio.Task | None:
         ids = [canonical_model_id(row.id) for row in models]
         if any(not mid or contains_credential_material(mid) for mid in ids) or len(set(ids)) != len(ids):

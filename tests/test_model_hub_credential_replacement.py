@@ -68,6 +68,42 @@ async def _replaceable_source(service, store, adapter, operation):
     )
 
 
+@pytest.mark.parametrize("operation", ["replace_credential", "retarget_base_url"])
+def test_blocked_key_listing_does_not_block_other_grant_settlement(tmp_path, monkeypatch, operation):
+    from core.handlers.model_hub.adapter import ApiKeyModelsCheck, DiscoveredModel
+
+    service, store, adapter = _service(tmp_path)
+
+    async def scenario():
+        _, change_key = await _replaceable_source(service, store, adapter, operation)
+        _, settle = await _replaceable_source(service, store, adapter, "reauth")
+        entered, release = asyncio.Event(), asyncio.Event()
+        original_key = next(s for s in store.load().sources if s.kind == "api_key")
+        listed_ids = (*[m.id for m in original_key.models if not m.retired], "listed-on-new-key")
+
+        async def listing(*args, **kwargs):
+            entered.set()
+            await release.wait()
+            return ApiKeyModelsCheck(authenticated=True, models=tuple(DiscoveredModel(id=mid) for mid in listed_ids))
+
+        monkeypatch.setattr(adapter, "check_api_key_models", listing)
+        changing = asyncio.create_task(change_key())
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            await asyncio.wait_for(settle(), 2)
+            renewed = service._source(store.load(), "src_huboauth01")
+            assert renewed.credential_ref == "cred_hub_new" and renewed.credential_generation
+        finally:
+            release.set()
+            await asyncio.wait_for(changing, 2)
+        await service.inventory_receipts.drain()
+        key = next(s for s in store.load().sources if s.kind == "api_key")
+        assert service.inventory_receipts.read(key) == listed_ids
+        assert service._source(store.load(), renewed.id).credential_generation == renewed.credential_generation
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("operation", REPLACEMENTS)
 def test_replaced_credential_awaits_its_own_verification(tmp_path, operation):
     """Acceptance of the old credential is not evidence for its replacement."""

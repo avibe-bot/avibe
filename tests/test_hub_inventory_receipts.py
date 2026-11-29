@@ -77,6 +77,51 @@ def test_late_background_read_cannot_reverse_newer_manual_observation(tmp_path, 
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("older_finishes_first", [False, True])
+def test_overlapping_manual_listings_commit_the_newer_result(tmp_path, monkeypatch, older_finishes_first):
+    from core.handlers.model_hub.service import ModelHubError
+
+    source = _hub_source("src_manualrace", ())
+    service, store, adapter, _ = _background(tmp_path, [source])
+
+    async def run():
+        gates = [(asyncio.Event(), asyncio.Event()) for _ in range(2)]
+        calls = iter(enumerate(gates))
+
+        async def listing(*args, **kwargs):
+            index, (entered, release) = next(calls)
+            entered.set()
+            await release.wait()
+            return (DiscoveredModel(id="old-only"),) if index == 0 else ()
+
+        monkeypatch.setattr(adapter, "discover_models", listing)
+        tasks = []
+        try:
+            for entered, _ in gates:
+                tasks.append(asyncio.create_task(service.refresh_source(source.id)))
+                await asyncio.wait_for(entered.wait(), 2)
+            first = 0 if older_finishes_first else 1
+            gates[first][1].set()
+            await asyncio.wait_for(tasks[first], 2)
+            gates[1 - first][1].set()
+            if older_finishes_first:
+                await asyncio.wait_for(tasks[1], 2)
+            else:
+                with pytest.raises(ModelHubError) as stale:
+                    await asyncio.wait_for(tasks[0], 2)
+                assert stale.value.status == 409
+        finally:
+            for _, release in gates:
+                release.set()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        await service.inventory_receipts.drain()
+        committed = store.load().sources[0]
+        assert service.inventory_receipts.read(committed) == ()
+        assert not any(row.id == "old-only" and not row.retired for row in committed.models)
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("proof", ["verified", "gated", "public"])
 def test_key_setup_returns_while_postcommit_publication_is_blocked(tmp_path, monkeypatch, proof):
     from core.handlers.model_hub import inventory_receipts
@@ -116,5 +161,12 @@ def test_key_setup_returns_while_postcommit_publication_is_blocked(tmp_path, mon
             await service.inventory_receipts.drain()
         assert service.inventory_receipts.read(source) == (None if proof == "public" else (mid,))
         assert entered.is_set() == (proof != "public")
+        if proof == "public":
+            # A scheduled or explicit list from the same public endpoint does
+            # not establish that the unverified key was accepted.
+            await service._refresh_listed_source_in_background(source.id)
+            await service.refresh_source(source.id)
+            await service.inventory_receipts.drain()
+            assert service.inventory_receipts.read(store.load().sources[0]) is None
 
     asyncio.run(run())
