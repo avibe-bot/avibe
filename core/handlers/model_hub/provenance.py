@@ -726,15 +726,16 @@ def render_turn_outcome_copy(
     params = dict(copy.params)
     blockers = params.get("blockers", ())
     if isinstance(blockers, tuple):
+        blocker_separator = i18n_t("modelHub.blockerSeparator", language)
         rendered = []
         for blocker in blockers:
             if not isinstance(blocker, TurnSupplyBlocker):
                 continue
             label = event_reason_label(blocker.reason, language)
             rendered.append(
-                f"{blocker.source}: {label}" if blocker.source else label
+                f"{blocker.source}{blocker_separator}{label}" if blocker.source else label
             )
-        params["blockers"] = ", ".join(rendered)
+        params["blockers"] = i18n_t("modelHub.blockerJoiner", language).join(rendered)
     if params.get("backend"):
         params["backend"] = display_name_for_backend(params["backend"])
     text = i18n_t(copy.key, language, **params)
