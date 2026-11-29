@@ -2094,8 +2094,17 @@ def test_organization_remote_session_idles_out_renews_daily_and_ends_at_the_cap(
     _remote_session_lifetime_scenario(monkeypatch, tmp_path, "organization", 7 * 24 * 60 * 60)
 
 
+@pytest.fixture
+def device_owner_permissions(monkeypatch):
+    """The Devices list now contacts the paired issuer, as well as the sign-in endpoints."""
+    from vibe import permissions
+    monkeypatch.setattr(permissions, '_get_current_permissions', lambda cfg: SimpleNamespace(
+        source='live', projection={'instance': {'id': cfg.remote_access.vibe_cloud.instance_id},
+                                   'access': {'owner': {'user_id': 'owner-1'}}}))
+
+
 @pytest.mark.parametrize('caller_source', ['owner', 'email'])
-def test_device_account_signout_from_verified_exchange(monkeypatch, tmp_path, caller_source):
+def test_device_account_signout_from_verified_exchange(monkeypatch, tmp_path, caller_source, device_owner_permissions):
     """Scenario: AUTH-SETUP-915. The exchange, nonce, enrollment, routes and worker are real."""
     import jwt
     from cryptography.hazmat.primitives.asymmetric import rsa
@@ -2174,7 +2183,7 @@ def test_device_account_signout_from_verified_exchange(monkeypatch, tmp_path, ca
 
 
 
-def test_signed_owner_reports_iphone_and_enrolls_then_withdraws_channel(monkeypatch, tmp_path):
+def test_signed_owner_reports_iphone_and_enrolls_then_withdraws_channel(monkeypatch, tmp_path, device_owner_permissions):
     """Scenario: AUTH-SETUP-935. The cookie, installation report and channel registry are real."""
     import base64
     import hashlib
@@ -2182,7 +2191,6 @@ def test_signed_owner_reports_iphone_and_enrolls_then_withdraws_channel(monkeypa
     import jwt
     from cryptography.hazmat.primitives.asymmetric import rsa
     from tests.device_channel_fixture import enable_channel
-    from vibe import permissions
     from vibe import ui_device_channel_routes as routes
 
     monkeypatch.setenv('AVIBE_HOME', str(tmp_path))
@@ -2196,9 +2204,6 @@ def test_signed_owner_reports_iphone_and_enrolls_then_withdraws_channel(monkeypa
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     monkeypatch.setattr(remote_access, 'PyJWKClient', lambda _: SimpleNamespace(
         get_signing_key_from_jwt=lambda _: SimpleNamespace(key=key.public_key())))
-    monkeypatch.setattr(permissions, 'get_current_permissions', lambda _: SimpleNamespace(
-        source='live', projection={'instance': {'id': cloud.instance_id},
-                                  'access': {'owner': {'user_id': 'owner-1'}}}))
     page, native = app.test_client(), app.test_client()
     origin = cloud.public_url
     authorize = httpx.URL(page.get('/auth/login?next=/inbox', base_url=origin).headers['Location'])
@@ -2241,7 +2246,7 @@ def test_signed_owner_reports_iphone_and_enrolls_then_withdraws_channel(monkeypa
     assert ended.status_code == 403 and ended.get_json()['code'] == 'link_revoked'
 
 
-def test_the_same_browser_signing_in_again_keeps_one_device_row(monkeypatch, tmp_path):
+def test_the_same_browser_signing_in_again_keeps_one_device_row(monkeypatch, tmp_path, device_owner_permissions):
     """Scenario: AUTH-SETUP-917. The handshake, id_token verification, registry and routes are real."""
     import jwt
     from cryptography.hazmat.primitives.asymmetric import rsa
@@ -2298,9 +2303,9 @@ def test_the_same_browser_signing_in_again_keeps_one_device_row(monkeypatch, tmp
 
 
 
-def test_an_owner_sign_out_without_a_reference_is_finished_at_the_next_owner_sign_in(monkeypatch, tmp_path):
+def test_an_owner_sign_out_without_a_reference_is_finished_at_the_next_owner_sign_in(monkeypatch, tmp_path, device_owner_permissions):
     """Scenario: AUTH-SETUP-918. The handshake, id_token verification, registry, routes and worker are real;
-    only avibe.bot's token endpoint, keys and revoke endpoint are fixtures."""
+    only avibe.bot's token, keys, permissions and revoke endpoints are fixtures."""
     import jwt
     from cryptography.hazmat.primitives.asymmetric import rsa
     from tests.test_device_account_signout import fake_issuer
