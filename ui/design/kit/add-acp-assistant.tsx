@@ -57,8 +57,8 @@ export const AddAssistantEntryRow: React.FC<{
   const d = useDraft();
   const title = d('添加其他助手', 'Add another assistant');
   const note = d(
-    '接入本机已安装的助手，支持 ACP 协议的 Agent 都可以。',
-    'Connect an assistant installed on this computer. Works with any ACP agent.',
+    '支持 ACP 协议的 Agent 都可以添加',
+    'Works with any agent supporting ACP',
   );
   const action = d('添加', 'Add');
 
@@ -82,22 +82,17 @@ export const AddAssistantEntryRow: React.FC<{
             </div>
             <p className="onboarding-assistant-note">{note}</p>
           </div>
-          <div className="onboarding-row-actions-shell" data-open="true">
-            <div className="onboarding-row-actions-inner">
-              <div className="onboarding-assistant-actions onboarding-row-actions">
-                <Button
-                  type="button"
-                  variant="secondary"
-                  className="onboarding-row-action"
-                  onClick={onAdd}
-                >
-                  <Plus size={13} />
-                  <span>{action}</span>
-                </Button>
-              </div>
-            </div>
+          <div className="onboarding-assistant-enable">
+            <Button
+              type="button"
+              variant="secondary"
+              className="onboarding-row-action"
+              onClick={onAdd}
+            >
+              <Plus size={13} />
+              <span>{action}</span>
+            </Button>
           </div>
-          <div className="onboarding-assistant-enable" aria-hidden="true" />
         </div>
       </div>
     );
@@ -139,10 +134,10 @@ export type AcpPreset = {
 
 const COMMON_ACP_PRESETS: readonly AcpPreset[] = [
   { id: 'gemini-cli', name: 'Gemini CLI', command: 'gemini --acp', publisher: 'Google' },
-  { id: 'cursor', name: 'Cursor', command: 'cursor-agent acp', publisher: 'Cursor' },
-  { id: 'copilot', name: 'GitHub Copilot', command: 'copilot --acp', publisher: 'GitHub' },
+  { id: 'cursor', name: 'Cursor', command: 'cursor-agent acp', publisher: '' },
+  { id: 'copilot', name: 'GitHub Copilot', command: 'copilot --acp', publisher: '' },
   { id: 'kimi', name: 'Kimi', command: 'kimi acp', publisher: 'Moonshot AI' },
-  { id: 'cline', name: 'Cline', command: 'cline --acp', publisher: 'Cline' },
+  { id: 'cline', name: 'Cline', command: 'cline --acp', publisher: '' },
   { id: 'goose', name: 'Goose', command: 'goose acp', publisher: 'Block' },
 ];
 
@@ -171,7 +166,6 @@ export type AddAssistantDialogState =
       name: string;
       command: string;
       capabilities: AddAssistantCapabilities;
-      signInHintCommand: string;
     }
   | {
       stage: 'not-found';
@@ -261,7 +255,7 @@ const CapabilityCard: React.FC<{
 
   return (
     <div
-      className="divide-y divide-border overflow-hidden rounded-xl border border-edge bg-surface shadow-elevation-0"
+      className="shrink-0 divide-y divide-border overflow-hidden rounded-xl border border-edge bg-surface shadow-elevation-0"
       data-acp-result-card=""
     >
       {rows.map((row) => (
@@ -350,10 +344,11 @@ export const ProposedAddAssistantDialog: React.FC<{
         keepOnOutsideClick
         closeLabel={t('common.close') as string}
         mobileSheetHeight="tall"
-        className="grid-rows-[auto_minmax(0,1fr)_auto] gap-0 overflow-hidden p-0 md:h-[600px] md:max-w-[540px] max-md:h-[85dvh]"
+        onOpenAutoFocus={(event) => event.preventDefault()}
+        className="flex flex-col gap-0 overflow-hidden p-0 md:h-[620px] md:max-w-[540px] max-md:h-[85dvh] max-md:pt-2.5"
       >
-        {/* Fixed header (row 1) */}
-        <div className="flex flex-col gap-1.5 border-b border-border px-6 pb-4 pt-5 max-md:px-5 max-md:pt-3">
+        {/* Fixed header */}
+        <div className="flex shrink-0 flex-col gap-1.5 border-b border-border px-6 pb-4 pt-5 max-md:px-5 max-md:pb-3.5 max-md:pt-3">
           <div className="flex items-center gap-3 pr-7">
             <div className="flex size-9 shrink-0 items-center justify-center rounded-[10px] bg-mint-soft text-mint-ink">
               <Terminal className="size-[18px]" />
@@ -370,14 +365,14 @@ export const ProposedAddAssistantDialog: React.FC<{
           </DialogDescription>
         </div>
 
-        {/* Stable scrolling middle (row 2) — the only part whose contents change */}
-        <div className="flex min-h-0 flex-col gap-4 overflow-y-auto px-6 py-4 max-md:px-5">
+        {/* Stable scrolling middle — the only part whose contents change */}
+        <div className="flex min-h-0 flex-1 flex-col gap-3.5 overflow-y-auto px-6 py-4 max-md:px-5">
           {showModeSwitch && (
             <SegmentedRadio
               value={modeValue}
               onChange={noop}
               ariaLabel={d('添加方式', 'How to add')}
-              className="grid w-full grid-cols-2"
+              className="grid w-full shrink-0 grid-cols-2"
               options={[
                 { id: 'preset', label: d('从常见名单选', 'Common assistants') },
                 { id: 'custom', label: d('自己填写命令', 'Enter command') },
@@ -388,7 +383,7 @@ export const ProposedAddAssistantDialog: React.FC<{
           {/* Stage: Preset list choice */}
           {state.stage === 'preset' && selectedPreset && (
             <>
-              <div className="relative">
+              <div className="relative shrink-0">
                 <Search
                   size={14}
                   className="pointer-events-none absolute left-3 top-1/2 z-10 -translate-y-1/2 text-muted"
@@ -397,11 +392,11 @@ export const ProposedAddAssistantDialog: React.FC<{
                   readOnly
                   value={state.query ?? ''}
                   placeholder={d('搜索常见助手（共 43 个）', 'Search common assistants (43 available)')}
-                  className="pl-9 pr-3 text-[13px]"
+                  className="h-9 pl-9 pr-3 text-[13px]"
                 />
               </div>
 
-              <div className="flex flex-col gap-1.5">
+              <div className="shrink-0 divide-y divide-border overflow-hidden rounded-xl border border-edge bg-surface shadow-elevation-0">
                 {COMMON_ACP_PRESETS.slice(0, 4).map((preset) => {
                   const selected = preset.id === selectedPreset.id;
                   return (
@@ -409,26 +404,28 @@ export const ProposedAddAssistantDialog: React.FC<{
                       key={preset.id}
                       type="button"
                       className={clsx(
-                        'flex items-center gap-3 rounded-xl border px-3.5 py-2.5 text-left transition-colors',
+                        'flex w-full items-center gap-3 px-3.5 py-2 text-left transition-colors',
                         selected
-                          ? 'border-mint/50 bg-mint-soft/50'
-                          : 'border-edge bg-surface hover:bg-wash',
+                          ? 'bg-mint-soft/45'
+                          : 'hover:bg-wash',
                       )}
                     >
                       <span
                         className={clsx(
-                          'flex size-8 shrink-0 items-center justify-center rounded-lg text-[12px] font-semibold',
+                          'flex size-7 shrink-0 items-center justify-center rounded-md text-[11px] font-semibold',
                           selected ? 'bg-mint-soft text-mint-ink' : 'bg-field text-muted',
                         )}
                       >
                         {preset.name.slice(0, 2).toUpperCase()}
                       </span>
                       <span className="min-w-0 flex-1">
-                        <span className="flex items-center gap-2">
+                        <span className="flex items-center gap-1.5">
                           <span className="truncate text-[13px] font-semibold text-foreground">
                             {preset.name}
                           </span>
-                          <span className="text-[11px] text-muted">{preset.publisher}</span>
+                          {preset.publisher && (
+                            <span className="text-[11px] text-muted">{preset.publisher}</span>
+                          )}
                         </span>
                         <span className="block truncate font-mono text-[11px] text-muted">
                           {preset.command}
@@ -447,20 +444,21 @@ export const ProposedAddAssistantDialog: React.FC<{
               </div>
 
               {/* Prefilled command confirmation */}
-              <div className="flex flex-col gap-2 rounded-xl border border-edge bg-surface-2/60 px-3.5 py-3">
-                <div className="flex items-center justify-between gap-2 text-[11px] text-muted">
-                  <span>{d('将运行的启动命令', 'Start command to run')}</span>
-                  <span className="font-medium text-foreground">{selectedPreset.name}</span>
-                </div>
+              <div className="flex shrink-0 items-center gap-2.5 rounded-xl border border-edge bg-surface-2/60 px-3.5 py-2">
+                <span className="shrink-0 text-[11px] font-medium text-muted">
+                  {d('启动命令', 'Command')}
+                </span>
                 <Input
                   readOnly
                   value={selectedPreset.command}
-                  className="h-8 font-mono text-[12px]"
+                  className="h-7 flex-1 font-mono text-[12px]"
                   aria-label={d('启动命令', 'Start command')}
                 />
               </div>
 
-              <PermissionNote />
+              <div className="mt-auto shrink-0">
+                <PermissionNote />
+              </div>
             </>
           )}
 
@@ -557,7 +555,7 @@ export const ProposedAddAssistantDialog: React.FC<{
 
           {/* Target summary strip for trying / result / trial stages */}
           {summaryTarget && (
-            <div className="flex items-center justify-between gap-3 rounded-xl border border-edge bg-surface-2/60 px-3.5 py-2.5">
+            <div className="flex shrink-0 items-center justify-between gap-3 rounded-xl border border-edge bg-surface-2/60 px-3.5 py-2.5">
               <div className="flex min-w-0 items-center gap-2.5">
                 <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-cyan-soft text-cyan-ink">
                   <Terminal className="size-4" />
@@ -603,7 +601,7 @@ export const ProposedAddAssistantDialog: React.FC<{
             <>
               <CapabilityCard capabilities={state.capabilities} />
 
-              <div className="flex flex-col gap-2 rounded-xl border border-edge bg-surface px-4 py-3.5 shadow-elevation-0">
+              <div className="flex shrink-0 flex-col gap-2 rounded-xl border border-edge bg-surface px-4 py-3.5 shadow-elevation-0">
                 <label className="text-[12px] font-medium text-foreground">
                   {d('发一条消息试试', 'Send a trial message')}
                 </label>
@@ -631,17 +629,7 @@ export const ProposedAddAssistantDialog: React.FC<{
             <>
               <CapabilityCard capabilities={state.capabilities} />
 
-              <div className="flex items-start gap-2.5 rounded-xl border border-gold/35 bg-gold/[0.06] px-4 py-3 text-[12px] leading-relaxed text-muted">
-                <Info className="mt-0.5 size-4 shrink-0 text-gold-ink" aria-hidden="true" />
-                <span>
-                  {d(
-                    `先在终端里运行 ${state.signInHintCommand} 完成登录，完成后点下方重新试连即可。`,
-                    `Run ${state.signInHintCommand} in your terminal to sign in, then try connecting again below.`,
-                  )}
-                </span>
-              </div>
-
-              <div className="mt-auto">
+              <div className="mt-auto shrink-0">
                 <PermissionNote />
               </div>
             </>
@@ -690,8 +678,8 @@ export const ProposedAddAssistantDialog: React.FC<{
           )}
         </div>
 
-        {/* Fixed footer (row 3) */}
-        <div className="flex items-center justify-end gap-2.5 border-t border-border bg-popover px-6 py-4 max-md:px-5 max-md:pb-[calc(1rem+env(safe-area-inset-bottom))]">
+        {/* Fixed footer */}
+        <div className="flex shrink-0 items-center justify-end gap-2.5 border-t border-border bg-popover px-6 py-4 max-md:px-5 max-md:pb-[calc(1rem+env(safe-area-inset-bottom))]">
           {state.stage === 'preset' || state.stage === 'custom' ? (
             <>
               <Button type="button" variant="secondary" size="sm" onClick={noop}>

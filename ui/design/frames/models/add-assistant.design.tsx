@@ -81,8 +81,11 @@ const dialogPair = (
 ];
 
 // New-Session picker fixtures: built-in agents + Antigravity + newly added Gemini CLI.
+// Keep the list focused on built-in backends + the new assistant so Gemini CLI sits
+// visibly inside the desktop popover without scrolling.
+const builtinDemoAgents = demoAgents.filter((agent) => agent.source === 'builtin');
 const agentsWithGemini = [
-  ...demoAgents,
+  ...builtinDemoAgents,
   agentBrief('antigravity', 'antigravity', {
     source: 'builtin',
     model: 'gemini-4-neon',
@@ -101,6 +104,7 @@ const pickerApi: Record<string, unknown> = {
   '/api/agents': { ok: true, agents: agentsWithGemini, default_agent_name: 'vibey' },
   '/api/models/agents/antigravity/models': { ok: true, agent: { backend: 'antigravity', mode: 'direct' } },
   '/api/models/agents/gemini-cli/models': { ok: true, agent: { backend: 'gemini-cli', mode: 'direct' } },
+  '/api/models/agents/vibey/models/candidates': { ok: true, candidates: { builtin: [], providers: [], in_list: [] } },
   '/api/models/candidates?backend=vibey': { ok: true, candidates: { builtin: [], providers: [], in_list: [] } },
   ...homeFactsApi({ model: true, push: true, computerUse: true, chatApps: true, paired: true }),
 };
@@ -141,7 +145,7 @@ const designFrames = frames([
     height: 960,
     status: 'proposed',
     route: '/setup',
-    fixtures: setupFixtures(),
+    fixtures: setupFixtures({ api: { '/api/session': { remote: false } } }),
     render: () => <ProposedSetupAssistantsWithAddRow />,
   },
   {
@@ -151,7 +155,7 @@ const designFrames = frames([
     height: 1060,
     status: 'proposed',
     route: '/setup',
-    fixtures: setupFixtures(),
+    fixtures: setupFixtures({ api: { '/api/session': { remote: false } } }),
     render: () => <ProposedSetupAssistantsWithAddRow />,
   },
 
@@ -193,7 +197,6 @@ const designFrames = frames([
     name: 'Kimi',
     command: 'kimi acp',
     capabilities: WITH_GAPS,
-    signInHintCommand: 'kimi',
   }),
 
   // 08. Add dialog — failed connection (command not found)
