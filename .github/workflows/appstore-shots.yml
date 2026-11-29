@@ -13,7 +13,137 @@ permissions:
   contents: read
 
 jobs:
+  health-native:
+    # Shot 6: the App's real "Connect Apple Health" page (HealthConsentView), rendered by the
+    # existing appearance test in each language. The demo target is renamed in this step only.
+    runs-on: xcode-27
+    timeout-minutes: 45
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Pick an iPhone Pro Max and the smallest iPhone simulator (iOS 27.2)
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          xcrun simctl list devices available --json > "$RUNNER_TEMP/sims.json"
+          /usr/bin/python3 - "$RUNNER_TEMP/sims.json" >> "$GITHUB_ENV" <<'PY'
+          import json, sys
+          devices = json.load(open(sys.argv[1]))["devices"].get("com.apple.CoreSimulator.SimRuntime.iOS-27-2", [])
+          avail = [d for d in devices if d.get("isAvailable") and d["name"].startswith("iPhone")]
+          print(sorted(d["name"] for d in avail), file=sys.stderr)
+          def pick(names):
+              for want in names:
+                  hit = sorted(d["udid"] for d in avail if d["name"] == want)
+                  if hit:
+                      print("picked", want, file=sys.stderr); return hit[0]
+              raise SystemExit(f"none of {names}")
+          print("SIMULATOR_ID=" + pick(["iPhone 18 Pro Max", "iPhone 17 Pro Max", "iPhone 18 Pro"]))
+          print("SMALL_ID=" + pick(["iPhone SE (3rd generation)", "iPhone 13 mini", "iPhone 16e", "iPhone 17e", "iPhone 18e", "iPhone 18", "iPhone 17"]))
+          PY
+          cat "$GITHUB_ENV"
+      - name: Prepare published iroh App artifact
+        run: python3 ios/scripts/prepare_iroh_app.py stage --staging ios/Avibe/IrohLib
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "26.13.1"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - name: Build bundled mobile UI
+        working-directory: ui
+        run: |
+          npm ci
+          npm run build:mobile
+      - name: Generate the App's license notices
+        run: python3 ios/scripts/app_licenses.py generate --bundle ios/Avibe/Resources/MobileApp --support-zip ios/Avibe/IrohLib/IrohLib-support.zip
+      - name: Demo target for the store, and a scrolled-to-the-end render (this job only)
+        run: |
+          python3 - <<'PY'
+          p = "ios/AvibeTests/HealthSyncTests.swift"
+          s = open(p).read()
+          old = 'name: "max", origin: "https://max.example.invalid"'
+          assert s.count(old) == 1, "target line moved"
+          s = s.replace(old, 'name: "Personal Workbench", origin: "https://personal-app.avibe.bot"')
+          anchor = "            add(attachment)\n        }\n        }\n    }\n"
+          assert s.count(anchor) == 1, "attachment lines moved"
+          bottom = """            add(attachment)
+                      if let scroll = Self.storeScrollView(in: host.view) {
+                          let maxY = max(-scroll.adjustedContentInset.top,
+                                         scroll.contentSize.height + scroll.adjustedContentInset.bottom - scroll.bounds.height)
+                          print("APPSTORE-SCROLL \\(scope)-\\(name) bounds=\\(scroll.bounds.size) content=\\(scroll.contentSize) inset=\\(scroll.adjustedContentInset) maxY=\\(maxY)")
+                          scroll.setContentOffset(CGPoint(x: 0, y: maxY), animated: false)
+                          host.view.layoutIfNeeded()
+                          let end = UIGraphicsImageRenderer(bounds: host.view.bounds).image { _ in
+                              _ = host.view.drawHierarchy(in: host.view.bounds, afterScreenUpdates: true)
+                          }
+                          let endAttachment = XCTAttachment(image: end)
+                          endAttachment.name = "health-consent-\\(Locale.preferredLanguages.first ?? "unknown")-\\(scope)-\\(name)-end"
+                          endAttachment.lifetime = .keepAlways
+                          add(endAttachment)
+                      } else {
+                          print("APPSTORE-SCROLL none")
+                      }
+                  }
+                  }
+              }
+
+              @MainActor
+              static func storeScrollView(in view: UIView) -> UIScrollView? {
+                  if let scroll = view as? UIScrollView, !(scroll is UITextView) { return scroll }
+                  for sub in view.subviews { if let found = storeScrollView(in: sub) { return found } }
+                  return nil
+              }
+          """
+          import textwrap
+          s = s.replace(anchor, textwrap.dedent(bottom).replace("\n    ", "\n", 0))
+          open(p, "w").write(s)
+          PY
+          sed -n '/func testHealthConsentAppearanceInBothThemes/,/static func storeScrollView/p' ios/AvibeTests/HealthSyncTests.swift
+      - name: Render in English and Chinese (Pro Max), and English on the smallest iPhone
+        run: |
+          set -euo pipefail
+          test=AvibeTests/HealthSyncTests/testHealthConsentAppearanceInBothThemes
+          base=(-project ios/Avibe.xcodeproj -scheme Avibe -configuration Debug -derivedDataPath "$RUNNER_TEMP/dd"
+            -parallel-testing-enabled NO -only-testing:"$test" CODE_SIGNING_ALLOWED=NO)
+          xcodebuild "${base[@]}" -destination 'generic/platform=iOS Simulator' build-for-testing
+          run() {  # device lang region label
+            xcrun simctl boot "$1" 2>/dev/null || true
+            xcrun simctl bootstatus "$1" -b
+            xcodebuild "${base[@]}" -destination "platform=iOS Simulator,id=$1" -testLanguage "$2" -testRegion "$3" \
+              -resultBundlePath "$RUNNER_TEMP/r-$4.xcresult" test-without-building 2>&1 | tee "$RUNNER_TEMP/log-$4.txt" | grep -E "APPSTORE-SCROLL|Test Case|error" || true
+            xcrun xcresulttool export attachments --path "$RUNNER_TEMP/r-$4.xcresult" --output-path "$RUNNER_TEMP/att/$4"
+          }
+          run "$SIMULATOR_ID" en US en
+          run "$SIMULATOR_ID" zh-Hans CN zh-Hans
+          run "$SMALL_ID" en US small-en
+          run "$SMALL_ID" zh-Hans CN small-zh-Hans
+          ls -R "$RUNNER_TEMP/att"
+      - name: Pick the new-connection light renders
+        run: |
+          /usr/bin/python3 - <<'PY'
+          import json, os, re, shutil
+          t = os.environ["RUNNER_TEMP"]; out = os.path.join(t, "native"); os.makedirs(out, exist_ok=True)
+          for lang, short in (("en", "en"), ("zh-Hans", "zh")):
+              base = os.path.join(t, "att", lang)
+              found = []
+              for test in json.load(open(os.path.join(base, "manifest.json"))):
+                  for a in test.get("attachments", []):
+                      name = a.get("suggestedHumanReadableName", "")
+                      if re.search(r"-new-light(_\d|\.|$)", name):
+                          found.append(a["exportedFileName"])
+              assert len(found) == 1, (lang, found)
+              shutil.copy(os.path.join(base, found[0]), os.path.join(out, f"6-health-{short}.png"))
+          print(os.listdir(out))
+          shutil.copytree(os.path.join(t, "att"), os.path.join(out, "all"))
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: health-native
+          path: ${{ runner.temp }}/native
+          retention-days: 7
+
   shots:
+    needs: health-native
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -33,6 +163,17 @@ jobs:
         run: |
           npm run design:shot -- appstore --scale 3 --lang en --out "$RUNNER_TEMP/shots/en"
           npm run design:shot -- appstore --scale 3 --lang zh --out "$RUNNER_TEMP/shots/zh"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: health-native
+          path: ${{ runner.temp }}/native
+      - name: Shot 6 is the native render
+        run: |
+          set -euo pipefail
+          for lang in en zh; do
+            find "$RUNNER_TEMP/shots/$lang" -name '*6-health*' -delete
+            cp "$RUNNER_TEMP/native/6-health-$lang.png" "$RUNNER_TEMP/shots/$lang/"
+          done
       - name: Captions
         run: |
           sudo apt-get install -y -q fonts-noto-cjk >/dev/null
