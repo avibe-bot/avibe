@@ -137,6 +137,7 @@ jobs:
           with tempfile.TemporaryDirectory(dir='.') as staging, tarfile.open(archive, 'r:gz') as tar:
               tar.extractall(staging, filter='data')
               pathlib.Path('target').mkdir(exist_ok=True)
+              # Preserve the producer's profile-relative layout under desktop/target.
               pathlib.Path(staging, 'debug').rename('target/debug')
           with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
               print('Desktop Cargo: installed exact debug-profile dependency cache.', file=summary)
@@ -360,7 +361,20 @@ jobs:
                   subprocess.run(['cargo', 'clean', '-p', package['id']], check=True)
           PY
           archive="$RUNNER_TEMP/desktop-debug-deps.tar.gz"
-          tar -czf - -C target debug/.fingerprint debug/build debug/deps > "$archive"
+          # Cargo 1.100 groups artifacts and fingerprints together in
+          # debug/build/<package>/<unit>/. Older Cargo uses two sibling trees.
+          paths=(debug/build)
+          if [[ -d target/debug/.fingerprint || -d target/debug/deps ]]; then
+            [[ -d target/debug/.fingerprint && -d target/debug/deps ]] || {
+              echo 'Incomplete legacy Cargo cache layout; leaving cache cold.' >&2
+              exit 1
+            }
+            paths+=(debug/.fingerprint debug/deps)
+          elif ! compgen -G 'target/debug/build/*/*/fingerprint' > /dev/null; then
+            echo 'Unrecognized Cargo debug build layout; leaving cache cold.' >&2
+            exit 1
+          fi
+          tar -czf - -C target "${paths[@]}" > "$archive"
           bytes=$(wc -c < "$archive" | tr -d ' ')
           gh api --paginate "repos/$GITHUB_REPOSITORY/actions/caches?per_page=100" --jq '.actions_caches[] | [.ref,.key,.size_in_bytes] | @tsv' > "$RUNNER_TEMP/desktop-cache-inventory.tsv"
           read -r used own sibling < <(awk -F '\t' -v prefix="desktop-pr-debug-v1-$RUNNER_OS-" '
