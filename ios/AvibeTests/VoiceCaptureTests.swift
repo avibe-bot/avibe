@@ -1339,6 +1339,39 @@ final class VoiceCaptureTests: XCTestCase {
         stop.cancel()
     }
 
+    /// With the outbox full, a take on its first send takes no kept take's
+    /// place: it stays in memory and is sent, and every kept take stays.
+    func testATakeOnItsFirstSendNeverDisplacesAKeptTake() async {
+        let world = World()
+        let outbox = VoiceCaptureOutbox(directory: world.outboxDirectory)
+        let controller = world.controller()
+        // Kept for the user (not turned into text): nothing retries them, so
+        // the next take is sent straight from its stop.
+        world.instance.transcribeResult = .failure(Failure.server(500, nil))
+        for _ in 0..<VoiceCaptureOutbox.maximumEntries {
+            _ = await controller.toggle()
+            world.audio?.duration = 3
+            _ = await controller.toggle()
+        }
+        let kept = Set(outbox.entries().map(\.id))
+        XCTAssertEqual(kept.count, VoiceCaptureOutbox.maximumEntries)
+
+        world.instance.transcribeResult = .success("hello")
+        world.instance.holdTranscribe = true
+        let stop = Task {
+            _ = await controller.toggle()
+            world.audio?.duration = 3
+            _ = await controller.toggle()
+        }
+        await world.instance.untilHolding()
+        XCTAssertEqual(Set(outbox.entries().map(\.id)), kept, "no kept take gave way")
+        world.instance.holdTranscribe = false
+        world.instance.release()
+        await stop.value
+        XCTAssertEqual(world.instance.sent, ["hello"])
+        XCTAssertEqual(Set(outbox.entries().map(\.id)), kept)
+    }
+
     /// A take that went leaves nothing on disk: the next run sends nothing.
     func testASentTakeLeavesNothingForTheNextRun() async {
         let world = World()
