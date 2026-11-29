@@ -5912,6 +5912,16 @@
     "missingSessionId": "Missing session id in the URL.",
     "transcriptEmpty": "Type a message below to start the conversation",
     "loadingOlder": "Loading earlier messages",
+    "find": {
+      "menuAction": "Find in chat",
+      "placeholder": "Find in chat",
+      "previous": "Previous match",
+      "next": "Next match",
+      "close": "Close find",
+      "noMatches": "No matches",
+      "count": "{{current}} / {{total}}",
+      "loadingOlder": "Loading earlier messages…"
+    },
     "noEarlierMessages": "No earlier messages",
     "olderLoadFailed": "Couldn't load earlier messages — tap to retry",
     "offline": {

@@ -36,6 +36,7 @@ import {
   type MentionReference,
   type SessionReference,
 } from '@/lib/mentions';
+import { rehypeFindHighlights } from '@/lib/chatFind';
 import { BotMentionChip } from './bot-mention-chip';
 import { SessionMentionChip } from './session-mention-chip';
 import { cn, copyTextToClipboard } from '@/lib/utils';
@@ -109,6 +110,9 @@ function linkText(children: React.ReactNode): string {
   if (typeof children === 'string') return children;
   if (typeof children === 'number') return String(children);
   if (Array.isArray(children)) return children.map(linkText).join('');
+  if (React.isValidElement<{ children?: React.ReactNode }>(children)) {
+    return linkText(children.props.children);
+  }
   return '';
 }
 
@@ -492,6 +496,10 @@ export const Markdown: React.FC<{
    *  (images, file cards, links), which stay fully usable on a read-only
    *  transcript. Ignored unless `secretRequests` is on. */
   readOnly?: boolean;
+  /** Active in-conversation Find query to highlight inline with `<mark>` elements. */
+  findQuery?: string;
+  /** Zero-based match index inside this message to emphasize as the current match. */
+  findActiveOccurrence?: number | null;
 }> = ({
   content,
   className,
@@ -504,6 +512,8 @@ export const Markdown: React.FC<{
   localFileWorkdir,
   onOpenLocalFile,
   readOnly = false,
+  findQuery,
+  findActiveOccurrence = null,
 }) => {
   const sessionRefMap = React.useMemo(() => {
     const map = new Map<string, SessionReference>();
@@ -731,13 +741,21 @@ export const Markdown: React.FC<{
     [interactive, secretRequests, prepared.binding, readOnly, localFileWorkdir, onOpenLocalFile, sessionRefMap],
   );
 
+  const effectiveRehypePlugins = React.useMemo(
+    () =>
+      findQuery?.trim()
+        ? [...rehypePlugins, rehypeFindHighlights(findQuery, findActiveOccurrence)]
+        : rehypePlugins,
+    [findQuery, findActiveOccurrence],
+  );
+
   const urlTransform = (url: string, _key: string, node: { properties?: Record<string, unknown> }) =>
     mentionUrlTransform(url, Boolean(onOpenLocalFile), node);
   return (
     <div ref={sourceRef} className={cn('vr-markdown', className)}>
       <ReactMarkdown
         remarkPlugins={remarkPlugins}
-        rehypePlugins={rehypePlugins}
+        rehypePlugins={effectiveRehypePlugins}
         components={components}
         urlTransform={urlTransform}
       >

@@ -642,6 +642,174 @@ def search_messages(
     return {"sessions": sessions, "total": total, "session_count": len(sessions)}
 
 
+_LEGACY_RESULT_FOOTER_RE = re.compile(
+    r"^(?:✅|⚠️|❌) (?:⏱️ (?:\d+m )?\d+s(?: · 🪙 \d+(?:\.\d+)?[kM]? tok)?|🪙 \d+(?:\.\d+)?[kM]? tok)$"
+)
+_MARKDOWN_CODE_SPAN_RE = re.compile(r"```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]*`")
+_MARKDOWN_IMAGE_RE = re.compile(r"!\[[^\]]*\]\([^)\n]+\)")
+_MARKDOWN_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)\n]+\)")
+_NON_HARNESS_TYPES = frozenset({"annotation", "interim", "notify", "error", "output"})
+_FIND_MAX_MATCHED_MESSAGES = 2000
+
+
+def _strip_result_footer(
+    text: str,
+    *,
+    author: str | None,
+    msg_type: str | None,
+    content_json: str | None,
+) -> str:
+    """Mirror ``ui/src/lib/resultFooter.ts`` so hover-only duration/token footers do not match."""
+    if author != "agent" or msg_type not in ("result", "error"):
+        return text
+    if content_json:
+        try:
+            content = json.loads(content_json)
+        except json.JSONDecodeError:
+            content = None
+        if isinstance(content, dict):
+            structured = content.get("result_footer")
+            if isinstance(structured, str) and structured.strip():
+                suffix = f"\n\n{structured.strip()}"
+                return text[: -len(suffix)] if text.endswith(suffix) else text
+    if _LEGACY_RESULT_FOOTER_RE.match(text):
+        return ""
+    split_at = text.rfind("\n\n")
+    if split_at >= 0 and _LEGACY_RESULT_FOOTER_RE.match(text[split_at + 2 :]):
+        return text[:split_at]
+    return text
+
+
+def _strip_hidden_markdown_urls(text: str) -> str:
+    """Drop hidden Markdown image/link destinations while preserving code spans and bare URLs."""
+    if "](" not in text:
+        return text
+
+    def _clean_segment(segment: str) -> str:
+        segment = _MARKDOWN_IMAGE_RE.sub("", segment)
+        return _MARKDOWN_LINK_RE.sub(r"\1", segment)
+
+    parts: list[str] = []
+    last = 0
+    for match in _MARKDOWN_CODE_SPAN_RE.finditer(text):
+        parts.append(_clean_segment(text[last : match.start()]))
+        parts.append(match.group(0))
+        last = match.end()
+    parts.append(_clean_segment(text[last:]))
+    return "".join(parts)
+
+
+def _is_health_request_notify(row: Mapping[str, Any]) -> bool:
+    if row.get("type") != NOTIFY_TYPE or row.get("author") != HARNESS_TYPE:
+        return False
+    raw_meta = row.get("metadata_json")
+    if not raw_meta:
+        return False
+    try:
+        meta = json.loads(raw_meta)
+    except json.JSONDecodeError:
+        return False
+    mobile_request = meta.get("mobile_request") if isinstance(meta, dict) else None
+    return isinstance(mobile_request, dict) and bool(mobile_request.get("id"))
+
+
+def _is_harness_transcript_row(row: Mapping[str, Any]) -> bool:
+    """Mirror ``chatRowKind(row).kind === 'harness'`` for Bot Hide-details filtering."""
+    msg_type = row.get("type")
+    author = row.get("author")
+    if msg_type in _NON_HARNESS_TYPES or author in ("agent", "system"):
+        return False
+    return msg_type == HARNESS_TYPE or row.get("source") == HARNESS_TYPE
+
+
+def _visible_transcript_text(row: Mapping[str, Any]) -> str:
+    text = row.get("content_text") or ""
+    if not text or _is_health_request_notify(row):
+        return ""
+    text = _strip_result_footer(
+        text,
+        author=row.get("author"),
+        msg_type=row.get("type"),
+        content_json=row.get("content_json"),
+    )
+    if not text:
+        return ""
+    if row.get("type") not in (NOTIFY_TYPE, "error"):
+        text = _strip_hidden_markdown_urls(text)
+    return text
+
+
+def find_in_session(
+    conn: Connection,
+    *,
+    session_id: str,
+    query: str,
+    types: Optional[Iterable[str]] = None,
+    include_harness: bool = True,
+    max_messages: int = _FIND_MAX_MATCHED_MESSAGES,
+) -> dict[str, Any]:
+    """Find case-insensitive substring occurrences within one session's rendered transcript.
+
+    Scans only ``session_id`` via ``ix_messages_session_type_created_id`` over
+    :data:`TRANSCRIPT_TYPES` (excluding hidden ``assistant`` / ``tool_call`` /
+    ``agent_initiated`` rows), ordered chronologically by
+    ``(coalesce(delivered_at, created_at), id)`` to match :func:`list_session_messages`.
+    """
+    raw_query = query or ""
+    if not raw_query.strip():
+        return {"matches": [], "total": 0}
+
+    type_list = list(types if types is not None else TRANSCRIPT_TYPES)
+    if not include_harness:
+        type_list = [msg_type for msg_type in type_list if msg_type != HARNESS_TYPE]
+    if not type_list:
+        return {"matches": [], "total": 0}
+
+    order_value = transcript_order_value()
+    stmt = (
+        select(
+            messages.c.id,
+            messages.c.author,
+            messages.c.source,
+            messages.c.type,
+            messages.c.content_text,
+            messages.c.content_json,
+            messages.c.metadata_json,
+        )
+        .where(messages.c.session_id == session_id)
+        .where(messages.c.type.in_(type_list))
+        .where(messages.c.content_text.is_not(None))
+        .order_by(order_value.asc(), messages.c.id.asc())
+    )
+    # SQLite LIKE is case-insensitive only for ASCII. Use it as a pre-filter
+    # whenever the query is pure ASCII or caseless (CJK, digits, punctuation);
+    # for cased non-ASCII text (e.g. accented Latin) filter in Python below.
+    if raw_query.isascii() or raw_query.lower() == raw_query.upper():
+        like = escape_sql_like(raw_query)
+        stmt = stmt.where(messages.c.content_text.ilike(f"%{like}%", escape="\\"))
+
+    needle = raw_query.lower()
+    cap = max(1, int(max_messages))
+    matched: list[dict[str, Any]] = []
+    total = 0
+
+    for row in conn.execute(stmt).mappings():
+        if not include_harness and _is_harness_transcript_row(row):
+            continue
+        visible = _visible_transcript_text(row)
+        if not visible:
+            continue
+        count = visible.lower().count(needle)
+        if count <= 0:
+            continue
+        matched.append({"message_id": row["id"], "count": count})
+        total += count
+        if len(matched) >= cap:
+            break
+
+    return {"matches": matched, "total": total}
+
+
 def _message_write_metadata(
     metadata: dict[str, Any] | None,
     *,

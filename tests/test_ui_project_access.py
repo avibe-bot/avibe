@@ -384,6 +384,8 @@ def test_active_org_member_can_use_every_project_runtime_surface(monkeypatch, tm
     assert session["capabilities"] == {"can_chat": True}
     assert _get(client, f"/api/sessions/{ids['session_a']}/messages").status_code == 200
     assert _get(client, f"/api/sessions/{ids['session_b']}/messages").status_code == 404
+    assert _get(client, f"/api/sessions/{ids['session_a']}/messages/find?q=needle").status_code == 200
+    assert _get(client, f"/api/sessions/{ids['session_b']}/messages/find?q=needle").status_code == 404
     assert _get(client, f"/api/sessions/{ids['unscoped']}").status_code == 404
 
     search = _get(client, "/api/search/messages?q=needle").get_json()

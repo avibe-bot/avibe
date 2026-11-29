@@ -10,7 +10,7 @@ import { useDesktopWindowChrome } from '../../context/DesktopWindowChromeContext
 import { Fragment, forwardRef, memo, useCallback, useContext, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link, Navigate, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
-import { Activity, ArrowLeft, ArrowRight, ArrowUpRight, Bell, Bot, ChevronDown, ChevronRight, Clock, Eye, EyeOff, GitFork, Image as ImageIcon, Info, Loader2, MapPin, MessageSquare, MessageSquareQuote, Pencil, Terminal, Undo2, UploadCloud, X } from 'lucide-react';
+import { Activity, ArrowLeft, ArrowRight, ArrowUpRight, Bell, Bot, ChevronDown, ChevronRight, Clock, Eye, EyeOff, GitFork, Image as ImageIcon, Info, Loader2, MapPin, MessageSquare, MessageSquareQuote, Pencil, Search, Terminal, Undo2, UploadCloud, X } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import type { TFunction } from 'i18next';
 import clsx from 'clsx';
@@ -114,9 +114,18 @@ import { AgentRoutePicker } from './AgentRoutePicker';
 import type { MentionSearchResult } from './MentionEditor';
 import {
   archiveSessionShortcutLabel,
+  findInChatShortcutLabel,
   isArchiveSessionChord,
   isArchiveSessionKeydown,
 } from './chatShortcuts';
+import { ChatFindBar, ChatFindLoadingPill } from './ChatFindBar';
+import { useChatFind } from './useChatFind';
+import {
+  CHAT_FIND_ACTIVE_MARK_CLASS,
+  CHAT_FIND_PASSIVE_MARK_CLASS,
+  splitTextForFind,
+  type ActiveFindMatch,
+} from '../../lib/chatFind';
 import { bindFrameChord } from '../apps/windowChords';
 import {
   ChatSessionActionMenu,
@@ -3689,6 +3698,33 @@ export const ChatPage: React.FC = () => {
   });
   const agentDisplayName = session ? sessionAgentDisplayName(session, agents) : '';
   const conversationBot = botConversation ? botForSession(sessionId) : undefined;
+  // A Bot's conversation reads like talking to a person while its "Hide details"
+  // is on (docs/plans/bots.md D5): on unless the Bot turned it off, including
+  // before the Bot list has answered. Anything else shows what it always has.
+  const details = botConversation
+    ? conversationDetails(conversationBot?.hide_details ?? true, showAgentActivity)
+    : { executionProcess: showAgentActivity, harnessMessages: true, backgroundTasks: true };
+  const transcriptScrollRef = useRef<HTMLDivElement | null>(null);
+  const handleLoadFindAroundWindow = useCallback(
+    (windowSlice: { messages: WorkbenchMessage[]; nextBeforeId: string | null; historicalWindow: boolean }) => {
+      setMessages(windowSlice.messages);
+      deepLinkWindowHandledRef.current = windowSlice.historicalWindow;
+      setOlderCursor(windowSlice.nextBeforeId);
+      setHistoricalWindow(windowSlice.historicalWindow);
+    },
+    [],
+  );
+  const chatFind = useChatFind({
+    sessionId,
+    messages: transcriptRows,
+    showHarnessMessages: details.harnessMessages,
+    showPageActive,
+    historicalWindow,
+    followingTailRef,
+    transcriptScrollRef,
+    onLoadAroundWindow: handleLoadFindAroundWindow,
+    onReloadLatest: reloadLatestMessages,
+  });
   const conversationBotName = conversationBot
     ? botDisplayName(conversationBot)
     : botConversation ? session?.title?.trim() || t('bots.mainDefaultName') : null;
@@ -3728,12 +3764,6 @@ export const ChatPage: React.FC = () => {
 
   // A runtime-owned row never inherits the default Agent, so it borrows no avatar from it.
   const agentBackend = sessionAgentBackend(session, agents, readOnlyReason === 'system' ? null : defaultAgentName);
-  // A Bot's conversation reads like talking to a person while its "Hide details"
-  // is on (docs/plans/bots.md D5): on unless the Bot turned it off, including
-  // before the Bot list has answered. Anything else shows what it always has.
-  const details = botConversation
-    ? conversationDetails(conversationBot?.hide_details ?? true, showAgentActivity)
-    : { executionProcess: showAgentActivity, harnessMessages: true, backgroundTasks: true };
   // The in-chat ways to the Settings switch stay only where it decides what shows.
   const offersActivitySwitch = canEditAgentActivityVisibility && details.harnessMessages;
   // Harness input waiting for its Turn is hidden with the delivered Harness rows;
@@ -3817,6 +3847,7 @@ export const ChatPage: React.FC = () => {
           canManageInstance={capabilities.can_manage_instance}
           canPinToDock={capabilities.can_chat}
           sessionActions={sessionActions}
+          onOpenFind={chatFind.openFind}
           titleFieldRef={titleFieldRef}
         />
 
@@ -3852,6 +3883,19 @@ export const ChatPage: React.FC = () => {
           so unsent composer text + staged attachments survive the toggle instead
           of being discarded on unmount. */}
       <div className={clsx('flex min-h-0 flex-1 flex-col', showPageActive && 'hidden')}>
+        {chatFind.open && (
+          <ChatFindBar
+            variant="phone"
+            query={chatFind.query}
+            onQueryChange={chatFind.setQuery}
+            currentMatch={chatFind.currentMatch}
+            totalMatches={chatFind.totalMatches}
+            searching={chatFind.searching}
+            focusNonce={chatFind.focusNonce}
+            onStep={chatFind.step}
+            onClose={chatFind.closeFind}
+          />
+        )}
         {error && (
           <div className="motion-appear mx-auto mt-3 w-full max-w-[1080px] rounded-md border border-destructive/40 bg-destructive/[0.06] px-3 py-2 text-[12px] text-destructive-ink">
             {error}
@@ -3859,6 +3903,34 @@ export const ChatPage: React.FC = () => {
         )}
         {offlineSessionId === sessionId && <ChatOfflineNotice />}
         <Transcript
+          externalScrollRef={transcriptScrollRef}
+          find={
+            chatFind.open
+              ? {
+                  query: chatFind.query,
+                  activeMatch: chatFind.activeMatch,
+                  scrollNonce: chatFind.scrollNonce,
+                }
+              : undefined
+          }
+          findOverlay={
+            chatFind.open ? (
+              <>
+                <ChatFindBar
+                  variant="desktop"
+                  query={chatFind.query}
+                  onQueryChange={chatFind.setQuery}
+                  currentMatch={chatFind.currentMatch}
+                  totalMatches={chatFind.totalMatches}
+                  searching={chatFind.searching}
+                  focusNonce={chatFind.focusNonce}
+                  onStep={chatFind.step}
+                  onClose={chatFind.closeFind}
+                />
+                {chatFind.loadingOlder && <ChatFindLoadingPill />}
+              </>
+            ) : null
+          }
           messages={transcriptRows}
           isLiveMessage={isLiveMessage}
           skeleton={Boolean(chatSnapshotView?.partial)}
@@ -3963,7 +4035,10 @@ export const ChatPage: React.FC = () => {
           key={sessionId}
           composerRef={composerRef}
           readVoiceContext={readVoiceContext}
-          onSend={(text, attachments, references, metadata) => sendMessage(text, attachments, metadata, references, { fromComposer: true })}
+          onSend={(text, attachments, references, metadata) => {
+            chatFind.clearSavedReadingPosition();
+            return sendMessage(text, attachments, metadata, references, { fromComposer: true });
+          }}
           onStop={stopMessage}
           busy={working}
           sessionId={sessionId ?? ''}
@@ -4826,13 +4901,15 @@ interface ChatHeaderBarProps {
   // trigger — which is what a read-only session yields, since every one of those
   // writes is refused.
   sessionActions?: SessionActionDescriptor[];
+  /** Open the in-conversation Find bar (avibe-bot/avibe#4238). */
+  onOpenFind?: () => void;
   // Lets the menu's Rename row focus the title field that already lives here.
   titleFieldRef?: React.Ref<TitleFieldHandle>;
 }
 
 // Exported for the read-only regression test (ChatArchivedReadOnly.test.tsx),
 // which renders the header alone rather than mounting the whole page.
-export const ChatHeaderBar: React.FC<ChatHeaderBarProps> = ({ session, agents, defaultAgentName, onPatch, onBack, showPageMode, showPageBusy, onToggleShowPage, onPrepareShowPageLaunch, onShowPageVisibilityChange, onShareOpenChange, annotation, onAnnotateOpenChange, readOnlyReason, writable = readOnlyReason === null, showPageAccess = null, canOpenShowPage = true, canManageShowPage = true, canManageInstance = false, canPinToDock = false, sessionActions, titleFieldRef }) => {
+export const ChatHeaderBar: React.FC<ChatHeaderBarProps> = ({ session, agents, defaultAgentName, onPatch, onBack, showPageMode, showPageBusy, onToggleShowPage, onPrepareShowPageLaunch, onShowPageVisibilityChange, onShareOpenChange, annotation, onAnnotateOpenChange, readOnlyReason, writable = readOnlyReason === null, showPageAccess = null, canOpenShowPage = true, canManageShowPage = true, canManageInstance = false, canPinToDock = false, sessionActions, onOpenFind, titleFieldRef }) => {
   const { t } = useTranslation();
   // A Bot's conversation (docs/plans/bots.md D5) shows the Bot — avatar and display
   // name, on a phone also the switch to the other Bots (BotConversationTitle) — in
@@ -4877,8 +4954,21 @@ export const ChatHeaderBar: React.FC<ChatHeaderBarProps> = ({ session, agents, d
         },
       ]
     : [];
-  const headerSessionActions = [...botActions, ...(sessionActions ?? [])];
-  const hasSessionActions = writable && headerSessionActions.length > 0;
+  const findActions: SessionActionDescriptor[] = onOpenFind && !showPageMode
+    ? [
+        {
+          id: 'find',
+          group: 'find',
+          icon: Search,
+          label: t('chat.find.menuAction'),
+          hint: findInChatShortcutLabel(),
+          onSelect: onOpenFind,
+        },
+      ]
+    : [];
+  const writableHeaderActions = writable ? [...botActions, ...(sessionActions ?? [])] : [];
+  const headerSessionActions = [...findActions, ...writableHeaderActions];
+  const hasSessionActions = headerSessionActions.length > 0;
   // Compact also serves narrow desktop windows, which keep their session menu.
   const mobileDevice = isNativeShell() || isIosDevice()
     || (typeof navigator !== 'undefined' && /Android/i.test(navigator.userAgent));
@@ -5225,6 +5315,16 @@ interface TranscriptProps {
   // Rendered at the end of the scroll content for approval cards and the brief
   // pre-reply window where a provision request has no Agent message to own yet.
   footer?: React.ReactNode;
+  /** Optional ref mirrored to the transcript scroll container (for Find reading-position restore). */
+  externalScrollRef?: React.MutableRefObject<HTMLDivElement | null>;
+  /** In-conversation Find state (avibe-bot/avibe#4238). */
+  find?: {
+    query: string;
+    activeMatch: ActiveFindMatch | null;
+    scrollNonce: number;
+  };
+  /** Floating overlay mounted above the scroll viewport (desktop Find bar + loading-older pill). */
+  findOverlay?: React.ReactNode;
 }
 
 // Exported for tests (like ChatHeaderBar / MessageRow / ThinkingBubble below):
@@ -5266,6 +5366,9 @@ export const Transcript: React.FC<TranscriptProps> = ({
   skeleton = false,
   activity,
   footer,
+  externalScrollRef,
+  find,
+  findOverlay,
 }) => {
   const { t } = useTranslation();
   const { instanceKind } = useInstanceAuthorization();
@@ -5340,6 +5443,13 @@ export const Transcript: React.FC<TranscriptProps> = ({
       </div>
     ) : null;
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const setScrollNode = useCallback(
+    (node: HTMLDivElement | null) => {
+      scrollRef.current = node;
+      if (externalScrollRef) externalScrollRef.current = node;
+    },
+    [externalScrollRef],
+  );
   const contentRef = useRef<HTMLDivElement | null>(null);
   // Set just before a programmatic deep-link jump scroll and cleared once it
   // settles. While set, the manual scroll-anchor (captureAnchor + the
@@ -5517,6 +5627,21 @@ export const Transcript: React.FC<TranscriptProps> = ({
   // A deep link or search hit opens the group it lands in, in the render that
   // carries it (so the jump below finds the row) and for good.
   if (jumpTarget && !openGroupIds.has(jumpTarget)) setGroupIdsOpen([jumpTarget], true);
+  // An active in-conversation Find match inside a collapsed Harness group or row
+  // opens it so the highlighted text is actually visible to the reader.
+  const activeFindMessageId = find?.activeMatch?.messageId ?? null;
+  if (activeFindMessageId && !openGroupIds.has(activeFindMessageId)) {
+    const inGroup = transcriptItems.some(
+      (item) => item.kind === 'harnessGroup' && item.members.some(({ message }) => message.id === activeFindMessageId),
+    );
+    if (inGroup) setGroupIdsOpen([activeFindMessageId], true);
+  }
+  if (activeFindMessageId && !openRowIds.has(activeFindMessageId)) {
+    const activeRow = messages.find((m) => m.id === activeFindMessageId);
+    if (activeRow && chatRowKind(activeRow).kind === 'harness') {
+      setRowIdsOpen([activeFindMessageId], true);
+    }
+  }
   // What the reader is reading is not folded away under them: a row they opened
   // that a new message turns into a group opens that group, and keeps it open
   // after they close the row again.
@@ -5558,6 +5683,10 @@ export const Transcript: React.FC<TranscriptProps> = ({
           onOpenLocalFile={openLocalFile}
           readOnly={readOnly}
           highlighted={message.id === highlightedId}
+          findQuery={find?.query?.trim() ? find.query : undefined}
+          findActiveOccurrence={
+            find?.activeMatch?.messageId === message.id ? find.activeMatch.occurrenceInMessage : null
+          }
           harnessOpen={openRowIds.has(message.id)}
           onHarnessOpenChange={setHarnessRowOpen}
           pending={pendingIds.has(message.id)}
@@ -6112,6 +6241,51 @@ export const Transcript: React.FC<TranscriptProps> = ({
   ]);
 
 
+  // Scroll the active in-conversation Find match into center view whenever the user
+  // steps between matches or brings an older history window in via ?around_id=.
+  const activeFindOccurrence = find?.activeMatch?.occurrenceInMessage ?? null;
+  const findScrollNonce = find?.scrollNonce ?? 0;
+  useEffect(() => {
+    if (!activeFindMessageId) return;
+    if (!messages.some((m) => m.id === activeFindMessageId)) return;
+    const el = scrollRef.current;
+    if (!el) return;
+    stopGlideToLatest();
+    let raf2 = 0;
+    suppressAnchorRef.current = true;
+    anchorRef.current = null;
+    const raf1 = requestAnimationFrame(() => {
+      const row = el.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(activeFindMessageId)}"]`);
+      const mark = row?.querySelector<HTMLElement>('mark[data-chat-find-mark="active"]');
+      const target = mark ?? row;
+      if (target) {
+        setFollowingTail(false);
+        target.scrollIntoView({ block: 'center' });
+        lastScrollTopRef.current = Math.max(0, el.scrollTop);
+        const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
+        setShowJump(distance > 240 || needsLatestReload);
+      }
+      raf2 = requestAnimationFrame(() => {
+        suppressAnchorRef.current = false;
+        captureAnchor();
+      });
+    });
+    return () => {
+      cancelAnimationFrame(raf1);
+      if (raf2) cancelAnimationFrame(raf2);
+      suppressAnchorRef.current = false;
+    };
+  }, [
+    activeFindMessageId,
+    activeFindOccurrence,
+    findScrollNonce,
+    messages,
+    needsLatestReload,
+    captureAnchor,
+    setFollowingTail,
+    stopGlideToLatest,
+  ]);
+
   // A group closed from its trailing control (or anywhere below its head) took
   // the anchored row with it, so the restore below has nothing to hold. Bring
   // the head back to the top of the viewport and anchor to it instead. Runs
@@ -6216,14 +6390,21 @@ export const Transcript: React.FC<TranscriptProps> = ({
         </div>
       );
     return (
-      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-4 py-5 [overflow-anchor:none] md:px-8">
-        {emptyBody}
-        {footer ? <div className="mx-auto mt-3 w-full max-w-[1080px] shrink-0">{footer}</div> : null}
+      <div className="relative flex min-h-0 flex-1 flex-col">
+        {findOverlay}
+        <div
+          ref={setScrollNode}
+          className="flex min-h-0 flex-1 flex-col overflow-y-auto px-4 py-5 [overflow-anchor:none] md:px-8"
+        >
+          {emptyBody}
+          {footer ? <div className="mx-auto mt-3 w-full max-w-[1080px] shrink-0">{footer}</div> : null}
+        </div>
       </div>
     );
   }
   return (
     <div className="relative flex min-h-0 flex-1 flex-col">
+      {findOverlay}
       <BeforeCommit onBefore={motion.capture} />
       {!readOnly && (
         <SelectionQuoteToolbar
@@ -6236,7 +6417,7 @@ export const Transcript: React.FC<TranscriptProps> = ({
         />
       )}
       <div
-        ref={scrollRef}
+        ref={setScrollNode}
         data-testid="chat-transcript"
         tabIndex={0}
         onScroll={handleScroll}
@@ -6590,6 +6771,10 @@ type MessageRowProps = {
   // message; included in the memo's shallow compare so the highlight on/off
   // re-renders just this row.
   highlighted?: boolean;
+  /** Active in-conversation Find query highlighted inside this row's rendered text. */
+  findQuery?: string;
+  /** Zero-based occurrence index inside this row that is the active match. */
+  findActiveOccurrence?: number | null;
   // A Harness row's prompt is open. Held by the Transcript rather than the row,
   // because whether the reader is reading it decides whether a group may fold it.
   harnessOpen?: boolean;
@@ -6628,6 +6813,8 @@ export const MessageRow = memo(function MessageRow({
   onOpenLocalFile,
   readOnly,
   highlighted,
+  findQuery,
+  findActiveOccurrence = null,
   harnessOpen = false,
   onHarnessOpenChange,
   pending = false,
@@ -6795,6 +6982,8 @@ export const MessageRow = memo(function MessageRow({
       // session's provision requests, so an enabled Provide button would tell the
       // reader an agent is waiting for this secret when none is.
       readOnly={readOnly}
+      findQuery={findQuery}
+      findActiveOccurrence={findActiveOccurrence}
       className="vr-markdown--inherit-size"
     />
   ) : !resultPresentation.footer && drawsEmptyBodyPlaceholder(row, messageAttachments.length > 0) ? (
@@ -6859,7 +7048,28 @@ export const MessageRow = memo(function MessageRow({
                   <span className="font-normal text-gold-ink/80"> · {t(vaultStatusKey)}</span>
                 )}
                 {resultPresentation.body && (
-                  <span className="font-normal text-gold-ink/80"> · {resultPresentation.body}</span>
+                  <span className="font-normal text-gold-ink/80">
+                    {' · '}
+                    {findQuery
+                      ? splitTextForFind(resultPresentation.body, findQuery, findActiveOccurrence).map((part, idx) =>
+                          part.kind === 'plain' ? (
+                            <Fragment key={idx}>{part.text}</Fragment>
+                          ) : (
+                            <mark
+                              key={idx}
+                              data-chat-find-mark={part.kind}
+                              className={
+                                part.kind === 'active'
+                                  ? CHAT_FIND_ACTIVE_MARK_CLASS
+                                  : CHAT_FIND_PASSIVE_MARK_CLASS
+                              }
+                            >
+                              {part.text}
+                            </mark>
+                          ),
+                        )
+                      : resultPresentation.body}
+                  </span>
                 )}
               </span>
               <FailureDetails message={message} />

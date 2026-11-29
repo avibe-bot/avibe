@@ -5912,6 +5912,16 @@
     "missingSessionId": "URL 缺少 session id。",
     "transcriptEmpty": "在下方输入消息开始对话",
     "loadingOlder": "正在加载更早的消息",
+    "find": {
+      "menuAction": "在对话中查找",
+      "placeholder": "在对话中查找",
+      "previous": "上一处匹配",
+      "next": "下一处匹配",
+      "close": "关闭查找",
+      "noMatches": "无匹配",
+      "count": "{{current}} / {{total}}",
+      "loadingOlder": "正在加载更早的消息…"
+    },
     "noEarlierMessages": "没有更早的消息了",
     "olderLoadFailed": "加载更早的消息失败，点击重试",
     "offline": {
