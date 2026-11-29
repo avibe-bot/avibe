@@ -652,8 +652,11 @@ def test_find_handles_unhashable_health_card_gfm_cjk_citations_and_warm_cache(is
             conn, scope_id, "ses_gfm", "agent",
             (
                 "## Results for user@example.com\n\n"
-                "中文**「強調」**结束 and 中文**「重要」**B and invalid ** 「空格」 ** end\n\n"
-                "<div>html_block_needle</div>\n\n"
+                "中文**「強調」**结束 and 中文**「重要」**B and A**“quoted”**B and invalid ** 「空格」 ** end\n\n"
+                "<div>**html_bold** [html_docs](/html_url) &amp;</div>\n\n"
+                "> ```\n"
+                "> [^quoted_code_fn]: literal_quoted_code_def\n"
+                "> ```\n\n"
                 "- # [x] Heading task\n"
                 "- [x] Ready task\n"
                 "- `[x]` code task\n"
@@ -663,10 +666,52 @@ def test_find_handles_unhashable_health_card_gfm_cjk_citations_and_warm_cache(is
                 "keep [spoofed_cite](avibe-citation:example), and verify Claim[^FN1].\n\n"
                 "> [^fn1]: visible footnote body [^fn2]\n"
                 "[^fn2]: chained second footnote\n"
-                "[^FN1]: ignored duplicate body"
+                "[^FN1]: ignored duplicate body\n\n"
+                "[^unused_fn]: unused lead\n\n"
+                "    unused_blank_continuation_hidden"
             ),
             "2026-11-29T10:01:00Z",
             msg_id="m_dialect",
+        )
+        # Bound AND legacy citations inside referenced footnote bodies must also be skipped
+        fn_cite_text = (
+            "Check note[^c1].\n\n"
+            "[^c1]: See [FnBoundSource](https://cited.example/fn1)"
+        )
+        fn_start = len("Check note[^c1].\n\n[^c1]: See ".encode("utf-16-le")) // 2
+        fn_end = fn_start + len("[FnBoundSource](https://cited.example/fn1)".encode("utf-16-le")) // 2
+        fn_digest = hashlib.sha256(fn_cite_text.encode("utf-16-le")).hexdigest()
+        _insert_msg(
+            conn, scope_id, "ses_gfm", "agent",
+            fn_cite_text,
+            "2026-11-29T10:03:50Z",
+            content={
+                "citations": [
+                    {
+                        "index": 1,
+                        "url": "https://cited.example/fn1",
+                        "label": "FnBoundSource",
+                        "spans": [[fn_start, fn_end]],
+                        "body_sha256": fn_digest,
+                    }
+                ]
+            },
+            msg_id="m_fn_bound_cite",
+        )
+        _insert_msg(
+            conn, scope_id, "ses_gfm", "agent",
+            "Check legacy note[^c2].\n\n[^c2]: See [FnLegacySource](https://cited.example/fn2)",
+            "2026-11-29T10:03:55Z",
+            content={
+                "citations": [
+                    {
+                        "index": 1,
+                        "url": "https://cited.example/fn2",
+                        "label": "FnLegacySource",
+                    }
+                ]
+            },
+            msg_id="m_fn_legacy_cite",
         )
         # Explicit spans: null claims invalid provenance -> rejected as a unit (not legacy fallback!)
         _insert_msg(
@@ -801,20 +846,43 @@ def test_find_handles_unhashable_health_card_gfm_cjk_citations_and_warm_cache(is
             "matches": [{"message_id": "m_dialect", "count": 1}],
             "total": 1,
         }
-        # Mixed CJK/Latin flanking `中文**「重要」**B` projects without stars
+        # Mixed CJK/Latin flanking `中文**「重要」**B` projects without stars; all-Latin `A**“quoted”**B` stays verbatim
         assert messages_service.find_in_session(conn, session_id="ses_gfm", query="中文「重要」B") == {
             "matches": [{"message_id": "m_dialect", "count": 1}],
             "total": 1,
         }
-        # Raw HTML block renders as literal escaped text in ReactMarkdown (no skipHtml)
-        assert messages_service.find_in_session(conn, session_id="ses_gfm", query="html_block_needle") == {
+        assert messages_service.find_in_session(conn, session_id="ses_gfm", query="A**“quoted”**B") == {
             "matches": [{"message_id": "m_dialect", "count": 1}],
             "total": 1,
         }
-        # Invalid whitespace-padded `** 「空格」 **` keeps literal `**`; `*[EmphSource](url)*` has NO `**`
+        # Raw HTML block is preserved verbatim as inert text (NO Markdown reparsing inside it!)
+        assert messages_service.find_in_session(conn, session_id="ses_gfm", query="<div>**html_bold** [html_docs](/html_url) &amp;</div>") == {
+            "matches": [{"message_id": "m_dialect", "count": 1}],
+            "total": 1,
+        }
+        # Blockquoted fenced code containing `[^quoted_code_fn]: ...` stays visible; unused blank continuation stays hidden
+        assert messages_service.find_in_session(conn, session_id="ses_gfm", query="literal_quoted_code_def") == {
+            "matches": [{"message_id": "m_dialect", "count": 1}],
+            "total": 1,
+        }
+        assert messages_service.find_in_session(conn, session_id="ses_gfm", query="unused_blank_continuation_hidden") == {
+            "matches": [],
+            "total": 0,
+        }
+        # Bound and legacy citations inside referenced footnote bodies are skipped
+        assert messages_service.find_in_session(conn, session_id="ses_gfm", query="FnBoundSource") == {
+            "matches": [],
+            "total": 0,
+        }
+        assert messages_service.find_in_session(conn, session_id="ses_gfm", query="FnLegacySource") == {
+            "matches": [],
+            "total": 0,
+        }
+        # Invalid whitespace-padded `** 「空格」 **`, all-Latin `A**“quoted”**B`, and raw HTML `**html_bold**` keep literal `**` (6 hits);
+        # `*[EmphSource](url)*` has NO `**`
         assert messages_service.find_in_session(conn, session_id="ses_gfm", query="**") == {
-            "matches": [{"message_id": "m_dialect", "count": 2}],
-            "total": 2,
+            "matches": [{"message_id": "m_dialect", "count": 6}],
+            "total": 6,
         }
         # Real `- [x] Ready task` strips `[x]`, while `- # [x] Heading`, `` `[x]` ``, and `\[x]` stay searchable (3 hits)
         assert messages_service.find_in_session(conn, session_id="ses_gfm", query="[x]") == {
@@ -1012,7 +1080,7 @@ def test_find_live_mention_enrichment_is_caller_scoped_and_bot_is_denied_over_ht
         _insert_msg(
             conn, scope_open, "sesopen00001", "agent",
             (
-                "See #sessecret001, @<agent:Vibey>, [jump](#<sessecret001>), "
+                "See #sessecret001, #< sessecret001 >, @<agent:Vibey>, [jump](#<sessecret001>), "
                 "![diagram_alt](#<sessecret001>), "
                 "[see #<sesabc>](https://example.com), and [code `#<sescode>`](https://example.com)"
             ),
@@ -1067,11 +1135,15 @@ def test_find_live_mention_enrichment_is_caller_scoped_and_bot_is_denied_over_ht
             conn, session_id="sesopen00001", query="KeepLabel", authorization_context=None
         ) == {"matches": [{"message_id": "m_user_marker_link", "count": 1}], "total": 1}
 
-        # Restricted viewer cannot resolve sessecret001 -> bare #sessecret001 stays visible plain text!
+        # Restricted viewer cannot resolve sessecret001 -> bare #sessecret001 and #< sessecret001 >
+        # both stay visible plain text!
         viewer_res = messages_service.find_in_session(
             conn, session_id="sesopen00001", query="sessecret001", authorization_context=restricted_viewer
         )
-        assert viewer_res == {"matches": [{"message_id": "m_live_mention", "count": 1}], "total": 1}
+        assert viewer_res == {"matches": [{"message_id": "m_live_mention", "count": 2}], "total": 2}
+        assert messages_service.find_in_session(
+            conn, session_id="sesopen00001", query="#< sessecret001 >", authorization_context=restricted_viewer
+        ) == {"matches": [{"message_id": "m_live_mention", "count": 1}], "total": 1}
 
     # Real authenticated HTTP middleware test for non-owner instance manager (`member` role):
     # ordinary unscoped session returns 200 while Bot session `ses_main` returns 404.

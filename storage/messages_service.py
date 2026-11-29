@@ -679,12 +679,10 @@ def _is_cjk_char(ch: str) -> bool:
 
 
 def _is_cjk_punct(ch: str) -> bool:
+    # Strictly CJK / fullwidth punctuation (not general Latin curly quotes like “”‘’),
+    # so `中文**「重要」**B` relaxes flanking while all-Latin `A**“quoted”**B` stays verbatim.
     code = ord(ch)
-    return (
-        0x3000 <= code <= 0x303F
-        or 0xFF00 <= code <= 0xFFEF
-        or ch in "“”‘’—…"
-    )
+    return 0x3000 <= code <= 0x303F or 0xFF00 <= code <= 0xFFEF
 
 
 class _CjkFriendlyStateInline(StateInline):
@@ -705,9 +703,8 @@ class _CjkFriendlyStateInline(StateInline):
         next_ws = isWhiteSpace(ord(next_ch))
         last_punct = isMdAsciiPunct(ord(last_ch)) or isPunctChar(last_ch)
         next_punct = isMdAsciiPunct(ord(next_ch)) or isPunctChar(next_ch)
-        # In remark-cjk-friendly, CJK/ideographic punctuation does not block left/right flanking
-        # (even when the outside character is Latin, e.g. `中文**「重要」**B`), while whitespace
-        # still disqualifies invalid delimiters (`** 「空格」 **`).
+        # In remark-cjk-friendly, CJK/fullwidth punctuation does not block flanking,
+        # and general punctuation (e.g. curly quotes) relaxes only when flanked by a CJK char.
         next_blocks_left = next_punct and not _is_cjk_punct(next_ch)
         last_blocks_right = last_punct and not _is_cjk_punct(last_ch)
         left_flanking = not (
@@ -730,12 +727,13 @@ class _CjkFriendlyParserInline(ParserInline):
 
 def _build_find_markdown() -> MarkdownIt:
     # CommonMark + GFM tables + single/double-tilde strikethrough + CJK-friendly `*` flanking.
-    # html=False keeps raw HTML blocks/inline tags as literal escaped text, matching
-    # ReactMarkdown (called without skipHtml). validateLink=True tokenizes `[Open](file:///...)`
-    # as a link label without ever navigating or executing any URL.
+    # html=True recognizes raw HTML blocks/inline tags as html_block/html_inline tokens (so
+    # Markdown inside `<div>**bold** [docs](/url) &amp;</div>` is NOT reparsed), and we emit
+    # their tok.content verbatim as inert text — matching ReactMarkdown without skipHtml.
+    # validateLink=True tokenizes `[Open](file:///...)` as a link label without executing URLs.
     md = MarkdownIt(
         "commonmark",
-        {"html": False, "strikethrough_single_tilde": True},
+        {"html": True, "strikethrough_single_tilde": True},
     ).enable(["table", "strikethrough"])
     cjk_inline = _CjkFriendlyParserInline()
     cjk_inline.ruler = md.inline.ruler
@@ -1167,16 +1165,16 @@ def _rewrite_mentions_for_find(
                 if agent_mentions:
                     bare_ses = m.group("bare_session")
                     if bare_ses:
-                        repl = f"[](avibe-mention:session:{bare_ses})" if bare_ses in resolved_sessions else m.group(0)
+                        repl = "[](avibe-mention:resolved)" if bare_ses in resolved_sessions else m.group(0)
                     else:
                         trigger = m.group("trigger")
                         inner = m.group("inner")
                         if _is_resolved(trigger, inner):
-                            repl = f"[](avibe-mention:{trigger}{inner})"
+                            repl = "[](avibe-mention:resolved)"
                         else:
                             repl = f"{trigger}\\<{inner}>"
                 else:
-                    repl = f"[](avibe-mention:{m.group('trigger')}{m.group('inner')})"
+                    repl = "[](avibe-mention:resolved)"
                 out.append(repl)
                 if repl != m.group(0):
                     edits.append((u16_of[pos + m.start()], u16_of[pos + m.end()], _utf16_len(repl)))
@@ -1216,7 +1214,7 @@ def _rewrite_mentions_for_find(
                 trigger = marker_dest.group("trigger")
                 inner = marker_dest.group("inner")
                 if _is_resolved(trigger, inner):
-                    repl = f"[](avibe-mention:{trigger}{inner})"
+                    repl = "[](avibe-mention:resolved)"
                     out.append(repl)
                     edits.append((u16_of[match.start()], u16_of[match.end()], _utf16_len(repl)))
                     cursor = match.end()
@@ -1267,10 +1265,18 @@ def _mark_bound_citation_links(
     return "".join(out)
 
 
+def _strip_blockquote_prefix(line: str) -> tuple[str, str]:
+    """Split leading CommonMark blockquote markers (`> `) from the inner container line."""
+    m = re.match(r"^( {0,3}(?:> ?)+)", line)
+    if not m:
+        return "", line
+    return m.group(1), line[m.end() :]
+
+
 def _extract_gfm_footnotes(text: str) -> tuple[str, list[str]]:
-    """Extract GFM footnote definitions (including blockquote-scoped definitions) outside fenced
-    code blocks using case-insensitive first-definition-wins normalization, resolving recursive
-    note-to-note references with cycle guards and emitting 1-based reference ordinals."""
+    """Extract GFM footnote definitions (container-aware for blockquoted fences and
+    multi-paragraph indented continuations) using case-insensitive first-definition-wins
+    normalization, resolving recursive note-to-note references with cycle guards."""
     if "[^" not in text:
         return text, []
 
@@ -1280,21 +1286,38 @@ def _extract_gfm_footnotes(text: str) -> tuple[str, list[str]]:
     ignored_duplicate_fn = False
     in_fence_char: str | None = None
     in_fence_len = 0
+    in_fence_bq_depth = 0
     active_fn: str | None = None
-    active_bq_prefix = ""
+    active_bq_depth = 0
 
-    for line in lines:
-        stripped = line.lstrip(" ")
-        indent = len(line) - len(stripped)
+    def _next_nonblank_is_indented(start_idx: int, req_bq_depth: int) -> bool:
+        for scan in range(start_idx, len(lines)):
+            bq, inner = _strip_blockquote_prefix(lines[scan])
+            if not inner.strip():
+                continue
+            return bq.count(">") == req_bq_depth and (inner.startswith("    ") or inner.startswith("\t"))
+        return False
+
+    for idx_line, line in enumerate(lines):
+        bq_prefix, inner = _strip_blockquote_prefix(line)
+        bq_depth = bq_prefix.count(">")
+        stripped = inner.lstrip(" ")
+        indent = len(inner) - len(stripped)
+
         if in_fence_char is not None:
-            body_lines.append(line)
-            if (
-                indent <= 3
-                and stripped.startswith(in_fence_char * in_fence_len)
-                and stripped.strip() == in_fence_char * len(stripped.strip())
-            ):
+            if bq_depth < in_fence_bq_depth:
+                # Left the blockquote that owned the fenced code block.
                 in_fence_char = None
-            continue
+            else:
+                body_lines.append(line)
+                if (
+                    indent <= 3
+                    and stripped.startswith(in_fence_char * in_fence_len)
+                    and stripped.strip() == in_fence_char * len(stripped.strip())
+                ):
+                    in_fence_char = None
+                continue
+
         if indent <= 3 and (stripped.startswith("```") or stripped.startswith("~~~")):
             active_fn = None
             ignored_duplicate_fn = False
@@ -1303,14 +1326,24 @@ def _extract_gfm_footnotes(text: str) -> tuple[str, list[str]]:
             if ch != "`" or "`" not in stripped[run_len:]:
                 in_fence_char = ch
                 in_fence_len = run_len
+                in_fence_bq_depth = bq_depth
             body_lines.append(line)
             continue
+
+        if (active_fn is not None or ignored_duplicate_fn) and bq_depth == active_bq_depth:
+            if inner.startswith("    ") or inner.startswith("\t"):
+                if active_fn is not None:
+                    defs[active_fn].append(inner[4:] if inner.startswith("    ") else inner[1:])
+                continue
+            if not inner.strip() and _next_nonblank_is_indented(idx_line + 1, active_bq_depth):
+                if active_fn is not None:
+                    defs[active_fn].append("")
+                continue
 
         fn_match = _FOOTNOTE_DEF_RE.match(line)
         if fn_match:
             norm_id = fn_match.group(1).strip().lower()
-            prefix_end = line.find("[^")
-            active_bq_prefix = line[:prefix_end] if ">" in line[:prefix_end] else ""
+            active_bq_depth = bq_depth
             if norm_id in defs:
                 active_fn = None
                 ignored_duplicate_fn = True
@@ -1319,13 +1352,9 @@ def _extract_gfm_footnotes(text: str) -> tuple[str, list[str]]:
                 ignored_duplicate_fn = False
                 defs[norm_id] = [fn_match.group(2)]
             continue
-        cont_line = line[len(active_bq_prefix) :] if active_bq_prefix and line.startswith(active_bq_prefix) else line
-        if (active_fn is not None or ignored_duplicate_fn) and (cont_line.startswith("    ") or cont_line.startswith("\t")):
-            if active_fn is not None:
-                defs[active_fn].append(cont_line[4:] if cont_line.startswith("    ") else cont_line[1:])
-            continue
+
         active_fn = None
-        active_bq_prefix = ""
+        active_bq_depth = 0
         ignored_duplicate_fn = False
         body_lines.append(line)
 
@@ -1470,7 +1499,7 @@ def _render_inline_tokens(
             if strip_task_checkbox and idx == 0:
                 content_str = _TASK_LIST_PREFIX_RE.sub("", content_str, count=1)
             parts.append(content_str)
-        elif t == "code_inline":
+        elif t in ("code_inline", "html_inline"):
             parts.append(tok.content)
         elif t in ("softbreak", "hardbreak"):
             parts.append("\n")
@@ -1519,18 +1548,26 @@ def _markdown_visible_blocks(
             )
             if rendered:
                 blocks.append(rendered)
-        elif tok.type in ("fence", "code_block"):
+        elif tok.type in ("fence", "code_block", "html_block"):
             expect_task_para = False
             in_task_para = False
-            if tok.content:
-                blocks.append(tok.content)
+            content_val = tok.content.rstrip("\n") if tok.type == "html_block" else tok.content
+            if content_val:
+                blocks.append(content_val)
         else:
             expect_task_para = False
             if tok.type in ("paragraph_close", "list_item_close"):
                 in_task_para = False
 
     for fn_body in footnote_bodies:
-        blocks.extend(_markdown_visible_blocks(fn_body, _extract_footnotes=False))
+        blocks.extend(
+            _markdown_visible_blocks(
+                fn_body,
+                citation_pairs=citation_pairs,
+                citation_sentinel=citation_sentinel,
+                _extract_footnotes=False,
+            )
+        )
     return blocks
 
 
