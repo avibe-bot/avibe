@@ -157,6 +157,34 @@ def health_held() -> bool:
         return True
 
 
+def existing_mobile_store_path() -> Path | None:
+    """Distinguish an absent private store from an unsafe or inaccessible one, without creating it."""
+    path = mobile_store_path()
+    try:
+        if not stat.S_ISDIR(path.parent.lstat().st_mode):
+            raise MobileError('private_storage_unavailable', 503)
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise MobileError('private_storage_unavailable', 503) from None
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise MobileError('private_storage_unavailable', 503)
+    return path
+
+
+def has_health_history() -> bool | None:
+    """A missing store is empty; an unreadable store is unknown. Never initialize or migrate it."""
+    try:
+        path = existing_mobile_store_path()
+        if path is None:
+            return False
+        with closing(sqlite3.connect(f'{path.as_uri()}?mode=ro', uri=True, timeout=0)) as conn:
+            return conn.execute('SELECT 1 FROM health_days LIMIT 1').fetchone() is not None
+    except (MobileError, sqlite3.Error, OSError):
+        return None
+
+
 class MobileStore:
     def __init__(self, path: Path | None = None, *, existing_only: bool = False):
         self.path = path or mobile_store_path()
@@ -938,7 +966,7 @@ class MobileStore:
             self._audit(conn, 'health.revoke', caller='device_sign_out')
         publish_mobile_schedule_changed()
 
-    def revoke(self, *, device_id: str | None = None, caller="local", session_id=None) -> dict:
+    def revoke(self, *, device_id: str | None = None, caller="local", session_id=None, notify=True) -> dict:
         """Without device_id: disconnect and clear (every device, all history).
         With device_id: end that device's link; the owner's history stays."""
         require_health_command_authority()
@@ -957,7 +985,8 @@ class MobileStore:
                 conn.execute("DELETE FROM pairings")
             # A targeted disconnect must not cancel unused codes on other phones.
             self._audit(conn, "health.revoke", caller=caller, session_id=session_id)
-        publish_mobile_schedule_changed()
+        if notify:
+            publish_mobile_schedule_changed()
         return {"purged": device_id is None}
 
     def cleanup(self) -> None:

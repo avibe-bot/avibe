@@ -10086,6 +10086,71 @@ def _device_owner_scope(viewer):
     return instance,None
 
 
+@contextmanager
+def _device_health_access(viewer, *, clearing=False):
+    """Prove a human owner before private I/O. Serialize remote use with logout and re-pair."""
+    from config.v2_config import config_file_lock
+    from core.handlers.mobile_health import context_is_owner, live_owner
+    from core.mobile_health_contract import MobileError
+    from storage.db import get_cached_sqlite_engine
+    from storage.device_functions import DeviceError, live_caller
+    from storage.remote_access_authorization_service import current_instance_binding_generation
+    from vibe.account_session_revoke import pairing_epoch
+    from vibe.authorization import current_invocation_authority
+    from vibe.binding_admission import reset_in_progress
+    from vibe.remote_access import device_binding
+
+    context = _request_authorization_context()
+    denied = DeviceError('device_access_forbidden', 403)
+    if (not viewer or not context or not context.is_instance_owner or not viewer[2]
+            or current_invocation_authority() is not None or 'X-Avibe-Delegated-Caller' in request.headers
+            or 'X-Vibe-Delegated-Change' in request.headers):
+        raise denied
+    binding, subject, _, sid = viewer
+    if not context.is_remote:
+        if sid or not _is_direct_loopback_connection() or reset_in_progress():
+            raise denied
+        if clearing:
+            with config_file_lock():
+                if reset_in_progress() or _device_viewer() != viewer:
+                    raise denied
+                yield context, None, None
+        else:
+            yield context, None, None
+        return
+    if not sid or not binding or not subject or context.subject != subject or context.instance_access_source != 'owner':
+        raise denied
+
+    def fence(config):
+        epoch = pairing_epoch(config)
+        if (not epoch or reset_in_progress() or not context.instance_id or device_binding(config) != binding
+                or context.instance_id != config.remote_access.vibe_cloud.instance_id):
+            raise denied
+        return epoch, current_instance_binding_generation(ensure=False)
+
+    engine = get_cached_sqlite_engine()
+    config = _load_remote_access_config()
+    before = fence(config)
+    with engine.connect() as conn:
+        live_caller(conn, viewer, int(time.time()))
+    try:
+        identity = live_owner(config)
+    except MobileError:
+        raise denied from None
+    # Only an immutable account ID proves remote ownership for history and full erasure.
+    # Other Health commands can still accept a legacy email-only projection.
+    if not identity.get('owner_subject') or not context_is_owner(context, identity):
+        raise denied
+    # Lock order matches binding publication, session sign-out and enrollment migration:
+    # config -> shared registry -> private store. No cloud lookup under either lock.
+    with config_file_lock(), engine.begin() as conn:
+        conn.exec_driver_sql('BEGIN IMMEDIATE')
+        if fence(_load_remote_access_config()) != before:
+            raise denied
+        live_caller(conn, viewer, int(time.time()))
+        yield context, conn, identity
+
+
 def _device_health_identity(viewer):
     """Verify Health separately from the unchanged general device permissions."""
     from core.handlers.mobile_health import current_identity, context_is_owner
@@ -10289,17 +10354,49 @@ async def device_list():
         paths.setdefault(key, {"kind": "tunnel", "family": None, "rtt_ms": None})
 
     def load():
+        import sqlite3
+        from sqlalchemy.exc import SQLAlchemyError
+        from core.handlers.mobile_health import reconcile_live_owner
+        from core.mobile_health_authority import require_health_authority
+        from core.mobile_health_contract import MobileError
+        from storage.device_account_signout import recent
         from storage.importer import ensure_sqlite_state
+        from storage.mobile_store import MobileStore, has_health_history, mobile_store_path
+        from vibe.binding_admission import reset_in_progress
+
         ensure_sqlite_state()
-        scope = _device_owner_scope(viewer)
-        health_identity = _device_health_identity(viewer)
-        with get_cached_sqlite_engine().connect() as conn:
-            conn.exec_driver_sql('BEGIN')
-            from storage.device_account_signout import recent
+        scope = (None, None) if not caller and reset_in_progress() else _device_owner_scope(viewer)
+
+        def snapshot(conn, health_identity):
             now = int(time.time())
-            return (*device_catalog.snapshot(conn, viewer, *scope, now, paths=paths, health_identity=health_identity), recent(conn, _device_issuer_scope(viewer) or binding, subject, owner, now))
+            snap = device_catalog.snapshot(conn, viewer, *scope, now, paths=paths, health_identity=health_identity)
+            sign_outs = recent(conn, _device_issuer_scope(viewer) or binding, subject, owner, now)
+            return *snap, sign_outs
+
+        def ordinary(health_identity):
+            with get_cached_sqlite_engine().connect() as conn:
+                conn.exec_driver_sql('BEGIN')
+                return snapshot(conn, health_identity)
+
+        try:
+            with _device_health_access(viewer) as (context, conn, identity):
+                require_health_authority(context)
+                fields = {'health_history': has_health_history()}
+                try:
+                    if conn is None:
+                        return *ordinary(_device_health_identity(viewer)), fields
+                    if mobile_store_path().exists():
+                        store = MobileStore(existing_only=True)
+                        reconcile_live_owner(store, identity, store.active_device(), False, conn, binding)
+                    return *snapshot(conn, identity), fields
+                except (MobileError, sqlite3.Error, OSError):
+                    # A private-store problem must not take the rest of the Devices page down.
+                    return *(snapshot(conn, {}) if conn is not None else ordinary({})), fields
+        except (DeviceError, MobileError, SQLAlchemyError):
+            # Catalog authorization still applies (in particular, a signed-out SID gets no list).
+            return *ordinary({}), {}
     try:
-        rows, _, unlinked, history = await asyncio.to_thread(load)
+        rows, _, unlinked, history, health_fields = await asyncio.to_thread(load)
     except DeviceError as exc:
         return jsonify({'error':exc.code}),exc.status
     for row in rows.values():
@@ -10311,8 +10408,46 @@ async def device_list():
         if effective=='ready' and await internal_client.health_identity() is None:
             effective = 'unavailable'
         host['functions'] = [{'kind':'computerUse','fixed':True,'can_change':False,'on':status.enabled,'status':effective}]
-    fields = await asyncio.to_thread(_device_owner_fields) if owner else {}
+    fields = {**(await asyncio.to_thread(_device_owner_fields)), **health_fields} if owner else {}
     return jsonify({**groups, **fields, 'unlinked_health':unlinked, 'recent_sign_outs':history, 'bulk_action': ('other_sessions' if caller else 'all_remote') if binding else None})
+
+
+@app.post('/api/devices/health/clear', include_in_schema=False)
+async def device_health_clear(starlette_request: FastAPIRequest):
+    async def handler():
+        import sqlite3
+        from sqlalchemy.exc import SQLAlchemyError
+        from core.mobile_health_authority import admitted_health_command
+        from core.mobile_health_contract import MobileError
+        from storage.device_functions import DeviceError
+        from storage.mobile_store import MobileStore, existing_mobile_store_path, publish_mobile_schedule_changed
+
+        viewer = _device_viewer()
+
+        def clear():
+            with _device_health_access(viewer, clearing=True) as (context, _, _), admitted_health_command(context):
+                path = existing_mobile_store_path()
+                if path is None:
+                    return {'ok': True, 'purged': True}
+                result = MobileStore(path, existing_only=True).revoke(caller='devices', notify=False)
+            # Controller notification is IPC. Never wait for it with the logout or pairing lock held.
+            publish_mobile_schedule_changed()
+            return {'ok': True, **result}
+
+        try:
+            result = await asyncio.to_thread(clear)
+        except (DeviceError, MobileError) as exc:
+            return jsonify({'error': exc.code}), exc.status
+        except SQLAlchemyError:
+            # An unreadable registry cannot prove the original SID / binding is still current.
+            return jsonify({'error': 'device_access_forbidden'}), 403
+        except (OSError, sqlite3.Error):
+            return jsonify({'error': 'private_storage_unavailable'}), 503
+        response = jsonify(result)
+        response.headers['Cache-Control'] = 'no-store'
+        return response
+
+    return await _dispatch_native_ui_request(starlette_request, handler)
 
 
 @app.route('/api/devices/<device_id>/notifications', methods=['PUT'])
