@@ -161,6 +161,17 @@ final class HealthSyncCoordinator: ObservableObject {
         }
         retiredGrant = .some(stamp)
         rereadOnNewGrant = true
+        // Everything else queued under that stamp would be refused the same
+        // way: drop it now (waiters fail) rather than keep sending it.
+        guard let store else { return }
+        let retired = HealthSyncError.code("grant_retired")
+        for id in store.state.uploads where entryGrant(store.file(id)) == stamp {
+            try? discardUpload(id, store: store, error: retired)
+        }
+        if let id = store.state.history?.uploads.first, entryGrant(store.file(id)) == stamp {
+            uploadingIDs.remove(id)
+            try? store.removeHistoryUploads()
+        }
     }
     /// Whether this process has been told the grant: before that (a relaunch
     /// before the channel side restores it) nothing queued is judged foreign.

@@ -1028,11 +1028,18 @@ final class HealthSyncTests: XCTestCase {
         let observer = try XCTUnwrap(fixture.reader.observer)
         await observer()
         try await eventually { fixture.uploader.uploads.count == 1 }
-        let reads = fixture.reader.days.count
         var manifestsAsked = 0
         fixture.coordinator.onGrantRetired = { manifestsAsked += 1 }
+        // A second entry queued under the same grant waits behind the head.
+        await observer()
+        let queued = try HealthDeviceStore(directory: fixture.directory).state.uploads
+        XCTAssertEqual(queued.count, 2)
+        let reads = fixture.reader.days.count
         await fixture.uploader.fail(fixture.uploader.uploads[0], HealthSyncError.http(409, "grant_retired", nil))
         try await eventually { manifestsAsked == 1 }
+        XCTAssertTrue(try HealthDeviceStore(directory: fixture.directory).state.uploads.isEmpty,
+                      "everything queued under the refused grant is dropped, not sent")
+        XCTAssertEqual(fixture.uploader.uploads.count, 1)
         XCTAssertFalse(try HealthDeviceStore(directory: fixture.directory).state.uploads.contains(fixture.uploader.uploads[0].id))
         try await Task.sleep(for: .milliseconds(100))
         XCTAssertEqual(fixture.reader.days.count, reads, "never read again under the refused grant")
