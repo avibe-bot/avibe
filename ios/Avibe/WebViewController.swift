@@ -361,6 +361,7 @@ final class WebViewFactory {
         SystemScheduleCancelRequest,
         SystemScheduleAdmission
     ) async -> [String: Any]?
+    private let deviceLinkAdmission: (WKWebView, WebOrigin) -> DeviceLinkAdmission?
     private var outerScrollLockControllers: [
         ObjectIdentifier: OuterScrollLockController
     ] = [:]
@@ -437,6 +438,9 @@ final class WebViewFactory {
         },
         systemScheduleCancel: { [weak self] webView, request, origin in
             await self?.systemScheduleCancel(webView, request, origin)
+        },
+        deviceLinkAdmission: { [weak self] webView, origin in
+            self?.deviceLinkAdmission(webView, origin)
         }
     )
 
@@ -477,6 +481,7 @@ final class WebViewFactory {
             SystemScheduleCancelRequest,
             SystemScheduleAdmission
         ) async -> [String: Any]? = { _, _, _ in nil },
+        deviceLinkAdmission: @escaping (WKWebView, WebOrigin) -> DeviceLinkAdmission? = { _, _ in nil },
         pushCoordinator: NativePushCoordinator? = nil
     ) {
         self.instanceOrigin = instanceOrigin
@@ -504,6 +509,7 @@ final class WebViewFactory {
         self.systemScheduleCapabilities = systemScheduleCapabilities
         self.systemScheduleRequest = systemScheduleRequest
         self.systemScheduleCancel = systemScheduleCancel
+        self.deviceLinkAdmission = deviceLinkAdmission
         self.pushCoordinator = pushCoordinator
     }
 
@@ -663,7 +669,17 @@ final class WebViewController: UIViewController {
     /// only once a document replaces it.
     private var cachedPageUncovered = false
     /// The cached navigation in flight or shown, until a live one starts.
-    private var cachedNavigation: WKNavigation?
+    private var cachedNavigation: WKNavigation? {
+        didSet { cachedPageMatchesLive = false }
+    }
+    /// The page shown from the cache was found byte for byte the instance's
+    /// live page (`checkCachedPageIsCurrent`).
+    private var cachedPageMatchesLive = false
+    /// The primary WebView shows a live document of the instance, or a
+    /// cached one that its instance confirmed it still serves as is.
+    var hasLivePrimaryDocument: Bool {
+        cachedNavigation == nil || cachedPageMatchesLive
+    }
     /// Whether the primary WebView has had a live document of the instance.
     private var hasLoadedLive = false
     /// The cache serves only a runtime's first load (not a reload after the
@@ -749,6 +765,7 @@ final class WebViewController: UIViewController {
         SystemScheduleCancelRequest,
         SystemScheduleAdmission
     ) async -> [String: Any]?
+    private let deviceLinkAdmission: (WebOrigin) -> DeviceLinkAdmission?
     private var popupRecords: [ObjectIdentifier: PopupRecord] = [:]
     private var activeDownloads: [ObjectIdentifier: WKDownload] = [:]
     private var downloadContexts: [ObjectIdentifier: DownloadContext] = [:]
@@ -874,6 +891,16 @@ final class WebViewController: UIViewController {
             systemScheduleCancel: { [weak self] _, request, admission in
                 await self?.systemScheduleCancel(request, admission)
             },
+            deviceLinkAdmission: { [weak self] sourceWebView, origin in
+                // The live primary document only: not a page shown from
+                // the cache before its instance confirmed those bytes.
+                guard let self, self.hasLivePrimaryDocument,
+                      self.isTrustedPrimaryScheduleSource(sourceWebView, origin: origin)
+                else {
+                    return nil
+                }
+                return self.deviceLinkAdmission(origin)
+            },
             pushCoordinator: pushCoordinator
         )
         retainedWebViewFactory = factory
@@ -961,6 +988,7 @@ final class WebViewController: UIViewController {
             SystemScheduleCancelRequest,
             SystemScheduleAdmission
         ) async -> [String: Any]? = { _, _ in nil },
+        deviceLinkAdmission: @escaping (WebOrigin) -> DeviceLinkAdmission? = { _ in nil },
         accountFallbackVisibilityChanged: @escaping (Bool) -> Void = { _ in },
         pageColorSchemeChanged: @escaping (PageColorScheme?) -> Void = { _ in },
         runtimeNavigationChanged: @escaping (RuntimeNavigationEvent) -> Void = { _ in },
@@ -1003,6 +1031,7 @@ final class WebViewController: UIViewController {
         self.systemScheduleCapabilities = systemScheduleCapabilities
         self.systemScheduleRequest = systemScheduleRequest
         self.systemScheduleCancel = systemScheduleCancel
+        self.deviceLinkAdmission = deviceLinkAdmission
         self.didStartLoading = didStartLoading
         self.didFinishLoading = didFinishLoading
         self.didFailLoading = didFailLoading
@@ -1443,9 +1472,15 @@ final class WebViewController: UIViewController {
             guard let webView, let self else { return }
             guard let fresh = try? await self.fetchOwnResponse(in: webView) else { return }
             guard !self.isInvalidatedForAccountTransition else { return }
-            if !RuntimePageCapture.matches(
+            if RuntimePageCapture.matches(
                 shown, status: fresh.status, fetched: fresh.headers, body: fresh.body
             ) {
+                // Still the page shown from the cache: the instance serves
+                // it as is.
+                if self.cachedNavigation != nil, self.retainedWebView === webView {
+                    self.cachedPageMatchesLive = true
+                }
+            } else {
                 pageCache.remove()
                 let build = self.instanceOrigin.serialized + " "
                     + SHA256.hash(data: fresh.body).map { String(format: "%02x", $0) }.joined()
