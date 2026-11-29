@@ -1466,7 +1466,7 @@ class VibeyAgent(BaseAgent):
                         output = replace(output, metadata={**output.metadata, "error_kind": error_kind})
                     # Record the concise localized reason, never a possibly multi-KB partial/full reply body.
                     terminal_error = error_text(
-                        error_kind or "empty_response",
+                        error_kind,
                         self._language(),
                         reason=reason,
                         detail=diagnostic,
