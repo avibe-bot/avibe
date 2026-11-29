@@ -30,7 +30,7 @@ import { blockBootSessionRecording, settleSignOutBootSession } from '../lib/boot
 import { parseBot, parseBotLimit, type AgentBotSummary, type Bot, type BotEmojiAvatarInput, type BotLimit } from '../lib/bots';
 import { parseNotificationPreferences, type InboxCategory, type NotificationPreferences } from '../lib/notificationPreferences';
 import { mcpPath } from '../lib/mcpPath';
-import { parseHomePreferences, type HomePreferences } from '../lib/homePreferences';
+import { parseHomePreferences, type HomePreferences, type HomePreferencesPatch } from '../lib/homePreferences';
 import { clearLiveSessionTitles, setLiveSessionTitle } from '../lib/liveSessionTitles';
 import type { TurnActivityGroupWire } from '../lib/agentActivity';
 import type { AgentGraphParams, AgentGraphResult, AgentGraphVisibility } from '../lib/agentGraph';
@@ -873,7 +873,7 @@ export type ApiContextType = {
   updateNotificationPreferences: (changes: Partial<NotificationPreferences>) => Promise<NotificationPreferences>;
   /** The account's home preferences; `setup_not_needed` in a change only adds items. */
   getHomePreferences: () => Promise<HomePreferences>;
-  updateHomePreferences: (changes: Partial<HomePreferences>) => Promise<HomePreferences>;
+  updateHomePreferences: (changes: HomePreferencesPatch) => Promise<HomePreferences>;
   getWebPushStatus: (payload?: WebPushStatusPayload) => Promise<WebPushStatus>;
   getWebPushVapidPublicKey: () => Promise<{ ok: boolean; public_key: string }>;
   subscribeWebPush: (

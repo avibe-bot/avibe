@@ -355,6 +355,10 @@ export type BackendModelCandidates = {
   builtin: ModelCandidate[];
   providers: ModelCandidate[];
   in_list: ModelCandidate[];
+  /** Vibey-only: provider candidates newly listed by the user's Sources since
+   *  the baseline, already suppressed for this owner after 3 views or a dismiss.
+   *  Absent on older servers and other backends. */
+  new_model_ids?: string[];
 };
 
 /** One normalized models.dev candidate. Metadata only: choosing it fills the
