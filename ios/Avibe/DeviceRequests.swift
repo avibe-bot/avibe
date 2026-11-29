@@ -307,6 +307,8 @@ final class DeviceRequestLoop {
     private let sleep: (Duration) async throws -> Void
 
     private var handlers: [DeviceRequestOperation: DeviceRequestHandling] = [:]
+    /// Whether anything here carries out a claim.
+    var handlesAnyOperation: Bool { !handlers.isEmpty }
     /// How handlers report; one for the loop's life.
     lazy var reporter = DeviceRequestReporter(loop: self)
 

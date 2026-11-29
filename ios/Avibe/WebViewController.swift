@@ -728,6 +728,52 @@ final class WebViewController: UIViewController {
     /// Whether a service worker controls the primary document, asked in the
     /// App's own content world so the page cannot answer for itself.
     private static let controlledScript = "return Boolean(navigator.serviceWorker && navigator.serviceWorker.controller);"
+
+    /// The instance's own version answer, fresh and uncached, read from the
+    /// primary document in the App's content world.
+    private static let versionScript = """
+        if (navigator.serviceWorker && navigator.serviceWorker.controller) return null;
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 5000);
+        try {
+          const response = await fetch('/api/version', {
+            cache: 'no-store', credentials: 'same-origin', redirect: 'manual', signal: controller.signal
+          });
+          if (response.status !== 200 || response.redirected || response.type !== 'basic') return null;
+          const body = await response.json();
+          if (!body || typeof body !== 'object' || Array.isArray(body) || typeof body.current !== 'string') return null;
+          return Object.prototype.hasOwnProperty.call(body, 'device_channel') ? 'v1' : 'legacy';
+        } catch (error) {
+          return null;
+        } finally {
+          clearTimeout(timer);
+        }
+        """
+
+    /// The navigation generation the primary document is in, while it is a
+    /// verified live document of the instance; nil otherwise.
+    var verifiedDocumentEpoch: Int? {
+        hasLivePrimaryDocument && !isInvalidatedForAccountTransition ? systemScheduleNavigationEpoch : nil
+    }
+
+    /// Positive evidence that the instance behind the verified primary
+    /// document speaks no device channel (#4510 D1): its own fresh version
+    /// answer, a 200 JSON object naming its version and no `device_channel`.
+    /// True for that evidence, false for a v1 answer, nil when there is no
+    /// answer to trust (silence, a timeout, a redirect, an error, a cached
+    /// or unverified document, a worker, or a change of document meanwhile).
+    func legacyVersionEvidence() async -> Bool? {
+        guard let epoch = verifiedDocumentEpoch, let webView = retainedWebView else { return nil }
+        let answer = try? await webView.callAsyncJavaScript(
+            Self.versionScript, contentWorld: Self.pageCacheWorld
+        ) as? String
+        guard retainedWebView === webView, verifiedDocumentEpoch == epoch else { return nil }
+        switch answer {
+        case "legacy": return true
+        case "v1": return false
+        default: return nil
+        }
+    }
     /// Whether the primary WebView has had a live document of the instance.
     private var hasLoadedLive = false
     /// The cache serves only a runtime's first load (not a reload after the

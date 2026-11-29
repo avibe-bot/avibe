@@ -28,6 +28,7 @@
 		1D0000000000000000000012 /* PushKeychainStore.swift in Fixture Sources */ = {isa = PBXBuildFile; fileRef = 2000000000000000000000A4 /* PushKeychainStore.swift */; };
 		1D0000000000000000000013 /* PushCrypto.swift in Fixture Sources */ = {isa = PBXBuildFile; fileRef = 2000000000000000000000A3 /* PushCrypto.swift */; };
 		1D0000000000000000000003 /* DeviceRequests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2D0000000000000000000003 /* DeviceRequests.swift */; };
+		1D0000000000000000000005 /* SystemScheduleClaims.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2D0000000000000000000005 /* SystemScheduleClaims.swift */; };
 		100000000000000000000165 /* DirectPathUse.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000165 /* DirectPathUse.swift */; };
 		100000000000000000000167 /* DirectProbation.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000167 /* DirectProbation.swift */; };
 		1000000000000000000000F2 /* DirectTransport.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2000000000000000000000F2 /* DirectTransport.swift */; };
@@ -36,6 +37,7 @@
 		100000000000000000000164 /* DirectMeasureTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000164 /* DirectMeasureTests.swift */; };
 		1D0000000000000000000002 /* DeviceLinkTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2D0000000000000000000002 /* DeviceLinkTests.swift */; };
 		1D0000000000000000000004 /* DeviceRequestsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2D0000000000000000000004 /* DeviceRequestsTests.swift */; };
+		1D0000000000000000000006 /* SystemScheduleClaimsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2D0000000000000000000006 /* SystemScheduleClaimsTests.swift */; };
 		100000000000000000000166 /* DirectPathUseTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000166 /* DirectPathUseTests.swift */; };
 		100000000000000000000168 /* DirectProbationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000168 /* DirectProbationTests.swift */; };
 		100000000000000000000169 /* direct_probation_cases.json in Resources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000169 /* direct_probation_cases.json */; };
@@ -258,6 +260,7 @@
 		200000000000000000000163 /* DirectMeasure.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DirectMeasure.swift; sourceTree = "<group>"; };
 		2D0000000000000000000001 /* DeviceLink.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceLink.swift; sourceTree = "<group>"; };
 		2D0000000000000000000003 /* DeviceRequests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceRequests.swift; sourceTree = "<group>"; };
+		2D0000000000000000000005 /* SystemScheduleClaims.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SystemScheduleClaims.swift; sourceTree = "<group>"; };
 		200000000000000000000165 /* DirectPathUse.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DirectPathUse.swift; sourceTree = "<group>"; };
 		200000000000000000000167 /* DirectProbation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DirectProbation.swift; sourceTree = "<group>"; };
 		2000000000000000000000F2 /* DirectTransport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DirectTransport.swift; sourceTree = "<group>"; };
@@ -266,6 +269,7 @@
 		200000000000000000000164 /* DirectMeasureTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DirectMeasureTests.swift; sourceTree = "<group>"; };
 		2D0000000000000000000002 /* DeviceLinkTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceLinkTests.swift; sourceTree = "<group>"; };
 		2D0000000000000000000004 /* DeviceRequestsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceRequestsTests.swift; sourceTree = "<group>"; };
+		2D0000000000000000000006 /* SystemScheduleClaimsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SystemScheduleClaimsTests.swift; sourceTree = "<group>"; };
 		200000000000000000000166 /* DirectPathUseTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DirectPathUseTests.swift; sourceTree = "<group>"; };
 		200000000000000000000168 /* DirectProbationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DirectProbationTests.swift; sourceTree = "<group>"; };
 		200000000000000000000169 /* direct_probation_cases.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = "../tests/fixtures/direct_probation_cases.json"; sourceTree = "<group>"; };
@@ -502,6 +506,7 @@
 				200000000000000000000163 /* DirectMeasure.swift */,
 				2D0000000000000000000001 /* DeviceLink.swift */,
 				2D0000000000000000000003 /* DeviceRequests.swift */,
+				2D0000000000000000000005 /* SystemScheduleClaims.swift */,
 				200000000000000000000165 /* DirectPathUse.swift */,
 				200000000000000000000167 /* DirectProbation.swift */,
 				2000000000000000000000F6 /* DirectPublicBackend.swift */,
@@ -591,6 +596,7 @@
 				200000000000000000000164 /* DirectMeasureTests.swift */,
 				2D0000000000000000000002 /* DeviceLinkTests.swift */,
 				2D0000000000000000000004 /* DeviceRequestsTests.swift */,
+				2D0000000000000000000006 /* SystemScheduleClaimsTests.swift */,
 				200000000000000000000166 /* DirectPathUseTests.swift */,
 				200000000000000000000168 /* DirectProbationTests.swift */,
 				2000000000000000000000F7 /* DirectPublicBackendTests.swift */,
@@ -1114,6 +1120,7 @@
 				100000000000000000000163 /* DirectMeasure.swift in Sources */,
 				1D0000000000000000000001 /* DeviceLink.swift in Sources */,
 				1D0000000000000000000003 /* DeviceRequests.swift in Sources */,
+				1D0000000000000000000005 /* SystemScheduleClaims.swift in Sources */,
 				100000000000000000000165 /* DirectPathUse.swift in Sources */,
 				100000000000000000000167 /* DirectProbation.swift in Sources */,
 				1000000000000000000000F6 /* DirectPublicBackend.swift in Sources */,
@@ -1189,6 +1196,7 @@
 				100000000000000000000164 /* DirectMeasureTests.swift in Sources */,
 				1D0000000000000000000002 /* DeviceLinkTests.swift in Sources */,
 				1D0000000000000000000004 /* DeviceRequestsTests.swift in Sources */,
+				1D0000000000000000000006 /* SystemScheduleClaimsTests.swift in Sources */,
 				100000000000000000000166 /* DirectPathUseTests.swift in Sources */,
 				100000000000000000000168 /* DirectProbationTests.swift in Sources */,
 				1000000000000000000000F7 /* DirectPublicBackendTests.swift in Sources */,
