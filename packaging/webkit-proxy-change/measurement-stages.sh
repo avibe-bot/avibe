@@ -6,7 +6,7 @@ measurement_stage_names=(build-for-testing product-validation simulator-ready in
 # cells are not run and are not listed as skipped: their results stand as
 # measured before, on their own commits.
 if [[ "${MEASURE_ONLY:-}" == "late" ]]; then
-  measurement_stage_names=(build-for-testing product-validation simulator-ready install test-launch controls-health direct-minimal cold-minimal late-health late-routes)
+  measurement_stage_names=(build-for-testing product-validation simulator-ready install test-launch controls-health direct-minimal cold-minimal late-health late-routes cookie-cold)
 fi
 
 finalize_summary() {
@@ -215,6 +215,41 @@ lifecycle_case() {
   wait_lifecycle_event "$case_id" lifecycle_done
 }
 
+# A process writes a persistent session cookie into a named store and is
+# killed; a new one reads the store before it has made any WebView
+# (ProbeApp.swift, CookieColdRunner). What it found is in the fixture's log
+# under the case `cookie-cold`, and in cookie-cold.json.
+run_cookie_cold() {
+  local process_log="$out/cookie-cold-process.log" store_id status=0
+  : > "$process_log"
+  store_id=$(python3 -c 'import uuid; print(uuid.uuid4())') || return $?
+  bounded 30 xcrun simctl terminate "$device_id" com.avibe.webkit-probe >> "$process_log" 2>&1 || true
+  bounded 30 xcrun simctl launch "$device_id" com.avibe.webkit-probe \
+    --lifecycle-case cookie-cold --lifecycle-phase prepare \
+    --lifecycle-store-id "$store_id" --lifecycle-control-url http://127.0.0.1:18090 \
+    >> "$process_log" 2>&1 || return $?
+  wait_lifecycle_event cookie-cold lifecycle_ready || return $?
+  bounded 30 xcrun simctl terminate "$device_id" com.avibe.webkit-probe >> "$process_log" 2>&1 || return $?
+  sleep 2
+  bounded 30 xcrun simctl launch "$device_id" com.avibe.webkit-probe \
+    --lifecycle-case cookie-cold --lifecycle-phase resume \
+    --lifecycle-store-id "$store_id" --lifecycle-control-url http://127.0.0.1:18090 \
+    >> "$process_log" 2>&1 || return $?
+  wait_lifecycle_event cookie-cold lifecycle_done || status=$?
+  bounded 30 xcrun simctl terminate "$device_id" com.avibe.webkit-probe >> "$process_log" 2>&1 || true
+  python3 -c '
+import json, sys
+rows = []
+for line in open(sys.argv[1]):
+    try: e = json.loads(line)
+    except json.JSONDecodeError: break
+    if e.get("event") == "client" and e.get("case") == "cookie-cold":
+        rows.append({k: e.get(k) for k in ("step", "phase", "appPID", "result")})
+print(json.dumps(rows, sort_keys=True))
+' "$out/cert/fixture.jsonl" | tee "$out/cookie-cold.json"
+  return "$status"
+}
+
 run_lifecycle() {
   local process_log="$out/lifecycle-process.log" result=0 status case_id store_id
   : > "$process_log"
@@ -246,6 +281,9 @@ run_measurement_stages() {
     run_stage cold-minimal "direct-minimal" test_method cold-minimal testColdMinimal 300
     run_stage late-health "cold-minimal" fixture_health late-health
     run_stage late-routes "cold-minimal late-health" test_method late-routes testLateRoutes 900
+    # Option 2's cold read, in the host App itself across a kill: it rests on
+    # nothing the cells did.
+    run_stage cookie-cold "test-launch" run_cookie_cold
     return
   fi
   run_stage lifecycle "test-launch" run_lifecycle

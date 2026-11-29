@@ -17,12 +17,143 @@ final class ProbeApp: UIResponder, UIApplicationDelegate {
         window.rootViewController?.view.backgroundColor = .white
         window.makeKeyAndVisible()
         self.window = window
+        if let request = CookieColdRequest(arguments: ProcessInfo.processInfo.arguments) {
+            // Before anything of WebKit is touched in this process.
+            Task { @MainActor in
+                await CookieColdRunner(request: request).run()
+            }
+            return true
+        }
         if let request = LifecycleRequest(arguments: ProcessInfo.processInfo.arguments) {
             Task { @MainActor in
                 await LifecycleRunner(request: request, window: window).run()
             }
         }
         return true
+    }
+}
+
+/// Option 2's cold read: can the instance's session cookie be read from the
+/// account's persistent store by a process that has made no WebView (the
+/// App launched in the background for an Action Button take)?
+///
+/// `prepare`: a process puts a persistent session cookie into the named
+/// store through WebKit's cookie store, reads it back and waits for it to be
+/// written. That process is then killed. `resume`: a new process asks the
+/// same store for its cookies before it has made any WebView, bounded at
+/// 5 s, and says whether WebKit answered, in how many ms, and how many
+/// matched; then again after 2 s; then again after a WebView on a store in
+/// memory loaded a blank document; then again after a WebView on the named
+/// store did. Never a value.
+private struct CookieColdRequest {
+    let phase: String
+    let storeID: UUID
+    let controlURL: URL
+
+    init?(arguments: [String]) {
+        func value(_ flag: String) -> String? {
+            guard let index = arguments.firstIndex(of: flag), arguments.indices.contains(index + 1) else { return nil }
+            return arguments[index + 1]
+        }
+        guard value("--lifecycle-case") == "cookie-cold",
+              let phase = value("--lifecycle-phase"), ["prepare", "resume"].contains(phase),
+              let storeID = value("--lifecycle-store-id").flatMap(UUID.init),
+              let controlURL = value("--lifecycle-control-url").flatMap(URL.init(string:))
+        else { return nil }
+        self.phase = phase
+        self.storeID = storeID
+        self.controlURL = controlURL
+    }
+}
+
+@MainActor
+private final class CookieColdRunner {
+    private static let name = "__Host-vibe_remote_session"
+    private static let host = "cookie-cold.webkit-proxy.test"
+    private let request: CookieColdRequest
+    private var views: [WKWebView] = []
+
+    init(request: CookieColdRequest) { self.request = request }
+
+    func run() async {
+        do {
+            let started = ProcessInfo.processInfo.systemUptime
+            if request.phase == "prepare" {
+                let store = WKWebsiteDataStore(forIdentifier: request.storeID)
+                var properties: [HTTPCookiePropertyKey: Any] = [
+                    .name: Self.name, .value: "gate-cold", .domain: Self.host, .path: "/", .secure: "TRUE",
+                    .expires: Date().addingTimeInterval(86400),
+                ]
+                properties[HTTPCookiePropertyKey("HttpOnly")] = "TRUE"
+                guard let cookie = HTTPCookie(properties: properties) else { throw LifecycleError.invalidCase }
+                await store.httpCookieStore.setCookie(cookie)
+                let written = await read(store)
+                // Time for WebKit to write it.
+                try await Task.sleep(for: .seconds(8))
+                try await record("lifecycle_ready", ["written": written])
+                while !Task.isCancelled { try? await Task.sleep(for: .seconds(3600)) }
+                return
+            }
+            let store = WKWebsiteDataStore(forIdentifier: request.storeID)
+            var result: [String: Any] = ["storeMadeMs": Int((ProcessInfo.processInfo.systemUptime - started) * 1000)]
+            result["cold"] = await read(store)
+            try await Task.sleep(for: .seconds(2))
+            result["again"] = await read(store)
+            await blank(on: .nonPersistent())
+            result["afterAViewInMemory"] = await read(store)
+            await blank(on: store)
+            result["afterAViewOnTheStore"] = await read(store)
+            try await record("lifecycle_result", result)
+            try await record("lifecycle_done", [:])
+        } catch {
+            try? await record("lifecycle_error", ["error": String(describing: error)])
+        }
+    }
+
+    /// One read of the store's cookies, waited for 5 s at most.
+    private func read(_ store: WKWebsiteDataStore) async -> [String: Any] {
+        let started = ProcessInfo.processInfo.systemUptime
+        let cookies: [HTTPCookie]? = await withCheckedContinuation { continuation in
+            var answered = false
+            store.httpCookieStore.getAllCookies { cookies in
+                guard !answered else { return }
+                answered = true
+                continuation.resume(returning: cookies)
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 5) {
+                guard !answered else { return }
+                answered = true
+                continuation.resume(returning: nil)
+            }
+        }
+        let ms = Int((ProcessInfo.processInfo.systemUptime - started) * 1000)
+        guard let cookies else { return ["answered": false, "ms": ms] }
+        let own = cookies.filter { $0.name == Self.name && $0.domain == Self.host }
+        return ["answered": true, "ms": ms, "cookies": cookies.count, "matched": own.count,
+                "httpOnly": own.first?.isHTTPOnly ?? false, "secure": own.first?.isSecure ?? false]
+    }
+
+    /// A WebView on `store` loads a blank document and is kept.
+    private func blank(on store: WKWebsiteDataStore) async {
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = store
+        let view = WKWebView(frame: .zero, configuration: configuration)
+        views.append(view)
+        view.loadHTMLString("<p>blank</p>", baseURL: nil)
+        try? await Task.sleep(for: .seconds(2))
+    }
+
+    private func record(_ step: String, _ result: [String: Any]) async throws {
+        let payload: [String: Any] = [
+            "case": "cookie-cold", "step": step, "phase": request.phase,
+            "appPID": ProcessInfo.processInfo.processIdentifier, "result": result,
+        ]
+        var urlRequest = URLRequest(url: request.controlURL.appendingPathComponent("log"))
+        urlRequest.httpMethod = "POST"
+        urlRequest.httpBody = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
+        urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let (_, response) = try await URLSession.shared.data(for: urlRequest)
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw LifecycleError.controlFailure }
     }
 }
 
