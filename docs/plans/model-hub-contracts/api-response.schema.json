@@ -439,6 +439,7 @@
           "properties": {
             "builtin": {"type": "array", "items": {"$ref": "#/definitions/AddableModelCandidate"}},
             "providers": {"type": "array", "items": {"$ref": "#/definitions/AddableModelCandidate"}},
+            "new_model_ids": {"type": "array", "uniqueItems": true, "items": {"type": "string"}},
             "in_list": {"type": "array", "items": {"$ref": "#/definitions/ModelCandidate"}}
           }
         }

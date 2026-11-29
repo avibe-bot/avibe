@@ -1962,3 +1962,42 @@ async def test_vibey_offers_and_starts_on_the_flagship_rather_than_a_listings_fi
     assert await service.seed_vibey_supply() == ["claude-fable-5-2"]
     providers = [candidate["id"] for candidate in service.agent_model_candidates("vibey")["providers"]]
     assert providers == ["claude-fable-5", "claude-opus-5-5", "claude-sonnet-5-5", "claude-3-5-haiku-20241022"]
+
+
+def test_vibey_hint_only_names_newly_listed_first_party_chat_models(tmp_path):
+    """MH-VIBEY-012: the manual picker is complete; the hint is a much smaller subset."""
+    source = _seed_source("src_hintmodels1", 1, "gpt-old")
+    service = _vibey_service(tmp_path, [source])
+    config = service.store.config
+    source = config.sources[0]
+    service.models_dev_catalog = lambda: {}  # First read before metadata is available.
+    assert service.agent_model_candidates("vibey")["new_model_ids"] == []
+    fit = {"tool_call": True, "modalities": {"input": ["text"], "output": ["text"]}}
+    exact = ("gpt-old", "gpt-new", "gpt-removed", "gpt-manual", "gpt-equipped", "gpt-other-source")
+    service.models_dev_catalog = lambda: {
+        "openai": {"models": {**dict.fromkeys(exact, fit), "gpt-tool-less": {**fit, "tool_call": False}}},
+        "relay": {"models": {"gpt-relayed": fit}},
+    }
+    for mid in [*exact[1:-1], "gpt-new-high", "gpt-tool-less", "gpt-relayed"]:
+        source.models.append(ModelHubModelConfig(id=mid, provenance="manual" if mid == "gpt-manual" else "discovered"))
+    second = _seed_source("src_hintmodels2", 2, "gpt-other-source", "gpt-new")
+    config.sources.append(second)
+    agent = config.agents["vibey"]
+    agent.sources.order.append(second.id)
+    agent.models.append(ModelHubBackendModelConfig(id="gpt-equipped"))
+    agent.removed_model_ids.append("gpt-removed")
+    saved = config.to_payload()
+    result = service.agent_model_candidates("vibey")
+    assert result["new_model_ids"] == ["gpt-new"]
+    assert {row["id"] for row in result["providers"]} >= {"gpt-removed", "gpt-manual", "gpt-old", "gpt-other-source"}
+    assert config.to_payload() == saved
+    # Changing which Source lists an old model is not a release. Conversely a
+    # second Source for the new model did not silence it.
+    source.models.append(ModelHubModelConfig(id="gpt-other-source", provenance="discovered"))
+    assert service.agent_model_candidates("vibey")["new_model_ids"] == ["gpt-new"]
+    # Replacing *both* suppliers before a view doesn't withdraw the pending hint.
+    replacement = _seed_source("src_hintmodels3", 3, "gpt-new", "gpt-other-source")
+    config.sources.append(replacement)
+    agent.sources.order = [replacement.id]
+    assert service.agent_model_candidates("vibey")["new_model_ids"] == ["gpt-new"]
+    assert "new_model_ids" not in service.agent_model_candidates("codex")

@@ -627,6 +627,14 @@ scenarios:
       - 'ui/src/components/settings/models/imageModelCopy.test.ts::MH-HOSTED-UI-022: every bundled image model has a description in each locale'
       - 'ui/src/components/settings/models/ToolsTab.test.tsx::MH-HOSTED-UI-022: with every offered model refused, points at the clears rather than asking for a key'
       - 'ui/src/components/settings/models/ToolsTab.test.tsx::MH-HOSTED-UI-022: with no image model offered, names the vendors whose key would add one'
+  - id: MH-VIBEY-012
+    name: A newly listed model can be hinted without equipping it; three views or dismissal silence it for the account
+    status: covered
+    kind: contract
+    layer: contract
+    test: tests/test_model_hub_vibey_consumer.py::test_vibey_hint_only_names_newly_listed_first_party_chat_models
+    related_tests:
+      - tests/test_home_preferences.py::test_vibey_hint_views_follow_account_not_candidate_reads
   - id: MH-VIBEY-007
     name: Vibey starts once with the user's Sources and built-in Agent models, seeded when its first Source exists
     status: covered
