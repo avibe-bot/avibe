@@ -435,13 +435,17 @@
      guard resolves. A percentage cannot: `min-height: %` resolves against height. */
   container-type: inline-size;
 }
-/* The composition sits in the middle of whatever room the window leaves under the
-   header, so a tall window reads as one centred frame instead of a screenful of
-   content with an empty half below it. Auto margins rather than `align-items:
-   center`: when the composition is taller than the box, an auto margin resolves to
-   zero, which keeps the top edge reachable and lets the shell scroll as before. */
+/* The composition sits at a stable viewport-derived top anchor on desktop so all three
+   steps share identical coordinates and opening a fold grows strictly downward without
+   sliding the heading or trigger upward under the pointer. On short windows it clamps
+   to `--ob-main-top` and lets the shell scroll normally. */
 .onboarding-shell-content > * {
-  margin-block: auto;
+  margin-block: 0;
+}
+@media (min-width: 760px) {
+  .onboarding-shell-content {
+    padding-top: clamp(var(--ob-main-top), calc((100dvh - var(--ob-header-h) - 700px) / 2), 96px);
+  }
 }
 /* Owner amendment, 2026-09-18: both steps share the same top anchor.
    Normal flow scrolls on short windows; only the lower composition changes. */
@@ -1287,7 +1291,6 @@
   flex-direction: column;
   gap: calc(var(--spacing) * 2);
 }
-[data-setup-screen-root][hidden] .onboarding-setup-aside { display: none; }
 
 /* Built-in Vibey featured card on top */
 .onboarding-builtin-card {
@@ -1428,7 +1431,7 @@
 .onboarding-assistant-row:focus-within {
   border-color: transparent;
   box-shadow: none;
-  background: var(--wash);
+  background: var(--color-wash);
 }
 .onboarding-assistant-row:focus-within {
   z-index: 2;

@@ -94,8 +94,8 @@ test('the lineup keeps Proposal A order, hub-and-spoke intro, 4-tile Hub destina
   expect(introBoxes[2].y).toBeLessThan(introBoxes[3].y);
   await expect(page.locator('.onboarding-collaboration-overflow')).toContainText('OpenCode');
 
-  const action = (await boxes(page, '.onboarding-primary-action'))[0];
-  expect(action.x + action.width / 2).toBeCloseTo(720, 0);
+  const introAction = (await boxes(page, '.onboarding-primary-action'))[0];
+  expect(introAction.x + introAction.width / 2).toBeCloseTo(720, 0);
 
   // Assistants (folded default): Vibey + primary 3 in order; OpenCode folded behind More assistants.
   await openSetup(page, 'en', { keepFolded: true });
@@ -104,11 +104,20 @@ test('the lineup keeps Proposal A order, hub-and-spoke intro, 4-tile Hub destina
   await expect(vibey.getByRole('button', { name: /gpt-5\.6-sol/ })).toBeVisible();
   expect(await page.locator('[data-setup-screen="assistants"] .onboarding-assistant').evaluateAll((nodes) =>
     nodes.map((node) => node.getAttribute('data-backend')))).toEqual(STORY_LINEUP);
+  // Primary CTA stays on the exact vertical anchor across steps (no step-to-step jump).
+  const assistantsAction = (await boxes(page, '.onboarding-primary-action'))[0];
+  expect(Math.abs(assistantsAction.y - introAction.y)).toBeLessThanOrEqual(1);
 
-  // Unfolding reveals OpenCode in vertical order below Antigravity; collapsing hides it again.
+  // Unfolding grows strictly downward without sliding the heading or trigger up under the pointer.
+  const headingBeforeFold = (await boxes(page, '[data-setup-screen="assistants"] .onboarding-heading'))[0];
+  const triggerBeforeFold = (await boxes(page, '.onboarding-more-trigger'))[0];
   await showMoreAssistants(page, 'en');
   expect(await page.locator('[data-setup-screen="assistants"] .onboarding-assistant').evaluateAll((nodes) =>
     nodes.map((node) => node.getAttribute('data-backend')))).toEqual(LINEUP);
+  const headingAfterFold = (await boxes(page, '[data-setup-screen="assistants"] .onboarding-heading'))[0];
+  const triggerAfterFold = (await boxes(page, '.onboarding-more-trigger'))[0];
+  expect(Math.abs(headingAfterFold.y - headingBeforeFold.y)).toBeLessThanOrEqual(1);
+  expect(Math.abs(triggerAfterFold.y - triggerBeforeFold.y)).toBeLessThanOrEqual(1);
   const assistantBoxes = await boxes(page, '[data-setup-screen="assistants"] .onboarding-assistant');
   for (let i = 1; i < assistantBoxes.length; i += 1) {
     expect(assistantBoxes[i - 1].y).toBeLessThan(assistantBoxes[i].y);
@@ -124,6 +133,8 @@ test('the lineup keeps Proposal A order, hub-and-spoke intro, 4-tile Hub destina
   // Providers destinations: truthful 4-tile Model Hub bar (no Antigravity), Built-in on Vibey.
   await page.getByRole('button', { name: 'Back to providers' }).click();
   await page.clock.runFor(950);
+  const providersAction = (await boxes(page, '.onboarding-primary-action'))[0];
+  expect(Math.abs(providersAction.y - introAction.y)).toBeLessThanOrEqual(1);
   expect(await page.locator('[data-setup-screen="providers"] .setup-destination').evaluateAll((nodes) =>
     nodes.map((node) => node.getAttribute('data-backend')))).toEqual(HUB_LINEUP);
   await expect(page.locator('.setup-destination').first()).toContainText('Built-in');

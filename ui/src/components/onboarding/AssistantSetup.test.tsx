@@ -253,6 +253,11 @@ describe('assistant installation presentation', () => {
     expect(screen.getAllByRole('heading', { level: 3 }).map((node) => node.textContent))
       .toEqual(['Vibey', 'Claude Code', 'Codex', 'Antigravity']);
     expect(screen.queryByLabelText('OpenCode')).toBeNull();
+    // Screen readers still hear folded assistants and their state via aria-describedby.
+    const collapsedTrigger = screen.getByRole('button', { name: en.onboarding.setup.moreAssistantsShow });
+    const chipsId = collapsedTrigger.getAttribute('aria-describedby');
+    expect(chipsId).toBeTruthy();
+    expect(document.getElementById(chipsId!)?.textContent).toContain('OpenCode');
     unfold();
     expect(screen.getAllByRole('heading', { level: 3 }).map((node) => node.textContent))
       .toEqual(['Vibey', 'Claude Code', 'Codex', 'Antigravity', 'OpenCode']);

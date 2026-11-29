@@ -37,6 +37,7 @@ export function MoreAssistantsCard({
 }) {
   const { t } = useTranslation();
   const panelId = useId();
+  const chipsId = useId();
   const reduced = mediaQuery('(prefers-reduced-motion: reduce)');
   // Keep children mounted during the closing height transition while keeping closed
   // rows out of the accessibility tree (`inert` + unmounted once collapsed).
@@ -95,13 +96,14 @@ export function MoreAssistantsCard({
         aria-expanded={expanded}
         aria-controls={panelId}
         aria-label={toggleLabel}
+        aria-describedby={!expanded && backends.length > 0 ? chipsId : undefined}
         onClick={onToggle}
       >
         <span className="onboarding-more-trigger-lead">
           <ChevronDown size={15} className="onboarding-more-chevron" aria-hidden="true" />
           <span className="onboarding-more-title">{title}</span>
           {!expanded && (
-            <span className="onboarding-more-chips">
+            <span id={chipsId} className="onboarding-more-chips">
               {backends.map((backend) => {
                 const status = state(backend);
                 return (
