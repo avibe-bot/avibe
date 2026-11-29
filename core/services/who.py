@@ -149,6 +149,17 @@ _LIVE_STATUSES = ("running", "processing", "queued", "pending")
 _TURN_RUN = """run_type in ('agent_run','scheduled','task_run','watch','hook_send','webhook','task_escalation')
 AND NOT (run_type in ('scheduled','task_run') AND CASE WHEN json_valid(metadata_json)
  THEN coalesce(json_type(metadata_json,'$.command')='object',0) ELSE 0 END)"""
+# Read the same wait edge from either end. A synchronous reverse request is
+# a wait even after acceptance closed the original pair; an ordinary reply
+# or informational send is not a new delegation.
+_DISPATCH_WAIT = """r.source_kind='agent' AND r.run_type='agent_run' AND r.session_id!=r.source_actor
+ AND (r.callback_session_id=r.source_actor AND r.callback_status IS NULL OR (
+ NOT EXISTS (SELECT 1 FROM message_deliveries d WHERE d.id=r.delivery_id AND d.state='accepted')
+ AND NOT EXISTS (SELECT 1 FROM session_delegations p WHERE p.sender_session_id=r.session_id
+ AND p.recipient_session_id=r.source_actor) AND NOT EXISTS (SELECT 1 FROM session_delegations p
+ WHERE p.sender_session_id=r.source_actor AND p.recipient_session_id=r.session_id AND p.run_id=r.id)
+ AND CASE WHEN json_valid(r.metadata_json) THEN coalesce(json_extract(r.metadata_json,'$.no_reply'),0)=0
+ ELSE 1 END))"""
 _MSG_FIELDS = """id, coalesce(delivered_at,created_at) at, content_text, content_json, type,
  CASE WHEN json_valid(metadata_json) THEN coalesce(json_extract(metadata_json,
  '$.scheduled_provenance.platform_specific.task_execution_id'),json_extract(metadata_json,
@@ -358,23 +369,11 @@ class Roster:
         for status in _LIVE_STATUSES:
             if len(ids) > COUNT_WINDOW:
                 break
-            # Include a not-yet-accepted dispatch, not an informational send or a reply
-            # to one's own dispatcher. A synchronous reverse request is a real wait,
-            # even after acceptance answered the original delegation (no reverse pair).
             for r in self.query(
-                "SELECT DISTINCT r.session_id FROM agent_runs r WHERE r.source_kind='agent' "
-                "AND r.source_actor=? AND r.status=? AND r.run_type='agent_run' AND r.session_id!=? "
-                + ("AND r.session_id=? " if target_params else "")
-                + "AND (r.callback_session_id=r.source_actor AND r.callback_status IS NULL OR ("
-                "NOT EXISTS (SELECT 1 FROM message_deliveries d WHERE d.id=r.delivery_id AND d.state='accepted') "
-                "AND NOT EXISTS (SELECT 1 FROM session_delegations p WHERE p.sender_session_id=r.session_id "
-                "AND p.recipient_session_id=r.source_actor) AND NOT EXISTS (SELECT 1 FROM session_delegations p "
-                "WHERE p.sender_session_id=r.source_actor AND p.recipient_session_id=r.session_id AND p.run_id=r.id) "
-                "AND CASE WHEN json_valid(r.metadata_json) THEN coalesce(json_extract(r.metadata_json,'$.no_reply'),0)=0 "
-                "ELSE 1 END)) LIMIT ?",
+                f"SELECT DISTINCT r.session_id FROM agent_runs r WHERE {_DISPATCH_WAIT} "
+                "AND r.source_actor=? AND r.status=? " + ("AND r.session_id=? " if target_params else "") + "LIMIT ?",
                 sid,
                 status,
-                sid,
                 *target_params,
                 COUNT_WINDOW + 1,
             ):
@@ -409,25 +408,29 @@ class Roster:
         if len(defs) > 2:
             n, lower = min(len(defs), COUNT_WINDOW) - 2, len(defs) > COUNT_WINDOW
             waits.append(f"+{n}{'+' if lower else ''} more {'Watch/Task' if n == 1 and not lower else 'Watches/Tasks'}")
-        waits.extend("you" if c == self.caller else self.ref(c) for c in children[:3])
+        if self.caller and more_children and self.caller not in children:
+            matches, _ = self.children(sid, target=self.caller)
+            children.extend(matches)
+        preview = children[:3]
+        if self.caller in children and self.caller not in preview:
+            preview[-1] = self.caller
+        waits.extend("you" if c == self.caller else self.ref(c) for c in preview)
         if len(children) > 3 or more_children:
             n = max(0, min(len(children), COUNT_WINDOW) - 3)
-            waits.append(f"+{n}{'+' if more_children else ''} more {'Session' if n == 1 and not more_children else 'Sessions'}")
+            waits.append(
+                f"+{n}{'+' if more_children else ''} more {'Session' if n == 1 and not more_children else 'Sessions'}"
+            )
         from_label = (
             ("you" if parent == self.caller else self.ref(parent)) if parent else ("the user" if user_started else None)
         )
         fresh = bool(own and not own["possibly_stale"])
-        on_caller = self.caller in children
-        if not on_caller and more_children and self.caller:
-            matches, _ = self.children(sid, target=self.caller)
-            on_caller = bool(matches)
         waits_detail = dict(
             watches=[n for k, n in defs[:2] if k == "Watch"],
             tasks=[n for k, n in defs[:2] if k == "Task"],
-            sessions=children[:3],
+            sessions=preview,
             more_definitions=max(0, min(len(defs), COUNT_WINDOW) - 2),
             more_sessions=max(0, min(len(children), COUNT_WINDOW) - 3),
-            on_caller=on_caller,
+            on_caller=self.caller in preview,
             more_definitions_is_lower_bound=len(defs) > COUNT_WINDOW,
             more_sessions_is_lower_bound=more_children,
         )
@@ -565,6 +568,18 @@ class Roster:
                     self.caller,
                 )
             )
+            # Acceptance can lag dispatch. Stream only this recipient's live
+            # Agent Runs, deduplicating senders with its already-open pairs.
+            for status in _LIVE_STATUSES:
+                yours.update(
+                    r["source_actor"]
+                    for r in self.query(
+                        f"SELECT r.source_actor FROM agent_runs r INDEXED BY ix_who_runs_incoming "
+                        f"WHERE r.session_id=? AND r.status=? AND {_DISPATCH_WAIT}",
+                        self.caller,
+                        status,
+                    )
+                )
             # A global live sample can be full of unrelated work. Recent peers
             # already qualify; older peers need a keyed check, never a history read.
             for sid in yours - live:

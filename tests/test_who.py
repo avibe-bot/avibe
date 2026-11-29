@@ -387,6 +387,14 @@ def test_queued_dispatch_and_sync_return_are_real_waits(db):
     def view():
         return Roster(db, "lead", NOW)
 
+    def senders():
+        return [r["session_id"] for r in Roster(db, "child", NOW).snapshot()["sessions"]["yours"]]
+
+    for peer in ("informational", "finished"):
+        session(db, peer)
+        run(db, peer, "child", "agent_run", "queued" if peer == "informational" else "succeeded", peer)
+    db.exec_driver_sql("UPDATE agent_runs SET metadata_json=? WHERE id='informational'", ('{"no_reply":true}',))
+    assert senders() == ["lead"]
     (row,) = view().snapshot()["sessions"]["yours"]
     assert (row["doing"], row["from"], row["state"]) == ("Fix the queue", "you", "queued")
     assert view().detail("lead")["waits"] == ["#<child>"]
@@ -401,6 +409,7 @@ def test_queued_dispatch_and_sync_return_are_real_waits(db):
         )
 
     accept("assign", "child", "m1")
+    assert senders() == ["lead"]
     assert view().detail("lead")["waits"] == ["#<child>"]
     run(db, "ask", "lead", "agent_run", "running", "child")
     db.exec_driver_sql("UPDATE agent_runs SET callback_session_id='child' WHERE id='ask'")
@@ -408,6 +417,19 @@ def test_queued_dispatch_and_sync_return_are_real_waits(db):
     assert view().detail("child")["waits"] == ["you"]
     db.exec_driver_sql("UPDATE agent_runs SET status='succeeded' WHERE id='ask'")
     assert view().detail("child")["waits"] == []
+
+
+def test_wait_preview_keeps_the_caller_without_hiding_overflow(db):
+    session(db, "sender")
+    for child in ("a", "b", "c", "d"):
+        session(db, child)
+        db.exec_driver_sql("INSERT INTO session_delegations VALUES('sender',?,'m','r','open',NULL,?)", (child, AT))
+    baseline = Roster(db, None, NOW).children("sender")[0]
+    caller = baseline[-1]
+    row = Roster(db, caller, NOW).detail("sender")
+    assert row["waits_detail"]["sessions"] == [*baseline[:2], caller]
+    assert row["waits_detail"]["on_caller"] and row["waits_detail"]["more_sessions"] == 1
+    assert row["waits"] == [*(f"#<{sid}>" for sid in baseline[:2]), "you", "+1 more Session"]
 
 
 def test_count_sentinel_is_not_an_exact_open_count(db, tmp_path):
@@ -425,11 +447,15 @@ def test_count_sentinel_is_not_an_exact_open_count(db, tmp_path):
         [(f"w{i}", f"w{i}", AT, AT) for i in range(1002)],
     )
     roster = Roster(db, None, NOW)
-    assert roster.detail("bot")["waits"][-1] == "+997+ more Sessions" and "+998+ more Watches/Tasks" in roster.detail("bot")["waits"]
+    assert (
+        roster.detail("bot")["waits"][-1] == "+997+ more Sessions"
+        and "+998+ more Watches/Tasks" in roster.detail("bot")["waits"]
+    )
     bot = SimpleNamespace(
         handle="bot", session_id="bot", directory=tmp_path, agent=SimpleNamespace(archived_at=None, metadata={})
     )
     bounded = Roster(db, "child1001", NOW).detail("bot")["waits_detail"]
+    assert "child1001" in bounded["sessions"] and len(bounded["sessions"]) == 3
     assert bounded["on_caller"] and bounded["more_sessions_is_lower_bound"]
     assert bounded["more_definitions_is_lower_bound"]
     assert (bounded["more_definitions"], bounded["more_sessions"]) == (998, 997)
@@ -584,12 +610,28 @@ def test_text_names_the_decided_sections_and_overflow():
     from vibe.who_output import render
 
     row = dict(
-        ref="#<sesaaaaaaaaaa>", title="T", state="idle", state_age_seconds=3 * 86400, **{"from": None},
-        own_line=None, doing="Goal", last=None, project=None, started_at=None, last_active_at=None,
+        ref="#<sesaaaaaaaaaa>",
+        title="T",
+        state="idle",
+        state_age_seconds=3 * 86400,
+        **{"from": None},
+        own_line=None,
+        doing="Goal",
+        last=None,
+        project=None,
+        started_at=None,
+        last_active_at=None,
         waits=['Watch "a"', 'Task "b"', "+3 more Watches/Tasks", "#<sesbbbbbbbbbb>", "+2 more Sessions"],
     )
-    text = render({"bots": [], "sessions": {"yours": [row], "live": [], "recent": [row]}, "remaining": 0,
-                   "remaining_is_lower_bound": False, "hours": 24})
+    text = render(
+        {
+            "bots": [],
+            "sessions": {"yours": [row], "live": [], "recent": [row]},
+            "remaining": 0,
+            "remaining_is_lower_bound": False,
+            "hours": 24,
+        }
+    )
     assert "Yours (you dispatched it, it waits on you, or it is in your Project and active in the last hour)" in text
     assert "Others, active in the last 24 h" in text and "Recently active" not in text
     assert "idle 3d" in text and "+3 more Watches/Tasks" in text and "+2 more Sessions" in text
@@ -599,6 +641,13 @@ def test_a_running_bot_reads_working():
     from vibe.who_output import render
 
     bot = dict(ref="@<bot:product>", name="产品伙伴", state="running", state_age_seconds=60, matter_count=0)
-    text = render({"bots": [bot], "sessions": {"yours": [], "live": [], "recent": []}, "remaining": 0,
-                   "remaining_is_lower_bound": False, "hours": 6})
+    text = render(
+        {
+            "bots": [bot],
+            "sessions": {"yours": [], "live": [], "recent": []},
+            "remaining": 0,
+            "remaining_is_lower_bound": False,
+            "hours": 6,
+        }
+    )
     assert "@<bot:product> 产品伙伴 · working 1m" in text
