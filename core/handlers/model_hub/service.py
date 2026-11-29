@@ -3399,7 +3399,7 @@ class ModelHubService:
         if source.protocol == "search":
             _maintain_search_service_order(config, source.id, add=True)
         self._apply_source_placement(config, source)
-        seeded = config.vibey_supply_pending and await self._seed_vibey(config)
+        seeded = config.vibey_supply_pending and self._seed_vibey(config)
         await self._commit_synced(previous, config)
         if seeded:
             await self._announce_vibey_seed()
@@ -4190,6 +4190,7 @@ class ModelHubService:
     async def _fail_closed_hub_reauth(
         self,
         binding: OAuthFlowBinding,
+        flow: OAuthFlowState,
         *,
         config: ModelHubConfig | None = None,
     ) -> ModelHubConfig:
@@ -4200,6 +4201,16 @@ class ModelHubService:
         source = self._source(config, binding.source_id)
         if not self._source_matches_binding(source, binding):
             raise ModelHubError("flow_not_found", status=404)
+        # A retry retires the old flow before admitting its successor. Recheck
+        # under the mutation lock: the engine may reuse the same handle, or
+        # report UNKNOWN without a handle at all.
+        if self.oauth_flows.pending_reauth(source.id) != (flow.flow_id, binding):
+            return previous
+        if (
+            flow.retained_material_disposition == RetainedMaterialDisposition.FLOW_SOURCE_REF
+            and flow.retained_credential_ref != source.credential_ref
+        ):
+            return previous
         source.models = [
             model
             for model in source.models
@@ -4236,6 +4247,7 @@ class ModelHubService:
         }:
             return await self._fail_closed_hub_reauth(
                 binding,
+                flow,
                 config=config,
             )
         if disposition == RetainedMaterialDisposition.ORPHAN_REF:
@@ -4273,6 +4285,10 @@ class ModelHubService:
                 or flow.retained_credential_ref is None
             ):
                 raise ModelHubError("engine_down", status=503)
+            # A delayed create poll may outlive successful materialization.
+            # Never roll back a handle the saved Source now uses.
+            if self._persisted_credential(config or self.store.load(), binding.source_id, flow.retained_credential_ref):
+                return config
             await _require_credential_cleanup(
                 self,
                 binding.source_id,
@@ -7006,7 +7022,7 @@ class ModelHubService:
                 checked=[model.id for model in agent.models],
             )
 
-    async def _seed_vibey(self, config: ModelHubConfig, *, fetch_catalog: bool = True) -> bool:
+    def _seed_vibey(self, config: ModelHubConfig, *, fetch_catalog: bool = True) -> bool:
         """Give a pending Vibey entry its starting supply, in place; whether it took.
 
         Its Sources are every existing one this backend may use, placed as a
@@ -7025,11 +7041,8 @@ class ModelHubService:
         agent = config.agents["vibey"]
         if not any(self._eligible_for_agent(source, "vibey") for source in config.sources):
             return False
-        # Seeded rows keep the models.dev metadata they are written with.
-        # Migration uses only the cached copy so moving a saved key never waits
-        # on optional network metadata; ordinary background backfill still runs.
-        if fetch_catalog:
-            await asyncio.to_thread(self._ensure_models_dev_copy)
+        # Startup prefetches outside the mutation lock. A seed that still has
+        # no copy uses the existing catalog backfill when one arrives.
         config.vibey_supply_pending = False
         for source in config.sources:
             self._apply_source_placement(config, source, ("vibey",))
@@ -7143,7 +7156,7 @@ class ModelHubService:
             if not previous.vibey_supply_pending:
                 return []
             config = self._clone_config(previous)
-            if not await self._seed_vibey(config):
+            if not self._seed_vibey(config):
                 return []
             try:
                 # An engine that is not up must not undo the seed: the config is
