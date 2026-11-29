@@ -492,10 +492,11 @@ REASON_NEXT = {
 
 _UNAVAILABLE = "Avibe could not do this just now, so nothing was sent. Try once more; if it fails again, tell the user."
 
-#: Health refused for a non-owner Web or App identity (Product wording, 11-30). The code name is
-#: provisional until the Health lane's gate lands; every Health command and `request` on a Health
-#: request carry it, and the answer must not differ by whether Health is connected.
-HEALTH_REFUSED = "health_not_available"
+#: Health refused for a non-owner Web or App identity (Product wording, 11-30), raised by
+#: ``core.mobile_health_authority.require_health_command_authority`` with no details. Every Health
+#: command and ``request`` on a Health request run that gate first; the answer does not differ by
+#: whether Health is connected.
+HEALTH_REFUSED = "health_owner_session_required"
 
 #: Codes whose output also carries a fixed ``error`` sentence for the user.
 ERROR_SENTENCE = {HEALTH_REFUSED: "Health commands are not available with this account on this instance."}
@@ -716,6 +717,12 @@ def _service():
     return devices
 
 
+def _health_gate():
+    from core.mobile_health_authority import require_health_command_authority
+
+    return require_health_command_authority
+
+
 def cmd_device(args) -> int:
     from vibe.cli import _json_text
 
@@ -735,6 +742,8 @@ def execute(args) -> dict:
     try:
         service = _service()
         ctx = service.invocation()
+        # The service itself leaves Health out of `list` and refuses Health requests for a caller
+        # the Health gate refuses; Health commands run that gate here first.
         if args.device_command == "list":
             return success_payload("device_list", present_devices(service.list_devices(ctx)))
         if args.device_command == "request":
@@ -742,6 +751,8 @@ def execute(args) -> dict:
             body = call(ctx, args.request_id) if call else service.wait_request(ctx, args.request_id, args.wait)
             kind = "device_request"
         else:
+            if capability is HEALTH:
+                _health_gate()()
             kind, body = capability.run(service, ctx, args)
     except Exception as error:  # noqa: BLE001 - only coded refusals become output
         code = getattr(error, "code", None)

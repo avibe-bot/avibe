@@ -25,6 +25,7 @@ class FakeService:
     def __init__(self, **answers):
         self.answers = answers
         self.calls = []
+        self.gate_calls = 0
 
     def invocation(self):
         return "ctx"
@@ -40,8 +41,15 @@ class FakeService:
         return call
 
 
-def run(monkeypatch, capsys, line, service):
+def run(monkeypatch, capsys, line, service, *, health_refused=False):
     monkeypatch.setattr(cli_device, "_service", lambda: service)
+
+    def gate():
+        service.gate_calls += 1
+        if health_refused:
+            raise Refusal(cli_device.HEALTH_REFUSED)
+
+    monkeypatch.setattr(cli_device, "_health_gate", lambda: gate)
     args = cli.build_parser().parse_args(shlex.split(line)[1:])
     code = cli_device.cmd_device(args)
     out = capsys.readouterr()
@@ -226,14 +234,21 @@ def test_removed_commands_fail_with_one_line_naming_vibe_device(monkeypatch, cap
     assert body["code"] == "command_removed" and replacement in body["next"]
 
 
-def test_health_refusal_carries_the_fixed_sentence_and_no_facts(monkeypatch, capsys):
-    """Product's wording, identical whether or not Health is connected; no details leak into the output."""
+def test_health_refusal_comes_first_and_carries_only_products_sentence(monkeypatch, capsys):
+    """A non-owner identity gets one fixed answer, before any Health work, whatever exists."""
 
-    refusal = Refusal(cli_device.HEALTH_REFUSED, reason="anything", connected=True)
-    for line in ("vibe device health read", "vibe device health status", "vibe device health connect"):
-        service = FakeService(health_read=refusal, health_status=refusal, create_request=refusal)
-        code, body, _ = run(monkeypatch, capsys, line, service)
+    lines = ["vibe device health read", "vibe device health status", "vibe device health connect",
+             "vibe device health disconnect", "vibe device health disconnect --erase"]
+    for line in lines:
+        service = FakeService()
+        code, body, _ = run(monkeypatch, capsys, line, service, health_refused=True)
         assert code == 1 and body["error"] == "Health commands are not available with this account on this instance."
         assert body["next"] == ("Tell the user plainly that Health on this Avibe is used from its owner's account. "
                                 "Do not suggest a workaround.")
         assert set(body) == {"schema_version", "ok", "kind", "code", "error", "next"}
+        # Nothing that reads or changes Health ran.
+        assert (service.gate_calls, service.calls) == (1, []), line
+    # The service refuses a Health request for the same caller; the CLI renders the same two texts.
+    service = FakeService(cancel_request=Refusal(cli_device.HEALTH_REFUSED))
+    _code, body, _ = run(monkeypatch, capsys, "vibe device request cancel dreq_1", service)
+    assert body["error"].startswith("Health commands are not available") and service.gate_calls == 0
