@@ -107,6 +107,20 @@ OBSERVATION_OUTCOMES = (
 OBSERVATION_DISCOVERY_OUTCOMES = ("succeeded", "failed", "not_attempted")
 
 
+RenewalProviderCode = Literal[
+    "invalid_grant", "refresh_token_expired", "refresh_token_reused", "refresh_token_invalidated",
+    "token_revoked", "invalid_client", "unauthorized", "refresh_outcome_unknown",
+]
+
+
+@dataclass(frozen=True)
+class SignInRequired:
+    """Only terminal renewal evidence crosses the engine boundary, never provider text."""
+
+    provider_code: RenewalProviderCode | None
+    occurred_at: datetime | None
+
+
 class EngineHealth(str, Enum):
     OK = "ok"
     DEGRADED = "degraded"
@@ -865,6 +879,12 @@ class EngineAdapter(Protocol):
         No credential, account identity, card handle, vendor body or upstream
         error text crosses this boundary.
         """
+        ...
+
+    async def subscription_sign_in_required(
+        self, bindings: Mapping[str, tuple[str, str]],
+    ) -> dict[str, SignInRequired]:
+        """Read terminal renewal flags for the supplied Source → (vendor, grant ref) bindings without starting an engine."""
         ...
 
     async def subscription_quota(self, source_id: str, vendor: str, credential_ref: str) -> dict[str, Any]:

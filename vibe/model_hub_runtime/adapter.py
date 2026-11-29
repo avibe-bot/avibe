@@ -16,7 +16,7 @@ import uuid
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from enum import Enum
-from typing import Any, Awaitable, Callable, Literal, Mapping, Sequence, TypeVar
+from typing import Any, Awaitable, Callable, Literal, Mapping, Sequence, TypeVar, get_args
 
 import aiohttp
 import config.v2_config as model_hub_config
@@ -42,6 +42,8 @@ from core.handlers.model_hub.adapter import (
     RawOutcomeKind,
     RetainedMaterialDisposition,
     RuntimePlatformUnsupportedError,
+    RenewalProviderCode,
+    SignInRequired,
     SearchCredentialCheck,
     SearchResponse,
     MODEL_PROTOCOLS,
@@ -3813,6 +3815,68 @@ class CLIProxyEngineAdapter:
         return self.state_store.oauth_account_label(
             credential_ref, source_id=source_id, vendor=vendor, auth_provider=endpoint[2],
         )
+
+    async def subscription_sign_in_required(
+        self, bindings: Mapping[str, tuple[str, str]],
+    ) -> dict[str, SignInRequired]:
+        # Don't let a passive status read enter lifecycle recovery. Only a running,
+        # already-admitted generation can have a current renewal report.
+        if self.lifecycle is not None and not self.lifecycle.recovered:
+            return {}
+        return await self._running_subscription_failures(bindings)
+
+    @engine_operation
+    async def _running_subscription_failures(self, bindings: Mapping[str, tuple[str, str]]) -> dict[str, SignInRequired]:
+        return await run_owned_in_thread(self._read_renewal_failures, bindings)
+
+    def _read_renewal_failures(self, bindings: Mapping[str, tuple[str, str]]) -> dict[str, SignInRequired]:
+        client = self.supervisor.client_if_running()
+        if client is None:
+            return {}
+        # Bind before observing. Account labels, provider alone, and v0 status/error text
+        # cannot distinguish a replaced grant (or even two Sources of one provider).
+        names = {}
+        for source_id, (vendor, ref) in bindings.items():
+            try:
+                meta = self.state_store.credential_metadata(ref)
+            except (EngineStateError, OSError, ValueError):
+                continue
+            endpoint = _OAUTH_ENDPOINTS.get(vendor)
+            if (
+                endpoint and meta.get("kind") == "oauth" and meta.get("vendor") == vendor
+                and meta.get("source_id") in (None, source_id) and meta.get("activation_state") in (None, "active")
+                and isinstance(meta.get("auth_name"), str) and meta["auth_name"]
+            ):
+                names.setdefault((endpoint[2], meta["auth_name"]), []).append(source_id)
+        if not names:
+            return {}
+        files = client.credential_inventory_v8().get("files")
+        if not isinstance(files, list):
+            return {}
+        matched = {}
+        for row in files:
+            if not isinstance(row, dict):
+                continue
+            provider, name = row.get("provider"), row.get("name")
+            if isinstance(provider, str) and isinstance(name, str) and (provider, name) in names:
+                matched.setdefault((provider, name), []).append(row)
+        failures = {}
+        for key, rows in matched.items():
+            if len(rows) != 1 or len(names[key]) != 1 or rows[0].get("requires_sign_in") is not True:
+                continue
+            row = rows[0]
+            error, event = row.get("refresh_error"), row.get("renewal_event")
+            code = error.get("code") if isinstance(error, dict) else None
+            timestamp = event.get("occurred_at") if isinstance(event, dict) else None
+            try:
+                at = datetime.fromisoformat(timestamp.replace("Z", "+00:00")) if isinstance(timestamp, str) else None
+            except ValueError:
+                at = None
+            failures[names[key][0]] = SignInRequired(
+                provider_code=code if code in get_args(RenewalProviderCode) else None,
+                occurred_at=at if at is not None and at.tzinfo is not None else None,
+            )
+        return failures
 
     @engine_operation
     async def subscription_quota(self, source_id: str, vendor: str, credential_ref: str) -> dict[str, Any]:

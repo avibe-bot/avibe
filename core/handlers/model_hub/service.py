@@ -101,6 +101,7 @@ from .adapter import (
     ObservationDiscovery,
     ObservationOutcome,
     MODEL_PROTOCOLS,
+    SignInRequired,
     SourceObservation,
     SearchCredentialCheck,
     SourceBinding,
@@ -810,6 +811,9 @@ class UnavailableEngineAdapter:
         expected_count: int,
     ) -> dict[str, Any]:
         return {"statement": "no_card"}
+
+    async def subscription_sign_in_required(self, bindings: Mapping[str, tuple[str, str]]) -> dict[str, SignInRequired]:
+        return {}
 
     async def subscription_quota(self, source_id: str, vendor: str, credential_ref: str) -> dict[str, Any]:
         raise SubscriptionQuotaError("unavailable")
@@ -4352,6 +4356,38 @@ class ModelHubService:
         if completed is None:
             raise ModelHubError("flow_not_found", status=404)
         return completed, None
+
+    async def read_sources(self) -> list[dict]:
+        await self._reconcile_subscription_sign_in()
+        self.request_inventory_refresh()
+        return self.list_sources()
+
+    async def _reconcile_subscription_sign_in(self) -> None:
+        reader = getattr(self.adapter, "subscription_sign_in_required", None)
+        if not callable(reader):
+            return
+        sources = [s for s in self.store.load().sources if s.kind == "subscription" and s.supply_channel == "hub" and s.credential_ref]
+        if not sources:
+            return
+        # Capture the generation *before* requesting a fresh inventory. OAuth may complete
+        # while that read is in flight, even reusing the same file and credential ref.
+        identities = {s.id: source_identity(s) for s in sources}
+        try:
+            reports = await reader({s.id: (s.vendor, s.credential_ref) for s in sources})
+        except Exception:
+            # v0-only, stopped or temporarily unreachable: no evidence either way.
+            return
+        if not reports:
+            return
+        async with self._mutation_lock:
+            for source_id, report in reports.items():
+                config = self.store.load()
+                current = next((s for s in config.sources if s.id == source_id), None)
+                if current is not None and identities.get(source_id) == source_identity(current):
+                    await self._write_source_blocker_locked(
+                        config, current, backend="system", model_id=None, reason="credential_expired",
+                        detail_key="models.source.needs_action.oauth_expired", renewal=report,
+                    )
 
     def list_sources(self) -> list[dict]:
         config = self.store.load()
@@ -9906,11 +9942,12 @@ class ModelHubService:
         config: ModelHubConfig,
         source: ModelHubSourceConfig,
         *,
-        backend: BackendName,
-        model_id: str,
+        backend: EventAgent,
+        model_id: str | None,
         detail_key: str,
         reason: EventReason,
         emit_event: bool = True,
+        renewal: SignInRequired | None = None,
     ) -> bool:
         status: Literal["error", "needs_action"] = (
             "error"
@@ -9932,14 +9969,15 @@ class ModelHubService:
             # A blocked grant must not keep reporting the windows it had while usable.
             self.quota.forget(source.id)
         if persisted and emit_event:
-            self._record_event(
-                agent=cast(EventAgent, backend),
+            await run_owned_in_thread(
+                self._record_event, agent=backend,
                 kind="needs_action",
                 model_id=model_id,
                 reason=reason,
                 from_source=source.id,
                 from_label=source.display_name,
-                now=self.now(),
+                provider_code=renewal.provider_code if renewal else None,
+                now=(renewal.occurred_at if renewal else None) or self.now(),
             )
         return persisted
 
