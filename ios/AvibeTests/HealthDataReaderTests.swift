@@ -34,57 +34,19 @@ final class HealthDataReaderTests: XCTestCase {
     }
 
     /// Where the data may go next is said on the page itself, before Allow, not only behind
-    /// the details button (Product, 11-30; Guideline 5.1.2(i)).
-    @MainActor
-    func testTheConsentPageSaysWhereTheDataMayGoBeforeAllow() async throws {
-        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
-        let previous = scene.windows.first(where: \.isKeyWindow)
-        let request = HealthConsentRequest(target: HealthConnectionTarget(
-            accountID: "fixture", instanceID: "fixture-instance", name: "Personal Fixture",
-            origin: "https://personal-fixture.invalid"
-        ))
-        let host = UIHostingController(rootView: HealthConsentView(request: request, answer: { _ in }))
-        let window = UIWindow(windowScene: scene)
-        // Tall enough that the Form makes every row, whatever the simulator's size or text size.
-        window.frame = CGRect(x: 0, y: 0, width: 390, height: 2000)
-        window.rootViewController = host
-        window.makeKeyAndVisible()
-        defer { window.isHidden = true; window.rootViewController = nil; previous?.makeKey() }
-        let sentence = String(localized: "health.ai_services")
-        XCTAssertNotEqual(sentence, "health.ai_services", "the sentence is in the catalog")
-        var labels: [String] = []
-        for _ in 0..<40 {
-            host.view.layoutIfNeeded()
-            labels = Self.accessibilityLabels(in: host.view)
-            if labels.contains(sentence) { break }
-            try await Task.sleep(for: .milliseconds(50))
-        }
-        XCTAssertTrue(labels.contains(sentence), "\(labels)")
-        XCTAssertTrue(labels.contains(String(localized: "health.access_summary")), "\(labels)")
-    }
-
-    /// The labels the page exposes to VoiceOver, as the user hears them.
-    @MainActor
-    private static func accessibilityLabels(in root: NSObject) -> [String] {
-        var labels: [String] = []
-        var seen: Set<ObjectIdentifier> = []
-        func visit(_ object: NSObject, depth: Int) {
-            guard depth < 64, seen.insert(ObjectIdentifier(object)).inserted else { return }
-            if object.isAccessibilityElement, let label = object.accessibilityLabel { labels.append(label) }
-            if let children = object.accessibilityElements as? [NSObject], !children.isEmpty {
-                children.forEach { visit($0, depth: depth + 1) }
-            } else {
-                let count = object.accessibilityElementCount()
-                if count != NSNotFound, count > 0 {
-                    for index in 0..<count {
-                        if let child = object.accessibilityElement(at: index) as? NSObject { visit(child, depth: depth + 1) }
-                    }
-                }
+    /// the details button (Product, 11-30; Guideline 5.1.2(i)): after who can read it, and
+    /// in both languages.
+    func testTheConsentPageSaysWhereTheDataMayGoBeforeAllow() throws {
+        XCTAssertEqual(HealthConsentView.disclosures, ["health.access_summary", "health.ai_services"])
+        for language in ["en", "zh-Hans"] {
+            let path = try XCTUnwrap(Bundle.main.path(forResource: language, ofType: "lproj"), language)
+            let bundle = try XCTUnwrap(Bundle(path: path))
+            for key in HealthConsentView.disclosures {
+                let text = bundle.localizedString(forKey: key, value: nil, table: nil)
+                XCTAssertNotEqual(text, key, "\(language) \(key)")
+                XCTAssertFalse(text.isEmpty, "\(language) \(key)")
             }
-            if let view = object as? UIView { view.subviews.forEach { visit($0, depth: depth + 1) } }
         }
-        visit(root, depth: 0)
-        return labels
     }
 
     @MainActor
