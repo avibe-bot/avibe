@@ -1176,3 +1176,86 @@ async def test_antigravity_refusal_retries_once_when_nothing_shown_and_uses_plai
         await h.agent.handle_message(make_request(message="stop_reason:refusal", workdir=h.workdir))
         assert len(h.rpcs("session/prompt")) == 5  # +1 only, no retry
         assert "partial:refusal" in h.controller.events("assistant")[0][1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("teardown_kind", ["end_session", "clear_sessions"])
+async def test_session_lock_preserves_exclusion_across_teardown_and_queued_reopen(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, teardown_kind: str
+) -> None:
+    """Queued reopen and late request for the same key do not launch duplicate processes after teardown."""
+    async with make_agent_harness(tmp_path, name=f"lock-{teardown_kind}") as h:
+        req_a = make_request(message="m1", workdir=h.workdir, base_session_id="base_a", session_key="sk_a")
+        req_b = make_request(message="m2", workdir=h.workdir, base_session_id="base_b", session_key="sk_b")
+        key_a = h.agent.runtime_turn_key(req_a)
+
+        await h.agent.handle_message(req_a)
+        if h.agent._background_tasks:
+            await asyncio.wait_for(asyncio.gather(*list(h.agent._background_tasks)), timeout=5.0)
+        s1 = h.agent._sessions[key_a]
+
+        close_entered, release_close = asyncio.Event(), asyncio.Event()
+        reopen_started, release_reopen = asyncio.Event(), asyncio.Event()
+        lock_hits = [asyncio.Event(), asyncio.Event()]
+        hit_idx = 0
+        gate_next_start = False
+
+        orig_close = s1.client.close
+
+        async def _gated_close() -> None:
+            close_entered.set()
+            await asyncio.wait_for(release_close.wait(), timeout=5.0)
+            await orig_close()
+
+        orig_start = agy_agent_module.AcpClient.start
+
+        async def _gated_start(client_self: Any) -> None:
+            nonlocal gate_next_start
+            if gate_next_start:
+                gate_next_start = False
+                reopen_started.set()
+                await asyncio.wait_for(release_reopen.wait(), timeout=5.0)
+            await orig_start(client_self)
+
+        monkeypatch.setattr(s1.client, "close", _gated_close)
+        monkeypatch.setattr(agy_agent_module.AcpClient, "start", _gated_start)
+
+        teardown_task = asyncio.create_task(
+            h.agent.end_session(req_a.base_session_id)
+            if teardown_kind == "end_session"
+            else h.agent.clear_sessions(req_a.session_key)
+        )
+        await asyncio.wait_for(close_entered.wait(), timeout=5.0)
+
+        orig_lock = h.agent._session_lock
+
+        def _observed_lock(runtime_key: str) -> asyncio.Lock:
+            nonlocal hit_idx
+            if runtime_key == key_a and hit_idx < len(lock_hits):
+                lock_hits[hit_idx].set()
+                hit_idx += 1
+            return orig_lock(runtime_key)
+
+        monkeypatch.setattr(h.agent, "_session_lock", _observed_lock)
+
+        reopen_task = asyncio.create_task(
+            h.agent.handle_message(make_request(message="m2", workdir=h.workdir, base_session_id="base_a", session_key="sk_a"))
+        )
+        await asyncio.wait_for(lock_hits[0].wait(), timeout=5.0)
+
+        gate_next_start = True
+        release_close.set()
+        await asyncio.wait_for(teardown_task, timeout=5.0)
+        await asyncio.wait_for(reopen_started.wait(), timeout=5.0)
+
+        late_task = asyncio.create_task(
+            h.agent.handle_message(make_request(message="m3", workdir=h.workdir, base_session_id="base_a", session_key="sk_a"))
+        )
+        await asyncio.wait_for(lock_hits[1].wait(), timeout=5.0)
+
+        # Independent runtime key still completes while key_a is activating.
+        await asyncio.wait_for(h.agent.handle_message(req_b), timeout=5.0)
+
+        release_reopen.set()
+        await asyncio.wait_for(asyncio.gather(reopen_task, late_task), timeout=5.0)
+        assert len(h.launches()) == 3  # S1(key_a) + S2(key_a) + S1(key_b); no duplicate activation

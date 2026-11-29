@@ -83,6 +83,7 @@ from modules.agents.antigravity.auth import (  # noqa: E402
     antigravity_acp_command as antigravity_acp_command,
     authenticate_antigravity_client as authenticate_antigravity_client,
     build_antigravity_auth_env as build_antigravity_auth_env,
+    bump_antigravity_auth_epoch as bump_antigravity_auth_epoch,
     classify_antigravity_auth_error as classify_antigravity_auth_error,
     create_antigravity_login_opener_shims,
     detect_antigravity_adc as detect_antigravity_adc,
@@ -649,15 +650,6 @@ class AgentAuthService:
             # The submitter owns its result/error. Cleanup owns joining it,
             # including a failed or cancelled HTTP request's threaded tail.
             await finish_native_operation(asyncio.gather(task, return_exceptions=True))
-
-    @staticmethod
-    def _bump_antigravity_auth_epoch() -> None:
-        try:
-            from vibe.api import bump_antigravity_auth_epoch
-        except ImportError as err:
-            logger.warning("Failed to import bump_antigravity_auth_epoch: %s", err)
-            return
-        bump_antigravity_auth_epoch()
 
     @staticmethod
     def _close_flow_pty(flow: AgentAuthFlow | WebAuthFlow) -> None:
@@ -1750,16 +1742,21 @@ class AgentAuthService:
         on_irreversible_start: Callable[[], Callable[[], None] | None] | None = None,
     ) -> asyncio.subprocess.Process:
         """Show agy's login link while suppressing its PATH-resolved opener."""
+        binary = await _native_auth_thread(self._get_cli_binary, "antigravity")
+
         def prepare_env() -> dict[str, str]:
-            owner_flow.antigravity_opener_shim_dir = create_antigravity_login_opener_shims()
-            return build_antigravity_auth_env(
+            env = build_antigravity_auth_env(
                 self._resolve_backend_config("antigravity"),
                 auth_mode=auth_method,
-                opener_shim_dir=owner_flow.antigravity_opener_shim_dir,
+                cli_path=binary,
             )
+            shim_dir = create_antigravity_login_opener_shims()
+            owner_flow.antigravity_opener_shim_dir = shim_dir
+            if shim_dir is not None:
+                env["PATH"] = shim_dir + os.pathsep + env.get("PATH", os.defpath)
+            return env
 
         env = await _native_auth_thread(prepare_env)
-        binary = await _native_auth_thread(self._get_cli_binary, "antigravity")
         cmd = antigravity_acp_command(binary, login=True)
         restore = on_irreversible_start() if on_irreversible_start is not None else None
         try:
@@ -3310,7 +3307,7 @@ class AgentAuthService:
             logger.warning("Failed to clear V2Config after remove for %s: %s", backend, err)
 
         if backend == "antigravity":
-            await _native_auth_thread(self._bump_antigravity_auth_epoch)
+            await _native_auth_thread(bump_antigravity_auth_epoch)
 
         # Notify the live controller — reuse the same hook path the
         # OAuth-success flow uses, but skip the auth_mode persistence
@@ -5107,7 +5104,7 @@ class AgentAuthService:
                 raise
         finally:
             if backend == "antigravity":
-                await _native_auth_thread(self._bump_antigravity_auth_epoch)
+                await _native_auth_thread(bump_antigravity_auth_epoch)
 
     async def _terminate_web_flow(
         self,

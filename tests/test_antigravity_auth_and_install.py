@@ -1140,15 +1140,75 @@ async def test_antigravity_cross_process_generation_marker_splits_inflight_probe
     assert not api._ANTIGRAVITY_AUTH_INFLIGHT
 
 
-def test_bump_antigravity_auth_epoch_logs_warning_on_import_error(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+@pytest.mark.parametrize("selector", ["agy", "agy.exe"])
+def test_resolve_cli_path_finds_windows_localappdata_agy_when_absent_from_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, selector: str
 ) -> None:
-    """ImportError while importing vibe.api logs a warning instead of failing silently or raising."""
-    monkeypatch.setitem(sys.modules, "vibe.api", None)
-    with caplog.at_level(logging.WARNING, logger=auth_mod.logger.name):
-        AgentAuthService._bump_antigravity_auth_epoch()
-    assert any(
-        record.levelno == logging.WARNING
-        and "Failed to import bump_antigravity_auth_epoch" in record.getMessage()
-        for record in caplog.records
+    """Simulated Windows: %LOCALAPPDATA%/agy/bin/agy.exe is discovered without PATH entry."""
+    from vibe import cli_paths, cli_repair
+
+    fake_home, local_app_data = tmp_path / "home", tmp_path / "AppData" / "Local"
+    fake_home.mkdir()
+    agy_exe = local_app_data / "agy" / "bin" / "agy.exe"
+    agy_exe.parent.mkdir(parents=True)
+    agy_exe.write_text("#!/bin/sh\necho 1.2.3\n", encoding="utf-8")
+    agy_exe.chmod(0o755)
+
+    sim_os = SimpleNamespace(**{k: getattr(os, k) for k in dir(os) if not k.startswith("__") and k != "name"}, name="nt")
+    monkeypatch.setattr(cli_paths, "os", sim_os)
+    monkeypatch.setattr(cli_repair, "os", sim_os)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+    monkeypatch.setenv("LOCALAPPDATA", str(local_app_data))
+    monkeypatch.setenv("PATH", "")
+
+    assert cli_paths.resolve_cli_path(selector, include_npm_global=False, include_desktop=False) == str(agy_exe)
+
+
+@pytest.mark.asyncio
+async def test_antigravity_auth_subprocesses_reject_invalid_private_desktop_executable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Invalid private Desktop agy executable is rejected before spawning across ACP auth and login."""
+    from vibe import desktop_backends
+
+    runtime_root, backends_root = tmp_path / "desktop-runtime", tmp_path / "desktop-backends"
+    runtime_root.mkdir()
+    agy_dir = backends_root / "antigravity" / "releases" / "bad"
+    agy_dir.mkdir(parents=True)
+    marker = tmp_path / "should-not-spawn.txt"
+    bad_private_agy = agy_dir / "agy"
+    bad_private_agy.write_text(f"#!/bin/sh\necho spawned > {marker}\nexit 0\n", encoding="utf-8")
+    bad_private_agy.chmod(0o755)
+
+    base_env = {
+        "PATH": os.environ.get("PATH", ""),
+        "AVIBE_DESKTOP_MANAGED_RUNTIME": "1",
+        "AVIBE_DESKTOP_RUNTIME_ROOT": str(runtime_root),
+        "AVIBE_DESKTOP_BACKENDS_ROOT": str(backends_root),
+    }
+    assert desktop_backends.is_desktop_backend_path(bad_private_agy, base_env) is True
+
+    passive = await auth_mod.probe_antigravity_passive_status(str(bad_private_agy), base_env=base_env)
+    logout_ok, logout_err = await auth_mod.logout_antigravity_via_acp(str(bad_private_agy), base_env=base_env)
+    conn = await auth_mod.run_antigravity_connection_probe(
+        binary=str(bad_private_agy), cwd=str(tmp_path), model="model-alpha", base_env=base_env
     )
+    assert (passive["ok"], passive["authenticated"], passive["error"]) == (False, False, "probe_failed")
+    assert logout_ok is False and logout_err
+    assert (conn["ok"], conn["error"]) == (False, "cli_failed")
+
+    for k, v in base_env.items():
+        if k.startswith("AVIBE_DESKTOP_"):
+            monkeypatch.setenv(k, v)
+    service = _make_auth_service(
+        config=SimpleNamespace(agents=SimpleNamespace(antigravity=SimpleNamespace(cli_path=str(bad_private_agy), auth_mode="oauth-personal")))
+    )
+    monkeypatch.setattr(service, "_get_cli_binary", lambda _backend: str(bad_private_agy))
+    flow = SimpleNamespace(antigravity_opener_shim_dir=None)
+    with pytest.raises(desktop_backends.DesktopBackendError):
+        await service._start_antigravity_login_process(
+            auth_method="oauth-personal",
+            owner_flow=flow,  # type: ignore[arg-type]
+            on_irreversible_start=lambda: pytest.fail("invalid binary reached credential cutover"),
+        )
+    assert flow.antigravity_opener_shim_dir is None and not marker.exists()
