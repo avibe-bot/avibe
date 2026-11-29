@@ -1056,9 +1056,14 @@ def test_find_parser_level_footnotes_preserve_literal_containers_refs_and_linear
             "2026-11-29T10:04:00Z",
             msg_id="m_used_nonpara",
         )
-        # 5. Deeply nested footnote definitions plus an unrelated row in the same session:
-        # must honor the parser's configured maxNesting without RecursionError.
-        deep_nested = "[^0]: " + " ".join(f"[^{i}]:" for i in range(1, 40)) + " deep_leaf"
+        # 5. Deeply nested footnote definitions followed by a normal paragraph in the SAME row,
+        # plus an unrelated sibling row: must honor maxNesting without RecursionError and keep
+        # both the trailing paragraph in this row and sibling rows searchable.
+        deep_nested = (
+            "[^0]: "
+            + " ".join(f"[^{i}]:" for i in range(1, 40))
+            + " deep_leaf\n\nVisible after deep footnotes."
+        )
         _insert_msg(
             conn,
             scope_id,
@@ -1137,6 +1142,10 @@ def test_find_parser_level_footnotes_preserve_literal_containers_refs_and_linear
             "_FIND_PROJECTION_CACHE",
             messages_service._ScanResistantProjectionCache(max_entries=64, max_bytes=1024 * 1024),
         )
+        assert messages_service.find_in_session(conn, session_id="ses_fn_parser", query="Visible after deep footnotes.") == {
+            "matches": [{"message_id": "m_deep_nested_fn", "count": 1}],
+            "total": 1,
+        }
         assert messages_service.find_in_session(conn, session_id="ses_fn_parser", query="Unrelated sibling row") == {
             "matches": [{"message_id": "m_unrelated_sibling", "count": 1}],
             "total": 1,

@@ -120,9 +120,9 @@ import {
 } from './chatShortcuts';
 import { ChatFindBar, ChatFindLoadingPill } from './ChatFindBar';
 import {
-  reconcileLatestWithSavedWindow,
+  loadRestoredLatestWindow,
   useChatFind,
-  type PreserveLatestWindowOptions,
+  type ReloadLatestWindowOptions,
 } from './useChatFind';
 import {
   CHAT_FIND_ACTIVE_MARK_CLASS,
@@ -1800,60 +1800,26 @@ export const ChatPage: React.FC = () => {
   }, [api, olderCursor, sessionId, isChatSnapshotPainted, prependOlder]);
 
   const reloadLatestMessages = useCallback(
-    async (preserveWindow?: PreserveLatestWindowOptions | null): Promise<boolean> => {
+    async (options?: ReloadLatestWindowOptions): Promise<boolean> => {
       if (!sessionId) return false;
       const claimTranscriptSnapshot = beginTranscriptSnapshotRead(sessionId);
       try {
-        const res = await api.listSessionMessages(sessionId, { limit: 50, tail: true, cache: false });
-        const tailMessages = res.messages.filter(isTranscriptMessage);
-        if (tailMessages.length === 0) return false;
-
-        let nextMessages = tailMessages;
-        let nextOlderCursor = res.next_before_id ?? null;
-        let nextHistorical = false;
-
-        if (preserveWindow && preserveWindow.messages.length > 0) {
-          const reconciled = reconcileLatestWithSavedWindow(
-            preserveWindow,
-            tailMessages,
-            res.next_before_id ?? null,
-            MAX_RETAINED_MESSAGES,
-          );
-          if (reconciled.kind === 'window') {
-            nextMessages = reconciled.messages;
-            nextOlderCursor = reconciled.nextBeforeId;
-            nextHistorical = reconciled.historicalWindow;
-          } else if (preserveWindow.anchorMessageId) {
-            // More than 50 new replies arrived while Find was open, pushing the saved
-            // anchor out of the newest-50 tail: reload around the saved anchor instead
-            // of discarding the reader's pre-Find reading position.
-            try {
-              const aroundRes = await api.listSessionMessages(sessionId, {
-                around_id: preserveWindow.anchorMessageId,
-                limit: 50,
-                cache: false,
-              });
-              const aroundMessages = aroundRes.messages.filter(isTranscriptMessage);
-              if (aroundMessages.some((m) => m.id === preserveWindow.anchorMessageId)) {
-                nextMessages = aroundMessages;
-                nextOlderCursor = aroundRes.next_before_id ?? null;
-                nextHistorical = Boolean(aroundRes.has_newer);
-              }
-            } catch {
-              // Anchor no longer exists or around_id failed: fall back to the fresh live tail.
-            }
-          }
-        }
-
+        const restored = await loadRestoredLatestWindow(
+          api,
+          sessionId,
+          options?.preserveWindow,
+          MAX_RETAINED_MESSAGES,
+        );
+        if (!restored || options?.isCancelled?.()) return false;
         if (!claimTranscriptSnapshot()) return false;
-        setMessages(nextMessages);
-        setOlderCursor(nextOlderCursor);
-        setHistoricalWindow(nextHistorical);
-        deepLinkWindowHandledRef.current = nextHistorical;
+        setMessages(restored.messages);
+        setOlderCursor(restored.nextBeforeId);
+        setHistoricalWindow(restored.historicalWindow);
+        deepLinkWindowHandledRef.current = restored.historicalWindow;
         // Returning to the live tail from a historical window: activity ingestion was
         // suppressed while scrolled away, so resync groups from storage — a turn that
         // finished in history still gets its chip without a full reload.
-        if (!nextHistorical) {
+        if (!restored.historicalWindow) {
           scheduleActivityRefresh();
         }
         return true;

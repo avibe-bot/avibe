@@ -31,6 +31,11 @@ export interface PreserveLatestWindowOptions {
   anchorMessageId: string | null;
 }
 
+export interface ReloadLatestWindowOptions {
+  preserveWindow?: PreserveLatestWindowOptions | null;
+  isCancelled?: () => boolean;
+}
+
 export type ReconciledLatestWindow =
   | {
       kind: 'window';
@@ -39,6 +44,74 @@ export type ReconciledLatestWindow =
       historicalWindow: boolean;
     }
   | { kind: 'need_around' };
+
+export interface SessionMessagesPageFetcher {
+  listSessionMessages: (
+    sessionId: string,
+    params?: { aroundId?: string; limit?: number; tail?: boolean; cache?: boolean },
+  ) => Promise<{
+    messages: WorkbenchMessage[];
+    next_after_id: string | null;
+    next_before_id?: string | null;
+  }>;
+}
+
+/**
+ * Fetch the live tail (`limit: 50`) and reconcile it with an optional pre-Find paginated
+ * latest window, falling back to `aroundId` when >50 new replies arrived while Find was open.
+ */
+export async function loadRestoredLatestWindow(
+  fetcher: SessionMessagesPageFetcher,
+  sessionId: string,
+  preserveWindow: PreserveLatestWindowOptions | null | undefined,
+  maxRetained: number,
+): Promise<WindowSliceSnapshot | null> {
+  const res = await fetcher.listSessionMessages(sessionId, { limit: 50, tail: true, cache: false });
+  const tailMessages = res.messages.filter(isTranscriptMessage);
+  if (tailMessages.length === 0) return null;
+
+  let nextMessages = tailMessages;
+  let nextBeforeId = res.next_before_id ?? null;
+  let nextHistorical = false;
+
+  if (preserveWindow && preserveWindow.messages.length > 0) {
+    const reconciled = reconcileLatestWithSavedWindow(
+      preserveWindow,
+      tailMessages,
+      res.next_before_id ?? null,
+      maxRetained,
+    );
+    if (reconciled.kind === 'window') {
+      nextMessages = reconciled.messages;
+      nextBeforeId = reconciled.nextBeforeId;
+      nextHistorical = reconciled.historicalWindow;
+    } else if (preserveWindow.anchorMessageId) {
+      // More than 50 new replies arrived while Find was open, pushing the saved anchor
+      // out of the newest-50 tail: reload around the saved anchor using camelCase `aroundId`.
+      try {
+        const aroundRes = await fetcher.listSessionMessages(sessionId, {
+          aroundId: preserveWindow.anchorMessageId,
+          limit: 50,
+          cache: false,
+        });
+        const aroundMessages = aroundRes.messages.filter(isTranscriptMessage);
+        if (aroundMessages.some((m) => m.id === preserveWindow.anchorMessageId)) {
+          nextMessages = aroundMessages;
+          nextBeforeId = aroundRes.next_before_id ?? null;
+          nextHistorical = Boolean(aroundRes.next_after_id);
+        }
+      } catch {
+        // Anchor no longer exists or aroundId failed: fall back to the fresh live tail.
+      }
+    }
+  }
+
+  return {
+    messages: nextMessages,
+    nextBeforeId,
+    historicalWindow: nextHistorical,
+  };
+}
 
 /**
  * Reconcile a freshly loaded live tail (`limit: 50`) with a pre-Find paginated latest window
@@ -137,7 +210,7 @@ export interface UseChatFindOptions {
   followingTailRef: React.MutableRefObject<boolean>;
   transcriptScrollRef: React.MutableRefObject<HTMLDivElement | null>;
   onLoadAroundWindow: (window: WindowSliceSnapshot) => void;
-  onReloadLatest: (preserveWindow?: PreserveLatestWindowOptions | null) => Promise<boolean>;
+  onReloadLatest: (options?: ReloadLatestWindowOptions) => Promise<boolean>;
   onFocusFallback?: () => void;
 }
 
@@ -293,7 +366,10 @@ export function useChatFind({
                   anchorMessageId: saved.anchorMessageId,
                 }
               : null;
-          void onReloadLatest(preserveWindow).then((applied) => {
+          void onReloadLatest({
+            preserveWindow,
+            isCancelled: () => restoreSeqRef.current !== restoreSeq,
+          }).then((applied) => {
             if (restoreSeqRef.current !== restoreSeq) return;
             requestAnimationFrame(() => {
               if (restoreSeqRef.current !== restoreSeq) return;

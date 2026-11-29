@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { WorkbenchMessage } from '@/context/ApiContext';
 
-import { reconcileLatestWithSavedWindow, useChatFind } from './useChatFind';
+import { loadRestoredLatestWindow, reconcileLatestWithSavedWindow, useChatFind } from './useChatFind';
 
 const mocks = vi.hoisted(() => ({
   api: {
@@ -564,10 +564,62 @@ describe('useChatFind', () => {
     });
 
     expect(onReloadLatest).toHaveBeenCalledTimes(1);
-    expect(onReloadLatest).toHaveBeenCalledWith({
+    const callArg = onReloadLatest.mock.calls[0][0];
+    expect(callArg.preserveWindow).toEqual({
       messages: [m1, m2],
       nextBeforeId: 'm_old',
       anchorMessageId: 'm1',
+    });
+    expect(callArg.isCancelled()).toBe(false);
+    // Sending after close retires the in-flight close-time reload immediately via isCancelled().
+    act(() => result.current.clearSavedReadingPosition());
+    expect(callArg.isCancelled()).toBe(true);
+  });
+
+  it('loadRestoredLatestWindow falls back to camelCase aroundId and next_after_id when >50 new messages arrive', async () => {
+    const saved = [makeMsg('m1', 'old 1'), makeMsg('m2', 'saved anchor')];
+    const freshTail = [makeMsg('m100', 'latest 100')];
+    const aroundSlice = [makeMsg('m1', 'old 1'), makeMsg('m2', 'saved anchor'), makeMsg('m3', 'old 3')];
+
+    const listSessionMessages = vi
+      .fn()
+      .mockResolvedValueOnce({ messages: freshTail, next_before_id: 'm99', next_after_id: null })
+      .mockResolvedValueOnce({ messages: aroundSlice, next_before_id: 'm0', next_after_id: 'm4' });
+
+    const restored = await loadRestoredLatestWindow(
+      { listSessionMessages },
+      'ses_a',
+      { messages: saved, nextBeforeId: 'm0', anchorMessageId: 'm2' },
+      300,
+    );
+
+    expect(listSessionMessages).toHaveBeenNthCalledWith(1, 'ses_a', { limit: 50, tail: true, cache: false });
+    expect(listSessionMessages).toHaveBeenNthCalledWith(2, 'ses_a', {
+      aroundId: 'm2',
+      limit: 50,
+      cache: false,
+    });
+    expect(restored).toEqual({
+      messages: aroundSlice,
+      nextBeforeId: 'm0',
+      historicalWindow: true,
+    });
+
+    // If aroundId fails (e.g. deleted anchor), gracefully fall back to the fresh live tail.
+    const listWithError = vi
+      .fn()
+      .mockResolvedValueOnce({ messages: freshTail, next_before_id: 'm99', next_after_id: null })
+      .mockRejectedValueOnce(new Error('not found'));
+    const fallback = await loadRestoredLatestWindow(
+      { listSessionMessages: listWithError },
+      'ses_a',
+      { messages: saved, nextBeforeId: 'm0', anchorMessageId: 'm2' },
+      300,
+    );
+    expect(fallback).toEqual({
+      messages: freshTail,
+      nextBeforeId: 'm99',
+      historicalWindow: false,
     });
   });
 

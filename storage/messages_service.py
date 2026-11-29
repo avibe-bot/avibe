@@ -761,11 +761,20 @@ def _gfm_footnote_def(state: StateBlock, startLine: int, endLine: int, silent: b
     while body_start < max_pos and src[body_start] in (" ", "\t"):
         body_start += 1
 
+    old_blk_indent = state.blkIndent
+    if state.level + 1 >= state.md.options.maxNesting:
+        # Exceeded nesting budget: skip only this over-depth definition's indented lines
+        # so later ordinary blocks in the same message remain searchable.
+        cur = startLine + 1
+        while cur < endLine and (state.isEmpty(cur) or state.sCount[cur] - old_blk_indent >= 4):
+            cur += 1
+        state.line = cur
+        return True
+
     old_bmark = state.bMarks[startLine]
     old_tshift = state.tShift[startLine]
     old_scount = state.sCount[startLine]
     old_bscount = state.bsCount[startLine]
-    old_blk_indent = state.blkIndent
     old_parent_type = state.parentType
     old_tokens = state.tokens
     old_tight = state.tight
