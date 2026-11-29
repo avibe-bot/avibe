@@ -188,19 +188,19 @@ const designFrames = frames([
   }),
 
   // Main detail page states (desktop).
-  detailFrame('desktop-selected', 'desktop', '桌面 · 信息茧房 · 指定会话（已选 2 个）', 1080, {
+  detailFrame('desktop-selected', 'desktop', '桌面 · 信息茧房 · 指定会话（已选 2 个）', 1180, {
     status: statusOn,
     scope: 'selected',
     selectedIds: SELECTED_TWO,
     sessions: DEMO_SESSIONS,
   }),
-  detailFrame('desktop-empty', 'desktop', '桌面 · 信息茧房 · 指定会话（空白名单 / 零选择）', 980, {
+  detailFrame('desktop-empty', 'desktop', '桌面 · 信息茧房 · 指定会话（空白名单 / 零选择）', 1080, {
     status: statusOn,
     scope: 'selected',
     selectedIds: [],
     sessions: DEMO_SESSIONS,
   }),
-  detailFrame('desktop-all-sessions', 'desktop', '桌面 · 信息茧房 · 所有会话（兼容旧全局模式）', 980, {
+  detailFrame('desktop-all-sessions', 'desktop', '桌面 · 信息茧房 · 所有会话（兼容旧全局模式）', 1060, {
     status: statusOn,
     scope: 'all',
     selectedIds: SELECTED_TWO,
@@ -243,7 +243,7 @@ const designFrames = frames([
   }),
 
   // Narrow / mobile states (iPhone 17 Pro width 402).
-  detailFrame('phone-selected', 'phone', '手机 · 信息茧房 · 指定会话（已选 2 个 + 脚本区）', 1320, {
+  detailFrame('phone-selected', 'phone', '手机 · 信息茧房 · 指定会话（已选 2 个 + 脚本区）', 1440, {
     status: statusOn,
     scope: 'selected',
     selectedIds: SELECTED_TWO,

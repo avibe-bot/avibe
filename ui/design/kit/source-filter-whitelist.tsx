@@ -204,12 +204,9 @@ const SelectedSessionSummaryRow: React.FC<{ item: CocoonSessionItem }> = ({ item
               </Badge>
             )}
           </div>
-          <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11.5px] leading-snug text-muted">
-            <span>{context}</span>
-            <span aria-hidden>·</span>
-            <span>{activeAt}</span>
-            <span aria-hidden>·</span>
-            <span className="font-mono text-[11px]">{item.id}</span>
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11.5px] leading-snug text-muted">
+            <span>{context} · {activeAt}</span>
+            <span className="font-mono text-[11px] opacity-85">{item.id}</span>
           </div>
         </div>
       </div>
@@ -243,7 +240,7 @@ const PickerSessionRow: React.FC<{
       onClick={noop}
       data-picker-session={item.id}
       className={clsx(
-        'flex min-h-[52px] w-full items-start gap-3 rounded-lg border px-3 py-2.5 text-left transition-colors',
+        'flex min-h-13 w-full items-start gap-3 rounded-lg border px-3 py-2.5 text-left transition-colors',
         unsupported
           ? 'cursor-not-allowed border-transparent bg-surface-wash/40 opacity-65'
           : checked
@@ -264,12 +261,9 @@ const PickerSessionRow: React.FC<{
             </Badge>
           )}
         </div>
-        <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11.5px] leading-snug text-muted">
-          <span>{context}</span>
-          <span aria-hidden>·</span>
-          <span>{activeAt}</span>
-          <span aria-hidden>·</span>
-          <span className="font-mono text-[11px]">{item.id}</span>
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11.5px] leading-snug text-muted">
+          <span>{context} · {activeAt}</span>
+          <span className="font-mono text-[11px] opacity-85">{item.id}</span>
         </div>
       </div>
     </button>
@@ -325,7 +319,8 @@ const SessionWhitelistPickerDialog: React.FC<{
         keepOnOutsideClick
         mobileSheetHeight="tall"
         closeLabel={d('关闭', 'Close')}
-        className="flex h-[min(640px,calc(100dvh-32px))] w-[min(580px,calc(100vw-32px))] max-w-[580px] flex-col gap-0 overflow-hidden rounded-xl p-0 max-md:h-[90dvh] max-md:w-full max-md:max-w-none max-md:rounded-t-2xl max-md:p-0 max-md:pt-2"
+        onOpenAutoFocus={(event) => event.preventDefault()}
+        className="flex max-w-xl flex-col gap-0 overflow-hidden p-0 sm:h-160 max-md:h-[90dvh] max-md:w-full max-md:max-w-none max-md:p-0 max-md:pt-2"
       >
         <DialogHeader className="shrink-0 space-y-1 border-b border-border px-5 pb-3.5 pt-4 text-left max-md:px-4 max-md:pt-2.5">
           <DialogTitle className="pr-8 text-[15px] font-semibold text-foreground">
@@ -479,7 +474,7 @@ const HookRow: React.FC<{ file: string; hook: SourceFilterHook }> = ({ file, hoo
   return (
     <div
       data-hook={file}
-      className={clsx('flex flex-col gap-1 border-b border-border px-4 py-3 last:border-b-0 md:px-5', failed && 'bg-destructive/[0.04]')}
+      className={clsx('flex flex-col gap-1 border-b border-border px-5 py-3 last:border-b-0', failed && 'bg-destructive/[0.04]')}
     >
       <div className="flex items-center justify-between gap-3">
         <Button
@@ -590,12 +585,10 @@ export const ProposedSettingsSourceFilterPage: React.FC<{ state: SourceFilterWhi
                   { id: 'all', label: d('所有会话', 'All sessions') },
                 ]}
               />
-              {scope === 'selected' && (
+              {scope === 'selected' && selectedSessions.length > 0 && (
                 <div className="flex items-center justify-between gap-3 sm:justify-end">
                   <span className="text-[12px] text-muted">
-                    {selectedSessions.length === 0
-                      ? d('已选 0 个会话', '0 sessions selected')
-                      : d(`已选 ${selectedSessions.length} 个会话`, `${selectedSessions.length} ${selectedSessions.length === 1 ? 'session' : 'sessions'} selected`)}
+                    {d(`已选 ${selectedSessions.length} 个会话`, `${selectedSessions.length} ${selectedSessions.length === 1 ? 'session' : 'sessions'} selected`)}
                   </span>
                   <Button type="button" variant="outline" size="sm" onClick={noop}>
                     <ListChecks className="size-3.5" />
@@ -654,13 +647,14 @@ export const ProposedSettingsSourceFilterPage: React.FC<{ state: SourceFilterWhi
           </SettingsPanel>
         )}
 
-        {/* Unchanged Scripts panel — folder path copy + six clickable Editor script entries. */}
+        {/* Unchanged Scripts panel — mirrors shipped SettingsSourceFilterPage (`px-5` rows, same i18n keys)
+            until approval splits `SettingsExperimentalPages.tsx` into view + container (docs/plans/design-frames.md). */}
         {status.enabled && (
           <SettingsPanel
             title={t('settings.experimental.sourceFilter.scripts')}
             description={t('settings.experimental.sourceFilter.scriptsHint')}
           >
-            <div className="flex items-center justify-between gap-2 border-b border-border px-4 py-2.5 md:px-5">
+            <div className="flex items-center justify-between gap-2 border-b border-border px-5 py-2.5">
               <span className="min-w-0 break-all font-mono text-[12px] text-foreground">{status.dir}</span>
               <Button
                 variant="ghost"
