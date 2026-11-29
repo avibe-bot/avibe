@@ -1274,6 +1274,12 @@ export type HostedServiceExecutorCandidate = {
 };
 export type HostedExecutorCandidate = HostedModelExecutorCandidate | HostedServiceExecutorCandidate;
 
+/** Optional catalog-declared data-policy provider name and policy link. */
+export type HostedSearchServicePrivacy = {
+  provider: string;
+  url: string;
+};
+
 export type HostedSearchServiceVendor = {
   id: string;
   name: string;
@@ -1287,6 +1293,8 @@ export type HostedSearchServiceVendor = {
   };
   /** Host a keyless built-in sends queries to; always sent for built-ins. */
   endpoint?: string;
+  /** Optional catalog-declared data-policy disclosure rendered quietly beside the vendor. */
+  privacy?: HostedSearchServicePrivacy;
   results_max: number;
   /** Includes opted-out Sources, so a disabled DeepSeek still reads as already added. */
   source_ids: string[];

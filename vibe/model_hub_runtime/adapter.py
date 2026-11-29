@@ -2638,11 +2638,14 @@ class CLIProxyEngineAdapter:
             return SearchResponse(None, {}, None, "invalid_endpoint")
         auth = str(service.get("auth") or "bearer")
         headers = {"Accept": "application/json", "Content-Type": "application/json"}
-        if auth == "x-api-key" and key is not None:
+        if auth == "none":
+            if credential_ref is not None:
+                return SearchResponse(None, {}, None, "invalid_endpoint")
+        elif auth == "x-api-key" and key is not None:
             headers["x-api-key"] = key
-        elif auth != "none" and key is not None:
+        elif key is not None:
             headers["Authorization"] = f"Bearer {key}"
-        elif auth != "none":
+        else:
             return SearchResponse(None, {}, None, "invalid_endpoint")
         if isinstance(service.get("headers"), Mapping):
             headers.update({str(name): str(value) for name, value in service["headers"].items()})
@@ -2819,12 +2822,30 @@ class CLIProxyEngineAdapter:
             active_ids = {source.id for source in model_hub_config.model_hub_builtin_search_sources()}
             if source_id != entry.source_id or source_id not in active_ids or credential_ref is not None:
                 return SearchResponse(None, {}, None, "invalid_endpoint")
-            return await self._keyless_client(service).search(request, on_sent=on_sent)
+            if isinstance(service.get("mcp"), Mapping):
+                return await self._keyless_client(service).search(request, on_sent=on_sent)
+            catalog_headers = service.get("headers") if isinstance(service.get("headers"), Mapping) else {}
+            default_headers = (
+                None if any(name.lower() == "user-agent" for name in catalog_headers)
+                else {"User-Agent": f"Avibe/{AVIBE_VERSION}"}
+            )
+            attempt_seconds = float(service["limits"]["attempt_seconds"])
+            return await self._search_http(
+                catalog={"vendor": vendor, **service},
+                credential_ref=None,
+                method=str(service["request"].get("method") or "POST"),
+                endpoint=str(service.get("endpoint") or ""),
+                payload=request,
+                extra_headers=default_headers,
+                timeout_total=attempt_seconds,
+                connect_timeout=min(5.0, attempt_seconds),
+                on_sent=on_sent,
+            )
         catalog = {"vendor": vendor, **service}
         return await self._search_http(
             catalog=catalog,
             credential_ref=credential_ref,
-            method="POST",
+            method=str(service["request"].get("method") or "POST"),
             endpoint=str(service.get("endpoint") or ""),
             payload=request,
             on_sent=on_sent,

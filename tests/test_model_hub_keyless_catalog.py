@@ -183,3 +183,104 @@ async def test_exa_gate_blocks_frozen_and_direct_admission_but_keeps_saved_setti
     rejected = await adapter.search('src_exakeyless', 'exa-mcp', 'exa/mcp', None, {})
     assert rejected.error == 'invalid_endpoint' and not adapter._keyless_clients
     assert store.load().to_payload() == before
+
+
+@pytest.mark.asyncio
+async def test_json_only_keyless_http_vendor_headers_privacy_and_dispatch(tmp_path, monkeypatch):
+    """MH-SEARCH-SERVICES-001: a keyless REST vendor with static headers and privacy needs no Python branch."""
+    import aiohttp
+
+    catalog = json.loads(api_key_vendors._catalog_path().read_text())
+    entry = json.loads(json.dumps(next(row for row in catalog if row['id'] == 'keenable-public')))
+    entry.update(
+        id='fourth-public',
+        label='Fourth (free)',
+        official_base_url='https://fourth.invalid/v1/search/public',
+        source_id='src_fourthkeyless',
+    )
+    entry['search'].update(
+        service_id='fourth/public',
+        endpoint='https://fourth.invalid/v1/search/public',
+        headers={'X-Fourth-App': 'AvibeCustom'},
+        privacy={'provider': 'Fourth', 'url': 'https://fourth.invalid/privacy'},
+    )
+    entry['search']['limits']['results_max'] = 2
+    path = tmp_path / 'catalog_http.json'
+    path.write_text(json.dumps([*catalog, entry]))
+    monkeypatch.setattr(api_key_vendors, '_catalog_path', lambda: path)
+    api_key_vendors.api_key_vendor_catalog.cache_clear()
+    api_key_vendors._catalog_by_id.cache_clear()
+
+    received = []
+
+    async def peer(request):
+        body = await request.json()
+        received.append((request.method, request.path, dict(request.headers), body))
+        return web.json_response({
+            'results': [
+                {'url': 'https://fourth.example/1', 'title': 'First', 'snippet': 'Alpha', 'published_at': '2026-11-28'},
+                {'url': 'https://fourth.example/2', 'title': 'Second', 'snippet': 'Beta'},
+                {'url': 'https://fourth.example/3', 'title': 'Third', 'snippet': 'Gamma'},
+            ],
+        })
+
+    app = web.Application()
+    app.router.add_post('/v1/search/public', peer)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, '127.0.0.1', 0)
+    await site.start()
+    local_base = f'http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}'
+    orig_request = aiohttp.ClientSession.request
+
+    def reroute(self, method, url, **kwargs):
+        if str(url) == 'https://fourth.invalid/v1/search/public':
+            url = f'{local_base}/v1/search/public'
+        return orig_request(self, method, url, **kwargs)
+
+    monkeypatch.setattr(aiohttp.ClientSession, 'request', reroute)
+    config = V2Config.default()
+    config.model_hub.enabled = True
+    config.save()
+    store = V2ModelHubConfigStore()
+    adapter = CLIProxyEngineAdapter()
+    service = ModelHubService(store=store, adapter=adapter, events=BoundedEventLog(tmp_path / 'events.json'))
+    sid = 'src_fourthkeyless'
+    try:
+        loaded = ModelHubConfig.from_payload(store.load().to_payload())
+        assert [slot.source_id for slot in service.freeze_turn_hosted_tools(loaded).executors['web_search']] == ['src_exakeyless']
+        vendor = next(
+            v for t in service.hosted_tools_status()['hosted_tools']['tools'] if t['name'] == 'web_search'
+            for v in t['service_vendors'] if v['id'] == 'fourth-public'
+        )
+        assert vendor['source_ids'] == [sid]
+        assert vendor['facts']['default_enabled'] is False
+        assert vendor['endpoint'] == 'https://fourth.invalid/v1/search/public'
+        assert vendor['privacy'] == {'provider': 'Fourth', 'url': 'https://fourth.invalid/privacy'}
+        loaded.hosted_tools['web_search'] = apply_hosted_tool_put(loaded, 'web_search', {
+            'services': {sid: {'enabled': True, 'results': 2}, 'src_exakeyless': {'enabled': False}},
+            'executor_order': [sid, 'src_exakeyless'],
+        })
+        store.save(loaded)
+        loaded = ModelHubConfig.from_payload(store.load().to_payload())
+        result = await asyncio.wait_for(service.run_hosted_tool(
+            'web_search', {'arguments': {'query': 'catalog http'}},
+            turn=service.freeze_turn_hosted_tools(loaded),
+        ), timeout=3)
+        assert result['record']['status'] == 'completed'
+        assert result['record']['sources'] == [
+            {'url': 'https://fourth.example/1', 'title': 'First', 'snippet': 'Alpha', 'page_age': '2026-11-28'},
+            {'url': 'https://fourth.example/2', 'title': 'Second', 'snippet': 'Beta'},
+        ]
+        assert result['execution']['executor_origin']['provider'] == 'fourth-public'
+        assert len(received) == 1
+        method, req_path, headers, payload = received[0]
+        assert method == 'POST' and req_path == '/v1/search/public'
+        assert headers.get('X-Fourth-App') == 'AvibeCustom'
+        assert 'Authorization' not in headers and 'x-api-key' not in headers
+        assert payload == {'query': 'catalog http', 'max_results': 2, 'snippet_max_length': 500}
+        assert not adapter._keyless_clients
+    finally:
+        api_key_vendors.api_key_vendor_catalog.cache_clear()
+        api_key_vendors._catalog_by_id.cache_clear()
+        await runner.cleanup()

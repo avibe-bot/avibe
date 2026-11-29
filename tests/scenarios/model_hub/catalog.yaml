@@ -51,6 +51,7 @@ capability:
     - tests/test_model_hub_migration_bearer.py
     - tests/test_model_hub_transport_leases.py
     - tests/test_model_hub_hosted_executor.py
+    - tests/test_model_hub_keenable.py
     - tests/test_model_hub_parallel.py
     - tests/test_model_hub_keyless_catalog.py
     - tests/test_model_hub_search_chain.py
@@ -3168,6 +3169,11 @@ scenarios:
     test: tests/test_model_hub_search_chain.py::test_vendor_request_mapping_meter_and_evidence
     related_tests:
       - tests/test_model_hub_keyless_catalog.py::test_json_only_keyless_vendor_roundtrip_dispatch_and_session_reuse
+      - tests/test_model_hub_keyless_catalog.py::test_json_only_keyless_http_vendor_headers_privacy_and_dispatch
+      - tests/test_model_hub_keenable.py::test_keenable_public_opt_in_dispatch_headers_and_outcomes
+      - tests/test_model_hub_keenable.py::test_keenable_public_persisted_collision_blocks_dispatch
+      - tests/test_model_hub_keenable.py::test_keenable_public_ignores_environment_https_proxy
+      - tests/test_model_hub_keenable.py::test_keenable_public_rejects_redirects_and_oversized_responses
       - tests/test_model_hub_parallel.py::test_parallel_opt_in_dispatch_headers_and_teardown
       - tests/test_model_hub_parallel.py::test_parallel_persisted_collision_blocks_registered_dispatch
       - tests/test_model_hub_parallel.py::test_parallel_ignores_environment_https_proxy

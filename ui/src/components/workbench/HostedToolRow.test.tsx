@@ -338,10 +338,45 @@ describe('search service cards', () => {
       sources: [{ url: 'https://parallel.example/result', title: 'Parallel result' }], images: [],
       attempts: [{ source_id: 'src_parallelkeyless', label: 'Parallel', kind: 'service', outcome: 'completed', cost: { basis: 'list', usd: 0 } }],
       cost: { basis: 'list', calls: 1, usd: 0 },
+    }, {
+      version: 1, call_id: 'call_keenable_free', tool: 'web_search', mode: 'proxy', status: 'completed',
+      subject: 'keenable catalog search', provider: 'keenable-public', source_id: 'src_keenablekeyless', source_name: 'Keenable (free)', executor_kind: 'service',
+      sources: [{ url: 'https://keenable.example/result', title: 'Keenable result' }], images: [],
+      attempts: [{ source_id: 'src_keenablekeyless', label: 'Keenable (free)', kind: 'service', outcome: 'completed', cost: { basis: 'list', usd: 0 } }],
+      cost: { basis: 'list', calls: 1, usd: 0 },
     }], 'en');
     const card = row('call_parallel');
     within(card).getByText('Through Parallel');
     within(card).getByText('Free');
+    const keenableCard = row('call_keenable_free');
+    within(keenableCard).getByText('Through Keenable (free)');
+    within(keenableCard).getByText('Free');
+  });
+
+  it('localizes catalog built-in search labels on the chat card, expanded detail, and switch notes in zh', () => {
+    const keenableSuccess = {
+      version: 1, call_id: 'call_keenable_zh', tool: 'web_search', mode: 'proxy', status: 'completed',
+      subject: 'keenable catalog search', provider: 'keenable-public', source_id: 'src_keenablekeyless', source_name: 'Keenable (free)', executor_kind: 'service',
+      sources: [{ url: 'https://keenable.example/result', title: 'Keenable result' }], images: [],
+      attempts: [{ source_id: 'src_keenablekeyless', label: 'Keenable (free)', kind: 'service', outcome: 'completed', cost: { basis: 'list', usd: 0 } }],
+      cost: { basis: 'list', calls: 1, usd: 0 },
+    };
+    const keenableFallback = {
+      ...keenableSuccess, call_id: 'call_keenable_zh_switch', source_id: 'src_deepseek1', source_name: 'DeepSeek', provider: 'deepseek', executor_kind: 'model', model: 'deepseek-chat',
+      attempts: [
+        { source_id: 'src_keenablekeyless', label: 'Keenable (free)', kind: 'service', outcome: 'failed', error_code: 'service_rate_limited', reason_key: 'reason.service_rate_limited', remedy_key: 'repair.retrySearch', cost: { basis: 'list', usd: 0 } },
+        { source_id: 'src_deepseek1', label: 'DeepSeek', kind: 'model', outcome: 'completed', cost: { basis: 'list', usd: 0.01 } },
+      ],
+      switch: { sources: ['Keenable (free)'], reason_key: 'reason.service_rate_limited', to: 'DeepSeek' },
+      cost: { basis: 'list', calls: 1, usd: 0.01 },
+    };
+    renderGroup([keenableSuccess, keenableFallback], 'zh');
+    const card = row('call_keenable_zh');
+    within(card).getByText('通过 Keenable（免费）');
+    within(card).getByText('免费');
+    fireEvent.click(within(card).getByRole('button'));
+    within(card).getByText('搜索服务执行：Keenable（免费） · 免费');
+    within(row('call_keenable_zh_switch')).getByText('Keenable（免费）限流，已改用 DeepSeek。冷却结束后会自动重试，也可在 模型 › 工具 中立即重试。');
   });
   it.each(['en', 'zh'] as const)('MH-HOSTED-UI-008 (%s): names the service that ran, what it found and cost, and why it moved past a Source', (lng) => {
     const { service_completed: completed, service_switch: switched, service_estimate: estimated, service_blocked: blocked } = services;

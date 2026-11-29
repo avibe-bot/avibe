@@ -50,7 +50,13 @@ HOSTED_ACTIVITY_VERSION = 1
 
 # The longest query or prompt an IM line quotes; the Web card shows it whole.
 LINE_SUBJECT_MAX_CHARS = 60
-_BUILTIN_LABELS = {"src_parallelkeyless": "keylessParallel", KEYLESS_EXA_SOURCE_ID: "keylessExa", "src_localfetch": "fetch.local", "src_jinakeyless": "fetch.jina"}
+_BUILTIN_LABELS = {
+    "src_keenablekeyless": "keylessKeenable",
+    "src_parallelkeyless": "keylessParallel",
+    KEYLESS_EXA_SOURCE_ID: "keylessExa",
+    "src_localfetch": "fetch.local",
+    "src_jinakeyless": "fetch.jina",
+}
 
 SourceNames = Callable[[str], Optional[str]]
 #: A Source as Model Hub holds it now: ``protocol``, ``vendor``, ``needs_action`` (its ``needs_action`` or ``error``
@@ -645,10 +651,13 @@ def _runner_label(activity: HostedActivity, lang: str, escape: Callable[[str], s
     as for a row stored without a Source.
     """
 
-    from vibe.model_hub_runtime.api_key_vendors import catalog_api_key_vendor_label
+    from vibe.model_hub_runtime.api_key_vendors import builtin_search_entry, catalog_api_key_vendor_label
 
     if activity.source_id in _BUILTIN_LABELS:
         return i18n_t(f"hostedTools.{_BUILTIN_LABELS[activity.source_id]}", lang)
+    builtin = builtin_search_entry(activity.source_id)
+    if builtin is not None:
+        return builtin.label
     label = catalog_api_key_vendor_label(activity.provider) if activity.provider else None
     if label and activity.executor_kind != "service":
         return label
@@ -738,7 +747,7 @@ def _cost(activity: HostedActivity, lang: str) -> Optional[str]:
     cost = activity.cost
     if cost is None:
         return None
-    if (activity.source_id in _BUILTIN_LABELS
+    if ((activity.source_id in _BUILTIN_LABELS or is_builtin_search_source_id(activity.source_id))
             and cost.usd == 0 and not activity.cost_at_least):
         text = i18n_t("hostedTools.cost.free", lang)
     elif cost.basis == "included":
@@ -788,7 +797,14 @@ def _switch_text(activity: HostedActivity, lang: str, escape: Callable[[str], st
 
 def _source_label(source_id: Optional[str], label: str, lang: str, escape: Callable[[str], str]) -> str:
     key = _BUILTIN_LABELS.get(source_id)
-    return i18n_t(f"hostedTools.{key}", lang) if key else _untrusted(label, escape)
+    if key:
+        return i18n_t(f"hostedTools.{key}", lang)
+    from vibe.model_hub_runtime.api_key_vendors import builtin_search_entry
+
+    builtin = builtin_search_entry(source_id)
+    if builtin is not None:
+        return builtin.label
+    return _untrusted(label, escape)
 
 
 def _attempt_items(activity: HostedActivity, lang: str, escape: Callable[[str], str]) -> Optional[str]:
