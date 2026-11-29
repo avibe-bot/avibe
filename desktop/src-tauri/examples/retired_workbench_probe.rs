@@ -250,6 +250,9 @@ enum Step {
     /// From another thread, so a turn later, as for an app window
     /// (`app_windows.rs` builds it from an async task).
     LaterTurn,
+    /// Not the shell's step: in the turn that built the window, the web view
+    /// is asked directly, and every answer on the way is printed.
+    Asked,
 }
 
 /// A window with its own web view, built without focus as the shell builds
@@ -270,6 +273,9 @@ fn unfocused_window(app: &AppHandle, label: &str, visible: bool, step: Step, wha
             .unwrap();
         if step == Step::SameTurn {
             give_to_page(&window);
+        }
+        if step == Step::Asked {
+            native::ask(&window, &label);
         }
         sender.send(window).unwrap();
     })
@@ -509,6 +515,47 @@ mod native {
         receiver.recv_timeout(std::time::Duration::from_secs(10)).unwrap()
     }
 
+    /// For the record, on the main thread: who holds the keyboard, whether
+    /// that holder is in the window, and what the window answers when the
+    /// web view is made its first responder directly.
+    pub fn ask(window: &WebviewWindow, label: &str) {
+        let label = label.to_owned();
+        window
+            .with_webview(move |platform| {
+                // SAFETY: Tauri hands out the live WKWebView and its NSWindow
+                // on the main thread.
+                let page = unsafe { Retained::retain(platform.inner().cast::<NSView>()) }.unwrap();
+                let window = unsafe { Retained::retain(platform.ns_window().cast::<NSWindow>()) }.unwrap();
+                let describe = |window: &NSWindow| {
+                    let content = window.contentView();
+                    let responder = window.firstResponder();
+                    let class = responder
+                        .as_ref()
+                        .map(|responder| responder.class().name().to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "none".to_owned());
+                    let view = responder.and_then(|responder| responder.downcast::<NSView>().ok());
+                    let in_a_window = view.as_ref().is_some_and(|view| view.window().is_some());
+                    let under_content = view
+                        .as_ref()
+                        .zip(content.as_ref())
+                        .is_some_and(|(view, content)| view.isDescendantOf(content));
+                    let content = content
+                        .map(|content| content.class().name().to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "none".to_owned());
+                    format!("first responder {class} (in a window: {in_a_window}, under the content view: {under_content}), content view {content}")
+                };
+                println!(
+                    "{label}: before asking: on screen {}, key {}, {}",
+                    window.isVisible(),
+                    window.isKeyWindow(),
+                    describe(&window)
+                );
+                let taken = window.makeFirstResponder(Some(&page));
+                println!("{label}: makeFirstResponder(the web view) answered {taken}; {}", describe(&window));
+            })
+            .unwrap();
+    }
+
     /// Whom `restored` gives a window's keyboard back to, for each holder a
     /// cover can have recorded. Each answer is "page", "same" (the recorded
     /// holder), "none" or "other".
@@ -659,29 +706,33 @@ fn main() {
                 #[cfg(target_os = "macos")]
                 {
                     use avibe_desktop_lib::macos_first_responder::give_to_page;
-                    // For the record: a window without the shell's step, and
-                    // one built on screen that gets the step a turn late,
-                    // which is not how the shell builds any window.
+                    // For the record: a window without the shell's step; one
+                    // built on screen that gets the step a turn late, which is
+                    // not how the shell builds any window; and two in which
+                    // the web view is asked directly and the answers printed.
                     let what = "a window built hidden and without focus, without the shell's step";
                     let plain = unfocused_window(&handle, "plain", false, Step::None, what);
                     brought_forward(&plain, what);
                     let what = "a window built on screen and without focus, the step a turn later";
                     let late = unfocused_window(&handle, "late", true, Step::LaterTurn, what);
                     brought_forward(&late, what);
+                    let what = "a window built on screen and without focus, the web view asked directly";
+                    let asked = unfocused_window(&handle, "asked on screen", true, Step::Asked, what);
+                    std::thread::sleep(Duration::from_millis(500));
+                    native::ask(&asked, "asked on screen, a moment later");
+                    brought_forward(&asked, what);
+                    let what = "a window built hidden and without focus, the web view asked directly";
+                    let asked = unfocused_window(&handle, "asked hidden", false, Step::Asked, what);
+                    brought_forward(&asked, what);
                     // The shell's two kinds of window, each with the step at
-                    // the shell's moment for it.
+                    // the shell's moment for it. They are judged at the end,
+                    // so that everything below is read first.
                     let what = "an app window (built hidden and without focus, the step a turn later)";
                     let app_window = unfocused_window(&handle, "app-window", false, Step::LaterTurn, what);
                     let hidden = brought_forward(&app_window, what).in_page;
                     let what = "the Mini window (built on screen and without focus, the step in the same turn)";
                     let summoned = unfocused_window(&handle, "summoned", true, Step::SameTurn, what);
                     let on_screen = brought_forward(&summoned, what).in_page;
-                    assert!(
-                        hidden && on_screen,
-                        "a window built without focus does not give its web view the keyboard once it is \
-                         brought forward (app window: {hidden}, Mini window: {on_screen}); typing in it \
-                         would do nothing until a click"
-                    );
                     // A view in the window that already holds the keyboard keeps it.
                     let what = "a window whose stand-in cover holds the keyboard";
                     let covered = unfocused_window(&handle, "covered", false, Step::None, what);
@@ -699,7 +750,6 @@ fn main() {
                         "bringing the window forward took the keyboard from the stand-in cover: first responder {}",
                         after.holder
                     );
-                    println!("item 3: a window built without focus gives its web view the keyboard once it is brought forward, and leaves it with a view that already holds it");
 
                     // Whom the lock gives the keyboard back to at unlock.
                     let back = native::restored(&app_window);
@@ -713,6 +763,14 @@ fn main() {
                         "a holder that is no longer a view in the window must give way to the page, and one that is must keep the keyboard"
                     );
                     println!("item 4: at unlock the keyboard goes back to its holder if that is still a view in the window, and to the window's page otherwise");
+
+                    assert!(
+                        hidden && on_screen,
+                        "a window built without focus does not give its web view the keyboard once it is \
+                         brought forward (app window: {hidden}, Mini window: {on_screen}); typing in it \
+                         would do nothing until a click"
+                    );
+                    println!("item 3: a window built without focus gives its web view the keyboard once it is brought forward, and leaves it with a view that already holds it");
                 }
 
                 println!("retired workbench probe passed");
