@@ -252,7 +252,7 @@ def _health_verbs(verbs) -> None:
             "history: {from, complete}. Days before history.from are still arriving while complete is false; "
             "complete means the iPhone reached the oldest data Health gave it. If it is complete and "
             "history.from is about 30 days before the connection, the user may have shared only the past 30 days "
-            "in iOS 27's Health sheet (a new Health user looks the same): say so as a possibility, and that older "
+            "on iOS 27 or later (a new Health user looks the same): say so as a possibility, and that older "
             "data needs them to change that choice on the iPhone."
         ),
         error_help_command="vibe device health status --help",
