@@ -1014,23 +1014,36 @@ class MobileStore:
         first, last = day(start), day(end)
         selected = health_reads.grouping(by, (last - first).days + 1)
         self.cleanup()
-        # Snapshot only the selected, winning payload bytes and gap metadata.
-        # Even a deferred transaction in the private rollback-journal DB holds
-        # a shared lock. Release it before decoding JSON or reducing buckets.
-        with self.transaction(read_only=True) as conn:
+        # The shipped daily window is small: keep its original atomic read/audit,
+        # including when other clients are active. Only long or grouped reads
+        # need the optimistic snapshot to let a foreground writer commit.
+        optimistic = selected != "day" or (last - first).days >= 30
+        with self.transaction(read_only=optimistic) as conn:
+            # Keep the SAME connection (not the read lock) for both data_version
+            # checks. This fences every private-store commit, including old binaries
+            # and sign-out/owner migration on phones other than the active one.
+            version = conn.execute("PRAGMA data_version").fetchone()[0] if optimistic else None
             device = self.active_device(conn)
             if not device:
                 raise MobileError("not_connected", 409)
+            if device["owner_subject"] is None and self.has_subject(conn):
+                raise owner_unavailable("cloud_owner_subject_unsupported")
             cursor, _ = history.progress(conn, device["id"])
             snapshot = {name: health_reads.snapshot_metric(conn, device, name, start, end, cursor) for name in names}
-        now = datetime.fromisoformat(_now())
-        result = {name: health_reads.read_metric(snapshot.pop(name), device, name, first, last, selected, cursor, max_age, now)
-                  for name in names}
-        with self.transaction() as conn:
-            active = self.active_device(conn)
-            if (not active or active["id"] != device["id"] or not owner_matches(active, {
-                    "id": device["instance_id"], "owner": device["owner"], "owner_subject": device["owner_subject"]})):
-                raise MobileError("not_connected", 409)
+            if optimistic:
+                conn.commit()  # Release the shared lock, not its connection-local version token.
+            now = datetime.fromisoformat(_now())
+            result = {name: health_reads.read_metric(snapshot.pop(name), device, name, first, last, selected, cursor, max_age, now)
+                      for name in names}
+            if optimistic:
+                conn.execute("BEGIN IMMEDIATE")
+            if optimistic and conn.execute("PRAGMA data_version").fetchone()[0] != version:
+                active = self.active_device(conn)
+                if not active or active["id"] != device["id"]:
+                    raise MobileError("not_connected", 409)
+                # Force a fresh owner-checked command, never reuse old proof or
+                # publish successful activity for a result we cannot release.
+                raise MobileError("health_read_changed", 409)
             self._audit(conn, "health.read", caller=caller, session_id=session_id, names=names,
                         start=start, end=end, device_id=device["id"], grouping=selected)
         return {**({"by": selected} if by is not None or selected != "day" else {}),

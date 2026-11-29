@@ -848,4 +848,9 @@ when that binary ends a link. Re-upgrade resumes only a still-valid cursor.
 Summary buckets are computed on demand, not stored. Each read shape takes the
 same owner check and records one access per read (caller/session, device, metric
 names, inclusive dates, operation and grouping; 90 days), never counts, values,
-sample times or bucket payloads. No web route for reading days or aggregates.
+sample times or bucket payloads. The shipped short daily read and its audit
+stay atomic. A long or grouped read releases its database lock before reduction;
+if another private-store writer commits before its audit, it returns no values
+or successful access (`health_read_changed`, or `not_connected` on link end).
+Retry the owner-checked read, not the previous result. No web route for reading
+days or aggregates.

@@ -176,13 +176,37 @@ def test_summary_uses_one_snapshot_without_locking_reduction_or_auditing_refusal
 
     monkeypatch.setattr(mobile_health_reads, "_bucket", concurrent_commit)
     args = (["steps"], "2026-11-01", "2026-11-18")
-    snapshot = store.read(*args, by="month", caller="completed")
-    assert snapshot["metrics"]["steps"]["buckets"][0]["fields"]["count"]["sum"] == 987654321
+    with pytest.raises(MobileError, match="health_read_changed"):
+        store.read(*args, by="month", caller="superseded")
     assert store.read(*args, caller="after")["metrics"]["steps"]["items"][-1]["availability"] == "empty"
     with pytest.raises(MobileError, match="not_connected"):
         store.read(*args, by="month", caller="refused")
     with store.transaction() as conn:
-        assert [r[0] for r in conn.execute("SELECT caller FROM accesses WHERE operation='health.read' ORDER BY id")] == ["completed", "after"]
+        assert [r[0] for r in conn.execute("SELECT caller FROM accesses WHERE operation='health.read' ORDER BY id")] == ["after"]
+
+
+def test_promotion_of_secondary_contributor_during_summary_cannot_release_or_audit_its_days(store, monkeypatch):
+    first, req = pair_device(store, installation="legacy-a")
+    old = device_for(store, first)
+    store.upload(old, upload_payload())
+    store.cancel_request(req["id"])
+    second, _ = pair_device(store, installation="legacy-b", legacy_initial=True)
+    assert store.active_device()["id"] == second["device_id"]
+    args = (["steps"], "2026-11-18", "2026-11-18")
+    assert store.read(*args, by="month", caller="before")["metrics"]["steps"]["buckets"][0]["fields"]["count"]["sum"] == 987654321
+    reduce = mobile_health_reads._bucket
+
+    def promote(*args):
+        store.revoke_confirmed_pairing(old["id"], instance=old["instance_id"], owner=old["owner"],
+                                       owner_subject="proven-subject", legacy_subject_proven=True)
+        return reduce(*args)
+
+    monkeypatch.setattr(mobile_health_reads, "_bucket", promote)
+    with pytest.raises(MobileError, match="health_read_changed"):
+        store.read(*args, by="month", caller="after")
+    assert store.active_device()["id"] == second["device_id"]
+    with store.transaction() as conn:
+        assert conn.execute("SELECT count(*) FROM accesses WHERE operation='health.read' AND caller='after'").fetchone()[0] == 0
 
 
 def test_replacement_phone_progress_does_not_hide_retained_or_later_grouped_values(store):
