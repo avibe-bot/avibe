@@ -75,11 +75,15 @@ class SubscriptionQuotaError(RuntimeError):
         self.retry_after_seconds = retry_after_seconds
 
 
-def _label(value: object) -> Optional[str]:
-    if not isinstance(value, str):
+def _public_label(value: object) -> Optional[str]:
+    """Project whole display words, never a truncated prefix of an opaque value."""
+
+    if not isinstance(value, str) or len(value) > _MAX_LABEL_CHARS:
         return None
-    text = " ".join(value.split())
-    return text[:_MAX_LABEL_CHARS] or None
+    words = value.split()
+    if not words or len(words) > 6 or any(len(word) > 12 or not word.isalnum() for word in words):
+        return None
+    return " ".join(words) if any(char.isalpha() for char in value) else None
 
 
 def _number(value: object) -> Optional[float]:
@@ -159,7 +163,7 @@ def _window(
         "id": window_id[:128],
         "kind": kind,
         # Labels are composed from upstream parts, so bound the final text here.
-        "label": _label(label) or window_id[:_MAX_LABEL_CHARS],
+        "label": label[:_MAX_LABEL_CHARS],
         "used_pct": used_pct,
         "window_seconds": window_seconds,
         "resets_at": resets_at,
@@ -226,7 +230,7 @@ def _claude_limit_rows(rows: list[object]) -> list[dict[str, Any]]:
         upstream_kind = row.get("kind")
         scope = row.get("scope") if isinstance(row.get("scope"), dict) else {}
         model = scope.get("model") if isinstance(scope.get("model"), dict) else {}
-        scope_model = _label(model.get("display_name"))
+        scope_model = _public_label(model.get("display_name"))
         resets_at = _iso_timestamp(row.get("resets_at"))
         # Classify on the server's `kind`, never on its display text.
         label_is_key = False
@@ -240,8 +244,8 @@ def _claude_limit_rows(rows: list[object]) -> list[dict[str, Any]]:
             kind, seconds, label = "model_weekly", WEEKLY_WINDOW_SECONDS, scope_model
         else:
             surface = scope.get("surface") if isinstance(scope.get("surface"), dict) else {}
-            display = scope_model or _label(surface.get("display_name"))
-            generic = display or _label(upstream_kind)
+            display = scope_model or _public_label(surface.get("display_name"))
+            generic = display or _public_label(upstream_kind)
             if generic is None:
                 continue
             label_is_key = display is None
@@ -250,7 +254,7 @@ def _claude_limit_rows(rows: list[object]) -> list[dict[str, Any]]:
             label = generic
         windows.append(
             _window(
-                window_id=f"limit:{upstream_kind if isinstance(upstream_kind, str) else index}:{scope_model or index}",
+                window_id=f"limit:{index}" if kind == "other" else f"limit:{upstream_kind}:{scope_model or index}",
                 kind=kind,
                 label=label,
                 used_pct=used,
@@ -280,12 +284,12 @@ def _claude_top_level(payload: Mapping[str, Any]) -> list[dict[str, Any]]:
             "weekly": WEEKLY_WINDOW_SECONDS,
             "model_weekly": WEEKLY_WINDOW_SECONDS,
         }.get(kind)
-        label = scope_model or _label(key)
+        label = scope_model or (key if key in _CLAUDE_TOP_LEVEL else _public_label(key))
         if label is None:
             continue
         windows.append(
             _window(
-                window_id=key,
+                window_id=key if key in _CLAUDE_TOP_LEVEL else label,
                 kind=kind,
                 label=label,
                 used_pct=used,
@@ -343,12 +347,13 @@ def parse_claude_plan(body: object) -> Optional[str]:
     organization = payload.get("organization")
     if not isinstance(organization, dict):
         return None
-    kind = _label(organization.get("organization_type"))
-    if kind is None:
+    kind = organization.get("organization_type")
+    if not isinstance(kind, str):
         return None
-    kind = kind.lower()
+    kind = kind.strip().lower()
     if kind != "claude_max":
-        return kind.removeprefix("claude_") or None
+        plan = kind.removeprefix("claude_")
+        return plan if plan in {"pro", "team", "enterprise", "free"} else None
     tier = organization.get("rate_limit_tier")
     return _CLAUDE_MAX_TIER_PLANS.get(tier.strip().lower(), "max") if isinstance(tier, str) else "max"
 
@@ -419,9 +424,9 @@ def parse_codex_quota(body: object) -> dict[str, Any]:
             feature = item.get("metered_feature")
             named = (
                 _CODEX_FEATURE_LABELS.get(feature) if isinstance(feature, str) else None
-            ) or _label(item.get("limit_name"))
+            ) or _public_label(item.get("limit_name"))
             # Named by `metered_feature` alone, the label is that feature's id.
-            scope_model = named or _label(feature)
+            scope_model = named or _public_label(feature)
             if scope_model is None:
                 continue
             for slot in ("primary_window", "secondary_window"):
@@ -443,7 +448,11 @@ def parse_codex_quota(body: object) -> dict[str, Any]:
                         label_is_key=named is None,
                     )
                 )
-    plan = _label(payload.get("plan_type"))
+    plan = payload.get("plan_type")
+    plan = plan.strip().lower() if isinstance(plan, str) else None
+    if plan not in {"free", "go", "plus", "pro", "prolite", "team", "business", "enterprise", "edu",
+                    "chatgpt_plus", "chatgpt_pro", "chatgpt_pro_5x"}:
+        plan = None
     return {"plan": plan, "windows": _ordered(windows)}
 
 
@@ -454,7 +463,7 @@ _GEMINI_WINDOWS: Final[Mapping[str, tuple[QuotaWindowKind, int]]] = {
     "5h": ("model_session", SESSION_WINDOW_SECONDS),
     "weekly": ("model_weekly", WEEKLY_WINDOW_SECONDS),
 }
-_GEMINI_WINDOW_SUFFIXES: Final = ("-5h", "-weekly", "_5h", "_weekly")
+_GEMINI_WINDOW_SUFFIXES: Final = ("-5h", "-weekly", "-daily", "_5h", "_weekly", "_daily")
 _GEMINI_ROW_ORDER: Final = {"model_session": 0, "model_weekly": 1, "other": 2}
 
 
@@ -506,7 +515,7 @@ def parse_gemini_quota(body: object) -> dict[str, Any]:
         buckets = group.get("buckets")
         if not isinstance(buckets, list):
             continue
-        group_name = _label(group.get("displayName"))
+        group_name = _public_label(group.get("displayName"))
         group_windows: list[dict[str, Any]] = []
         for index, bucket in enumerate(buckets[:_MAX_UPSTREAM_ROWS]):
             if not isinstance(bucket, dict) or bucket.get("disabled") is True:
@@ -515,8 +524,11 @@ def parse_gemini_quota(body: object) -> dict[str, Any]:
             if reading is None:
                 continue
             used, resets_at = reading
-            bucket_id = _label(bucket.get("bucketId"))
-            scope = group_name or (_gemini_group_key(bucket_id) if bucket_id else None)
+            bucket_id = bucket.get("bucketId")
+            group_key = _gemini_group_key(bucket_id) if isinstance(bucket_id, str) else None
+            bucket_group = _public_label(group_key)
+            public_id = bucket_id if bucket_group and bucket_group == group_key else f"{group_index}:{index}"
+            scope = group_name or bucket_group
             if scope is None:
                 continue
             window_name = bucket.get("window")
@@ -526,11 +538,11 @@ def parse_gemini_quota(body: object) -> dict[str, Any]:
                 label = scope
             else:
                 kind, seconds = "other", None
-                named = _label(window_name) or _label(bucket.get("displayName"))
+                named = _public_label(window_name) or _public_label(bucket.get("displayName"))
                 label = f"{scope} · {named}" if named else scope
             group_windows.append(
                 _window(
-                    window_id=f"bucket:{bucket_id or f'{group_index}:{index}'}",
+                    window_id=f"bucket:{public_id}",
                     kind=kind,
                     label=label,
                     used_pct=used,
@@ -904,7 +916,7 @@ class SubscriptionQuotaCache:
             logger.warning("Model Hub quota read failed for %s", source.source_id, exc_info=False)
             return
         plan = parsed.get("plan")
-        if plan is None and entry.snapshot is not None:
+        if plan is None and source.vendor == "anthropic" and entry.snapshot is not None:
             # No plan means this read could not name one — Claude's is a best-effort
             # second read — so it must not blank the last. A named plan, one without
             # a built-in fee included, replaces it.
