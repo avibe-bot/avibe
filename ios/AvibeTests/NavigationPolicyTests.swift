@@ -5334,6 +5334,9 @@ extension NavigationPolicyTests {
         let rows: [(name: String, cache: Bool, signedIn: Bool, redirects: Bool, holdAfterCache: Bool, live: Bool, back: Bool)] = [
             ("live load", false, true, false, false, true, false),
             ("cached, matched", true, true, false, false, true, false),
+            // Captured before the instance marked its Workbench: the fresh
+            // answer's mark does not make the old copy one.
+            ("cached without the mark, matched bytes", true, true, false, false, false, false),
             ("cached, same bytes behind a redirect", true, true, true, false, false, false),
             ("cached, sign-in needed, live load held", true, false, false, true, false, false),
             // Away to another live page and back: the cached document may
@@ -5360,9 +5363,11 @@ extension NavigationPolicyTests {
             let baseURL = try await server.start()
             defer { server.stop() }
             let origin = try XCTUnwrap(WebOrigin(url: baseURL, requiresHTTPS: false))
+            var cachedHeaders = ["Content-Type": "text/html; charset=utf-8"]
+            if !row.name.contains("without the mark") { cachedHeaders["X-Avibe-Workbench"] = "1" }
             let page = RuntimeCachedPage(
                 url: origin.url,
-                headers: ["Content-Type": "text/html; charset=utf-8"],
+                headers: cachedHeaders,
                 body: Data(cached.utf8),
                 capturedAt: Date()
             )

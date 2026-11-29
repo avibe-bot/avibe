@@ -274,9 +274,16 @@ struct DeviceChannelResponse {
     /// (403), as a typed protocol answer. A bare 401/403, `ineligible`, or a
     /// refusal from something in front of the instance says neither.
     var retiresCredential: Bool {
-        (status == 401 && errorCode == DeviceChannelErrorCode.unknownCredential)
+        // The fixed envelope, exactly: `ok` the JSON boolean false.
+        guard let ok = body?["ok"] as? NSNumber, CFGetTypeID(ok) == CFBooleanGetTypeID(), !ok.boolValue else {
+            return false
+        }
+        return (status == 401 && errorCode == DeviceChannelErrorCode.unknownCredential)
             || (status == 403 && errorCode == DeviceChannelErrorCode.revoked)
     }
+
+    /// The exact close of a candidate's admission: one 204, nothing else.
+    var closesAdmission: Bool { status == 204 }
 }
 
 /// The contract's error codes this App acts on (#4517).
@@ -759,7 +766,7 @@ final class DeviceLinkCoordinator {
             origin: origin, route: route, bearer: bearer, method: "DELETE", path: .link,
             body: ["code": code], timeout: Self.manifestSeconds
         )
-        return response.map { (200..<300).contains($0.status) } ?? false
+        return response?.closesAdmission ?? false
     }
 
     private static func linkFields(_ body: [String: Any]) -> (deviceID: String, epoch: Int)? {
@@ -976,11 +983,15 @@ final class DeviceLinkCoordinator {
             // bearer cannot become active again, so the instance's typed
             // word that it is unknown or revoked retires it too; a bare
             // 401/403 (ineligible, or not from the instance) does not.
-            guard let response,
-                  (200..<300).contains(response.status) || (revoke.code == nil && response.retiresCredential)
-            else {
-                continue
+            let done: Bool
+            if revoke.code != nil {
+                done = response?.closesAdmission ?? false
+            } else if let response {
+                done = (200..<300).contains(response.status) || response.retiresCredential
+            } else {
+                done = false
             }
+            guard done else { continue }
             update { $0.revokes.removeAll { $0.bearer == revoke.bearer } }
         }
     }

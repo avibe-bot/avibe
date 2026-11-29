@@ -1527,8 +1527,10 @@ final class WebViewController: UIViewController {
                 // The instance serves the page shown from the cache as is,
                 // at its own URL: a positive match for this document only.
                 let answered = URL(string: fresh.url)
+                // The mark on both: the captured document and the fresh answer.
                 if !fresh.redirected, !fresh.controlled, let answered,
                    Self.isWorkbenchResponse(status: fresh.status, url: answered, headers: fresh.headers, of: self.instanceOrigin),
+                   Self.isWorkbenchResponse(status: 200, url: shown.url, headers: shown.headers, of: self.instanceOrigin),
                    WebOrigin(url: answered, requiresHTTPS: false) == self.instanceOrigin,
                    answered.path.isEmpty || answered.path == "/",
                    answered.query == nil, answered.fragment == nil,

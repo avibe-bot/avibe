@@ -633,6 +633,32 @@ final class DeviceLinkTests: XCTestCase {
         XCTAssertEqual(store.revokes.map(\.bearer), [sentBearer])
     }
 
+    /// A candidate's admission is closed only by the one 204 the instance
+    /// answers for its exact close; a 202, a stray 200 or a 503 keeps it.
+    /// A typed retirement needs the exact envelope (`ok` false).
+    func testOnlyTheExactAnswersEndAWithdrawal() async throws {
+        let coordinator = makeCoordinator()
+        store.state = DeviceLinkState(links: [sentCandidateRecord()])
+        coordinator.signedOut()
+        for status in [202, 200, 503] {
+            channel.respond = { _ in DeviceChannelResponse(status: status, body: ["ok": true], retryAfter: nil) }
+            await coordinator.withdrawPending()
+            XCTAssertEqual(store.revokes.map(\.code), [sentCode], "\(status)")
+        }
+        channel.respond = { _ in DeviceChannelResponse(status: 204, body: nil, retryAfter: nil) }
+        await coordinator.withdrawPending()
+        XCTAssertTrue(store.revokes.isEmpty)
+
+        coordinator.authenticated(accountID: "account-1", instanceIDs: ["instance-1"])
+        store.state = DeviceLinkState(links: [linkedRecord(shellVersion: shellVersion)])
+        coordinator.signedOut()
+        for body in [["ok": true, "code": "link_revoked"], ["ok": "false", "code": "link_revoked"], ["code": "link_revoked"]] as [[String: Any]] {
+            channel.respond = { _ in DeviceChannelResponse(status: 403, body: body, retryAfter: nil) }
+            await coordinator.withdrawPending()
+            XCTAssertEqual(store.revokes.map(\.bearer), [oldBearer], "\(body)")
+        }
+    }
+
     func testAnUnconfirmedWithdrawalSurvivesARelaunchAndBlocksANewLink() async throws {
         store.records = [linkedRecord(shellVersion: shellVersion)]
         channel.respond = { _ in throw URLError(.notConnectedToInternet) }
