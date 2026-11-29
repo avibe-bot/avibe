@@ -195,6 +195,22 @@
         }
       }
     },
+    "health.data_amount_hint" : {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Next, iOS asks how much to share. Choose All Recorded Data to include your history."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "接下来 iOS 会问共享多少数据，选“所有已记录的数据及后续数据”才包含以往的记录。"
+          }
+        }
+      }
+    },
     "health.explanation" : {
       "localizations": {
         "en": {
@@ -207,6 +223,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "Avibe 只读取你允许的数据，同步到这个个人实例，用来长期了解你的状态。已同步的数据会一直保留，直到你选择清空。Avibe 不会向 Apple 健康写入数据。"
+          }
+        }
+      }
+    },
+    "health.explanation.history" : {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Avibe reads only the data you allow, including your earlier records, and syncs it to this personal instance, so you can follow your status over time. Synced data stays until you choose to clear it. It never writes to Apple Health."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Avibe 只读取你允许的数据（包括以往的记录），同步到这个个人实例，用来长期了解你的状态。已同步的数据会一直保留，直到你选择清空。Avibe 不会向 Apple 健康写入数据。"
           }
         }
       }

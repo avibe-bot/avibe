@@ -425,4 +425,35 @@ final class HealthDataReaderTests: XCTestCase {
             "internal", "an unrelated domain must not look like a locked HealthKit database"
         )
     }
+
+    // Observable contract: a day's freshness counts samples that start before
+    // its end and end after its start, or an instant exactly at its start; a
+    // span ending exactly at midnight belongs to the day before. The limit-1
+    // HealthKit read uses this predicate instead of filtering every raw sample.
+    // Credible regression: an overlap predicate counts the previous night's
+    // span ending at 00:00, or a sample starting at the next midnight.
+    func testLatestSamplePredicateMatchesTheDayFreshnessRule() {
+        final class Span: NSObject {
+            @objc let startDate: Date
+            @objc let endDate: Date
+            init(_ start: Date, _ end: Date) { startDate = start; endDate = end }
+        }
+        let start = date("2026-11-18T00:00:00+08:00")
+        let end = date("2026-11-19T00:00:00+08:00")
+        let predicate = HealthDataReader.latestSamplePredicate(from: start, before: end)
+        let minute: TimeInterval = 60
+        let cases: [(String, Span, Bool)] = [
+            ("inside", Span(start + 10 * minute, start + 20 * minute), true),
+            ("instant at start", Span(start, start), true),
+            ("span ending at start", Span(start - 10 * minute, start), false),
+            ("span crossing start", Span(start - 10 * minute, start + minute), true),
+            ("instant at end", Span(end, end), false),
+            ("span starting at end", Span(end, end + minute), false),
+            ("span crossing end", Span(end - minute, end + minute), true),
+            ("before", Span(start - 20 * minute, start - 10 * minute), false),
+        ]
+        for (name, span, expected) in cases {
+            XCTAssertEqual(predicate.evaluate(with: span), expected, name)
+        }
+    }
 }

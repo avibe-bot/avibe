@@ -6,10 +6,22 @@ protocol HealthDataReading {
     func configure(metrics: [String])
     func authorize() async throws
     func query(days: Int, now: Date) async throws -> HealthQueryWindow
+    /// An earlier window ending on `lastDay` (a local day) for the history walk.
+    func query(days: Int, through lastDay: Date, now: Date) async throws -> HealthQueryWindow
+    /// The local day of the oldest sample HealthKit returns now across the
+    /// configured types (sleep by its 18:00 day), or nil if it returns none,
+    /// with the metrics whose discovery failed (metric → failure code). Throws
+    /// only when the whole store is unreadable (locked or unavailable).
+    func oldestSampleDay(now: Date) async throws -> HealthOldestSample
     /// Return only after the change has been processed or durably queued.
     func startObserving(onChange: @escaping () async -> Void) async -> Bool
     func stopObserving()
     func disableBackgroundDelivery() async -> Bool
+}
+
+struct HealthOldestSample: Equatable {
+    var day: Date?
+    var failures: [String: String] = [:]
 }
 
 struct HealthQueryWindow {
@@ -110,11 +122,15 @@ struct HealthDayAggregation {
     let now: Date
     let days: [Day]
 
-    init(days count: Int, now: Date, calendar: Calendar) throws {
+    /// The end of what this window reads: the last day's end, or now for a
+    /// window through today.
+    var end: Date { min(days.last!.end, now) }
+
+    init(days count: Int, now: Date, calendar: Calendar, through lastDay: Date? = nil) throws {
         guard (1...31).contains(count) else { throw HealthReadError.invalidWindow }
         self.calendar = calendar
         self.now = now
-        let today = calendar.startOfDay(for: now)
+        let today = calendar.startOfDay(for: lastDay.map { min($0, now) } ?? now)
         let formatter = DateFormatter()
         formatter.calendar = calendar
         formatter.locale = Locale(identifier: "en_US_POSIX")
@@ -448,8 +464,9 @@ final class HealthDataReader: HealthDataReading {
         self.store = store
     }
 
-    private var observedTypes: [HKSampleType] {
-        metrics.flatMap { metric -> [HKSampleType] in
+    private var observedTypes: [HKSampleType] { metrics.flatMap(Self.types) }
+
+    private static func types(_ metric: String) -> [HKSampleType] {
             switch metric {
             case "steps": [HKQuantityType(.stepCount)]
             case "activity": [HKQuantityType(.appleExerciseTime), HKQuantityType(.activeEnergyBurned)]
@@ -460,7 +477,6 @@ final class HealthDataReader: HealthDataReading {
             case "hrv": [HKQuantityType(.heartRateVariabilitySDNN)]
             default: []
             }
-        }
     }
 
     func authorize() async throws {
@@ -470,9 +486,60 @@ final class HealthDataReader: HealthDataReading {
     }
 
     func query(days: Int, now: Date) async throws -> HealthQueryWindow {
+        try await read(days: days, through: nil, now: now)
+    }
+
+    func query(days: Int, through lastDay: Date, now: Date) async throws -> HealthQueryWindow {
+        try await read(days: days, through: lastDay, now: now)
+    }
+
+    func oldestSampleDay(now: Date) async throws -> HealthOldestSample {
+        guard HKHealthStore.isHealthDataAvailable() else { throw HealthReadError.capabilityUnavailable }
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = .current
-        let aggregation = try HealthDayAggregation(days: days, now: now, calendar: calendar)
+        let earliest = store.earliestPermittedSampleDate()
+        var result = HealthOldestSample()
+        for (metric, type) in metrics.flatMap({ metric in Self.types(metric).map { (metric, $0) } }) {
+            try Task.checkCancellation()
+            let first: HKSample?
+            do {
+                first = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<HKSample?, Error>) in
+                let query = HKSampleQuery(
+                    sampleType: type, predicate: HKQuery.predicateForSamples(withStart: earliest, end: now), limit: 1,
+                    sortDescriptors: [NSSortDescriptor(key: HKSampleSortIdentifierStartDate, ascending: true)]
+                ) { _, samples, error in
+                    if let error { continuation.resume(throwing: error) }
+                    else { continuation.resume(returning: samples?.first) }
+                }
+                store.execute(query)
+                }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                let code = HealthReadError.code(for: error)
+                if ["protected_data_unavailable", "capability_unavailable"].contains(code) { throw error }
+                result.failures[metric] = code
+                continue
+            }
+            guard let first else { continue }
+            let day = Self.day(of: first, isSleep: type == HKCategoryType(.sleepAnalysis), calendar: calendar)
+            result.day = min(result.day ?? day, day)
+        }
+        return result
+    }
+
+    /// A sample's local day; sleep belongs to the day whose 18:00 ends its night.
+    static func day(of sample: HKSample, isSleep: Bool, calendar: Calendar) -> Date {
+        let start = calendar.startOfDay(for: sample.startDate)
+        guard isSleep, let eighteen = calendar.date(bySettingHour: 18, minute: 0, second: 0, of: start),
+              sample.startDate >= eighteen else { return start }
+        return calendar.date(byAdding: .day, value: 1, to: start)!
+    }
+
+    private func read(days: Int, through lastDay: Date?, now: Date) async throws -> HealthQueryWindow {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .current
+        let aggregation = try HealthDayAggregation(days: days, now: now, calendar: calendar, through: lastDay)
         var results: [String: Result<[[String: Any]], Error>] = [:]
         let metrics = self.metrics
         for metric in metrics {
@@ -490,7 +557,7 @@ final class HealthDataReader: HealthDataReading {
                 case "workouts":
                     let samples = try await samples(
                         type: HKObjectType.workoutType(), start: aggregation.days.first!.start,
-                        end: now, options: .strictStartDate
+                        end: aggregation.end, options: .strictStartDate
                     )
                     results[metric] = .success(aggregation.workouts(samples.compactMap { $0 as? HKWorkout }, queriedAt: Date()))
                 case "heart_rate", "hrv":
@@ -499,7 +566,7 @@ final class HealthDataReader: HealthDataReading {
                     results[metric] = .success(try await discrete(identifier, metric: metric, unit: unit, aggregation: aggregation))
                 case "resting_heart_rate":
                     let samples = try await samples(type: HKQuantityType(.restingHeartRate),
-                        start: aggregation.days.first!.start, end: now, options: .strictStartDate)
+                        start: aggregation.days.first!.start, end: aggregation.end, options: .strictStartDate)
                     results[metric] = .success(aggregation.restingHeartRate(samples.compactMap { $0 as? HKQuantitySample }, queriedAt: Date()))
                 default:
                     let samples = try await samples(
@@ -550,7 +617,7 @@ final class HealthDataReader: HealthDataReading {
         let options: HKStatisticsOptions = identifier == .heartRate
             ? [.discreteMin, .discreteAverage, .discreteMax] : .discreteAverage
         return HKStatisticsCollectionQuery(quantityType: HKQuantityType(identifier),
-            quantitySamplePredicate: HKQuery.predicateForSamples(withStart: aggregation.days.first!.start, end: aggregation.now),
+            quantitySamplePredicate: HKQuery.predicateForSamples(withStart: aggregation.days.first!.start, end: aggregation.end),
             options: options, anchorDate: aggregation.days.first!.start, intervalComponents: interval)
     }
 
@@ -558,7 +625,6 @@ final class HealthDataReader: HealthDataReading {
         _ identifier: HKQuantityTypeIdentifier, metric: String, unit: HKUnit, aggregation: HealthDayAggregation
     ) async throws -> [[String: Any]] {
         let type = HKQuantityType(identifier)
-        let start = aggregation.days.first!.start
         let collection: HKStatisticsCollection = try await withCheckedThrowingContinuation { continuation in
             let query = Self.heartStatisticsQuery(identifier, aggregation: aggregation)
             query.initialResultsHandler = { [store] query, collection, error in
@@ -569,16 +635,12 @@ final class HealthDataReader: HealthDataReading {
             }
             store.execute(query)
         }
-        let raw = try await samples(type: type, start: start, end: aggregation.now)
         let queriedAt = Date()
         var statistics: [Date: HealthDayAggregation.HeartStatistics] = [:]
         for day in aggregation.days {
             guard let bucket = collection.statistics(for: day.start),
                   let average = bucket.averageQuantity()?.doubleValue(for: unit) else { continue }
-            let latest = raw.filter {
-                $0.startDate < min(day.end, aggregation.now) && $0.endDate >= day.start
-                    && ($0.endDate > day.start || $0.startDate == day.start)
-            }.map(\.endDate).max()
+            let latest = try await latestSampleEnd(type: type, from: day.start, before: min(day.end, aggregation.end))
             statistics[day.start] = .init(minimum: bucket.minimumQuantity()?.doubleValue(for: unit),
                 average: average, maximum: bucket.maximumQuantity()?.doubleValue(for: unit), latest: latest)
         }
@@ -597,7 +659,7 @@ final class HealthDataReader: HealthDataReading {
             interval.day = 1
             let query = HKStatisticsCollectionQuery(
                 quantityType: type,
-                quantitySamplePredicate: HKQuery.predicateForSamples(withStart: start, end: aggregation.now),
+                quantitySamplePredicate: HKQuery.predicateForSamples(withStart: start, end: aggregation.end),
                 options: .cumulativeSum, anchorDate: start, intervalComponents: interval
             )
             query.initialResultsHandler = { [store] query, collection, error in
@@ -610,18 +672,42 @@ final class HealthDataReader: HealthDataReading {
             store.execute(query)
         }
         // Statistics.endDate is the bucket boundary, never a sample freshness timestamp.
-        let raw = try await samples(type: type, start: start, end: aggregation.now)
         var result: [Date: HealthDayAggregation.Quantity] = [:]
         for day in aggregation.days {
             guard let sum = collection.statistics(for: day.start)?.sumQuantity() else { continue }
-            let end = min(day.end, aggregation.now)
-            let latest = raw.filter {
-                $0.startDate < end && $0.endDate >= day.start
-                    && ($0.endDate > day.start || $0.startDate == day.start)
-            }.map(\.endDate).max()
+            let latest = try await latestSampleEnd(type: type, from: day.start, before: min(day.end, aggregation.end))
             result[day.start] = .init(value: sum.doubleValue(for: unit), latestSampleEnd: latest)
         }
         return result
+    }
+
+    /// Samples that count toward a day for freshness: they start before its
+    /// end and end after its start, or are an instant exactly at its start.
+    /// A sample ending exactly at midnight belongs to the day before.
+    nonisolated static func latestSamplePredicate(from start: Date, before end: Date) -> NSPredicate {
+        NSPredicate(
+            format: "%K < %@ AND (%K > %@ OR (%K == %@ AND %K == %@))",
+            HKPredicateKeyPathStartDate, end as NSDate,
+            HKPredicateKeyPathEndDate, start as NSDate,
+            HKPredicateKeyPathEndDate, start as NSDate,
+            HKPredicateKeyPathStartDate, start as NSDate
+        )
+    }
+
+    /// One indexed, limit-1 read per day with data, instead of fetching every
+    /// raw sample in the window (tens of thousands for a Watch wearer) and
+    /// filtering them on the main actor.
+    private func latestSampleEnd(type: HKSampleType, from start: Date, before end: Date) async throws -> Date? {
+        try await withCheckedThrowingContinuation { continuation in
+            let query = HKSampleQuery(
+                sampleType: type, predicate: Self.latestSamplePredicate(from: start, before: end), limit: 1,
+                sortDescriptors: [NSSortDescriptor(key: HKSampleSortIdentifierEndDate, ascending: false)]
+            ) { _, samples, error in
+                if let error { continuation.resume(throwing: error) }
+                else { continuation.resume(returning: samples?.first?.endDate) }
+            }
+            store.execute(query)
+        }
     }
 
     func startObserving(onChange: @escaping () async -> Void) async -> Bool {

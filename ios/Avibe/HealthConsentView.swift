@@ -3,7 +3,25 @@ import SwiftUI
 struct HealthConsentView: View {
     let request: HealthConsentRequest
     let answer: (Bool) -> Void
+    /// The history wording ships with the rest of #4510 behind the channel's
+    /// release switch.
+    var history = DeviceChannelRelease.shipsV1
     @State private var showsPrivacyDetails = false
+
+    /// The system sheet asks "how much data" from iOS 27 on.
+    static var asksHowMuchData: Bool { ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 27 }
+
+    /// With history on iOS 27+, the "earlier records" clause gives way to the
+    /// line about the system sheet's choice; before iOS 27 it stays.
+    static func explanation(history: Bool, asksHowMuchData: Bool = Self.asksHowMuchData) -> String {
+        history && !asksHowMuchData
+            ? String(localized: "health.explanation.history") : String(localized: "health.explanation")
+    }
+
+    /// The line shown right before the system sheet opens, on iOS 27+ only.
+    static func dataAmountHint(history: Bool, asksHowMuchData: Bool = Self.asksHowMuchData) -> String? {
+        history && asksHowMuchData ? String(localized: "health.data_amount_hint") : nil
+    }
 
     private var metricList: String {
         let labels = request.metrics.map { metric in
@@ -50,6 +68,12 @@ struct HealthConsentView: View {
                             .accessibilityIdentifier(key)
                     }
                 }
+                if let hint = Self.dataAmountHint(history: history) {
+                    Section {
+                        Text(hint)
+                            .accessibilityIdentifier("health.data_amount_hint")
+                    }
+                }
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 VStack(spacing: 8) {
@@ -94,7 +118,7 @@ struct HealthConsentView: View {
                                 .textSelection(.enabled)
                         }
                         Section {
-                            Text(String(localized: "health.explanation"))
+                            Text(Self.explanation(history: history))
                             Text(String(localized: "health.ai_disclosure"))
                         }
                         Section {
