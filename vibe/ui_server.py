@@ -16099,6 +16099,7 @@ def asr_status():
     the composer can show/hide the mic button instead of guessing."""
     from core.audio_asr import AudioAsrService
     from core.services import settings as settings_service
+    from storage import message_deliveries
 
     try:
         config = settings_service.load_config()
@@ -16133,6 +16134,10 @@ def asr_status():
                 # Whether the App may activate its audio session before the
                 # microphone starts (``audio_asr.app_hold_prepare_at_touch``).
                 "app_hold_prepare_at_touch": getattr(audio_asr_config, "app_hold_prepare_at_touch", True) is not False,
+                # How long a message's ``metadata.client_message_id`` names one
+                # send (storage/message_deliveries.py): the iOS App repeats a
+                # voice message whose answer it lost within it, never after.
+                "client_message_id_hours": message_deliveries.COMPOSER_DEDUPE_HOURS,
             }
         )
     except Exception:

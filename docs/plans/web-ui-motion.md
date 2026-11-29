@@ -158,10 +158,14 @@ live traffic before its fix.
 
 - **Compositor-friendly properties only (no layout animation).** Transform,
   translate, and opacity run on the compositor, so they keep their frame rate
-  while the main thread renders a live update. Transcript disclosures (M3) also
+  while the main thread renders a live update. Transcript disclosures (M3)
   animate `clip-path: inset(...)` on the disclosing items themselves so the
   reveal stays transparent over the desktop ambient console gradient
-  (`--gradient-console`) instead of painting a flat solid-color curtain. Height,
+  (`--gradient-console`) instead of painting a flat solid-color curtain, and
+  drive the rows below through the registered `--transcript-disclose-y` custom
+  property (`translate: 0 var(--transcript-disclose-y, 0px)`) so both the clip
+  edge and the rows below evaluate on the exact same `document.timeline.currentTime`
+  frame clock in WebKit (avoiding compositor-ahead overlap during folds). Height,
   width, top, left, margin, filters, and shadows never animate. Color and shadow
   may change on a single small element with a `fast` transition (a badge, a
   pressed card), never across a list.
