@@ -6,16 +6,17 @@ import { useTranslation } from 'react-i18next';
 import { useLocation, useNavigate } from 'react-router-dom';
 
 import { appLaunchIntent, type LaunchModifiers } from '../../../apps/appLaunch';
-import { APP_LIST } from '../../../apps/registry';
+import { useVisibleBuiltinApps } from '../../../apps/useVisibleBuiltinApps';
 import { useShowPageInventory } from '../../useShowPages';
 import { filterAppSearchResults, type AppSearchResult } from './appSearch';
 
 export function useAppSearchResults(query: string, enabled = true) {
   const { t } = useTranslation();
+  const visibleBuiltinApps = useVisibleBuiltinApps();
   const { pages, loading, loaded } = useShowPageInventory(enabled);
   const candidates = useMemo<AppSearchResult[]>(
     () => [
-      ...APP_LIST.map((def) => {
+      ...visibleBuiltinApps.map((def) => {
         const title = t(def.titleKey);
         return {
           key: `builtin:${def.id}`,
@@ -38,7 +39,7 @@ export function useAppSearchResults(query: string, enabled = true) {
         };
       }),
     ],
-    [pages, t],
+    [pages, t, visibleBuiltinApps],
   );
   const results = useMemo(() => filterAppSearchResults(candidates, query), [candidates, query]);
 

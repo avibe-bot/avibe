@@ -123,6 +123,7 @@ const TARGET_FIELDS: Record<AppId, readonly string[]> = {
   editor: ['path', 'filename', 'mtime', 'newFileDir', 'rootDir', 'line', 'column', 'endColumn'],
   preview: ['path', 'name', 'mime', 'mtime'],
   library: ['initialTab'],
+  models: [],
   showpage: [],
 };
 const SOURCES: readonly string[] = ['dock', 'apps-launcher', 'library', 'command-palette', 'dock-shortcut', 'show-control', 'show-route', 'file-browser', 'chat-attachment', 'deep-link'];

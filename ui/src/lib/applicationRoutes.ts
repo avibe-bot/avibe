@@ -23,6 +23,7 @@ export const APPLICATION_ROUTE_PATHS = [
   '/apps/editor',
   '/apps/preview',
   '/apps/library',
+  '/apps/models',
   '/admin',
   '/admin/dashboard',
   '/admin/permissions',

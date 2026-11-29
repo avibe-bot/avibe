@@ -17,6 +17,7 @@ export const SETTINGS_LANDING_PATH = '/settings/general';
  * control-plane handling.
  */
 export const OWNER_ONLY_ROUTES = [
+  '/apps/models',
   '/settings/service',
   '/settings/platforms',
   // 「设备」 itself is every signed-in person's page (a member sees their own devices); how this

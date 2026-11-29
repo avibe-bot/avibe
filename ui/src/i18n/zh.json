@@ -3748,6 +3748,9 @@
       "missingBody": "这个会话的 Show Page 已丢失或被归档，若会话恢复它可能会重新出现。",
       "unpin": "从应用栏取消固定"
     },
+    "modelHub": {
+      "label": "模型网关"
+    },
     "fileBrowser": {
       "label": "文件",
       "desc": "浏览、查看、编辑这台机器上的文件。",

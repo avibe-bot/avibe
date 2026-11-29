@@ -3748,6 +3748,9 @@
       "missingBody": "The Show Page for this session is missing or was archived. It may come back if the session does.",
       "unpin": "Unpin from Dock"
     },
+    "modelHub": {
+      "label": "Model Hub"
+    },
     "fileBrowser": {
       "label": "Files",
       "desc": "Browse, view, and edit files on this machine.",

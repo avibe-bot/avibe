@@ -213,6 +213,7 @@ pub(crate) fn parse_target(app: &str, session: Option<&str>) -> Result<AppWindow
         ("editor", None) => Ok(AppWindowTarget::Builtin("editor")),
         ("preview", None) => Ok(AppWindowTarget::Builtin("preview")),
         ("library", None) => Ok(AppWindowTarget::Builtin("library")),
+        ("models", None) => Ok(AppWindowTarget::Builtin("models")),
         ("showpage", Some(id)) if valid_show_session_id(id.trim()) => Ok(AppWindowTarget::ShowPage(id.trim().into())),
         _ => Err("invalid_app_launch".into()),
     }
@@ -1325,6 +1326,7 @@ fn default_size(target: &AppWindowTarget) -> (f64, f64) {
         AppWindowTarget::Builtin("editor") => (1000., 640.),
         AppWindowTarget::Builtin("preview") => (900., 640.),
         AppWindowTarget::Builtin("library") => (940., 640.),
+        AppWindowTarget::Builtin("models") => (1040., 720.),
         AppWindowTarget::ShowPage(_) => (1040., 720.),
         _ => (920., 600.),
     }
@@ -1384,6 +1386,7 @@ mod tests {
             ),
             ("showpage", json!({})),
             ("library", json!({"initialTab":"showpages"})),
+            ("models", json!({})),
         ] {
             let input = request(app, params.clone());
             let target = input.target(true).unwrap();
@@ -1421,6 +1424,7 @@ mod tests {
             ("editor", json!({"column":SAFE_INTEGER+1})),
             ("editor", json!({"column":4,"endColumn":3})),
             ("library", json!({"initialTab":"other"})),
+            ("models", json!({"path":"/tmp"})),
         ] {
             assert!(request(app, params).target(true).is_err(), "{app}");
         }

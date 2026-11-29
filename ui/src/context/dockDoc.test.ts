@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 
 import {
+  BUILTIN_DOCK_IDS,
+  DEFAULT_DOCK_IDS,
   dockIdToSession,
   MAX_PINNED_PAGES,
   reconcileDock,
@@ -24,10 +26,24 @@ describe('showDockId / dockIdToSession', () => {
 });
 
 describe('seedDefaultDock', () => {
-  it('docks every built-in in canonical order, nothing installed', () => {
+  it('docks every default-docked built-in in canonical order, nothing installed', () => {
     const out = seedDefaultDock(BUILTINS);
     expect(out.order).toEqual(BUILTINS);
     expect(out.pins).toEqual([]);
+  });
+
+  it('keeps optional built-ins such as models out of the default Dock while keeping them dockable', () => {
+    expect(DEFAULT_DOCK_IDS).toEqual(['files', 'terminal', 'editor', 'library']);
+    expect(BUILTIN_DOCK_IDS).toEqual(['files', 'terminal', 'editor', 'library', 'models']);
+    expect(seedDefaultDock().order).toEqual(['files', 'terminal', 'editor', 'library']);
+
+    // Saved legacy doc does not auto-append models.
+    const existing = reconcileDock({ order: ['files', 'terminal', 'editor', 'library'], pins: [] });
+    expect(existing.order).toEqual(['files', 'terminal', 'editor', 'library']);
+
+    // Explicitly pinned models survives reconcile.
+    const pinned = reconcileDock({ order: ['files', 'models', 'library'], pins: [] });
+    expect(pinned.order).toEqual(['files', 'models', 'library']);
   });
 });
 

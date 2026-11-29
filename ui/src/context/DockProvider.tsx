@@ -3,12 +3,13 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useApi } from './ApiContext';
 import { DockContext, type DockValue } from './DockContext';
 import {
-  BUILTIN_DOCK_IDS,
+  dockIdToSession,
   reconcileDock,
   seedDefaultDock,
   showDockId,
   type DockDoc,
 } from './dockDoc';
+import { useVisibleBuiltinAppIds } from '@/apps/useVisibleBuiltinApps';
 import { useLatestRef } from '@/lib/useLatestRef';
 
 // Fetches the Dock document once, keeps it reconciled against the apps this client
@@ -47,9 +48,17 @@ export const DockProvider: React.FC<{ children: React.ReactNode; enabled?: boole
 
 const EnabledDockProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const api = useApi();
+  const visibleBuiltinIds = useVisibleBuiltinAppIds();
+  const visibleBuiltinIdsRef = useLatestRef(visibleBuiltinIds);
+  const visibleBuiltinSet = useMemo(() => new Set(visibleBuiltinIds), [visibleBuiltinIds]);
   const [doc, setDoc] = useState<DockDoc>(DEFAULT_DOC);
   // Latest committed doc for the async actions' rollback (avoids stale closures).
   const docRef = useLatestRef(doc);
+  const visibleOrder = useMemo(
+    () => doc.order.filter((id) => dockIdToSession(id) !== null || visibleBuiltinSet.has(id)),
+    [doc.order, visibleBuiltinSet],
+  );
+  const visibleOrderRef = useLatestRef(visibleOrder);
   // Dock writes are serialized. Each mutation shows its optimistic doc at once
   // (responsiveness), then queues the server request so requests run in action
   // order — never overlapping. A monotonic counter marks the latest mutation and
@@ -147,14 +156,14 @@ const EnabledDockProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const setOrder = useCallback(
     (order: string[]): Promise<void> => {
-      // Send the client's baseline id set (built-ins ∪ installed pins) so the
+      // Send the client's baseline id set (visible built-ins ∪ installed pins) so the
       // server can reject a STALE reorder: because omission now means "undock", a
       // tab that hasn't seen a pin another tab just installed would otherwise
       // silently undock it. On rejection runMutation re-syncs from the server.
-      const known = [...BUILTIN_DOCK_IDS, ...docRef.current.pins.map((p) => showDockId(p.session_id))];
+      const known = [...visibleBuiltinIdsRef.current, ...docRef.current.pins.map((p) => showDockId(p.session_id))];
       return runMutation({ order, pins: docRef.current.pins }, () => api.setDockOrder(order, known));
     },
-    [api, runMutation],
+    [api, docRef, runMutation, visibleBuiltinIdsRef],
   );
 
   // Dock / undock a KNOWN tile (built-in or installed page) by editing the order
@@ -163,28 +172,28 @@ const EnabledDockProvider: React.FC<{ children: React.ReactNode }> = ({ children
   // rollback path; idempotent so a redundant toggle makes no request.
   const dock = useCallback(
     (dockId: string): Promise<void> => {
-      const cur = docRef.current.order;
+      const cur = visibleOrderRef.current;
       if (cur.includes(dockId)) return Promise.resolve();
       return setOrder([...cur, dockId]);
     },
-    [setOrder],
+    [setOrder, visibleOrderRef],
   );
 
   const undock = useCallback(
     (dockId: string): Promise<void> => {
-      const cur = docRef.current.order;
+      const cur = visibleOrderRef.current;
       if (!cur.includes(dockId)) return Promise.resolve();
       return setOrder(cur.filter((id) => id !== dockId));
     },
-    [setOrder],
+    [setOrder, visibleOrderRef],
   );
 
   const pinnedSessions = useMemo(() => new Set(doc.pins.map((p) => p.session_id)), [doc.pins]);
-  const dockedSet = useMemo(() => new Set(doc.order), [doc.order]);
+  const dockedSet = useMemo(() => new Set(visibleOrder), [visibleOrder]);
 
   const value = useMemo<DockValue>(
     () => ({
-      order: doc.order,
+      order: visibleOrder,
       pins: doc.pins,
       isPinned: (sessionId: string) => pinnedSessions.has(sessionId),
       isDocked: (dockId: string) => dockedSet.has(dockId),
@@ -195,7 +204,7 @@ const EnabledDockProvider: React.FC<{ children: React.ReactNode }> = ({ children
       undock,
       setOrder,
     }),
-    [doc, pinnedSessions, dockedSet, pin, unpin, dock, undock, setOrder],
+    [visibleOrder, doc.pins, pinnedSessions, dockedSet, pin, unpin, dock, undock, setOrder],
   );
 
   return <DockContext.Provider value={value}>{children}</DockContext.Provider>;

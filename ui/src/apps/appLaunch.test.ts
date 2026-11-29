@@ -103,6 +103,7 @@ describe('appTabHref', () => {
     // ordinary Library command route. Unknown built-ins still cannot open tabs.
     expect(appTabHref({ appId: 'library' })).toBe('/apps/library?standalone=1');
     expect(appTabHref({ appId: 'preview' })).toBe('/apps/preview?standalone=1');
+    expect(appTabHref({ appId: 'models' })).toBe('/apps/models?standalone=1');
     expect(appTabHref({ appId: 'not-an-app' })).toBeNull();
   });
 
@@ -161,6 +162,7 @@ describe('isStandaloneAppRoutePath', () => {
     expect(isStandaloneAppRoutePath('/apps/editor')).toBe(true);
     // The Library opens a WINDOW (and redirects the tab), so it never goes chromeless.
     expect(isStandaloneAppRoutePath('/apps/library')).toBe(true);
+    expect(isStandaloneAppRoutePath('/apps/models')).toBe(true);
     expect(isStandaloneAppRoutePath('/apps/show/sess42')).toBe(true);
   });
 
@@ -189,6 +191,7 @@ describe('appTabHrefForDockId', () => {
     expect(appTabHrefForDockId('terminal')).toBe('/apps/terminal?standalone=1');
     expect(appTabHrefForDockId(showDockId('sess42'))).toBe('/show/sess42/');
     expect(appTabHrefForDockId('library')).toBe('/apps/library?standalone=1');
+    expect(appTabHrefForDockId('models')).toBe('/apps/models?standalone=1');
   });
 
   it('withdraws new-tab targets for every Dock app in the installed iOS PWA', () => {

@@ -385,15 +385,21 @@ const TakeoverPill: React.FC<{ count: number }> = ({ count }) => {
   return <span className="model-hub-takeover-pill"><span className="model-hub-runtime-dot" />{t('settings.models.takeover.pill', { count })}</span>;
 };
 
-export const SettingsModelsPage: React.FC = () => {
+export const SettingsModelsPage: React.FC<{
+  windowed?: boolean;
+  onBeforeNavigate?: () => void;
+}> = ({ windowed = false, onBeforeNavigate }) => {
   const { t } = useModelsTranslation();
   const { showToast } = useToast();
   const navigate = useNavigate();
   // An Agent named in the warning list is a destination, not a label: the page
   // that can fix it is Agents, and it has to open on the one that needs the fix.
   const openAgentDefinition = React.useCallback(
-    (name: string) => navigate(`/agents?tab=definitions&agent=${encodeURIComponent(name)}`),
-    [navigate],
+    (name: string) => {
+      onBeforeNavigate?.();
+      navigate(`/agents?tab=definitions&agent=${encodeURIComponent(name)}`);
+    },
+    [navigate, onBeforeNavigate],
   );
   /** The catalog's 「Add models」 action reads the candidates endpoint, which
    *  names Sources — so it is offered on the same capability that lets a role
@@ -1214,14 +1220,14 @@ export const SettingsModelsPage: React.FC = () => {
   const requestedSourceId = searchParams.get(MODEL_HUB_SOURCE_PARAM);
   const sourcesKnown = sourcesRead.kind === 'ready' || sourcesRead.kind === 'degraded';
   React.useEffect(() => {
-    if (requestedSourceId === null || !sourcesKnown) return;
+    if (windowed || requestedSourceId === null || !sourcesKnown) return;
     if (sources.some((source) => source.id === requestedSourceId)) {
       selectSource({ sourceId: requestedSourceId, returnFocus: () => null });
     }
     const next = new URLSearchParams(searchParams);
     next.delete(MODEL_HUB_SOURCE_PARAM);
     setSearchParams(next, { replace: true, state: location.state });
-  }, [location.state, requestedSourceId, searchParams, selectSource, setSearchParams, sources, sourcesKnown]);
+  }, [location.state, requestedSourceId, searchParams, selectSource, setSearchParams, sources, sourcesKnown, windowed]);
   /**
    * A committed delete leaves the detail dialog with no entity to render, so the
    * page closes it and returns the user to the list. It goes through
