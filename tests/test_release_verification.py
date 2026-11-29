@@ -474,6 +474,8 @@ def _evaluate_release_ai_if(
     updater_enabled: bool = False,
     certum_result: str = "success",
     updater_result: str = "skipped",
+    inner_signing: bool = False,
+    bundle_result: str = "skipped",
     backstop_result: str = "success",
     cancelled: bool = False,
 ) -> bool:
@@ -491,6 +493,8 @@ def _evaluate_release_ai_if(
         "needs.resolve-desktop-release.outputs.enabled": "desktop_enabled",
         "needs.resolve-desktop-release.outputs.updater_enabled": "updater_enabled",
         "needs.certum-windows-sign.result": "certum_result",
+        "needs.bundle-windows.result": "bundle_result",
+        "needs.resolve-desktop-release.outputs.inner_signing": "inner_signing",
         "needs.windows-updater-finalize.result": "updater_result",
         "github.event.inputs.tag": "input_tag",
         "inputs.tag": "input_tag",
@@ -509,6 +513,8 @@ def _evaluate_release_ai_if(
         "updater_enabled": "true" if updater_enabled else "false",
         "certum_result": certum_result,
         "updater_result": updater_result,
+        "inner_signing": "true" if inner_signing else "false",
+        "bundle_result": bundle_result,
         "input_tag": input_tag,
         "ref": ref,
         "cancelled": lambda: cancelled,
@@ -707,6 +713,45 @@ def test_certum_job_condition_covers_rc_and_stable_only(tag, event, ref, expecte
     ) is expected
 
 
+@pytest.mark.parametrize("inner", [True, False])
+@pytest.mark.parametrize("result", ["success", "skipped", "cancelled", "failure"])
+def test_certum_outer_requires_the_admitted_packaging_path(inner, result):
+    outer = _job("desktop-release.yml", "certum-windows-sign")
+    assert "bundle-windows" in outer["needs"]
+    assert _evaluate_release_ai_if(outer["if"], tag="v3.2.11" if inner else "v3.2.10",
+                                   inner_signing=inner, bundle_result=result) == (
+        result == ("success" if inner else "skipped"))
+
+
+def test_windows_bundle_can_consume_but_never_mint_a_signature():
+    jobs = yaml.safe_load((ROOT / ".github/workflows/desktop-release.yml").read_text())["jobs"]
+    inner, bundle = jobs["sign-inner"], jobs["bundle-windows"]
+    assert bundle["needs"] == ["resolve-desktop-release", "sign-inner"]
+    assert "environment" not in bundle and "secrets." not in str(bundle)
+    assert set(bundle["permissions"].values()) == {"read"}
+    bundle_commands = "\n".join(item.get("run", "") for item in bundle["steps"])
+    assert "tauri -- bundle" in bundle_commands and "--no-binary-patching" in bundle_commands
+    assert "tauri -- build" not in bundle_commands and "cargo build" not in bundle_commands
+    assert "windows_bundle_receipt.py" in bundle_commands
+    for signer in (inner, jobs["certum-windows-sign"]):
+        assert signer["environment"] == "windows-signing"
+        assert set(signer["permissions"].values()) == {"read"}
+        assert not any(item.get("continue-on-error") for item in signer["steps"])
+        commands = "\n".join(item.get("run", "") for item in signer["steps"]).lower()
+        assert not any(tool in commands for tool in ("npm ", "cargo ", "makensis ", "start-process "))
+    downloads = [item["with"]["name"] for item in inner["steps"]
+                 if item.get("uses", "").startswith("actions/download-artifact@")]
+    assert downloads == ["windows-inner-input-${{ github.run_attempt }}"]
+    sign = _step(inner, "Sign exactly the two compiled payloads")
+    for key in ("shell_sha256", "driver_sha256"):
+        assert sign["env"][key.upper()] == "${{ needs.desktop-packages.outputs." + key + " }}"
+        assert bundle["env"][key.upper()] == "${{ needs.sign-inner.outputs." + key + " }}"
+    record = _step(jobs["windows-updater-finalize"], "Record final installer and installed payload hashes")
+    assert "--driver installed-evidence/cua-driver.exe" in record["run"]
+    assert "--prepared-driver prepared/cua-driver.exe" in record["run"]
+    assert "--inner-receipt installed-evidence/receipt.json" in record["run"]
+
+
 def test_release_workflows_split_core_publication_from_desktop_stage():
     stage1 = yaml.safe_load((ROOT / ".github/workflows/release_ai.yml").read_text())["jobs"]
     stage2 = yaml.safe_load((ROOT / ".github/workflows/desktop-release.yml").read_text())["jobs"]
@@ -743,7 +788,7 @@ def test_release_workflows_split_core_publication_from_desktop_stage():
     assert dispatch["env"]["SOURCE_SHA"] == "${{ needs.resolve-tag.outputs.source_sha }}"
     assert set(stage2) == {
         "release-backstop", "resolve-desktop-release", "desktop-packages",
-        "certum-windows-sign", "windows-updater-finalize", "stage-desktop",
+        "sign-inner", "bundle-windows", "certum-windows-sign", "windows-updater-finalize", "stage-desktop",
     }
     assert stage2["stage-desktop"]["needs"] == [
         "release-backstop", "resolve-desktop-release", "desktop-packages",
@@ -1015,3 +1060,152 @@ def test_a_long_flagged_annotation_still_announces(tmp_path):
 def test_only_canonical_rc_tags_default_to_silent(tmp_path, tag, silent):
     text = _run_notes(tmp_path, annotation="Plain annotation", notes_text="# Release\n", tag=tag)
     assert ("<!-- avibe:update-notification=none -->" in text) is silent
+
+
+@pytest.fixture
+def windows_receipt_inputs(tmp_path):
+    import zipfile
+
+    target = "x86_64-pc-windows-msvc"
+    resources = tmp_path / "desktop/src-tauri"
+    runtime = resources / "resources/runtime"
+    runtime.mkdir(parents=True)
+    archive = runtime / "runtime.zip"
+    with zipfile.ZipFile(archive, "w") as z:
+        for prefix, names in [
+            ("tools/bin/", ["node"]), ("python/", ["python", "pythonw"]),
+            ("python/Lib/venv/scripts/nt/", ["python", "pythonw"]),
+            ("python/Lib/site-packages/pythonwin/", ["Pythonwin"]),
+            ("python/Lib/site-packages/win32/", ["pythonservice"]),
+            ("python/Lib/site-packages/pip/_vendor/distlib/", ["t32", "t64", "t64-arm", "w32", "w64", "w64-arm"]),
+        ]:
+            for name in names:
+                z.writestr(prefix + name + ".exe", ("MZ inert " + name).encode())
+        z.writestr("python/library.dll", b"MZ inert DLL")
+        for name in ("avibe", "npm", "node"):
+            z.writestr(f"licenses/{name}-LICENSE", b"notice")
+    shell, driver = b"MZ signed shell", b"MZ signed driver"
+    payload = {"avibe-desktop.exe": shell, "computer-use/cua-driver.exe": driver,
+               "runtime/runtime.zip": archive.read_bytes(), "runtime/.keep": b"keep",
+               "runtime/runtime-manifest.json": json.dumps({"archive": "runtime.zip",
+                   "archive_sha256": hashlib.sha256(archive.read_bytes()).hexdigest()}).encode(),
+               "computer-use/driver-provenance.json": b'{"origin":"prepared"}'}
+    for name in ("policy.yaml", "sources.json", "LICENSE.md", "tools-windows-v0.31.0.json"):
+        payload["computer-use/" + name] = ("tracked " + name).encode()
+    # Use the build's source slots; the fixture's installed paths are a separate namespace.
+    slots = {"avibe-desktop.exe": resources.parent / "target/release/avibe-desktop.exe",
+             "computer-use/cua-driver.exe": resources / f"binaries/cua-driver-{target}.exe",
+             "computer-use/driver-provenance.json": resources / f"binaries/cua-driver-{target}.exe.provenance.json"}
+    for name, data in payload.items():
+        path = slots.get(name, (resources / "resources" / name if name.startswith("runtime/")
+                                else resources.parent / "cua-driver" / Path(name).name))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+    args = dict(installer=tmp_path / "opaque setup.exe", source_sha="b" * 40, target=target,
+                shell_sha256=hashlib.sha256(shell).hexdigest(), driver_sha256=hashlib.sha256(driver).hexdigest(),
+                resources=resources, output_directory=tmp_path / "evidence")
+    return args, payload
+
+
+@pytest.mark.parametrize("damage", [None, "avibe-desktop.exe", "computer-use/cua-driver.exe", "runtime/runtime.zip",
+                                    "runtime/runtime-manifest.json", "computer-use/driver-provenance.json",
+                                    "computer-use/LICENSE.md", "signer-shell", "signer-driver"])
+def test_windows_receipt_binds_measured_bytes_to_staging_and_signer(windows_receipt_inputs, monkeypatch, damage):
+    from scripts import windows_bundle_receipt as receipt
+
+    args, payload = windows_receipt_inputs
+    if damage and damage.startswith("signer-"):
+        args[damage[7:] + "_sha256"] = "0" * 64
+    elif damage:
+        original = payload[damage]
+        payload[damage] = bytes([original[0] ^ 1]) + original[1:]
+
+    def unpack(_installer, dest, _staged):
+        for name, data in payload.items():
+            path = dest / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+
+    monkeypatch.setattr(receipt, "read_nsis", unpack)
+    if damage is None:
+        receipt.produce(**args)
+        output = args["output_directory"]
+        assert (output / "cua-driver.exe").read_bytes() == payload["computer-use/cua-driver.exe"]
+        assert json.loads((output / "receipt.json").read_bytes())["installed_sha256"] == {
+            "avibe-desktop.exe": args["shell_sha256"], "computer-use/cua-driver.exe": args["driver_sha256"],
+        }
+        return
+    with pytest.raises(ValueError, match="trusted signed outputs" if damage.startswith("signer-") else "installed hash mismatch"):
+        receipt.produce(**args)
+    assert not args["output_directory"].exists()
+
+
+@pytest.mark.parametrize("path", [r"other\cua-driver.exe", r"$PLUGINSDIR\cua-driver.exe", r"..\computer-use\cua-driver.exe",
+                                  r"computer-use\CUA-DRIVER.EXE", r"computer-use\cua-driver.exe", "unclassified.exe"])
+def test_windows_receipt_refuses_extra_or_alias_before_nsis_extraction(tmp_path, monkeypatch, path):
+    from scripts import windows_bundle_receipt as receipt
+
+    installer = tmp_path / "setup.exe"
+    installer.write_bytes(b"input")
+    records = [r"computer-use\cua-driver.exe", path]
+    listing = "\n\n".join(f"Path = {name}\nSize = 5" for name in records)
+
+    def list_only(cmd, **kwargs):
+        assert cmd[1] == "l" and "-tNsis" in cmd
+        return subprocess.CompletedProcess(cmd, 0, stdout=listing)
+
+    monkeypatch.setattr(receipt, "seven_zip", lambda: "7z")
+    monkeypatch.setattr(subprocess, "run", list_only)
+    with pytest.raises(ValueError, match="duplicate or unexpected NSIS path"):
+        receipt.read_nsis(installer, tmp_path / "extracted", {"computer-use/cua-driver.exe": installer})
+
+
+@pytest.mark.parametrize("added", ["tools/bin/new.exe", "python/Lib/surprise.dat", "python/PYTHON.EXE"])
+def test_windows_receipt_requires_review_of_new_nested_executable(windows_receipt_inputs, added):
+    import zipfile
+    from scripts import windows_bundle_receipt as receipt
+
+    args, _ = windows_receipt_inputs
+    archive = args["resources"] / "resources/runtime/runtime.zip"
+    with zipfile.ZipFile(archive, "a") as z:
+        z.writestr(added, b"MZ unclassified")
+    with pytest.raises(ValueError, match="unclassified|ambiguous"):
+        receipt.vendor_hashes(archive)
+
+
+def test_windows_receipt_cli_extracts_solid_nsis_without_running_setup(windows_receipt_inputs, tmp_path):
+    # The real reader's path semantics (SetOutPath, not basename) are not a property
+    # of a directory/ZIP fixture. Use the native compiler only, never execute a PE.
+    compiler = shutil.which("makensis")
+    if not compiler or not (shutil.which("7zz") or shutil.which("7z")):
+        pytest.skip("native makensis and 7-Zip required for the actual NSIS fixture")
+    args, payload = windows_receipt_inputs
+    script = ["Unicode true", "SetCompressor /SOLID lzma", 'Name "inert"', 'OutFile "opaque setup.exe"', "Section"]
+    for i, (name, data) in enumerate(payload.items()):
+        (tmp_path / f"member{i}").write_bytes(data)
+        folder, _, basename = name.rpartition("/")
+        location = "$INSTDIR" + ("\\" + folder if folder else "")
+        script.extend([f'SetOutPath "{location}"', f'File /oname={basename} "member{i}"'])
+    script.extend(['WriteUninstaller "$INSTDIR\\uninstall.exe"', "SectionEnd", 'Section "Uninstall"', "SectionEnd"])
+    (tmp_path / "fixture.nsi").write_text("\n".join(script), encoding="utf-8")
+    subprocess.run([compiler, "fixture.nsi"], cwd=tmp_path, capture_output=True, check=True, timeout=30)
+    cmd = [sys.executable, str(ROOT / "scripts/windows_bundle_receipt.py")]
+    for key, value in args.items():
+        cmd.extend(["--" + key.replace("_", "-"), str(value)])
+    ran = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    assert ran.returncode == 0, ran.stderr
+    output = args["output_directory"]
+    assert {p.name for p in output.iterdir()} == {"receipt.json", "cua-driver.exe"}
+    assert (output / "cua-driver.exe").read_bytes() == payload["computer-use/cua-driver.exe"]
+    assert json.loads((output / "receipt.json").read_bytes()) == {
+        "source_sha": args["source_sha"], "target": args["target"],
+        "installed_sha256": {"avibe-desktop.exe": args["shell_sha256"], "computer-use/cua-driver.exe": args["driver_sha256"]},
+    }
+    # A ZIP of all the right bytes named 'setup.exe' must not be accepted.
+    import zipfile
+    with zipfile.ZipFile(args["installer"], "w") as z:
+        for name, data in payload.items():
+            z.writestr(name, data)
+    cmd[-1] = str(tmp_path / "forged-evidence")
+    assert subprocess.run(cmd, capture_output=True, timeout=30).returncode != 0
+    assert not (tmp_path / "forged-evidence").exists()

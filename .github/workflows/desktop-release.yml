@@ -62,6 +62,7 @@ jobs:
       # The channel's signed set, decided by the release tooling alone: an RC
       # leaves out the Intel Mac, a stable release builds every target.
       targets: ${{ steps.resolve.outputs.targets }}
+      inner_signing: ${{ steps.resolve.outputs.inner_signing }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -104,6 +105,7 @@ jobs:
       version: ${{ needs.resolve-desktop-release.outputs.version }}
       release_tag: ${{ needs.resolve-desktop-release.outputs.tag }}
       targets: ${{ needs.resolve-desktop-release.outputs.targets }}
+      inner_signing: ${{ needs.resolve-desktop-release.outputs.inner_signing == 'true' }}
       updater_enabled: ${{ needs.resolve-desktop-release.outputs.updater_enabled == 'true' }}
     # A called job's Environment secrets resolve empty unless the caller inherits
     # (actions/runner#4453). The callee reads the updater pair and, on macOS, the
@@ -111,11 +113,171 @@ jobs:
     # notarized, and fails without the complete set.
     secrets: inherit
 
-  certum-windows-sign:
+  sign-inner:
     needs: [release-backstop, resolve-desktop-release, desktop-packages]
+    if: needs.resolve-desktop-release.outputs.inner_signing == 'true'
+    runs-on: windows-latest
+    environment: windows-signing
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      shell_sha256: ${{ steps.verified.outputs.shell_sha256 }}
+      driver_sha256: ${{ steps.verified.outputs.driver_sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ needs.resolve-desktop-release.outputs.source_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
+        with:
+          name: windows-inner-input-${{ github.run_attempt }}
+          path: inner-input/
+
+      - name: Download and verify pinned Certum signer
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          python scripts/certum_signing.py download --directory "$env:RUNNER_TEMP/certum-signer"
+
+      - name: Sign exactly the two compiled payloads
+        shell: pwsh
+        env:
+          CERTUM_EMAIL: ${{ secrets.CERTUM_USERNAME }}
+          CERTUM_OTP: ${{ secrets.CERTUM_TOTP_SEED }}
+          SOURCE_SHA: ${{ needs.resolve-desktop-release.outputs.source_sha }}
+          SHELL_SHA256: ${{ needs.desktop-packages.outputs.shell_sha256 }}
+          DRIVER_SHA256: ${{ needs.desktop-packages.outputs.driver_sha256 }}
+        run: |
+          python scripts/certum_signing.py sign-inner `
+            --directory inner-input --source-sha "$env:SOURCE_SHA" --target x86_64-pc-windows-msvc `
+            --shell-sha256 "$env:SHELL_SHA256" --driver-sha256 "$env:DRIVER_SHA256" `
+            --signer "$env:RUNNER_TEMP/certum-signer/ssign.exe" --output-directory signed-inner
+
+      - name: Verify both signatures before releasing either file
+        shell: pwsh
+        id: verified
+        run: |
+          foreach ($pair in @(@('shell', 'avibe-desktop.exe'), @('driver', 'cua-driver.exe'))) {
+            $file = "signed-inner/$($pair[1])"
+            ./scripts/verify-certum.ps1 -Path $file
+            $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash.ToLowerInvariant()
+            "$($pair[0])_sha256=$hash" >> $env:GITHUB_OUTPUT
+          }
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: windows-inner-signed-${{ github.run_attempt }}
+          path: signed-inner/
+          if-no-files-found: error
+          retention-days: 3
+
+  bundle-windows:
+    needs: [resolve-desktop-release, sign-inner]
+    runs-on: windows-latest
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      installer_sha256: ${{ steps.readback.outputs.installer_sha256 }}
+    env:
+      SHELL_SHA256: ${{ needs.sign-inner.outputs.shell_sha256 }}
+      DRIVER_SHA256: ${{ needs.sign-inner.outputs.driver_sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ needs.resolve-desktop-release.outputs.source_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
+        with:
+          node-version: '22.23.4'
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
+        with:
+          name: windows-bundle-input-${{ github.run_attempt }}
+          path: bundle-input/
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
+        with:
+          name: windows-inner-signed-${{ github.run_attempt }}
+          path: signed-inner/
+
+      - name: Restore the approved signed bytes to their exact slots
+        shell: pwsh
+        run: |
+          if ((Get-FileHash signed-inner/avibe-desktop.exe).Hash -ne $env:SHELL_SHA256 -or
+              (Get-FileHash signed-inner/cua-driver.exe).Hash -ne $env:DRIVER_SHA256) { throw 'Wrong inner signing receipt' }
+          New-Item -ItemType Directory -Force desktop/target/release, desktop/src-tauri/binaries | Out-Null
+          Copy-Item bundle-input/tauri.release.conf.json desktop/tauri.release.conf.json
+          foreach ($name in 'runtime.zip', 'runtime-manifest.json') {
+            Copy-Item -LiteralPath "bundle-input/src-tauri/resources/runtime/$name" -Destination desktop/src-tauri/resources/runtime/
+          }
+          Copy-Item bundle-input/src-tauri/binaries/cua-driver-x86_64-pc-windows-msvc.exe.provenance.json desktop/src-tauri/binaries/
+          Copy-Item signed-inner/avibe-desktop.exe desktop/target/release/avibe-desktop.exe
+          Copy-Item signed-inner/cua-driver.exe desktop/src-tauri/binaries/cua-driver-x86_64-pc-windows-msvc.exe
+
+      - name: Install the locked Tauri bundler
+        working-directory: desktop
+        run: npm ci --ignore-scripts
+
+      - name: Bundle without rebuilding or patching the signed shell
+        working-directory: desktop
+        run: npm run tauri -- bundle --bundles nsis --features bundled-runtime --config tauri.release.conf.json --no-sign --no-binary-patching
+
+      - name: Read back the signed resources from the actual NSIS installer
+        shell: pwsh
+        id: readback
+        env:
+          SOURCE_SHA: ${{ needs.resolve-desktop-release.outputs.source_sha }}
+        run: |
+          $files = @(Get-ChildItem -File desktop/target/release/bundle/nsis/*setup.exe)
+          if ($files.Count -ne 1 -or (Get-AuthenticodeSignature $files[0].FullName).Status -ne 'NotSigned') {
+            throw 'Expected one unsigned NSIS installer'
+          }
+          python scripts/windows_bundle_receipt.py --installer $files[0].FullName `
+            --source-sha "$env:SOURCE_SHA" --target x86_64-pc-windows-msvc `
+            --shell-sha256 "$env:SHELL_SHA256" --driver-sha256 "$env:DRIVER_SHA256" `
+            --resources desktop/src-tauri --output-directory installed-evidence
+          if ($LASTEXITCODE -ne 0) { throw 'NSIS payload verification failed' }
+          $hash = (Get-FileHash -Algorithm SHA256 $files[0].FullName).Hash.ToLowerInvariant()
+          "installer_sha256=$hash" >> $env:GITHUB_OUTPUT
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: windows-installed-evidence-${{ github.run_attempt }}
+          path: installed-evidence/
+          if-no-files-found: error
+          retention-days: 3
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: windows-outer-input-${{ github.run_attempt }}
+          path: desktop/target/release/bundle/nsis/*setup.exe
+          if-no-files-found: error
+          retention-days: 3
+
+  certum-windows-sign:
+    needs: [release-backstop, resolve-desktop-release, desktop-packages, bundle-windows]
     if: >-
       ${{ needs.release-backstop.result == 'success' && !cancelled() && needs.desktop-packages.result == 'success' &&
           needs.resolve-desktop-release.outputs.enabled == 'true' &&
+          ((needs.resolve-desktop-release.outputs.inner_signing == 'true' && needs.bundle-windows.result == 'success') ||
+           (needs.resolve-desktop-release.outputs.inner_signing != 'true' && needs.bundle-windows.result == 'skipped')) &&
           (startsWith(inputs.tag, 'gh-v') ||
            startsWith(inputs.tag, 'v')) }}
     runs-on: windows-latest
@@ -128,8 +290,16 @@ jobs:
         with:
           ref: ${{ needs.resolve-desktop-release.outputs.source_sha }}
           fetch-depth: 0
+          persist-credentials: false
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
+        if: needs.resolve-desktop-release.outputs.inner_signing == 'true'
+        with:
+          name: windows-outer-input-${{ github.run_attempt }}
+          path: windows-input/
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
+        if: needs.resolve-desktop-release.outputs.inner_signing != 'true'
         with:
           name: avibe-desktop-unsigned-${{ needs.resolve-desktop-release.outputs.version }}-x86_64-pc-windows-msvc
           path: windows-input/
@@ -146,10 +316,17 @@ jobs:
           python scripts/certum_signing.py download --directory "$env:RUNNER_TEMP/certum-signer"
 
       - name: Resolve unsigned installer path
+        env:
+          INNER_SIGNING: ${{ needs.resolve-desktop-release.outputs.inner_signing }}
+          EXPECTED_HASH: ${{ needs.bundle-windows.outputs.installer_sha256 }}
         shell: pwsh
         run: |
           $installers = @(Get-ChildItem windows-input/*setup.exe)
           if ($installers.Count -ne 1) { throw "Expected exactly one staged NSIS installer" }
+          if ($env:INNER_SIGNING -eq 'true' -and
+              (Get-FileHash -Algorithm SHA256 $installers[0].FullName).Hash -ne $env:EXPECTED_HASH) {
+            throw 'Installer is not the NSIS output verified by readback'
+          }
           "CERTUM_INSTALLER=$($installers[0].FullName)" >> $env:GITHUB_ENV
 
       - name: Sign installer with Certum SimplySign
@@ -162,45 +339,43 @@ jobs:
             --installer "$env:CERTUM_INSTALLER" `
             --signer "$env:RUNNER_TEMP/certum-signer/ssign.exe" `
             --output-directory "$env:RUNNER_TEMP/certum-signed"
+          if ($LASTEXITCODE -ne 0) { throw "Certum signing failed; do not retry automatically" }
           Copy-Item "$env:RUNNER_TEMP/certum-signed/$(Split-Path $env:CERTUM_INSTALLER -Leaf)" `
             $env:CERTUM_INSTALLER -Force
 
+      # Historical replay checks out a release that predates the factored
+      # verifier. Take only that verifier from the exact dispatch workflow SHA.
+      - name: Check out the verifier for a legacy replay
+        if: needs.resolve-desktop-release.outputs.inner_signing != 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: signing-policy
+          sparse-checkout: scripts/verify-certum.ps1
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
       - name: Verify publisher, code-signing EKU, timestamp, and tamper rejection
         shell: pwsh
+        env:
+          INNER_SIGNING: ${{ needs.resolve-desktop-release.outputs.inner_signing }}
         run: |
-          $signature = Get-AuthenticodeSignature $env:CERTUM_INSTALLER
-          if ($signature.Status -ne 'Valid') { throw "Certum Authenticode verification failed" }
-          $certificate = $signature.SignerCertificate
-          if ($certificate.Subject -notmatch 'CN=YUHAO CHEN') { throw "Unexpected Authenticode publisher" }
-          if ($certificate.Issuer -notmatch 'Certum') { throw "Unexpected Authenticode issuer" }
-          $ekuExtension = @($certificate.Extensions |
-            Where-Object { $_.Oid.Value -eq '2.5.29.37' } |
-            Select-Object -First 1)
-          $codeSigningEku = @()
-          if ($null -ne $ekuExtension) {
-            $codeSigningEku = @($ekuExtension.EnhancedKeyUsages |
-              Where-Object { $_.Value -eq '1.3.6.1.5.5.7.3.3' })
+          if ($env:INNER_SIGNING -eq 'true') {
+            ./scripts/verify-certum.ps1 -Path "$env:CERTUM_INSTALLER"
+          } else {
+            ./signing-policy/scripts/verify-certum.ps1 -Path "$env:CERTUM_INSTALLER"
           }
-          if ($codeSigningEku.Count -eq 0) {
-            throw "Signer certificate is missing the code-signing EKU"
-          }
-          if ($certificate.NotAfter.ToUniversalTime().Date -ne ([datetime]::Parse('2027-11-05')).Date) {
-            throw "Unexpected Certum certificate expiry"
-          }
-          if ($null -eq $signature.TimeStamperCertificate) { throw "Missing Authenticode timestamp" }
-          if ($signature.TimeStamperCertificate.Issuer -notmatch 'Certum') {
-            throw "Unexpected timestamp issuer"
-          }
-          $tampered = Join-Path $env:RUNNER_TEMP 'certum-tampered.exe'
-          Copy-Item $env:CERTUM_INSTALLER $tampered -Force
-          $bytes = [IO.File]::ReadAllBytes($tampered)
-          if ($bytes.Length -lt 4097) { throw "Installer is unexpectedly short" }
-          $bytes[4096] = $bytes[4096] -bxor 1
-          [IO.File]::WriteAllBytes($tampered, $bytes)
-          $negative = Get-AuthenticodeSignature $tampered
-          if ($negative.Status -eq 'Valid') { throw "Tampered installer still verified" }
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        if: needs.resolve-desktop-release.outputs.inner_signing == 'true'
+        with:
+          name: windows-outer-signed-${{ github.run_attempt }}
+          path: windows-input/*setup.exe
+          if-no-files-found: error
+          retention-days: 3
 
       - name: Record final signed desktop metadata
+        if: needs.resolve-desktop-release.outputs.inner_signing != 'true'
         shell: pwsh
         env:
           AVIBE_DESKTOP_VERSION: ${{ needs.resolve-desktop-release.outputs.version }}
@@ -221,7 +396,7 @@ jobs:
             --driver-provenance-path windows-input/computer-use/driver-provenance.json
 
       - name: Upload signed Windows artifact for updater finalization
-        if: needs.resolve-desktop-release.outputs.updater_enabled == 'true'
+        if: needs.resolve-desktop-release.outputs.inner_signing != 'true' && needs.resolve-desktop-release.outputs.updater_enabled == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: avibe-desktop-signed-${{ needs.resolve-desktop-release.outputs.version }}-x86_64-pc-windows-msvc
@@ -230,7 +405,7 @@ jobs:
           retention-days: 14
 
       - name: Upload final signed Windows artifact
-        if: needs.resolve-desktop-release.outputs.updater_enabled != 'true'
+        if: needs.resolve-desktop-release.outputs.inner_signing != 'true' && needs.resolve-desktop-release.outputs.updater_enabled != 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: avibe-desktop-${{ needs.resolve-desktop-release.outputs.version }}-x86_64-pc-windows-msvc
@@ -242,7 +417,7 @@ jobs:
     needs: [release-backstop, resolve-desktop-release, certum-windows-sign]
     if: >-
       ${{ needs.release-backstop.result == 'success' && !cancelled() && needs.certum-windows-sign.result == 'success' &&
-          needs.resolve-desktop-release.outputs.updater_enabled == 'true' }}
+          (needs.resolve-desktop-release.outputs.inner_signing == 'true' || needs.resolve-desktop-release.outputs.updater_enabled == 'true') }}
     runs-on: windows-latest
     environment: desktop-updater
     permissions:
@@ -255,6 +430,7 @@ jobs:
           fetch-depth: 0
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
+        if: needs.resolve-desktop-release.outputs.inner_signing != 'true'
         with:
           name: avibe-desktop-signed-${{ needs.resolve-desktop-release.outputs.version }}-x86_64-pc-windows-msvc
           path: desktop-package/
@@ -269,11 +445,55 @@ jobs:
         with:
           python-version: '3.12'
 
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
+        if: needs.resolve-desktop-release.outputs.inner_signing == 'true'
+        with:
+          name: windows-bundle-input-${{ github.run_attempt }}
+          path: bundle-input/
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
+        if: needs.resolve-desktop-release.outputs.inner_signing == 'true'
+        with:
+          name: windows-inner-input-${{ github.run_attempt }}
+          path: prepared/
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
+        if: needs.resolve-desktop-release.outputs.inner_signing == 'true'
+        with:
+          name: windows-installed-evidence-${{ github.run_attempt }}
+          path: installed-evidence/
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
+        if: needs.resolve-desktop-release.outputs.inner_signing == 'true'
+        with:
+          name: windows-outer-signed-${{ github.run_attempt }}
+          path: outer-signed/
+
+      - name: Record final installer and installed payload hashes
+        shell: pwsh
+        if: needs.resolve-desktop-release.outputs.inner_signing == 'true'
+        env:
+          RELEASE_VERSION: ${{ needs.resolve-desktop-release.outputs.version }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          SOURCE_SHA: ${{ needs.resolve-desktop-release.outputs.source_sha }}
+        run: |
+          $installers = @(Get-ChildItem -File outer-signed/*setup.exe)
+          if ($installers.Count -ne 1) { throw 'Expected one signed installer' }
+          python scripts/desktop_release.py record --version "$env:RELEASE_VERSION" `
+            --target x86_64-pc-windows-msvc --tag "$env:RELEASE_TAG" --source-sha "$env:SOURCE_SHA" `
+            --installer $installers[0].FullName --runtime bundle-input/src-tauri/resources/runtime `
+            --output desktop-package --signing certum-authenticode-inner `
+            --inner-receipt installed-evidence/receipt.json --driver installed-evidence/cua-driver.exe `
+            --prepared-driver prepared/cua-driver.exe `
+            --driver-provenance-path bundle-input/src-tauri/binaries/cua-driver-x86_64-pc-windows-msvc.exe.provenance.json
+
       - name: Install Tauri updater signer
+        if: needs.resolve-desktop-release.outputs.updater_enabled == 'true'
         working-directory: desktop
         run: npm ci
 
       - name: Sign final Windows updater artifact
+        if: needs.resolve-desktop-release.outputs.updater_enabled == 'true'
         env:
           RELEASE_TAG: ${{ inputs.tag }}
           SOURCE_SHA: ${{ needs.resolve-desktop-release.outputs.source_sha }}
@@ -303,7 +523,8 @@ jobs:
           needs.desktop-packages.result == 'success' &&
           needs.certum-windows-sign.result == 'success' &&
           (needs.windows-updater-finalize.result == 'success' ||
-           needs.windows-updater-finalize.result == 'skipped') }}
+           (needs.resolve-desktop-release.outputs.inner_signing != 'true' && needs.resolve-desktop-release.outputs.updater_enabled != 'true' &&
+            needs.windows-updater-finalize.result == 'skipped')) }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
