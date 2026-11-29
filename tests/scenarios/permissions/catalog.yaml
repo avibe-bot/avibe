@@ -291,6 +291,8 @@ scenarios:
     # Every case named for this row.
     test:
       - tests/scenarios/permissions/test_cli_invocation_authority.py::test_permissions_026_every_cli_command_declares_a_role_floor
+      - tests/scenarios/permissions/test_cli_invocation_authority.py::test_permissions_026_health_commands_refuse_represented_nonowners_before_health_work
+      - tests/scenarios/permissions/test_cli_invocation_authority.py::test_permissions_026_health_revoke_still_erases_offline
       - tests/scenarios/permissions/test_cli_invocation_authority.py::test_permissions_026_authority_comes_from_the_caller_env
       - tests/scenarios/permissions/test_cli_invocation_authority.py::test_permissions_026_a_declared_remote_caller_without_provenance_fails_closed
       - tests/scenarios/permissions/test_cli_invocation_authority.py::test_permissions_026_a_personal_pairing_admits_a_snapshot_without_organization_claims

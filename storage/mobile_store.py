@@ -14,6 +14,7 @@ import stat
 from typing import Iterator, Literal
 
 from config import paths
+from core.mobile_health_authority import require_health_command_authority
 from core.mobile_health_contract import (
     METRICS, TERMINAL, MobileError, metrics, object_fields, text, timezone_name,
     validate_result, validate_upload,
@@ -286,6 +287,7 @@ class MobileStore:
         callback_session=None, waiter_id=None, wait_seconds=0,
     ) -> tuple[dict | None, bool]:
         """Select work atomically; None means confirmed scope already has upload ACKs."""
+        require_health_command_authority()
         if operation == "health.refresh":
             metrics(list(names))
         if operation not in {"health.connect", "health.refresh"}:
@@ -691,6 +693,7 @@ class MobileStore:
             return {"state": payload["outcome"], "recorded": True}
 
     def show_request(self, request_id: str) -> dict:
+        require_health_command_authority()
         with self.transaction() as conn:
             self._expire(conn, _now())
             row = conn.execute("SELECT * FROM requests WHERE id=?", (request_id,)).fetchone()
@@ -737,6 +740,7 @@ class MobileStore:
         return updated
 
     def arm_wait(self, request_id: str, waiter_id: str, seconds: float) -> bool:
+        require_health_command_authority()
         with self.transaction() as conn:
             row = conn.execute("SELECT * FROM requests WHERE id=?", (request_id,)).fetchone()
             if row is None:
@@ -937,6 +941,7 @@ class MobileStore:
     def revoke(self, *, device_id: str | None = None, caller="local", session_id=None) -> dict:
         """Without device_id: disconnect and clear (every device, all history).
         With device_id: end that device's link; the owner's history stays."""
+        require_health_command_authority()
         now = _now()
         with self.transaction() as conn:
             ids = ([device_id] if device_id else [
@@ -993,6 +998,7 @@ class MobileStore:
                                      'LIMIT 1', (now, now)).fetchone())
 
     def status(self, *, proof=None) -> dict:
+        require_health_command_authority()
         self.cleanup()
         for _ in self._attempts(proof is not None, proof):
             with (self.transaction(read_only=True) if proof else self.transaction()) as conn:
@@ -1055,6 +1061,7 @@ class MobileStore:
 
     def calendar_today(self) -> date:
         """Relative CLI windows use the phone's local daily calendar."""
+        require_health_command_authority()
         with self.transaction() as conn:
             return self._calendar_today(conn)
 
@@ -1075,6 +1082,7 @@ class MobileStore:
     def read(self, names: list[str], start: str | None, end: str | None, *, caller: str, session_id=None,
              max_age: float | None = None, by: str | None = None, proof=None, window=None) -> dict:
         from core.mobile_health_contract import day
+        require_health_command_authority()
         metrics(names)
         # A cached read stages its calendar here; a live read keeps the shipped
         # short atomic path and long/grouped three-attempt retry unchanged.

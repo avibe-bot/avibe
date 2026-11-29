@@ -12,6 +12,9 @@ import sys
 from core.handlers.mobile_health import (
     current_identity, live_owner, owner_error_details, notify_phone, publish_request_card, wait_for_request,
 )
+from core.mobile_health_authority import (
+    HEALTH_AUTHORITY_REQUIRED, HEALTH_AUTHORITY_MESSAGE, HEALTH_AUTHORITY_NEXT, require_health_command_authority,
+)
 from core.mobile_health_contract import METRICS, MobileError, metrics
 from storage.lock import MigrationFileLock, remove_unheld_lock
 from storage.mobile_store import MobileStore
@@ -137,6 +140,8 @@ def _request(store, operation, identity, args, *, names=METRICS, caller="local")
 
 
 def _owner_diagnostic(error):
+    if error.code == HEALTH_AUTHORITY_REQUIRED:
+        return {"code": error.code, "error": HEALTH_AUTHORITY_MESSAGE, "next": HEALTH_AUTHORITY_NEXT}
     details = owner_error_details(error, language="en")
     if (error.code == "instance_eligibility_unavailable"
             and (error.details or {}).get("reason") == "legacy_owner_unproven"):
@@ -154,8 +159,7 @@ def _read_window(args, today):
 
 
 def execute(args) -> dict:
-    # A remotely initiated Agent still runs this local binary. All instance
-    # Agents may read; caller environment is audit identity, not an allowlist.
+    require_health_command_authority()  # Before cache, live eligibility, private storage or waiter side effects.
     caller = os.environ.get("AVIBE_AGENT_NAME") or os.environ.get("AVIBE_CALLER_BACKEND") or "local"
     session_id = os.environ.get("AVIBE_SESSION_ID")
     command = args.mobile_command

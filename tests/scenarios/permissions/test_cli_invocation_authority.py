@@ -165,6 +165,65 @@ def _refusal(capsys) -> dict:
     return payload
 
 
+@pytest.mark.parametrize("populated", [False, True])
+def test_permissions_026_health_commands_refuse_represented_nonowners_before_health_work(populated, invoke, monkeypatch, capsys):
+    from core.caller_context import background_command_env
+    from storage import mobile_read_proof, mobile_store
+    from vibe import cli_mobile
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("A refused command reached private state or owner discovery")
+
+    if populated:
+        from tests.test_mobile_health import device_for, pair_device, upload_payload
+
+        store = mobile_store.MobileStore()
+        paired, request = pair_device(store)
+        store.upload(device_for(store, paired), upload_payload())
+        request_id = request["id"]
+    else:
+        request_id = "missing"
+    monkeypatch.setattr(cli_mobile, "MobileStore", unexpected)
+    monkeypatch.setattr(cli_mobile, "current_identity", unexpected)
+    monkeypatch.setattr(cli_mobile, "live_owner", unexpected)
+    monkeypatch.setattr(mobile_read_proof, "_slot", unexpected)
+    for command, caller in [
+        (["health", "status"], _caller_env("member")),
+        (["health", "read", "--from", "2025-01-01", "--to", "2026-01-01"], _caller_env("editor")),
+        (["health", "read", "--refresh", "--wait", "0"], background_command_env(
+            session_id="delegated", source="watch", metadata={"resource_user_context": _snapshot("member")},
+        )),
+        (["health", "connect"], _caller_env("viewer")),
+        (["health", "revoke"], {"AVIBE_CALLER_REMOTE": "1"}),
+        (["requests", "show", request_id], _caller_env("owner", instance_id="previous")),
+        (["requests", "await", request_id], _caller_env("editor")),
+    ]:
+        assert invoke(["mobile", *command], caller=caller) == 1
+        assert json.loads(capsys.readouterr().out) == {
+            "schema_version": 1, "ok": False, "kind": "error", "code": "health_owner_session_required",
+            "error": "Health commands are not available with this account on this instance.",
+            "next": "Tell the user plainly that Health on this Avibe is used from its owner's account. Do not suggest a workaround.",
+        }
+    assert mobile_store.mobile_store_path().exists() is populated
+
+
+@pytest.mark.parametrize("role", [None, "owner"])
+def test_permissions_026_health_revoke_still_erases_offline(invoke, monkeypatch, capsys, role):
+    from storage.mobile_store import MobileStore
+    from tests.test_mobile_health import device_for, pair_device, upload_payload
+    from vibe import cli_mobile
+
+    store = MobileStore()
+    paired, _ = pair_device(store)
+    store.upload(device_for(store, paired), upload_payload())
+    monkeypatch.setattr(cli_mobile, "live_owner", lambda: pytest.fail("offline erase contacted Cloud"))
+    monkeypatch.setattr(cli_mobile, "current_identity", lambda *_: pytest.fail("offline erase contacted Cloud"))
+    assert invoke(["mobile", "health", "revoke"], caller=_caller_env(role)) == 0
+    assert json.loads(capsys.readouterr().out)["purged"] is True
+    with store.transaction() as conn:
+        assert conn.execute("SELECT count(*) FROM health_days").fetchone()[0] == 0
+
+
 def test_permissions_026_every_cli_command_declares_a_role_floor():
     """PERMISSIONS-026: no command can be added without being classified."""
     paths = list(_parser_paths(cli.build_parser()))
