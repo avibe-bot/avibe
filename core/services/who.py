@@ -111,9 +111,13 @@ def _matters(directory: Path) -> list[str]:
     return names
 
 
+class WhoNotFound(ValueError):
+    """No visible Bot or Session for this lookup."""
+
+
 def set_line(conn: Connection, session_id: str, line: str | None, now: datetime) -> None:
     if is_bot_session_id(session_id) and session_id in hidden_bot_session_ids(conn, owner=True):
-        raise ValueError(f"No Session {session_id}.")
+        raise WhoNotFound(f"No Session {session_id}.")
     if line is not None:
         if not line.strip():
             raise ValueError("Write the line, or pass --clear to remove it.")
@@ -125,7 +129,7 @@ def set_line(conn: Connection, session_id: str, line: str | None, now: datetime)
     if line is None:
         conn.exec_driver_sql("DELETE FROM session_who_lines WHERE session_id=?", (session_id,))
         if not conn.exec_driver_sql("SELECT 1 FROM agent_sessions WHERE id=?", (session_id,)).scalar():
-            raise ValueError(f"No Session {session_id}.")
+            raise WhoNotFound(f"No Session {session_id}.")
         return
     result = conn.exec_driver_sql(
         "INSERT INTO session_who_lines(session_id,line,set_at) SELECT id,?,? "
@@ -133,7 +137,7 @@ def set_line(conn: Connection, session_id: str, line: str | None, now: datetime)
         (line, _stamp(now), session_id),
     )
     if not result.rowcount:
-        raise ValueError(f"No Session {session_id}.")
+        raise WhoNotFound(f"No Session {session_id}.")
 
 
 _SESSION = """SELECT s.id, s.status, s.scope_id, substr(s.title,1,200) title, s.created_at,
@@ -226,7 +230,7 @@ class Roster:
             ]
             if arrivals:
                 run = min(arrivals, key=lambda r: (r["created_at"], r["id"]))
-                return run["source_actor"] if run["source_kind"] == "agent" else None, _snippet(run)
+                return run["source_actor"] if run["source_kind"] == "agent" else None, False, _snippet(run)
         choices = [first, self.message(sid, "user", author="user"), self.message(sid, "annotation", author="harness")]
         # One assignment per distinct inbound sender, not one row per historical
         # dispatch. Read only timestamps by Message PK, then fetch the winner's body.
@@ -243,7 +247,7 @@ class Roster:
         if assignment:
             choices.append(self.query(f"SELECT {_MSG_FIELDS} FROM messages WHERE id=?", assignment["id"]).first())
         goal = max((r for r in choices if r), key=lambda r: (r["at"], r["id"]), default=None)
-        return parent, _snippet(goal)
+        return parent, bool(first and first["type"] == "user"), _snippet(goal)
 
     def live_state(self, sid):
         """A Session-keyed liveness probe, independent of global roster samples."""
@@ -336,12 +340,18 @@ class Roster:
         )
         return [_single(name or did) for did, name in self.conn.execute(stmt)]
 
-    def children(self, sid):
+    def children(self, sid, *, target=None):
+        # If the normal sample overflowed, probe the caller specifically before
+        # returning on_caller=False. The display cap is not an absence proof.
+        target_params = (target,) if target is not None else ()
         ids = dict.fromkeys(
             r["recipient_session_id"]
             for r in self.query(
-                "SELECT recipient_session_id FROM session_delegations WHERE sender_session_id=? AND state='open' LIMIT ?",
+                "SELECT recipient_session_id FROM session_delegations WHERE sender_session_id=? AND state='open' "
+                + ("AND recipient_session_id=? " if target_params else "")
+                + "LIMIT ?",
                 sid,
+                *target_params,
                 COUNT_WINDOW + 1,
             )
         )
@@ -354,7 +364,8 @@ class Roster:
             for r in self.query(
                 "SELECT DISTINCT r.session_id FROM agent_runs r WHERE r.source_kind='agent' "
                 "AND r.source_actor=? AND r.status=? AND r.run_type='agent_run' AND r.session_id!=? "
-                "AND (r.callback_session_id=r.source_actor AND r.callback_status IS NULL OR ("
+                + ("AND r.session_id=? " if target_params else "")
+                + "AND (r.callback_session_id=r.source_actor AND r.callback_status IS NULL OR ("
                 "NOT EXISTS (SELECT 1 FROM message_deliveries d WHERE d.id=r.delivery_id AND d.state='accepted') "
                 "AND NOT EXISTS (SELECT 1 FROM session_delegations p WHERE p.sender_session_id=r.session_id "
                 "AND p.recipient_session_id=r.source_actor) AND NOT EXISTS (SELECT 1 FROM session_delegations p "
@@ -364,6 +375,7 @@ class Roster:
                 sid,
                 status,
                 sid,
+                *target_params,
                 COUNT_WINDOW + 1,
             ):
                 ids[r["session_id"]] = None
@@ -374,8 +386,8 @@ class Roster:
     def detail(self, sid):
         row = self.session(sid)
         if not row:
-            raise ValueError(f"No Session {sid}.")
-        parent, goal = self.inputs(sid)
+            raise WhoNotFound(f"No Session {sid}.")
+        parent, user_started, goal = self.inputs(sid)
         state, since = self.state(row)
         own = self.own(row)
         reply = self.message(sid, "result", author="agent")
@@ -399,7 +411,24 @@ class Roster:
         waits.extend("you" if c == self.caller else self.ref(c) for c in children[:3])
         if len(children) > 3 or more_children:
             waits.append(f"+{max(0, min(len(children), COUNT_WINDOW) - 3)}{'+' if more_children else ''}")
-        from_label = "the user" if not parent else "you" if parent == self.caller else self.ref(parent)
+        from_label = (
+            ("you" if parent == self.caller else self.ref(parent)) if parent else ("the user" if user_started else None)
+        )
+        fresh = bool(own and not own["possibly_stale"])
+        on_caller = self.caller in children
+        if not on_caller and more_children and self.caller:
+            matches, _ = self.children(sid, target=self.caller)
+            on_caller = bool(matches)
+        waits_detail = dict(
+            watches=[n for k, n in defs[:2] if k == "Watch"],
+            tasks=[n for k, n in defs[:2] if k == "Task"],
+            sessions=children[:3],
+            more_definitions=max(0, min(len(defs), COUNT_WINDOW) - 2),
+            more_sessions=max(0, min(len(children), COUNT_WINDOW) - 3),
+            on_caller=on_caller,
+            more_definitions_is_lower_bound=len(defs) > COUNT_WINDOW,
+            more_sessions_is_lower_bound=more_children,
+        )
         if self.hidden(parent):
             parent = from_label = None
         return dict(
@@ -408,10 +437,12 @@ class Roster:
             title=title,
             state=state,
             state_since=since,
-            age_seconds=_seconds(self.now, since),
+            state_age_seconds=_seconds(self.now, since),
             from_session_id=parent,
             **{"from": from_label},
-            doing=own["text"] if own and not own["possibly_stale"] else goal,
+            doing=own["text"] if fresh else goal,
+            doing_source="own_line" if fresh else "goal",
+            waits_detail=waits_detail,
             own_line=own,
             last=last or None,
             waits=waits,
@@ -429,8 +460,9 @@ class Roster:
             ref=self.ref(bot.session_id),
             name=bot_display_name(bot.agent, "en") or bot.handle,
             session_id=bot.session_id,
-            state="working" if state == "running" else state,
-            age_seconds=_seconds(self.now, since),
+            state=state,
+            state_since=since,
+            state_age_seconds=_seconds(self.now, since),
             matter_count=len(matters),
         )
         if detail:
@@ -449,7 +481,7 @@ class Roster:
         if handle is not None:
             bot = next((b for b in self.bots.values() if b.handle == handle), None)
             if not bot:
-                raise ValueError(f"No Bot @<bot:{handle}>. vibe bot list shows the Bots.")
+                raise WhoNotFound(f"No Bot @<bot:{handle}>. vibe bot list shows the Bots.")
             return {"bot": self.bot(bot, detail=True, all_rows=all_rows)}
         cap = ALL_LIMIT if all_rows else ROW_LIMIT
         hours = 24 if all_rows else 6
@@ -521,9 +553,16 @@ class Roster:
                 sid = r["id"]
                 activity[sid] = r["last_active_at"] or r["created_at"]
                 yours.add(sid)
-            parent, _ = self.inputs(self.caller)
-            if parent:
-                yours.add(parent)
+            # A caller can be awaited by multiple senders, not just its first
+            # dispatcher. Seek this recipient's peer records, not global opens.
+            yours.update(
+                r["sender_session_id"]
+                for r in self.query(
+                    "SELECT sender_session_id FROM session_delegations INDEXED BY ix_delegations_recipient_message "
+                    "WHERE recipient_session_id=? AND state='open'",
+                    self.caller,
+                )
+            )
             # A global live sample can be full of unrelated work. Recent peers
             # already qualify; older peers need a keyed check, never a history read.
             for sid in yours - live:
@@ -531,8 +570,7 @@ class Roster:
                 if at and at < cutoff and self.live_state(sid):
                     live.add(sid)
         excluded = set(self.bots) | {sid for sid in recent | live | yours if self.hidden(sid)}
-        if not all_rows:
-            excluded.add(self.caller)
+        excluded.add(self.caller)
         sections = {"yours": [], "live": [], "recent": []}
         seen = set(excluded)
         for group, ids in [("yours", yours), ("live", live), ("recent", recent if all_rows else [])]:

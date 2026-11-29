@@ -145,6 +145,42 @@ def test_roster_uses_first_sender_last_redirect_reply_and_armed_waits(db):
     assert "private" not in detail and "TOKEN" not in detail
 
 
+@pytest.mark.parametrize("source", ["scheduler", "watch", "callback"])
+def test_nonhuman_origin_does_not_become_a_user_after_redirect(db, source):
+    session(db, "worker")
+    run(db, "trigger", "worker", "agent_run", "queued")
+    db.exec_driver_sql("UPDATE agent_runs SET source_kind=? WHERE id=?", (source, "trigger"))
+    roster = Roster(db, None, NOW)
+    assert roster.detail("worker")["from"] is None
+    message(
+        db,
+        "worker",
+        "first",
+        "harness",
+        "Check",
+        AT,
+        {"scheduled_provenance": {"platform_specific": {"task_execution_id": "trigger"}}},
+    )
+    message(db, "worker", "redirect", "user", "New goal", "2026-11-29T11:58:00Z")
+    row = roster.detail("worker")
+    assert (row["from"], row["from_session_id"], row["doing_source"], row["doing"]) == (None, None, "goal", "New goal")
+    session(db, "human")
+    message(db, "human", "request", "user", "Start", AT)
+    assert roster.detail("human")["from"] == "the user"
+
+
+def test_inbound_membership_requires_an_open_pair_and_excludes_self(db):
+    for sid in ["me", "sender", "other", "closed"]:
+        session(db, sid)
+    for sid, state in [("sender", "open"), ("other", "open"), ("closed", "answered")]:
+        db.exec_driver_sql("INSERT INTO session_delegations VALUES(?,'me','m','r',?,NULL,?)", (sid, state, AT))
+    for expand in (True, False):
+        groups = Roster(db, "me", NOW).snapshot(all_rows=expand)["sessions"]
+        assert {r["session_id"] for r in groups["yours"]} == {"sender", "other"}
+        assert not any(r["session_id"] == "me" for rows in groups.values() for r in rows)
+        assert all(r["waits_detail"]["sessions"] == ["me"] and r["waits_detail"]["on_caller"] for r in groups["yours"])
+
+
 def test_fresh_own_line_counts_turns_and_only_time_actually_running(db):
     session(db, "worker")
     start = NOW - timedelta(hours=4)
@@ -390,6 +426,10 @@ def test_count_sentinel_is_not_an_exact_open_count(db, tmp_path):
     bot = SimpleNamespace(
         handle="bot", session_id="bot", directory=tmp_path, agent=SimpleNamespace(archived_at=None, metadata={})
     )
+    bounded = Roster(db, "child1001", NOW).detail("bot")["waits_detail"]
+    assert bounded["on_caller"] and bounded["more_sessions_is_lower_bound"]
+    assert bounded["more_definitions_is_lower_bound"]
+    assert (bounded["more_definitions"], bounded["more_sessions"]) == (998, 997)
     row = roster.bot(bot, detail=True, all_rows=False)
     assert row["open_count"] == 1000 and row["open_count_is_lower_bound"]
 

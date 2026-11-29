@@ -4283,11 +4283,12 @@ def _run_other_outputs(run: Mapping[str, object]) -> list[str]:
 
 
 def cmd_who(args) -> int:
-    from core.services.who import Roster, set_line
+    from core.services.who import Roster, WhoNotFound, set_line
     from vibe.who_output import render
 
+    setting = args.who_command == 'set'
+    help_command = 'vibe who set --help' if setting else 'vibe who --help'
     try:
-        setting = args.who_command == 'set'
         caller_context = caller_context_from_env()
         caller = _default_session_id_from_caller(caller_context)
         target = args.session_id
@@ -4318,7 +4319,9 @@ def cmd_who(args) -> int:
             print(render(payload))
         return 0
     except Exception as exc:
-        _print_task_error(exc, help_command='vibe who --help')
+        if isinstance(exc, WhoNotFound):
+            exc = TaskCliError(str(exc), code='not_found')
+        _print_task_error(exc, help_command=help_command)
         return 1
 
 
