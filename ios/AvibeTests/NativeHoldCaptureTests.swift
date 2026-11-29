@@ -1120,6 +1120,22 @@ final class NativeHoldCaptureTests: XCTestCase {
         XCTAssertEqual(input.restarts, 0)
     }
 
+    /// 11-29, TestFlight 61.1: AVFAudio raised an Objective-C exception in a
+    /// restart's `installTap` (a tap on a format the hardware input no longer
+    /// had), and the App ended. A tap AVFAudio refuses is now an error, which
+    /// ends the take (a restart that throws is not a restart, above). A
+    /// second tap on one bus is a refusal AVFAudio raises on every device.
+    func testATapAVFAudioRefusesIsAnErrorThatEndsTheTakeNotTheApp() throws {
+        let engine = AVAudioEngine()
+        let node = engine.mainMixerNode
+        let format = node.outputFormat(forBus: 0)
+        try AudioTapInstall.install(on: node, format: format) { _, _ in }
+        defer { node.removeTap(onBus: 0) }
+        XCTAssertThrowsError(try AudioTapInstall.install(on: node, format: format) { _, _ in }) { error in
+            XCTAssertNotNil(error as? AudioTapInstall.Refused, "\(error)")
+        }
+    }
+
     /// A take whose input started again goes on, and its timings name the
     /// change; one whose input did not ends as before, naming it too.
     func testAHoldsTakeGoesOnThroughARestartAndItsTimingsNameTheChange() throws {
