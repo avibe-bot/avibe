@@ -24,6 +24,9 @@
 		1000000000000000000000F1 /* DirectPathController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2000000000000000000000F1 /* DirectPathController.swift */; };
 		100000000000000000000163 /* DirectMeasure.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000163 /* DirectMeasure.swift */; };
 		1D0000000000000000000001 /* DeviceLink.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2D0000000000000000000001 /* DeviceLink.swift */; };
+		1D0000000000000000000011 /* DeviceLink.swift in Fixture Sources */ = {isa = PBXBuildFile; fileRef = 2D0000000000000000000001 /* DeviceLink.swift */; };
+		1D0000000000000000000012 /* PushKeychainStore.swift in Fixture Sources */ = {isa = PBXBuildFile; fileRef = 2000000000000000000000A4 /* PushKeychainStore.swift */; };
+		1D0000000000000000000013 /* PushCrypto.swift in Fixture Sources */ = {isa = PBXBuildFile; fileRef = 2000000000000000000000A3 /* PushCrypto.swift */; };
 		100000000000000000000165 /* DirectPathUse.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000165 /* DirectPathUse.swift */; };
 		100000000000000000000167 /* DirectProbation.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000167 /* DirectProbation.swift */; };
 		1000000000000000000000F2 /* DirectTransport.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2000000000000000000000F2 /* DirectTransport.swift */; };
@@ -1222,6 +1225,9 @@
 			files = (
 				910000000000000000000001 /* SheetFixtureApp.swift in Sources */,
 				91000000000000000000000D /* NativeBridge.swift in Fixture Sources */,
+				1D0000000000000000000011 /* DeviceLink.swift in Fixture Sources */,
+				1D0000000000000000000012 /* PushKeychainStore.swift in Fixture Sources */,
+				1D0000000000000000000013 /* PushCrypto.swift in Fixture Sources */,
 				910000000000000000000153 /* NativeHoldCapture.swift in Fixture Sources */,
 				910000000000000000000158 /* NativeHoldEngineRecovery.swift in Fixture Sources */,
 				910000000000000000000154 /* NavigationPolicy.swift in Fixture Sources */,
