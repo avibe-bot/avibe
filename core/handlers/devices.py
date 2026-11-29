@@ -1,0 +1,114 @@
+"""Instance-side device operations. Callers pass signed request facts, not body-supplied identity."""
+from __future__ import annotations
+
+from contextlib import contextmanager
+from datetime import datetime, timezone
+import json
+import time
+
+from config.v2_config import V2Config, config_file_lock
+from core import device_channel_contract as wire
+from core.handlers.mobile_health import live_owner
+from core.mobile_health_contract import MobileError, object_fields
+from storage import device_channel_registry as registry
+from storage.db import get_cached_sqlite_engine
+from storage.mobile_store import MobileStore, mobile_store_path
+from vibe.account_session_revoke import pairing_epoch
+from vibe.binding_admission import reset_intent_path
+from vibe.remote_access import device_binding
+
+
+def _scope(config):
+    # Only a missing marker is clean. An unreadable, dangling or malformed one
+    # is not permission to use a freshly observed owner.
+    try:
+        reset_intent_path().lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        raise MobileError('instance_not_eligible', 403)
+    cloud = config.remote_access.vibe_cloud
+    scope = cloud.instance_id, device_binding(config), pairing_epoch(config)
+    if not all(scope) or not cloud.runtime_credentials():
+        raise MobileError('instance_not_eligible', 403)
+    return scope
+
+
+@contextmanager
+def _live_transaction():
+    config = V2Config.load()
+    expected = _scope(config)
+    started = time.monotonic()
+    observed = live_owner(config)
+    if not observed.get('owner_subject') or observed['id'] != expected[0]:
+        raise MobileError('instance_not_eligible', 403)
+    owner = registry.Owner(expected[1], expected[0], observed['owner_subject'])
+    with config_file_lock(), get_cached_sqlite_engine().begin() as db:
+        db.exec_driver_sql('BEGIN IMMEDIATE')
+        if (expected != _scope(V2Config.load()) or registry.device_registry.binding_retired(db, owner.binding)
+                or not 0 <= time.monotonic() - started < 180):
+            raise MobileError('instance_eligibility_unavailable', 503)
+        yield db, owner, int(time.time())
+
+
+def issue_link(viewer, instance, data):
+    object_fields(data, {'challenge'}, {'mode'})
+    if ('mode' in data and data['mode'] != 'rotate') or not isinstance(data['challenge'], str) or not registry.TOKEN.fullmatch(data['challenge']):
+        raise MobileError('invalid_payload')
+    if not viewer or not viewer[2] or not viewer[3] or not instance:
+        raise MobileError('instance_not_eligible', 403)
+    binding, subject, _, sid = viewer
+    expected = registry.Owner(binding, instance, subject)
+    with get_cached_sqlite_engine().connect() as db:
+        registry.issuer(db, expected, sid, int(time.time()))
+    with _live_transaction() as (db, owner, now):
+        if expected != owner:
+            raise MobileError('instance_not_eligible', 403)
+        return registry.issue(db, owner, sid, now, challenge=data['challenge'], rotate='mode' in data)
+
+
+def redeem_link(data, prior):
+    object_fields(data, {'code', 'credential'})
+    registry.digest(data['credential'])
+    with get_cached_sqlite_engine().connect() as db:
+        registry.precheck_redeem(db, data['code'], data['credential'], int(time.time()))
+    with _live_transaction() as (db, owner, now):
+        return registry.redeem(db, owner, data['code'], data['credential'], prior, now, store_factory=_existing_store)
+
+
+def _existing_store():
+    if not mobile_store_path().is_file():
+        raise MobileError('registry_unavailable', 503)
+    return MobileStore(existing_only=True)
+
+
+def report_manifest(token, data):
+    with get_cached_sqlite_engine().connect() as db:
+        registry.known_device(db, token, int(time.time()))
+    manifest = wire.manifest(data)
+    with _live_transaction() as (db, owner, now):
+        row = registry.known_device(db, token, now)
+        registry.require_owner(row, owner)
+        result = {'device_channel': 1, 'device_id': row['device_id'], 'link_epoch': row['epoch'],
+                  'accepted_at': datetime.fromtimestamp(now, timezone.utc).isoformat()}
+        if row['grant_id']:
+            result.update(grant_id=row['grant_id'], history=_history(row))
+        db.execute(registry.links.update().where(registry.links.c.credential_hash == row['credential_hash']).values(
+            manifest=json.dumps(manifest, separators=(',', ':')), last_seen=now))
+        return result
+
+
+def _history(row):
+    # The Health history expansion owns its private schema and frontier. Never
+    # substitute a default frontier when its storage/implementation is absent.
+    try:
+        from storage import mobile_health_history
+    except ImportError:
+        raise MobileError('registry_unavailable', 503) from None
+    with _existing_store().transaction() as private:
+        current = private.execute('SELECT instance_id,owner_subject,revoked_at FROM devices WHERE id=?',
+                                  (row['health_device_id'],)).fetchone()
+        if not current or tuple(current) != (row['instance_id'], row['subject'], None):
+            raise MobileError('instance_not_eligible', 403)
+        cursor, seq = mobile_health_history.progress(private, row['health_device_id'])
+        return {'version': 1, 'accepted_seq': seq, **(cursor or {'from': None, 'complete': False})}

@@ -96,6 +96,7 @@ from vibe import declared_proxy, ui_network_access
 from vibe.network_position import BindingState, binding_state, position_snapshot
 from vibe.setup_network_stream import serve_setup_connection
 from vibe.http_request_diagnostics import RequestCounterMiddleware, RequestCounters
+from vibe.ui_device_channel_routes import CHANNEL_NATIVE_ROUTES, register_device_channel_routes
 from vibe.ui_mobile_routes import register_mobile_routes
 from vibe.ui_connection_routes import register_connection_routes
 from vibe.i18n import get_supported_languages, t
@@ -192,18 +193,34 @@ class _UIApp(CompatApp):
     """Backstop for middleware denials and framework errors that bypass after_request."""
 
     async def __call__(self, scope, receive, send):
-        if scope["type"] != "http" or not scope["path"].startswith("/api/"):
+        if scope["type"] != "http":
             return await super().__call__(scope, receive, send)
+
+        # ASGI middleware may shallow-copy scope. The handler and final response
+        # guard must refer to the same per-request marker across those copies.
+        document = scope['avibe.workbench_document'] = {}
 
         async def send_with_cache_policy(message):
             if message["type"] == "http.response.start":
-                MutableHeaders(scope=message).setdefault("Cache-Control", _API_CACHE_DEFAULT)
+                headers = MutableHeaders(scope=message)
+                if scope["path"].startswith("/api/"):
+                    headers.setdefault("Cache-Control", _API_CACHE_DEFAULT)
+                # Only our index handler can mark the request scope. Never trust
+                # a forwarded/header value from a proxy or a Show response.
+                mark = headers.getlist('x-avibe-workbench')
+                if mark:
+                    del headers['x-avibe-workbench']
+                if (message['status'] == 200 and document.get('stamp') and mark == [document['stamp']]
+                        and len(types := headers.getlist('content-type')) == 1
+                        and types[0].partition(';')[0].strip().lower() == 'text/html'):
+                    headers["X-Avibe-Workbench"] = "1"
             await send(message)
 
         await super().__call__(scope, receive, send_with_cache_policy)
 
 
 app = _UIApp(title="avibe UI", docs_url=None, redoc_url=None, openapi_url=None)
+register_device_channel_routes(app)
 register_mobile_routes(app)
 register_connection_routes(app)
 
@@ -2585,8 +2602,11 @@ def enforce_remote_access_cookie():
     docker_probe_request = _is_trusted_docker_loopback_probe()
     from vibe.ui_mobile_routes import canonical_device_route, is_device_route
 
-    if is_device_route(request.method, request.path):
-        if not canonical_device_route(request._request):
+    channel_route = (request.method, request.path) in CHANNEL_NATIVE_ROUTES
+    if channel_route or is_device_route(request.method, request.path):
+        canonical = (request._request.scope.get('raw_path') == request.path.encode('ascii')
+                     and not request._request.scope.get('query_string')) if channel_route else canonical_device_route(request._request)
+        if not canonical:
             return jsonify({"ok": False, "code": "device_unauthorized"}), 401
         # Keep the existing origin-host fence, then delegate authentication to
         # the device handler. This route never receives browser Owner authority.
@@ -10394,7 +10414,9 @@ def device_sign_out(device_id=None):
     try:
         context = _request_authorization_context()
         delegate = bool(binding and owner and (not caller or context.instance_access_source == 'owner'))
+        retired_channel_devices = set()
         ids, count, results, deferred = device_registry.sign_out(binding, subject, owner=owner, caller=caller, device_id=device_id,
+                                      retired_channel_devices=retired_channel_devices,
                                       now=int(time.time()), lifetime=remote_access.SESSION_ABSOLUTE_TTL_SECONDS,
                                       delegate=delegate, host_epoch=host_epoch, receipt_scope=issuer_scope,
                                       # Only the real owner's action (or this computer): never a
@@ -10402,7 +10424,7 @@ def device_sign_out(device_id=None):
                                       by_owner=delegate)
     except PermissionError:
         return jsonify({'error': 'session_revoked'}), 403
-    if device_id is not None and not (ids or results):
+    if device_id is not None and not (ids or results or device_id in retired_channel_devices):
         return jsonify({'error': 'device_not_found'}), 404
     for sid in ids:
         remote_access.publish_browser_session_revoked(sid)
@@ -21880,6 +21902,16 @@ def _ui_static_file_response(resolved_path: Path, *, content_type: str, cache_co
     return Response(content=compressed, headers=headers)
 
 
+def _mark_workbench_document(response: Response) -> Response:
+    # Stamp the actual index response, not merely its request. If middleware
+    # substitutes another document before send, it cannot inherit admission.
+    if request.method == 'GET':
+        stamp = secrets.token_hex(16)
+        request._request.scope['avibe.workbench_document']['stamp'] = stamp
+        response.headers['X-Avibe-Workbench'] = stamp
+    return response
+
+
 @app.route("/", defaults={"path": ""}, methods=["GET", "HEAD"])
 @app.route("/<path:path>", methods=["GET", "HEAD"])
 def serve_static(path):
@@ -21917,11 +21949,14 @@ def serve_static(path):
             ui_asset_archive.record_served_build(ui_dist)
         else:
             cache_control = "public, max-age=3600"
-        return _ui_static_file_response(
+        response = _ui_static_file_response(
             resolved_path,
             content_type=mime_type or "application/octet-stream",
             cache_control=cache_control,
         )
+        if path in {'', 'index.html'} and resolved_path == ui_dist.resolve() / 'index.html':
+            return _mark_workbench_document(response)
+        return response
 
     # SPA fallback: serve index.html for routes without file extension
     if "." not in path:
@@ -21936,11 +21971,11 @@ def serve_static(path):
                     (request.args.get("msg") or "")[:80],
                 )
             ui_asset_archive.record_served_build(ui_dist)
-            return _ui_static_file_response(
-                index_path,
-                content_type="text/html",
-                cache_control="no-store, private",
-            )
+            response = _ui_static_file_response(index_path, content_type='text/html', cache_control='no-store, private')
+            if (not _is_show_page_response_path('/' + path) and path != 'assets' and not path.startswith('assets/')
+                    and index_path.resolve() == ui_dist.resolve() / 'index.html'):
+                return _mark_workbench_document(response)
+            return response
 
     return jsonify({"error": "not_found"}), 404
 
