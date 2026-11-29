@@ -33,20 +33,25 @@ const screen = (name: string, title: string, spec: SetupSpec = {}, extra: Partia
   ...extra,
 });
 
-/** All three CLI assistants ticked by hand. */
-const ticked = { claude: { enabled: true }, codex: { enabled: true }, opencode: { enabled: true } } as const;
+/** All three primary CLI assistants plus OpenCode ticked by hand. */
+const ticked = { claude: { enabled: true }, codex: { enabled: true }, antigravity: { enabled: true }, opencode: { enabled: true } } as const;
 
-/** Claude Code has an update, Codex is switched off, OpenCode is not installed yet. */
+/** Claude Code has an update, Codex is off, Antigravity is on (direct), OpenCode is not installed yet. */
 const mixed: SetupSpec = {
-  assistants: { claude: { enabled: true, update: true }, codex: { enabled: false }, opencode: { enabled: true, cli: 'missing' } },
+  assistants: {
+    claude: { enabled: true, update: true },
+    codex: { enabled: false },
+    antigravity: { enabled: true, mode: 'direct', auth: 'none' },
+    opencode: { enabled: true, cli: 'missing' },
+  },
 };
 
 const designFrames = frames([
-  screen('default', '设置向导 · AI 助手 · 新安装：Vibey 就绪，其他助手未勾选'),
-  screen('more-shown', '设置向导 · AI 助手 · 展开更多助手', {}, { click: toMoreAssistants }),
+  screen('default', '设置向导 · AI 助手 · 新安装：Vibey 在顶部，三个主助手按顺序排列，OpenCode 折叠在更多助手下'),
+  screen('more-shown', '设置向导 · AI 助手 · 展开更多助手（显示 OpenCode）', {}, { click: toMoreAssistants }),
   screen('more-shown-phone', '设置向导 · AI 助手 · 展开更多助手（手机）', {}, { click: toMoreAssistants, width: 390, height: 844 }),
-  screen('folded-enabled', '设置向导 · AI 助手 · 折叠时标出已启用的助手', { assistants: { claude: { enabled: true } } }),
-  screen('ticked', '设置向导 · AI 助手 · 三个助手都已勾选，全部就绪', { assistants: ticked }, { click: toMoreAssistants }),
+  screen('folded-enabled', '设置向导 · AI 助手 · 折叠时标出已启用的 OpenCode', { assistants: { opencode: { enabled: true } } }),
+  screen('ticked', '设置向导 · AI 助手 · 助手已勾选，全部就绪', { assistants: ticked }, { click: toMoreAssistants }),
   screen('vibey-no-model', '设置向导 · AI 助手 · Vibey 还没有模型，卡内选择', {
     assistants: { ...ticked, vibey: { model: null } },
     api: candidatesApi,
@@ -60,14 +65,15 @@ const designFrames = frames([
     api: candidatesApi,
   }),
   screen('model-picker', '设置向导 · AI 助手 · 点 Claude Code 的默认模型：选择模型', { assistants: ticked, api: candidatesApi }, {
-    click: [...toMoreAssistants, '.onboarding-assistant[data-backend="claude"] .onboarding-model-choice'],
+    click: [...toAssistants, '.onboarding-assistant[data-backend="claude"] .onboarding-model-choice'],
     hover: undefined,
   }),
-  screen('mixed', '设置向导 · AI 助手 · 可升级、已停用、未安装', mixed, { click: toMoreAssistants }),
+  screen('mixed', '设置向导 · AI 助手 · 可升级、已停用、直连与未安装', mixed, { click: toMoreAssistants }),
+  screen('mixed-phone', '设置向导 · AI 助手 · 混合状态（手机）', mixed, { click: toMoreAssistants, width: 390, height: 844 }),
   screen('update-details', '设置向导 · AI 助手 · Claude Code 的版本详情', mixed, {
-    click: [...toMoreAssistants, '.onboarding-assistant[data-backend="claude"] >> role=button[name="{t:backendLifecycle.statusUpdateAvailable}"]'],
+    click: [...toAssistants, '.onboarding-assistant[data-backend="claude"] >> role=button[name="{t:backendLifecycle.statusUpdateAvailable}"]'],
   }),
-  screen('card-hover', '设置向导 · AI 助手 · 鼠标移上 Codex 卡片', {}, { click: toMoreAssistants, hover: '.onboarding-assistant[data-backend="codex"]' }),
+  screen('card-hover', '设置向导 · AI 助手 · 鼠标移上 Codex 行', {}, { click: toAssistants, hover: '.onboarding-assistant[data-backend="codex"]' }),
   screen('opencode-permission', '设置向导 · AI 助手 · OpenCode 请求允许工具调用', { permissionRequired: true }, { click: toMoreAssistants }),
   screen('permission-refused', '设置向导 · AI 助手 · 未能允许工具调用', {
     permissionRequired: true,
@@ -79,6 +85,7 @@ const designFrames = frames([
     assistants: {
       claude: { enabled: true, mode: 'direct', auth: 'subscription' },
       codex: { enabled: true, mode: 'direct', auth: 'api_key' },
+      antigravity: { enabled: true, mode: 'direct', auth: 'none' },
       opencode: { enabled: true, mode: 'direct', auth: 'none' },
     },
   }, { click: toMoreAssistants }),

@@ -14401,6 +14401,42 @@ def sessions_messages_list(session_id: str):
     return jsonify(result)
 
 
+@app.route("/api/sessions/<session_id>/messages/find", methods=["GET"])
+def sessions_messages_find(session_id: str):
+    """Case-insensitive substring find within one session's rendered transcript.
+
+    Uses the same session authorization check as ``sessions_messages_list`` and
+    returns chronological ``{matches: [{message_id, count}], total}`` with
+    provisional per-message occurrence counts (reconciled by the client once a
+    message is loaded) so the UI can navigate unloaded history via ``?around_id=``.
+    """
+    from core.services import sessions as workbench_sessions_service
+    from storage import messages_service
+
+    query = request.args.get("q") or ""
+    include_harness = request.args.get("include_harness") not in {"0", "false", "no"}
+
+    engine = _projects_engine()
+    authorization_context = getattr(g, "authorization_context", None)
+    with engine.connect() as conn:
+        try:
+            workbench_sessions_service.get_session(
+                conn,
+                session_id,
+                authorization_context=authorization_context,
+            )
+        except LookupError as err:
+            return jsonify({"error": str(err)}), 404
+        result = messages_service.find_in_session(
+            conn,
+            session_id=session_id,
+            query=query,
+            include_harness=include_harness,
+            authorization_context=authorization_context,
+        )
+    return jsonify(result)
+
+
 @app.route("/api/sessions/<session_id>/activity", methods=["GET"])
 def sessions_activity(session_id: str):
     """Turn-grouped agent activity for the Chat Activity panel.

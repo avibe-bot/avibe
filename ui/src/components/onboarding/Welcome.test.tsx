@@ -10,7 +10,7 @@ import { useRef, useState, type ComponentProps } from 'react';
 import { useTranslation } from 'react-i18next';
 import { SETUP_SCREENS, type SetupAction, type SetupScreenHandle } from './setupFlow';
 import { SETUP_REGISTERED_SCREENS } from './setupScreenRegistry';
-import { ASSISTANT_ORDER, SETUP_LINEUP } from './collaborationTimeline';
+import { ASSISTANT_ORDER, STORY_LINEUP } from './collaborationTimeline';
 import { RouteSurfaceActiveContext } from '@/lib/routeSurfaceActivity';
 import { CollaborationStory } from './CollaborationStory';
 import { AccessTiles } from './AccessTiles';
@@ -79,7 +79,7 @@ describe('Welcome', () => {
     render(wrap(<Intro data={{ agents: { claude: { cli_path: '/custom/claude' } } }} onNext={next} />));
     fireEvent.click(screen.getByRole('button', { name: 'Get started' }));
     await waitFor(() => expect(next).toHaveBeenCalledOnce());
-    expect(mocks.api.detectCli.mock.calls.map(([binary]) => binary)).toEqual(['/custom/claude', 'codex', 'opencode', 'agy']);
+    expect(mocks.api.detectCli.mock.calls.map(([binary]) => binary)).toEqual(['/custom/claude', 'codex', 'agy', 'opencode']);
     expect(next.mock.calls[0][0]).toMatchObject({ __onboardingDetected: true, agents: { claude: { status: 'ok' }, codex: { status: 'missing' }, opencode: { status: 'ok' }, antigravity: { status: 'ok' } } });
   });
   it('retains a failed detection on Welcome and permits retry', async () => {
@@ -238,7 +238,7 @@ describe('collaboration lifecycle and access interaction', () => {
   it('shows completed work and stops all timers for reduced motion', () => {
     vi.useFakeTimers(); mocks.reduced = true;
     const { container } = render(wrap(<Intro onNext={vi.fn()} />));
-    expect(container.querySelectorAll('[data-state="complete"]')).toHaveLength(SETUP_LINEUP.length);
+    expect(container.querySelectorAll('[data-state="complete"]')).toHaveLength(STORY_LINEUP.length);
     expect(screen.queryByTestId('handoff-pulse')).toBeNull();
     // Get started is the only button on the screen.
     expect(screen.getAllByRole('button').map((node) => node.textContent?.trim())).toEqual(['Get started']);

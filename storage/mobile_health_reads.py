@@ -67,7 +67,8 @@ def _bucket(name, dates, items):
 _WINNERS = """
     WITH ranked AS (
         SELECT h.rowid AS rid, ROW_NUMBER() OVER (
-            PARTITION BY h.day ORDER BY h.device_id=? DESC,h.received_at DESC,h.device_id
+            PARTITION BY h.day ORDER BY (json_extract(h.item,'$.availability')!='empty') DESC,
+                                        (h.device_id=?) DESC,h.received_at DESC,h.device_id
         ) AS rank FROM devices d JOIN health_days h ON h.device_id=d.id
         WHERE d.instance_id=? AND d.owner_subject IS ? AND (d.owner_subject IS NOT NULL OR d.owner=?)
         AND h.metric=? AND h.day BETWEEN ? AND ?

@@ -1105,6 +1105,11 @@ export type ApiContextType = {
    *  (bound tasks/watches + active runs) — drives the irreversible-confirm dialog. */
   getArchivePreview: (sessionId: string) => Promise<{ tasks: number; watches: number; runs: number; queued: number }>;
   listSessionMessages: (sessionId: string, params?: { afterId?: string; beforeId?: string; aroundId?: string; aroundNativeId?: string; aroundNativePlatform?: string; aroundTurnId?: string; aroundRunId?: string; limit?: number; tail?: boolean; cache?: boolean }) => Promise<{ messages: WorkbenchMessage[]; next_after_id: string | null; next_before_id?: string | null; anchor_id?: string | null }>;
+  findSessionMessages: (
+    sessionId: string,
+    q: string,
+    opts?: { includeHarness?: boolean; signal?: AbortSignal },
+  ) => Promise<{ matches: Array<{ message_id: string; count: number }>; total: number }>;
   // Chat Activity panel (GET /api/sessions/<id>/activity): summary of turn groups
   // for chips, and one group's rows for lazy expand. Only used when the
   // ``ui.show_agent_activity`` toggle is on (see lib/agentActivity).
@@ -5211,6 +5216,15 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (opts?.limit) search.set('limit', String(opts.limit));
       if (opts?.includeArchived) search.set('include_archived', '1');
       return getJson(`/api/search/messages?${search.toString()}`);
+    },
+    findSessionMessages: (sessionId, q, opts) => {
+      const search = new URLSearchParams();
+      search.set('q', q);
+      if (opts?.includeHarness === false) search.set('include_harness', '0');
+      return getJson(
+        `/api/sessions/${encodeURIComponent(sessionId)}/messages/find?${search.toString()}`,
+        { handleError: false, signal: opts?.signal },
+      );
     },
     sendSessionMessage: (sessionId, payload) =>
       postJson(`/api/sessions/${encodeURIComponent(sessionId)}/messages`, payload),

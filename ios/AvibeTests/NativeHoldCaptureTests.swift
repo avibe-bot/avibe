@@ -1120,6 +1120,41 @@ final class NativeHoldCaptureTests: XCTestCase {
         XCTAssertEqual(input.restarts, 0)
     }
 
+    /// 11-29, TestFlight 61.1: AVFAudio raised an Objective-C exception in a
+    /// restart's `installTap` (a tap on a format the hardware input no longer
+    /// had), and the App ended. A tap AVFAudio refuses is now an error, which
+    /// ends the take (a restart that throws is not a restart, above). A
+    /// second tap on one bus is a refusal AVFAudio raises on every device.
+    func testATapAVFAudioRefusesIsAnErrorThatEndsTheTakeNotTheApp() throws {
+        let engine = AVAudioEngine()
+        let node = engine.mainMixerNode
+        let format = node.outputFormat(forBus: 0)
+        try AudioTapInstall.install(on: node, format: format) { _, _ in }
+        defer { node.removeTap(onBus: 0) }
+        XCTAssertThrowsError(try AudioTapInstall.install(on: node, format: format) { _, _ in }) { error in
+            XCTAssertNotNil(error as? AudioTapInstall.Refused, "\(error)")
+        }
+    }
+
+    /// A refit after a configuration change taps the output side's layout at
+    /// the hardware's present rate. With voice processing on (the Action
+    /// Button recorder) the hardware side is the raw microphones, several
+    /// channels; the tap sits on the processed mono.
+    func testARefitTapsTheOutputsLayoutAtTheHardwaresRate() throws {
+        func format(_ rate: Double, _ channels: AVAudioChannelCount) throws -> AVAudioFormat {
+            try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: rate, channels: channels))
+        }
+        // Voice processing: raw 2-channel hardware at 48 kHz, processed mono
+        // still at the old 24 kHz.
+        let refit = try XCTUnwrap(AudioTapInstall.tapFormat(hardware: format(48_000, 2), output: format(24_000, 1)))
+        XCTAssertEqual(refit.sampleRate, 48_000)
+        XCTAssertEqual(refit.channelCount, 1)
+        // Rates that already agree: the output side as it is.
+        let output = try format(48_000, 1)
+        let hardware = try format(48_000, 2)
+        XCTAssertTrue(AudioTapInstall.tapFormat(hardware: hardware, output: output) === output)
+    }
+
     /// A take whose input started again goes on, and its timings name the
     /// change; one whose input did not ends as before, naming it too.
     func testAHoldsTakeGoesOnThroughARestartAndItsTimingsNameTheChange() throws {

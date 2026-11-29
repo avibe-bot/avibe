@@ -580,9 +580,13 @@ class MobileStore:
             if payload["device_seq"] <= current["device_seq"]:
                 raise MobileError("stale_seq", 409)
             for item in payload["items"]:
+                # An entirely empty day never replaces a stored day with data: a withdrawn
+                # iOS read permission reads as empty and must not blank history.
                 conn.execute(
                     "INSERT INTO health_days VALUES(?,?,?,?,?) ON CONFLICT(device_id,metric,day) "
-                    "DO UPDATE SET item=excluded.item,received_at=excluded.received_at",
+                    "DO UPDATE SET item=excluded.item,received_at=excluded.received_at "
+                    "WHERE json_extract(excluded.item,'$.availability')!='empty' "
+                    "OR json_extract(health_days.item,'$.availability')='empty'",
                     (device["id"], item["metric"], item["day"], _json(item), now),
                 )
             for name in payload["window"]["metrics"]:

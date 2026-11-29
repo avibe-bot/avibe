@@ -9,14 +9,14 @@ import type { FC } from 'react';
 import { useTranslation } from 'react-i18next';
 import { getBackendUiMeta } from '@/lib/agentBackends';
 
-import { SETUP_LINEUP } from '../collaborationTimeline';
+import { HUB_SETUP_LINEUP } from '../collaborationTimeline';
 import { BackendIcon } from '../../visual';
 
 export const DestinationRow: FC = () => {
   const { t } = useTranslation();
   return (
     <div className="setup-destinations">
-      {SETUP_LINEUP.map((backend) => (
+      {HUB_SETUP_LINEUP.map((backend) => (
         <div key={backend} className="setup-destination" data-backend={backend}>
           <span className="setup-destination-logo">
             <BackendIcon backend={backend} size={28} variant="brand" aria-hidden="true" />

@@ -196,6 +196,7 @@
 .connection-waiting svg, .connection-confirmed { color: var(--mint-ink); }
 .connection-error, .connection-field .connection-error { color: var(--destructive-ink); font-size: 12px; overflow-wrap: anywhere; }
 .connection-notice { font-size: 12px; color: var(--gold-ink); }
+.connection-footnote { display: flex; flex-direction: column; gap: 4px; font-size: 11.5px; line-height: 1.55; color: var(--muted); }
 /* The list does not scroll on its own: the dialog's middle already does, and a
    scroller inside a scroller gives the same content two ways to move. */
 .connection-provider-list { display: flex; flex-direction: column; gap: 10px; }

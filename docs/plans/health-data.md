@@ -83,8 +83,8 @@ foreground can present system health authorization; the Mac cannot do it.
   data on the instance.
 - Turn Health off for the iPhone on the Devices page: ends the link; history stays.
 - Disable access in iOS Settings › Health › Data Access › Avibe: stops new reads
-  but not the link; the phone's routine eight-day window then uploads those days
-  as empty (whole-day replacement), so older history stays and recent days go blank.
+  but not the link; days synced before stay (an empty day never replaces one with
+  data) and new days arrive empty.
 - Sign out of the app: clears local sync state and device credentials; the
   instance keeps the synced history.
 
@@ -156,7 +156,7 @@ instance health data. `read` returns:
 | Trigger | Behavior |
 | --- | --- |
 | First connection | Backfill the last 30 days |
-| App in foreground | Immediately sync the last eight days (whole-day replacement automatically corrects deletions and additions) |
+| App in foreground | Immediately sync the last eight days (whole-day replacement corrects additions and partial deletions; a day whose samples are all deleted stays, see A2) |
 | Background | HealthKit wakes the app when new data arrives; steps at most hourly; data unavailable while locked is caught up after unlock |
 | Agent refresh request | Send notification; completes within seconds if app is foreground, otherwise waits for opening |
 | Instance retention | No age limit (previously rolling 30 days; days already removed do not return); revoke deletes immediately, with complete cleanup within 24 hours |
@@ -370,6 +370,11 @@ Authentication:
   `device_seq`.
 - Metrics in `failures` have no items in this upload; the instance preserves
   existing data and records `last_failure`.
+- An entirely empty day (`availability: "empty"`) never replaces a stored day
+  with data, and reads prefer a day with data over an empty one from another
+  phone: denied HealthKit reads look empty and must not blank history. A day
+  with partial data replaces as before. Known limit: samples deleted in Apple
+  Health for a whole day stay on the instance until `revoke`.
 - Window rules:
   - Default: today plus the previous seven days.
   - Initial connection backfills 30 days; at most 31 days per upload.
@@ -512,8 +517,8 @@ vibe mobile requests await <request-id> [--timeout S]
 - **Not exposed:** no registration in `vibe data query`, Show, memory, or exports.
 - **Retention:**
   - Health data: no age limit. History belongs to the owner, not one phone:
-    reads merge every device of the same owner (the connected phone's day
-    wins, else the latest received).
+    reads merge every device of the same owner. A day with data beats an
+    empty one; then the connected phone's day wins, else the latest received.
   - Completed requests: seven days.
   - Access records: 90 days.
 - **Ending a device's link keeps its history:** phone `DELETE /health` or
@@ -787,9 +792,11 @@ confirmed types at that time. Later imports older than this are not walked.
 If nothing predates `from` at seeding, send only `{stream:"history",
 device_seq, metrics:[…confirmed set…], complete:true}` (no invented empty day).
 
-In one transaction check device/scope and frontier, insert **only missing**
-(device, metric, day) rows, and advance the cursor/sequence. A recent upload can
-replace a history item; history cannot replace a recent, empty or legacy item.
+In one transaction check device/scope and frontier, insert missing
+(device, metric, day) rows and advance the cursor/sequence. History may also
+replace an entirely `empty` stored day with an `ok` day; otherwise it never
+replaces an existing row. Recent data still corrects a populated day, but no
+stream may blank a populated day with an empty one.
 History never changes `devices.device_seq`, recent metric freshness/failure or
 request completion evidence. ACK: `{accepted_seq, received_at, history:{from,
 complete}}`. A non-increasing history sequence gets `409 stale_seq`; missing
@@ -804,7 +811,9 @@ once the active phone has seeded a frontier. Omit `history` entirely for an
 older App, a not-yet-seeded phone or disconnected status. `from` is the oldest
 continuously covered date of this backfill, not
 the minimum retained date. Preserve the owner's merged days from ended phones
-and their existing precedence. Only a *missing* confirmed metric/day before a
+in Appendix C: a day with data takes precedence over an empty day, then the
+connected phone wins, then the latest receipt. Use the same winner for daily
+reads and grouped statistics. Only a *missing* confirmed metric/day before a
 known, incomplete frontier adds `reason:"history_pending"` to `not_synced`.
 A missing day skipped after repeated unlocked failures has `reason:"history_unreadable"`.
 Completion describes the discovery made at the time, not zeroes, future imports

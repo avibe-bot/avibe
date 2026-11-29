@@ -58,7 +58,7 @@ def test_recent_receipt_completes_connect_and_never_waits_for_or_loses_to_histor
         store.result(phone, request["id"], result)
     store.upload(phone, window("2026-11-17", 2, seq=2, stream="recent"))
     assert store.result(phone, request["id"], result)["state"] == "succeeded"
-    # A recent whole-day empty takes precedence over a later backfill.
+    # History can promote a previously empty day to data.
     store.upload(phone, upload_payload(day="2026-11-15", names=["steps"], seq=3, empty=True))
     clock[0] += timedelta(seconds=2)
     refresh, _ = store.create_request("health.refresh", {"id": phone["instance_id"], "owner": phone["owner"]})
@@ -82,7 +82,29 @@ def test_recent_receipt_completes_connect_and_never_waits_for_or_loses_to_histor
     assert store.result(phone, refresh["id"], result)["state"] == "succeeded"
     read = store.read(["steps"], "2026-11-15", "2026-11-16", caller="test")
     assert read["history"] == ack["history"]
-    assert [i["value"] for i in read["metrics"]["steps"]["items"]] == [None, {"count": 4}]
+    assert [i["value"] for i in read["metrics"]["steps"]["items"]] == [{"count": 987654321}, {"count": 4}]
+
+
+def test_history_only_promotes_empty_rows_and_never_overwrites_existing_data(store):
+    phone = device_for(store, pair_device(store)[0])
+    seed = window("2026-11-18", stream="recent")
+    store.upload(phone, seed)
+    recent = window("2026-11-15", 3, seq=2, stream="recent")
+    for item in recent["items"]:
+        if item["day"] == "2026-11-15":
+            item.update(availability="empty", value=None)
+        elif item["metric"] == "steps":
+            item["value"] = {"count": 40}
+    store.upload(phone, recent)
+    older = window("2026-11-15", 3, stream="history")
+    for item in older["items"]:
+        if item["day"] == "2026-11-16":
+            item.update(availability="empty", value=None)
+        elif item["metric"] == "steps":
+            item["value"] = {"count": 7}
+    store.upload(phone, older)
+    items = store.read(["steps"], "2026-11-15", "2026-11-17", caller="test")["metrics"]["steps"]["items"]
+    assert [item["value"]["count"] for item in items] == [7, 40, 40]
 
 
 def test_history_rejects_gaps_wrong_scope_and_locked_failures_without_advancing(store):
@@ -172,13 +194,15 @@ def test_summary_uses_one_snapshot_without_locking_reduction_or_auditing_refusal
         if change == "disconnect":
             store.revoke(device_id=phone["id"])
         elif change is not None:
-            store.upload(phone, upload_payload(seq=change, empty=True))
+            replacement = upload_payload(seq=change)
+            replacement["items"][0]["value"] = {"count": change}
+            store.upload(phone, replacement)
         return original(*args)
 
     monkeypatch.setattr(mobile_health_reads, "_bucket", concurrent_commit)
     args = (["steps"], "2026-11-01", "2026-11-18")
     fresh, = store.read(*args, by="month", caller="retried")["metrics"]["steps"]["buckets"]
-    assert fresh["empty_days"] == 1 and fresh["fields"]["count"]["sum"] is None
+    assert fresh["days_with_data"] == 1 and fresh["fields"]["count"]["sum"] == 2
     with pytest.raises(MobileError, match="health_read_changed"):
         store.read(*args, by="month", caller="overtaken_three_times")
     with pytest.raises(MobileError, match="not_connected"):
@@ -220,6 +244,9 @@ def test_replacement_phone_progress_does_not_hide_retained_or_later_grouped_valu
     phone = device_for(store, pair_device(store, installation="other")[0])
     assert "history" not in store.status()
     store.upload(phone, window("2026-01-02", stream="recent"))
+    # The active phone's empty day loses to the old phone's populated day, in
+    # both shapes; the winner selection must still use a bounded day range.
+    store.upload(phone, upload_payload(seq=2, day="2025-12-31", empty=True))
     with store.transaction() as conn:
         # #4509 could store this original spelling alongside canonical days.
         item = upload_payload(day="2025-W52-3")["items"][0]

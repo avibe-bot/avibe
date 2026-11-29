@@ -31,7 +31,7 @@ def progress(conn, device_id):
 
 
 def accept(conn, device_id, payload, now):
-    """Validated history can fill a hole, never overwrite even an empty recent day."""
+    """Fill missing days or promote empty to data; never replace a populated day."""
     state, seq = progress(conn, device_id)
     if payload["device_seq"] <= seq:
         raise MobileError("stale_seq", 409)
@@ -43,7 +43,10 @@ def accept(conn, device_id, payload, now):
         if (date.fromisoformat(start) - last).days != 1:
             raise MobileError("history_conflict", 409)
         start = window["from"]
-        conn.executemany("INSERT INTO health_days VALUES(?,?,?,?,?) ON CONFLICT(device_id,metric,day) DO NOTHING",
+        conn.executemany("INSERT INTO health_days VALUES(?,?,?,?,?) ON CONFLICT(device_id,metric,day) "
+                         "DO UPDATE SET item=excluded.item,received_at=excluded.received_at "
+                         "WHERE json_extract(health_days.item,'$.availability')='empty' "
+                         "AND json_extract(excluded.item,'$.availability')='ok'",
                          ((device_id, item["metric"], item["day"], json.dumps(item, separators=(",", ":"), allow_nan=False), now)
                           for item in payload["items"]))
         conn.executemany("INSERT INTO health_history_gaps VALUES(?,?,?)",
