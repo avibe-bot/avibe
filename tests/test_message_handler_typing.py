@@ -1541,26 +1541,20 @@ class MessageHandlerTypingTests(unittest.IsolatedAsyncioTestCase):
         finally:
             sessions_store.close()
 
-    async def test_session_on_a_retired_model_or_effort_moves_to_the_successor_once(self):
-        """A Session whose stored model or effort left its backend's Model Hub list carries on with its Agent's
-        default model and the nearest effort the model still offers, and says so once, instead of every message
-        being refused until someone switches it by hand. A Turn rerun after the restart that brought the new list
-        moves too; a row the user switched meanwhile (the move's compare-and-set misses) keeps its own values."""
+    async def test_hub_dispatch_keeps_unlisted_codex_pick_and_repairs_only_a_listed_effort(self):
+        """Workbench, Agent Run, and resumed turns preserve a saved model even after every Source withdraws it."""
         from config.v2_config import ModelHubBackendModelConfig, ModelHubConfig
 
-        moved_model = (
-            "Model gpt-6-astra is no longer in the Codex model list, so this Session now uses gpt-5.4."
-        )
         cases = (
             # row, stored model, stored effort, resumed, CAS lands -> request model, effort, (model pair, effort pair), notice
-            ("run", "gpt-6-astra", "high", False, True, "gpt-5.4", "high", (("gpt-6-astra", "gpt-5.4"), None), moved_model),
-            ("web", "gpt-6-astra", "high", False, True, "gpt-5.4", "high", (("gpt-6-astra", "gpt-5.4"), None), moved_model),
-            ("run", "gpt-6-astra", "high", True, True, "gpt-5.4", "high", (("gpt-6-astra", "gpt-5.4"), None), moved_model),
+            ("run", "gpt-6-astra", "high", False, True, "gpt-6-astra", "high", None, None),
+            ("web", "gpt-6-astra", "high", False, True, "gpt-6-astra", "high", None, None),
+            ("run", "gpt-6-astra", "high", True, True, "gpt-6-astra", "high", None, None),
             (
                 "run", "gpt-5.4", "ultra", False, True, "gpt-5.4", "high", (None, ("ultra", "high")),
                 "Reasoning effort ultra is no longer offered for gpt-5.4, so this Session now uses high.",
             ),
-            ("run", "gpt-6-astra", "high", False, False, "gpt-6-astra", "high", (("gpt-6-astra", "gpt-5.4"), None), None),
+            ("run", "gpt-5.4", "ultra", False, False, "gpt-5.4", "ultra", (None, ("ultra", "high")), None),
             ("run", "gpt-5.4", "low", False, True, "gpt-5.4", "low", None, None),
         )
         for row_kind, stored_model, stored_effort, resumed, lands, model, effort, moved, notice in cases:

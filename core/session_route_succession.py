@@ -74,7 +74,11 @@ def retired_route_succession(
 
     model_pair = None
     target = stored_model or agent_model
-    if stored_model and not serves(stored_model) and agent_model and agent_model != stored_model and serves(agent_model):
+    # Codex and Claude Hub menus include read-time Source offers. A saved
+    # model is only an ID: absence may be a temporary withdrawal, not a
+    # retirement. Admission must refuse it rather than dispatch the default.
+    if (backend not in {"codex", "claude"} and stored_model and not serves(stored_model)
+            and agent_model and agent_model != stored_model and serves(agent_model)):
         model_pair = (stored_model, agent_model)
         target = agent_model
     effort_pair = None

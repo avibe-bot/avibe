@@ -558,6 +558,7 @@ def _migrate_legacy_model_hub_payload(payload: dict) -> tuple[dict, bool, tuple[
             "routes",
             "menu",
             "models",
+            "model_order",
             "removed_model_ids",
         }:
             return payload, False, ()
@@ -2948,6 +2949,8 @@ class ModelHubAgentSupplyConfig(ModelHubSnapshotNode):
     menu: Optional[ModelHubMenuConfig] = None
     models: list[ModelHubBackendModelConfig] = field(default_factory=list)
     removed_model_ids: list[str] = field(default_factory=list)
+    # An explicit reorder is a preference, never membership or a route.
+    model_order: list[str] = field(default_factory=list)
 
     @classmethod
     def default(cls, backend: str, *, mode: Literal["hub", "direct"]) -> "ModelHubAgentSupplyConfig":
@@ -2987,6 +2990,7 @@ class ModelHubAgentSupplyConfig(ModelHubSnapshotNode):
             "routes",
             "menu",
             "models",
+            "model_order",
             "removed_model_ids",
         }:
             raise ValueError("Config 'model_hub.agents' contains unknown fields")
@@ -3022,6 +3026,12 @@ class ModelHubAgentSupplyConfig(ModelHubSnapshotNode):
         }
         menu = ModelHubMenuConfig.from_payload(menu_payload) if menu_payload is not None else None
         models_payload = payload.get("models")
+        model_order = payload.get("model_order", [])
+        if (not isinstance(model_order, list)
+                or any(not isinstance(mid, str) or not mid.strip() or _contains_model_hub_credential_material(mid) for mid in model_order)
+                or len(set(model_order)) != len(model_order)
+                or (model_order and backend not in {"codex", "claude"})):
+            raise ValueError("Invalid Hub model order preference")
         removed_model_ids = payload.get("removed_model_ids", [])
         if (
             not isinstance(removed_model_ids, list)
@@ -3101,6 +3111,7 @@ class ModelHubAgentSupplyConfig(ModelHubSnapshotNode):
             menu=menu,
             models=models,
             removed_model_ids=list(removed_model_ids),
+            model_order=list(model_order),
         )
 
     def to_payload(self) -> dict:
@@ -3118,12 +3129,15 @@ class ModelHubAgentSupplyConfig(ModelHubSnapshotNode):
         }
         payload["models"] = [model.to_payload() for model in self.models]
         payload["removed_model_ids"] = list(self.removed_model_ids)
+        if self.model_order:
+            payload["model_order"] = list(self.model_order)
         return payload
 
     def to_agent_supply_payload(self) -> dict:
         payload = self.to_payload()
         payload.pop("models")
         payload.pop("removed_model_ids")
+        payload.pop("model_order", None)
         return payload
 
 

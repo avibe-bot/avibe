@@ -17,6 +17,7 @@ from config.v2_config import (
 )
 
 
+from .offers import OfferedModel
 from modules.agents.catalog import AgentBackend
 
 BackendName = AgentBackend
@@ -366,8 +367,11 @@ def effective_model_route(
     override = normalized_model_hub_override(agent.routes.get(requested_model))
     if override is not None:
         return EffectiveModelRoute(override, "manual", override.hops, override.cache_ttl)
-    if not requested_model or not any(model.id == requested_model for model in agent.models):
+    row = next((item for item in agent.models if item.id == requested_model), None)
+    if not requested_model or row is None:
         return EffectiveModelRoute(None, None, ())
+    if isinstance(row, OfferedModel):
+        return EffectiveModelRoute(None, "automatic", row.listed_hops)
     by_id = {source.id: source for source in config.sources}
     sources = [
         by_id[source_id]

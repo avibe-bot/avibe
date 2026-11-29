@@ -118,6 +118,8 @@ async def dispatch_model_hub_rpc(
         if payload.get("refresh_cli_presence") is True:
             await _refresh_agent_presence(service)
         return await asyncio.to_thread(service.list_agents)
+    if operation == "hub_offer_candidates":
+        return await service.read_hub_offer_candidates(payload.get("backend"))
     if operation == "get_agent_sources":
         backend = payload.get("backend")
         return await asyncio.to_thread(

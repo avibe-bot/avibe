@@ -246,6 +246,7 @@ from .fast_mode import FAST_SPEED, FastModeCatalog, FastTierObservations, load_f
 from .request import ModelHubRequest, without_opaque_history
 from .reasoning_tiers import catalog_wire_efforts, rederive_persisted_tiers, resolve_reasoning_tiers
 from .stream_wire import ProtocolSSEState, ProtocolUsageReport
+from .offers import NATIVE_OFFER_BACKENDS, OFFER_CANDIDATE_BACKENDS, OfferedModel, listed_supplier_view
 from .resolver import (
     BackendName,
     ModelHubTurnResolution,
@@ -6397,10 +6398,59 @@ class ModelHubService:
             and normalized_model_hub_override(agent.routes.get(model.id)) is None
         }
 
+    def _hub_offer_rows(self, config: ModelHubConfig, backend: BackendName, *, include_removed: bool = False) -> list[OfferedModel]:
+        agent = self._agent(config, backend)
+        if backend not in OFFER_CANDIDATE_BACKENDS or agent.mode != "hub":
+            return []
+        supplied = listed_supplier_view(config, backend)
+        excluded = {row.id for row in agent.models}
+        if not include_removed:
+            excluded.update(agent.removed_model_ids)
+        ids = list(dict.fromkeys(row.id for src in supplied.sources for row in src.models if row.id not in excluded))
+        if not ids:
+            return []
+        descriptions = self._models_dev_descriptions(ids, fetch_catalog=False)
+        withdrawn = self._withdrawn_builtin_model_ids(backend)
+        result = []
+        for mid in ids:
+            match = descriptions.get(mid)
+            if (mid in withdrawn or not match or match.get("match_kind") != "exact" or not match.get("first_party")
+                    or not _described_as_fit_for_agent_turns(match)
+                    or (backend != "vibey" and _NATIVE_VENDOR_BACKENDS.get(match.get("provider_id")) != backend)):
+                continue
+            candidate = self._provider_candidate(supplied, backend, mid, match)
+            if candidate:
+                row, suppliers, _ = candidate
+                hops = tuple(ModelHubRouteHopConfig(item["source_id"], mid) for item in suppliers if item["model_id"] == mid)
+                if hops:
+                    result.append(OfferedModel(**row.to_payload(), listed_hops=hops))
+        return result
+
+    def project_offer_menu(self, config: ModelHubConfig, backend: BackendName) -> ModelHubConfig:
+        """Return an ephemeral menu for readers only. Rank is not membership."""
+        agent = config.agents[backend]
+        if backend not in NATIVE_OFFER_BACKENDS or agent.mode != "hub":
+            return config
+        additions = self._hub_offer_rows(config, backend)
+        if not additions and not agent.model_order:
+            return config
+        models = [*agent.models, *additions]
+        rank = {mid: i for i, mid in enumerate(agent.model_order)}
+        if rank:
+            models.sort(key=lambda row: rank.get(row.id, len(rank)))
+        return replace(config, agents={**config.agents, backend: replace(agent, models=models)})
+
+    async def read_hub_offer_candidates(self, backend: BackendName) -> list[dict]:
+        if backend != "vibey":
+            return []
+        def read() -> list[dict]:
+            return [{"id": row.id, "display_name": row.display_name} for row in self._hub_offer_rows(self.store.load(), backend)]
+        return await asyncio.to_thread(read)
+
     def backend_catalog_models(self, backend: str) -> list[dict]:
         if backend not in MODEL_HUB_BACKENDS:
             raise ModelHubError("mapping_target_unavailable", status=404)
-        config = self.store.load()
+        config = self.project_offer_menu(self.store.load(), cast(BackendName, backend))
         return self._catalog_models_payload(config.agents[backend])
 
     def _agent_payload(
@@ -6414,6 +6464,8 @@ class ModelHubService:
         mutation responses are built on the controller loop.
         """
         backend = cast(BackendName, agent.backend)
+        config = self.project_offer_menu(config, backend)
+        agent = config.agents[backend]
         hidden = self._hidden_retired_model_ids(agent)
         builtin_models = (
             [model.id for model in agent.models if model.id not in hidden]
@@ -6706,7 +6758,7 @@ class ModelHubService:
 
     def agent_model_candidates(self, backend: str) -> dict:
         agent_backend = cast(BackendName, backend)
-        config = self.store.load()
+        config = self.project_offer_menu(self.store.load(), agent_backend)
         agent = self._agent(config, backend)
         from vibe.models_dev_catalog import native_protocol_for_model_id
 
@@ -8740,7 +8792,13 @@ class ModelHubService:
                 agent.removed_model_ids = [mid for mid in agent.removed_model_ids if mid not in moves.values()]
                 agent.models = [replace(row, id=moves[row.id]) if row.id in moves else row for row in agent.models]
                 baseline_models = [replace(row, id=moves[row.id]) if row.id in moves else row for row in baseline_models]
+            # A restored offer clears a deletion; it is not explicit membership.
+            # Build from the same locked revision as the three-way catalog merge.
+            offers = {row.id: row for row in self._hub_offer_rows(config, cast(BackendName, backend), include_removed=True)} if backend in NATIVE_OFFER_BACKENDS else {}
+            saved_ids = {row.id for row in agent.models}
+            active_offers = set(offers).difference(agent.removed_model_ids)
             current_by_id = {model.id: model for model in agent.models}
+            current_by_id.update({mid: ModelHubBackendModelConfig.from_payload(offers[mid].to_payload()) for mid in active_offers})
             baseline_by_id = {model.id: model for model in baseline_models}
             desired_by_id = {model.id: model for model in desired_models}
             caller_added_model_ids = [
@@ -8807,13 +8865,24 @@ class ModelHubService:
                     status=409,
                     data={"changed": changed_suppliers},
                 )
+            for mid in offers.keys() & desired_by_id.keys():
+                base = baseline_by_id.get(mid)
+                if base is not None and desired_by_id[mid] != base:
+                    raise ModelHubError("backend_model_locked", status=409)
+                if base is None and desired_by_id[mid] != ModelHubBackendModelConfig.from_payload(offers[mid].to_payload()):
+                    raise ModelHubError("backend_model_locked", status=409)
+            if set(moves.values()) & offers.keys():
+                raise ModelHubError("backend_model_locked", status=409)
             merged_by_id = dict(current_by_id)
 
             removed_hops: list[dict] = []
             removed_model_ids = [
                 model.id
                 for model in baseline_models
-                if model.id not in desired_by_id and model.id in current_by_id
+                if model.id not in desired_by_id and (
+                    model.id in current_by_id
+                    or (backend in NATIVE_OFFER_BACKENDS and agent.mode == "hub" and model.origin == "provider")
+                )
             ]
             removed_model_id_set = set(removed_model_ids)
             for model_id in removed_model_ids:
@@ -8904,7 +8973,15 @@ class ModelHubService:
                 for model in desired_models:
                     if model.id not in ordered_ids and model.id in merged_by_id:
                         ordered_ids.append(model.id)
-            agent.models = [merged_by_id[model_id] for model_id in ordered_ids]
+            if order_changed and backend in NATIVE_OFFER_BACKENDS and agent.mode == "hub":
+                # Leave dormant preferences at their previous slots. They take
+                # effect only if a Source lists that model again. This staged
+                # change shares the membership save and its conflict guards.
+                visible = set(desired_order)
+                ranked = iter(desired_order)
+                updated_order = [next(ranked) if mid in visible else mid for mid in agent.model_order]
+                agent.model_order = [*updated_order, *ranked]
+            agent.models = [merged_by_id[mid] for mid in ordered_ids if mid in saved_ids or mid not in offers]
             for model_id in caller_added_model_ids:
                 if model_id in agent.removed_model_ids:
                     agent.removed_model_ids = [
@@ -11033,6 +11110,7 @@ class ModelHubService:
         """
 
         config = config if config is not None else self.store.load()
+        config = self.project_offer_menu(config, backend)
         resolution = resolve_model_hub_turn(
             config,
             backend,
@@ -11435,6 +11513,7 @@ class ModelHubService:
             # Direct, so they never get here.
             config = self._clone_config(config)
             config.agents[backend].mode = "hub"
+        config = self.project_offer_menu(config, backend)
         live_recovery = self.recovery_annotations(config)
         resolution = resolve_model_hub_turn(
             config,

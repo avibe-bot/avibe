@@ -915,6 +915,7 @@ class ModelHubRuntimeRouter:
         *,
         supply_channel: Literal["hub"] | None = None,
     ) -> tuple[ModelHubConfig, ModelHubTurnResolution]:
+        config = await asyncio.to_thread(self.service.project_offer_menu, config, backend)
         now = self.service.now()
         unavailable_source_ids = self._unavailable_native_source_ids(config, backend)
         live_recovery = self.service.recovery_annotations(config)

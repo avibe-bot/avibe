@@ -1588,11 +1588,14 @@ class CodexAgent(BaseAgent):
         else:
             binary, binary_identity = inputs.binary, inputs.identity["binary"]
         configured_models = None
+        model_hub_service = getattr(self.controller, "model_hub_service", None)
         if config is None:
-            model_hub_service = getattr(self.controller, "model_hub_service", None)
             store = getattr(model_hub_service, "store", None)
-            config = store.load() if store is not None else None
+            config = await asyncio.to_thread(store.load) if store is not None else None
         if config is not None:
+            project = getattr(model_hub_service, "project_offer_menu", None)
+            if callable(project):
+                config = await asyncio.to_thread(project, config, "codex")
             configured_models = [model.to_payload() for model in config.agents["codex"].models]
         key = (
             json.dumps(binary_identity, sort_keys=True),
