@@ -230,8 +230,8 @@ class Roster:
         goal = max((r for r in choices if r), key=lambda r: (r["at"], r["id"]), default=None)
         return parent, _snippet(goal)
 
-    def state(self, row):
-        sid = row["id"]
+    def live_state(self, sid):
+        """A Session-keyed liveness probe, independent of global roster samples."""
         live = self.query(
             "SELECT coalesce(started_at,created_at) at FROM session_turns WHERE session_id=? "
             "AND state in ('starting', 'active') LIMIT 1",
@@ -248,8 +248,15 @@ class Roster:
             ).first()
             if run:
                 return ("queued" if status in ("queued", "pending") else "running"), run["at"]
-        if self.query("SELECT id FROM session_turns WHERE session_id=? AND state='waiting' LIMIT 1", sid).first():
-            return "queued", row["last_active_at"]
+        waiting = self.query(
+            "SELECT created_at FROM session_turns WHERE session_id=? AND state='waiting' LIMIT 1", sid
+        ).first()
+        return ("queued", waiting["created_at"]) if waiting else None
+
+    def state(self, row):
+        sid = row["id"]
+        if live := self.live_state(sid):
+            return live
         turn = self.query(
             "SELECT terminal_at FROM session_turns WHERE session_id=? ORDER BY created_at DESC,id DESC LIMIT 1", sid
         ).first()
@@ -429,15 +436,27 @@ class Roster:
         cap = ALL_LIMIT if all_rows else ROW_LIMIT
         hours = 24 if all_rows else 6
         cutoff = _stamp(self.now - timedelta(hours=hours))
-        recent = [
-            r["id"]
+        # Rank only lightweight identities. A full Session (including its own
+        # line and Project) is needed only for the caller or for a displayed row.
+        activity = {
+            r["id"]: r["last_active_at"]
             for r in self.query(
-                "SELECT id FROM agent_sessions WHERE status='active' AND last_active_at>=? "
+                "SELECT id,last_active_at FROM agent_sessions WHERE status='active' AND last_active_at>=? "
                 "ORDER BY last_active_at DESC LIMIT ?",
                 cutoff,
                 COUNT_WINDOW + 1,
             )
-        ]
+        }
+        recent = set(activity)
+
+        def active_at(sid):
+            if sid not in activity:
+                activity[sid] = self.conn.exec_driver_sql(
+                    "SELECT coalesce(last_active_at,created_at) FROM agent_sessions WHERE id=? AND status='active'",
+                    (sid,),
+                ).scalar()
+            return activity[sid]
+
         live = set()
         for state in ("starting", "active", "waiting"):
             live.update(
@@ -461,16 +480,15 @@ class Roster:
         yours = set()
         if self.caller and (caller := self.session(self.caller)):
             if caller["project_id"]:
-                yours.update(
-                    r["id"]
-                    for r in self.query(
-                        "SELECT id FROM agent_sessions WHERE scope_id=? AND status='active' "
-                        "AND last_active_at>=? ORDER BY last_active_at DESC LIMIT ?",
-                        caller["project_id"],
-                        _stamp(self.now - timedelta(hours=1)),
-                        ALL_LIMIT + len(self.bots) + 1,
-                    )
-                )
+                for r in self.query(
+                    "SELECT id,last_active_at FROM agent_sessions WHERE scope_id=? AND status='active' "
+                    "AND last_active_at>=? ORDER BY last_active_at DESC LIMIT ?",
+                    caller["project_id"],
+                    _stamp(self.now - timedelta(hours=1)),
+                    ALL_LIMIT + len(self.bots) + 1,
+                ):
+                    activity[r["id"]] = r["last_active_at"]
+                    yours.add(r["id"])
             yours.update(self.children(self.caller))
             # Lead with this caller's distinct peers, not a sample of the entire
             # machine or the time a receipt last touched the pair. Each peer costs
@@ -481,32 +499,31 @@ class Roster:
                 "AND s.id=d.recipient_session_id AND s.status='active'",
                 self.caller,
             ):
-                if r["id"] in live or (r["last_active_at"] or r["created_at"]) >= cutoff:
-                    yours.add(r["id"])
+                sid = r["id"]
+                activity[sid] = r["last_active_at"] or r["created_at"]
+                yours.add(sid)
             parent, _ = self.inputs(self.caller)
-            if parent and (parent in recent or parent in live):
+            if parent:
                 yours.add(parent)
+            # A global live sample can be full of unrelated work. Recent peers
+            # already qualify; older peers need a keyed check, never a history read.
+            for sid in yours - live:
+                at = active_at(sid)
+                if at and at < cutoff and self.live_state(sid):
+                    live.add(sid)
         excluded = set(self.bots)
         if not all_rows:
             excluded.add(self.caller)
         sections = {"yours": [], "live": [], "recent": []}
         seen = set(excluded)
         for group, ids in [("yours", yours), ("live", live), ("recent", recent if all_rows else [])]:
-            candidates = [self.session(i) for i in set(ids) - seen]
-            rows = sorted(
-                (
-                    r
-                    for r in candidates
-                    if r
-                    and r["status"] == "active"
-                    and (r["id"] in live or (r["last_active_at"] or r["created_at"]) >= cutoff)
-                ),
-                key=lambda r: (r["last_active_at"] or r["created_at"], r["id"]),
+            ranked = sorted(
+                ((at, sid) for sid in set(ids) - seen if (at := active_at(sid)) and (sid in live or at >= cutoff)),
                 reverse=True,
             )[:cap]
-            sections[group] = [self.detail(r["id"]) for r in rows]
-            seen.update(r["id"] for r in rows)
-            cap -= len(rows)
+            sections[group] = [self.detail(sid) for _, sid in ranked]
+            seen.update(sid for _, sid in ranked)
+            cap -= len(ranked)
             if not cap:
                 break
         return dict(

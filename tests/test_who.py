@@ -403,6 +403,35 @@ def test_idle_child_is_not_displaced_by_unrelated_machine_activity(db):
     assert row["session_id"] == "child"
 
 
+def test_old_live_dispatch_peer_outranks_a_full_global_live_sample(db):
+    session(db, "caller")
+    session(db, "zz-child", at="2026-11-27T00:00:00Z")
+    db.exec_driver_sql("INSERT INTO session_delegations VALUES('caller','zz-child','m','r','answered',NULL,'old')")
+    for n in range(105):
+        sid = f"busy{n:03}"
+        session(db, sid)
+        run(db, sid, sid, "agent_run", "queued")
+    run(db, "queue", "zz-child", "agent_run", "queued")
+    (row,) = Roster(db, "caller", NOW).snapshot()["sessions"]["yours"]
+    assert (row["session_id"], row["state"]) == ("zz-child", "queued")
+
+
+def test_oversubscribed_peers_only_load_full_rows_for_winners(db):
+    session(db, "caller")
+    for i in range(32):
+        sid = f"peer{i:02}"
+        session(db, sid)
+        db.exec_driver_sql("INSERT INTO session_delegations VALUES('caller',?,'m','r','answered',NULL,'old')", (sid,))
+    reads = []
+    event.listen(db, "before_cursor_execute", lambda c, cu, s, p, *_: reads.append((s, p)))
+    rows = Roster(db, "caller", NOW).snapshot()["sessions"]["yours"]
+    assert len(rows) == 12
+    # Full Session details join its self-description. Do not load that payload
+    # for any peer ranked below the display budget.
+    hydrated = [p[0] for s, p in reads if "join session_who_lines" in s.lower()]
+    assert sorted(hydrated) == sorted(["caller", *(r["session_id"] for r in rows)])
+
+
 def test_hard_delete_reclaims_own_line_but_archive_retains_it(db):
     from sqlalchemy import select
     from storage.sessions_service import _delete_agent_session_rows, RECLAIM_PAUSE
