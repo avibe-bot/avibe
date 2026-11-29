@@ -593,3 +593,12 @@ def test_text_names_the_decided_sections_and_overflow():
     assert "Yours (you dispatched it, it waits on you, or it is in your Project and active in the last hour)" in text
     assert "Others, active in the last 24 h" in text and "Recently active" not in text
     assert "idle 3d" in text and "+3 more Watches/Tasks" in text and "+2 more Sessions" in text
+
+
+def test_a_running_bot_reads_working():
+    from vibe.who_output import render
+
+    bot = dict(ref="@<bot:product>", name="产品伙伴", state="running", state_age_seconds=60, matter_count=0)
+    text = render({"bots": [bot], "sessions": {"yours": [], "live": [], "recent": []}, "remaining": 0,
+                   "remaining_is_lower_bound": False, "hours": 6})
+    assert "@<bot:product> 产品伙伴 · working 1m" in text

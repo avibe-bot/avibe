@@ -56,7 +56,9 @@ def _session(row, *, full=False):
 
 
 def _bot(row):
-    return f"{row['ref']} {row['name']} · {_state(row)}"
+    # A Bot "works"; a Session "runs" (the decided text). JSON keeps one state vocabulary.
+    shown = {**row, "state": "working" if row["state"] == "running" else row["state"]}
+    return f"{row['ref']} {row['name']} · {_state(shown)}"
 
 
 def render(snapshot):

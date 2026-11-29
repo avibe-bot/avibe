@@ -407,10 +407,12 @@ class Roster:
         children, more_children = self.children(sid)
         waits = [f'{kind} "{_cut(name, 80)}"' for kind, name in defs[:2]]
         if len(defs) > 2:
-            waits.append(f"+{min(len(defs), COUNT_WINDOW) - 2}{'+' if len(defs) > COUNT_WINDOW else ''} more Watches/Tasks")
+            n, lower = min(len(defs), COUNT_WINDOW) - 2, len(defs) > COUNT_WINDOW
+            waits.append(f"+{n}{'+' if lower else ''} more {'Watch/Task' if n == 1 and not lower else 'Watches/Tasks'}")
         waits.extend("you" if c == self.caller else self.ref(c) for c in children[:3])
         if len(children) > 3 or more_children:
-            waits.append(f"+{max(0, min(len(children), COUNT_WINDOW) - 3)}{'+' if more_children else ''} more Sessions")
+            n = max(0, min(len(children), COUNT_WINDOW) - 3)
+            waits.append(f"+{n}{'+' if more_children else ''} more {'Session' if n == 1 and not more_children else 'Sessions'}")
         from_label = (
             ("you" if parent == self.caller else self.ref(parent)) if parent else ("the user" if user_started else None)
         )
