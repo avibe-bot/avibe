@@ -1,0 +1,88 @@
+"""Agent discovery uses registry facts only; it never opens the private request store."""
+from __future__ import annotations
+
+import json
+import socket
+import time
+
+from sqlalchemy import select, literal
+
+from config.v2_config import config_file_lock
+from core.handlers import devices, device_schedule as service
+from core.mobile_health_contract import MobileError
+from storage import device_channel_registry as links
+from storage.db import get_cached_sqlite_engine
+from storage.device_push_registry import exact_native_target
+from storage.models import device_schedule_links as legacy, state_meta
+from storage.remote_access_authorization_service import REVOKED_BROWSER_SESSION_KEY_PREFIX
+
+
+def _host():
+    from core.computer_use import desktop_computer_use_shell_is_live, effective_computer_use_status
+    from vibe.internal_client import health_identity_sync
+
+    caps = {}
+    if desktop_computer_use_shell_is_live() and effective_computer_use_status().status == 'ready' and health_identity_sync() is not None:
+        caps['computer-use'] = 'ready'
+    return {'id': 'host', 'kind': 'host', 'host': True, 'name': socket.gethostname(), 'reach': 'live', 'capabilities': caps}
+
+
+def _signed(db, binding, now, subject):
+    s = links.sessions
+    stmt = select(s.c.subject, s.c.device_id, s.c.display_name).where(s.c.binding == binding,
+        s.c.kind == 'iphone_app', s.c.identity_source == 'installation', s.c.login_role == 'owner',
+        s.c.cookie_exp > now, s.c.expires_at > now, ~select(state_meta.c.key).where(
+            state_meta.c.key == literal(REVOKED_BROWSER_SESSION_KEY_PREFIX) + s.c.session_id).exists())
+    if subject:
+        stmt = stmt.where(s.c.subject == subject)
+    rows = db.execute(stmt.order_by(s.c.last_active_at.desc())).all()
+    if not subject and len({r.subject for r in rows}) != 1:
+        return {}
+    phones = {}
+    for r in rows:
+        if r.device_id in phones:
+            continue
+        item = {'id': r.device_id, 'kind': 'iphone', 'name': r.display_name or 'iPhone', 'linked': False,
+                'reach': 'none', 'capabilities': {}}
+        if db.scalar(select(legacy.c.operation_id).where(legacy.c.registry_binding == binding,
+                legacy.c.registry_subject == r.subject, legacy.c.registry_device == r.device_id).limit(1)) is not None:
+            item['update_required'] = True
+        phones[r.device_id] = item
+    return phones
+
+
+def list_devices(ctx):
+    auth = service._caller(ctx)
+    with config_file_lock(), get_cached_sqlite_engine().begin() as db:
+        db.exec_driver_sql('BEGIN')
+        service._session(db, ctx.session_id, auth, edit=True)
+        config = devices.V2Config.load()
+        cloud = config.remote_access.vibe_cloud
+        if not cloud.instance_id or not cloud.runtime_credentials():
+            if auth.is_remote:
+                raise MobileError('instance_access_forbidden', 403)
+            phones = {}
+            active = False
+        else:
+            instance, binding, pairing = devices._scope(config)
+            if links.device_registry.binding_retired(db, binding) or (auth.is_remote and auth.instance_id != instance):
+                raise MobileError('instance_access_forbidden', 403)
+            now = int(time.time())
+            active = db.scalar(select(links.links.c.epoch).where(links.links.c.binding == binding,
+                links.links.c.instance_id == instance, links.links.c.pairing_epoch == pairing,
+                links.links.c.credential_hash.is_not(None), links.links.c.revoked_at.is_(None),
+                links.links.c.last_seen > now-links.IDLE).limit(1)) is not None
+            phones = {} if active else _signed(db, binding, now, auth.subject)
+    if active:
+        with service._release(ctx=ctx, registry_only=True) as (db, _, owner, now, _):
+            phones = _signed(db, owner.binding, now, owner.subject)
+            for row in service._rows(db, owner, now):
+                manifest = json.loads(row['manifest']) if row['manifest'] else {}
+                enabled = service._on(db, row)
+                caps = {cap: ('off' if not enabled else 'needs_permission' if perm in ('denied', 'restricted') else 'ready')
+                        for cap, perm in manifest.get('capabilities', {}).items() if cap in ('alarm', 'reminder')}
+                live = row['poll_id'] and (row['poll_until'] or 0) > now
+                reach = 'live' if live else 'push' if exact_native_target(db, owner.binding, owner.subject, row['device_id']) else 'none'
+                phones[row['device_id']] = {'id': row['device_id'], 'kind': 'iphone', 'name': row['display_name'] or 'iPhone',
+                                            'linked': True, 'reach': reach, 'capabilities': caps}
+    return {'devices': [_host(), *(phones[key] for key in sorted(phones))]}

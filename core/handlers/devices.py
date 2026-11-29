@@ -85,6 +85,12 @@ def create_request(ctx, operation, args, *, device=None, wait=0):
     return device_schedule.create_request(ctx, operation, args, device=device, wait=wait)
 
 
+def list_devices(ctx):
+    _enabled()
+    from core.handlers.device_discovery import list_devices as discover
+    return discover(ctx)
+
+
 def list_items(ctx, capability, *, device=None):
     _enabled()
     from core.handlers import device_schedule

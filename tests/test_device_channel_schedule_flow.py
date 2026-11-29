@@ -43,6 +43,23 @@ def create(ctx):
     return devices.create_request(ctx,'alarm.create',{'title':'Wake up','at':(datetime.now(timezone.utc)+timedelta(hours=1)).isoformat()})['request']
 
 
+def test_discovery_reads_registry_not_private_queue(flow, monkeypatch):
+    from core import computer_use
+    from storage.device_channel_registry import links
+
+    ctx, _, provider, _ = flow
+    monkeypatch.setattr(computer_use, 'desktop_computer_use_shell_is_live', lambda: False)
+    monkeypatch.setattr(device_schedule, 'MobileStore', lambda **kw: pytest.fail('discovery opened private storage'))
+    host, phone = devices.list_devices(ctx)['devices']
+    assert host['id'] == 'host' and host['host']
+    assert (phone['id'], phone['linked'], phone['reach'], phone['capabilities']) == ('phone', True, 'none', {'alarm': 'ready'})
+    with get_cached_sqlite_engine().begin() as db:
+        db.execute(links.update().values(revoked_at=1))
+    provider.prepare_schedule_proof = lambda: pytest.fail('unlinked discovery contacted proof service')
+    _, phone = devices.list_devices(ctx)['devices']
+    assert (phone['id'], phone['linked'], phone['reach'], phone['capabilities']) == ('phone', False, 'none', {})
+
+
 def test_cli_schedule_through_native_receipt(flow):
     ctx,proof,_,post = flow
     req = create(ctx)

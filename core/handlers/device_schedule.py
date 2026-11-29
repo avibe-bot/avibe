@@ -60,7 +60,7 @@ def _rows(db, owner, now):
 
 
 @contextmanager
-def _release(*, ctx=None, token=None, existing_queue=False, registry_write=False):
+def _release(*, ctx=None, token=None, existing_queue=False, registry_write=False, registry_only=False):
     from core.handlers.devices import _enabled, _scope
     _enabled()
     auth = _caller(ctx) if token is None else None
@@ -96,6 +96,9 @@ def _release(*, ctx=None, token=None, existing_queue=False, registry_write=False
         if not links.active_link_locked(db, instance_id=instance, binding=binding, owner_subject=owner.subject,
                                         pairing_epoch=pairing, now=now):
             raise MobileError('device_unavailable', 409)
+        if registry_only:
+            yield db, None, owner, now, row
+            return
         store = MobileStore(existing_only=existing_queue)
         if not existing_queue:
             queue.install(store)
