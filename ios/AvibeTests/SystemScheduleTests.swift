@@ -200,6 +200,34 @@ final class SystemScheduleTests: XCTestCase {
         XCTAssertEqual(platform.scheduleCalls, 0)
     }
 
+    /// A claimed cancel's decision and its first ledger write are one step:
+    /// the obligation is durable before anything is queued.
+    @MainActor
+    func testAClaimedRemovalIsDurableInTheTurnItIsDecided() async throws {
+        let (directory, store) = try makeStore()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let owner = try XCTUnwrap(store.managementOwner(accountID: "account-1"))
+        var clock = now
+        let platform = SystemSchedulePlatformSpy()
+        let coordinator = SystemScheduleCoordinator(platform: platform, store: store, now: { clock })
+        let context = claimedContext(owner: owner)
+        await scheduled(coordinator, context: context)
+        var admitted = 0
+        let cancel = Task { @MainActor in
+            await coordinator.cancel(self.makeCancelRequest(), context: context,
+                deadline: self.now.addingTimeInterval(1), onAdmitted: { admitted += 1 }, stillCurrent: { true })
+        }
+        await Task.yield()
+        let reader = FileSystemSystemScheduleStore(fileURL: directory.appendingPathComponent("ledger.json"))
+        XCTAssertEqual(reader.record(operationID: "operation-1", instanceID: "instance-1", owner: owner)?.lifecycle,
+                       .managedCleanupPending, "durable before its cleanup is queued")
+        XCTAssertEqual(admitted, 1)
+        clock = now.addingTimeInterval(2)
+        let receipt = await cancel.value
+        XCTAssertEqual(receipt.state, .cancelled)
+        XCTAssertEqual(platform.cancelWriteCalls, 1)
+    }
+
     /// An admission write that failed after its rename is written back at
     /// once: a reopened ledger holds the record as it was, so recovery
     /// removes nothing.

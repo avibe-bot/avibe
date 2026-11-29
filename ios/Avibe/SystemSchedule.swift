@@ -1760,57 +1760,88 @@ final class SystemScheduleCoordinator {
             }
             return await join(slot, requestID: request.requestID, isCancel: true)
         }
-        // Late, a claimed cancel that would start nothing installs no slot:
-        // a create confirmed meanwhile must not join a refusal.
-        if let deadline, now() >= deadline,
-           let record = store.record(operationID: request.operationID, instanceID: context.instanceID,
-                                     owner: context.owner),
-           record.intent.kind == request.kind,
-           [.reserved, .managedScheduled, .creatingUnknown].contains(record.lifecycle)
-            || (record.lifecycle == .closedNoItem && !record.effectMayExist && record.createState == .staleContext)
-        {
-            return cancelFailure(request, code: "expired", record: record)
+        if let deadline {
+            // A claimed cancel: one clock sample decides, and the decision's
+            // first ledger write is made in this same turn, before anything
+            // is queued. Only an admitted removal's cleanup is queued.
+            let late = now() >= deadline
+            switch admitCancel(request, context: context, late: late, onAdmitted: onAdmitted,
+                               stillCurrent: stillCurrent) {
+            case .answered(let receipt):
+                return receipt
+            case .cleanup(let record):
+                let slot = ExecutionSlot(key: executionKey)
+                slot.revoked = .cancelled
+                slot.cleanupRequested = true
+                executions[executionKey] = slot
+                return await join(slot, requestID: request.requestID, isCancel: true, driver: {
+                    let receipt = await self.cleanup(
+                        record, requestID: request.requestID, slot: slot, stillAuthorized: stillCurrent
+                    )
+                    slot.cleanupReceipt = receipt
+                    return receipt
+                })
+            }
         }
-        // Decided here, as the slot that excludes every other writer of this
-        // item is installed: a create that joins it meets this decision, not
-        // a later clock.
-        let late = deadline.map { now() >= $0 }
         let slot = ExecutionSlot(key: executionKey)
         slot.revoked = .cancelled
         slot.cleanupRequested = true
         executions[executionKey] = slot
         return await join(slot, requestID: request.requestID, isCancel: true, driver: {
             let receipt = await self.driveCancel(
-                request, context: context, late: late, onAdmitted: onAdmitted, slot: slot,
-                stillCurrent: stillCurrent
+                request, context: context, slot: slot, stillCurrent: stillCurrent
             )
             slot.cleanupReceipt = receipt
             return receipt
         })
     }
 
+    private enum CancelAdmission {
+        /// Answered without an OS removal (replayed, refused or closed).
+        case answered(SystemScheduleReceipt)
+        /// The removal obligation is durable: its cleanup comes next.
+        case cleanup(StoredSystemSchedule)
+    }
+
     private func driveCancel(
+        _ request: SystemScheduleCancelRequest,
+        context: SystemScheduleContext,
+        slot: ExecutionSlot,
+        stillCurrent: @escaping @MainActor () -> Bool
+    ) async -> SystemScheduleReceipt {
+        switch admitCancel(request, context: context, late: nil, onAdmitted: {}, stillCurrent: stillCurrent) {
+        case .answered(let receipt):
+            return receipt
+        case .cleanup(let record):
+            return await cleanup(record, requestID: request.requestID, slot: slot, stillAuthorized: stillCurrent)
+        }
+    }
+
+    /// A cancel's synchronous part, up to and including its first ledger
+    /// write. `late`: nil for the page's cancel (no deadline), else the one
+    /// decision for a claimed one.
+    private func admitCancel(
         _ request: SystemScheduleCancelRequest,
         context: SystemScheduleContext,
         late: Bool?,
         onAdmitted: @MainActor () -> Void,
-        slot: ExecutionSlot,
-        stillCurrent: @escaping @MainActor () -> Bool
-    ) async -> SystemScheduleReceipt {
-        if let failure = persistenceFailure(request, context: context) { return failure }
-        guard stillCurrent() else { return cancelFailure(request, code: "stale_context") }
+        stillCurrent: @MainActor () -> Bool
+    ) -> CancelAdmission {
+        func answered(_ receipt: SystemScheduleReceipt) -> CancelAdmission { .answered(receipt) }
+        if let failure = persistenceFailure(request, context: context) { return answered(failure) }
+        guard stillCurrent() else { return answered(cancelFailure(request, code: "stale_context")) }
         guard store.isAvailable else {
-            return cancelFailure(request, code: "local_state_unavailable")
+            return answered(cancelFailure(request, code: "local_state_unavailable"))
         }
         guard store.isActive(owner: context.owner) else {
-            return cancelFailure(request, code: "item_not_found")
+            return answered(cancelFailure(request, code: "item_not_found"))
         }
         guard var record = store.record(
             operationID: request.operationID,
             instanceID: context.instanceID,
             owner: context.owner
         ), record.intent.kind == request.kind else {
-            return cancelFailure(request, code: "item_not_found")
+            return answered(cancelFailure(request, code: "item_not_found"))
         }
         if [.closedNoItem, .closedRemoved, .detachedCleaned, .detachedAbsent]
             .contains(record.lifecycle)
@@ -1820,28 +1851,28 @@ final class SystemScheduleCoordinator {
             // late one leaves it to be asked again.
             if record.lifecycle == .closedNoItem, !record.effectMayExist, record.createState == .staleContext {
                 if late == true {
-                    return cancelFailure(request, code: "expired", record: record)
+                    return answered(cancelFailure(request, code: "expired", record: record))
                 }
                 record.createState = .cancelled
                 record.lastError = nil
                 record.generation += 1
                 record.updatedAt = now()
                 guard persist(record, admission: late != nil) else {
-                    return cancelFailure(request, code: "local_state_write_failed")
+                    return answered(cancelFailure(request, code: "local_state_write_failed"))
                 }
                 onAdmitted()
             }
-            return record.cancelReceipt(
+            return answered(record.cancelReceipt(
                 requestID: request.requestID,
                 authorization: authorization(for: request.kind)
-            )
+            ))
         }
         if record.lifecycle == .detachedRetained {
-            return cancelFailure(request, code: "item_not_managed")
+            return answered(cancelFailure(request, code: "item_not_managed"))
         }
         if record.lifecycle == .reserved {
             if late == true {
-                return cancelFailure(request, code: "expired", record: record)
+                return answered(cancelFailure(request, code: "expired", record: record))
             }
             record.lifecycle = .closedNoItem
             record.effectMayExist = false
@@ -1850,16 +1881,16 @@ final class SystemScheduleCoordinator {
             record.generation += 1
             record.updatedAt = now()
             guard persist(record, admission: late != nil) else {
-                return cancelFailure(request, code: "local_state_write_failed")
+                return answered(cancelFailure(request, code: "local_state_write_failed"))
             }
             onAdmitted()
-            return record.cancelReceipt(requestID: request.requestID)
+            return answered(record.cancelReceipt(requestID: request.requestID))
         }
         // The removal is admitted here, at its ledger write, and only in
         // time; one admitted earlier is completed whatever the time.
         if late == true,
            ![.managedCleanupPending, .detachedCleanupPending].contains(record.lifecycle) {
-            return cancelFailure(request, code: "expired", record: record)
+            return answered(cancelFailure(request, code: "expired", record: record))
         }
         record.createState = record.createState ?? .cancelled
         record.lifecycle = record.lifecycle.isDetached
@@ -1869,15 +1900,10 @@ final class SystemScheduleCoordinator {
         record.generation += 1
         record.updatedAt = now()
         guard persist(record, admission: late != nil) else {
-            return cancelFailure(request, code: "local_state_write_failed")
+            return answered(cancelFailure(request, code: "local_state_write_failed"))
         }
         onAdmitted()
-        return await cleanup(
-            record,
-            requestID: request.requestID,
-            slot: slot,
-            stillAuthorized: stillCurrent
-        )
+        return .cleanup(record)
     }
 
     private func cleanup(
