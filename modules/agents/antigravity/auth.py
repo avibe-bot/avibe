@@ -218,7 +218,6 @@ def build_antigravity_auth_env(
     *,
     base_env: Mapping[str, str] | None = None,
     auth_mode: str | None = None,
-    opener_shim_dir: str | None = None,
     cli_path: str | os.PathLike[str] | None = None,
 ) -> dict[str, str]:
     """Build subprocess env for Antigravity ACP auth/status/logout/probe calls."""
@@ -229,8 +228,6 @@ def build_antigravity_auth_env(
         desktop_env = desktop_backend_subprocess_environment("antigravity", cli_path, env)
         if desktop_env is not None:
             env = desktop_env
-    if opener_shim_dir is not None:
-        env["PATH"] = opener_shim_dir + os.pathsep + env.get("PATH", os.defpath)
     env[AGY_CLI_DISABLE_AUTO_UPDATE_ENV] = "true"
     mode = normalize_antigravity_auth_mode(config, auth_mode)
 
@@ -336,13 +333,18 @@ def _passive_status(
 
 def _resolve_and_prepare_auth_subprocess(
     binary: str,
-    env: Mapping[str, str],
+    *,
+    config: Any | None = None,
+    base_env: Mapping[str, str] | None = None,
+    auth_mode: str | None = None,
 ) -> tuple[str, dict[str, str]]:
-    from vibe.desktop_backends import desktop_backend_subprocess_environment
-
     resolved_binary = resolve_antigravity_cli_path(binary)
-    desktop_env = desktop_backend_subprocess_environment("antigravity", resolved_binary, env)
-    return resolved_binary, (desktop_env if desktop_env is not None else dict(env))
+    return resolved_binary, build_antigravity_auth_env(
+        config,
+        base_env=base_env,
+        auth_mode=auth_mode,
+        cli_path=resolved_binary,
+    )
 
 
 async def probe_antigravity_passive_status(
@@ -360,13 +362,17 @@ async def probe_antigravity_passive_status(
     """
     from vibe.desktop_backends import DesktopBackendError
 
-    mode, env, local_creds, missing = _probe_context(config, base_env, auth_mode)
+    mode, _env, local_creds, missing = _probe_context(config, base_env, auth_mode)
     if missing == "missing_api_key":
         return _passive_status(error="missing_api_key")
 
     try:
         resolved_binary, subprocess_env = await asyncio.to_thread(
-            _resolve_and_prepare_auth_subprocess, binary, env
+            _resolve_and_prepare_auth_subprocess,
+            binary,
+            config=config,
+            base_env=base_env,
+            auth_mode=mode,
         )
         cmd = antigravity_acp_command(resolved_binary, login=False)
         async with acp.AcpClient(cmd, env=subprocess_env, request_timeout=timeout) as client:
@@ -418,10 +424,13 @@ async def logout_antigravity_via_acp(
     """Sign out Antigravity via ACP ``logout`` when advertised (no permission bypass)."""
     from vibe.desktop_backends import DesktopBackendError
 
-    env = build_antigravity_auth_env(config, base_env=base_env, auth_mode="oauth-personal")
     try:
         resolved_binary, subprocess_env = await asyncio.to_thread(
-            _resolve_and_prepare_auth_subprocess, binary, env
+            _resolve_and_prepare_auth_subprocess,
+            binary,
+            config=config,
+            base_env=base_env,
+            auth_mode="oauth-personal",
         )
         cmd = antigravity_acp_command(resolved_binary, login=False)
         async with acp.AcpClient(cmd, env=subprocess_env, request_timeout=timeout) as client:
@@ -510,7 +519,11 @@ async def run_antigravity_connection_probe(
         nonlocal active_session_id
         session_id: str | None = None
         resolved_binary, subprocess_env = await asyncio.to_thread(
-            _resolve_and_prepare_auth_subprocess, binary, env
+            _resolve_and_prepare_auth_subprocess,
+            binary,
+            config=config,
+            base_env=base_env,
+            auth_mode=auth_mode,
         )
         cmd = antigravity_acp_command(resolved_binary, login=False)
         async with acp.AcpClient(cmd, cwd=cwd, env=subprocess_env, request_timeout=timeout) as client:

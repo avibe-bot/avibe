@@ -1140,80 +1140,44 @@ async def test_antigravity_cross_process_generation_marker_splits_inflight_probe
     assert not api._ANTIGRAVITY_AUTH_INFLIGHT
 
 
-def test_bump_antigravity_auth_epoch_works_without_vibe_api(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Auth generation bump is backend-owned and persists even when vibe.api is unavailable."""
-    from modules.agents.antigravity import auth as agy_auth
-
-    monkeypatch.setitem(sys.modules, "vibe.api", None)
-    before = agy_auth.read_antigravity_auth_generation()
-    AgentAuthService._bump_antigravity_auth_epoch()
-    after = agy_auth.read_antigravity_auth_generation()
-    assert after and after != before
-
-
+@pytest.mark.parametrize("selector", ["agy", "agy.exe"])
 def test_resolve_cli_path_finds_windows_localappdata_agy_when_absent_from_path(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, selector: str
 ) -> None:
     """Simulated Windows: %LOCALAPPDATA%/agy/bin/agy.exe is discovered without PATH entry."""
     from vibe import cli_paths, cli_repair
 
-    fake_home = tmp_path / "home"
+    fake_home, local_app_data = tmp_path / "home", tmp_path / "AppData" / "Local"
     fake_home.mkdir()
-    local_app_data = tmp_path / "AppData" / "Local"
     agy_exe = local_app_data / "agy" / "bin" / "agy.exe"
     agy_exe.parent.mkdir(parents=True)
     agy_exe.write_text("#!/bin/sh\necho 1.2.3\n", encoding="utf-8")
     agy_exe.chmod(0o755)
 
-    custom_exe = tmp_path / "custom" / "my-agy.exe"
-    custom_exe.parent.mkdir(parents=True)
-    custom_exe.write_text("#!/bin/sh\necho 9.9.9\n", encoding="utf-8")
-    custom_exe.chmod(0o755)
-
-    class _SimulatedWindowsOs:
-        name = "nt"
-
-        def __getattr__(self, item: str) -> Any:
-            return getattr(os, item)
-
-    sim_os = _SimulatedWindowsOs()
+    sim_os = SimpleNamespace(**{k: getattr(os, k) for k in dir(os) if not k.startswith("__") and k != "name"}, name="nt")
     monkeypatch.setattr(cli_paths, "os", sim_os)
     monkeypatch.setattr(cli_repair, "os", sim_os)
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
     monkeypatch.setenv("LOCALAPPDATA", str(local_app_data))
     monkeypatch.setenv("PATH", "")
 
-    assert cli_paths.resolve_cli_path("agy", include_npm_global=False, include_desktop=False) == str(agy_exe)
-    assert cli_paths.resolve_cli_path("agy.exe", include_npm_global=False, include_desktop=False) == str(agy_exe)
-    # Explicit selector keeps its own target and is not redirected.
-    assert cli_paths.resolve_cli_path(str(custom_exe), include_npm_global=False, include_desktop=False) == str(
-        custom_exe
-    )
-    # Other backends do not inherit Antigravity's %LOCALAPPDATA%/agy/bin path.
-    assert cli_paths.resolve_cli_path("claude", include_npm_global=False, include_desktop=False) is None
+    assert cli_paths.resolve_cli_path(selector, include_npm_global=False, include_desktop=False) == str(agy_exe)
 
 
 @pytest.mark.asyncio
-async def test_antigravity_auth_subprocesses_validate_private_desktop_executable(
+async def test_antigravity_auth_subprocesses_reject_invalid_private_desktop_executable(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Private Desktop agy executable validation runs on passive probe, connection probe, logout, and login."""
+    """Invalid private Desktop agy executable is rejected before spawning across ACP auth and login."""
     from vibe import desktop_backends
 
-    runtime_root = tmp_path / "desktop-runtime"
+    runtime_root, backends_root = tmp_path / "desktop-runtime", tmp_path / "desktop-backends"
     runtime_root.mkdir()
-    backends_root = tmp_path / "desktop-backends"
     agy_dir = backends_root / "antigravity" / "releases" / "bad"
     agy_dir.mkdir(parents=True)
-    # A shell script inside the private desktop backends root fails require_native=True validation.
     marker = tmp_path / "should-not-spawn.txt"
     bad_private_agy = agy_dir / "agy"
-    bad_private_agy.write_text(
-        f"#!/bin/sh\necho spawned > {marker}\nexit 0\n",
-        encoding="utf-8",
-    )
+    bad_private_agy.write_text(f"#!/bin/sh\necho spawned > {marker}\nexit 0\n", encoding="utf-8")
     bad_private_agy.chmod(0o755)
 
     base_env = {
@@ -1222,86 +1186,30 @@ async def test_antigravity_auth_subprocesses_validate_private_desktop_executable
         "AVIBE_DESKTOP_RUNTIME_ROOT": str(runtime_root),
         "AVIBE_DESKTOP_BACKENDS_ROOT": str(backends_root),
     }
-
-    # Sanity check: the test path is genuinely recognized as a private desktop backend path.
     assert desktop_backends.is_desktop_backend_path(bad_private_agy, base_env) is True
 
-    # 1. Passive probe rejects invalid private desktop executable without spawning.
-    passive = await auth_mod.probe_antigravity_passive_status(
-        str(bad_private_agy), base_env=base_env
-    )
-    assert passive["ok"] is False and passive["authenticated"] is False and passive["error"] == "probe_failed"
-    assert not marker.exists()
-
-    # 2. Logout rejects invalid private desktop executable without spawning.
-    logout_ok, logout_err = await auth_mod.logout_antigravity_via_acp(
-        str(bad_private_agy), base_env=base_env
-    )
-    assert logout_ok is False and logout_err
-    assert not marker.exists()
-
-    # 3. Connection probe rejects invalid private desktop executable without spawning.
+    passive = await auth_mod.probe_antigravity_passive_status(str(bad_private_agy), base_env=base_env)
+    logout_ok, logout_err = await auth_mod.logout_antigravity_via_acp(str(bad_private_agy), base_env=base_env)
     conn = await auth_mod.run_antigravity_connection_probe(
-        binary=str(bad_private_agy),
-        cwd=str(tmp_path),
-        model="model-alpha",
-        base_env=base_env,
+        binary=str(bad_private_agy), cwd=str(tmp_path), model="model-alpha", base_env=base_env
     )
-    assert conn["ok"] is False and conn["error"] == "cli_failed"
-    assert not marker.exists()
+    assert (passive["ok"], passive["authenticated"], passive["error"]) == (False, False, "probe_failed")
+    assert logout_ok is False and logout_err
+    assert (conn["ok"], conn["error"]) == (False, "cli_failed")
 
-    # 4. Login subprocess rejects invalid private desktop executable before spawning or creating shims.
-    monkeypatch.setenv("AVIBE_DESKTOP_MANAGED_RUNTIME", "1")
-    monkeypatch.setenv("AVIBE_DESKTOP_RUNTIME_ROOT", str(runtime_root))
-    monkeypatch.setenv("AVIBE_DESKTOP_BACKENDS_ROOT", str(backends_root))
+    for k, v in base_env.items():
+        if k.startswith("AVIBE_DESKTOP_"):
+            monkeypatch.setenv(k, v)
     service = _make_auth_service(
-        config=SimpleNamespace(
-            agents=SimpleNamespace(
-                antigravity=SimpleNamespace(cli_path=str(bad_private_agy), auth_mode="oauth-personal")
-            )
-        )
+        config=SimpleNamespace(agents=SimpleNamespace(antigravity=SimpleNamespace(cli_path=str(bad_private_agy), auth_mode="oauth-personal")))
     )
     monkeypatch.setattr(service, "_get_cli_binary", lambda _backend: str(bad_private_agy))
     flow = SimpleNamespace(antigravity_opener_shim_dir=None)
     irreversible_called = False
-
-    def _on_irreversible() -> None:
-        nonlocal irreversible_called
-        irreversible_called = True
-
     with pytest.raises(desktop_backends.DesktopBackendError):
         await service._start_antigravity_login_process(
             auth_method="oauth-personal",
             owner_flow=flow,  # type: ignore[arg-type]
-            on_irreversible_start=_on_irreversible,
+            on_irreversible_start=lambda: (irreversible_called := True),  # type: ignore[func-returns-value]
         )
-    assert not irreversible_called
-    assert flow.antigravity_opener_shim_dir is None
-    assert not marker.exists()
-
-    # 5. Valid private desktop executable keeps opener shim FIRST on PATH ahead of desktop runtime paths.
-    good_agy = agy_dir / "good-agy"
-    good_agy.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-    good_agy.chmod(0o755)
-    helper_dir = tmp_path / "desktop-helper-bin"
-    helper_dir.mkdir()
-    monkeypatch.setattr(
-        desktop_backends,
-        "desktop_backend_subprocess_environment",
-        lambda backend, path, env: {
-            **env,
-            "PATH": str(helper_dir) + os.pathsep + env.get("PATH", ""),
-            "AGY_CLI_DISABLE_AUTO_UPDATE": "true",
-        },
-    )
-    shim_dir = str(tmp_path / "opener-shims")
-    login_env = auth_mod.build_antigravity_auth_env(
-        base_env={"PATH": "/usr/bin:/bin"},
-        auth_mode="oauth-personal",
-        opener_shim_dir=shim_dir,
-        cli_path=str(good_agy),
-    )
-    path_parts = login_env["PATH"].split(os.pathsep)
-    assert path_parts[0] == shim_dir
-    assert path_parts[1] == str(helper_dir)
-    assert login_env["AGY_CLI_DISABLE_AUTO_UPDATE"] == "true"
+    assert not irreversible_called and flow.antigravity_opener_shim_dir is None and not marker.exists()

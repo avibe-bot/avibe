@@ -7061,7 +7061,6 @@ _ANTIGRAVITY_AUTH_INFLIGHT: dict[tuple[Any, ...], _InflightDictEntry] = {}
 
 
 from modules.agents.antigravity.auth import (
-    antigravity_auth_generation_path as _antigravity_auth_generation_path,
     bump_antigravity_auth_epoch as bump_antigravity_auth_epoch,
     read_antigravity_auth_generation as _read_antigravity_auth_generation,
 )

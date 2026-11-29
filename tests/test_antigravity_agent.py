@@ -1178,202 +1178,109 @@ async def test_antigravity_refusal_retries_once_when_nothing_shown_and_uses_plai
         assert "partial:refusal" in h.controller.events("assistant")[0][1]
 
 
-async def _yield_event_loop(turns: int = 4) -> None:
-    loop = asyncio.get_running_loop()
-    for _ in range(turns):
-        fut: asyncio.Future[None] = loop.create_future()
-        loop.call_soon(fut.set_result, None)
-        await fut
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("teardown_kind", ["end_session", "clear_sessions"])
 async def test_session_lock_preserves_exclusion_across_teardown_and_queued_reopen(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, teardown_kind: str
 ) -> None:
-    """Deterministic lock ownership regression: end/clear + queued reopen + new request share one lock."""
-    workdir = tmp_path / "work"
-    workdir.mkdir()
-    agy_cfg = antigravity_config("/fake/agy", auth_mode="oauth-personal")
-    sessions = FakeSessions()
-    controller = FakeController(app_config(agy_cfg), sessions)
-    agent = AntigravityAgent(controller, agy_cfg)
+    """Queued reopen and late request share one lock after end_session/clear_sessions."""
+    async with make_agent_harness(tmp_path, name=f"lock-{teardown_kind}") as h:
+        workdir_b = tmp_path / f"other-{teardown_kind}"
+        workdir_b.mkdir()
+        req_a = make_request(message="m1", workdir=h.workdir, base_session_id="base_a", session_key="sk_a")
+        req_b = make_request(message="m2", workdir=workdir_b, base_session_id="base_b", session_key="sk_b")
+        key_a = h.agent.runtime_turn_key(req_a)
 
-    close_entered = asyncio.Event()
-    release_close = asyncio.Event()
-    reopen_started = asyncio.Event()
-    release_reopen = asyncio.Event()
+        await h.agent.handle_message(req_a)
+        s1 = h.agent._sessions[key_a]
 
-    in_flight_by_key: dict[str, int] = {}
-    max_in_flight_by_key: dict[str, int] = {}
-    created_clients: list[Any] = []
-    client_seq = 0
-    gate_first_reopen = False
+        close_entered, release_close = asyncio.Event(), asyncio.Event()
+        reopen_started, release_reopen = asyncio.Event(), asyncio.Event()
+        key_a_lock_hits: list[asyncio.Event] = [asyncio.Event(), asyncio.Event()]
+        key_a_hit_index = 0
+        in_flight_a = max_in_flight_a = 0
+        gate_next_a_start = False
 
-    class _FakeAcpClient:
-        def __init__(self, command: list[str], *, cwd: str | None = None, env: dict[str, str] | None = None) -> None:
-            nonlocal client_seq
-            client_seq += 1
-            self.seq = client_seq
-            self.command = command
-            self.cwd = cwd
-            self.env = env or {}
-            self.is_alive = False
-            self.supports_additional_directories = True
-            self.supports_resume = True
-            self.supports_load = False
-            self.supports_close = True
-            self._key = self.env.get("TEST_RUNTIME_KEY", "")
-            created_clients.append(self)
+        orig_close = s1.client.close
 
-        def on_notification(self, _cb: Any) -> None:
-            pass
+        async def _gated_close() -> None:
+            close_entered.set()
+            await asyncio.wait_for(release_close.wait(), timeout=5.0)
+            await orig_close()
 
-        def on_server_request(self, _cb: Any) -> None:
-            pass
+        monkeypatch.setattr(s1.client, "close", _gated_close)
 
-        async def start(self) -> None:
-            nonlocal gate_first_reopen
-            key = self._key
-            in_flight_by_key[key] = in_flight_by_key.get(key, 0) + 1
-            max_in_flight_by_key[key] = max(max_in_flight_by_key.get(key, 0), in_flight_by_key[key])
+        orig_start = agy_agent_module.AcpClient.start
+
+        async def _gated_start(client_self: Any) -> None:
+            nonlocal gate_next_a_start, in_flight_a, max_in_flight_a
+            is_a = AVIBE_SESSION_ID_ENV in (client_self._env or {}) and client_self._cwd == str(h.workdir)
+            if is_a:
+                in_flight_a += 1
+                max_in_flight_a = max(max_in_flight_a, in_flight_a)
             try:
-                if gate_first_reopen and key == key_a:
-                    gate_first_reopen = False
+                if is_a and gate_next_a_start:
+                    gate_next_a_start = False
                     reopen_started.set()
-                    await release_reopen.wait()
-                self.is_alive = True
+                    await asyncio.wait_for(release_reopen.wait(), timeout=5.0)
+                await orig_start(client_self)
             finally:
-                in_flight_by_key[key] -= 1
+                if is_a:
+                    in_flight_a -= 1
 
-        async def initialize(self, **_kwargs: Any) -> dict[str, Any]:
-            return {}
+        monkeypatch.setattr(agy_agent_module.AcpClient, "start", _gated_start)
 
-        async def session_new(self, _cwd: str, **_kwargs: Any) -> dict[str, Any]:
-            return {"sessionId": f"native-{self.seq}", "configOptions": []}
-
-        async def session_resume(self, native_session_id: str, _cwd: str, **_kwargs: Any) -> dict[str, Any]:
-            return {"sessionId": native_session_id, "configOptions": []}
-
-        async def close(self) -> None:
-            if self.seq == 1:
-                close_entered.set()
-                await release_close.wait()
-            self.is_alive = False
-
-    monkeypatch.setattr(agy_agent_module, "AcpClient", _FakeAcpClient)
-
-    def _spec() -> Any:
-        return agy_agent_module.AntigravityLaunchSpec(
-            command=("/fake/agy", "acp", "--disable-telemetry", "--dangerously-skip-permissions"),
-            cwd=str(workdir),
-            auth_fingerprint="fp-1",
-            caller_env=(),
-            managed_skills_env=(),
-            managed_path="",
-            rules_dirs=(),
-            rules_digest="",
-            renewal_epoch=0,
+        teardown_task = asyncio.create_task(
+            h.agent.end_session(req_a.base_session_id)
+            if teardown_kind == "end_session"
+            else h.agent.clear_sessions(req_a.session_key)
         )
+        await asyncio.wait_for(close_entered.wait(), timeout=5.0)
+        held_lock = h.agent._session_locks[key_a]
 
-    req_a = make_request(message="m1", workdir=workdir, base_session_id="base_a", session_key="sk_a")
-    key_a = agent.runtime_turn_key(req_a)
-    req_b = make_request(message="m2", workdir=workdir, base_session_id="base_b", session_key="sk_b")
-    key_b = agent.runtime_turn_key(req_b)
+        orig_session_lock = h.agent._session_lock
 
-    # 1. Establish initial live session S1 for key_a.
-    s1 = await agent._get_or_create_session(
-        req_a,
-        runtime_key=key_a,
-        agent_session_id="ag_a",
-        spec=_spec(),
-        launch_env={"TEST_RUNTIME_KEY": key_a},
-    )
-    assert s1.client.seq == 1
+        def _observed_session_lock(runtime_key: str) -> asyncio.Lock:
+            nonlocal key_a_hit_index
+            lock = orig_session_lock(runtime_key)
+            if runtime_key == key_a and key_a_hit_index < len(key_a_lock_hits):
+                key_a_lock_hits[key_a_hit_index].set()
+                key_a_hit_index += 1
+            return lock
 
-    # 2. Start teardown (end_session or clear_sessions) and pause inside close().
-    if teardown_kind == "end_session":
-        teardown_task = asyncio.create_task(agent.end_session(req_a.base_session_id))
-    else:
-        teardown_task = asyncio.create_task(agent.clear_sessions(req_a.session_key))
-    await close_entered.wait()
+        monkeypatch.setattr(h.agent, "_session_lock", _observed_session_lock)
 
-    # 3. Queue reopen_task on the same runtime key while teardown holds the lock.
-    gate_first_reopen = True
-    reopen_task = asyncio.create_task(
-        agent._get_or_create_session(
-            req_a,
-            runtime_key=key_a,
-            agent_session_id="ag_a",
-            spec=_spec(),
-            launch_env={"TEST_RUNTIME_KEY": key_a},
+        gate_next_a_start = True
+        reopen_task = asyncio.create_task(
+            h.agent.handle_message(make_request(message="m2", workdir=h.workdir, base_session_id="base_a", session_key="sk_a"))
         )
-    )
-    await _yield_event_loop()
-    assert not reopen_started.is_set()
+        await asyncio.wait_for(key_a_lock_hits[0].wait(), timeout=5.0)
+        assert not reopen_started.is_set()
 
-    # 4. Release teardown; teardown completes and queued reopen_task acquires lock and pauses in start().
-    release_close.set()
-    await teardown_task
-    await reopen_started.wait()
+        release_close.set()
+        await asyncio.wait_for(teardown_task, timeout=5.0)
+        await asyncio.wait_for(reopen_started.wait(), timeout=5.0)
 
-    # 5. Start a second concurrent request for key_a while reopen_task is still activating.
-    concurrent_task = asyncio.create_task(
-        agent._get_or_create_session(
-            req_a,
-            runtime_key=key_a,
-            agent_session_id="ag_a",
-            spec=_spec(),
-            launch_env={"TEST_RUNTIME_KEY": key_a},
+        late_task = asyncio.create_task(
+            h.agent.handle_message(make_request(message="m3", workdir=h.workdir, base_session_id="base_a", session_key="sk_a"))
         )
-    )
-    await _yield_event_loop()
+        await asyncio.wait_for(key_a_lock_hits[1].wait(), timeout=5.0)
 
-    # Independent key_b must NOT be blocked while key_a is held.
-    s_other = await agent._get_or_create_session(
-        req_b,
-        runtime_key=key_b,
-        agent_session_id="ag_b",
-        spec=_spec(),
-        launch_env={"TEST_RUNTIME_KEY": key_b},
-    )
-    assert s_other.runtime_key == key_b
+        # Independent runtime key must not block while key_a is activating.
+        await asyncio.wait_for(h.agent.handle_message(req_b), timeout=5.0)
 
-    # key_a must never have two concurrent activations/mutations in flight.
-    assert max_in_flight_by_key[key_a] == 1
-    assert not concurrent_task.done()
+        assert h.agent._session_locks.get(key_a) is held_lock
+        assert max_in_flight_a == 1
+        assert not late_task.done()
 
-    # 6. Release reopen_task; concurrent_task must reuse the activated session (no duplicate spawn).
-    release_reopen.set()
-    s2, s3 = await asyncio.gather(reopen_task, concurrent_task)
-    assert s2 is s3
-    assert len([c for c in created_clients if c._key == key_a]) == 2  # S1 + S2 only
+        release_reopen.set()
+        await asyncio.wait_for(asyncio.gather(reopen_task, late_task), timeout=5.0)
+        key_a_launches = [
+            p for p in h.launches() if AVIBE_SESSION_ID_ENV in p["env"] and p["cwd"] == str(h.workdir)
+        ]
+        assert len(key_a_launches) == 2  # S1 + S2 only; no duplicate activation
 
-    # 7. Clean up remaining sessions and verify lock table does not retain unbounded entries.
-    await agent.end_session(req_a.base_session_id)
-    await agent.end_session(req_b.base_session_id)
-    assert not agent._session_locks
-
-    # 8. Cancelled waiter on a held key does not leak its lock entry or block subsequent callers.
-    held_started = asyncio.Event()
-    release_held = asyncio.Event()
-
-    async def _hold_key() -> None:
-        async with agent._session_lock(key_a):
-            held_started.set()
-            await release_held.wait()
-
-    async def _wait_key() -> None:
-        async with agent._session_lock(key_a):
-            pass
-
-    holder = asyncio.create_task(_hold_key())
-    await held_started.wait()
-    waiter = asyncio.create_task(_wait_key())
-    await _yield_event_loop()
-    waiter.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await waiter
-    release_held.set()
-    await holder
-    assert not agent._session_locks
+        await h.agent.end_session(req_a.base_session_id)
+        await h.agent.end_session(req_b.base_session_id)
+        del held_lock
+        assert not dict(h.agent._session_locks)

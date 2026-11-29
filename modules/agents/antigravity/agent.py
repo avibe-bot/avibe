@@ -12,8 +12,8 @@ import os
 import tempfile
 import time
 import uuid
-from collections.abc import AsyncIterator, Mapping, Sequence
-from contextlib import asynccontextmanager
+import weakref
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -558,12 +558,6 @@ def _format_tool_activity(update: AcpToolCallUpdate, state: dict[str, Any]) -> t
     return "\n".join(lines), title
 
 
-@dataclass
-class _KeyedLockEntry:
-    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-    waiters: int = 0
-
-
 class AntigravityAgent(BaseAgent):
     """Avibe agent adapter directly composing ``AcpClient`` for ``agy acp``."""
 
@@ -584,27 +578,19 @@ class AntigravityAgent(BaseAgent):
         )
         self._rules_base_dir = rules_base_dir
         self._sessions: dict[str, _RuntimeSession] = {}
-        self._session_locks: dict[str, _KeyedLockEntry] = {}
+        self._session_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
         self._selection_states: dict[str, _PersistedSelectionState] = {}
         self._steer_attempts: dict[tuple[str, str, str, str], _SteerAttempt] = {}
         self._renewal_epoch: int = 0
         self._shutting_down: bool = False
         self._background_tasks: set[asyncio.Task[Any]] = set()
 
-    @asynccontextmanager
-    async def _session_lock(self, runtime_key: str) -> AsyncIterator[None]:
-        entry = self._session_locks.get(runtime_key)
-        if entry is None:
-            entry = _KeyedLockEntry()
-            self._session_locks[runtime_key] = entry
-        entry.waiters += 1
-        try:
-            async with entry.lock:
-                yield
-        finally:
-            entry.waiters -= 1
-            if entry.waiters == 0 and self._session_locks.get(runtime_key) is entry:
-                self._session_locks.pop(runtime_key, None)
+    def _session_lock(self, runtime_key: str) -> asyncio.Lock:
+        lock = self._session_locks.get(runtime_key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._session_locks[runtime_key] = lock
+        return lock
 
     def _activation_registry(self):
         return getattr(self.controller, "runtime_activation", None)
