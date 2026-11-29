@@ -73,6 +73,24 @@ def _live_transaction():
         yield db, owner, int(time.time())
 
 
+def invocation():
+    _enabled()
+    from core.handlers import device_schedule
+    return device_schedule.invocation()
+
+
+def create_request(ctx, operation, args, *, device=None, wait=0):
+    _enabled()
+    from core.handlers import device_schedule
+    return device_schedule.create_request(ctx, operation, args, device=device, wait=wait)
+
+
+def list_items(ctx, capability, *, device=None):
+    _enabled()
+    from core.handlers import device_schedule
+    return device_schedule.list_items(ctx, capability, device=device)
+
+
 def issue_link(viewer, instance, data):
     _enabled()
     object_fields(data, {'challenge'}, {'mode'})

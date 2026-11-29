@@ -58,7 +58,7 @@ def _rows(db, owner, now):
 
 
 @contextmanager
-def _release(*, ctx=None, token=None, existing_queue=False):
+def _release(*, ctx=None, token=None, existing_queue=False, registry_write=False):
     from core.handlers.devices import _enabled, _scope
     _enabled()
     auth = _caller(ctx) if token is None else None
@@ -73,40 +73,38 @@ def _release(*, ctx=None, token=None, existing_queue=False):
     if not mobile_read_proof.prepare_schedule_proof():
         raise MobileError('instance_eligibility_unavailable', 503)
     with config_file_lock(), get_cached_sqlite_engine().begin() as db:
-        db.exec_driver_sql('BEGIN IMMEDIATE')
         config = V2Config.load()
         instance, binding, pairing = _scope(config)
+        db.exec_driver_sql('BEGIN IMMEDIATE' if registry_write else 'BEGIN')
+        started = time.monotonic()
+        proof = mobile_read_proof.validate_schedule_proof_locked(config, db)
+        if not proof or (proof.instance_id, proof.binding, proof.pairing_epoch) != (instance, binding, pairing) or not (
+                proof.owner_subject and 0 <= proof.age_seconds < 180):
+            raise MobileError('instance_eligibility_unavailable', 503)
+        owner = links.Owner(binding, instance, proof.owner_subject, pairing)
         now = int(time.time())
+        row = None
         if token is not None:
             row = links.known_device(db, token, now)
-            if (row['instance_id'], row['binding']) != (instance, binding):
-                raise MobileError('instance_not_eligible', 403)
-        # Submission of a retained receipt must never initialize an empty
-        # queue and mistake missing storage for an invisible request.
+            links.require_owner(row, owner)
+        else:
+            if auth.is_remote and (auth.subject, auth.instance_id) != (owner.subject, owner.instance):
+                raise MobileError('instance_access_forbidden', 403)
+            _session(db, ctx.session_id, auth, edit=True)
+        if not links.active_link_locked(db, instance_id=instance, binding=binding, owner_subject=owner.subject,
+                                        pairing_epoch=pairing, now=now):
+            raise MobileError('device_unavailable', 409)
         store = MobileStore(existing_only=existing_queue)
         if not existing_queue:
             queue.install(store)
         with store.transaction() as private:
-            proof = mobile_read_proof.validate_schedule_proof_locked(config, db, health_conn=private)
-            if not proof or (proof.instance_id, proof.binding, proof.pairing_epoch) != (instance, binding, pairing) or not (
-                    proof.owner_subject and 0 <= proof.age_seconds < 180):
+            # A blocked private writer cannot extend the proof or the idle window.
+            if proof.age_seconds + time.monotonic() - started >= 180:
                 raise MobileError('instance_eligibility_unavailable', 503)
-            # Taking the private writer can block. Use the time at release,
-            # not the earlier preflight time, for idle expiry of this bearer.
             now = int(time.time())
-            owner = links.Owner(binding, instance, proof.owner_subject, pairing)
-            if token is not None:
-                row = links.known_device(db, token, now)
-            if not links.active_link_locked(db, instance_id=instance, binding=binding, owner_subject=owner.subject,
-                                            pairing_epoch=pairing, now=now):
-                raise MobileError('device_unavailable', 409)
-            if token is not None:
-                links.require_owner(row, owner)
-            else:
-                if auth.is_remote and (auth.subject, auth.instance_id) != (owner.subject, owner.instance):
-                    raise MobileError('instance_access_forbidden', 403)
-                _session(db, ctx.session_id, auth, edit=True)
-            yield db, private, owner, now, row if token is not None else None
+            if row is not None and row['last_seen'] <= now-links.IDLE:
+                raise MobileError('link_revoked', 403)
+            yield db, private, owner, now, row
 
 
 def _target(row):

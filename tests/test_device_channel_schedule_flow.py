@@ -10,7 +10,6 @@ from storage.db import get_cached_sqlite_engine
 from storage.models import agent_sessions
 from tests.test_device_channel_service import candidate, enrollment as enrollment
 from vibe import ui_server, ui_device_channel_routes as routes
-from vibe.authorization import instance_owner_context
 
 
 @pytest.fixture
@@ -21,15 +20,17 @@ def flow(enrollment, monkeypatch):
     devices.report_manifest(token, {'contract':1,'app_version':'1','os_version':'1','timezone':'UTC','capabilities':{'alarm':'authorized'}})
     monkeypatch.setattr(device_schedule, 'V2Config', devices.V2Config)
     proof = SimpleNamespace(instance_id='instance', binding='binding', pairing_epoch='epoch', owner_subject='person', age_seconds=1)
-    def validate(config, db, *, health_conn):
-        assert db.in_transaction() and health_conn.in_transaction
+    def validate(config, db):
+        assert db.connection.driver_connection.in_transaction
         return proof
     provider = SimpleNamespace(prepare_schedule_proof=lambda: True, validate_schedule_proof_locked=validate)
     monkeypatch.setattr(device_schedule, 'mobile_read_proof', provider)
     with get_cached_sqlite_engine().begin() as db:
         db.execute(agent_sessions.insert().values(id='source',agent_backend='fixture',agent_variant='default',session_anchor='source',
                    native_session_id='source',status='active',metadata_json='{}',created_at='2026-01-01T00:00:00Z',updated_at='2026-01-01T00:00:00Z'))
-    ctx = devices.Invocation('source', instance_owner_context())
+    monkeypatch.setenv('AVIBE_SESSION_ID', 'source')
+    ctx = devices.invocation()
+    assert ctx.session_id == 'source'
     client = ui_server.app.test_client()
     def post(path,data):
         return client.post(path,json=data,headers={'Authorization':'Bearer '+token})
