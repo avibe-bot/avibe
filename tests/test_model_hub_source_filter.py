@@ -20,6 +20,7 @@ from core.handlers.model_hub import source_filter as source_filter_module
 from core.handlers.model_hub.hosted_tools import freeze_turn_tools, hop_hosted_tools
 from modules.agents.vibey.tools import _hosted_result
 from tests.test_model_hub_hosted_tools_resolution import OPENAI, _config, _evidence, _spec_for
+from vibe.backend_model_catalog import hosted_tool_spec
 from tests.test_model_hub_search_chain import answers, owner, wire
 
 
@@ -48,7 +49,9 @@ def filtered_owner(tmp_path):
 
 
 async def search(service, query="query"):
-    turn = service.freeze_turn_hosted_tools(service.store.load())
+    turn = freeze_turn_tools(
+        service.store.load(), evidence=service.hosted_evidence(), spec_for=hosted_tool_spec, source_filter=True,
+    )
     assert turn.source_filter
     return await service.run_hosted_tool("web_search", {"arguments": {"query": query}}, turn=turn)
 
@@ -60,7 +63,7 @@ def test_the_experiment_makes_every_web_search_reach_the_gateway(tmp_path):
     plain = freeze_turn_tools(_config(), evidence=evidence, spec_for=_spec_for)
     assert hop_hosted_tools(plain, OPENAI, "gpt-6-astra", evidence=evidence, spec_for=_spec_for)["web_search"]["native"] == "assumed"
     on = _config({"web_search": ModelHubHostedToolConfig(source_filter=True)})
-    turn = freeze_turn_tools(on, evidence=evidence, spec_for=_spec_for)
+    turn = freeze_turn_tools(on, evidence=evidence, spec_for=_spec_for, source_filter=True)
     assert turn.source_filter and turn.prefer_native is False
     assert hop_hosted_tools(turn, OPENAI, "gpt-6-astra", evidence=evidence, spec_for=_spec_for)["web_search"] == {
         "native": "unsupported", "replay": "unsupported",

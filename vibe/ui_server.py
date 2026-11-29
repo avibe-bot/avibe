@@ -5560,6 +5560,12 @@ def _config_payload_for_context(config: Any, authorization_context: Any) -> dict
         if authorization_context is None or not authorization_context.is_instance_owner:
             for key in ("direct", "public_relay_trial"):
                 result["remote_access"]["vibe_cloud"].pop(key, None)
+            # Members can manage ordinary config, but this Owner-only policy
+            # names private Sessions. Redact only the HTTP projection: saves
+            # must still use the complete persistence serializer.
+            web_search = result["model_hub"].get("hosted_tools", {}).get("web_search", {})
+            web_search.pop("source_filter_policy", None)
+            web_search.pop("source_filter", None)
         return result
     return api.non_owner_config_payload(config)
 
@@ -6133,9 +6139,33 @@ async def model_hub_source_filter_put(starlette_request: FastAPIRequest):
 
         try:
             body = _model_hub_json_object("invalid_parameter")
-            if set(body) != {"enabled"}:
+            return _model_hub_success(**await _model_hub_service().set_source_filter(body))
+        except ModelHubError as exc:
+            return _model_hub_error(exc)
+
+    return await _dispatch_native_ui_request(starlette_request, handler)
+
+
+@app.get("/api/settings/experimental/source-filter/sessions", include_in_schema=False)
+async def model_hub_source_filter_sessions(starlette_request: FastAPIRequest):
+    async def handler():
+        from core.handlers.model_hub import ModelHubError
+
+        try:
+            query = dict(starlette_request.query_params)
+            if set(query) - {"q", "include_background", "page", "limit"}:
                 raise ModelHubError("invalid_parameter", status=400)
-            return _model_hub_success(**await _model_hub_service().set_source_filter(body["enabled"]))
+            background = query.get("include_background", "false")
+            if background not in {"true", "false", "1", "0"}:
+                raise ModelHubError("invalid_parameter", status=400)
+            try:
+                page, limit = int(query.get("page", "1")), int(query.get("limit", "50"))
+            except ValueError:
+                raise ModelHubError("invalid_parameter", status=400) from None
+            return _model_hub_success(**await _model_hub_service().source_filter_sessions({
+                "q": query.get("q", ""), "include_background": background in {"true", "1"},
+                "page": page, "limit": limit,
+            }))
         except ModelHubError as exc:
             return _model_hub_error(exc)
 
