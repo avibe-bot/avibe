@@ -9143,7 +9143,7 @@ class ScheduledTaskService:
                 metadata_allows_harness_runtime,
             )
 
-            if request.request_type == "watch" and self.request_store.sqlite_backend is not None:
+            if request.request_type not in {"scheduled", "task_run"} and self.request_store.sqlite_backend is not None:
                 admitted = await self._store_step(self.request_store.sqlite_backend.get_run_authority, request.id)
                 request = replace(request, metadata=admitted.dispatch_metadata(request.metadata))
             if (

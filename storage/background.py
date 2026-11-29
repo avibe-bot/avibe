@@ -4362,7 +4362,11 @@ class SQLiteBackgroundTaskStore:
             if report and run_payload is not None:
                 run_values = self._run_values(run_payload)
                 _pin_run_to_definition_agent(conn, run_values, agent_name=values.get("agent_name"))
-                enqueue_run_in_connection(conn, run_values)
+                from storage.message_deliveries import run_authority
+
+                actor = (run_authority(conn, expected_uncanceled_run_id) if expected_uncanceled_run_id
+                         else DeliveryAuthority.from_metadata(stored_object(values["metadata_json"])))
+                enqueue_run_in_connection(conn, run_values, admission=actor)
             if repeat_failure_key:
                 # Bind the notice decision to the actual command Run, never to the
                 # definition or a hypothetical escalation. A refused transaction
@@ -4454,7 +4458,9 @@ class SQLiteBackgroundTaskStore:
                     return False
                 run_values["agent_id"] = identity["id"]
                 run_values["agent_name"] = identity["name"]
-            enqueue_run_in_connection(conn, run_values)
+            from storage.message_deliveries import run_authority
+
+            enqueue_run_in_connection(conn, run_values, admission=run_authority(conn, parent_run_id))
             return True
 
         return _retry_run_update_write(self.engine, write)
@@ -4491,7 +4497,20 @@ class SQLiteBackgroundTaskStore:
                 values["agent_id"] = identity["id"]
                 values["agent_name"] = identity["name"]
                 values["agent_backend"] = identity["backend"]
-            enqueue_run_in_connection(conn, values)
+            # Generic outbox producers supply host-built admission metadata (the
+            # authenticated click/delegation or the requester of a root hook).
+            # Neither a nested routing overlay nor a serialized pin is authority.
+            # An id-only scheduled fire is exceptional: its actor lives on the
+            # definition and must be captured here, under the same transaction.
+            if values["run_type"] in {"scheduled", "task_run"}:
+                raw = conn.scalar(select(run_definitions.c.metadata_json).where(
+                    run_definitions.c.id == values["definition_id"],
+                    run_definitions.c.definition_type == "scheduled",
+                ))
+                actor = DeliveryAuthority.from_metadata(stored_object(raw))
+            else:
+                actor = DeliveryAuthority.from_metadata(payload.get("metadata", {}))
+            enqueue_run_in_connection(conn, values, admission=actor)
 
     def enqueue_callback_run(
         self,

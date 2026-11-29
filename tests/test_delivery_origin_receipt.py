@@ -61,7 +61,7 @@ def test_released_scheduler_does_not_ignore_a_damaged_container(top, broken):
 
 
 @pytest.mark.parametrize("represented", [False, True])
-def test_origin_survives_released_history_append_and_materialization(tmp_path, represented, monkeypatch):
+def test_origin_survives_released_history_append_and_materialization(tmp_path, represented):
     engine = create_sqlite_engine(tmp_path / "receipt.sqlite")
     schema.create_all(engine)
     with engine.begin() as conn:
@@ -119,25 +119,10 @@ def test_origin_survives_released_history_append_and_materialization(tmp_path, r
         accepted = store.get_delivery(conn, row["id"])
         assert accepted["snapshot_json"] is None
         assert store.execution_authority(conn, accepted).snapshot == (MEMBER if represented else None)
-    # An independently restored native poll names this exact Turn, Session and attempt.
-    from modules.agents.opencode.caller_context import reconcile_poll_authority
-
-    monkeypatch.setattr("storage.db.get_cached_sqlite_engine", lambda: engine)
-    link = dict(
-        target_session_id="ses_authority", logical_turn_id="turn", attempt_id="attempt", native_session_id="native"
-    )
-    repaired = reconcile_poll_authority({}, **link)
-    assert repaired.get("AVIBE_CALLER_REMOTE") == ("1" if represented else None)
-    if represented:
-        assert json.loads(repaired["AVIBE_CALLER_RESOURCE_CONTEXT"]) == MEMBER
-    for mismatch in (
-        {"attempt_id": "other"},
-        {"target_session_id": "elsewhere"},
-        {"logical_turn_id": "absent"},
-        {"native_session_id": "successor"},
-    ):
-        rejected = reconcile_poll_authority({}, **{**link, **mismatch})
-        assert rejected["AVIBE_CALLER_REMOTE"] == "1" and json.loads(rejected["AVIBE_CALLER_RESOURCE_CONTEXT"]) == {}
+    # Restart resolves the accepted Turn, not a restored native poll's environment.
+    with engine.connect() as conn:
+        turn = store.get_turn(conn, "turn")
+        assert store.turn_authority(conn, turn).snapshot == (MEMBER if represented else None)
     with engine.begin() as conn:
         for event in (
             {"authority_schema": 1},

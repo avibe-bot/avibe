@@ -164,13 +164,9 @@ def _json_object(value: Any) -> dict[str, Any]:
 
 def _history(value: Any) -> dict[str, Any]:
     parsed = _json_object(value)
-    if type(parsed.get("version")) is not int or parsed["version"] != 1:
-        events = None
-    else:
-        events = parsed.get("events")
-        if isinstance(events, list) and any(not isinstance(e, dict) or not isinstance(e.get("kind"), str)
-                                            or not e["kind"].strip() for e in events):
-            events = None
+    # Lifecycle readers must still see a released retry hold even when its
+    # admission receipt is unreadable. Validate the latter only at authority use.
+    events = parsed.get("events")
     return {
         "version": 1,
         "events": list(events) if isinstance(events, list) else [],
@@ -680,7 +676,12 @@ def _record_decision(row: Mapping[str, Any], record: Mapping[str, Any]) -> Deliv
     if not record or record.get("session_id") != row.get("session_id"):
         return REFUSED
     metadata = authority_metadata(record.get("metadata_json"))
-    events = _history(row.get("delivery_history_json"))["events"]
+    history = _json_object(row.get("delivery_history_json"))
+    events = history.get("events")
+    if (type(history.get("version")) is not int or history["version"] != 1
+            or not isinstance(events, list) or any(not isinstance(e, dict) or not isinstance(e.get("kind"), str)
+                                                  or not e["kind"].strip() for e in events)):
+        return REFUSED
     expected = "_delivery_actor_version" in metadata
     if expected and (type(metadata["_delivery_actor_version"]) is not int or metadata["_delivery_actor_version"] != 1):
         return REFUSED
@@ -777,16 +778,20 @@ def run_authority(
     return actor
 
 
-def turn_authority(conn: Connection, turn: Mapping[str, Any]) -> DeliveryAuthority:
-    rows = initial_deliveries_for_turn(conn, str(turn["id"]))
+def turn_authority(
+    conn: Connection, turn: Mapping[str, Any], rows: list[dict[str, Any]] | None = None,
+) -> DeliveryAuthority:
+    """Resolve the ordered initial inputs under the same read as preflight."""
+    if rows is None:
+        rows = initial_deliveries_for_turn(conn, str(turn["id"]))
     if not rows or rows[0]["id"] != turn["initial_delivery_id"]:
         return REFUSED
+    for position, row in enumerate(rows):
+        if (row["session_id"] != turn["session_id"] or row.get("turn_id") != turn["id"]
+                or row.get("turn_role") != "initial" or row.get("turn_position") != position):
+            return REFUSED
     admitted = execution_authority(conn, rows[0])
-    if rows[0]["session_id"] != turn["session_id"] or any(
-        row["session_id"] != turn["session_id"] or execution_authority(conn, row) != admitted for row in rows[1:]
-    ):
-        return REFUSED
-    return admitted
+    return admitted if all(execution_authority(conn, row) == admitted for row in rows[1:]) else REFUSED
 
 
 def delivery_has_remote_resource_context(row: dict[str, Any]) -> bool:
@@ -833,7 +838,7 @@ def public_message_metadata(
         if isinstance(value, dict):
             return {
                 key: without_private_fields(item) for key, item in value.items()
-                if key not in {"resource_user_context", "delegated_memory_owner"}
+                if key not in {"resource_user_context", "delegated_memory_owner", "_delivery_actor_version"}
                 and not str(key).startswith(("_web_push_", "_memory_"))
                 and (include_local_error_detail or key != "local_error_detail")
             }
@@ -1984,6 +1989,11 @@ def materialize_acceptance(
     ):
         return None
     snapshot = _verified_snapshot(delivery)
+    admitted = _record_decision(delivery, snapshot)
+    if admitted.represented:
+        metadata = authority_metadata(snapshot.get("metadata_json"))
+        admitted.write_metadata(metadata)
+        snapshot = {**snapshot, "metadata_json": _canonical_json(metadata)}
     now = turn_now_iso()
     position = int(
         conn.execute(

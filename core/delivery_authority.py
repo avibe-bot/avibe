@@ -63,9 +63,12 @@ class DeliveryAuthority:
             return True
         if self.origin is not Origin.REPRESENTED:
             return False
-        from storage.resource_access_service import resource_user_context_from_metadata
+        from storage.resource_access_service import ResourceAccessError, resource_user_context_from_metadata
 
-        context = resource_user_context_from_metadata({RESOURCE_KEY: self.snapshot})
+        try:
+            context = resource_user_context_from_metadata({RESOURCE_KEY: self.snapshot})
+        except (ResourceAccessError, OSError):
+            return False
         return bool(context and context.is_instance_owner)
 
     def encode_run_pin(self, run_id: str) -> str:

@@ -32,6 +32,7 @@ from sqlalchemy import and_, exists, literal, or_, select, update
 from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.exc import OperationalError
 
+from core.delivery_authority import DeliveryAuthority
 from core.delivery_target import normalize_message_kind
 from core.agent_input import AgentInputMetadata, harness_hint, harness_source
 from core.backend_failure import backend_failure_notification_output, harness_run_identity
@@ -2252,10 +2253,12 @@ class SessionTurnManager:
     def _remote_delivery_execution_denial(
         conn: Connection,
         delivery: dict[str, Any],
+        admitted: DeliveryAuthority | None = None,
     ) -> str | None:
         """Recheck deferred remote chat authority immediately before execution."""
 
-        admitted = delivery_store.execution_authority(conn, delivery)
+        if admitted is None:
+            admitted = delivery_store.execution_authority(conn, delivery)
         if not admitted.represented:
             return None
 
@@ -2586,12 +2589,13 @@ class SessionTurnManager:
         self,
         context: "MessageContext",
         delivery: dict[str, Any],
+        *, admitted: DeliveryAuthority | None = None,
     ) -> dict[str, Any]:
         """Restore dispatch inputs only from the durable Delivery snapshot."""
 
         with self._sqlite_engine().connect() as conn:
             payload = delivery_store.execution_delivery_payload(conn, delivery)
-            context.delivery_authority = delivery_store.execution_authority(conn, delivery)
+            context.delivery_authority = admitted if admitted is not None else delivery_store.execution_authority(conn, delivery)
         context.platform = str(payload.get("platform") or context.platform or "avibe")
         native_message_id = str(payload.get("native_message_id") or "").strip()
         context.message_id = (
@@ -2707,10 +2711,11 @@ class SessionTurnManager:
         self,
         context: "MessageContext",
         deliveries: list[dict[str, Any]],
+        *, admitted: DeliveryAuthority | None = None,
     ) -> dict[str, Any]:
         if not deliveries:
             raise RuntimeError("a durable Turn has no initial Delivery batch")
-        first = self._hydrate_delivery_context(context, deliveries[0])
+        first = self._hydrate_delivery_context(context, deliveries[0], admitted=admitted)
         payloads = [delivery_store.delivery_payload(row) for row in deliveries]
         attachments = [
             attachment
@@ -2726,7 +2731,7 @@ class SessionTurnManager:
         harness_sources = _batch_harness_sources(first, payloads)
         harness_hints = []
         with self._sqlite_engine().connect() as conn:
-            if any(delivery_store.execution_authority(conn, row) != context.delivery_authority for row in deliveries[1:]):
+            if admitted is None and any(delivery_store.execution_authority(conn, row) != context.delivery_authority for row in deliveries[1:]):
                 raise ValueError("incompatible initial Delivery authorities")
             specs = resolve_attachment_specs(
                 conn,
@@ -4631,14 +4636,9 @@ class SessionTurnManager:
                     str(row["id"]) for row in deliveries
                     if delivery_store.is_vibey_resume_payload(delivery_store.delivery_payload(row))
                 )
-            remote_authorization_denials = {
-                str(row["id"]): reason
-                for row in deliveries
-                if (
-                    reason := self._remote_delivery_execution_denial(conn, row)
-                )
-                is not None
-            }
+            admitted = delivery_store.turn_authority(conn, turn, deliveries)
+            denial = self._remote_delivery_execution_denial(conn, fresh_delivery, admitted)
+            remote_authorization_denials = {str(row["id"]): denial for row in deliveries} if denial else {}
             run_ids = list(
                 dict.fromkeys(
                     run_id
@@ -4724,7 +4724,7 @@ class SessionTurnManager:
                 await self._resume_post_terminal(str(turn["session_id"]))
             return False
         try:
-            source, text = self._prepare_turn_dispatch(resolved, turn, deliveries)
+            source, text = self._prepare_turn_dispatch(resolved, turn, deliveries, admitted=admitted)
         except Exception:
             logger.exception(
                 "durable native start failed during pre-dispatch preparation for Turn=%s",
@@ -4774,11 +4774,15 @@ class SessionTurnManager:
         resolved: "MessageContext",
         turn: dict[str, Any],
         deliveries: list[dict[str, Any]],
+        *, admitted: DeliveryAuthority | None = None,
     ) -> tuple[str, str]:
         """Hydrate a durable Turn's routing context from its initial Deliveries: its source and text."""
 
         delivery = deliveries[0]
-        delivery_payload = self._hydrate_delivery_batch_context(resolved, deliveries)
+        if admitted is None:
+            with self._sqlite_engine().connect() as conn:
+                admitted = delivery_store.turn_authority(conn, turn, deliveries)
+        delivery_payload = self._hydrate_delivery_batch_context(resolved, deliveries, admitted=admitted)
         resolved.platform_specific["turn_token"] = str(turn["id"])
         resolved.platform_specific["delivery_start_attempt_id"] = str(turn["start_attempt_id"])
         provenance = delivery_store.scheduled_delivery_provenance(delivery_payload)
