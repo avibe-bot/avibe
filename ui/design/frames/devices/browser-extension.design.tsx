@@ -123,6 +123,7 @@ const deviceActivity: DeviceActivity[] = [
 
 const devicesRoute = '/settings/remote-access';
 const devicesFixtures = settingsFixtures();
+const mockFixtures = { bots: [], api: { '/api/session': { remote: false } } };
 
 // ----- Chat fixtures -----
 
@@ -320,7 +321,7 @@ const designFrames = frames([
       >
         <DesktopScreen
           overlay={
-            <div className="absolute right-6 top-5 z-20">
+            <div className="absolute right-4 top-3 z-20">
               <ExtensionLinkCard instanceName="alex" account={ACCOUNT} />
             </div>
           }
@@ -389,6 +390,7 @@ const designFrames = frames([
     height: 580,
     status: 'proposed',
     themes: ['light', 'dark'],
+    fixtures: mockFixtures,
     render: () => (
       <ChromeBrowserWindow
         url="https://billing.acme.com/invoices"
@@ -408,6 +410,7 @@ const designFrames = frames([
     height: 760,
     status: 'proposed',
     themes: ['light', 'dark'],
+    fixtures: mockFixtures,
     render: () => (
       <ChromeBrowserWindow
         url="https://billing.acme.com/invoices"
@@ -425,6 +428,7 @@ const designFrames = frames([
     height: 580,
     status: 'proposed',
     themes: ['light', 'dark'],
+    fixtures: mockFixtures,
     render: () => (
       <ChromeBrowserWindow
         url="https://billing.acme.com/invoices"
@@ -456,6 +460,7 @@ const designFrames = frames([
     height: 620,
     status: 'proposed',
     themes: ['light', 'dark'],
+    fixtures: mockFixtures,
     render: () => (
       <ChromeBrowserWindow
         url="https://billing.acme.com/invoices"

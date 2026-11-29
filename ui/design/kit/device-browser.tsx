@@ -217,30 +217,30 @@ export function ExtensionLinkCard({
 }) {
   const d = useDraft();
   return (
-    <div className="w-[372px] rounded-2xl border border-border-strong bg-popover p-5 text-popover-foreground shadow-elevation-3">
+    <div className="w-[336px] rounded-2xl border border-border-strong bg-popover p-4 text-popover-foreground shadow-elevation-3">
       <div className="flex items-start gap-3">
-        <div className="grid size-10 shrink-0 place-items-center rounded-xl bg-mint-soft">
-          <img src={logo} alt="Avibe" className="size-6 rounded-md object-contain" />
+        <div className="grid size-9 shrink-0 place-items-center rounded-xl bg-mint-soft">
+          <img src={logo} alt="Avibe" className="size-5 rounded-md object-contain" />
         </div>
         <div className="min-w-0 flex-1">
-          <h2 className="text-[15px] font-semibold leading-snug text-foreground">
+          <h2 className="text-[14px] font-semibold leading-snug text-foreground">
             {d(`把这个浏览器连到 ${instanceName}？`, `Connect this browser to ${instanceName}?`)}
           </h2>
           <p className="mt-1 text-[12px] leading-relaxed text-muted">
             <KeptTail
               text={d(
-                `已用 ${account} 登录。连上后，只有你主动交出的标签页分组，Agent 才能看到和操作。`,
-                `Signed in as ${account}. Agents can only see and use tab groups you hand over.`,
+                `已用 ${account} 登录。只有你交出的标签页分组，Agent 才能看到和操作。`,
+                `Signed in as ${account}. Agents can only use tab groups you hand over.`,
               )}
             />
           </p>
         </div>
       </div>
-      <div className="mt-4 flex items-center justify-end gap-2">
-        <Button variant="ghost" size="sm">
+      <div className="mt-3.5 flex items-center justify-end gap-2">
+        <Button variant="ghost" size="xs">
           {d('暂不', 'Not now')}
         </Button>
-        <Button variant="brand" size="sm">
+        <Button variant="brand" size="xs">
           {d('连接这个浏览器', 'Connect browser')}
         </Button>
       </div>
@@ -282,7 +282,7 @@ export function BrowserDeviceDetailDialog() {
           <dt className="text-muted">{d('账号', 'Account')}</dt>
           <dd className="text-foreground">alex@example.test</dd>
           <dt className="text-muted">{d('已连接于', 'Linked')}</dt>
-          <dd className="text-foreground">{d('今天 09:15', 'Today 09:15')}</dd>
+          <dd className="text-foreground">{d('今天 07:32', 'Today 07:32')}</dd>
         </dl>
 
         <div className="border-t border-border">
@@ -317,7 +317,7 @@ export function BrowserDeviceDetailDialog() {
           </div>
           <div className="flex items-baseline gap-3 px-6 py-1.5 max-md:px-5">
             <span className="w-20 shrink-0 text-[11px] tabular-nums text-muted">
-              {d('今天 09:42', 'Today 09:42')}
+              {d('今天 07:32', 'Today 07:32')}
             </span>
             <span className="min-w-0 flex-1 text-[12px] leading-relaxed text-foreground">
               {d(
