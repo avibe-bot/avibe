@@ -25,9 +25,10 @@ const isEn = typeof window !== 'undefined' && new URLSearchParams(window.locatio
 const tText = (zh: string, en: string) => (isEn ? en : zh);
 
 const SHORT_TITLE = tText('登录跳转修复', 'Auth redirect fix');
+const ACP_TITLE = 'Any ACP Agent design frames';
 const LONG_TITLE = tText(
-  '移动端 WebView 切换网络后的 SSE 断线重连与本地消息同步核对清单',
-  'Mobile WebView SSE reconnect and local message sync verification checklist after network switch',
+  'Fix Chat disclosure flash and ActivityGroup collapse 移动端网络切换核对清单',
+  'Fix Chat disclosure flash and ActivityGroup collapse reconnect verification checklist',
 );
 const BOT_NAME = tText('产品伙伴', 'Product Partner');
 
@@ -43,21 +44,38 @@ const mentionBots = [
 const conversation = [
   userSays(
     tText(
-      '把登录跳转的修复和 WebView 弱网重连核对都派出去，顺便抄送产品伙伴。',
-      'Kick off both the auth redirect fix and the WebView reconnect audit, and loop in Product Partner.',
+      '把 ACP 设计图、登录跳转修复和弱网重连核对都派出去，顺便抄送产品伙伴。',
+      'Dispatch the ACP design frames, auth redirect fix, and reconnect audit, and loop in Product Partner.',
     ),
     12,
   ),
   agentSays(
     tText(
-      '好，已经起了一个后台 @<agent:vibey>（[发版前检查](#<sesw34zgzgcvp>)），并把长链路排查交给了 #seslongtitle1，同时抄送 @<bot:product> 跟进验收。另外日志里提到的旧编号 #<sesmissing99> 在当前工作区找不到，所以保留原样；文档里的示例 `#<sesw34zgzgcvp>` 也不会被改写。',
-      'Done — I started a background @<agent:vibey> ([release check](#<sesw34zgzgcvp>)), handed the reconnect audit to #seslongtitle1, and looped in @<bot:product> for review. The stale id #<sesmissing99> from the log does not resolve here so it stays plain text, and inline code `#<sesw34zgzgcvp>` is left untouched.',
+      [
+        '### 本轮派发与跟进 #<sesw34zgzgcvp>',
+        '',
+        'ACP 的设计图已经派给 Gemini（#<sesacpdesign1>），后台 @<agent:vibey> 正在跟进 [发版前检查](#<sesw34zgzgcvp>)，同时抄送 @<bot:product> 复核。这一句故意不放任何芯片，用来直接对照段落上下行距是否因为嵌入芯片而发生跳动。',
+        '',
+        '- 会话链接：#seslongtitle1',
+        '- **重点跟进 #<sesw34zgzgcvp> 与 @<bot:product>（@<agent:vibey>）的回归结果**',
+        '- 旧编号 #<sesmissing99> 在当前工作区找不到所以保留原样，行内代码 `#<sesw34zgzgcvp>` 不改写',
+      ].join('\n'),
+      [
+        '### Dispatch summary #<sesw34zgzgcvp>',
+        '',
+        'Sent the ACP design frames to Gemini (#<sesacpdesign1>), started @<agent:vibey> on [release check](#<sesw34zgzgcvp>), and looped in @<bot:product> for review. This plain trailing sentence carries no chips so you can compare line spacing directly against the lines above.',
+        '',
+        '- Session link: #seslongtitle1',
+        '- **Priority sign-off for #<sesw34zgzgcvp> with @<bot:product> (@<agent:vibey>)**',
+        '- Stale id #<sesmissing99> stays verbatim, and inline code `#<sesw34zgzgcvp>` is untouched',
+      ].join('\n'),
     ),
     8,
     {
       content: {
         references: [
           { kind: 'session', session_id: 'sesw34zgzgcvp', title: SHORT_TITLE, openable: true },
+          { kind: 'session', session_id: 'sesacpdesign1', title: ACP_TITLE, openable: true },
           { kind: 'session', session_id: 'seslongtitle1', title: LONG_TITLE, openable: true },
           { kind: 'bot', handle: 'product', display_name: BOT_NAME },
           { kind: 'agent', name: 'vibey' },
@@ -151,7 +169,7 @@ const designFrames = frames([
     name: 'phone',
     title: '会话 · Agent 回复里的 Session 与 Bot 引用 · 手机 390',
     width: 390,
-    height: 760,
+    height: 860,
     status: 'shipped',
     themes: ['light'],
     route: chatRoute(),

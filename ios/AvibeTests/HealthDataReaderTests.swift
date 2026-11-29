@@ -33,6 +33,22 @@ final class HealthDataReaderTests: XCTestCase {
         XCTAssertGreaterThan(host.view.bounds.height, 0)
     }
 
+    /// Where the data may go next is said on the page itself, before Allow, not only behind
+    /// the details button (Product, 11-30; Guideline 5.1.2(i)): after who can read it, and
+    /// in both languages.
+    func testTheConsentPageSaysWhereTheDataMayGoBeforeAllow() throws {
+        XCTAssertEqual(HealthConsentView.disclosures, ["health.access_summary", "health.ai_services"])
+        for language in ["en", "zh-Hans"] {
+            let path = try XCTUnwrap(Bundle.main.path(forResource: language, ofType: "lproj"), language)
+            let bundle = try XCTUnwrap(Bundle(path: path))
+            for key in HealthConsentView.disclosures {
+                let text = bundle.localizedString(forKey: key, value: nil, table: nil)
+                XCTAssertNotEqual(text, key, "\(language) \(key)")
+                XCTAssertFalse(text.isEmpty, "\(language) \(key)")
+            }
+        }
+    }
+
     @MainActor
     func testHeartStatisticsQueryCombinesSourcesAndUsesTheLocalDSTCalendar() throws {
         let aggregation = try window(days: 2, now: "2026-11-02T12:00:00-08:00", timezone: "America/Los_Angeles")
