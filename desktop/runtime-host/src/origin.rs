@@ -190,9 +190,14 @@ pub enum ShellUiUrlWaitError {
 /// Returns the first shell URL reported by a WebView, allowing transient
 /// non-shell URLs while its bundled document commits.
 ///
+/// A read that fails is "not ready yet" too, and is made again until the
+/// deadline: a WebView that has no page yet has no URL to read, and the
+/// caller ends the shell on an error from here.
+///
 /// The URL reader is injected so the timing contract can be tested without a
 /// native WebView. A timeout still performs one final read, making the error
-/// name the URL observed at the end of the bounded wait.
+/// name what was observed at the end of the bounded wait: the last URL, or
+/// why it could not be read.
 pub fn wait_for_shell_ui_url<F>(mut read_url: F, timeout: Duration) -> Result<Url, ShellUiUrlWaitError>
 where
     F: FnMut() -> Result<Url, String>,
@@ -200,15 +205,17 @@ where
     let deadline = Instant::now() + timeout;
 
     loop {
-        let url = read_url().map_err(ShellUiUrlWaitError::Read)?;
-        if is_shell_ui_url(&url) {
-            return Ok(url);
-        }
-        let last_url = display_url(&url);
+        let observed = match read_url() {
+            Ok(url) if is_shell_ui_url(&url) => return Ok(url),
+            Ok(url) => ShellUiUrlWaitError::TimedOut {
+                last_url: display_url(&url),
+            },
+            Err(error) => ShellUiUrlWaitError::Read(error),
+        };
 
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Err(ShellUiUrlWaitError::TimedOut { last_url });
+            return Err(observed);
         }
         thread::sleep(SHELL_UI_URL_POLL_INTERVAL.min(remaining));
     }
@@ -422,6 +429,49 @@ mod tests {
             result,
             Ok(Url::parse("http://tauri.localhost/index.html").expect("test URL parses"))
         );
+    }
+
+    /// A view that has no URL yet (its read fails) is waited for like one
+    /// that shows another page: the shell must not end on the first such read.
+    #[test]
+    fn a_read_that_fails_is_tried_again_until_the_shell_commits() {
+        let shell = Url::parse("http://tauri.localhost/index.html").expect("test URL parses");
+        let mut reads = 0;
+
+        let result = wait_for_shell_ui_url(
+            || {
+                reads += 1;
+                match reads {
+                    1 | 3 => Err("the web view has no URL".to_owned()),
+                    2 => Ok(Url::parse("about:blank").expect("test URL parses")),
+                    _ => Ok(shell.clone()),
+                }
+            },
+            Duration::from_secs(1),
+        );
+
+        assert_eq!(result, Ok(shell));
+        assert_eq!(reads, 4);
+    }
+
+    #[test]
+    fn a_read_that_keeps_failing_is_reported_only_at_the_deadline() {
+        let started = Instant::now();
+        let mut reads = 0;
+
+        let error = wait_for_shell_ui_url(
+            || {
+                reads += 1;
+                Err(format!("no URL at read {reads}"))
+            },
+            Duration::from_millis(40),
+        )
+        .expect_err("a URL that never reads must time out");
+
+        // The whole bounded wait was used, and the error is the last read's.
+        assert!(started.elapsed() >= Duration::from_millis(40));
+        assert!(reads > 1);
+        assert_eq!(error, ShellUiUrlWaitError::Read(format!("no URL at read {reads}")));
     }
 
     #[test]
