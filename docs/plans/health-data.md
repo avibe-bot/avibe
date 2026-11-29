@@ -374,7 +374,7 @@ Authentication:
   with data, and reads prefer a day with data over an empty one from another
   phone: denied HealthKit reads look empty and must not blank history. A day
   with partial data replaces as before. Known limit: samples deleted in Apple
-  Health for a whole day stay on the instance until clear.
+  Health for a whole day stay on the instance until `revoke`.
 - Window rules:
   - Default: today plus the previous seven days.
   - Initial connection backfills 30 days; at most 31 days per upload.

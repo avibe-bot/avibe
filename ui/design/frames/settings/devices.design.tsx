@@ -343,7 +343,7 @@ const designFrames = frames([
     { ...remote, devices: all('safari'), activity, detail: 'iphone' }),
   frame('detail-health-off', '设备详情 · 健康没有连接：只说状态和去哪连，没有开关', TALL,
     { reach: on, activity, detail: 'iphone', devices: [macbook({ self: true }), iphone({ functions: [iphoneFunctions[0], { kind: 'health', on: false, canChange: false, data: [] }, iphoneFunctions[2]] })] }),
-  frame('detail-browser', '设备详情 · 浏览器：没有会丢的东西，退出不需要确认', at(860),
+  frame('detail-browser', '设备详情 · 浏览器：退出不需要确认，和所有设备一样', at(860),
     { reach: on, devices: all('host'), activity, detail: 'chrome' }),
   frame('detail-host', '设备详情 · 运行 Avibe 的电脑：没有「退出」；电脑操作只读', at(860),
     { reach: on, devices: all('host'), activity, detail: 'host' }),
@@ -356,7 +356,7 @@ const designFrames = frames([
   frame('detail-push-only', '设备详情 · 只接收通知、没有登录的设备：停止通知', at(900),
     { reach: on, devices: [...all('host'), pushOnly], activity, detail: 'push-ipad' }),
 
-  // 5. Confirmations: asked only where something is lost.
+  // 5. Confirmations: asked only where something is lost or cannot be undone from here.
   frame('confirm-health-off', '关闭 iPhone 的健康：同步停止，已同步的数据保留，先确认', at(860),
     { reach: on, devices: all('host'), activity, detail: 'iphone', confirm: 'health-off' }),
   frame('confirm-health-off-phone', '关闭健康 · 375 宽', PHONE, { reach: on, devices: all('host'), activity, detail: 'iphone', confirm: 'health-off' }),
