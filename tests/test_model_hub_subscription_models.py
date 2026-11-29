@@ -6,14 +6,15 @@ from tests.test_model_hub_resolution import _service, _source
 
 
 @pytest.mark.asyncio
-async def test_subscription_lists_append_ordinary_provider_rows_only_to_their_native_hub_menu(tmp_path):
+async def test_subscription_lists_append_ordinary_provider_rows_only_to_their_native_hub_menu(tmp_path, monkeypatch):
     """MH-MENU-ADD-001: an automatic provider add saves the row, not its route."""
     codex, claude = "gpt-42-new", "claude-sonnet-42"
     listed = _source("src_listed001", (
-        codex, claude, "gpt-42-new-high", "gpt-42-image", "gpt-42-notools", "mirror-42", "gpt-42-retired",
+        codex, claude, "gpt-42-new-high", "gpt-42-image", "gpt-42-notools", "mirror-42", "gpt-42-retired", "gpt-42-custom",
     ), kind="subscription", vendor="openai")
     listed.models[0].display_name = "Subscription label"
-    listed.models[-1].retired = True
+    listed.models[-2].retired = True
+    listed.models[-1].provenance = "manual"
     key = _source("src_keyonly01", ("gpt-42-key",), vendor="openai")
     unassigned = _source("src_notadded1", ("gpt-42-unassigned",), kind="subscription", vendor="openai")
     config = ModelHubConfig(sources=[listed, key, unassigned])
@@ -26,7 +27,7 @@ async def test_subscription_lists_append_ordinary_provider_rows_only_to_their_na
             "limit": {"context": 123000, "output": 4000}}
     catalog = {
         "openai": {"models": {
-            **{mid: text for mid in (codex, "mirror-42", "gpt-42-key", "gpt-42-unassigned", "gpt-42-retired")},
+            **dict.fromkeys((codex, "mirror-42", "gpt-42-key", "gpt-42-unassigned", "gpt-42-retired", "gpt-42-custom"), text),
             "gpt-42-image": {**text, "modalities": {"input": ["text"], "output": ["image"]}},
             "gpt-42-notools": {**text, "tool_call": False},
         }},
@@ -34,6 +35,8 @@ async def test_subscription_lists_append_ordinary_provider_rows_only_to_their_na
     }
     service, store, _ = _service(tmp_path, config)
     service.models_dev_catalog = lambda: catalog
+    # The manual picker excludes a withdrawn built-in; through the Hub the subscription still lists it.
+    monkeypatch.setattr(service, "_withdrawn_builtin_model_ids", lambda backend: {codex} if backend == "codex" else set())
     before = {backend: [m.to_payload() for m in agent.models] for backend, agent in config.agents.items()}
     assert await service.backfill_subscription_models() == []
 

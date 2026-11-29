@@ -7295,7 +7295,8 @@ class ModelHubService:
                 if source is None or not self._eligible_for_agent(source, backend):
                     continue
                 for model in source.models:
-                    if not model.retired and model.id not in excluded:
+                    # Manual Source entries are user input, not part of the subscription's listing.
+                    if model.provenance == "discovered" and not model.retired and model.id not in excluded:
                         excluded.add(model.id)
                         yield backend, model.id
 
