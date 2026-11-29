@@ -204,14 +204,18 @@ const EnabledDockProvider: React.FC<{ children: React.ReactNode }> = ({ children
   );
 
   const setOrder = useCallback(
-    (order: string[]): Promise<void> =>
-      runMutation({ order, pins: docRef.current.pins }, () => {
-        // Compute `known` when the queued request actually executes so any
-        // preceding initial load or re-sync has already populated `serverBuiltins`.
+    (order: string[]): Promise<void> => {
+      // Capture the pin snapshot at enqueue time so a later queued pin/unpin
+      // cannot mutate this reorder's baseline before it executes, while reading
+      // `serverBuiltinsRef` at execution time so any preceding initial load or
+      // re-sync supplies the authoritative built-in baseline.
+      const queuedPins = docRef.current.pins;
+      const queuedPinIds = queuedPins.map((p) => showDockId(p.session_id));
+      return runMutation({ order, pins: queuedPins }, () => {
         const baselineBuiltins = serverBuiltinsRef.current ?? visibleBuiltinIdsRef.current;
-        const known = [...baselineBuiltins, ...docRef.current.pins.map((p) => showDockId(p.session_id))];
-        return api.setDockOrder(order, known);
-      }),
+        return api.setDockOrder(order, [...baselineBuiltins, ...queuedPinIds]);
+      });
+    },
     [api, docRef, runMutation, serverBuiltinsRef, visibleBuiltinIdsRef],
   );
 
@@ -244,6 +248,7 @@ const EnabledDockProvider: React.FC<{ children: React.ReactNode }> = ({ children
     () => ({
       order: visibleOrder,
       pins: doc.pins,
+      builtinIds: effectiveBuiltinIds,
       isPinned: (sessionId: string) => pinnedSessions.has(sessionId),
       isDocked: (dockId: string) => dockedSet.has(dockId),
       pinFor: (sessionId: string) => doc.pins.find((p) => p.session_id === sessionId) ?? null,
@@ -253,7 +258,7 @@ const EnabledDockProvider: React.FC<{ children: React.ReactNode }> = ({ children
       undock,
       setOrder,
     }),
-    [visibleOrder, doc.pins, pinnedSessions, dockedSet, pin, unpin, dock, undock, setOrder],
+    [visibleOrder, doc.pins, effectiveBuiltinIds, pinnedSessions, dockedSet, pin, unpin, dock, undock, setOrder],
   );
 
   return <DockContext.Provider value={value}>{children}</DockContext.Provider>;

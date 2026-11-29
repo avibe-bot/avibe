@@ -30,15 +30,22 @@ vi.mock('@/components/settings/models/useModelHubCapability', () => ({
 }));
 
 const Probe: React.FC = () => {
-  const { order, dock, undock } = useDock();
+  const { order, builtinIds, dock, undock, setOrder, unpin } = useDock();
   return (
     <div>
       <div data-testid="order">{order.join(',')}</div>
+      <div data-testid="builtins">{(builtinIds ?? []).join(',')}</div>
       <button type="button" onClick={() => void dock('models')}>
         dock-models
       </button>
       <button type="button" onClick={() => void undock('models')}>
         undock-models
+      </button>
+      <button type="button" onClick={() => void setOrder(['terminal', 'files', 'editor', 'library', 'show:ses_1'])}>
+        reorder-with-pin
+      </button>
+      <button type="button" onClick={() => void unpin('ses_1')}>
+        unpin-ses-1
       </button>
     </div>
   );
@@ -166,5 +173,63 @@ describe('DockProvider Model Hub gating and pinning', () => {
       ),
     );
     expect(screen.getByTestId('order').textContent).toBe('files,terminal,editor,library,models');
+    expect(screen.getByTestId('builtins').textContent).toBe('files,terminal,editor,library,models');
+  });
+
+  it('captures the pin baseline when a reorder is queued even if an unpin is queued right behind it', async () => {
+    const user = userEvent.setup();
+    let resolveFirstGet!: (value: unknown) => void;
+    apiMock.getDock.mockImplementationOnce(
+      () => new Promise((resolve) => { resolveFirstGet = resolve; }),
+    );
+    let resolveReorder!: (value: unknown) => void;
+    apiMock.setDockOrder.mockImplementationOnce(
+      () => new Promise((resolve) => { resolveReorder = resolve; }),
+    );
+    apiMock.unpinDockShowPage.mockResolvedValueOnce({
+      ok: true,
+      dock: { order: ['terminal', 'files', 'editor', 'library'], pins: [] },
+      builtins: ['files', 'terminal', 'editor', 'library', 'models'],
+    });
+
+    render(
+      <DockProvider>
+        <Probe />
+      </DockProvider>,
+    );
+
+    resolveFirstGet({
+      ok: true,
+      dock: {
+        order: ['files', 'terminal', 'editor', 'library', 'show:ses_1'],
+        pins: [{ session_id: 'ses_1', title_snapshot: 'One', pinned_at: '2026-01-01T00:00:00Z' }],
+      },
+      builtins: ['files', 'terminal', 'editor', 'library', 'models'],
+    });
+    await waitFor(() =>
+      expect(screen.getByTestId('order').textContent).toBe('files,terminal,editor,library,show:ses_1'),
+    );
+
+    // Queue a reorder, then immediately queue an unpin while the reorder is still in flight.
+    await user.click(screen.getByRole('button', { name: 'reorder-with-pin' }));
+    await user.click(screen.getByRole('button', { name: 'unpin-ses-1' }));
+
+    await waitFor(() =>
+      expect(apiMock.setDockOrder).toHaveBeenCalledWith(
+        ['terminal', 'files', 'editor', 'library', 'show:ses_1'],
+        ['files', 'terminal', 'editor', 'library', 'models', 'show:ses_1'],
+      ),
+    );
+
+    resolveReorder({
+      ok: true,
+      dock: {
+        order: ['terminal', 'files', 'editor', 'library', 'show:ses_1'],
+        pins: [{ session_id: 'ses_1', title_snapshot: 'One', pinned_at: '2026-01-01T00:00:00Z' }],
+      },
+      builtins: ['files', 'terminal', 'editor', 'library', 'models'],
+    });
+    await waitFor(() => expect(apiMock.unpinDockShowPage).toHaveBeenCalledWith('ses_1'));
+    expect(screen.getByTestId('order').textContent).toBe('terminal,files,editor,library');
   });
 });

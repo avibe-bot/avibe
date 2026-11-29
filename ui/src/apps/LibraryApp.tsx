@@ -62,8 +62,9 @@ export const LibraryApp: React.FC<{ windowId?: string; params?: Record<string, u
 }) => {
   const { t } = useTranslation();
   const controller = useShowPages();
-  const { order, pins } = useDock();
-  const visibleBuiltinIds = useVisibleBuiltinAppIds();
+  const { order, pins, builtinIds: dockBuiltinIds } = useDock();
+  const fallbackBuiltinIds = useVisibleBuiltinAppIds();
+  const visibleBuiltinIds = dockBuiltinIds ?? fallbackBuiltinIds;
   const openApp = useOpenApp();
   // The legacy /admin/show-pages redirect (mobile via prop, desktop window via
   // params) can request the AI (Show Pages) tab up front; default to Apps otherwise.

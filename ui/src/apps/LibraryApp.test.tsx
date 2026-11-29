@@ -4,9 +4,18 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 
-const dockState = {
+const dockState: {
+  order: string[];
+  pins: { session_id: string; title_snapshot: string; pinned_at: string }[];
+  builtinIds?: string[];
+  dock: ReturnType<typeof vi.fn>;
+  undock: ReturnType<typeof vi.fn>;
+  unpin: ReturnType<typeof vi.fn>;
+  setOrder: ReturnType<typeof vi.fn>;
+} = {
   order: ['files', 'terminal', 'editor', 'library'],
-  pins: [] as { session_id: string; title_snapshot: string; pinned_at: string }[],
+  pins: [],
+  builtinIds: undefined,
   dock: vi.fn(() => Promise.resolve()),
   undock: vi.fn(() => Promise.resolve()),
   unpin: vi.fn(() => Promise.resolve()),
@@ -45,6 +54,7 @@ import { LibraryApp } from './LibraryApp';
 beforeEach(() => {
   dockState.order = ['files', 'terminal', 'editor', 'library'];
   dockState.pins = [];
+  dockState.builtinIds = undefined;
   authState.capabilities = { can_manage_instance: true };
   modelHubEnabled = true;
   vi.clearAllMocks();
@@ -102,5 +112,15 @@ describe('LibraryApp Model Hub integration', () => {
     rerender(<LibraryApp />);
     expect(screen.queryByText('apps.modelHub.label')).toBeNull();
     expect(screen.getByRole('button', { name: /library\.tab\.apps/ }).textContent).toContain('4');
+  });
+
+  it('uses authoritative DockProvider builtinIds so a transient /api/config failure never hides a docked Model Hub row', () => {
+    modelHubEnabled = false;
+    dockState.order = ['files', 'terminal', 'editor', 'library', 'models'];
+    dockState.builtinIds = ['files', 'terminal', 'editor', 'library', 'models'];
+
+    render(<LibraryApp />);
+    expect(screen.getByText('apps.modelHub.label')).toBeTruthy();
+    expect(screen.getByRole('button', { name: /library\.tab\.apps/ }).textContent).toContain('5');
   });
 });
