@@ -326,6 +326,9 @@ final class DeviceRequestLoop {
     private var stopped: [String: (bearer: String, reason: DeviceRequestStop)] = [:]
     /// The credentials whose manifest went out since the last activation.
     private var manifestSent: Set<String> = []
+    /// Credentials whose last manifest did not get through: owed until one
+    /// does, whatever confirmed the link meanwhile.
+    private var manifestOwed: Set<String> = []
     /// No request to an instance before then (Retry-After, backoff), with
     /// the version of that floor: a reply to a request sent before a newer
     /// floor was set never lifts it.
@@ -480,8 +483,8 @@ final class DeviceRequestLoop {
     // MARK: Claims
 
     /// The open instance's poll. A link not yet confirmed since this launch
-    /// or the last lapse is confirmed first (its manifest, under the same
-    /// floors), then claimed over.
+    /// or the last lapse, or whose last manifest did not get through, sends
+    /// its manifest first (under the same floors), then claims over it.
     private func runPoll(_ link: DeviceLinkUse, fence: UUID) async {
         while !Task.isCancelled, fence == pollFence, links.isCurrentForConfirmation(link), isActive() {
             if let wait = notBefore[link.instanceID]?.until, wait > now() {
@@ -489,10 +492,13 @@ final class DeviceRequestLoop {
                 try? await sleep(.seconds(min(wait.timeIntervalSince(now()), 60)))
                 continue
             }
-            if !links.isCurrent(link) {
+            // A link not yet confirmed, or whose last manifest did not reach
+            // its instance (a redeem confirms a link before its first
+            // manifest goes out), sends the manifest first.
+            if !links.isCurrent(link) || manifestOwed.contains(link.bearer) {
                 await refreshManifest(link)
-                if !links.isCurrent(link), notBefore[link.instanceID] == nil {
-                    // Answered but not confirmed: asked again after a while.
+                if !links.isCurrent(link) || manifestOwed.contains(link.bearer), notBefore[link.instanceID] == nil {
+                    // Not answered as it should be: asked again after a while.
                     backOff(link)
                 }
                 continue
@@ -796,6 +802,7 @@ final class DeviceRequestLoop {
         manifestOrder += 1
         let order = manifestOrder
         manifestLatest[link.instanceID] = order
+        manifestOwed.insert(link.bearer)
         guard let response = await send(
             link, method: "PUT", path: .manifest, body: currentManifest(), timeout: Self.shortTimeout,
             confirming: true
@@ -812,6 +819,7 @@ final class DeviceRequestLoop {
         }
         links.confirm(link, epoch: link.linkEpoch)
         manifestSent.insert(link.bearer)
+        manifestOwed.remove(link.bearer)
         let grant = (response["grant_id"] as? String).flatMap { Self.isGrantID($0) ? $0 : nil }
         healthProjections[link.instanceID] = HealthProjection(
             link: link, grantID: grant, history: response["history"] as? [String: Any]

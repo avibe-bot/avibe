@@ -764,6 +764,27 @@ final class DeviceRequestsTests: XCTestCase {
         try await eventually { self.channel.requests.contains { $0.path == .claim } }
     }
 
+    /// A link a redeem already confirmed whose first manifest failed: the
+    /// poll sends the manifest again, after a while, before it claims.
+    func testAManifestThatFailedIsSentAgainThoughTheLinkIsConfirmed() async throws {
+        XCTAssertTrue(links.isCurrent(try use()), "confirmed already, as after a redeem")
+        var failOnce = true
+        channel.respond = { request in
+            if request.path == .manifest, failOnce {
+                failOnce = false
+                return DeviceChannelResponse(status: 503, body: nil, retryAfter: 1)
+            }
+            return Self.ordinary(request)
+        }
+        let loop = makeLoop()
+        await loop.linked(instanceID: "instance-1")
+        XCTAssertEqual(channel.requests.map(\.path), [.manifest])
+        clock = clock.addingTimeInterval(2)
+        try await eventually { self.channel.requests.contains { $0.path == .claim } }
+        let paths = channel.requests.map(\.path)
+        XCTAssertEqual(Array(paths.prefix(2)), [.manifest, .manifest], "\(paths)")
+    }
+
     func testAReceiptOfASignedOutLinkIsRetiredAfterItsWithdrawal() async throws {
         let loop = makeLoop()
         let claim = try XCTUnwrap(DeviceRequestClaim.parse(claimBody(), link: try use()))
