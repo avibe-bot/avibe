@@ -3707,12 +3707,17 @@ export const ChatPage: React.FC = () => {
   const transcriptScrollRef = useRef<HTMLDivElement | null>(null);
   const handleLoadFindAroundWindow = useCallback(
     (windowSlice: { messages: WorkbenchMessage[]; nextBeforeId: string | null; historicalWindow: boolean }) => {
+      // Advance transcript snapshot ownership so any in-flight close-time reloadLatestMessages
+      // cannot overwrite a newly loaded Find window if Find was reopened before it settled.
+      if (sessionIdRef.current) {
+        beginTranscriptSnapshotRead(sessionIdRef.current)();
+      }
       setMessages(windowSlice.messages);
       deepLinkWindowHandledRef.current = windowSlice.historicalWindow;
       setOlderCursor(windowSlice.nextBeforeId);
       setHistoricalWindow(windowSlice.historicalWindow);
     },
-    [],
+    [beginTranscriptSnapshotRead],
   );
   const handleFindFocusFallback = useCallback(() => {
     const surface = chatSurfaceRef.current;

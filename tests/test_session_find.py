@@ -600,8 +600,9 @@ def test_find_query_plan_bounds_actual_sql_to_single_session_index(isolated_stat
 
 
 def test_find_handles_unhashable_health_card_gfm_cjk_citations_and_warm_cache(isolated_state, monkeypatch):
-    """Valid-id malformed health cards never raise TypeError; GFM/CJK/footnotes/file-links,
-    bound citation spans + stale digests, and warm projection caching all behave accurately."""
+    """Valid-id malformed health cards never raise TypeError; tokenizer-level GFM/CJK/footnotes/
+    file-links, unit-validated citation spans without source corruption, and scan-resistant
+    projection caching (including heading-only rows and scans above capacity) all behave accurately."""
     engine = create_sqlite_engine()
     identical_links_text = (
         "First [cited.example](https://cited.example/1) and second [cited.example](https://cited.example/1)"
@@ -610,7 +611,16 @@ def test_find_handles_unhashable_health_card_gfm_cjk_citations_and_warm_cache(is
     first_end = first_start + len("[cited.example](https://cited.example/1)".encode("utf-16-le")) // 2
     valid_digest = hashlib.sha256(identical_links_text.encode("utf-16-le")).hexdigest()
 
+    emph_cite_text = "*[EmphSource](https://cited.example/2)* tail"
+    emph_start = len("*".encode("utf-16-le")) // 2
+    emph_end = emph_start + len("[EmphSource](https://cited.example/2)".encode("utf-16-le")) // 2
+    emph_digest = hashlib.sha256(emph_cite_text.encode("utf-16-le")).hexdigest()
+
     stale_text = "Ordinary [stale.example](https://stale.example/1) link"
+    mixed_text = "Mixed [mixed.example](https://mixed.example/1) link"
+    mixed_start = len("Mixed ".encode("utf-16-le")) // 2
+    mixed_end = mixed_start + len("[mixed.example](https://mixed.example/1)".encode("utf-16-le")) // 2
+    mixed_digest = hashlib.sha256(mixed_text.encode("utf-16-le")).hexdigest()
 
     with engine.begin() as conn:
         scope_id = _seed_scope(conn)
@@ -635,19 +645,32 @@ def test_find_handles_unhashable_health_card_gfm_cjk_citations_and_warm_cache(is
             },
             msg_id="m_unhashable_health",
         )
-        # CJK emphasis, task list, single-tilde strike, footnotes, and file:/// link
+        # CJK emphasis, invalid whitespace CJK stars, task list (real vs code vs escaped),
+        # single-tilde strike vs escaped tilde, case-insensitive first-def-wins footnotes,
+        # file:/// link, and heading + email (must still cache!)
         _insert_msg(
             conn, scope_id, "ses_gfm", "agent",
             (
-                "中文**「強調」**结束\n\n"
+                "## Results for user@example.com\n\n"
+                "中文**「強調」**结束 and invalid ** 「空格」 ** end\n\n"
                 "- [x] Ready task\n"
+                "- `[x]` code task\n"
+                "- \\[x] escaped task\n"
                 "- [ ] Open task\n\n"
-                "Drop ~single_strike~ markers, open [OpenReport](file:///tmp/hidden_path.md), "
-                "and verify Claim[^fn1].\n\n"
-                "[^fn1]: visible footnote body"
+                "Drop ~single_strike~ and keep \\~esc_tilde\\~, open [OpenReport](file:///tmp/hidden_path.md), "
+                "and verify Claim[^FN1].\n\n"
+                "[^fn1]: visible footnote body\n"
+                "[^FN1]: ignored duplicate body"
             ),
             "2026-11-29T10:01:00Z",
             msg_id="m_dialect",
+        )
+        # Unclosed fenced code block must NOT have `~hello~` rewritten to `~~hello~~`
+        _insert_msg(
+            conn, scope_id, "ses_gfm", "agent",
+            "```sh\necho ~hello_fence~\n",
+            "2026-11-29T10:01:30Z",
+            msg_id="m_unclosed_fence",
         )
         # Bound citation on ONLY the first of two identical links -> second stays searchable
         _insert_msg(
@@ -667,6 +690,24 @@ def test_find_handles_unhashable_health_card_gfm_cjk_citations_and_warm_cache(is
             },
             msg_id="m_bound_cite",
         )
+        # Cited link wrapped in emphasis `*[EmphSource](url)* tail` -> must NOT emit stray `**`
+        _insert_msg(
+            conn, scope_id, "ses_gfm", "agent",
+            emph_cite_text,
+            "2026-11-29T10:02:30Z",
+            content={
+                "citations": [
+                    {
+                        "index": 1,
+                        "url": "https://cited.example/2",
+                        "label": "EmphSource",
+                        "spans": [[emph_start, emph_end]],
+                        "body_sha256": emph_digest,
+                    }
+                ]
+            },
+            msg_id="m_emph_cite",
+        )
         # Stale digest -> must NOT suppress ordinary link text
         _insert_msg(
             conn, scope_id, "ses_gfm", "agent",
@@ -684,6 +725,29 @@ def test_find_handles_unhashable_health_card_gfm_cjk_citations_and_warm_cache(is
                 ]
             },
             msg_id="m_stale_cite",
+        )
+        # Mixed bound + legacy sidecar -> rejected as a unit (link remains searchable)
+        _insert_msg(
+            conn, scope_id, "ses_gfm", "agent",
+            mixed_text,
+            "2026-11-29T10:03:30Z",
+            content={
+                "citations": [
+                    {
+                        "index": 1,
+                        "url": "https://mixed.example/1",
+                        "label": "mixed.example",
+                        "spans": [[mixed_start, mixed_end]],
+                        "body_sha256": mixed_digest,
+                    },
+                    {
+                        "index": 2,
+                        "url": "https://mixed.example/1",
+                        "label": "mixed.example",
+                    },
+                ]
+            },
+            msg_id="m_mixed_cite",
         )
         # Contextual final sigma (ΟΣ -> ος)
         _insert_msg(
@@ -712,25 +776,33 @@ def test_find_handles_unhashable_health_card_gfm_cjk_citations_and_warm_cache(is
         assert parse_calls > 0
         warm_before = parse_calls
 
-        # Warm repeated queries on unchanged rows reuse the bounded projection cache (0 parses)
+        # Warm repeated queries (including heading `## Results` and `user@example.com` row) incur 0 parses!
         assert messages_service.find_in_session(conn, session_id="ses_gfm", query="中文「強調」结束") == {
             "matches": [{"message_id": "m_dialect", "count": 1}],
             "total": 1,
         }
-        assert messages_service.find_in_session(conn, session_id="ses_gfm", query="**") == {"matches": [], "total": 0}
-        assert messages_service.find_in_session(conn, session_id="ses_gfm", query="x") == {
-            "matches": [{"message_id": "m_bound_cite", "count": 1}, {"message_id": "m_stale_cite", "count": 1}],
+        # Invalid whitespace-padded `** 「空格」 **` keeps literal `**`; `*[EmphSource](url)*` has NO `**`
+        assert messages_service.find_in_session(conn, session_id="ses_gfm", query="**") == {
+            "matches": [{"message_id": "m_dialect", "count": 2}],
+            "total": 2,
+        }
+        # Real `- [x] Ready task` strips `[x]`, while `` `[x]` `` and `\[x]` stay searchable (2 hits)
+        assert messages_service.find_in_session(conn, session_id="ses_gfm", query="[x]") == {
+            "matches": [{"message_id": "m_dialect", "count": 2}],
             "total": 2,
         }
         assert messages_service.find_in_session(conn, session_id="ses_gfm", query="Ready task") == {
             "matches": [{"message_id": "m_dialect", "count": 1}],
             "total": 1,
         }
-        assert messages_service.find_in_session(conn, session_id="ses_gfm", query="Drop single_strike markers") == {
+        assert messages_service.find_in_session(conn, session_id="ses_gfm", query="Drop single_strike and keep ~esc_tilde~") == {
             "matches": [{"message_id": "m_dialect", "count": 1}],
             "total": 1,
         }
-        assert messages_service.find_in_session(conn, session_id="ses_gfm", query="~") == {"matches": [], "total": 0}
+        assert messages_service.find_in_session(conn, session_id="ses_gfm", query="echo ~hello_fence~") == {
+            "matches": [{"message_id": "m_unclosed_fence", "count": 1}],
+            "total": 1,
+        }
         assert messages_service.find_in_session(conn, session_id="ses_gfm", query="OpenReport") == {
             "matches": [{"message_id": "m_dialect", "count": 1}],
             "total": 1,
@@ -739,20 +811,38 @@ def test_find_handles_unhashable_health_card_gfm_cjk_citations_and_warm_cache(is
             "matches": [],
             "total": 0,
         }
+        # Case-insensitive first-definition-wins footnote with rendered ordinal `Claim1.`
+        assert messages_service.find_in_session(conn, session_id="ses_gfm", query="Claim1.") == {
+            "matches": [{"message_id": "m_dialect", "count": 1}],
+            "total": 1,
+        }
+        assert messages_service.find_in_session(conn, session_id="ses_gfm", query="Claim.") == {
+            "matches": [],
+            "total": 0,
+        }
         assert messages_service.find_in_session(conn, session_id="ses_gfm", query="visible footnote body") == {
             "matches": [{"message_id": "m_dialect", "count": 1}],
             "total": 1,
         }
-        assert messages_service.find_in_session(conn, session_id="ses_gfm", query="[^fn1]") == {
+        assert messages_service.find_in_session(conn, session_id="ses_gfm", query="ignored duplicate body") == {
             "matches": [],
             "total": 0,
         }
+        # Citations: bound single-link, emphasized cited link, stale digest, and mixed sidecar
         assert messages_service.find_in_session(conn, session_id="ses_gfm", query="cited.example") == {
             "matches": [{"message_id": "m_bound_cite", "count": 1}],
             "total": 1,
         }
+        assert messages_service.find_in_session(conn, session_id="ses_gfm", query="EmphSource") == {
+            "matches": [],
+            "total": 0,
+        }
         assert messages_service.find_in_session(conn, session_id="ses_gfm", query="stale.example") == {
             "matches": [{"message_id": "m_stale_cite", "count": 1}],
+            "total": 1,
+        }
+        assert messages_service.find_in_session(conn, session_id="ses_gfm", query="mixed.example") == {
+            "matches": [{"message_id": "m_mixed_cite", "count": 1}],
             "total": 1,
         }
         assert messages_service.find_in_session(conn, session_id="ses_gfm", query="ος") == {
@@ -761,10 +851,66 @@ def test_find_handles_unhashable_health_card_gfm_cjk_citations_and_warm_cache(is
         }
         assert parse_calls == warm_before
 
+    # Scan-resistant cache check just above capacity: 3 static rows through a 2-slot cache
+    # must retain cached rows instead of thrashing to 0 hits on the second pass.
+    tiny_cache = messages_service._ScanResistantProjectionCache(max_entries=2, max_bytes=1024 * 1024)
+    monkeypatch.setattr(messages_service, "_FIND_PROJECTION_CACHE", tiny_cache)
+    with engine.begin() as conn:
+        scope_id = _seed_scope(conn, native_id="proj_scan")
+        _seed_session(conn, scope_id, "ses_scan")
+        for idx in range(3):
+            _insert_msg(conn, scope_id, "ses_scan", "agent", f"## Row {idx} scan_hit", f"2026-11-29T11:00:0{idx}Z", msg_id=f"ms_{idx}")
 
-def test_find_live_mention_enrichment_is_caller_scoped_and_bot_is_denied_for_non_owner_member(isolated_state):
-    """Live mention enrichment respects the caller's AuthorizationContext, and a non-owner
-    instance manager can read an ordinary unscoped session while Bot sessions remain 404."""
+    parse_calls = 0
+    with engine.connect() as conn:
+        assert messages_service.find_in_session(conn, session_id="ses_scan", query="scan_hit")["total"] == 3
+        first_pass = parse_calls
+        assert first_pass == 3
+        assert messages_service.find_in_session(conn, session_id="ses_scan", query="scan_hit")["total"] == 3
+        second_pass = parse_calls - first_pass
+        # At least 1 row stayed cached across the 3-row scan of a 2-slot cache (pure LRU would be 3).
+        assert second_pass < 3
+
+
+def test_find_live_mention_enrichment_is_caller_scoped_and_bot_is_denied_over_http(isolated_state, monkeypatch):
+    """Live mention enrichment respects caller AuthorizationContext, ordinary link labels in agent
+    replies preserve escaped `<…>` markers, user marker-destination links keep visible labels, and
+    a real authenticated remote non-owner member HTTP client gets 200 on unscoped vs 404 on Bot."""
+    from config.v2_config import (
+        AgentsConfig,
+        PlatformsConfig,
+        RemoteAccessConfig,
+        RuntimeConfig,
+        SlackConfig,
+        UiConfig,
+        V2Config,
+    )
+    from vibe import remote_access
+    from tests.ui_server_test_helpers import remote_session_cookie
+
+    remote_origin = "https://alex.avibe.bot"
+    remote_peer = {"REMOTE_ADDR": "203.0.113.10"}
+    config = V2Config(
+        mode="self_host",
+        version="v2",
+        platform="slack",
+        platforms=PlatformsConfig(enabled=["slack"], primary="slack"),
+        slack=SlackConfig(bot_token=""),
+        runtime=RuntimeConfig(default_cwd="."),
+        agents=AgentsConfig(),
+        ui=UiConfig(),
+        remote_access=RemoteAccessConfig(),
+    )
+    cloud = config.remote_access.vibe_cloud
+    cloud.enabled = True
+    cloud.public_url = remote_origin
+    cloud.client_id = "vr_client_123"
+    cloud.instance_id = "inst_123"
+    cloud.session_secret = "session-secret"
+    cloud.authorization_endpoint = "https://backend.test/oauth/authorize"
+    cloud.redirect_uri = f"{remote_origin}/auth/callback"
+    config.save()
+
     engine = create_sqlite_engine()
     with engine.begin() as conn:
         scope_open = _seed_scope(conn, native_id="proj_open", display_name="Open")
@@ -804,13 +950,22 @@ def test_find_live_mention_enrichment_is_caller_scoped_and_bot_is_denied_for_non
                 ],
             },
         )
-        # Agent reply mentions sessecret001 (without stored references) + persisted @<agent:vibey>
+        # Agent reply: bare #sessecret001, mixed-case @<agent:Vibey>, marker-dest link,
+        # AND an ordinary link whose label contains `#<sesabc>` (must stay `see #<sesabc>`!).
         _insert_msg(
             conn, scope_open, "sesopen00001", "agent",
-            "See #sessecret001 and @<agent:vibey> plus [jump](#<sessecret001>)",
+            "See #sessecret001, @<agent:Vibey>, [jump](#<sessecret001>), and [see #<sesabc>](https://example.com)",
             "2026-11-29T10:00:00Z",
-            content={"references": [{"kind": "agent", "name": "vibey"}]},
             msg_id="m_live_mention",
+        )
+        # User message with a references sidecar and a marker-destination link: user rows do NOT
+        # rewrite marker-destination links, so `KeepLabel` stays visible and searchable.
+        _insert_msg(
+            conn, scope_open, "sesopen00001", "user",
+            "[KeepLabel](#<sesopen00001>) and @<agent:vibey>",
+            "2026-11-29T10:01:00Z",
+            content={"references": [{"kind": "session", "session_id": "sesopen00001", "title": "Open Chat"}]},
+            msg_id="m_user_marker_link",
         )
         _insert_msg(conn, None, "sesunscoped1", "user", "unscoped_needle", "2026-11-29T10:00:00Z", msg_id="mu1")
         _insert_msg(conn, None, "ses_main", "user", "unscoped_needle", "2026-11-29T10:00:00Z", msg_id="mbot_only")
@@ -826,43 +981,55 @@ def test_find_live_mention_enrichment_is_caller_scoped_and_bot_is_denied_for_non
         organization_role="member",
         is_remote=True,
     )
-    non_owner_member = AuthorizationContext(
-        subject="remote:member_mgr",
-        email="mgr@example.com",
-        instance_role="member",
-        instance_access_source="organization_group",
-        instance_kind="organization",
-        organization_id="org_1",
-        organization_member_id="mem_m1",
-        organization_role="member",
-        is_remote=True,
-    )
 
     with engine.connect() as conn:
-        # Owner resolves sessecret001 to chips -> sessecret001 does NOT match as text;
-        # persisted @<agent:vibey> also resolves to a chip -> "vibey" does NOT match.
+        # Owner resolves sessecret001 & normalized @<agent:Vibey> to chips; ordinary link label keeps #<sesabc>
         assert messages_service.find_in_session(
             conn, session_id="sesopen00001", query="sessecret001", authorization_context=None
         ) == {"matches": [], "total": 0}
         assert messages_service.find_in_session(
             conn, session_id="sesopen00001", query="vibey", authorization_context=None
         ) == {"matches": [], "total": 0}
+        assert messages_service.find_in_session(
+            conn, session_id="sesopen00001", query="see #<sesabc>", authorization_context=None
+        ) == {"matches": [{"message_id": "m_live_mention", "count": 1}], "total": 1}
+        assert messages_service.find_in_session(
+            conn, session_id="sesopen00001", query="KeepLabel", authorization_context=None
+        ) == {"matches": [{"message_id": "m_user_marker_link", "count": 1}], "total": 1}
 
-        # Restricted viewer cannot resolve sessecret001 -> bare #sessecret001 remains visible plain text!
+        # Restricted viewer cannot resolve sessecret001 -> bare #sessecret001 stays visible plain text!
         viewer_res = messages_service.find_in_session(
             conn, session_id="sesopen00001", query="sessecret001", authorization_context=restricted_viewer
         )
         assert viewer_res == {"matches": [{"message_id": "m_live_mention", "count": 1}], "total": 1}
 
-    # Non-owner instance manager: ordinary unscoped session succeeds (200), Bot session ses_main is 404.
-    with ui_server.app.test_request_context("/api/sessions/sesunscoped1/messages/find?q=unscoped_needle"):
-        ui_server.g.authorization_context = non_owner_member
-        plain_resp = ui_server.sessions_messages_find("sesunscoped1")
-    plain_status = plain_resp[1] if isinstance(plain_resp, tuple) else plain_resp.status_code
-    assert plain_status == 200
+    # Real authenticated HTTP middleware test for non-owner instance manager (`member` role):
+    # ordinary unscoped session returns 200 while Bot session `ses_main` returns 404.
+    client = ui_server.app.test_client()
+    member_cookie = remote_session_cookie(
+        config,
+        "mgr@example.com",
+        "user-member-mgr",
+        role="member",
+        access_source="organization_group",
+        organization_id="org_1",
+        organization_member_id="member-mgr",
+        organization_role="member",
+        group_ids=[],
+    )
+    client.set_cookie(remote_access.SESSION_COOKIE_NAME, member_cookie, domain="alex.avibe.bot")
 
-    with ui_server.app.test_request_context("/api/sessions/ses_main/messages/find?q=unscoped_needle"):
-        ui_server.g.authorization_context = non_owner_member
-        bot_resp = ui_server.sessions_messages_find("ses_main")
-    bot_status = bot_resp[1] if isinstance(bot_resp, tuple) else bot_resp.status_code
-    assert bot_status == 404
+    plain_http = client.get(
+        "/api/sessions/sesunscoped1/messages/find?q=unscoped_needle",
+        base_url=remote_origin,
+        environ_base=remote_peer,
+    )
+    assert plain_http.status_code == 200
+    assert plain_http.get_json() == {"matches": [{"message_id": "mu1", "count": 1}], "total": 1}
+
+    bot_http = client.get(
+        "/api/sessions/ses_main/messages/find?q=unscoped_needle",
+        base_url=remote_origin,
+        environ_base=remote_peer,
+    )
+    assert bot_http.status_code == 404

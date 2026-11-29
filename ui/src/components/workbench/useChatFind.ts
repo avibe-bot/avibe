@@ -198,14 +198,18 @@ export function useChatFind({
 
   const restoreSavedPosition = useCallback(
     (saved: PreFindReadingPosition, jumped: boolean, afterRestore?: () => void) => {
+      const restoreSeq = ++aroundSeqRef.current;
       if (jumped) {
         if (!saved.historicalWindow) {
           // Latest window (whether pinned to tail or scrolled up): always reload the live tail
           // so replies delivered while in a historical Find window are never lost, then scroll
           // back to the saved reading anchor (or bottom if the anchor moved out of the window).
-          void onReloadLatest().then(() => {
+          void onReloadLatest().then((applied) => {
+            if (!applied || aroundSeqRef.current !== restoreSeq) return;
             requestAnimationFrame(() => {
+              if (aroundSeqRef.current !== restoreSeq) return;
               requestAnimationFrame(() => {
+                if (aroundSeqRef.current !== restoreSeq) return;
                 restoreReadingScroll(transcriptScrollRef.current, saved, followingTailRef, false, true);
                 afterRestore?.();
               });
@@ -216,7 +220,9 @@ export function useChatFind({
         if (saved.historicalSnapshot && saved.historicalSnapshot.messages.length > 0) {
           onLoadAroundWindow(saved.historicalSnapshot);
           requestAnimationFrame(() => {
+            if (aroundSeqRef.current !== restoreSeq) return;
             requestAnimationFrame(() => {
+              if (aroundSeqRef.current !== restoreSeq) return;
               restoreReadingScroll(transcriptScrollRef.current, saved, followingTailRef, true);
               afterRestore?.();
             });
@@ -226,6 +232,7 @@ export function useChatFind({
       }
 
       requestAnimationFrame(() => {
+        if (aroundSeqRef.current !== restoreSeq) return;
         restoreReadingScroll(transcriptScrollRef.current, saved, followingTailRef, historicalWindow);
         afterRestore?.();
       });
@@ -287,10 +294,11 @@ export function useChatFind({
   );
 
   const searching = Boolean(open && query.trim() && !serverSettledForQuery);
-  const aroundKey =
+  const aroundTargetId =
     open && sessionId && activeMatch && !loadedMessageIds.has(activeMatch.messageId)
-      ? `${sessionId}:${activeMatch.messageId}`
+      ? activeMatch.messageId
       : null;
+  const aroundKey = aroundTargetId && sessionId ? `${sessionId}:${aroundTargetId}` : null;
   const loadingOlder = Boolean(aroundKey && settledAroundKey !== aroundKey);
 
   const clearSavedReadingPosition = useCallback(() => {
@@ -331,6 +339,8 @@ export function useChatFind({
   const openFind = useCallback(() => {
     if (!sessionId || showPageActive) return;
     if (!open) {
+      // Invalidate any in-flight close-time restore before opening a new Find cycle.
+      aroundSeqRef.current += 1;
       const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
       previousFocusRef.current =
         activeEl instanceof HTMLElement && activeEl !== document.body ? activeEl : null;
@@ -491,15 +501,16 @@ export function useChatFind({
   }, [api, open, query, sessionId, showHarnessMessages]);
 
   // Bring an unloaded match into view via the existing ?around_id= endpoint.
-  // Cleanup invalidates any in-flight request whenever aroundKey changes or becomes null
-  // (e.g. stepping back to a loaded match, closing Find, switching sessions, or entering Show Page).
+  // Depend strictly on primitive target values (never the memoized activeMatch object) so live
+  // message arrivals while the request is in flight never cancel and restart the load.
+  // Cleanup invalidates any in-flight request when aroundKey changes or becomes null.
   useEffect(() => {
-    if (!aroundKey || !sessionId || !activeMatch) return;
+    if (!aroundKey || !aroundTargetId || !sessionId) return;
     if (settledAroundKey === aroundKey) return;
 
     const seq = ++aroundSeqRef.current;
     const targetSessionId = sessionId;
-    const targetMessageId = activeMatch.messageId;
+    const targetMessageId = aroundTargetId;
     const requestKey = aroundKey;
     jumpedWindowRef.current = true;
 
@@ -526,7 +537,7 @@ export function useChatFind({
     return () => {
       aroundSeqRef.current += 1;
     };
-  }, [activeMatch, api, aroundKey, onLoadAroundWindow, sessionId, settledAroundKey]);
+  }, [api, aroundKey, aroundTargetId, onLoadAroundWindow, sessionId, settledAroundKey]);
 
   return {
     open,

@@ -21,6 +21,9 @@ from datetime import datetime, timezone
 from typing import Any, Iterable, Mapping, Optional
 
 from markdown_it import MarkdownIt
+from markdown_it.common.utils import isMdAsciiPunct, isPunctChar, isWhiteSpace
+from markdown_it.parser_inline import ParserInline
+from markdown_it.rules_inline.state_inline import Scanned, StateInline
 from sqlalchemy import and_, bindparam, case, delete, func, literal, or_, select, update
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import DatabaseError
@@ -650,6 +653,7 @@ _LEGACY_RESULT_FOOTER_RE = re.compile(
     r"^(?:✅|⚠️|❌) (?:⏱️ (?:[0-9]+m )?[0-9]+s(?: · 🪙 [0-9]+(?:\.[0-9]+)?[kM]? tok)?|🪙 [0-9]+(?:\.[0-9]+)?[kM]? tok)\Z"
 )
 _MEDIA_PROXY_URL_RE = re.compile(r"^/api/media/[^/?#]+")
+_HTTP_URL_RE = re.compile(r"^https?://", re.IGNORECASE)
 _HEALTH_REQUEST_ID_RE = re.compile(r"^mreq_[0-9a-f]{32}\Z")
 _HEALTH_REQUEST_OPERATIONS = frozenset({"health.connect", "health.refresh"})
 _HEALTH_REQUEST_STATES = frozenset({"queued", "claimed", "succeeded", "failed", "expired", "canceled"})
@@ -657,30 +661,160 @@ _SECRET_REQUEST_RE = re.compile(r"\$<([A-Za-z_][A-Za-z0-9_]*)>")
 _MARKDOWN_CODE_SPAN_RE = re.compile(r"```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]*`")
 _INDENTED_CODE_LINE_RE = re.compile(r"^(?: {4}|\t)")
 _TASK_LIST_PREFIX_RE = re.compile(r"^\[[ xX]\][ \t]+")
-_SINGLE_TILDE_STRIKE_RE = re.compile(r"(?<!~)~(?!~|\s)((?:[^~\n]|(?<=\\)~)*?[^\s~])~(?!~)")
-# CJK punctuation characters that remark-cjk-friendly allows adjacent to emphasis delimiters.
-_CJK_PUNCT = r"「」『』【】（）《》〈〉、。，．！？：；“”‘’"
-_CJK_BOLD_RE = re.compile(
-    rf"(?<=[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af{_CJK_PUNCT}])\*\*([^\n*]+?)\*\*(?=[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af{_CJK_PUNCT}])"
-    rf"|\*\*([{_CJK_PUNCT}][^\n*]*?)\*\*"
-    rf"|\*\*([^\n*]*?[{_CJK_PUNCT}])\*\*"
-)
-_CJK_ITALIC_RE = re.compile(
-    rf"(?<!\*)\*([{_CJK_PUNCT}][^\n*]*?)\*(?!\*)"
-    rf"|(?<!\*)\*([^\n*]*?[{_CJK_PUNCT}])\*(?!\*)"
-)
 _FOOTNOTE_DEF_RE = re.compile(r"^ {0,3}\[\^([^\]\s]+)\]:[ \t]*(.*)$")
-_FOOTNOTE_REF_RE = re.compile(r"\[\^([^\]\s]+)\]")
-# CommonMark + GFM tables/strikethrough with html=True so raw HTML tokens are
-# parsed as html_inline/html_block and omitted, mirroring ReactMarkdown without rehype-raw.
-# validateLink always returns True for read-only text tokenization (so `[Open](file:///...)`
-# extracts `"Open"` rather than raw markup; nothing is ever navigated or executed here).
-_FIND_MARKDOWN = MarkdownIt("commonmark", {"html": True}).enable(["table", "strikethrough"])
-_FIND_MARKDOWN.validateLink = lambda _url: True  # type: ignore[method-assign]
+_FOOTNOTE_REF_RE = re.compile(r"(?<!\\)\[\^([^\]\s]+)\]")
+_NON_AGENT_KEY_RE = re.compile(r"[^a-z0-9_-]+")
 
-_FIND_PROJECTION_CACHE_MAX = 4096
-_FIND_PROJECTION_CACHE_LOCK = threading.Lock()
-_FIND_PROJECTION_CACHE: "OrderedDict[tuple[Any, ...], tuple[str, ...]]" = OrderedDict()
+
+def _is_cjk_char(ch: str) -> bool:
+    code = ord(ch)
+    return (
+        0x3000 <= code <= 0x30FF
+        or 0x4E00 <= code <= 0x9FFF
+        or 0xAC00 <= code <= 0xD7AF
+        or 0xFF00 <= code <= 0xFFEF
+    )
+
+
+class _CjkFriendlyStateInline(StateInline):
+    """Align ``markdown-it`` ``*`` delimiter flanking with ``remark-cjk-friendly`` inside the
+    real inline tokenizer (so fences, inline code, escapes, and whitespace stay exact)."""
+
+    def scanDelims(self, start: int, canSplitWord: bool) -> Scanned:
+        res = super().scanDelims(start, canSplitWord)
+        if self.src[start] != "*":
+            return res
+        last_ch = self.src[start - 1] if start > 0 else " "
+        next_pos = start + res.length
+        next_ch = self.src[next_pos] if next_pos < self.posMax else " "
+        if not (_is_cjk_char(last_ch) or _is_cjk_char(next_ch)):
+            return res
+        last_ws = isWhiteSpace(ord(last_ch))
+        next_ws = isWhiteSpace(ord(next_ch))
+        last_punct = isMdAsciiPunct(ord(last_ch)) or isPunctChar(last_ch)
+        next_punct = isMdAsciiPunct(ord(next_ch)) or isPunctChar(next_ch)
+        left_flanking = not (
+            next_ws or (next_punct and not (last_ws or last_punct or _is_cjk_char(last_ch)))
+        )
+        right_flanking = not (
+            last_ws or (last_punct and not (next_ws or next_punct or _is_cjk_char(next_ch)))
+        )
+        return Scanned(left_flanking, right_flanking, res.length)
+
+
+class _CjkFriendlyParserInline(ParserInline):
+    def parse(self, src: str, md: Any, env: Any, tokens: list[Any]) -> list[Any]:
+        state = _CjkFriendlyStateInline(src, md, env, tokens)
+        self.tokenize(state)
+        for rule in self.ruler2.getRules(""):
+            rule(state)
+        return state.tokens
+
+
+def _build_find_markdown() -> MarkdownIt:
+    # CommonMark + GFM tables + single/double-tilde strikethrough + CJK-friendly `*` flanking.
+    # html=True parses raw HTML as html_inline/html_block so we omit it (mirroring ReactMarkdown
+    # without rehype-raw). validateLink=True tokenizes `[Open](file:///...)` as a link label
+    # without ever navigating or executing any URL.
+    md = MarkdownIt(
+        "commonmark",
+        {"html": True, "strikethrough_single_tilde": True},
+    ).enable(["table", "strikethrough"])
+    cjk_inline = _CjkFriendlyParserInline()
+    cjk_inline.ruler = md.inline.ruler
+    cjk_inline.ruler2 = md.inline.ruler2
+    md.inline = cjk_inline
+    md.validateLink = lambda _url: True  # type: ignore[method-assign]
+    return md
+
+
+_FIND_MARKDOWN = _build_find_markdown()
+
+_FIND_BATCH_SIZE = 256
+_FIND_PROJECTION_CACHE_MAX_ENTRIES = 4096
+_FIND_PROJECTION_CACHE_MAX_BYTES = 4 * 1024 * 1024
+_FIND_PROJECTION_CACHE_MAX_ENTRY_BYTES = 64 * 1024
+
+
+class _ScanResistantProjectionCache:
+    """Bounded, byte-budgeted, scan-resistant 2-segment cache keyed on compact SHA-256 digests.
+
+    New entries enter ``probation``; repeated hits promote to ``protected``. When over entry or
+    byte budget, ``probation`` evicts MRU (``last=True``) so oldest-first scans slightly above
+    capacity retain ~99.9% hit rate instead of thrashing to 0%, while ``protected`` ages out
+    stale sessions via LRU (``last=False``). Oversized entries bypass caching entirely.
+    """
+
+    def __init__(
+        self,
+        *,
+        max_entries: int = _FIND_PROJECTION_CACHE_MAX_ENTRIES,
+        max_bytes: int = _FIND_PROJECTION_CACHE_MAX_BYTES,
+        max_entry_bytes: int = _FIND_PROJECTION_CACHE_MAX_ENTRY_BYTES,
+    ) -> None:
+        self._lock = threading.Lock()
+        self._max_entries = max_entries
+        self._max_bytes = max_bytes
+        self._max_entry_bytes = max_entry_bytes
+        self._protected: "OrderedDict[tuple[Any, ...], tuple[tuple[str, ...], int]]" = OrderedDict()
+        self._probation: "OrderedDict[tuple[Any, ...], tuple[tuple[str, ...], int]]" = OrderedDict()
+        self._total_bytes = 0
+
+    def clear(self) -> None:
+        with self._lock:
+            self._protected.clear()
+            self._probation.clear()
+            self._total_bytes = 0
+
+    def get(self, key: tuple[Any, ...]) -> tuple[str, ...] | None:
+        with self._lock:
+            hit = self._protected.get(key)
+            if hit is not None:
+                self._protected.move_to_end(key)
+                return hit[0]
+            hit = self._probation.pop(key, None)
+            if hit is not None:
+                self._protected[key] = hit
+                return hit[0]
+            return None
+
+    def put(self, key: tuple[Any, ...], blocks: tuple[str, ...]) -> None:
+        size = sum(len(b.encode("utf-8", errors="ignore")) for b in blocks) + 64
+        if size > self._max_entry_bytes or self._max_entries <= 0:
+            return
+        with self._lock:
+            if key in self._protected:
+                _, old_size = self._protected[key]
+                self._protected[key] = (blocks, size)
+                self._protected.move_to_end(key)
+                self._total_bytes += size - old_size
+                self._evict_locked()
+                return
+            if key in self._probation:
+                _, old_size = self._probation.pop(key)
+                self._total_bytes -= old_size
+            # Make room before inserting so the newly inserted item is not immediately evicted.
+            self._evict_locked(reserve_entries=1, reserve_bytes=size)
+            self._probation[key] = (blocks, size)
+            self._total_bytes += size
+
+    def _evict_locked(self, *, reserve_entries: int = 0, reserve_bytes: int = 0) -> None:
+        while (
+            len(self._protected) + len(self._probation) + reserve_entries > self._max_entries
+            or self._total_bytes + reserve_bytes > self._max_bytes
+        ):
+            if self._probation:
+                # MRU eviction from probation prevents sequential-scan thrash above capacity.
+                _, (_, evicted_size) = self._probation.popitem(last=True)
+                self._total_bytes -= evicted_size
+            elif self._protected:
+                _, (_, evicted_size) = self._protected.popitem(last=False)
+                self._total_bytes -= evicted_size
+            else:
+                break
+
+
+_FIND_PROJECTION_CACHE = _ScanResistantProjectionCache()
 
 
 def _parse_json_dict(raw: Any) -> dict[str, Any]:
@@ -693,26 +827,34 @@ def _parse_json_dict(raw: Any) -> dict[str, Any]:
     return parsed if isinstance(parsed, dict) else {}
 
 
-def _strip_result_footer(
+def _utf16_len(text: str) -> int:
+    return len(text.encode("utf-16-le", errors="surrogatepass")) // 2
+
+
+def _strip_result_footer_with_edits(
     text: str,
     *,
     author: str | None,
     msg_type: str | None,
     content: Mapping[str, Any],
-) -> str:
-    """Mirror ``ui/src/lib/resultFooter.ts`` so hover-only duration/token footers do not match."""
+) -> tuple[str, list[tuple[int, int, int]]]:
+    """Mirror ``resultFooterParts`` in ``ui/src/lib/resultFooter.ts`` with UTF-16 ``TextEdit``s."""
     if author != "agent" or msg_type not in ("result", "error"):
-        return text
+        return text, []
     structured = content.get("result_footer")
     if isinstance(structured, str) and structured.strip():
         suffix = f"\n\n{structured.strip()}"
-        return text[: -len(suffix)] if text.endswith(suffix) else text
+        if text.endswith(suffix):
+            body = text[: -len(suffix)]
+            return body, [(_utf16_len(body), _utf16_len(text), 0)]
+        return text, []
     if _LEGACY_RESULT_FOOTER_RE.fullmatch(text):
-        return ""
+        return "", [(0, _utf16_len(text), 0)]
     split_at = text.rfind("\n\n")
     if split_at >= 0 and _LEGACY_RESULT_FOOTER_RE.fullmatch(text[split_at + 2 :]):
-        return text[:split_at]
-    return text
+        body = text[:split_at]
+        return body, [(_utf16_len(body), _utf16_len(text), 0)]
+    return text, []
 
 
 def _inline_alt_text(tokens: Optional[Iterable[Any]]) -> str:
@@ -731,25 +873,6 @@ def _inline_alt_text(tokens: Optional[Iterable[Any]]) -> str:
     return "".join(parts)
 
 
-def _rewrite_outside_code(text: str, transform: Any) -> str:
-    """Apply ``transform(segment)`` only outside fenced, inline, and indented code."""
-    def _rewrite_non_code(segment: str) -> str:
-        lines = segment.split("\n")
-        return "\n".join(
-            line if _INDENTED_CODE_LINE_RE.match(line) else transform(line)
-            for line in lines
-        )
-
-    parts: list[str] = []
-    last = 0
-    for match in _MARKDOWN_CODE_SPAN_RE.finditer(text):
-        parts.append(_rewrite_non_code(text[last : match.start()]))
-        parts.append(match.group(0))
-        last = match.end()
-    parts.append(_rewrite_non_code(text[last:]))
-    return "".join(parts)
-
-
 def _utf16_unit_to_py_index(text: str) -> list[int]:
     """Map UTF-16 code-unit offsets (0..len_utf16) to Python string indices."""
     mapping: list[int] = []
@@ -761,82 +884,148 @@ def _utf16_unit_to_py_index(text: str) -> list[int]:
     return mapping
 
 
-def _excise_bound_citations(
-    raw_text: str,
-    body: str,
-    raw_citations: Any,
-) -> tuple[str, set[tuple[str, str]]]:
-    """Mirror ``bindCitations`` + ``remapCitations`` in ``ui/src/lib/citations.ts``.
+def _py_index_to_utf16_unit(text: str) -> list[int]:
+    """Map Python string indices (0..len(text)) to UTF-16 code-unit offsets."""
+    mapping: list[int] = []
+    u16 = 0
+    for ch in text:
+        mapping.append(u16)
+        u16 += 2 if ord(ch) > 0xFFFF else 1
+    mapping.append(u16)
+    return mapping
 
-    Bound citations (those carrying ``spans`` or ``body_sha256``) are excised ONLY
-    at their validated UTF-16 spans when ``body_sha256`` matches ``raw_text``.
-    Genuinely legacy citations (no ``spans`` and no ``body_sha256``) fall back to
-    ``(url, label)`` pair matching.
+
+def _bind_citations_for_find(
+    raw_citations: Any,
+    raw_text: str,
+) -> tuple[list[tuple[int, int]], set[tuple[str, str]]] | None:
+    """Mirror ``bindCitations`` in ``ui/src/lib/citations.ts`` as a unit.
+
+    Rejects mixed provenance+legacy sidecars, mismatched ``body_sha256``,
+    out-of-range spans, or overlapping spans as a unit (returning ``None``).
     """
     if not isinstance(raw_citations, list) or not raw_citations:
-        return body, set()
+        return None
 
-    legacy_pairs: set[tuple[str, str]] = set()
-    bound_spans: list[tuple[int, int]] = []
-    expected_digest: str | None = None
-
+    usable: list[Mapping[str, Any]] = []
     for entry in raw_citations:
         if not isinstance(entry, Mapping):
             continue
-        has_spans = "spans" in entry and entry.get("spans") is not None
-        has_digest = "body_sha256" in entry and entry.get("body_sha256") is not None
-        if not has_spans and not has_digest:
-            url = entry.get("url")
-            label = entry.get("label")
-            if isinstance(url, str) and isinstance(label, str):
-                legacy_pairs.add((url, label))
+        url = entry.get("url")
+        label = entry.get("label")
+        index = entry.get("index")
+        if (
+            not isinstance(url, str)
+            or not isinstance(label, str)
+            or isinstance(index, bool)
+            or not isinstance(index, (int, float))
+            or not _HTTP_URL_RE.match(url)
+        ):
             continue
-        spans = entry.get("spans")
-        body_sha = entry.get("body_sha256")
-        if not isinstance(spans, list) or not isinstance(body_sha, str):
-            continue
-        if expected_digest is None:
-            expected_digest = hashlib.sha256(
-                raw_text.encode("utf-16-le", errors="surrogatepass")
-            ).hexdigest()
-        if body_sha != expected_digest:
-            continue
-        for span in spans:
+        usable.append(entry)
+
+    if not usable:
+        return None
+
+    provenance = [e for e in usable if e.get("spans") is not None or e.get("body_sha256") is not None]
+    if not provenance:
+        return [], {(str(e["url"]), str(e["label"])) for e in usable}
+    if len(provenance) != len(usable):
+        # Mixed bound and legacy entries in one sidecar -> reject as a unit.
+        return None
+
+    digest = hashlib.sha256(raw_text.encode("utf-16-le", errors="surrogatepass")).hexdigest()
+    u16_limit = _utf16_len(raw_text)
+    claimed: list[tuple[int, int]] = []
+    for entry in provenance:
+        if entry.get("body_sha256") != digest:
+            return None
+        raw_spans = entry.get("spans")
+        if not isinstance(raw_spans, list) or not raw_spans:
+            return None
+        for span in raw_spans:
             if (
-                isinstance(span, (list, tuple))
-                and len(span) == 2
-                and isinstance(span[0], int)
-                and isinstance(span[1], int)
-                and 0 <= span[0] < span[1]
+                not isinstance(span, (list, tuple))
+                or len(span) != 2
+                or isinstance(span[0], bool)
+                or isinstance(span[1], bool)
+                or not isinstance(span[0], int)
+                or not isinstance(span[1], int)
+                or span[0] < 0
+                or span[1] <= span[0]
+                or span[1] > u16_limit
             ):
-                bound_spans.append((span[0], span[1]))
+                return None
+            claimed.append((span[0], span[1]))
 
-    if not bound_spans:
-        return body, legacy_pairs
+    claimed.sort()
+    for i in range(1, len(claimed)):
+        if claimed[i][0] < claimed[i - 1][1]:
+            return None
+    return claimed, set()
 
-    u16_map = _utf16_unit_to_py_index(body)
-    max_u16 = len(u16_map) - 1
-    py_spans: list[tuple[int, int]] = []
-    for u_start, u_end in sorted(bound_spans):
-        if u_end > max_u16:
-            # Span fell inside stripped result_footer or past body end — skip.
-            continue
-        p_start, p_end = u16_map[u_start], u16_map[u_end]
-        if p_start < p_end:
-            py_spans.append((p_start, p_end))
 
-    if not py_spans:
-        return body, legacy_pairs
+def _remap_citation_spans(
+    spans: list[tuple[int, int]],
+    edits: list[tuple[int, int, int]],
+) -> list[tuple[int, int]]:
+    """Mirror ``remapCitations`` in ``ui/src/lib/citations.ts``."""
+    if not spans or not edits:
+        return spans
+    ordered = sorted(edits, key=lambda e: e[0])
+    moved: list[tuple[int, int]] = []
+    for start, end in spans:
+        shift = 0
+        invalidated = False
+        for e_start, e_end, e_inserted in ordered:
+            if e_end <= start:
+                shift += e_inserted - (e_end - e_start)
+                continue
+            if e_start >= end:
+                break
+            invalidated = True
+            break
+        if not invalidated:
+            moved.append((start + shift, end + shift))
+    return moved
 
+
+def _linkify_secret_requests_with_edits(text: str) -> tuple[str, list[tuple[int, int, int]]]:
+    """Mirror ``linkifySecretRequests`` in ``ui/src/lib/chatFind.ts`` with UTF-16 ``TextEdit``s."""
+    if "$<" not in text:
+        return text, []
+    u16_of = _py_index_to_utf16_unit(text)
+    edits: list[tuple[int, int, int]] = []
     out: list[str] = []
+
+    def _rewrite_segment(seg_start: int, seg_end: int) -> None:
+        pos = seg_start
+        for raw_line in text[seg_start:seg_end].splitlines(keepends=True):
+            line_no_nl = raw_line.rstrip("\r\n")
+            if _INDENTED_CODE_LINE_RE.match(line_no_nl):
+                out.append(raw_line)
+            else:
+                last = 0
+                for m in _SECRET_REQUEST_RE.finditer(raw_line):
+                    out.append(raw_line[last : m.start()])
+                    card = f"[{m.group(1)}](avibe-secret:{m.group(1)})"
+                    out.append(card)
+                    edits.append((u16_of[pos + m.start()], u16_of[pos + m.end()], _utf16_len(card)))
+                    last = m.end()
+                out.append(raw_line[last:])
+            pos += len(raw_line)
+
     cursor = 0
-    for p_start, p_end in py_spans:
-        if p_start < cursor:
-            continue
-        out.append(body[cursor:p_start])
-        cursor = p_end
-    out.append(body[cursor:])
-    return "".join(out), legacy_pairs
+    for code_match in _MARKDOWN_CODE_SPAN_RE.finditer(text):
+        _rewrite_segment(cursor, code_match.start())
+        out.append(code_match.group(0))
+        cursor = code_match.end()
+    _rewrite_segment(cursor, len(text))
+    return "".join(out), edits
+
+
+def _normalize_agent_key(name: str) -> str:
+    return _NON_AGENT_KEY_RE.sub("-", name.strip().lower()).strip("-_")
 
 
 def _rewrite_mentions_for_find(
@@ -844,9 +1033,8 @@ def _rewrite_mentions_for_find(
     *,
     references: list[Mapping[str, Any]],
     agent_mentions: bool,
-) -> str:
-    """Mirror ``linkifyMentions`` in ``ui/src/lib/mentions.ts`` using ``core/mention_resolution``
-    skip segments, marker-destination links, and resolved Bot/Session/Agent rules."""
+) -> tuple[str, list[tuple[int, int, int]]]:
+    """Mirror ``linkifyMentions`` in ``ui/src/lib/mentions.ts`` with UTF-16 ``TextEdit``s."""
     from core.mention_resolution import (
         _AGENT_MENTION_RE,
         _BRACKETED_MENTION_RE,
@@ -856,7 +1044,13 @@ def _rewrite_mentions_for_find(
     )
 
     resolved_bots = {str(r.get("handle")) for r in references if r.get("kind") == "bot" and r.get("handle")}
-    resolved_agents = {str(r.get("name")) for r in references if r.get("kind") == "agent" and r.get("name")}
+    resolved_agents: set[str] = set()
+    for r in references:
+        if r.get("kind") == "agent" and isinstance(r.get("name"), str) and r["name"]:
+            resolved_agents.add(r["name"])
+            norm = _normalize_agent_key(r["name"])
+            if norm:
+                resolved_agents.add(norm)
     resolved_sessions = {
         str(r.get("session_id"))
         for r in references
@@ -865,170 +1059,250 @@ def _rewrite_mentions_for_find(
 
     def _is_resolved(trigger: str, inner: str) -> bool:
         if trigger == "#":
-            return inner in resolved_sessions
+            return inner.strip() in resolved_sessions
         if inner.startswith("bot:"):
-            return inner[4:] in resolved_bots
+            return inner[4:].strip() in resolved_bots
         if inner.startswith("agent:"):
-            return inner[6:] in resolved_agents
-        return inner in resolved_agents
+            raw_name = inner[6:].strip()
+            return raw_name in resolved_agents or _normalize_agent_key(raw_name) in resolved_agents
+        return False
 
-    def _replace_prose(segment: str) -> str:
-        lines = segment.split("\n")
-        out_lines: list[str] = []
+    u16_of = _py_index_to_utf16_unit(text)
+    edits: list[tuple[int, int, int]] = []
+    out: list[str] = []
+
+    def _rewrite_prose(seg_start: int, seg_end: int) -> None:
+        pos = seg_start
         in_list = False
-        for line in lines:
-            if not line.strip():
+        for raw_line in text[seg_start:seg_end].splitlines(keepends=True):
+            line_no_nl = raw_line.rstrip("\r\n")
+            if not line_no_nl.strip():
                 in_list = False
-                out_lines.append(line)
+                out.append(raw_line)
+                pos += len(raw_line)
                 continue
-            if _LIST_ITEM_LINE_RE.match(line):
+            if _LIST_ITEM_LINE_RE.match(line_no_nl):
                 in_list = True
-            elif _INDENTED_CODE_LINE_RE.match(line) and not in_list:
-                out_lines.append(line)
+            elif _INDENTED_CODE_LINE_RE.match(line_no_nl) and not in_list:
+                out.append(raw_line)
+                pos += len(raw_line)
                 continue
 
-            if agent_mentions:
-                def _repl_agent(m: re.Match[str]) -> str:
+            pattern = _AGENT_MENTION_RE if agent_mentions else _BRACKETED_MENTION_RE
+            last = 0
+            for m in pattern.finditer(raw_line):
+                out.append(raw_line[last : m.start()])
+                if agent_mentions:
                     bare_ses = m.group("bare_session")
                     if bare_ses:
-                        return f"[](avibe-mention:session:{bare_ses})" if bare_ses in resolved_sessions else m.group(0)
-                    trigger = m.group("trigger")
-                    inner = m.group("inner")
-                    if _is_resolved(trigger, inner):
-                        return f"[](avibe-mention:{trigger}{inner})"
-                    return f"{trigger}\\<{inner}>"
+                        repl = f"[](avibe-mention:session:{bare_ses})" if bare_ses in resolved_sessions else m.group(0)
+                    else:
+                        trigger = m.group("trigger")
+                        inner = m.group("inner")
+                        if _is_resolved(trigger, inner):
+                            repl = f"[](avibe-mention:{trigger}{inner})"
+                        else:
+                            repl = f"{trigger}\\<{inner}>"
+                else:
+                    repl = f"[](avibe-mention:{m.group('trigger')}{m.group('inner')})"
+                out.append(repl)
+                if repl != m.group(0):
+                    edits.append((u16_of[pos + m.start()], u16_of[pos + m.end()], _utf16_len(repl)))
+                last = m.end()
+            out.append(raw_line[last:])
+            pos += len(raw_line)
 
-                out_lines.append(_AGENT_MENTION_RE.sub(_repl_agent, line))
-            else:
-                out_lines.append(
-                    _BRACKETED_MENTION_RE.sub(
-                        lambda m: f"[](avibe-mention:{m.group('trigger')}{m.group('inner')})",
-                        line,
-                    )
-                )
-        return "\n".join(out_lines)
-
-    parts: list[str] = []
-    last = 0
+    cursor = 0
     for match in _SKIP_SEGMENT_RE.finditer(text):
-        parts.append(_replace_prose(text[last : match.start()]))
+        _rewrite_prose(cursor, match.start())
+        md_label = match.group("md_label")
         md_dest = match.group("md_dest")
-        if md_dest:
+        if agent_mentions and md_dest:
             marker_dest = _MARKER_LINK_DEST_RE.match(md_dest)
             if marker_dest:
                 trigger = marker_dest.group("trigger")
                 inner = marker_dest.group("inner")
-                if not agent_mentions or _is_resolved(trigger, inner):
-                    parts.append(f"[](avibe-mention:{trigger}{inner})")
-                    last = match.end()
+                if _is_resolved(trigger, inner):
+                    repl = f"[](avibe-mention:{trigger}{inner})"
+                    out.append(repl)
+                    edits.append((u16_of[match.start()], u16_of[match.end()], _utf16_len(repl)))
+                    cursor = match.end()
                     continue
-        parts.append(match.group(0))
-        last = match.end()
-    parts.append(_replace_prose(text[last:]))
-    return "".join(parts)
+            # Ordinary Markdown link in an agent reply: escape `<...>` markers inside the label so
+            # CommonMark does not drop `<ses...>` as raw inline HTML (mirrors linkifyMentions).
+            if md_label and ("@<" in md_label or "#<" in md_label):
+                escaped_label = _BRACKETED_MENTION_RE.sub(
+                    lambda m: f"{m.group('trigger')}\\<{m.group('inner')}>",
+                    md_label,
+                )
+                repl = escaped_label + md_dest
+                out.append(repl)
+                if repl != match.group(0):
+                    edits.append((u16_of[match.start()], u16_of[match.end()], _utf16_len(repl)))
+                cursor = match.end()
+                continue
+        out.append(match.group(0))
+        cursor = match.end()
+    _rewrite_prose(cursor, len(text))
+    return "".join(out), edits
+
+
+def _mark_bound_citation_links(text: str, bound_spans: list[tuple[int, int]]) -> str:
+    """Replace each validated bound citation link's destination with ``avibe-citation:bound``
+    without deleting surrounding Markdown syntax (e.g. ``*[Source](url)*`` stays emphasized
+    with empty link content rather than leaving stray ``**``)."""
+    if not bound_spans:
+        return text
+    u16_map = _utf16_unit_to_py_index(text)
+    max_u16 = len(u16_map) - 1
+    out: list[str] = []
+    cursor = 0
+    for u_start, u_end in sorted(bound_spans):
+        if u_start < 0 or u_end > max_u16 or u_end <= u_start:
+            continue
+        p_start, p_end = u16_map[u_start], u16_map[u_end]
+        if p_start < cursor or p_end <= p_start:
+            continue
+        span_text = text[p_start:p_end]
+        # Bound citations are written as ordinary `[label](url)` Markdown links.
+        split_idx = span_text.rfind("](")
+        if span_text.startswith("[") and span_text.endswith(")") and split_idx > 0:
+            out.append(text[cursor:p_start])
+            out.append(f"{span_text[: split_idx + 1]}(avibe-citation:bound)")
+            cursor = p_end
+    out.append(text[cursor:])
+    return "".join(out)
 
 
 def _extract_gfm_footnotes(text: str) -> tuple[str, list[str]]:
-    """Extract GFM footnote definitions outside fenced code blocks so footnote bodies
-    are searchable and ``[^id]`` reference markers do not produce literal syntax hits."""
+    """Extract GFM footnote definitions outside fenced code blocks using case-insensitive
+    first-definition-wins normalization and emit 1-based reference ordinals in prose."""
     if "[^" not in text:
         return text, []
 
     lines = text.split("\n")
     body_lines: list[str] = []
     defs: dict[str, list[str]] = {}
-    in_fence: str | None = None
+    ignored_duplicate_fn = False
+    in_fence_char: str | None = None
+    in_fence_len = 0
     active_fn: str | None = None
 
     for line in lines:
         stripped = line.lstrip(" ")
-        if in_fence:
+        indent = len(line) - len(stripped)
+        if in_fence_char is not None:
             body_lines.append(line)
-            if stripped.startswith(in_fence) and stripped.strip() == stripped[0] * len(stripped.strip()):
-                in_fence = None
+            if (
+                indent <= 3
+                and stripped.startswith(in_fence_char * in_fence_len)
+                and stripped.strip() == in_fence_char * len(stripped.strip())
+            ):
+                in_fence_char = None
             continue
-        if len(line) - len(stripped) <= 3 and (stripped.startswith("```") or stripped.startswith("~~~")):
+        if indent <= 3 and (stripped.startswith("```") or stripped.startswith("~~~")):
             active_fn = None
-            in_fence = stripped[:3]
+            ignored_duplicate_fn = False
+            ch = stripped[0]
+            run_len = len(stripped) - len(stripped.lstrip(ch))
+            if ch != "`" or "`" not in stripped[run_len:]:
+                in_fence_char = ch
+                in_fence_len = run_len
             body_lines.append(line)
             continue
 
         fn_match = _FOOTNOTE_DEF_RE.match(line)
         if fn_match:
-            active_fn = fn_match.group(1)
-            defs.setdefault(active_fn, []).append(fn_match.group(2))
+            norm_id = fn_match.group(1).strip().lower()
+            if norm_id in defs:
+                # First definition wins; subsequent duplicate definitions are ignored.
+                active_fn = None
+                ignored_duplicate_fn = True
+            else:
+                active_fn = norm_id
+                ignored_duplicate_fn = False
+                defs[norm_id] = [fn_match.group(2)]
             continue
-        if active_fn is not None and (line.startswith("    ") or line.startswith("\t")):
-            defs[active_fn].append(line[4:] if line.startswith("    ") else line[1:])
+        if (active_fn is not None or ignored_duplicate_fn) and (line.startswith("    ") or line.startswith("\t")):
+            if active_fn is not None:
+                defs[active_fn].append(line[4:] if line.startswith("    ") else line[1:])
             continue
         active_fn = None
+        ignored_duplicate_fn = False
         body_lines.append(line)
 
     if not defs:
         return text, []
 
     referenced_order: list[str] = []
-    referenced_seen: set[str] = set()
+    ordinals: dict[str, int] = {}
 
-    def _strip_fn_refs(segment: str) -> str:
-        def _repl(m: re.Match[str]) -> str:
-            fn_id = m.group(1)
-            if fn_id in defs:
-                if fn_id not in referenced_seen:
-                    referenced_seen.add(fn_id)
-                    referenced_order.append(fn_id)
-                return ""
-            return m.group(0)
+    def _replace_refs_in_prose(body_text: str) -> str:
+        from core.mention_resolution import _SKIP_SEGMENT_RE
 
-        return _FOOTNOTE_REF_RE.sub(_repl, segment)
+        def _sub_segment(seg: str) -> str:
+            def _repl(m: re.Match[str]) -> str:
+                norm_id = m.group(1).strip().lower()
+                if norm_id not in defs:
+                    return m.group(0)
+                if norm_id not in ordinals:
+                    referenced_order.append(norm_id)
+                    ordinals[norm_id] = len(referenced_order)
+                return str(ordinals[norm_id])
 
-    cleaned_body = _rewrite_outside_code("\n".join(body_lines), _strip_fn_refs)
+            lines_out = []
+            for ln in seg.split("\n"):
+                lines_out.append(ln if _INDENTED_CODE_LINE_RE.match(ln) else _FOOTNOTE_REF_RE.sub(_repl, ln))
+            return "\n".join(lines_out)
+
+        parts: list[str] = []
+        cursor = 0
+        for m in _SKIP_SEGMENT_RE.finditer(body_text):
+            parts.append(_sub_segment(body_text[cursor : m.start()]))
+            parts.append(m.group(0))
+            cursor = m.end()
+        parts.append(_sub_segment(body_text[cursor:]))
+        return "".join(parts)
+
+    cleaned_body = _replace_refs_in_prose("\n".join(body_lines))
     footnote_bodies = ["\n".join(defs[fn_id]).strip() for fn_id in referenced_order]
     return cleaned_body, [b for b in footnote_bodies if b]
-
-
-def _normalize_gfm_cjk_inline(text: str) -> str:
-    """Align single-tilde GFM strikethrough and CJK-adjacent emphasis with remark-gfm/cjk-friendly."""
-    if "~" not in text and "*" not in text:
-        return text
-
-    def _norm(line: str) -> str:
-        if "~" in line:
-            line = _SINGLE_TILDE_STRIKE_RE.sub(r"~~\1~~", line)
-        if "**" in line:
-            line = _CJK_BOLD_RE.sub(lambda m: m.group(1) or m.group(2) or m.group(3) or "", line)
-        if "*" in line:
-            line = _CJK_ITALIC_RE.sub(lambda m: m.group(1) or m.group(2) or "", line)
-        return line
-
-    return _rewrite_outside_code(text, _norm)
 
 
 def _prepare_markdown_for_find(
     raw_text: str,
     body: str,
+    footer_edits: list[tuple[int, int, int]],
     *,
     is_agent_authored: bool,
     is_harness: bool,
     content: Mapping[str, Any],
 ) -> tuple[str, set[tuple[str, str]]]:
     """Mirror ``Markdown.tsx`` pre-parse rewrites (citations, secret cards, mention chips)."""
-    text = body
+    bound_spans: list[tuple[int, int]] = []
     legacy_citation_pairs: set[tuple[str, str]] = set()
     if is_agent_authored:
-        text, legacy_citation_pairs = _excise_bound_citations(raw_text, text, content.get("citations"))
+        bound = _bind_citations_for_find(content.get("citations"), raw_text)
+        if bound is not None:
+            bound_spans, legacy_citation_pairs = bound
+            bound_spans = _remap_citation_spans(bound_spans, footer_edits)
 
+    text = body
     if is_agent_authored and "$<" in text:
-        text = _rewrite_outside_code(
-            text,
-            lambda line: _SECRET_REQUEST_RE.sub(lambda m: f"[{m.group(1)}](avibe-secret:{m.group(1)})", line),
-        )
+        text, secret_edits = _linkify_secret_requests_with_edits(text)
+        bound_spans = _remap_citation_spans(bound_spans, secret_edits)
 
     raw_refs = content.get("references")
     refs = [r for r in raw_refs if isinstance(r, Mapping)] if isinstance(raw_refs, list) else []
     agent_mentions = is_agent_authored or is_harness
     if (agent_mentions or refs) and ("@" in text or "#" in text):
-        text = _rewrite_mentions_for_find(text, references=refs, agent_mentions=agent_mentions)
+        text, mention_edits = _rewrite_mentions_for_find(
+            text, references=refs, agent_mentions=agent_mentions
+        )
+        bound_spans = _remap_citation_spans(bound_spans, mention_edits)
+
+    if bound_spans:
+        text = _mark_bound_citation_links(text, bound_spans)
 
     return text, legacy_citation_pairs
 
@@ -1037,6 +1311,7 @@ def _render_inline_tokens(
     tokens: Optional[Iterable[Any]],
     *,
     citation_pairs: set[tuple[str, str]] | None = None,
+    strip_task_checkbox: bool = False,
 ) -> str:
     """Project an inline token stream into the exact visible text drawn by Markdown."""
     if not tokens:
@@ -1050,7 +1325,7 @@ def _render_inline_tokens(
         t = tok.type
         if t == "link_open":
             href = str(tok.attrGet("href") or "")
-            if skip_link_depth > 0 or href.startswith(("avibe-mention:", "avibe-secret:")):
+            if skip_link_depth > 0 or href.startswith(("avibe-mention:", "avibe-secret:", "avibe-citation:")):
                 skip_link_depth += 1
                 idx += 1
                 continue
@@ -1080,7 +1355,12 @@ def _render_inline_tokens(
         if skip_link_depth > 0:
             idx += 1
             continue
-        if t in ("text", "code_inline"):
+        if t == "text":
+            content_str = tok.content
+            if strip_task_checkbox and idx == 0:
+                content_str = _TASK_LIST_PREFIX_RE.sub("", content_str, count=1)
+            parts.append(content_str)
+        elif t == "code_inline":
             parts.append(tok.content)
         elif t in ("softbreak", "hardbreak"):
             parts.append("\n")
@@ -1102,20 +1382,24 @@ def _markdown_visible_blocks(
 ) -> list[str]:
     """Project Markdown source into rendered leaf text blocks matching ``rehypeFindHighlights``."""
     main_body, footnote_bodies = _extract_gfm_footnotes(text)
-    normalized = _normalize_gfm_cjk_inline(main_body)
     blocks: list[str] = []
     expect_task_checkbox = False
 
-    for tok in _FIND_MARKDOWN.parse(normalized):
+    for tok in _FIND_MARKDOWN.parse(main_body):
         if tok.type == "list_item_open":
             expect_task_checkbox = True
         elif tok.type == "list_item_close":
             expect_task_checkbox = False
         elif tok.type == "inline":
-            rendered = _render_inline_tokens(tok.children, citation_pairs=citation_pairs)
-            if expect_task_checkbox:
-                expect_task_checkbox = False
-                rendered = _TASK_LIST_PREFIX_RE.sub("", rendered, count=1)
+            # Only strip a task checkbox when the raw Markdown syntax itself starts with `[x] `
+            # (never when the item starts with inline code `` `[x]` `` or escaped `\[x]`).
+            strip_checkbox = bool(expect_task_checkbox and _TASK_LIST_PREFIX_RE.match(tok.content or ""))
+            expect_task_checkbox = False
+            rendered = _render_inline_tokens(
+                tok.children,
+                citation_pairs=citation_pairs,
+                strip_task_checkbox=strip_checkbox,
+            )
             if rendered:
                 blocks.append(rendered)
         elif tok.type in ("fence", "code_block"):
@@ -1186,12 +1470,22 @@ def _row_needs_live_mention_enrichment(
     raw_text: str,
     *,
     row_kind: str,
-    is_agent_authored: bool,
+    author: str | None,
     content: Mapping[str, Any],
 ) -> bool:
-    if row_kind == "notify" or ("@" not in raw_text and "#" not in raw_text):
+    """True only when ``enrich_message_rows_in_conn`` would actually inspect this row
+    (real Session/Bot/Agent mention candidates or a user row carrying stored references)."""
+    if row_kind == "notify" or not raw_text:
         return False
-    return is_agent_authored or row_kind == "harness" or bool(content.get("references"))
+    if author in ("agent", "harness"):
+        if "@" not in raw_text and "#" not in raw_text:
+            return False
+        from core.mention_resolution import extract_mention_candidates
+
+        sids, handles, agent_names = extract_mention_candidates(raw_text, include_bare_sessions=True)
+        return bool(sids or handles or agent_names)
+    refs = content.get("references")
+    return isinstance(refs, list) and len(refs) > 0
 
 
 def _compute_visible_transcript_blocks(
@@ -1214,7 +1508,7 @@ def _compute_visible_transcript_blocks(
     raw_text = row.get("content_text") or fallback_text or ""
     if not raw_text:
         return ()
-    body = _strip_result_footer(
+    body, footer_edits = _strip_result_footer_with_edits(
         raw_text,
         author=row.get("author"),
         msg_type=row.get("type"),
@@ -1231,6 +1525,7 @@ def _compute_visible_transcript_blocks(
     prepared, legacy_citation_pairs = _prepare_markdown_for_find(
         raw_text,
         body,
+        footer_edits,
         is_agent_authored=is_agent_authored,
         is_harness=row_kind == "harness",
         content=content,
@@ -1257,42 +1552,37 @@ def _visible_transcript_blocks(
     )
 
 
+def _compact_projection_cache_key(row: Mapping[str, Any], *, include_harness: bool) -> tuple[Any, ...]:
+    """Build a compact fixed-size digest key without retaining raw row/JSON blobs in memory."""
+    h = hashlib.sha256()
+    for field in ("author", "source", "type", "content_text", "content_json", "metadata_json"):
+        val = row.get(field)
+        h.update(b"\x00")
+        if val is not None:
+            h.update(str(val).encode("utf-8", errors="surrogatepass"))
+    return (row.get("id"), row.get("updated_at"), include_harness, h.digest())
+
+
 def _cached_static_projection(
     row: Mapping[str, Any],
     *,
     include_harness: bool,
 ) -> tuple[str, ...] | None:
     """Return cached visible blocks for a row that does not depend on caller-scoped mentions."""
-    cache_key = (
-        row.get("id"),
-        row.get("updated_at"),
-        row.get("author"),
-        row.get("source"),
-        row.get("type"),
-        row.get("content_text"),
-        row.get("content_json"),
-        row.get("metadata_json"),
-        include_harness,
-    )
-    with _FIND_PROJECTION_CACHE_LOCK:
-        cached = _FIND_PROJECTION_CACHE.get(cache_key)
-        if cached is not None:
-            _FIND_PROJECTION_CACHE.move_to_end(cache_key)
-            return cached
+    cache_key = _compact_projection_cache_key(row, include_harness=include_harness)
+    cached = _FIND_PROJECTION_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
 
     content = _parse_json_dict(row.get("content_json"))
     metadata = _parse_json_dict(row.get("metadata_json"))
     row_kind = _chat_row_kind(row, metadata)
     fallback_text = content.get("text") if isinstance(content.get("text"), str) else ""
     raw_text = row.get("content_text") or fallback_text or ""
-    is_agent_authored = (
-        spec_for(str(row.get("type") or ""))["render"] != "status"
-        and row.get("author") == "agent"
-    )
     if _row_needs_live_mention_enrichment(
         raw_text,
         row_kind=row_kind,
-        is_agent_authored=is_agent_authored,
+        author=row.get("author"),
         content=content,
     ):
         # Caller-scoped mention enrichment depends on authorization_context and live
@@ -1306,11 +1596,7 @@ def _cached_static_projection(
         row_kind=row_kind,
         include_harness=include_harness,
     )
-    with _FIND_PROJECTION_CACHE_LOCK:
-        _FIND_PROJECTION_CACHE[cache_key] = blocks
-        _FIND_PROJECTION_CACHE.move_to_end(cache_key)
-        while len(_FIND_PROJECTION_CACHE) > _FIND_PROJECTION_CACHE_MAX:
-            _FIND_PROJECTION_CACHE.popitem(last=False)
+    _FIND_PROJECTION_CACHE.put(cache_key, blocks)
     return blocks
 
 
@@ -1325,7 +1611,7 @@ def find_in_session(
 ) -> dict[str, Any]:
     """Find case-insensitive substring occurrences within one session's rendered transcript.
 
-    Scans only ``session_id`` via ``ix_messages_session_transcript_id`` over
+    Streams fixed-size batches of ``session_id`` via ``ix_messages_session_transcript_id`` over
     :data:`TRANSCRIPT_TYPES` (excluding hidden ``assistant`` / ``tool_call`` /
     ``agent_initiated`` rows), ordered chronologically by
     ``(coalesce(delivered_at, created_at), id)`` to match :func:`list_session_messages`.
@@ -1355,68 +1641,73 @@ def find_in_session(
         .order_by(order_value.asc(), messages.c.id.asc())
     )
 
-    rows = list(conn.execute(stmt).mappings())
-    if not rows:
-        return {"matches": [], "total": 0}
-
-    projections: list[tuple[str, ...] | None] = []
-    mention_indices: list[int] = []
-    mention_payloads: list[dict[str, Any]] = []
-    mention_meta: list[tuple[dict[str, Any], str]] = []
-
-    for idx, row in enumerate(rows):
-        cached = _cached_static_projection(row, include_harness=include_harness)
-        projections.append(cached)
-        if cached is None:
-            content = _parse_json_dict(row.get("content_json"))
-            metadata = _parse_json_dict(row.get("metadata_json"))
-            row_kind = _chat_row_kind(row, metadata)
-            fallback_text = content.get("text") if isinstance(content.get("text"), str) else ""
-            mention_indices.append(idx)
-            mention_payloads.append(
-                {
-                    "id": row["id"],
-                    "author": row.get("author"),
-                    "source": row.get("source"),
-                    "type": row.get("type"),
-                    "text": row.get("content_text") or fallback_text or "",
-                    "content": content,
-                    "metadata": metadata,
-                }
-            )
-            mention_meta.append((metadata, row_kind))
-
-    if mention_payloads:
-        from core.mention_resolution import enrich_message_rows_in_conn
-
-        enrich_message_rows_in_conn(
-            conn,
-            mention_payloads,
-            authorization_context=authorization_context,
-        )
-        for pos, row_idx in enumerate(mention_indices):
-            payload = mention_payloads[pos]
-            metadata, row_kind = mention_meta[pos]
-            projections[row_idx] = _compute_visible_transcript_blocks(
-                rows[row_idx],
-                content=payload["content"],
-                metadata=metadata,
-                row_kind=row_kind,
-                include_harness=include_harness,
-            )
-
     needle = raw_query.lower()
     matched: list[dict[str, Any]] = []
     total = 0
 
-    for row, blocks in zip(rows, projections):
-        if not blocks:
-            continue
-        count = sum(block.lower().count(needle) for block in blocks)
-        if count <= 0:
-            continue
-        matched.append({"message_id": row["id"], "count": count})
-        total += count
+    result = conn.execute(stmt).mappings()
+    try:
+        while True:
+            batch = result.fetchmany(_FIND_BATCH_SIZE)
+            if not batch:
+                break
+
+            projections: list[tuple[str, ...] | None] = []
+            mention_indices: list[int] = []
+            mention_payloads: list[dict[str, Any]] = []
+            mention_meta: list[tuple[dict[str, Any], str]] = []
+
+            for idx, row in enumerate(batch):
+                cached = _cached_static_projection(row, include_harness=include_harness)
+                projections.append(cached)
+                if cached is None:
+                    content = _parse_json_dict(row.get("content_json"))
+                    metadata = _parse_json_dict(row.get("metadata_json"))
+                    row_kind = _chat_row_kind(row, metadata)
+                    fallback_text = content.get("text") if isinstance(content.get("text"), str) else ""
+                    mention_indices.append(idx)
+                    mention_payloads.append(
+                        {
+                            "id": row["id"],
+                            "author": row.get("author"),
+                            "source": row.get("source"),
+                            "type": row.get("type"),
+                            "text": row.get("content_text") or fallback_text or "",
+                            "content": content,
+                            "metadata": metadata,
+                        }
+                    )
+                    mention_meta.append((metadata, row_kind))
+
+            if mention_payloads:
+                from core.mention_resolution import enrich_message_rows_in_conn
+
+                enrich_message_rows_in_conn(
+                    conn,
+                    mention_payloads,
+                    authorization_context=authorization_context,
+                )
+                for pos, row_idx in enumerate(mention_indices):
+                    payload = mention_payloads[pos]
+                    metadata, row_kind = mention_meta[pos]
+                    projections[row_idx] = _compute_visible_transcript_blocks(
+                        batch[row_idx],
+                        content=payload["content"],
+                        metadata=metadata,
+                        row_kind=row_kind,
+                        include_harness=include_harness,
+                    )
+
+            for row, blocks in zip(batch, projections):
+                if not blocks:
+                    continue
+                count = sum(block.lower().count(needle) for block in blocks)
+                if count <= 0:
+                    continue
+                matched.append({"message_id": row["id"], "count": count})
+                total += count
+    finally:
+        result.close()
 
     return {"matches": matched, "total": total}
 

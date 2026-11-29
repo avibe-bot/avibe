@@ -328,4 +328,64 @@ describe('useChatFind', () => {
     expect(onReloadLatest).toHaveBeenCalledTimes(2);
     expect(onLoadAroundWindow).toHaveBeenCalledTimes(1);
   });
+
+  it('does not restart an in-flight around_id request when live messages arrive', async () => {
+    const m1 = makeMsg('m1', 'release one');
+    const m2 = makeMsg('m2', 'live streamed arrival');
+    const olderMsg = makeMsg('m_old', 'older release');
+
+    let resolveOlder!: (v: unknown) => void;
+    mocks.api.findSessionMessages.mockResolvedValue({
+      matches: [
+        { message_id: 'm_old', count: 1 },
+        { message_id: 'm1', count: 1 },
+      ],
+      total: 2,
+    });
+    mocks.api.listSessionMessages.mockImplementationOnce(
+      () => new Promise((r) => { resolveOlder = r; }),
+    );
+
+    const onLoadAroundWindow = vi.fn();
+    const { result, rerender } = renderHook(
+      ({ messages }) =>
+        useChatFind({
+          sessionId: 'ses_a',
+          messages,
+          storedMessages: messages,
+          olderCursor: 'm_old',
+          showHarnessMessages: true,
+          showPageActive: false,
+          historicalWindow: false,
+          followingTailRef: { current: true },
+          transcriptScrollRef: { current: null },
+          onLoadAroundWindow,
+          onReloadLatest: vi.fn().mockResolvedValue(true),
+        }),
+      { initialProps: { messages: [m1] } },
+    );
+
+    act(() => result.current.openFind());
+    act(() => result.current.setQuery('release'));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(150);
+    });
+    act(() => result.current.step(-1));
+    expect(mocks.api.listSessionMessages).toHaveBeenCalledTimes(1);
+
+    // Live message arrives while around_id is still in flight -> must NOT cancel or refetch!
+    rerender({ messages: [m1, m2] });
+    expect(mocks.api.listSessionMessages).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      resolveOlder({ messages: [olderMsg], next_before_id: null, next_after_id: 'm1' });
+      await Promise.resolve();
+    });
+    expect(onLoadAroundWindow).toHaveBeenCalledTimes(1);
+    expect(onLoadAroundWindow).toHaveBeenCalledWith({
+      messages: [olderMsg],
+      nextBeforeId: null,
+      historicalWindow: true,
+    });
+  });
 });
