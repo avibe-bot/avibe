@@ -204,7 +204,7 @@ def inspect_shard(out, index, plan):
     if targets != set(status['status']) or {f.stem for f in out.glob('*.xcresult')} != targets:
         raise ValueError('Unexpected or missing result bundle')
     pending = []
-    skipped = set()
+    outcomes = {}
     for target in sorted(targets):
         code = status['status'][target]
         wanted = {s for s in methods if s.startswith(target + '/')}
@@ -220,31 +220,42 @@ def inspect_shard(out, index, plan):
         if len(stalled) != len(failed) or not stalled <= wanted:
             raise ValueError('Duplicate or unselected stall')
         required = wanted & set(plan['targets'][target]['required'])
-        skipped.update(native.verify(read_result(out / f'{target}.xcresult'), target, required,
-                                     assigned=wanted, stalled=stalled))
+        outcomes.update(native.verify(read_result(out / f'{target}.xcresult'), target, required,
+                                      assigned=wanted, stalled=stalled))
         pending.extend(failed)
-    for method in sorted(skipped):
-        print(f'Shard {index}: {method} — Skipped (not required; no passing receipt)', flush=True)
-    return pending, skipped
+    for method, outcome in sorted(outcomes.items()):
+        if outcome in ('Skipped', 'Expected Failure'):
+            print(f'Shard {index}: {method} — {outcome} (not required; no passing receipt)', flush=True)
+    return pending, outcomes
+
+
+def verify_targets(plan, outcomes, pending=()):
+    for target, row in plan['targets'].items():
+        assigned = set(row['enabled']) - set(row['excluded'])
+        observed = {s: result for s, result in outcomes.items() if s.startswith(target + '/')}
+        stalled = {f'{c.target}/{c.cls}/{c.method}' for c in pending if c.target == target}
+        # An exit 65 on either worker invokes the unsharded stall policy on
+        # the whole target, including the other worker's zero-exit records.
+        native.verify_assigned(observed, assigned, set(row['required']), stalled)
+        if not stalled and 'Passed' not in observed.values():
+            raise ValueError(f'No passing {target} cases in xcresult')
 
 
 def inspect(temp):
     pending = []
-    skipped = set()
+    outcomes = {}
     for index in (0, 1):
         out = temp / f'results-{index}'
         plan = read_plan(out / 'plan.json')
-        failures, omissions = inspect_shard(out, index, plan)
+        failures, observed = inspect_shard(out, index, plan)
+        if outcomes.keys() & observed.keys():
+            raise ValueError('Duplicate method across result bundles')
+        outcomes.update(observed)
         pending.extend(failures)
-        skipped.update(omissions)
-    # The original nonempty-pass condition is per target, not per worker. A
-    # failed candidate only becomes a pass after its mandatory isolated rerun.
-    for target, row in plan['targets'].items():
-        if not set(row['enabled']) - set(row['excluded']) - skipped:
-            raise ValueError(f'No passing {target} cases in xcresult')
+    verify_targets(plan, outcomes, pending)
     if len(pending) > plan['remaining']:
         raise ValueError('Shared PR simulator retry budget exceeded')
-    return plan, pending
+    return plan, pending, outcomes
 
 
 def main():
@@ -252,7 +263,7 @@ def main():
     if sys.argv[1] == 'collect':
         collect(temp, int(sys.argv[2]))
         return
-    plan, pending = inspect(temp)
+    plan, pending, outcomes = inspect(temp)
     if sys.argv[1] == 'inspect':
         print(f'{sum(map(len, partitions(plan)))} assigned methods verified in both first attempts; {len(pending)} stalled.')
         with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
@@ -270,7 +281,8 @@ def main():
         result = temp / f'{case.target}Rerun{i}.xcresult'
         record_rerun([case], evidence)
         run_methods(products, case.target, plan['targets'][case.target], [method], result, temp / f'retry{i}.log', temp).check_returncode()
-        native.verify(read_result(result), case.target, {method}, isolated=True)
+        outcomes.update(native.verify(read_result(result), case.target, {method}, isolated=True))
+    verify_targets(plan, outcomes)  # All targets now need at least one actual Passed.
 
 
 if __name__ == '__main__':

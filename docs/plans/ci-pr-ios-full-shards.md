@@ -24,13 +24,16 @@ checks and exact-master release qualification do not use the shard protocol.
   codes/logs and original xcresults. The verdict reads both bundles again with
   `xcresulttool`, checks target-qualified case identities (including duplicates)
   and outcomes, and reconciles the disjoint assignments with the discovery
-  catalog. Every assigned method needs exactly one terminal receipt. A skipped
-  mandatory method is not success; a nonmandatory skip is named, never counted
-  as a pass. As before, an entirely skipped target is not green. One worker, a
-  test count or a green producer job cannot satisfy the enclosing sensitive proof.
+  catalog. Every assigned method needs exactly one terminal receipt. With a
+  zero exit, a nonmandatory `Skipped` or `Expected Failure` is named but never
+  counts as a pass. Mandatory methods and isolated retries must be `Passed`.
+  The whole target (not each worker) needs at least one actual `Passed` before
+  it can be green. One worker, a test count or a green producer is not proof.
 - Workers do not spend retry slots. Only a completed exit 65 whose own log
   meets the existing selected-suite stall rule **and** whose failed methods
-  match the xcresult may request recovery. The verifier enforces the remaining
+  match the xcresult may request recovery. Across **both** workers of that
+  target, no incidental result besides `Passed`/`Skipped` is allowed in this
+  case. The verifier enforces the remaining
   three-method per-PR budget (including inline tests) before running any of
   those methods once, individually, from the original products. It checks each
   isolated result and retains the existing weekly stall evidence.

@@ -85,6 +85,25 @@ def run(tmp_path, monkeypatch):
     return tmp_path
 
 
+def split_receipts(tmp_path, monkeypatch, target, enabled, required, combined):
+    records = combined['testNodes'][0]['children'][0]['children']
+    plan = {'identity': ['test'], 'targets': {target: shards.catalog(target, enabled, required)}, 'remaining': 3}
+    monkeypatch.setattr(shards, 'identity', lambda: ['test'])
+    monkeypatch.setattr(shards, 'read_result', lambda file: json.loads((file / 'cases').read_text()))
+    for index, methods in enumerate(shards.partitions(plan)):
+        out = tmp_path / f'results-{index}'
+        result = out / f'{target}.xcresult'
+        result.mkdir(parents=True)
+        shards.save(out / 'plan.json', plan)
+        sha = shards.digest(out / 'plan.json')
+        monkeypatch.setenv('PLAN_SHA', sha)
+        shards.save(out / 'execution.json', {'index': index, 'status': {target: 0}, 'plan': sha})
+        report = tree([], target)
+        report['testNodes'][0]['children'][0]['children'] = [r for r in records if target + '/' + r['nodeIdentifier'][:-2] in methods]
+        shards.save(result / 'cases', report)
+    return plan
+
+
 @pytest.mark.parametrize('touched', [False, True])
 def test_secure_context_skip_matches_unsharded_selector(tmp_path, monkeypatch, capsys, touched):
     secure = TARGET + '/DirectRendezvousFetcherTests/testThisAppsWebViewsHaveNoServiceWorkerContainer'
@@ -101,34 +120,90 @@ def test_secure_context_skip_matches_unsharded_selector(tmp_path, monkeypatch, c
     for record in records:
         if record['nodeIdentifier'] == secure.split('/', 1)[1] + '()':
             record['result'] = 'Skipped'
-    row = shards.catalog(TARGET, enabled, required)
-    plan = {'identity': ['test'], 'targets': {TARGET: row}, 'remaining': 3}
-    monkeypatch.setattr(shards, 'identity', lambda: ['test'])
-    monkeypatch.setattr(shards, 'read_result', lambda file: json.loads((file / 'tree').read_text()))
-    for index, methods in enumerate(shards.partitions(plan)):
-        out = tmp_path / f'results-{index}'
-        result = out / f'{TARGET}.xcresult'
-        result.mkdir(parents=True)
-        shards.save(out / 'plan.json', plan)
-        sha = shards.digest(out / 'plan.json')
-        monkeypatch.setenv('PLAN_SHA', sha)
-        shards.save(out / 'execution.json', {'index': index, 'status': {TARGET: 0}, 'plan': sha})
-        report = tree([], TARGET)
-        report['testNodes'][0]['children'][0]['children'] = [r for r in records if TARGET + '/' + r['nodeIdentifier'][:-2] in methods]
-        shards.save(result / 'tree', report)
-        if secure in methods:
-            secure_shard = (out, index)
+    plan = split_receipts(tmp_path, monkeypatch, TARGET, enabled, required, combined)
+    index, = [i for i, methods in enumerate(shards.partitions(plan)) if secure in methods]
     def worker():
-        return shards.inspect_shard(*secure_shard, plan)
+        return shards.inspect_shard(tmp_path / f'results-{index}', index, plan)
     if touched:
         for verify in (lambda: native.verify(combined, TARGET, required), worker, lambda: shards.inspect(tmp_path)):
-            with pytest.raises(ValueError, match='skipped.*required XCTest'):
+            with pytest.raises(ValueError, match='testThisAppsWebViewsHaveNoServiceWorkerContainer'):
                 verify()
     else:
-        assert native.verify(combined, TARGET, required) == {secure}
-        assert worker() == ([], {secure})
+        assert native.verify(combined, TARGET, required)[secure] == 'Skipped'
+        assert worker()[1][secure] == 'Skipped'
         assert not shards.inspect(tmp_path)[1]
         assert capsys.readouterr().out.count(secure + ' — Skipped (not required; no passing receipt)') == 2
+
+
+@pytest.mark.parametrize('mode', ['zero', 'required', 'isolated', 'no pass', 'real failure', 'unknown', 'missing', 'duplicate',
+                                  'exit 65', 'exit 65 on other shard'])
+def test_hold_touch_expected_failures_are_contextual_receipts(tmp_path, monkeypatch, capsys, mode):
+    suite = OTHER + '/HoldTouchUITests/'
+    cold1 = suite + 'testTheFirstTapAfterAColdLaunchFocusesTheInputWithNoSurfaceNamed'
+    cold2 = suite + 'testTheFirstTapAfterAColdLaunchIsNoHold'
+    tap = suite + 'testATapFocusesTheInputAndTheKeyboardTypesIntoIt'
+    enabled = {cold1, cold2, tap}
+    required = {cold1} if mode == 'required' else set()
+    combined = tree(sorted(enabled), OTHER)
+    records = combined['testNodes'][0]['children'][0]['children']
+    normal, first, second = records
+    normal['result'] = 'Skipped' if mode == 'no pass' else 'Passed'
+    first['result'] = second['result'] = 'Expected Failure'
+    if mode == 'real failure':
+        first['result'] = 'Failed'
+    elif mode == 'unknown':
+        first['result'] = 'Unknown'
+    elif mode == 'missing':
+        records.remove(first)
+    elif mode == 'duplicate':
+        records.append(first)
+    if mode == 'isolated':
+        single = tree([cold1], OTHER)
+        single['testNodes'][0]['children'][0]['children'] = [first]
+        for kwargs in ({}, {'isolated': True}):
+            with pytest.raises(ValueError):
+                native.verify(single, OTHER, {cold1}, **kwargs)
+        return
+    plan = split_receipts(tmp_path, monkeypatch, OTHER, enabled, required, combined)
+    def worker(i):
+        return shards.inspect_shard(tmp_path / f'results-{i}', i, plan)
+    if mode.startswith('exit 65'):
+        # An attributed fail on shard 0 cannot pardon an Expected Failure,
+        # whether the latter is on that same worker or only on worker 1.
+        if mode.endswith('other shard'):
+            second['result'] = 'Passed'
+            path = tmp_path / f'results-0/{OTHER}.xcresult/cases'
+            data = json.loads(path.read_text())
+            data['testNodes'][0]['children'][0]['children'][1] = second
+            shards.save(path, data)
+        assert stall(tmp_path, 0, OTHER) == tap
+        normal['result'] = 'Failed'
+        with pytest.raises(ValueError):
+            native.verify(combined, OTHER, required, stalled={tap})
+        if mode.endswith('other shard'):
+            assert len(worker(0)[0]) == 1 and worker(1)[1] == {cold1: 'Expected Failure'}
+        else:
+            with pytest.raises(ValueError):
+                worker(0)
+        with pytest.raises(ValueError):
+            shards.inspect(tmp_path)
+    elif mode == 'zero':
+        baseline = native.verify(combined, OTHER, required)
+        assert baseline == {cold1: 'Expected Failure', cold2: 'Expected Failure', tap: 'Passed'}
+        assert worker(1)[1] == {cold1: 'Expected Failure'}  # no pass on this worker
+        assert worker(0)[1] | worker(1)[1] == baseline == shards.inspect(tmp_path)[2]
+        log = capsys.readouterr().out
+        for name in [cold1, cold2]:
+            assert name + ' — Expected Failure (not required; no passing receipt)' in log
+    else:
+        if mode in ('required', 'no pass'):
+            with pytest.raises(ValueError):
+                native.verify(combined, OTHER, required)
+        if mode != 'no pass':
+            with pytest.raises(ValueError):
+                worker(1)
+        with pytest.raises(ValueError):
+            shards.inspect(tmp_path)
 
 
 def test_all_skipped_is_not_a_passing_target(run):
@@ -219,7 +294,7 @@ def test_worker_invokes_only_the_assigned_methods_on_the_prebuilt_spec(tmp_path,
 
 
 def test_complete_disjoint_proof_and_named_opt_ins(run):
-    plan, pending = shards.inspect(run)
+    plan, pending, _ = shards.inspect(run)
     assert pending == []
     assert set(plan['targets'][TARGET]['excluded']) == {INTEROP} | shards.OPT_IN
     row = shards.catalog(TARGET, METHODS | shards.OPT_IN | {INTEROP}, METHODS | shards.OPT_IN)
@@ -266,7 +341,7 @@ def test_incomplete_or_substituted_result_never_passes(run, fault, monkeypatch):
 
 
 def test_no_overlapping_assignments_or_corrupt_products(run):
-    plan, _ = shards.inspect(run)
+    plan, _, _ = shards.inspect(run)
     a, b = shards.partitions(plan)
     for bad in ([a, b[:-1]], [a, b + a[:1]], [[], a + b]):
         with pytest.raises(ValueError, match='assignments'):

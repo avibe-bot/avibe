@@ -267,6 +267,29 @@ def selection(target, sources, enabled, disabled):
     return sorted(s for s in selectors if not any(s.startswith(parent + "/") for parent in selectors)), required
 
 
+def verify_assigned(outcomes, assigned, required, stalled):
+    """Classify terminal receipts for a shard, or for both shards of a target.
+
+    A zero-exit driver may report an incidental skip or expected failure. The
+    exit-65 stall policy admits only Passed/Skipped beside nominated failures;
+    required (including isolated retries) must pass unless awaiting recovery.
+    None of these non-passing outcomes is positive evidence.
+    """
+    if outcomes.keys() != assigned or not (required | stalled) <= assigned:
+        raise ValueError('Result and assigned methods differ')
+    for method, result in outcomes.items():
+        if method in stalled:
+            allowed = ('Failed',)
+        elif method in required:
+            allowed = ('Passed',)
+        elif stalled:
+            allowed = ('Passed', 'Skipped')
+        else:
+            allowed = ('Passed', 'Skipped', 'Expected Failure')
+        if result not in allowed:
+            raise ValueError(f'{method}: {result!r} not allowed; expected {allowed}')
+
+
 def verify(report, target, required, *, stalled=frozenset(), isolated=False, assigned=None):
     """Target, test identity and outcome must all come from the same result bundle."""
     cases = defaultdict(list)
@@ -285,27 +308,26 @@ def verify(report, target, required, *, stalled=frozenset(), isolated=False, ass
 
     for node in report["testNodes"]:
         visit(node)
-    if assigned is not None:
-        if set(cases) != assigned or not required <= assigned:
-            raise ValueError(f"{target}: result and assigned methods differ: {sorted(set(cases) ^ assigned)}")
-        for method, outcomes in cases.items():
-            allowed = (["Failed"],) if method in stalled else (["Passed"], ["Skipped"])
-            if outcomes not in allowed:
-                raise ValueError(f"{method}: unexpected or duplicate outcome: {outcomes}")
-    if isolated and set(cases) != required:
-        raise ValueError(f"Isolated rerun ran unexpected cases: {sorted(cases)}")
+    if assigned is not None or isolated:
+        if any(len(results) != 1 for results in cases.values()):
+            raise ValueError('Duplicate XCTest receipt')
+        outcomes = {method: results[0] for method, results in cases.items()}
+        verify_assigned(outcomes, required if isolated else assigned, required, stalled)
+        return outcomes
+    # The unsharded selector still relies on xcodebuild's overall exit status
+    # and checks its named contracts. It has no exact assignment inventory.
     if stalled:
         # A log can nominate a retry, never excuse an absent receipt or a
         # second failure. Broad selections can include unrelated opt-in skips.
         other = {s for s, outcomes in cases.items() if outcomes not in (["Passed"], ["Skipped"])}
         if other != stalled or any(cases[s] != ["Failed"] for s in stalled):
             raise ValueError(f"xcresult failures do not match the simulator stall: {sorted(other)}")
-    elif assigned is None and not any("Passed" in results for results in cases.values()):
+    elif not any("Passed" in results for results in cases.values()):
         raise ValueError(f"No passing {target} cases in xcresult")
     missing = sorted(s for s in required - stalled if cases.get(s) != ["Passed"])
     if missing:
         raise ValueError(f"Missing, skipped, duplicate or failed required XCTest: {missing}")
-    return {s for s, outcomes in cases.items() if outcomes == ["Skipped"]}
+    return {method: results[0] for method, results in cases.items() if len(results) == 1}
 
 
 def verify_membership(target, sources, derived):
