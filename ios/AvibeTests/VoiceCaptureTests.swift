@@ -1480,7 +1480,8 @@ final class VoiceCaptureTests: XCTestCase {
 
         clock = clock.addingTimeInterval(61 * 60)
         world.instance.postError = nil
-        await controller.retry()
+        // The alert's Retry: past its window the take has given its island up.
+        await controller.sendKept(.retry)
         XCTAssertEqual(world.instance.captures.count, posts, "no second POST")
         XCTAssertEqual(controller.unsentCount, 0)
         XCTAssertTrue(world.earlier.last?.contains("sendUnknown") == true, "\(world.earlier)")
