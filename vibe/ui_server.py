@@ -10320,25 +10320,13 @@ async def device_list():
 @app.post('/api/devices/health/clear', include_in_schema=False)
 async def device_health_clear(starlette_request: FastAPIRequest):
     async def handler():
+        from core.mobile_health_authority import require_health_authority
         from core.mobile_health_contract import MobileError
         from storage import device_functions as gates
         from storage.db import get_cached_sqlite_engine
         from storage.device_functions import DeviceError
         from storage.mobile_store import MobileStore, mobile_store_path
         from vibe.authorization import current_invocation_authority
-
-        try:
-            from core.mobile_health_authority import require_health_authority
-        except ModuleNotFoundError:
-            # #4559 (core.mobile_health_authority) is not on master yet; match its exact contract
-            # until it lands and this fallback can be removed.
-            def require_health_authority(ctx):
-                if (
-                    ctx is None
-                    or not ctx.is_instance_owner
-                    or (ctx.is_remote and not (ctx.subject and ctx.instance_id))
-                ):
-                    raise MobileError('health_owner_session_required', 403)
 
         context = _request_authorization_context()
         try:

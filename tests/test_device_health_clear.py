@@ -194,29 +194,15 @@ def test_absent_mobile_store_reports_false_and_clear_does_not_create_store(insta
     assert not mobile_store_path().exists()
 
 
-def test_clear_uses_shared_mobile_health_authority_when_present(install, monkeypatch):
-    import sys
-    from types import ModuleType
-    from core.mobile_health_contract import MobileError
-
+def test_clear_refuses_missing_authorization_context_via_shared_authority(install, monkeypatch):
     store, _cookie, _target, _mid, _pending_id = _seed_linked_health_with_history(install)
     before_counts = _store_counts(store)
-    seen = []
-
-    fake_module = ModuleType("core.mobile_health_authority")
-
-    def fake_require(context):
-        seen.append(context)
-        raise MobileError("health_owner_session_required", 403)
-
-    fake_module.require_health_authority = fake_require
-    monkeypatch.setitem(sys.modules, "core.mobile_health_authority", fake_module)
-
     local = ui_server.app.test_client()
-    denied = local.post("/api/devices/health/clear", base_url=LOCAL_ORIGIN, headers=csrf_headers(local, LOCAL_ORIGIN), json={})
+    hdrs = csrf_headers(local, LOCAL_ORIGIN)
+    monkeypatch.setattr(ui_server, "_request_authorization_context", lambda: None)
+    denied = local.post("/api/devices/health/clear", base_url=LOCAL_ORIGIN, headers=hdrs, json={})
     assert denied.status_code == 403
     assert denied.get_json()["error"] == "health_owner_session_required"
-    assert len(seen) == 1 and seen[0] is not None
     assert _store_counts(store) == before_counts
 
 
