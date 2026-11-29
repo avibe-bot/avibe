@@ -167,6 +167,7 @@ def _refusal(capsys) -> dict:
 
 @pytest.mark.parametrize("populated", [False, True])
 def test_permissions_026_health_commands_refuse_represented_nonowners_before_health_work(populated, invoke, monkeypatch, capsys):
+    """PERMISSIONS-026: a denied caller cannot distinguish an empty store from populated Health data."""
     from core.caller_context import background_command_env
     from storage import mobile_read_proof, mobile_store
     from vibe import cli_mobile
@@ -212,6 +213,7 @@ def test_permissions_026_health_commands_refuse_represented_nonowners_before_hea
 
 @pytest.mark.parametrize("role", [None, "owner"])
 def test_permissions_026_health_revoke_still_erases_offline(invoke, monkeypatch, capsys, role):
+    """PERMISSIONS-026: an admitted caller can erase retained data without contacting the control plane."""
     from storage.mobile_store import MobileStore
     from tests.test_mobile_health import upload_payload
     from tests.test_mobile_health_owner_subject import new_pair
@@ -230,6 +232,7 @@ def test_permissions_026_health_revoke_still_erases_offline(invoke, monkeypatch,
 
 
 def test_permissions_026_health_authority_failure_precedes_argparse(invoke, monkeypatch, capsys):
+    """PERMISSIONS-026: unreadable remote authority yields the fixed refusal, not parser diagnostics."""
     from storage import remote_access_authorization_service as binding
     from sqlalchemy.exc import OperationalError
 
@@ -244,6 +247,7 @@ def test_permissions_026_health_authority_failure_precedes_argparse(invoke, monk
 
 
 def test_permissions_026_health_explicit_context_matches_current_binding_kind():
+    """PERMISSIONS-026: a claimed installation kind cannot contradict the current ready binding."""
     from core.mobile_health_authority import require_health_authority
     from core.mobile_health_contract import MobileError
 
@@ -261,6 +265,7 @@ def test_permissions_026_health_explicit_context_matches_current_binding_kind():
 
 
 def test_permissions_026_kindless_organization_owner_without_binding_cannot_erase(invoke, capsys):
+    """PERMISSIONS-026: legacy owner claims cannot authorize erase on an unbound installation."""
     from config.v2_config import V2Config
 
     caller = _caller_env('owner')

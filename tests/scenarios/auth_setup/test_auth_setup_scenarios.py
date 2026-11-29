@@ -331,8 +331,10 @@ def test_mobile_health_fake_device_connect_read_and_revoke_closed_loop(monkeypat
     the instance is the owner's own access setting, not a Health eligibility rule."""
     from sqlalchemy import select
     from core import web_push
+    from core.caller_context import caller_env_for_platform_payload
     from core.handlers import mobile_health
-    from storage import mobile_store, web_push_service
+    from modules.im import MessageContext
+    from storage import mobile_store, resource_access_service, web_push_service
     from storage.db import get_cached_sqlite_engine
     from storage.models import agent_sessions, messages
     from storage.settings_service import upsert_scope
@@ -344,6 +346,12 @@ def test_mobile_health_fake_device_connect_read_and_revoke_closed_loop(monkeypat
     config = _save_config(tmp_path, paired=True, instance_kind=instance_kind)
     config.language = "zh"
     config.save()
+    transition = remote_access_authorization_service.begin_instance_binding_transition(
+        instance_id=IDENTITY['id'], instance_kind=instance_kind,
+    )
+    assert remote_access_authorization_service.complete_instance_binding_transition(
+        instance_id=IDENTITY['id'], instance_kind=instance_kind, generation=transition['generation'],
+    )
     organization = instance_kind == "organization"
     projection = {
         "instance": {"id": IDENTITY["id"], "name": IDENTITY["name"], "access_mode": "allowlist",
@@ -382,8 +390,20 @@ def test_mobile_health_fake_device_connect_read_and_revoke_closed_loop(monkeypat
         )
     sent = []
     monkeypatch.setattr(web_push, "send_web_push", lambda **kwargs: sent.append(kwargs["payload"]))
-    monkeypatch.setenv("AVIBE_SESSION_ID", session_id)
-    monkeypatch.setenv("AVIBE_CALLER_REMOTE", "1")
+    # The Agent represents the signed-in Workbench owner; the Session label and
+    # a remote flag alone carry no account. Use the same snapshot/env producers as Chat.
+    cookie = remote_session_cookie(config, IDENTITY['owner'], 'synthetic-owner')
+    signed = remote_access.parse_session_cookie(config, cookie)
+    assert signed is not None and signed['sub'] == 'synthetic-owner'
+    actor = resource_access_service.current_resource_context(signed, is_remote=True)
+    env = caller_env_for_platform_payload(
+        {'agent_session_id': session_id,
+         'message_metadata': resource_access_service.metadata_with_resource_user_context({}, actor)},
+        message=MessageContext(platform='avibe', channel_id=session_id, user_id=f'remote:{actor.subject}'),
+    )
+    assert env['AVIBE_CALLER_REMOTE'] == '1' and 'AVIBE_CALLER_RESOURCE_CONTEXT' in env
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
     monkeypatch.setenv("AVIBE_AGENT_NAME", "伙伴")
     store = mobile_store.MobileStore()
     client = app.test_client()
