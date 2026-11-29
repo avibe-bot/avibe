@@ -14,8 +14,16 @@ from tests.ui_server_test_helpers import csrf_headers
 from vibe import remote_access
 
 
-def pair_health_install(config):
+def pair_health_install(config, monkeypatch):
+    from types import SimpleNamespace
     from storage.remote_access_authorization_service import reconcile_instance_binding
+    from vibe import permissions
+
+    # Model the production paired-instance endpoint, not the legacy email-only fixture.
+    monkeypatch.setattr(permissions, '_get_current_permissions', lambda cfg: SimpleNamespace(source='live', projection={
+        'instance': {'id': cfg.remote_access.vibe_cloud.instance_id},
+        'access': {'owner': {'user_id': 'owner', 'email': 'owner@test.invalid'}},
+    }))
 
     cloud = config.remote_access.vibe_cloud
     cloud.instance_secret = 'fixture-runtime-credential'
@@ -51,8 +59,8 @@ def code_for(store, viewer, *, legacy_initial=False):
 
 
 @pytest.mark.parametrize("bulk", [False, True])
-def test_expired_cookie_pair_survives_signout_and_stays_individually_removable(install, bulk):
-    pair_health_install(install)
+def test_expired_cookie_pair_survives_signout_and_stays_individually_removable(install, bulk, monkeypatch):
+    pair_health_install(install, monkeypatch)
     store = MobileStore()
     _, viewer, target = phone(install, "old")
     identity, payload = code_for(store, viewer)

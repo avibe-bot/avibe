@@ -10095,7 +10095,7 @@ def _device_health_access(viewer, *, clearing=False):
         raise denied
     binding, subject, _, sid = viewer
     if not context.is_remote:
-        if sid or not _is_direct_loopback_connection():
+        if sid or not _is_direct_loopback_connection() or reset_in_progress():
             raise denied
         if clearing:
             with config_file_lock():
@@ -10124,7 +10124,9 @@ def _device_health_access(viewer, *, clearing=False):
         identity = live_owner(config)
     except MobileError:
         raise denied from None
-    if not context_is_owner(context, identity):
+    # Only an immutable account ID proves remote ownership for history and full erasure.
+    # Other Health commands can still accept a legacy email-only projection.
+    if not identity.get('owner_subject') or not context_is_owner(context, identity):
         raise denied
     # Lock order matches binding publication, session sign-out and enrollment migration:
     # config -> shared registry -> private store. No cloud lookup under either lock.
@@ -10347,9 +10349,10 @@ async def device_list():
         from storage.device_account_signout import recent
         from storage.importer import ensure_sqlite_state
         from storage.mobile_store import MobileStore, has_health_history, mobile_store_path
+        from vibe.binding_admission import reset_in_progress
 
         ensure_sqlite_state()
-        scope = _device_owner_scope(viewer)
+        scope = (None, None) if not caller and reset_in_progress() else _device_owner_scope(viewer)
 
         def snapshot(conn, health_identity):
             now = int(time.time())

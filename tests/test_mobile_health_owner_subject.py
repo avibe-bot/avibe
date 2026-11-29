@@ -464,7 +464,7 @@ def test_real_cli_browser_pair_upload_and_devices_share_subject(install, monkeyp
     from tests.test_device_health_cleanup import pair_health_install, phone
     from tests.test_instance_device_registry import client, listing, ORIGIN
     from tests.ui_server_test_helpers import csrf_headers
-    pair_health_install(install)
+    pair_health_install(install, monkeypatch)
     projection = {'instance': {'id': IDENTITY['id']}, 'access': {'owner': {'user_id': 'owner', 'email': None}}}
     monkeypatch.setattr(permissions, 'get_current_permissions', lambda *_: SimpleNamespace(source='live', projection=projection))
     cookie, _, target = phone(install, 'real-flow-phone')

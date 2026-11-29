@@ -16,8 +16,8 @@ LOCAL_ORIGIN = "http://127.0.0.1:5123"
 
 
 @pytest.fixture(autouse=True)
-def ready_binding(install):
-    pair_health_install(install)
+def ready_binding(install, monkeypatch):
+    pair_health_install(install, monkeypatch)
 
 
 def _seed_linked_health_with_history(install):
@@ -251,7 +251,7 @@ def test_maintenance_admin_is_still_refused_when_cloud_is_unreachable(install, m
     assert _store_counts(store) == before_counts
 
 
-@pytest.mark.parametrize('proof', ['offline', 'cached', 'wrong-instance', 'former-owner'])
+@pytest.mark.parametrize('proof', ['offline', 'cached', 'wrong-instance', 'former-owner', 'email-only'])
 def test_remote_history_and_clear_require_current_live_owner_before_private_io(install, monkeypatch, proof):
     from types import SimpleNamespace
     from core import mobile_health_authority
@@ -266,9 +266,12 @@ def test_remote_history_and_clear_require_current_live_owner_before_private_io(i
     def cloud(config):
         if proof == 'offline':
             raise permissions.PermissionsError('offline')
+        owner = {'email': 'owner@test.invalid'}
+        if proof != 'email-only':
+            owner['user_id'] = 'new-owner' if proof == 'former-owner' else 'owner'
         return SimpleNamespace(source='cache' if proof == 'cached' else 'live', projection={
             'instance': {'id': 'new-instance' if proof == 'wrong-instance' else config.remote_access.vibe_cloud.instance_id},
-            'access': {'owner': {'user_id': 'new-owner' if proof == 'former-owner' else 'owner', 'email': 'owner@test.invalid'}},
+            'access': {'owner': owner},
         })
 
     def forbidden(*args, **kwargs):
