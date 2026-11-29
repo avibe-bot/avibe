@@ -19,6 +19,7 @@ const RESTORABLE_EXACT_PATHS = new Set([
   '/apps/terminal',
   '/apps/editor',
   '/apps/library',
+  '/apps/models',
   '/settings',
   '/settings/general',
   '/settings/notifications',

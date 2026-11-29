@@ -12,7 +12,8 @@ import {
   tabModifierLabel,
   type LaunchModifiers,
 } from './appLaunch';
-import { APP_LIST, APP_REGISTRY, type AppDefinition, type AppId } from './registry';
+import { APP_REGISTRY, type AppDefinition, type AppId } from './registry';
+import { useVisibleBuiltinAppIds } from './useVisibleBuiltinApps';
 import { deriveAppRows, partitionByDock, type AppRow } from './appLibrary';
 import { SHARED_ACTION_ZONE } from './rowLayout';
 import { ShowPageAvatarTile } from './showPageAvatarTile';
@@ -31,11 +32,6 @@ import { SearchField } from '../components/settings/SettingsPrimitives';
 // keeps it in the list, and AI-kind rows additionally get a 移出 (uninstall).
 // Renders as a window body (desktop) and as a full-screen route (mobile), so
 // `windowId`/`params` are accepted but unused.
-
-// The client's built-in Dock ids (files / terminal / editor / library), in
-// canonical order. Mirrors DockContext's BUILTIN_DOCK_IDS. The Library now lists
-// itself among them (§7.1c #7), so nothing is excluded.
-const BUILTIN_DOCK_IDS: string[] = APP_LIST.map((app) => app.id);
 
 type LibraryTab = 'apps' | 'showpages';
 
@@ -66,7 +62,9 @@ export const LibraryApp: React.FC<{ windowId?: string; params?: Record<string, u
 }) => {
   const { t } = useTranslation();
   const controller = useShowPages();
-  const { order, pins } = useDock();
+  const { order, pins, builtinIds: dockBuiltinIds } = useDock();
+  const fallbackBuiltinIds = useVisibleBuiltinAppIds();
+  const visibleBuiltinIds = dockBuiltinIds ?? fallbackBuiltinIds;
   const openApp = useOpenApp();
   // The legacy /admin/show-pages redirect (mobile via prop, desktop window via
   // params) can request the AI (Show Pages) tab up front; default to Apps otherwise.
@@ -83,7 +81,10 @@ export const LibraryApp: React.FC<{ windowId?: string; params?: Record<string, u
     if (navTab === 'apps' || navTab === 'showpages') setTab(navTab);
   }
 
-  const appsCount = useMemo(() => deriveAppRows(BUILTIN_DOCK_IDS, pins, order).length, [pins, order]);
+  const appsCount = useMemo(
+    () => deriveAppRows(visibleBuiltinIds, pins, order).length,
+    [visibleBuiltinIds, pins, order],
+  );
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-surface text-foreground">
@@ -98,7 +99,7 @@ export const LibraryApp: React.FC<{ windowId?: string; params?: Record<string, u
       </div>
       <div className="min-h-0 flex-1">
         {tab === 'apps' ? (
-          <AppsView pages={controller.pages} openApp={openApp} />
+          <AppsView builtinIds={visibleBuiltinIds} pages={controller.pages} openApp={openApp} />
         ) : (
           <ShowPagesView
             {...controller}
@@ -337,7 +338,11 @@ const DockedReorderRow: React.FC<{
 // list; AI rows add a 移出 that uninstalls the app (the page itself is untouched).
 // Searching disables reorder (a filtered subset can't safely rewrite the whole
 // Dock order) and falls back to a flat static list.
-const AppsView: React.FC<{ pages: ShowPage[]; openApp: ReturnType<typeof useOpenApp> }> = ({ pages, openApp }) => {
+const AppsView: React.FC<{
+  builtinIds: readonly string[];
+  pages: ShowPage[];
+  openApp: ReturnType<typeof useOpenApp>;
+}> = ({ builtinIds, pages, openApp }) => {
   const { t } = useTranslation();
   const { order, pins, dock, undock, unpin, setOrder } = useDock();
   const [query, setQuery] = useState('');
@@ -349,7 +354,7 @@ const AppsView: React.FC<{ pages: ShowPage[]; openApp: ReturnType<typeof useOpen
 
   const pinBySession = useMemo(() => new Map(pins.map((p) => [p.session_id, p])), [pins]);
   const pageBySession = useMemo(() => new Map(pages.map((p) => [p.session_id, p])), [pages]);
-  const rows = useMemo(() => deriveAppRows(BUILTIN_DOCK_IDS, pins, order), [pins, order]);
+  const rows = useMemo(() => deriveAppRows(builtinIds, pins, order), [builtinIds, pins, order]);
 
   const resolved = useMemo<ResolvedRow[]>(
     () =>

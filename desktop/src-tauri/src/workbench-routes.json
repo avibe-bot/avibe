@@ -18,6 +18,7 @@
     "/apps/editor",
     "/apps/preview",
     "/apps/library",
+    "/apps/models",
     "/admin",
     "/admin/dashboard",
     "/admin/permissions",

@@ -7,7 +7,8 @@ versioned key, alongside the other cross-device workbench state. It knows two
 kinds of item:
 
 - built-in apps, keyed by their app id verbatim (``files`` / ``terminal`` /
-  ``editor`` / ``library``). Always installed; individually dockable/undockable.
+  ``editor`` / ``library`` / ``models``). Always installed; individually
+  dockable/undockable. Only ``DEFAULT_DOCK_IDS`` are docked on a fresh instance.
 - pinned Show Pages, keyed ``show:<session_id>``. A pin IS the install record.
 
 Future item kinds (``app:<id>`` …) slot into the same lists without a migration —
@@ -23,8 +24,8 @@ Two layers (§7.1c):
 The document is *reconciled on read* (dedupe pins, drop unknown/duplicate order
 ids — but never force-append, so an undocked tile stays undocked) and *validated
 on write* (order is a subset of the known ids, no duplicates, bounded). An absent
-document seeds the default of every built-in docked; once any document exists it
-is authoritative, so a stale or corrupt blob can never desync the Dock.
+document seeds ``DEFAULT_DOCK_IDS``; once any document exists it is
+authoritative, so a stale or corrupt blob can never desync the Dock.
 """
 
 from __future__ import annotations
@@ -49,10 +50,20 @@ DOCK_STATE_KEY = "workbench.dock.v1"
 # it does not (and need not here) guard against multiple OS processes.
 _DOCK_MUTATION_LOCK = threading.Lock()
 
-# Built-in resident apps, in their canonical Dock order. Mirrors the frontend
-# APP_LIST ids (ui/src/apps/registry.tsx); these ids are a stable contract
-# shared across the client/server boundary — keep the two in sync.
-BUILTIN_DOCK_IDS: tuple[str, ...] = ("files", "terminal", "editor", "library")
+# All dockable built-in apps, in canonical App Library order. Mirrors the
+# frontend APP_LIST ids (ui/src/apps/registry.tsx); these ids are a stable
+# contract shared across the client/server boundary — keep the two in sync.
+BUILTIN_DOCK_IDS: tuple[str, ...] = ("files", "terminal", "editor", "library", "models")
+
+# Built-in apps docked by default on a fresh instance (when no Dock document
+# has ever been stored). Optional built-ins such as ``models`` stay out of this
+# tuple so fresh installs keep the existing Dock layout until the user pins them
+# from the App Library.
+DEFAULT_DOCK_IDS: tuple[str, ...] = ("files", "terminal", "editor", "library")
+
+# Built-in apps restricted to instance managers (`can_manage_instance`) when
+# Model Hub is enabled — aligned with `/api/models/*` and `/apps/models`.
+MANAGE_INSTANCE_BUILTIN_DOCK_IDS: frozenset[str] = frozenset({"models"})
 
 # Namespace prefix for a pinned Show Page dock id.
 SHOW_PREFIX = "show:"
@@ -113,7 +124,12 @@ def _coerce_doc(raw: Any) -> tuple[list[str], list[dict[str, str]]]:
     return order, pins
 
 
-def _reconcile(order: list[str], pins: list[dict[str, str]]) -> dict[str, Any]:
+def _reconcile(
+    order: list[str],
+    pins: list[dict[str, str]],
+    *,
+    builtin_ids: tuple[str, ...] = BUILTIN_DOCK_IDS,
+) -> dict[str, Any]:
     """Canonicalize a dock doc under the two-layer model (§7.1c): dedupe pins by
     session id; drop unknown/duplicate order ids. The order is left as the stored
     SUBSET — built-ins and pins are NOT force-appended, so an undocked tile
@@ -143,7 +159,7 @@ def _reconcile(order: list[str], pins: list[dict[str, str]]) -> dict[str, Any]:
         deduped_pins = deduped_pins[:MAX_PINNED_PAGES]
 
     pin_ids = [_show_id(pin["session_id"]) for pin in deduped_pins]
-    known = set(BUILTIN_DOCK_IDS) | set(pin_ids)
+    known = set(builtin_ids) | set(pin_ids)
 
     result: list[str] = []
     seen: set[str] = set()
@@ -157,11 +173,11 @@ def _reconcile(order: list[str], pins: list[dict[str, str]]) -> dict[str, Any]:
 def _load(db_path: Path | None) -> dict[str, Any]:
     raw = get_state_meta(DOCK_STATE_KEY, db_path=db_path)
     if not isinstance(raw, dict):
-        # No dock document has ever been stored → seed the default: every built-in
-        # docked, nothing installed. Only an ABSENT document seeds; a stored doc is
-        # honored as-is (including an empty/partial order — built-ins are
+        # No dock document has ever been stored → seed the default-docked
+        # built-ins, nothing installed. Only an ABSENT document seeds; a stored
+        # doc is honored as-is (including an empty/partial order — built-ins are
         # undockable now, so "nothing docked" is a legitimate saved state).
-        return {"order": list(BUILTIN_DOCK_IDS), "pins": []}
+        return {"order": list(DEFAULT_DOCK_IDS), "pins": []}
     order, pins = _coerce_doc(raw)
     return _reconcile(order, pins)
 
@@ -176,14 +192,30 @@ def _resource_context(user_context: Any):
     return resolve_resource_access_context(user_context)
 
 
+def _visible_builtin_ids(user_context: Any) -> tuple[str, ...]:
+    from config.v2_config import is_model_hub_enabled
+
+    if user_context.can_manage_instance and is_model_hub_enabled():
+        return BUILTIN_DOCK_IDS
+    return tuple(item for item in BUILTIN_DOCK_IDS if item not in MANAGE_INSTANCE_BUILTIN_DOCK_IDS)
+
+
+def visible_builtin_ids(*, user_context: Any = None) -> tuple[str, ...]:
+    """Return the built-in app ids visible to ``user_context`` under current capabilities."""
+    return _visible_builtin_ids(_resource_context(user_context))
+
+
 def _filter_dock_for_access(
     doc: dict[str, Any],
     *,
     user_context: Any,
     db_path: Path | None,
 ) -> dict[str, Any]:
+    visible_builtins = _visible_builtin_ids(user_context)
     if user_context.is_instance_owner:
-        return doc
+        if len(visible_builtins) == len(BUILTIN_DOCK_IDS):
+            return doc
+        return _reconcile(doc["order"], doc["pins"], builtin_ids=visible_builtins)
     store = ShowPageStore(db_path)
     try:
         accessible_pins = []
@@ -195,7 +227,7 @@ def _filter_dock_for_access(
             accessible_pins.append(pin)
     finally:
         store.close()
-    return _reconcile(doc["order"], accessible_pins)
+    return _reconcile(doc["order"], accessible_pins, builtin_ids=visible_builtins)
 
 
 def _require_show_page_management(
@@ -360,12 +392,13 @@ def set_dock_order(
         raise DockError("Dock order has duplicate ids.", code="invalid_order")
 
     context = _resource_context(user_context)
-    has_full_runtime_access = context.is_instance_owner
+    visible_builtins = _visible_builtin_ids(context)
+    has_full_dock_view = context.is_instance_owner and len(visible_builtins) == len(BUILTIN_DOCK_IDS)
     with _DOCK_MUTATION_LOCK:
         doc = _load(db_path)
         visible_doc = _filter_dock_for_access(doc, user_context=context, db_path=db_path)
-        known_doc = doc if has_full_runtime_access else visible_doc
-        server_known = set(BUILTIN_DOCK_IDS) | {_show_id(pin["session_id"]) for pin in known_doc["pins"]}
+        known_doc = doc if context.is_instance_owner else visible_doc
+        server_known = set(visible_builtins) | {_show_id(pin["session_id"]) for pin in known_doc["pins"]}
         if known is not None:
             if not isinstance(known, list) or not all(isinstance(item, str) for item in known):
                 raise DockError("Dock known-set must be a list of ids.", code="invalid_order")
@@ -383,7 +416,7 @@ def set_dock_order(
 
         merged_order = (
             _merge_visible_order(doc["order"], order, server_known)
-            if not has_full_runtime_access
+            if not has_full_dock_view
             else list(order)
         )
         doc = {"order": merged_order, "pins": doc["pins"]}

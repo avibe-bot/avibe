@@ -59,7 +59,7 @@ export const SURFACES: Record<string, string[]> = {
   harness: ['src/components/workbench/HarnessPage.tsx'],
   setup: ['src/components/Wizard.tsx', 'src/components/onboarding/SetupRemoteAccess.tsx'],
 };
-const PAGE_LOADERS = ['src/routePages.ts', 'src/App.tsx'];
+const PAGE_LOADERS = ['src/routePages.ts', 'src/App.tsx', 'src/apps/ModelHubApp.tsx'];
 /**
  * The catalog's top-level keys whose copy may move off the first screen: the
  * routed pages'. Never `models`: the server chooses those keys

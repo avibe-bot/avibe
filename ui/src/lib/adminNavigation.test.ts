@@ -13,6 +13,7 @@ beforeEach(() => {
 describe('isOwnerOnlyPath', () => {
   it('covers canonical machine-management destinations and their details', () => {
     const ownerOnly = [
+      '/apps/models',
       '/settings/service',
       '/settings/platforms/slack',
       '/settings/remote-access/connection',

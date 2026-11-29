@@ -105,9 +105,9 @@ export type { InstanceCapabilities, SessionInfo };
 export type { ShowPageAccess };
 export type { ConfigMutation };
 
-// The workbench Dock API response shape ({ ok, dock }); the Dock document type
-// itself lives with the DockProvider that owns reconciliation.
-export type DockResponse = { ok: boolean; dock: DockDoc };
+// The workbench Dock API response shape ({ ok, dock, builtins? }); the Dock
+// document type itself lives with the DockProvider that owns reconciliation.
+export type DockResponse = { ok: boolean; dock: DockDoc; builtins?: string[] };
 export type ScopeSettingsPatchRequest = ScopeSettingsChange & {
   platform: string;
   scope: ScopeKind;

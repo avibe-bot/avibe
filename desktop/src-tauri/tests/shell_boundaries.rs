@@ -289,6 +289,7 @@ fn no_capability_grants_ipc_to_native_app_windows() {
                     "avibe-app-editor--new-3",
                     "avibe-app-preview",
                     "avibe-app-library",
+                    "avibe-app-models",
                 ] {
                     assert!(!reaches(label), "{command} must not grant IPC to {label}");
                 }
