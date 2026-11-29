@@ -126,7 +126,7 @@ def _desktop_managed(monkeypatch, state_dir: Path) -> None:
     )
 
 
-# A desktop app with no usable conclusion: the payload #2893 shipped.
+# A desktop app with no usable check conclusion or live install.
 DESKTOP_NO_CONCLUSION = {
     "current": "3.2.2rc13",
     "latest": None,
@@ -138,6 +138,7 @@ DESKTOP_NO_CONCLUSION = {
     "checked_at": None,
     "remote_install_allowed": False,
     "auto_update": None,
+    "install": None,
     "remote_request": None,
     "host_actions": [],
     "control_request": None,
