@@ -8,7 +8,9 @@ def _age(seconds):
         return f"{seconds}s"
     if seconds < 3600:
         return f"{seconds // 60}m"
-    return f"{seconds // 3600}h"
+    if seconds < 48 * 3600:
+        return f"{seconds // 3600}h"
+    return f"{seconds // 86400}d"
 
 
 def _clock(value, fmt):
@@ -24,7 +26,7 @@ def _quote(text):
 
 
 def _state(row):
-    return "queued" if row["state"] == "queued" else f"{row['state']} {_age(row['age_seconds'])}"
+    return "queued" if row["state"] == "queued" else f"{row['state']} {_age(row['state_age_seconds'])}"
 
 
 def _session(row, *, full=False):
@@ -84,9 +86,9 @@ def render(snapshot):
             lines.append("  " + _bot(b) + (f" · {count} matter{'s' if count != 1 else ''}" if count else ""))
         sections.append("\n".join(lines))
     for group, title in [
-        ("yours", "Yours (dispatched by you, or in your Project and active in the last hour)"),
+        ("yours", "Yours (you dispatched it, it waits on you, or it is in your Project and active in the last hour)"),
         ("live", "Others, live"),
-        ("recent", "Recently active"),
+        ("recent", "Others, active in the last 24 h"),
     ]:
         if rows := snapshot["sessions"].get(group):
             sections.append("\n".join([title, *("  " + line for r in rows for line in _session(r))]))

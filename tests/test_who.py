@@ -296,7 +296,10 @@ def test_cli_set_clear_and_bot_memory_are_local_to_the_test_home(tmp_path, monke
     assert code == 0 and "matters (2): Devices · Release" in output and "Private" not in output
     index.write_text("## Notes\n- This is not an open matter.\n")
     assert len(invoke("--bot", "product")[1].splitlines()) == 1
-    assert "missing_caller_session" in invoke("set", "No caller")[1]
+    refused = invoke("set", "No caller")[1]
+    # A line is what a Session says about itself: the hint never offers another Session's id.
+    assert "missing_caller_session" in refused and "Agent shell of the Session whose line it is" in refused
+    assert "explicit Session ID" not in refused
     monkeypatch.setenv("AVIBE_SESSION_ID", "worker")
     assert "Write the line" in invoke("set", "")[1]
     assert "at most" in invoke("set", "one\ntwo")[1]
@@ -422,7 +425,7 @@ def test_count_sentinel_is_not_an_exact_open_count(db, tmp_path):
         [(f"w{i}", f"w{i}", AT, AT) for i in range(1002)],
     )
     roster = Roster(db, None, NOW)
-    assert roster.detail("bot")["waits"][-1] == "+997+" and "+998+" in roster.detail("bot")["waits"]
+    assert roster.detail("bot")["waits"][-1] == "+997+ more Sessions" and "+998+ more Watches/Tasks" in roster.detail("bot")["waits"]
     bot = SimpleNamespace(
         handle="bot", session_id="bot", directory=tmp_path, agent=SimpleNamespace(archived_at=None, metadata={})
     )
@@ -574,3 +577,19 @@ def test_who_migration_preserves_previous_writer_and_downgrades(tmp_path):
         assert db.execute("SELECT id FROM agent_sessions").fetchone() == ("old",)
         assert db.execute("SELECT name FROM sqlite_master WHERE name='session_who_lines'").fetchone() is None
         assert db.execute("SELECT name FROM sqlite_master WHERE name='ix_turns_state_created'").fetchone() is None
+
+
+def test_text_names_the_decided_sections_and_overflow():
+    """产品伙伴's wording (11-30 04:46): what an Agent reads in the roster text."""
+    from vibe.who_output import render
+
+    row = dict(
+        ref="#<sesaaaaaaaaaa>", title="T", state="idle", state_age_seconds=3 * 86400, **{"from": None},
+        own_line=None, doing="Goal", last=None, project=None, started_at=None, last_active_at=None,
+        waits=['Watch "a"', 'Task "b"', "+3 more Watches/Tasks", "#<sesbbbbbbbbbb>", "+2 more Sessions"],
+    )
+    text = render({"bots": [], "sessions": {"yours": [row], "live": [], "recent": [row]}, "remaining": 0,
+                   "remaining_is_lower_bound": False, "hours": 24})
+    assert "Yours (you dispatched it, it waits on you, or it is in your Project and active in the last hour)" in text
+    assert "Others, active in the last 24 h" in text and "Recently active" not in text
+    assert "idle 3d" in text and "+3 more Watches/Tasks" in text and "+2 more Sessions" in text

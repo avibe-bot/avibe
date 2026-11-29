@@ -4296,7 +4296,14 @@ def cmd_who(args) -> int:
         if setting:
             if target or args.bot or args.all:
                 raise ValueError('vibe who set writes only the caller Session\'s own line.')
-            target = _require_caller_session_id(caller_context, purpose='vibe who set', help_command='vibe who set --help')
+            if not caller:
+                raise TaskCliError(
+                    'vibe who set requires an Avibe Agent caller Session.',
+                    code='missing_caller_session',
+                    hint="Run this from the Agent shell of the Session whose line it is; a line is what a Session says about itself.",
+                    help_command='vibe who set --help',
+                )
+            target = caller
         elif target and args.all:
             raise ValueError('--all cannot be used with --session-id.')
         engine = _open_session_engine(read_only=not setting)

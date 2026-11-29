@@ -132,7 +132,7 @@ and names.
 
 ```bash
 vibe who                      # Bots, then your Sessions, then other live ones (12 rows at most)
-vibe who --all                # every live Session and every one active in the last 24 hours
+vibe who --all                # Bots, then every other Session that is live or was active in the last 24 hours
 vibe who --bot product        # one Bot: its matters and the Sessions it dispatched
 vibe who --session-id ses3eqbd6mtfe   # one Session with every field
 vibe who --json               # the same rows as data

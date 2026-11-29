@@ -109,7 +109,7 @@ Session 在做什么、在等什么、是谁开的。Session 写成 `#<session-i
 
 ```bash
 vibe who                      # 伙伴，然后是你的 Session，再是其他正在运行的（最多 12 行）
-vibe who --all                # 所有正在运行的，以及最近 24 小时活跃过的 Session
+vibe who --all                # 伙伴，以及其他所有正在运行或最近 24 小时活跃过的 Session
 vibe who --bot product        # 一个伙伴：它手上的事和它派出的 Session
 vibe who --session-id ses3eqbd6mtfe   # 一个 Session 的全部字段
 vibe who --json               # 同样的内容，数据格式
