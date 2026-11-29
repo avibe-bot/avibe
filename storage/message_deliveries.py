@@ -252,7 +252,8 @@ def get_delivery_by_dedupe(conn: Connection, dedupe_key: str) -> dict[str, Any] 
 
 
 def composer_delivery_key(
-    session_id: str, reader: str, client_id: object, *, text: str, content: dict | None, answer_to: str | None,
+    session_id: str, reader: str, client_id: object, *, text: str, content: dict | None,
+    answer_to: str | None, message_kind: str, voice: bool,
 ) -> str | None:
     if not isinstance(client_id, str) or not client_id.strip():
         return None
@@ -267,7 +268,17 @@ def composer_delivery_key(
             body["attachments"] = [
                 {"token": a["token"]} if isinstance(a, dict) and a.get("token") else a for a in attachments
             ]
-    identity = json.dumps([session_id, reader, client_id, body, answer_to], sort_keys=True, separators=(",", ":"))
+    if isinstance(body.get("references"), list):
+        targets = {"session": "session_id", "bot": "handle", "agent": "name"}
+        refs = body.pop("references")
+        for ref in refs:
+            kind = ref.get("kind") if isinstance(ref, dict) else None
+            field = targets.get(kind) if isinstance(kind, str) else None
+            target = {"kind": kind, field: ref[field]} if field and ref.get(field) else ref
+            body.setdefault("references", []).append(target)
+    identity = json.dumps(
+        [session_id, reader, client_id, body, answer_to, message_kind, voice], sort_keys=True, separators=(",", ":"),
+    )
     return f"composer:v1:{_sha256_text(identity)}"
 
 

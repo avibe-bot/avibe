@@ -1000,6 +1000,66 @@ def test_recycled_client_id_distinguishes_logical_content(isolated_state, tmp_pa
         assert dispatch.await_count == 3
 
 
+@pytest.mark.parametrize(
+    ("variants", "expected"),
+    [
+        pytest.param(
+            [
+                {
+                    "content": {
+                        "references": [{"kind": "session", "session_id": sid, "title": title, "openable": openable}]
+                    }
+                }
+                for sid, title, openable in [("S", "old", False), ("S", "new", True), ("T", "new", True)]
+            ],
+            [0, 0, 1],
+            id="stable-mention-target",
+        ),
+        pytest.param(
+            [
+                {"metadata": {"forwarded": True}},
+                {"metadata": {"is_forwarded": True}},
+                {},
+                {"metadata": {"input": "voice", "capture_timing": "early"}},
+                {"metadata": {"input": "voice", "capture_timing": "late"}},
+            ],
+            [0, 0, 1, 2, 2],
+            id="delivery-classification",
+        ),
+    ],
+)
+def test_client_send_semantics_ignore_presentation(isolated_state, tmp_path, variants, expected):
+    from vibe.ui_server import app
+
+    _, session_id = _make_session(tmp_path)
+    client = app.test_client()
+    headers = csrf_headers(client)
+
+    async def enqueue(payload):
+        _settle_reserved_delivery(payload, state="queued")
+        return {"status_code": 202, "body": {"queued": True}}
+
+    deliveries = []
+    with patch("vibe.internal_client.dispatch_async", AsyncMock(side_effect=enqueue)) as dispatch:
+        for variant, index in zip(variants, expected, strict=True):
+            response = client.post(
+                f"/api/sessions/{session_id}/messages",
+                headers=headers,
+                json={
+                    "text": "check this",
+                    **variant,
+                    "metadata": {"client_message_id": "same", **variant.get("metadata", {})},
+                },
+            )
+            assert response.status_code == 202
+            delivery_id = response.get_json()["delivery_id"]
+            if index == len(deliveries):
+                assert delivery_id not in deliveries
+                deliveries.append(delivery_id)
+            assert delivery_id == deliveries[index]
+        assert dispatch.await_count == len(deliveries)
+
+
 def test_client_send_key_is_per_reader_session_and_24h_from_submission(isolated_state, tmp_path, monkeypatch):
     from core.services import sessions as sessions_service
     from vibe.ui_server import app

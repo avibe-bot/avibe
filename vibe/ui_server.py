@@ -15975,6 +15975,7 @@ async def sessions_messages_create(session_id: str):
     are derived from durable server state; it never consumes the composer draft.
     """
 
+    from core.agent_input import is_voice_input
     from core.services import sessions as workbench_sessions_service
     from core.web_push_notifications import (
         WEB_PUSH_AUTHORIZATION_CONTEXTS_METADATA,
@@ -16200,6 +16201,7 @@ async def sessions_messages_create(session_id: str):
                 (payload.get("metadata") or {}).get("client_message_id"),
                 text=dispatch_text, content=content if isinstance(content, dict) else None,
                 answer_to=answer.request_id if answer else None,
+                message_kind=message_kind, voice=is_voice_input(payload.get("metadata")),
             ) if reserved_answer is None else None  # Bound answers own operation-level receipts.
             if dedupe_key is not None:
                 existing = message_deliveries.existing_composer_delivery(conn, dedupe_key)
