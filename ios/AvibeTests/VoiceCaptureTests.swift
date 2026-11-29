@@ -1464,6 +1464,32 @@ final class VoiceCaptureTests: XCTestCase {
         XCTAssertFalse(VoiceCaptureController.answerLost(.server(409, "dispatch_failed")))
     }
 
+    /// A repeat refused (signed out) after its window ran out while it was on
+    /// its way stays a POST begun: the first one may have arrived, so it is
+    /// never made anew with other words.
+    func testARepeatRefusedAfterItsWindowKeepsItsPostMarker() async throws {
+        var clock = Date()
+        let world = World()
+        world.now = { clock }
+        let controller = world.controller()
+        await keepATake(world, controller)
+        world.instance.statusResult = .success(.init(available: true, consent: .granted, dedupeWindow: 2 * 3600))
+        world.instance.postError = Failure.offline
+        await controller.sendKept(.byItself)
+        XCTAssertEqual(controller.unsentCount, 1)
+
+        // The repeat is on its way when the window ends, and comes back signed out.
+        world.instance.holdPost = true
+        world.instance.postError = Failure.signIn
+        let retry = Task { await controller.sendKept(.retry) }
+        await world.instance.untilHolding()
+        clock = clock.addingTimeInterval(61 * 60)
+        world.instance.release()
+        await retry.value
+        let entry = try XCTUnwrap(VoiceCaptureOutbox(directory: world.outboxDirectory).entries().first)
+        XCTAssertTrue(entry.posted, "still a POST whose fate is unknown")
+    }
+
     /// A lost answer kept past the instance's window is not sent again by
     /// Retry: a new POST (its late note recomputed) could be a second message.
     func testALostAnswerPastTheWindowIsNotSentAgainByRetry() async {

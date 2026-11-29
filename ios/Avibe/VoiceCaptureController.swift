@@ -1286,11 +1286,15 @@ final class VoiceCaptureController {
         // said it takes a repeat for the same send (`client_message_id`):
         // then the same POST, word for word, may be made again.
         var posted = false
+        // This attempt repeats a POST made before: its fate stays unknown,
+        // whatever this attempt is answered.
+        var repeating = false
         do {
             if let entry = take.entry, entry.resendable(at: environment.now()),
                let message = entry.postedMessage, let path = entry.postedPath {
                 guard byUser || isRecent(take) else { return .tooLate }
                 posted = true
+                repeating = true
                 let earlier = environment.earlier()
                 try await take.instance.postMessage(
                     message, to: path, capture: take.capture, timing: timing(of: take),
@@ -1374,7 +1378,7 @@ final class VoiceCaptureController {
                 return .kept(.offline, automatic: true)
             }
             if posted, failure != .consentRequired, failure != .signIn { return .unknown }
-            if posted, var entry = take.entry, !entry.resendable(at: environment.now()) {
+            if posted, !repeating, var entry = take.entry {
                 // The instance said no to the POST (sign in, or consent):
                 // it provably did not arrive, so it may be made again. (A
                 // repeat stays one: the first POST's fate is still unknown,
