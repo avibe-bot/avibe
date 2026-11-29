@@ -127,11 +127,21 @@ release, `validate_schedule_proof_locked(config, registry_conn, health_conn=...)
 returns the instance/binding/pairing epoch, exact owner subject and age, or a
 miss. It uses the caller's transactions, reloads current config inside the
 config fence and never queries Cloud. The caller holds config,
-main registry and the private writer transaction, checks the exact target link,
-current credential, stored operation, policy and ACL, and repeats at poll wake
-or push handoff. This interface does not authorize any Health mutation or
-link issue, redeem or rotation. This issuer stage requires an active Health
-enrollment; a schedule-only phone must not be asked for Health consent.
+main registry and, when relying on a legacy Health enrollment, its private
+writer transaction. Each caller checks its own exact target, current credential,
+stored operation, policy and ACL, again at poll wake or push handoff. The proof
+never authorizes a Health mutation or link issue, redemption or rotation.
+
+With the channel release switch off, only the existing Health enrollment can
+witness a proof. When enabled, a schedule-only phone needs no Health consent:
+the service reserves an exact active link (device and management epoch), checks
+it again after the live GET, and readers check it in their own registry
+transaction. Rotation can retain the management epoch but not the old bearer.
+The same slot can carry a Health endorsement only after live reconciliation of
+the producing enrollment and its channel grant ID, revision and link epoch.
+A link-only GET does not open Health SQLite or renew that endorsement. The
+180-second deadline bounds admission, not the lifetime of a disclosed title
+or an effect already delivered to a phone.
 
 **Hard local fences.** Match the current paired instance, epoch and binding under
 the config lock. A sealed or damaged reset, pending pairing, current rejection

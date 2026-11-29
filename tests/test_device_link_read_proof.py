@@ -1,0 +1,230 @@
+"""The link issuer proves owner scope, not bearer possession or Health consent."""
+import base64
+import hashlib
+import secrets
+import time
+from types import SimpleNamespace
+
+import pytest
+
+from config.v2_config import V2Config, config_file_lock
+from core import device_channel_release
+from core.handlers import devices
+from core.mobile_health_contract import MobileError
+from storage import device_channel_registry as registry, device_link_read_proof as links, mobile_read_proof as proof
+from storage.db import get_cached_sqlite_engine
+from storage.importer import ensure_sqlite_state
+from storage.mobile_store import mobile_store_path
+from tests.test_mobile_health_read_proof import clock, mobile_http, store  # noqa: F401
+from tests.test_mobile_health_owner_subject import SUBJECT, new_pair, subject_identity
+from vibe import permissions, runtime
+from vibe.account_session_revoke import pairing_epoch
+from vibe.remote_access import device_binding
+
+
+@pytest.fixture
+def channel(tmp_path, monkeypatch):
+    from tests.test_mobile_health import _save_config
+    cfg = _save_config(tmp_path)
+    cloud = cfg.remote_access.vibe_cloud
+    cloud.instance_kind, cloud.instance_secret = 'personal', 'fixture-secret'
+    cfg.save()
+    monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
+    ensure_sqlite_state()
+    now = int(time.time())
+    viewer = (device_binding(cfg), SUBJECT, True, 'synthetic-sid')
+    with get_cached_sqlite_engine().begin() as db:
+        db.execute(registry.sessions.insert().values(binding=viewer[0], subject=SUBJECT, session_id=viewer[3],
+                   email='owner@example.invalid', login_role='owner', device_id='phone', kind='iphone_app',
+                   identity_source='installation', signed_in_at=now, last_active_at=now, cookie_exp=now+900, expires_at=now+900))
+    calls = []
+    def owner(_):
+        calls.append(True)
+        return SimpleNamespace(source='live', projection={'instance': {'id': cloud.instance_id},
+                               'access': {'owner': {'user_id': SUBJECT, 'email': 'owner@example.invalid'}}})
+    monkeypatch.setattr(permissions, '_get_current_permissions', owner)
+    runtime.acquire_service_instance_lock()
+    try:
+        yield cfg, viewer, calls
+    finally:
+        runtime.release_service_instance_lock()
+
+
+def enroll(channel, old=None):
+    cfg, viewer, _ = channel
+    raw = secrets.token_urlsafe(32)
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(raw.encode()).digest()).decode().rstrip('=')
+    code = devices.issue_link(viewer, cfg.remote_access.vibe_cloud.instance_id,
+                              {'challenge': challenge, **({'mode': 'rotate'} if old else {})})['code']
+    reply = devices.redeem_link({'code': code, 'credential': raw}, old)
+    return raw, reply['link_epoch']
+
+
+def validated(cfg):
+    with config_file_lock(), get_cached_sqlite_engine(read_only=True).connect() as reg:
+        reg.exec_driver_sql('BEGIN')
+        return proof.validate_schedule_proof_locked(cfg, reg)
+
+
+def test_link_only_refresh_and_rotation_never_open_health(channel, monkeypatch):
+    cfg, _, calls = channel
+    assert not mobile_store_path().exists()
+    monkeypatch.setattr(proof, 'MobileStore', lambda *a, **kw: pytest.fail('opened private Health SQLite'))
+    assert not proof.prepare_schedule_proof() and not calls
+    first, epoch = enroll(channel)
+    calls.clear()
+    assert proof.prepare_schedule_proof() and validated(cfg).owner_subject == SUBJECT
+    assert proof.prepare_schedule_proof() and len(calls) == 1
+    assert proof.local_result(lambda *a: pytest.fail('link without consent read Health')) is None
+    second, rotated = enroll(channel, old=first)
+    assert rotated == epoch and validated(cfg)
+    with get_cached_sqlite_engine().begin() as db:
+        with pytest.raises(MobileError, match='link_revoked'):
+            registry.known_device(db, first, int(time.time()))
+        registry.close_admission(db, second, int(time.time()))
+    calls.clear()
+    assert validated(cfg) is None and not proof.prepare_schedule_proof() and not calls
+    _, replacement = enroll(channel)
+    assert replacement != epoch and validated(cfg) is None
+    assert not mobile_store_path().exists()
+
+
+@pytest.mark.parametrize('change', ['revoke', 'pairing_epoch', 'idle', 'veto', 'deadline'])
+def test_changed_witness_cannot_publish_delayed_get(channel, monkeypatch, change):
+    cfg, _, calls = channel
+    raw, _ = enroll(channel)
+    calls.clear()
+    ticks = [1000.0]
+    monkeypatch.setattr(proof, 'suspend_elapsed', lambda: ticks[0])
+    original = permissions._get_current_permissions
+    def delayed(current):
+        if change == 'revoke':
+            with get_cached_sqlite_engine().begin() as db:
+                registry.close_admission(db, raw, int(time.time()))
+        elif change == 'pairing_epoch':
+            updated = V2Config.load()
+            updated.remote_access.vibe_cloud.instance_secret = 'rotated-fixture-secret'
+            updated.save()
+        elif change == 'idle':
+            with get_cached_sqlite_engine().begin() as db:
+                db.execute(registry.links.update().values(last_seen=int(time.time())-registry.IDLE))
+        elif change == 'veto':
+            permissions._observe_health_owner('other')
+        else:
+            ticks[0] += 180
+        return original(current)
+    monkeypatch.setattr(permissions, '_get_current_permissions', delayed)
+    assert not proof.prepare_schedule_proof() and len(calls) == 1 and validated(cfg) is None
+
+
+def test_live_health_endorsement_cannot_cross_grant_replacement(channel, store, monkeypatch):
+    cfg, _, _ = channel
+    enroll(channel)
+    paired, _ = new_pair(store, subject_identity())
+    with get_cached_sqlite_engine().begin() as db:
+        db.execute(registry.links.update().values(health_device_id=paired['device_id'], grant_revision=1, grant_id='first'))
+    assert proof.refresh_service_proof(store)
+    assert proof.local_result(lambda store, admission: store.status(proof=admission))['connected']
+    assert validated(cfg)
+    with get_cached_sqlite_engine().begin() as db:
+        db.execute(registry.links.update().values(grant_id=None, grant_revision=2))
+    assert validated(cfg) and proof.local_result(lambda *a: pytest.fail('used withdrawn grant')) is None
+    with get_cached_sqlite_engine().begin() as db:
+        db.execute(registry.links.update().values(grant_id='second', grant_revision=3))
+    assert validated(cfg) and proof.local_result(lambda *a: pytest.fail('inherited old endorsement')) is None
+    assert proof.refresh_service_proof(periodic=True) and validated(cfg)
+    assert proof.local_result(lambda *a: pytest.fail('base GET granted consent')) is None
+    assert proof.refresh_service_proof(store)
+    assert proof.local_result(lambda store, admission: store.status(proof=admission))['connected']
+
+
+def test_issued_proof_is_ignored_by_an_off_build(channel, monkeypatch):
+    cfg, _, calls = channel
+    enroll(channel)
+    assert proof.prepare_schedule_proof() and validated(cfg)
+    calls.clear()
+    monkeypatch.setattr(device_channel_release, 'SHIPS_V1', False)
+    monkeypatch.setattr(links, 'base_admits', lambda *args: pytest.fail('off build consulted a link'))
+    monkeypatch.setattr(links, 'has_witness', lambda: pytest.fail('off build inspected registry'))
+    assert validated(cfg) is None and not proof.prepare_schedule_proof()
+    assert not calls and not mobile_store_path().exists()
+
+
+def test_failed_refresh_preserves_only_original_deadline(channel, monkeypatch):
+    cfg, _, calls = channel
+    ticks = [1000.0]
+    monkeypatch.setattr(proof, 'suspend_elapsed', lambda: ticks[0])
+    enroll(channel)
+    assert proof.refresh_service_proof(periodic=True)
+    def outage(_):
+        calls.append(True)
+        return SimpleNamespace(source='cache')
+    monkeypatch.setattr(permissions, '_get_current_permissions', outage)
+    calls.clear()
+    ticks[0] += 179
+    assert not proof.refresh_service_proof(periodic=True) and validated(cfg).age_seconds == 179
+    ticks[0] += 1
+    assert validated(cfg) is None and len(calls) == 1
+
+
+def test_link_only_sweep_installed_only_while_needed(channel, tmp_path, monkeypatch):
+    import asyncio
+    from core import inbox_events
+    from core.scheduled_tasks import ScheduledTaskService, ScheduledTaskStore
+    from tests.test_scheduled_tasks import _StubScheduler
+    monkeypatch.setattr(inbox_events, 'is_controller_process', lambda: True)
+    cfg, _, calls = channel
+    service = ScheduledTaskService(controller=SimpleNamespace(platform_settings_managers={}),
+                                   store=ScheduledTaskStore(tmp_path / 'tasks.json'))
+    service.scheduler = _StubScheduler()
+    async def exercise():
+        service.start()
+        try:
+            await service._mobile_probe
+            assert service.scheduler.get_job('device-link-owner-check') is None and not calls
+            raw, _ = await asyncio.to_thread(enroll, channel)
+            service._request_mobile_probe()
+            await service._mobile_probe
+            job = service.scheduler.get_job('device-link-owner-check')
+            assert job is not None and job.options['seconds'] == 60
+            service.reconcile_jobs()
+            assert service.scheduler.get_job('device-link-owner-check') is job
+            calls.clear()
+            await service._link_owner_sweep()
+            assert validated(cfg) and len(calls) == 1
+            with get_cached_sqlite_engine().begin() as db:
+                registry.close_admission(db, raw, int(time.time()))
+            await service._link_owner_sweep()  # An already scheduled tick after unlink does no GET.
+            service._request_mobile_probe()
+            await service._mobile_probe
+            assert service.scheduler.get_job('device-link-owner-check') is None and len(calls) == 1
+            assert not mobile_store_path().exists()
+        finally:
+            await service.stop()
+    asyncio.run(exercise())
+
+
+def test_index_rollback_preserves_live_links(channel):
+    from alembic import command
+    from config import paths
+    from storage.migrations import alembic_config
+    from storage.db import dispose_cached_sqlite_engines
+    raw, epoch = enroll(channel)
+    dispose_cached_sqlite_engines()
+    cfg = alembic_config(paths.get_sqlite_state_path())
+    import sqlite3
+    from contextlib import closing
+    for revision, present in [('20261129_0102', False), ('20261130_0103', True)]:
+        (command.upgrade if present else command.downgrade)(cfg, revision)
+        with closing(sqlite3.connect(paths.get_sqlite_state_path())) as db:
+            assert bool(db.execute("SELECT 1 FROM sqlite_master WHERE name='ix_dcl_proof_witness'").fetchone()) is present
+            assert db.execute('SELECT epoch FROM device_channel_links WHERE credential_hash=?',
+                              (registry.digest(raw),)).fetchone() == (epoch,)
+
+
+def test_witness_selection_is_scoped_index_range(channel):
+    cfg, _, _ = channel
+    with get_cached_sqlite_engine(read_only=True).connect() as db:
+        details = ' '.join(r[-1] for r in db.exec_driver_sql('EXPLAIN QUERY PLAN ' + links._WITNESS,
+            (device_binding(cfg), cfg.remote_access.vibe_cloud.instance_id, pairing_epoch(cfg), 0)))
+    assert 'SEARCH device_channel_links USING INDEX ix_dcl_proof_witness' in details and 'TEMP B-TREE' not in details
