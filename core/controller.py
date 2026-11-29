@@ -2999,6 +2999,13 @@ class Controller:
                         exc_info=True,
                     )
                 try:
+                    await service.backfill_subscription_models()
+                except Exception:
+                    logger.warning(
+                        "Model Hub subscription model backfill failed after snapshot refresh",
+                        exc_info=True,
+                    )
+                try:
                     await self._start_vibey_without_a_model()
                 except Exception:
                     logger.warning(
