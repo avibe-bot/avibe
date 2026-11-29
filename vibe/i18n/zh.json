@@ -1259,7 +1259,8 @@
       "model_unlisted": "模型 {model} 不在 {backend} 的模型列表中。请选择其他模型后继续。",
       "request_incompatible": "此请求不兼容；切换模型供应商也无法解决。",
       "request_incompatible_detail": "供应商拒绝了此请求，切换模型供应商也无法解决。供应商返回：{detail}"
-    }
+    },
+    "blockerSeparator": "："
   },
   "remote_access": {
     "address_retired": {
