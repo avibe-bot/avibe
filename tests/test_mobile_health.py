@@ -241,21 +241,22 @@ def test_claims_are_bound_leased_bounded_and_results_are_value_free(store, clock
     assert store.show_request(next_request["id"])["state"] == "failed"
 
 
-def test_retention_credential_expiry_and_revoke_physically_remove_health_values(store, clock):
-    """Retention is enforced by local calendar and revoke scrubs database pages."""
+def test_health_days_never_age_out_and_credential_expiry_physically_removes_them(store, clock):
+    """Health days are kept with no age limit; only revocation removes them and scrubs pages."""
     paired, request = pair_device(store)
     device = device_for(store, paired)
     store.upload(device, upload_payload(day="2026-10-19"))
-    assert not store.read(["steps"], "2026-11-18", "2026-11-18", caller="codex")[
-        "metrics"]["steps"]["items"][0]["value"]
     store.upload(device, upload_payload(seq=2, day="2026-10-20"))
     with store.transaction() as conn:
-        assert conn.execute("SELECT count(*) FROM health_days").fetchone()[0] == 2
-    clock[0] += timedelta(days=1)
+        assert conn.execute("SELECT count(*) FROM health_days").fetchone()[0] == 4
+    clock[0] += timedelta(days=40)
+    device = device_for(store, paired)
     store.cleanup()
+    store.upload(device, upload_payload(seq=3, day="2026-12-28"))
+    old = store.read(["steps"], "2026-10-19", "2026-10-20", caller="codex")["metrics"]["steps"]["items"]
+    assert [item["value"] is not None for item in old] == [True, True]
     with store.transaction() as conn:
-        assert conn.execute("SELECT count(*) FROM health_days").fetchone()[0] == 0
-    store.upload(device, upload_payload(seq=3, day="2026-11-19"))
+        assert conn.execute("SELECT count(*) FROM health_days").fetchone()[0] == 6
     store.cancel_request(request["id"])
     clock[0] += timedelta(days=8)
     store.cleanup()

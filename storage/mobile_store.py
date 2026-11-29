@@ -553,7 +553,6 @@ class MobileStore:
                         (device["id"], name, now),
                     )
             conn.execute("UPDATE devices SET device_seq=? WHERE id=?", (payload["device_seq"], device["id"]))
-            self._trim_days(conn, now)
         return {"accepted_seq": payload["device_seq"], "received_at": now}
 
     def set_polling(self, device_id: str, seconds: int) -> None:
@@ -862,20 +861,9 @@ class MobileStore:
         publish_mobile_schedule_changed()
         return {"purged": True}
 
-    @staticmethod
-    def _trim_days(conn, now: str):
-        # Timestamp offsets in daily items preserve the phone's local calendar;
-        # prune against that calendar instead of truncating a UTC date.
-        rows = conn.execute("SELECT device_id,metric,day,item FROM health_days").fetchall()
-        from zoneinfo import ZoneInfo
-        for row in rows:
-            zone = ZoneInfo(json.loads(row["item"])["timezone"])
-            cutoff = (datetime.fromisoformat(now).astimezone(zone).date() - timedelta(days=29)).isoformat()
-            if row["day"] < cutoff:
-                conn.execute("DELETE FROM health_days WHERE device_id=? AND metric=? AND day=?",
-                             (row["device_id"], row["metric"], row["day"]))
-
-    def cleanup(self, *, include_days=True) -> None:
+    def cleanup(self) -> None:
+        # Health days have no age limit: only revocation (explicit, credential
+        # expiry or owner change) deletes them.
         now = _now()
         with self.transaction() as conn:
             self._expire(conn, now)
@@ -883,8 +871,6 @@ class MobileStore:
                                    (_after(now, days=-60),)).fetchall()
             for row in expired:
                 self._revoke_device(conn, row["id"], now)
-            if include_days:
-                self._trim_days(conn, now)
             conn.execute("DELETE FROM pairings WHERE expires_at<=?", (now,))
             conn.execute("DELETE FROM pairings WHERE request_id IN "
                          "(SELECT id FROM requests WHERE ended_at<=?)", (_after(now, days=-7),))
@@ -895,9 +881,7 @@ class MobileStore:
             publish_mobile_schedule_changed()
 
     def status(self) -> dict:
-        # Daily retention reads payload timezones; metadata status must not query values.
-        # Upload/read/maintenance still perform the ordinary daily retention pass.
-        self.cleanup(include_days=False)
+        self.cleanup()
         with self.transaction() as conn:
             device = self.active_device(conn)
             if device is None:

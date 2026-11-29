@@ -200,13 +200,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Avibe reads only the data you allow, syncs it to this personal instance, and keeps the last 30 days for your daily and weekly status. It never writes to Apple Health."
+            "value": "Avibe reads only the data you allow and syncs it to this personal instance, where it stays until you disconnect, so you can follow your status over time. It never writes to Apple Health."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "Avibe 只读取你允许的数据，同步到这个个人实例并保留最近 30 天，用来了解你每天和每周的状态。Avibe 不会向 Apple 健康写入数据。"
+            "value": "Avibe 只读取你允许的数据，同步到这个个人实例并一直保留到你断开连接，用来长期了解你的状态。Avibe 不会向 Apple 健康写入数据。"
           }
         }
       }
@@ -312,13 +312,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Sync this data to %@, keeping the last 30 days."
+            "value": "Sync this data to %@, kept until you disconnect."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "将这些数据同步到 %@，保留最近 30 天。"
+            "value": "将这些数据同步到 %@，一直保留到你断开连接。"
           }
         }
       }

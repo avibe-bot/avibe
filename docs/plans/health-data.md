@@ -82,7 +82,7 @@ foreground can present system health authorization; the Mac cannot do it.
 - Ask Vibey to run `vibe mobile health revoke`: stops sync and deletes health
   data on the instance.
 - Disable access in iOS Settings › Health › Data Access › Avibe: stops new reads;
-  existing instance data expires according to retention.
+  existing instance data stays until revoke.
 - Sign out of the app: clears local sync state and device credentials.
 
 ## 3. Permissions (four layers)
@@ -156,7 +156,7 @@ instance health data. `read` returns:
 | App in foreground | Immediately sync the last eight days (whole-day replacement automatically corrects deletions and additions) |
 | Background | HealthKit wakes the app when new data arrives; steps at most hourly; data unavailable while locked is caught up after unlock |
 | Agent refresh request | Send notification; completes within seconds if app is foreground, otherwise waits for opening |
-| Instance retention | Rolling 30 days; revoke deletes immediately, with complete cleanup within 24 hours |
+| Instance retention | No age limit (previously rolling 30 days; days already removed do not return); revoke deletes immediately, with complete cleanup within 24 hours |
 
 **Not guaranteed:**
 
@@ -169,7 +169,7 @@ instance health data. `read` returns:
 | H0 (November 16 / November 18) | v2 |
 | --- | --- |
 | In-app health summary page; phone-only by default | No separate entry point; use a conversation notification / card |
-| Confirm every share, each covering 1 / 7 / 30 days | Authorize once (system + Avibe native confirmation), then automatic one-way sync; rolling 30-day instance retention |
+| Confirm every share, each covering 1 / 7 / 30 days | Authorize once (system + Avibe native confirmation), then automatic one-way sync; instance keeps synced days with no age limit |
 | No background sync in the initial release | Background sync included from the start |
 | Agent reads only manually shared snapshots | Agent reads automatically synced data and can request best-effort refresh |
 | Health-purpose AI services only | Allow the model currently used by the instance agent; resolve review issues before external release |
@@ -508,7 +508,7 @@ vibe mobile requests await <request-id> [--timeout S]
   schema version and migrations.
 - **Not exposed:** no registration in `vibe data query`, Show, memory, or exports.
 - **Retention:**
-  - Health data: rolling 30 days.
+  - Health data: no age limit; removed only by the cleanup triggers below.
   - Completed requests: seven days.
   - Access records: 90 days.
 - **Cleanup triggers:**

@@ -468,8 +468,19 @@ def test_verified_status_never_queries_health_value_rows(store, mobile_http, mon
     projection['access']['owner']['user_id'] = SUBJECT
     paired, _ = new_pair(store, subject_identity())
     store.upload(store.authenticate(paired['credential'], subject_identity()), upload_payload())
-    monkeypatch.setattr(MobileStore, '_trim_days', lambda *_: pytest.fail('status read health value rows'))
+    import contextlib
+    original = MobileStore.transaction
+    statements = []
+
+    @contextlib.contextmanager
+    def traced(self):
+        with original(self) as conn:
+            conn.set_trace_callback(statements.append)
+            yield conn
+
+    monkeypatch.setattr(MobileStore, 'transaction', traced)
     result = cli_mobile.execute(cli.build_parser().parse_args(['mobile', 'health', 'status']))
+    assert statements and not any('health_days' in sql for sql in statements)
     assert result['read_allowed'] and result['metrics']['steps']['synced_at']
 
 
