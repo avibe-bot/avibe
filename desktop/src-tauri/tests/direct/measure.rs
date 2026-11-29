@@ -109,6 +109,27 @@ async fn read_health_get<S: tokio::io::AsyncRead + Unpin>(reader: &mut BufReader
 }
 
 #[tokio::test]
+async fn a_yielded_reader_does_not_certify_the_last_sample() {
+    tokio::spawn(async {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        tx.send(true).unwrap();
+        let mut events = futures_util::stream::poll_fn(|cx| rx.poll_recv(cx));
+        while tokio::task::coop::has_budget_remaining() {
+            tokio::task::consume_budget().await;
+        }
+        assert!(!unchanged(&mut events));
+        tx.send(false).unwrap();
+        assert!(unchanged(&mut events));
+        for _ in 0..40 {
+            tx.send(false).unwrap();
+        }
+        assert!(!unchanged(&mut events), "an incomplete drain cannot certify a sample");
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn intervening_selection_edges_discard_only_the_interrupted_sample() {
     let host = Authority::managed("unit-app.avibe.bot").unwrap();
     let clock = Clock::default();

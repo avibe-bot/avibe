@@ -244,6 +244,46 @@ impl Reselection {
     }
 }
 
+/// A snapshot is current only if no queued transition follows the read.
+/// A close can invalidate the selected path without emitting a new Selected.
+/// Do not decide from a replacement event either: sample the live path again.
+fn confirmed<T>(
+    mut snapshot: impl FnMut() -> Result<T, FaultCode>,
+    mut changed: impl FnMut() -> Result<bool, FaultCode>,
+) -> Result<T, FaultCode> {
+    for _ in 0..=32 {
+        let value = snapshot()?;
+        if !changed()? {
+            return Ok(value);
+        }
+    }
+    Err(FaultCode::ConnectionEnded)
+}
+
+#[cfg(test)]
+#[test]
+fn consumed_close_requires_a_new_snapshot_but_only_the_selected_close_removes_eligibility() {
+    use std::cell::Cell;
+    for closed in [1, 2] {
+        let selected = Cell::new(Some(1));
+        let mut pending = Some(closed);
+        let verdict = confirmed(
+            || Ok(selected.get()),
+            || {
+                let Some(id) = pending.take() else {
+                    return Ok(false);
+                };
+                if selected.get() == Some(id) {
+                    selected.set(None);
+                }
+                Ok(true)
+            },
+        );
+        assert_eq!(verdict, Ok(if closed == 1 { None } else { Some(1) }));
+    }
+    assert_eq!(confirmed(|| Ok(1), || Ok(true)), Err(FaultCode::ConnectionEnded));
+}
+
 struct Observation {
     events: PathEventStream,
     state: Reselection,
@@ -339,65 +379,58 @@ impl Link {
         if let Some(code) = observation.state.terminal {
             return Err(code);
         }
-        // Sample under the same lock as every stream/renewal. Never use an
-        // old positive event to authorize bytes: only the live snapshot can.
-        let observed_at = self.clock.now();
-        let addr = self
-            .conn
-            .paths()
-            .iter()
-            .find(|p| p.is_selected())
-            .map(|p| p.remote_addr().clone());
-        #[cfg(test)]
-        let addr = observation.fixture_snapshot.clone().unwrap_or(addr);
-        let mut seen = match self
-            .offer
-            .judge(self.conn.remote_id(), addr.iter().cloned().map(|a| (true, a)))
-        {
-            Verdict::Accepted(path) => Ok(path),
-            Verdict::Unselected => Err(FaultCode::PathUnselected),
-            Verdict::Refused(class) => Err(FaultCode::refused(class)),
-        };
-        // A cooperative-budget yield is not evidence the queue is empty.
-        // Bound even a constantly replenished queue; an incomplete history
-        // cannot authorize an open, a renewal, or another application byte.
-        for i in 0..=32 {
-            match tokio::task::unconstrained(observation.events.next()).now_or_never() {
-                None => break,
-                _ if i == 32 => {
-                    seen = Err(FaultCode::ConnectionEnded);
-                    break;
+        let state = &mut observation.state;
+        let events = &mut observation.events;
+        let mut was_held = state.until.is_some();
+        let confirmed = confirmed(
+            || {
+                let observed_at = self.clock.now();
+                let addr = self
+                    .conn
+                    .paths()
+                    .iter()
+                    .find(|p| p.is_selected())
+                    .map(|p| p.remote_addr().clone());
+                #[cfg(test)]
+                let addr = observation.fixture_snapshot.clone().unwrap_or(addr);
+                let Some(addr) = addr else {
+                    // Remember the first empty read even if more events follow. Only
+                    // the final confirmed positive can end an existing hold.
+                    let _ = state.observe(observed_at, Err(FaultCode::PathUnselected))?;
+                    was_held = true;
+                    return Ok(None);
+                };
+                match self.offer.judge(self.conn.remote_id(), [(true, addr.clone())]) {
+                    Verdict::Accepted(path) => Ok(Some((addr, path))),
+                    Verdict::Refused(class) => Err(FaultCode::refused(class)),
+                    Verdict::Unselected => Err(FaultCode::ConnectionEnded), // not a complete observation
                 }
+            },
+            || match tokio::task::unconstrained(events.next()).now_or_never() {
+                None => Ok(false),
                 Some(Some(PathEvent::Selected { remote_addr, .. })) => {
-                    if let Verdict::Refused(class) = self.offer.judge(self.conn.remote_id(), [(true, remote_addr)]) {
-                        seen = Err(FaultCode::refused(class));
-                        break;
+                    match self.offer.judge(self.conn.remote_id(), [(true, remote_addr)]) {
+                        Verdict::Refused(class) => Err(FaultCode::refused(class)),
+                        _ => Ok(true),
                     }
                 }
-                Some(Some(PathEvent::Lagged { .. })) | Some(None) => {
-                    seen = Err(FaultCode::ConnectionEnded);
-                    break;
-                }
-                Some(Some(_)) => (),
-            }
-        }
+                Some(Some(PathEvent::Lagged { .. })) | Some(None) => Err(FaultCode::ConnectionEnded),
+                Some(Some(_)) => Ok(true),
+            },
+        );
         let now = self.clock.now();
-        if now >= *self.deadline.borrow() {
-            seen = Err(FaultCode::Expired);
-        } else if self.conn.close_reason().is_some() {
-            seen = Err(FaultCode::ConnectionEnded);
-        }
-        let was_held = observation.state.until.is_some();
-        // Record when this caller first sampled the gap, not when it finished
-        // draining evidence (which could be after suspend).
-        if seen == Err(FaultCode::PathUnselected) {
-            let _ = observation.state.observe(observed_at, seen)?;
-        }
-        let state = observation.state.observe(now, seen);
-        if was_held && matches!(state, Ok(Some(_))) {
+        let seen = match &confirmed {
+            Err(code) => Err(*code),
+            _ if now >= *self.deadline.borrow() => Err(FaultCode::Expired),
+            _ if self.conn.close_reason().is_some() => Err(FaultCode::ConnectionEnded),
+            Ok(Some((_, path))) => Ok(*path),
+            Ok(None) => Err(FaultCode::PathUnselected),
+        };
+        let outcome = state.observe(now, seen)?;
+        if was_held && outcome.is_some() {
             self.recovered.send_replace(());
         }
-        state.map(|path| addr.zip(path))
+        confirmed
     }
     pub(super) fn selected_path(&self) -> Option<SelectedPath> {
         self.path_state().ok().flatten()

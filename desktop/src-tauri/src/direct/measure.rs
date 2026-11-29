@@ -247,13 +247,16 @@ fn selected(link: &super::Link) -> Option<(TransportAddr, Leg)> {
 // measured from one original path only; stop at its first change, even if it
 // changes back in the same scheduler turn. Never reconstruct lost history.
 fn unchanged(events: &mut (impl futures_util::Stream<Item = bool> + Unpin)) -> bool {
-    loop {
-        match events.next().now_or_never() {
+    for _ in 0..=32 {
+        // A cooperative yield can occur even with a transition queued. Only
+        // an unconstrained empty poll certifies this sample. Bound the work.
+        match tokio::task::unconstrained(events.next()).now_or_never() {
             None => return true,
             Some(Some(false)) => continue,
             _ => return false,
         }
     }
+    false
 }
 
 async fn current_leg(
