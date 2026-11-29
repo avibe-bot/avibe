@@ -357,22 +357,31 @@ def _validated_locked(record, scope, registry, db):
 
 @_optional
 def validate_schedule_proof_locked(config, registry_conn, *, health_conn=None) -> OwnerProof | None:
-    """Schedule only. Caller holds config → registry BEGIN IMMEDIATE → private writer.
+    """Schedule only. Call first in a fresh, explicit registry transaction under the config lock.
 
+    A channel reader can use BEGIN; a mutation retains its write transaction.
     Do not carry the result outside the releasing transaction. While the witness
     is a Health enrollment, its private writer transaction must still be held.
     No network, new transactions, migration or value-row access.
     """
     if device_channel_release.SHIPS_V1:
+        from sqlalchemy.exc import DBAPIError
         from storage import device_link_read_proof as links
-        scope = _scope(V2Config.load())
-        record = _slot()
-        if not scope or scope != _scope(config) or scope != record.get('scope') or not _well_formed(record):
-            return None
-        if not links.base_admits(registry_conn, record):
-            return None
-        age = _age(record)
-        return None if age is None else OwnerProof(scope[0], scope[2], scope[1], record['subject'], age)
+        try:
+            raw = (registry_conn if isinstance(registry_conn, sqlite3.Connection)
+                   else registry_conn.connection.driver_connection)
+            if not raw.in_transaction:
+                return None  # SQLAlchemy's logical autobegin alone does not pin SQLite.
+            scope = _scope(V2Config.load())
+            record = _slot()
+            if not scope or scope != _scope(config) or scope != record.get('scope') or not _well_formed(record):
+                return None
+            if not links.base_admits(registry_conn, record) or _slot() != record:
+                return None
+            age = _age(record)
+            return None if age is None else OwnerProof(scope[0], scope[2], scope[1], record['subject'], age)
+        except DBAPIError:
+            return None  # The caller owns the transaction and its rollback.
     if health_conn is None or not health_conn.in_transaction:
         return None
     scope = _scope(V2Config.load())  # Caller may have loaded its config before acquiring the fence.
@@ -383,14 +392,16 @@ def validate_schedule_proof_locked(config, registry_conn, *, health_conn=None) -
 
 _flight_lock = threading.Lock()
 _flight: Future | None = None
-_flight_reconciles_health = False
 
 
 def refresh_service_proof(store=None, *, periodic=False) -> bool:
     """Controller only. An eligibility sweep and overlapping misses share its one GET."""
     from core.handlers.mobile_health import current_identity
 
-    global _flight, _flight_reconciles_health
+    if device_channel_release.SHIPS_V1:
+        from storage.device_link_read_proof import coordinated_refresh
+        return coordinated_refresh(store, periodic=periodic)
+    global _flight
     scheduled = store is not None
     if not scheduled and not current_process_owns_service_instance():
         return False
@@ -398,23 +409,13 @@ def refresh_service_proof(store=None, *, periodic=False) -> bool:
         flight = _flight
         if flight is None:
             flight = _flight = Future()
-            _flight_reconciles_health = scheduled
             leader = True
         else:
             leader = False
-        reconciles_health = _flight_reconciles_health
     if not leader:
-        ready = flight.result()
-        if device_channel_release.SHIPS_V1 and scheduled and not reconciles_health and store.active_device():
-            # A link-only GET did not observe this private enrollment before
-            # dispatch. It cannot stand in for live transfer/legacy settlement.
-            current_identity(store, service_sweep=True)
-        return ready
+        return flight.result()
     try:
-        if device_channel_release.SHIPS_V1 and store is None:
-            from storage import device_link_read_proof as links
-            ready = bool((not periodic and links.ready()) or links.refresh())
-        elif not scheduled and local_result(_ready_hint):
+        if not scheduled and local_result(_ready_hint):
             ready = True  # Hint only. Admission must use validate_schedule_proof_locked.
         elif not scheduled and not mobile_store_path().is_file():
             ready = False

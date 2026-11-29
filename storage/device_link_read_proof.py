@@ -5,7 +5,9 @@ published only after the *same* GET reconciles the exact Health generation.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from concurrent.futures import Future
+from dataclasses import dataclass, field
+from threading import Event, Lock
 import json
 import os
 import secrets
@@ -197,7 +199,7 @@ def ready():
         if proof._scope(V2Config.load()) != record['scope']:
             return False
         with proof._registry(writer=False) as reg:
-            return base_admits(reg, record) and proof._slot() == record
+            return base_admits(reg, record) and proof._slot() == record and proof._age(record) is not None
 
 
 def refresh():
@@ -207,3 +209,64 @@ def refresh():
     cfg = V2Config.load()
     reservation = reserve(cfg)
     return bool(reservation and publish_base(reservation, live_owner(cfg)))
+
+
+@dataclass
+class _Flight:
+    health: bool
+    outcome: Future = field(default_factory=Future)
+    turn: Event = field(default_factory=Event)
+    following: _Flight | None = None
+
+
+_lock = Lock()
+_active_flight: _Flight | None = None
+
+
+def coordinated_refresh(store, *, periodic):
+    """One GET at a time. Link-only leaders cannot reconcile a private candidate after the fact."""
+    from core.handlers.mobile_health import refresh_health_owner
+    from core.mobile_health_contract import MobileError
+
+    global _active_flight
+    if not proof.current_process_owns_service_instance():
+        return False
+    health = store is not None
+    with _lock:
+        flight = _active_flight
+        if flight is None:
+            flight = _active_flight = _Flight(health)
+            flight.turn.set()
+            leader = True
+        elif health and not flight.health:
+            # Reserve the next turn *before* waiting. All Health callers behind
+            # this link flight share the same follow-up, even on an outage.
+            leader = flight.following is None
+            if leader:
+                flight.following = _Flight(True)
+            flight = flight.following
+        else:
+            leader = False
+    if not leader:
+        return flight.outcome.result()
+    flight.turn.wait()
+    try:
+        if health:
+            result = bool(store.active_device() and refresh_health_owner(store))
+        else:
+            result = bool((not periodic and ready()) or refresh())
+    except MobileError as exc:
+        if exc.code != 'instance_eligibility_unavailable':
+            flight.outcome.set_exception(exc)
+            raise
+        result = False
+    except BaseException as exc:
+        flight.outcome.set_exception(exc)
+        raise
+    finally:
+        with _lock:
+            _active_flight = flight.following
+            if _active_flight is not None:
+                _active_flight.turn.set()
+    flight.outcome.set_result(result)
+    return result

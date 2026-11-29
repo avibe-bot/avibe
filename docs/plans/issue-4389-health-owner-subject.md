@@ -143,6 +143,32 @@ A link-only GET does not open Health SQLite or renew that endorsement. The
 180-second deadline bounds admission, not the lifetime of a disclosed title
 or an effect already delivered to a phone.
 
+**Channel proof readers and writers.**
+
+- `reserve` selects the exact active witness under the registry writer. Only a
+  well-formed, fresh slot for the same issuer, scope and witness can carry its
+  original verification time. `publish_base` compares that reservation under
+  the same writer before replacing it; `endorse` compares the published base
+  and checks the producing grant and private enrollment. Neither can undo a
+  recorded veto. Contrary observations and device invalidations re-read the
+  slot under the writer; their preliminary reads cannot authorize anything.
+- For schedule release, call the accessor **before any other SELECT** in a
+  fresh physical registry transaction under the config lock (`BEGIN` for a
+  read, `BEGIN IMMEDIATE` for a write). It compares the same slot across the
+  witness lookup that pins the snapshot, then checks age. A later veto affects
+  later admissions. A failed lookup is a miss, not a new registry transaction.
+- Health's initial slot read is only a hint. Both staging and final external
+  admission compare the same attempt across the registry pin. The private
+  transaction checks enrollment, grant and age, and still owns the final
+  data-version check and success audit for a read; see the ordering below.
+- `ready`, local preflight and the IPC reply are hints, not release points.
+  A caller joining a live GET consumes that flight's explicit outcome, never
+  a younger-looking slot left over from before the GET. A Health-led GET can
+  serve schedule waiters. A link-led GET lacks a pre-dispatch Health candidate:
+  all waiting Health callers share one subsequent Health sweep, even if the
+  first GET failed. Later schedule joiners on that sweep share its outcome.
+  A distinct caller may still use the original window if no veto was recorded.
+
 **Hard local fences.** Match the current paired instance, epoch and binding under
 the config lock. A sealed or damaged reset, pending pairing, current rejection
 or unreadable evidence is a miss. The rejection marker is written by

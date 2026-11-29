@@ -3,6 +3,8 @@ import base64
 import hashlib
 import secrets
 import time
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event, Semaphore
 from types import SimpleNamespace
 
 import pytest
@@ -118,19 +120,28 @@ def test_changed_witness_cannot_publish_delayed_get(channel, monkeypatch, change
 
 
 def test_live_health_endorsement_cannot_cross_grant_replacement(channel, store, monkeypatch):
-    cfg, _, _ = channel
+    cfg, viewer, _ = channel
     enroll(channel)
+    assert proof.prepare_schedule_proof()  # A is the live scheduling witness before B pairs.
+    engine = get_cached_sqlite_engine()
+    with engine.begin() as db:
+        row = dict(db.execute(registry.sessions.select()).mappings().one())
+        db.execute(registry.sessions.insert().values({**row, 'session_id': 'producer-sid', 'device_id': 'producer'}))
+    enroll((cfg, (*viewer[:3], 'producer-sid'), channel[2]))
     paired, _ = new_pair(store, subject_identity())
-    with get_cached_sqlite_engine().begin() as db:
-        db.execute(registry.links.update().values(health_device_id=paired['device_id'], grant_revision=1, grant_id='first'))
+    producer = registry.links.update().where(registry.links.c.device_id == 'producer')
+    with engine.begin() as db:
+        db.execute(producer.values(health_device_id=paired['device_id'], grant_revision=1, grant_id='first'))
     assert proof.refresh_service_proof(store)
+    record = proof._slot()
+    assert record['witness'][0] == 'phone' and record['health']['channel_grant'][0] == 'producer'
     assert proof.local_result(lambda store, admission: store.status(proof=admission))['connected']
     assert validated(cfg)
     with get_cached_sqlite_engine().begin() as db:
-        db.execute(registry.links.update().values(grant_id=None, grant_revision=2))
+        db.execute(producer.values(grant_id=None, grant_revision=2))
     assert validated(cfg) and proof.local_result(lambda *a: pytest.fail('used withdrawn grant')) is None
     with get_cached_sqlite_engine().begin() as db:
-        db.execute(registry.links.update().values(grant_id='second', grant_revision=3))
+        db.execute(producer.values(grant_id='second', grant_revision=3))
     assert validated(cfg) and proof.local_result(lambda *a: pytest.fail('inherited old endorsement')) is None
     assert proof.refresh_service_proof(periodic=True) and validated(cfg)
     assert proof.local_result(lambda *a: pytest.fail('base GET granted consent')) is None
@@ -222,9 +233,133 @@ def test_index_rollback_preserves_live_links(channel):
                               (registry.digest(raw),)).fetchone() == (epoch,)
 
 
+@pytest.mark.parametrize('when', ['before_select', 'after_select', 'after_admission'])
+def test_recorded_veto_brackets_schedule_admission(channel, monkeypatch, when):
+    cfg, _, _ = channel
+    enroll(channel)
+    assert proof.prepare_schedule_proof()
+    select = links.base_admits
+    def around_select(reg, record):
+        if when == 'before_select':
+            proof.observe('other')
+        admitted = select(reg, record)
+        if when == 'after_select':
+            proof.observe('other')
+        return admitted
+    monkeypatch.setattr(links, 'base_admits', around_select)
+    assert bool(validated(cfg)) is (when == 'after_admission')
+    if when == 'after_admission':
+        proof.observe('other')
+    assert validated(cfg) is None
+
+
+def test_schedule_requires_physical_transaction_and_absorbs_lookup_failure(channel):
+    import sqlite3
+    cfg, _, _ = channel
+    enroll(channel)
+    assert proof.prepare_schedule_proof()
+    with config_file_lock(), get_cached_sqlite_engine(read_only=True).connect() as db:
+        with db.begin():
+            assert db.in_transaction() and proof.validate_schedule_proof_locked(cfg, db) is None
+            db.exec_driver_sql('BEGIN')
+            raw = db.connection.driver_connection
+            raw.set_authorizer(lambda op, tbl, *_: sqlite3.SQLITE_DENY if op == sqlite3.SQLITE_READ and
+                               tbl == 'device_channel_links' else sqlite3.SQLITE_OK)
+            try:
+                assert proof.validate_schedule_proof_locked(cfg, db) is None and raw.in_transaction
+            finally:
+                raw.set_authorizer(None)
+
+
+@pytest.fixture
+def flight_registered(monkeypatch):
+    """Count completed coordinator lock sections, so joiners really register before GET returns."""
+    lock = links._lock
+    completed = Semaphore(0)
+
+    class ObservedLock:
+        def __enter__(self):
+            lock.acquire()
+
+        def __exit__(self, *_):
+            lock.release()
+            completed.release()
+
+    monkeypatch.setattr(links, '_lock', ObservedLock())
+    return lambda: completed.acquire(timeout=5)
+
+
+def test_health_first_shares_this_observation(channel, store, monkeypatch, flight_registered):
+    cfg, _, _ = channel
+    enroll(channel)
+    assert proof.prepare_schedule_proof() and flight_registered() and flight_registered()
+    new_pair(store, subject_identity())
+    get = permissions._get_current_permissions
+    entered, release = Event(), Event()
+    calls = []
+
+    def contrary(cfg):
+        calls.append(True)
+        entered.set()
+        assert release.wait(5)
+        result = get(cfg)
+        result.projection['access']['owner']['user_id'] = 'other-owner'
+        return result
+
+    monkeypatch.setattr(permissions, '_get_current_permissions', contrary)
+    monkeypatch.setattr(permissions, '_observe_health_owner', lambda *_: None)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        leader = pool.submit(proof.refresh_service_proof, store)
+        assert entered.wait(5) and flight_registered()
+        waiter = pool.submit(proof.refresh_service_proof)
+        try:
+            assert flight_registered()
+        finally:
+            release.set()
+        assert leader.result(5) is False and waiter.result(5) is False
+    assert len(calls) == 1 and not store.active_device()
+    assert validated(cfg)  # A separate caller retains the original bounded link proof.
+
+
+@pytest.mark.parametrize('link_ok', [False, True])
+def test_link_first_elects_only_one_health_followup(channel, store, monkeypatch, flight_registered, link_ok):
+    enroll(channel)
+    new_pair(store, subject_identity())
+    get = permissions._get_current_permissions
+    entered = [Event(), Event()]
+    release = [Event(), Event()]
+    calls = []
+
+    def sequence(cfg):
+        index = len(calls)
+        calls.append(index)
+        entered[index].set()
+        assert release[index].wait(5)
+        return get(cfg) if (link_ok, not link_ok)[index] else SimpleNamespace(source='cache')
+
+    monkeypatch.setattr(permissions, '_get_current_permissions', sequence)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        leader = pool.submit(proof.refresh_service_proof, periodic=True)
+        try:
+            assert entered[0].wait(5) and flight_registered()
+            health = [pool.submit(proof.refresh_service_proof, store) for _ in range(2)]
+            assert flight_registered() and flight_registered() and calls == [0]
+            release[0].set()
+            assert leader.result(5) is link_ok and entered[1].wait(5) and flight_registered()
+            joined = pool.submit(proof.refresh_service_proof, periodic=True)
+            assert flight_registered()
+        finally:
+            for event in release:
+                event.set()
+        assert [f.result(5) for f in [*health, joined]] == [not link_ok] * 3
+    assert calls == [0, 1] and links._active_flight is None
+
+
 def test_witness_selection_is_scoped_index_range(channel):
     cfg, _, _ = channel
     with get_cached_sqlite_engine(read_only=True).connect() as db:
         details = ' '.join(r[-1] for r in db.exec_driver_sql('EXPLAIN QUERY PLAN ' + links._WITNESS,
             (device_binding(cfg), cfg.remote_access.vibe_cloud.instance_id, pairing_epoch(cfg), 0)))
-    assert 'SEARCH device_channel_links USING INDEX ix_dcl_proof_witness' in details and 'TEMP B-TREE' not in details
+    assert ('SEARCH device_channel_links USING INDEX ix_dcl_proof_witness '
+            '(binding=? AND instance_id=? AND pairing_epoch=? AND revoked_at=? AND last_seen>?)') in details
+    assert 'TEMP B-TREE' not in details

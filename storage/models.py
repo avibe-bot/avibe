@@ -1457,8 +1457,7 @@ device_channel_links = Table(
     Column("grant_revision", Integer, nullable=False), Column("grant_id", String, unique=True),
     Column("poll_id", String), Column("poll_until", Integer),
     Index("ix_dcl_idle", "revoked_at", "last_seen"),
-    Index("ix_dcl_proof_witness", "binding", "instance_id", "pairing_epoch", "last_seen",
-          sqlite_where=text("revoked_at IS NULL AND credential_hash IS NOT NULL")),
+    Index("ix_dcl_proof_witness", "binding", "instance_id", "pairing_epoch", "revoked_at", "last_seen"),
 )
 
 device_channel_digests = Table(
