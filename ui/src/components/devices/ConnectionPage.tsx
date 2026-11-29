@@ -745,7 +745,7 @@ export function ConnectionPage() {
         setUnbindConfirm({
           remote,
           computer: hostName ? deviceName(t, hostName) : undefined,
-          healthConnected: address?.healthConnected === true,
+          healthConnected: address?.healthHeld === true,
           releaseAt: address?.releaseAtIfChangedNow,
           holdDays: address?.holdDays,
         });

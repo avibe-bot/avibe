@@ -139,10 +139,111 @@ def test_targeted_disconnect_preserves_other_phone_data_and_pending_pairing(stor
         device_for(store, first)
     assert device_for(store, second)["id"] == second["device_id"]
     with store.transaction() as conn:
-        assert [(r[0], r[1]) for r in conn.execute(
+        # Ending one phone's link keeps the owner's history.
+        assert sorted((r[0], r[1]) for r in conn.execute(
             "SELECT device_id,count(*) FROM health_days GROUP BY device_id"
-        )] == [(second["device_id"], 2)]
+        )) == sorted([(first["device_id"], 2), (second["device_id"], 2)])
     store.precheck_pairing({"pairing_code": code["pairing_code"]})
+
+
+def test_history_follows_the_owner_and_the_connected_phone_wins_a_shared_day(store, clock):
+    first, request = pair_device(store, installation="phone-a")
+    store.upload(device_for(store, first), upload_payload(day="2026-11-16"))
+    store.cancel_request(request["id"])
+    clock[0] += timedelta(seconds=1)
+    # A replacement pairing of the same installation continues the history.
+    again, request = pair_device(store, installation="phone-a", legacy_initial=True)
+    with pytest.raises(MobileError, match="device_revoked"):
+        device_for(store, first)
+    store.upload(device_for(store, again), upload_payload(day="2026-11-17"))
+    store.cancel_request(request["id"])
+    clock[0] += timedelta(seconds=1)
+    # A new iPhone continues it as well; an older phone still linked loses a shared day to it.
+    new, _ = pair_device(store, installation="phone-b", legacy_initial=True)
+    store.upload(device_for(store, new), upload_payload(day="2026-11-18"))
+    clock[0] += timedelta(seconds=1)
+    store.upload(device_for(store, again), upload_payload(seq=2, day="2026-11-18"))
+    items = store.read(["steps"], "2026-11-16", "2026-11-18", caller="codex")["metrics"]["steps"]["items"]
+    assert [item["value"] is not None for item in items] == [True, True, True]
+    with store.transaction() as conn:
+        mine = conn.execute("SELECT received_at FROM health_days WHERE device_id=? AND day='2026-11-18'",
+                            (new["device_id"],)).fetchone()[0]
+    assert items[2]["received_at"] == mine
+
+
+def test_kept_history_without_a_phone_still_counts_as_held_for_a_reset(store, clock):
+    assert not store.holds_health()
+    paired, _ = pair_device(store)
+    store.upload(device_for(store, paired), upload_payload())
+    store.revoke(device_id=paired["device_id"])
+    assert store.active_device() is None and store.holds_health()
+    store.revoke()
+    assert not store.holds_health()
+
+
+def test_an_unreadable_store_is_never_taken_for_nothing_to_clear(store, monkeypatch):
+    assert not mobile_store.health_held()
+    pair_device(store)
+    assert mobile_store.health_held()
+
+    def locked(*_args, **_kwargs):
+        raise MobileError("private_storage_unavailable", 503)
+
+    original = mobile_store.MobileStore.holds_health
+    monkeypatch.setattr(mobile_store.MobileStore, "holds_health", locked)
+    assert mobile_store.health_held()
+    monkeypatch.setattr(mobile_store.MobileStore, "holds_health", original)
+    store.revoke()
+    assert not mobile_store.health_held()
+    real_lstat = mobile_store.os.lstat
+    target = str(mobile_store.mobile_store_path())
+
+    def denied(path, *args, **kwargs):
+        if str(path) == target:
+            raise PermissionError(13, "denied")
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(mobile_store.os, "lstat", denied)
+    assert mobile_store.health_held()
+
+
+def test_later_receipt_wins_a_day_only_ended_phones_hold(store, clock):
+    first, request = pair_device(store, installation="phone-a")
+    store.upload(device_for(store, first), upload_payload(day="2026-11-16"))
+    store.cancel_request(request["id"])
+    clock[0] += timedelta(seconds=1)
+    second, request = pair_device(store, installation="phone-b", legacy_initial=True)
+    store.upload(device_for(store, second), upload_payload(day="2026-11-16", names=("steps",), empty=True))
+    store.cancel_request(request["id"])
+    store.revoke(device_id=first["device_id"])
+    store.revoke(device_id=second["device_id"])
+    clock[0] += timedelta(seconds=1)
+    pair_device(store, installation="phone-c", legacy_initial=True)
+    item = store.read(["steps"], "2026-11-16", "2026-11-16", caller="codex")["metrics"]["steps"]["items"][0]
+    assert item["availability"] == "empty"
+
+
+def test_owner_change_and_explicit_clear_remove_history_of_ended_links(store, clock):
+    paired, _ = pair_device(store)
+    store.upload(device_for(store, paired), upload_payload())
+    assert store.revoke(device_id=paired["device_id"], caller="devices") == {"purged": False}
+    with store.transaction() as conn:
+        assert conn.execute("SELECT count(*) FROM health_days").fetchone()[0] == 2
+    # Same owner: nothing to retire, history stays.
+    store.retire_other_identities(instance=IDENTITY["id"], owner=IDENTITY["owner"], expected_device=None)
+    with store.transaction() as conn:
+        assert conn.execute("SELECT count(*) FROM health_days").fetchone()[0] == 2
+    store.retire_other_identities(instance=IDENTITY["id"], owner="someone-else@example.test", expected_device=None)
+    with store.transaction() as conn:
+        assert conn.execute("SELECT count(*) FROM health_days").fetchone()[0] == 0
+    assert b"987654321" not in store.path.read_bytes()
+
+    again, _ = pair_device(store, installation="other-install")
+    store.upload(device_for(store, again), upload_payload())
+    store.revoke(device_id=again["device_id"])
+    assert store.revoke(caller="codex") == {"purged": True}
+    with store.transaction() as conn:
+        assert conn.execute("SELECT count(*) FROM health_days").fetchone()[0] == 0
 
 
 def test_health_read_audit_upgrades_v1_without_breaking_its_named_insert_and_cleanup(store, clock):
@@ -241,21 +342,22 @@ def test_claims_are_bound_leased_bounded_and_results_are_value_free(store, clock
     assert store.show_request(next_request["id"])["state"] == "failed"
 
 
-def test_retention_credential_expiry_and_revoke_physically_remove_health_values(store, clock):
-    """Retention is enforced by local calendar and revoke scrubs database pages."""
+def test_health_days_never_age_out_and_outlive_credential_expiry_until_cleared(store, clock):
+    """No age limit; an expired credential ends sync, not history; clearing scrubs pages."""
     paired, request = pair_device(store)
     device = device_for(store, paired)
     store.upload(device, upload_payload(day="2026-10-19"))
-    assert not store.read(["steps"], "2026-11-18", "2026-11-18", caller="codex")[
-        "metrics"]["steps"]["items"][0]["value"]
     store.upload(device, upload_payload(seq=2, day="2026-10-20"))
     with store.transaction() as conn:
-        assert conn.execute("SELECT count(*) FROM health_days").fetchone()[0] == 2
-    clock[0] += timedelta(days=1)
+        assert conn.execute("SELECT count(*) FROM health_days").fetchone()[0] == 4
+    clock[0] += timedelta(days=40)
+    device = device_for(store, paired)
     store.cleanup()
+    store.upload(device, upload_payload(seq=3, day="2026-12-28"))
+    old = store.read(["steps"], "2026-10-19", "2026-10-20", caller="codex")["metrics"]["steps"]["items"]
+    assert [item["value"] is not None for item in old] == [True, True]
     with store.transaction() as conn:
-        assert conn.execute("SELECT count(*) FROM health_days").fetchone()[0] == 0
-    store.upload(device, upload_payload(seq=3, day="2026-11-19"))
+        assert conn.execute("SELECT count(*) FROM health_days").fetchone()[0] == 6
     store.cancel_request(request["id"])
     clock[0] += timedelta(days=8)
     store.cleanup()
@@ -267,6 +369,12 @@ def test_retention_credential_expiry_and_revoke_physically_remove_health_values(
         device_for(store, paired)
     with store.transaction() as conn:
         assert conn.execute("SELECT count(*) FROM accesses").fetchone()[0] == 0
+        assert conn.execute("SELECT count(*) FROM health_days").fetchone()[0] == 6
+    reconnected, _ = pair_device(store)
+    old = store.read(["steps"], "2026-10-19", "2026-10-20", caller="codex")["metrics"]["steps"]["items"]
+    assert [item["value"] is not None for item in old] == [True, True]
+    store.revoke(caller="codex")
+    with store.transaction() as conn:
         assert conn.execute("SELECT count(*) FROM health_days").fetchone()[0] == 0
     assert b"987654321" not in store.path.read_bytes()
 
@@ -678,7 +786,8 @@ def test_empty_device_delete_revokes_with_explicit_zero_length(
     assert response.status_code == 200
     assert not store.status()["connected"]
     with store.transaction() as conn:
-        assert conn.execute("SELECT count(*) FROM health_days").fetchone()[0] == 0
+        # The phone ending its link is not a clear: the owner's history stays.
+        assert conn.execute("SELECT count(*) FROM health_days").fetchone()[0] == 2
     rejected = client.post("/api/mobile/device/v1/requests/claim",
                            json={"wait_seconds": 0, "max": 1}, headers=auth)
     assert rejected.status_code == 403 and rejected.get_json()["code"] == "device_revoked"

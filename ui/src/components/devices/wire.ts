@@ -441,6 +441,7 @@ export function addressFromWire(raw: unknown): AddressState | null {
     unrecognizedChange: text(change.hostname) ? { previousHostname: text(change.previous_hostname) ?? '', hostname: text(change.hostname)! } : undefined,
     retired: list(body.cleanup).map(retiredFromWire).filter((each): each is RetiredName => each !== null),
     healthConnected: record(body.health).connected === true,
+    healthHeld: record(body.health).held === true,
   };
 }
 

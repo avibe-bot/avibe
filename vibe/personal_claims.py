@@ -782,8 +782,8 @@ class RebindClaims(RedirectClaims):
     def reset_request(self, claim_id, origin, browser, *, confirmation=None, action='legacy'):
         """Preview never seals. Confirm requires the same browser, generation and unspent nonce."""
         from datetime import datetime, timezone
-        from storage.mobile_store import MobileStore, mobile_store_path
         from vibe import binding_reset
+        from storage.mobile_store import health_held
 
         if action == 'legacy':
             # The page that confirmed only a local reset predates deleting on avibe.bot first.
@@ -816,7 +816,8 @@ class RebindClaims(RedirectClaims):
                         elif flow.unbind_operation:
                             raise ClaimError('reset_not_eligible')
                         if confirmation is None:
-                            connected = mobile_store_path().is_file() and MobileStore(existing_only=True).active_device() is not None
+                            # A reset clears kept history too, even with no phone linked.
+                            connected = health_held()
                             if action == 'unbind':
                                 flow.unbind_evidence = binding_reset._unbind_candidate(cfg)
                             flow.reset_action = action

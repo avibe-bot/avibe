@@ -287,7 +287,10 @@ export type AddressState = {
   /** The address was changed somewhere else, with this computer's device key. */
   unrecognizedChange?: { previousHostname: string; hostname: string };
   retired: RetiredName[];
+  /** A phone syncs Health now: an address change ends that link. */
   healthConnected: boolean;
+  /** A linked phone or kept history: unbinding clears it. */
+  healthHeld?: boolean;
 };
 
 // ── Binding remote access again (docs/plans/local-remote-access-rebind.md) ──────────────────────

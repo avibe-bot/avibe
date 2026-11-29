@@ -70,11 +70,16 @@ another session, and `--no-callback` suppresses continuation. The synchronous
 waiter or the callback continues once. Callback messages contain status only;
 run `read` to obtain the data.
 
-Use `revoke` when the user asks to stop synchronization: it revokes devices and
-deletes instance health data. Do not export values to Show Pages, memory, logs,
-or another service. Sync stays bound to the instance owner; health data rolls
-off after 30 days.
+Use `revoke` only when the user asks to disconnect and clear, or confirms that
+deleting everything is what they want: it ends every phone's link and deletes
+all synced health history on this instance. To stop syncing but keep history,
+the user turns Health off for the iPhone on the Devices page. Turning off read
+access in iOS Health settings does not end the link: the phone keeps sending its
+recent days, which then read as empty. Do not export values to Show Pages, memory, logs,
+or another service. Sync stays bound to the instance owner. Synced health data has
+no age limit and stays when a phone is signed out, replaced or unused; only
+`revoke` or an owner change clears it.
 
 中文：用本机命令按需读指标和日期，并说明数据时间。未连接时发起连接，请用户在
 iPhone 授权；空数据不代表零或拒绝。刷新超时使用已有数据，不声称刷新成功。
-用户要求停止时执行 revoke。数值会进入当前模型和会话，不写入 Show、记忆或日志。
+用户要求断开并清空，或确认要删除全部数据时，才执行 revoke，它会删除全部健康历史；只想停止同步时，请用户在设备页关闭这台 iPhone 的健康，历史会保留；只在 iOS 健康设置里关闭读取权限不会断开，最近几天会被同步成空数据。数值会进入当前模型和会话，不写入 Show、记忆或日志。

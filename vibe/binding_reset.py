@@ -289,7 +289,14 @@ def _advance(record):
             conn.execute(instance_address_clearing_receipts.delete())
             conn.execute(instance_address_clearings.delete())
     elif phase == 'health':
-        if os.path.lexists(mobile_store_path()):
+        try:
+            os.lstat(mobile_store_path())
+            present = True
+        except FileNotFoundError:
+            present = False
+        except OSError:
+            raise ClaimError('reset_repair_required') from None  # Unknown is not absent: retry the purge.
+        if present:
             if not MobileStore(existing_only=True).revoke(caller='binding-reset').get('purged'):
                 raise ClaimError('reset_repair_required')
     elif phase == 'done':
