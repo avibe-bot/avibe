@@ -8,8 +8,8 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from config.v2_config import ModelHubSourceStateConfig
-from core.handlers.model_hub.adapter import DiscoveredModel, MODEL_PROTOCOLS, RawOutcomeKind, SourceBinding
+from config.v2_config import ModelHubModelConfig, ModelHubSourceConfig, ModelHubSourceStateConfig
+from core.handlers.model_hub.adapter import DiscoveredModel, MODEL_PROTOCOLS, RawOutcomeKind
 from core.handlers.model_hub.classification import ResolutionDecision
 from core.handlers.model_hub.service import ModelHubError
 from core.handlers.model_hub import service as service_module
@@ -286,8 +286,27 @@ def test_optional_discovery_preserves_manual_inventory(tmp_path, listing):
     assert source["verification_pending"]
 
 
-@pytest.mark.parametrize("protocol", MODEL_PROTOCOLS)
-def test_source_probe_crosses_real_adapter_and_http_transport(tmp_path, protocol):
+def test_probe_refuses_native_cli_subscription_before_runtime_work(tmp_path):
+    service, store, adapter = _service(tmp_path)
+    source = ModelHubSourceConfig(
+        id="src_native001", kind="subscription", vendor="anthropic", display_name="Claude",
+        protocol="anthropic", supply_channel="native_cli", billing="monthly", credential_ref=None,
+        state=ModelHubSourceStateConfig(status="standby"), models=[ModelHubModelConfig(id="claude-model", provenance="discovered")],
+    )
+    store.config.sources.append(source)
+    adapter.invoke = AsyncMock()
+    with pytest.raises(ModelHubError) as exc:
+        asyncio.run(service.probe_source(source.id, {"model": source.models[0].id}))
+    assert exc.value.code == "mapping_target_unavailable"
+    assert adapter.start_calls == 0
+    adapter.invoke.assert_not_awaited()
+
+
+@pytest.mark.parametrize("protocol,vendor", [
+    *((protocol, None) for protocol in MODEL_PROTOCOLS),
+    ("anthropic", "anthropic"), ("openai_responses", "openai"),
+])
+def test_source_probe_crosses_real_adapter_and_http_transport(tmp_path, protocol, vendor):
     from aiohttp import web
 
     from core.handlers.model_hub.rpc import dispatch_model_hub_rpc
@@ -306,11 +325,20 @@ def test_source_probe_crosses_real_adapter_and_http_transport(tmp_path, protocol
                     "candidates": [{"content": {"parts": [{"text": "pong"}]}, "finishReason": "STOP"}],
                     "usageMetadata": {"promptTokenCount": 2, "candidatesTokenCount": 1},
                 })
+            if protocol == "anthropic":
+                return web.json_response({
+                    "type": "message", "content": [{"type": "text", "text": "pong"}],
+                    "usage": {"input_tokens": 2, "output_tokens": 1},
+                })
+            if protocol == "openai_responses":
+                return web.json_response({
+                    "object": "response", "status": "completed",
+                    "output": [{"type": "message", "content": [{"type": "output_text", "text": "pong"}]}],
+                    "usage": {"input_tokens": 2, "output_tokens": 1},
+                })
             return web.json_response({
-                "choices": [{"message": {"content": "pong"}, "finish_reason": "stop"}],
-                "content": [{"type": "text", "text": "pong"}],
-                "output": [{"type": "message", "content": [{"type": "output_text", "text": "pong"}]}],
-                "usage": {"input_tokens": 2, "output_tokens": 1, "prompt_tokens": 2, "completion_tokens": 1},
+                "object": "chat.completion", "choices": [{"message": {"content": "pong"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 2, "completion_tokens": 1},
             })
 
         app = web.Application()
@@ -322,25 +350,36 @@ def test_source_probe_crosses_real_adapter_and_http_transport(tmp_path, protocol
         try:
             origin = f"http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}"
             service, store, adapter = _service(tmp_path)
-            source = (await service.create_source(_draft(protocol=protocol)))["source"]
-            model_id = source["models"][0]["id"]
             runtime_store = EngineStateStore(tmp_path / "engine")
-            ref = runtime_store.store_api_key("fixture-key", protocol=protocol, base_url=source["base_url"])
-            binding = SourceBinding(
-                source_id=source["id"], vendor="custom", protocol=protocol,
-                base_url=source["base_url"], credential_ref=ref, allowed_origins=(), model_ids=(model_id,),
-            )
-            runtime_store.sync_sources([binding])
+            if vendor is None:
+                await service.create_source(_draft(protocol=protocol))
+                source = store.config.sources[0]
+                source.credential_ref = runtime_store.store_api_key("fixture-key", protocol=protocol, base_url=source.base_url)
+            else:
+                source_id = "src_huboauth01"
+                ref = runtime_store.bind_oauth_credential(source_id, vendor, "fixture.json")
+                source = ModelHubSourceConfig(
+                    id=source_id, kind="subscription", vendor=vendor, display_name="Hub subscription",
+                    protocol=protocol, supply_channel="hub", billing="monthly", credential_ref=ref,
+                    state=ModelHubSourceStateConfig(
+                        status="cooldown", retry_at="2026-07-23T02:59:00+00:00",
+                        detail_key="models.source.cooldown.server_error",
+                    ),
+                    models=[ModelHubModelConfig(id="fixture-model", provenance="discovered")],
+                )
+                store.config.sources.append(source)
+            model_id = source.models[0].id
+            runtime_store.sync_sources([service_module._binding(source)])
             transport = CLIProxyEngineAdapter(supervisor=LeaseSupervisor(origin), state_store=runtime_store)
             adapter.invoke = transport.invoke
             service._meter_call = AsyncMock()
             answer = await dispatch_model_hub_rpc(service, "probe_source", {
-                "source_id": source["id"], "probe": {"model": model_id},
+                "source_id": source.id, "probe": {"model": model_id},
             })
             assert answer["reachable"]
             assert len(requests) == 1
             path, body = requests[0]
-            routed_model = f"{runtime_store.get_source(source['id']).prefix}/{model_id}"
+            routed_model = f"{runtime_store.get_source(source.id).prefix}/{model_id}"
             if protocol == "google":
                 assert path == f"/v1beta/models/{routed_model}:generateContent"
                 assert body == {
@@ -352,6 +391,8 @@ def test_source_probe_crosses_real_adapter_and_http_transport(tmp_path, protocol
                 assert body["model"] == routed_model
                 assert body["stream"] is False
             assert transport._active_transports == 0
+            if vendor is not None:
+                assert store.config.sources[0].state.status == "standby"
             assert not store.config.sources[0].verification_pending
             service._meter_call.assert_awaited_once()
             assert service._meter_call.call_args.kwargs["outcome"].usage is not None

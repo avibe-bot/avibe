@@ -9652,7 +9652,7 @@ class ModelHubService:
         return ModelHubRequest(payload, protocol=request_protocol)
 
     async def probe_source(self, source_id: str, payload: object) -> dict:
-        """Test one saved API-key model, independently of Agent route/health."""
+        """Test one listed model on a saved Hub Source, independently of Agent route/health."""
         if not isinstance(payload, dict) or set(payload) != {"model"}:
             raise ModelHubError("discovery_failed")
         model_id = payload["model"]
@@ -9665,7 +9665,7 @@ class ModelHubService:
         def selected(config: ModelHubConfig) -> ModelHubSourceConfig:
             source = self._source(config, source_id)
             if (
-                source.kind != "api_key"
+                source.kind not in {"api_key", "subscription"}
                 or source.supply_channel != "hub"
                 or source.protocol == "search"
                 or not source.credential_ref
@@ -9688,8 +9688,8 @@ class ModelHubService:
             source_id,
             model_id,
             selected,
-            # OpenCode preserves the request's explicit protocol and API keys
-            # have unrestricted origins.
+            # Both Hub credential kinds admit OpenCode; like Vibey, it uses
+            # the explicit request protocol rather than forcing a client shape.
             lambda source: self._probe_request(source, model_id, "opencode", output_tokens=128),
             stream=False,
             origin="opencode",
