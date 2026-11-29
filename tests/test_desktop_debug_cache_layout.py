@@ -14,7 +14,7 @@ import yaml
     ('unit', 'header only'), ('legacy', 'empty directories'), ('legacy', 'missing deps'),
     ('unit', 'wrong unit'), ('legacy', 'wrong unit'), ('unit', 'wrong crate'),
     ('unit', 'empty library'), ('legacy', 'invalid fingerprint'), ('unit', 'empty fingerprint'),
-    ('unit', 'not a library'),
+    ('unit', 'not a library'), ('unit', 'repo full'), ('legacy', 'both limits'),
 ])
 def test_desktop_debug_cache_round_trip(tmp_path, monkeypatch, layout, case):
     workflow = Path(__file__).resolve().parents[1] / '.github/workflows/desktop-shell.yml'
@@ -65,18 +65,37 @@ def test_desktop_debug_cache_round_trip(tmp_path, monkeypatch, layout, case):
         monkeypatch.setenv(key, str(value))
     # Only the external inventory and package listing are fixtures. Run the
     # producer's real tar, byte measurement, budget decision and staged reader.
+    inventory = tmp_path / 'inventory-fixture'
+    own = 550_000_000 if case == 'both limits' else 0
+    other = 9_000_000_000 if case in {'repo full', 'both limits'} else 0
+    sibling = 20_000_000
+    inventory.write_text(f'refs/heads/master\tdesktop-pr-debug-v1-fixture-x\t{own}\n'
+                         f'refs/heads/master\tdesktop-pr-debug-v1-sibling-y\t{sibling}\n'
+                         f'refs/pull/1/merge\tother\t{other}\n')
     script = '''cargo() { [[ "$1" == metadata ]] && echo '{"packages":[]}'; }
-    gh() { test "$1" = api; }
+    gh() { test "$1" = api && cat "$RUNNER_TEMP/inventory-fixture"; }
     python() { "$FIXTURE_PYTHON" "$@"; }
     ''' + steps['cargo-size']['run']
     result = subprocess.run(['bash', '-c', script], cwd=producer / steps['cargo-size'].get('working-directory', cwd),
                             env={**os.environ, 'FIXTURE_PYTHON': sys.executable}, capture_output=True, text=True)
-    if case not in {'valid', 'unhashed'}:
+    if case not in {'valid', 'unhashed', 'repo full', 'both limits'}:
         assert result.returncode != 0 and 'leaving cache cold' in result.stderr
         for file in ['desktop-debug-deps.tar.gz', 'desktop-cache-inventory.tsv', 'desktop-debug-measurement.txt', 'output']:
             assert not (tmp_path / file).exists()
         return
     assert result.returncode == 0, result.stderr
+    size = (tmp_path / 'desktop-debug-deps.tar.gz').stat().st_size
+    reason = {'repo full': 'repository-headroom', 'both limits': 'existing-host-entries,repository-headroom'}.get(case, 'fits')
+    line = (f'Desktop Cargo fixture/fixture: compressed_bytes={size} own_bytes={own} sibling_bytes={sibling} '
+            f'used_bytes={own + sibling + other} sibling_reserve=530000000 headroom=800000000 '
+            f'host_limit=550000000 repo_limit=10000000000 budget={reason}')
+    assert line in result.stdout.splitlines() and line in (tmp_path / 'summary').read_text().splitlines()
+    if case == 'repo full':
+        assert not (tmp_path / 'output').exists()
+        return
+    if case == 'both limits':
+        assert (tmp_path / 'output').read_text().splitlines() == [f'blocked_bytes={size}']
+        return
     assert (tmp_path / 'output').read_text().splitlines() == ['fits=true']
     monkeypatch.chdir(consumer / steps['reuse'].get('working-directory', cwd))
     exec(steps['reuse']['run'], {})
