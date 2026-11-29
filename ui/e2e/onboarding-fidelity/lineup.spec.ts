@@ -107,7 +107,6 @@ test('the lineup keeps Proposal A order, hub-and-spoke intro, 4-tile Hub destina
 
   // Unfolding reveals OpenCode in vertical order below Antigravity; collapsing hides it again.
   await showMoreAssistants(page, 'en');
-  await page.clock.runFor(500);
   expect(await page.locator('[data-setup-screen="assistants"] .onboarding-assistant').evaluateAll((nodes) =>
     nodes.map((node) => node.getAttribute('data-backend')))).toEqual(LINEUP);
   const assistantBoxes = await boxes(page, '[data-setup-screen="assistants"] .onboarding-assistant');
@@ -115,6 +114,9 @@ test('the lineup keeps Proposal A order, hub-and-spoke intro, 4-tile Hub destina
     expect(assistantBoxes[i - 1].y).toBeLessThan(assistantBoxes[i].y);
   }
   await page.getByRole('button', { name: 'Hide more assistants' }).click();
+  await page.locator('.onboarding-more-panel').evaluate((node) =>
+    Promise.all(node.getAnimations({ subtree: true }).map((animation) => animation.finished.catch(() => null))),
+  );
   await page.clock.runFor(450);
   expect(await page.locator('[data-setup-screen="assistants"] .onboarding-assistant').evaluateAll((nodes) =>
     nodes.map((node) => node.getAttribute('data-backend')))).toEqual(STORY_LINEUP);
