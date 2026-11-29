@@ -333,7 +333,7 @@ for (const theme of ['light', 'dark'] as const) {
     await expect(header.locator('input')).toHaveCount(0);
     await header.getByRole('button', { name: 'Session actions' }).first().click();
     const actions = page.getByRole('group', { name: 'Session actions' });
-    await expect(actions.getByRole('button')).toHaveText(['Edit profile']);
+    await expect(actions.getByRole('button')).toHaveText([/^Find in chat(?:Ctrl\+F|⌘F)$/, 'Edit profile']);
     await expect(actions.getByRole('switch', { name: 'Hide details' })).toHaveAttribute('aria-checked', 'true');
     await expect(actions).not.toContainText('Fork');
     await page.screenshot({ animations: 'disabled', path: `${SHOTS}/bots-conversation-menu-${theme}.png`, clip: { x: 0, y: 0, width: 900, height: 320 } });
