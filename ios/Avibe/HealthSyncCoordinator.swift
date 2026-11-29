@@ -110,8 +110,9 @@ final class HealthSyncCoordinator: ObservableObject {
     private(set) var historyAdvertisement: [String: Any]?
     /// Recent-first and the history walk ship with the rest of #4510 behind
     /// the channel's release switch; while it is off an instance's offer is
-    /// ignored and every upload is exactly as released.
-    var historyEnabled = DeviceChannelRelease.shipsV1
+    /// ignored and every upload is exactly as released. Fixed at construction,
+    /// like the bridge's `deviceLinkEnabled`.
+    let historyEnabled: Bool
     /// One history slice is read at a time, only while unlocked and idle.
     private var historyTask: Task<Void, Never>?
     /// A new wake for counting history read failures: each resume.
@@ -181,7 +182,9 @@ final class HealthSyncCoordinator: ObservableObject {
          uploader: HealthUploading = HealthBackgroundUploader(),
          directory: URL = URL.applicationSupportDirectory.appendingPathComponent("HealthSync", isDirectory: true),
           connectionTimeout: Duration = .seconds(90),
+         historyEnabled: Bool = DeviceChannelRelease.shipsV1,
          now: @escaping () -> Date = Date.init) {
+        self.historyEnabled = historyEnabled
         self.credentials = credentials
         self.reader = reader ?? HealthDataReader()
         self.client = client
