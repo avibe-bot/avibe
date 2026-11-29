@@ -114,7 +114,7 @@ from vibe.service_logging import (
     shutdown_service_logging,
 )
 from vibe import desktop_claim_admission, instance_address, instance_address_responses, service_claim_binding, ui_asset_archive
-from storage.delivery_states import ADMITTED_DELIVERY_STATES
+from storage.delivery_states import ADMITTED_DELIVERY_STATES, ENQUEUED_SUBMISSION_STATES
 
 if TYPE_CHECKING:
     from core.show_runtime import ShowRuntimeUnavailableError
@@ -16135,9 +16135,10 @@ async def sessions_messages_create(session_id: str):
         from storage import message_deliveries
 
         payload = message_deliveries.public_delivery_payload(row)
+        if row["state"] in ENQUEUED_SUBMISSION_STATES:
+            payload["queued"] = True
         if row["state"] == "queued":
             payload["type"] = "queued"
-            payload["queued"] = True
         return payload
 
     def _replay(existing: dict, conn) -> dict:
@@ -16159,6 +16160,7 @@ async def sessions_messages_create(session_id: str):
         status = 200 if accepted else 202
         if state == "reserved":
             body["dispatch_error"] = "dispatch_pending"
+            status = 503  # No controller acceptance yet; the sender must keep its input.
         elif state == "retired":
             body["dispatch_error"] = "dispatch_failed"
             status = 409
@@ -16196,11 +16198,22 @@ async def sessions_messages_create(session_id: str):
             dedupe_key = message_deliveries.composer_delivery_key(
                 session_id, _notification_user_key_for_context(getattr(g, "authorization_context", None)),
                 (payload.get("metadata") or {}).get("client_message_id"),
-            )
+                text=dispatch_text, content=content if isinstance(content, dict) else None,
+                answer_to=answer.request_id if answer else None,
+            ) if reserved_answer is None else None  # Bound answers own operation-level receipts.
             if dedupe_key is not None:
                 existing = message_deliveries.existing_composer_delivery(conn, dedupe_key)
                 if existing is not None:
-                    return _replay(existing, conn)
+                    retried = message_deliveries.reserve_rejected_composer_delivery(conn, existing)
+                    if retried is None:
+                        return _replay(existing, conn)
+                    # Only the request that reclaimed the definitive rejection may
+                    # wake the controller. This is not a second submit or draft clear.
+                    return {
+                        **_delivery_response_payload(retried),
+                        "draft": _session_draft_payload(message_deliveries.get_draft_state(conn, session_id)),
+                        "draft_advanced": False,
+                    }
             delivery_id = message_deliveries.new_delivery_id()
             message_metadata = resource_access_service.metadata_with_resource_user_context(
                 {

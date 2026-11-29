@@ -136,7 +136,7 @@ def _settle_reserved_delivery(payload: dict, *, state: str) -> dict:
                 delivery["id"],
                 expected_version=delivery["version"],
                 expected_states=("reserved",),
-                values={"state": "queued"},
+                values={"state": state},
             )
         else:
             turn_id = message_deliveries.new_turn_id()
@@ -844,19 +844,29 @@ def test_route_definitive_dispatch_rejection_retires_reserved_delivery(
     assert delivery is not None and delivery["state"] == "retired"
 
 
+@pytest.mark.parametrize("state", ["queued", "pending_steer"])
 def test_route_timeout_observes_controller_queue_without_republishing(
     isolated_state,
     tmp_path,
     monkeypatch,
+    state,
 ):
     from vibe import internal_client
     from vibe.ui_server import app
 
-    _, session_id = _make_session(tmp_path)
+    scope_id, session_id = _make_session(tmp_path)
     published = []
 
     async def timeout_after_controller_queues(payload):
-        _settle_reserved_delivery(payload, state="queued")
+        if state == "pending_steer":
+            busy = _seed_claimed_batch(scope_id=scope_id, session_id=session_id, texts=["already running"])
+            with create_sqlite_engine().begin() as conn:
+                delivery = message_deliveries.get_delivery(conn, payload["user_message_id"])
+                message_deliveries.open_pending_steer_batch(
+                    conn, deliveries=[delivery], turn_id=busy["turn"]["id"], attempt_id="atm_waiting",
+                )
+        else:
+            _settle_reserved_delivery(payload, state="queued")
         published.append(("queue.updated", {"session_id": session_id}))
         raise internal_client.InternalServerTimeout("response lost after enqueue")
 
@@ -882,17 +892,20 @@ def test_route_timeout_observes_controller_queue_without_republishing(
     assert response.status_code == 504
     body = response.get_json()
     assert body["dispatch_error"] == "dispatch_pending"
-    assert body["type"] == "queued"
+    assert body["type"] == ("queued" if state == "queued" else "user")
+    assert replay.get_json()["delivery_state"] == state
     dispatch_mock.assert_awaited_once()
 
     with create_sqlite_engine().connect() as conn:
-        queued = message_deliveries.list_queued(conn, session_id)
-    assert [row["id"] for row in queued] == [body["id"]]
+        assert [row["id"] for row in message_deliveries.list_queued(conn, session_id, include_steering=True)] == [
+            body["id"]
+        ]
     assert "message.new" not in [event_type for event_type, _data in published]
     assert [event_type for event_type, _data in published].count("queue.updated") == 1
 
 
-def test_concurrent_client_send_reuses_the_in_flight_delivery(isolated_state, tmp_path):
+@pytest.mark.parametrize("first_outcome", ["accepted", "unavailable", "rejected"])
+def test_concurrent_client_send_reuses_the_in_flight_delivery(isolated_state, tmp_path, first_outcome):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
 
@@ -907,13 +920,21 @@ def test_concurrent_client_send_reuses_the_in_flight_delivery(isolated_state, tm
         if not entered.is_set():
             entered.set()
             assert finish.wait(10)
+            if first_outcome == "unavailable":
+                from vibe import internal_client
+
+                raise internal_client.InternalServerUnavailable("socket missing")
+            if first_outcome == "rejected":
+                return {"status_code": 500, "body": {"error": "controller rejected"}}
         row = _settle_reserved_delivery(payload, state="accepted")
         return {"status_code": 202, "body": {"delivery_state": row["state"], "message_id": row["message_id"]}}
 
-    def post(text):
+    def post(timing):
         client = app.test_client()
         return client.post(
-            path, json={"text": text, "metadata": {"client_message_id": "same"}}, headers=csrf_headers(client)
+            path,
+            json={"text": "original", "metadata": {"client_message_id": "same", "capture_timing": timing}},
+            headers=csrf_headers(client),
         )
 
     with (
@@ -927,17 +948,56 @@ def test_concurrent_client_send_reuses_the_in_flight_delivery(isolated_state, tm
         finally:
             finish.set()
         original = first.result()
+        with create_sqlite_engine().begin() as conn:
+            message_deliveries.set_draft(conn, session_id, "new draft")
+        recovered = post("after original settled")
         accepted = post("one more retry")
-    assert duplicate.status_code == 202
-    assert duplicate.get_json()["text"] == "original"
+    assert duplicate.status_code == 503
+    assert duplicate.get_json()["dispatch_error"] == "dispatch_pending"
     assert duplicate.get_json()["delivery_id"] == original.get_json()["id"]
+    assert original.status_code == (201 if first_outcome == "accepted" else 502)
+    assert recovered.status_code == (200 if first_outcome == "accepted" else 201)
+    assert recovered.get_json()["id"] == original.get_json()["id"]
+    assert recovered.get_json()["draft_advanced"] is False
+    assert recovered.get_json()["draft"]["text"] == "new draft"
     assert accepted.status_code == 200
     assert accepted.get_json()["id"] == original.get_json()["id"]
-    dispatch_mock.assert_awaited_once()
+    assert dispatch_mock.await_count == (1 if first_outcome == "accepted" else 2)
     with create_sqlite_engine().connect() as conn:
         assert conn.scalars(select(deliveries.c.id).where(deliveries.c.session_id == session_id)).all() == [
             original.get_json()["id"]
         ]
+
+
+def test_recycled_client_id_distinguishes_logical_content(isolated_state, tmp_path):
+    from vibe.ui_server import app
+
+    _, session_id = _make_session(tmp_path)
+    client = app.test_client()
+    headers = csrf_headers(client)
+
+    def send(text, token, url):
+        response = client.post(
+            f"/api/sessions/{session_id}/messages",
+            headers=headers,
+            json={
+                "text": text,
+                "metadata": {"client_message_id": "reused"},
+                "content": {"attachments": [{"token": token, "url": url}]},
+            },
+        )
+        assert response.status_code == 202
+        return response.get_json()["id"]
+
+    async def enqueue(payload):
+        _settle_reserved_delivery(payload, state="queued")
+        return {"status_code": 202, "body": {"queued": True}}
+
+    with patch("vibe.internal_client.dispatch_async", AsyncMock(side_effect=enqueue)) as dispatch:
+        milk = send("buy milk", "photo1", "url1")
+        assert len({milk, send("call Jane", "photo1", "url1"), send("buy milk", "photo2", "url2")}) == 3
+        assert send("buy milk", "photo1", "refreshed-url") == milk
+        assert dispatch.await_count == 3
 
 
 def test_client_send_key_is_per_reader_session_and_24h_from_submission(isolated_state, tmp_path, monkeypatch):
@@ -971,9 +1031,12 @@ def test_client_send_key_is_per_reader_session_and_24h_from_submission(isolated_
 
     now = "2026-05-26T20:00:00Z"
     monkeypatch.setattr(message_deliveries, "utc_now_iso", lambda: now)
-    with patch(
-        "vibe.internal_client.dispatch_async", AsyncMock(return_value={"status_code": 202, "body": {}})
-    ) as dispatch:
+
+    async def enqueue(payload):
+        _settle_reserved_delivery(payload, state="queued")
+        return {"status_code": 202, "body": {"queued": True}}
+
+    with patch("vibe.internal_client.dispatch_async", AsyncMock(side_effect=enqueue)) as dispatch:
         original = send("alice")
         assert len({original, send("bob"), send("alice", other_session), send("alice", key="two")}) == 4
         now = "2026-05-27T19:59:59Z"

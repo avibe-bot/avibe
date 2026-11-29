@@ -251,11 +251,23 @@ def get_delivery_by_dedupe(conn: Connection, dedupe_key: str) -> dict[str, Any] 
     )
 
 
-def composer_delivery_key(session_id: str, reader: str, client_id: object) -> str | None:
+def composer_delivery_key(
+    session_id: str, reader: str, client_id: object, *, text: str, content: dict | None, answer_to: str | None,
+) -> str | None:
     if not isinstance(client_id, str) or not client_id.strip():
         return None
-    # Hash a framed tuple, not delimiter-joined caller-controlled strings.
-    identity = json.dumps([session_id, reader, client_id], separators=(",", ":"))
+    # Older clients may recycle ids. Identify the actual input, not transient
+    # send metadata (e.g. a voice retry's capture timing). A media token, not
+    # its presentation URL or thumbnail dimensions, identifies an upload.
+    body = dict(content or {})
+    body["text"] = text
+    if isinstance(body.get("attachments"), list):
+        attachments = body.pop("attachments")
+        if attachments:
+            body["attachments"] = [
+                {"token": a["token"]} if isinstance(a, dict) and a.get("token") else a for a in attachments
+            ]
+    identity = json.dumps([session_id, reader, client_id, body, answer_to], sort_keys=True, separators=(",", ":"))
     return f"composer:v1:{_sha256_text(identity)}"
 
 
@@ -269,6 +281,23 @@ def existing_composer_delivery(conn: Connection, key: str) -> dict[str, Any] | N
             return row
         conn.execute(update(message_deliveries).where(message_deliveries.c.id == row["id"]).values(dedupe_key=None))
     return None
+
+
+def reserve_rejected_composer_delivery(conn: Connection, row: dict[str, Any]) -> dict[str, Any] | None:
+    """Retry only our definitive pre-acceptance rejection, not a cancellation or an unknown write."""
+    if row["state"] != "retired":
+        return None
+    events = _history(row["delivery_history_json"])["events"]
+    last = events[-1] if events else {}
+    reason = last.get("reason", "")
+    if last.get("kind") != "retire" or not (
+        reason == "internal_dispatch_unavailable" or reason.startswith("internal_dispatch_rejected_")
+    ):
+        return None
+    return cas_delivery(
+        conn, row["id"], expected_version=row["version"], expected_states=("retired",),
+        values={"state": "reserved", "retired_at": None}, history_event={"kind": "retry_dispatch"},
+    )
 
 
 def get_delivery_by_native_identity(
