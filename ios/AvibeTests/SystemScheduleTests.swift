@@ -148,6 +148,65 @@ final class SystemScheduleTests: XCTestCase {
         }
     }
 
+    /// A late claimed cancel that finds a create still being confirmed
+    /// leaves nothing a confirmed create could join: the create goes on.
+    @MainActor
+    func testALateClaimedCancelLeavesNoSlotForAConfirmedCreateToJoin() async throws {
+        let (directory, store) = try makeStore()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let owner = try XCTUnwrap(store.managementOwner(accountID: "account-1"))
+        let platform = SystemSchedulePlatformSpy()
+        let coordinator = SystemScheduleCoordinator(platform: platform, store: store, now: { self.now })
+        let context = claimedContext(owner: owner)
+        XCTAssertNil(coordinator.prepare(makeRequest(requestID: "create"), context: context))
+        let cancel = Task { @MainActor in
+            await coordinator.cancel(self.makeCancelRequest(), context: context, deadline: self.now,
+                stillCurrent: { true })
+        }
+        await Task.yield()
+        // The person confirms now.
+        let created = await coordinator.schedule(makeRequest(requestID: "create"), context: context,
+            creationFence: { nil }, postWriteFence: { nil })
+        let cancelled = await cancel.value
+        XCTAssertEqual(cancelled.state, .expired)
+        XCTAssertEqual(created.state, .scheduled)
+        XCTAssertEqual(platform.scheduleCalls, 1)
+    }
+
+    /// An admission write that failed after its rename is written back at
+    /// once: a reopened ledger holds the record as it was, so recovery
+    /// removes nothing.
+    @MainActor
+    func testAnAdmissionThatFailedAfterItsRenameIsWrittenBack() async throws {
+        let (directory, initial) = try makeStore()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let owner = try XCTUnwrap(initial.managementOwner(accountID: "account-1"))
+        var failNextDirectorySync = false
+        let store = FileSystemSystemScheduleStore(fileURL: directory.appendingPathComponent("ledger.json"),
+            fileIO: FaultingSystemScheduleFileIO(checkpoint: { point in
+                if point == .beforeDirectorySync, failNextDirectorySync {
+                    failNextDirectorySync = false
+                    throw CocoaError(.fileWriteUnknown)
+                }
+            }))
+        var clock = now
+        let platform = SystemSchedulePlatformSpy()
+        let coordinator = SystemScheduleCoordinator(platform: platform, store: store, now: { clock })
+        let context = claimedContext(owner: owner)
+        await scheduled(coordinator, context: context)
+        failNextDirectorySync = true
+        let failed = await coordinator.cancel(makeCancelRequest(), context: context,
+            deadline: now.addingTimeInterval(10), stillCurrent: { true })
+        XCTAssertEqual(failed.error?.code, "local_state_write_failed")
+        // The process ends here; a new one reads the file.
+        clock = now.addingTimeInterval(20)
+        let reopened = FileSystemSystemScheduleStore(fileURL: directory.appendingPathComponent("ledger.json"))
+        XCTAssertEqual(reopened.record(operationID: "operation-1", instanceID: "instance-1", owner: owner)?.lifecycle,
+                       .managedScheduled)
+        await SystemScheduleCoordinator(platform: platform, store: reopened, now: { clock }).retryPendingCleanup()
+        XCTAssertEqual(platform.cancelWriteCalls, 0)
+    }
+
     /// A claimed cancel that finds a create whose driver has not run yet
     /// makes its decision durable at once, in time: the create then starts
     /// nothing.

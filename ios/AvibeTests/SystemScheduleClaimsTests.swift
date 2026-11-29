@@ -102,4 +102,86 @@ final class SystemScheduleClaimsTests: XCTestCase {
             XCTAssertFalse(SystemScheduleClaim.settles(["state": "failed", "error": ["code": code]]), code)
         }
     }
+
+    // MARK: The old bridge's gate (#4510 D1)
+
+    @MainActor
+    private func gate(
+        marked: Bool = false, verified: @escaping () -> Bool = { true },
+        evidence: @escaping () async -> Bool?, current: @escaping () -> Bool = { true }
+    ) -> LegacyBridgeGate {
+        LegacyBridgeGate(
+            isMarked: { _, _ in marked }, isVerified: { _ in verified() },
+            readEvidence: { _ in await evidence() }, isCurrent: { _ in current() }
+        )
+    }
+
+    private func pageContext(webView: UUID = UUID(uuidString: "00000000-0000-0000-0000-000000000001")!, epoch: Int = 7)
+        -> SystemScheduleContext {
+        SystemScheduleContext(
+            owner: SystemScheduleManagementOwner(accountID: "account-1", ownerEpoch: "epoch"),
+            instanceID: "instance-1", origin: "https://instance-one.example", runtimeIdentity: 1,
+            navigationEpoch: epoch, webViewIdentity: webView
+        )
+    }
+
+    /// Only positive legacy evidence lets it act; it is read once per
+    /// document, and a new document is asked again.
+    @MainActor
+    func testTheOldBridgeActsOnlyOnLegacyEvidenceReadOncePerDocument() async {
+        for (answer, allowed) in [(Bool?.none, false), (false, false), (true, true)] as [(Bool?, Bool)] {
+            var asked = 0
+            let gate = gate(evidence: { asked += 1; return answer })
+            let first = await gate.mayAct(pageContext())
+            XCTAssertEqual(first, allowed, String(describing: answer))
+            _ = await gate.mayAct(pageContext())
+            XCTAssertEqual(asked, answer == nil ? 2 : 1, "no answer is not kept")
+            _ = await gate.mayAct(pageContext(epoch: 8))
+            XCTAssertEqual(asked, answer == nil ? 3 : 2, "another document is asked again")
+        }
+    }
+
+    /// A marked binding, a claimed context or an unverified document never
+    /// acts, and none of them is read.
+    @MainActor
+    func testTheOldBridgeNeverActsForAMarkedBindingOrAnUnverifiedDocument() async {
+        var asked = 0
+        let marked = gate(marked: true, evidence: { asked += 1; return true })
+        let marked1 = await marked.mayAct(pageContext())
+        XCTAssertFalse(marked1)
+        let unverified = gate(verified: { false }, evidence: { asked += 1; return true })
+        let unverified1 = await unverified.mayAct(pageContext())
+        XCTAssertFalse(unverified1)
+        let noDocument = gate(evidence: { asked += 1; return true })
+        let claimed = SystemScheduleContext(
+            owner: SystemScheduleManagementOwner(accountID: "account-1", ownerEpoch: "epoch"), link: link
+        )
+        let claimed1 = await noDocument.mayAct(claimed)
+        XCTAssertFalse(claimed1)
+        XCTAssertEqual(asked, 0)
+    }
+
+    /// Evidence counts only while its document is still verified and the
+    /// context current: after the read, and on a cached hit.
+    @MainActor
+    func testTheOldBridgeEvidenceNeedsItsDocumentStillVerifiedAndCurrent() async {
+        var verified = true
+        var current = true
+        let gate = gate(verified: { verified }, evidence: { current = false; return true }, current: { current })
+        let outlived = await gate.mayAct(pageContext())
+        XCTAssertFalse(outlived, "the context changed while it was read")
+
+        current = true
+        let terminated = self.gate(verified: { verified }, evidence: { verified = false; return true })
+        let endedWhileRead = await terminated.mayAct(pageContext())
+        XCTAssertFalse(endedWhileRead, "the document stopped being verified while it was read")
+
+        verified = true
+        let cached = self.gate(verified: { verified }, evidence: { true })
+        let allowed = await cached.mayAct(pageContext())
+        XCTAssertTrue(allowed)
+        verified = false
+        let afterTermination = await cached.mayAct(pageContext())
+        XCTAssertFalse(afterTermination, "a cached answer for a document no longer verified")
+    }
 }

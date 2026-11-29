@@ -434,9 +434,6 @@ final class AppModel: ObservableObject {
     /// Whether this App announces the device channel (`DeviceChannelRelease
     /// .shipsV1`; tests turn it on).
     private let deviceChannelEnabled: Bool
-    /// Tests stand in for the page document's legacy evidence.
-    private let legacyEvidenceOverride: (@MainActor () async -> Bool?)?
-    private let documentVerifiedOverride: (@MainActor () -> Bool)?
     private let deviceLinkStore: DeviceLinkStoring
     private let deviceChannelClient: DeviceChannelRequesting
     private let deviceResultStore: DeviceResultStoring
@@ -821,13 +818,9 @@ final class AppModel: ObservableObject {
         deviceChannelClient: DeviceChannelRequesting? = nil,
         deviceResultStore: DeviceResultStoring? = nil,
         deviceChannelEnabled: Bool = DeviceChannelRelease.shipsV1,
-        legacyEvidence: (@MainActor () async -> Bool?)? = nil,
-        documentVerified: (@MainActor () -> Bool)? = nil,
         startsAtLaunch: Bool = true
     ) {
         self.deviceChannelEnabled = deviceChannelEnabled
-        self.legacyEvidenceOverride = legacyEvidence
-        self.documentVerifiedOverride = documentVerified
         self.deviceLinkStore = deviceLinkStore ?? DeviceLinkKeychainStore()
         self.deviceChannelClient = deviceChannelClient ?? DeviceChannelClient()
         self.deviceResultStore = deviceResultStore
@@ -1424,56 +1417,25 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// A page document's positive legacy evidence (#4510 D1), for exactly
-    /// that document.
-    private var legacyEvidence: (accountID: String, instanceID: String, webView: UUID, epoch: Int, legacy: Bool)?
+    /// The old bridge's D1 gate, on the live runtime controller.
+    private lazy var legacyBridgeGate = LegacyBridgeGate(
+        isMarked: { [weak self] accountID, instanceID in
+            self?.deviceLink.isMarkedV1(accountID: accountID, instanceID: instanceID) ?? true
+        },
+        isVerified: { [weak self] context in
+            guard let controller = self?.runtimeController, let webView = context.webViewIdentity else { return false }
+            return controller.primaryScheduleWebViewIdentity == webView
+                && controller.verifiedDocumentEpoch == context.navigationEpoch
+        },
+        readEvidence: { [weak self] _ in await self?.runtimeController?.legacyVersionEvidence() },
+        isCurrent: { [weak self] context in self?.isCurrentSystemScheduleContext(context) == true }
+    )
 
-    /// Whether the old page-driven bridge may act for `context`'s document.
-    /// Once this App announces the device channel, a binding never
-    /// classified acts only on fresh positive legacy evidence from that
-    /// exact live document; a marked binding never does (its admission is
-    /// already refused). Before that, the bridge is as it always was.
+    /// Whether the old page-driven bridge may act for `context`'s document:
+    /// as it always was until this App announces the device channel.
     private func pageBridgeMayAct(_ context: SystemScheduleContext) async -> Bool {
         guard deviceChannelEnabled else { return true }
-        guard context.link == nil, let webView = context.webViewIdentity,
-              !deviceLink.isMarkedV1(accountID: context.accountID, instanceID: context.instanceID)
-        else {
-            return false
-        }
-        // Only for a document still positively verified, cached or not.
-        guard documentStillVerified(context) else { return false }
-        if let known = legacyEvidence, known.accountID == context.accountID, known.instanceID == context.instanceID,
-           known.webView == webView, known.epoch == context.navigationEpoch {
-            return known.legacy
-        }
-        let evidence: Bool?
-        if let legacyEvidenceOverride {
-            evidence = await legacyEvidenceOverride()
-        } else {
-            guard let controller = runtimeController,
-                  controller.primaryScheduleWebViewIdentity == webView,
-                  controller.verifiedDocumentEpoch == context.navigationEpoch
-            else {
-                return false
-            }
-            evidence = await controller.legacyVersionEvidence()
-        }
-        // The same verified document, account and binding as before the read.
-        guard let legacy = evidence, isCurrentSystemScheduleContext(context), documentStillVerified(context) else {
-            return false
-        }
-        legacyEvidence = (context.accountID, context.instanceID, webView, context.navigationEpoch, legacy)
-        return legacy
-    }
-
-    /// The page document `context` was captured from is still the verified
-    /// live document of its instance in the same navigation generation.
-    private func documentStillVerified(_ context: SystemScheduleContext) -> Bool {
-        if legacyEvidenceOverride != nil, documentVerifiedOverride == nil { return true }
-        if let documentVerifiedOverride { return documentVerifiedOverride() }
-        guard let controller = runtimeController, let webView = context.webViewIdentity else { return false }
-        return controller.primaryScheduleWebViewIdentity == webView
-            && controller.verifiedDocumentEpoch == context.navigationEpoch
+        return await legacyBridgeGate.mayAct(context)
     }
 
     /// The old bridge's `systemSchedule.request`; nil refuses it.

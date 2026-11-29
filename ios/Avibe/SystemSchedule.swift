@@ -718,10 +718,14 @@ final class FileSystemSystemScheduleStore: SystemScheduleStoring {
         if !saved, let predecessor, var candidate = pending {
             // Not admitted: the candidate keeps the record as it was. As with
             // a failed create intent, a pending candidate, never an
-            // acknowledged rollback.
+            // acknowledged rollback. A write that failed after its rename
+            // may already be on disk, so the record as it was is written
+            // back at once; if that fails too it stays the pending candidate
+            // for the next commit.
             candidate.records.removeAll { sameKey($0, record) }
             candidate.records.append(predecessor)
             pending = candidate
+            _ = commit(candidate)
         }
         return saved
     }
@@ -1755,6 +1759,17 @@ final class SystemScheduleCoordinator {
                 if commit(record, slot: slot, admission: true) { onAdmitted() }
             }
             return await join(slot, requestID: request.requestID, isCancel: true)
+        }
+        // Late, a claimed cancel that would start nothing installs no slot:
+        // a create confirmed meanwhile must not join a refusal.
+        if let deadline, now() >= deadline,
+           let record = store.record(operationID: request.operationID, instanceID: context.instanceID,
+                                     owner: context.owner),
+           record.intent.kind == request.kind,
+           [.reserved, .managedScheduled, .creatingUnknown].contains(record.lifecycle)
+            || (record.lifecycle == .closedNoItem && !record.effectMayExist && record.createState == .staleContext)
+        {
+            return cancelFailure(request, code: "expired", record: record)
         }
         let slot = ExecutionSlot(key: executionKey)
         slot.revoked = .cancelled

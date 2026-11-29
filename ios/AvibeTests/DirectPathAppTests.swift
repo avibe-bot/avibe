@@ -951,120 +951,32 @@ final class DirectPathAppTests: XCTestCase {
 
     // MARK: The old bridge once the App announces the channel (#4510 D1)
 
+    /// With the switch on, the old bridge refuses a marked binding, and an
+    /// unclassified one whose document was never verified (a page loaded
+    /// without the instance's own answer): the gate's rules are in
+    /// `SystemScheduleClaimsTests`, its version read in `NavigationPolicyTests`.
     @MainActor
-    func testWithTheChannelOnAMarkedBindingNeverUsesTheOldBridge() async throws {
+    func testWithTheChannelOnTheOldBridgeNeedsAVerifiedLegacyDocument() async throws {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
-        let platform = RuntimeSystemSchedulePlatform()
-        var asked = 0
-        let app = try await makeApp(
-            directTransport: nil, systemSchedulePlatform: platform, systemScheduleNow: { now },
-            deviceChannelEnabled: true, legacyEvidence: { asked += 1; return true }
-        )
-        DeviceChannelV1Marks(defaults: try XCTUnwrap(appDefaults)).insert(accountID: "account-1", instanceID: "instance-1")
-        let runtime = try await select("instance-1", in: app)
-        let page = try await showRuntimePage(app, runtime)
-        defer { page.close() }
-        do {
-            _ = try await page.systemScheduleRequest(scheduleParams(requestID: "request-1", operationID: "operation-1", now: now))
-            XCTFail("a binding that has shown v1 never uses the old bridge")
-        } catch {}
-        XCTAssertNil(app.systemScheduleConfirmation)
-        XCTAssertEqual(platform.scheduleCalls, 0)
-        XCTAssertEqual(asked, 0)
-    }
-
-    @MainActor
-    func testWithTheChannelOnAnUnclassifiedBindingActsOnlyOnLegacyEvidence() async throws {
-        let now = Date(timeIntervalSince1970: 1_800_000_000)
-        for (answer, allowed) in [(Bool?.none, false), (false, false), (true, true)] as [(Bool?, Bool)] {
+        for marked in [true, false] {
             let platform = RuntimeSystemSchedulePlatform()
-            var asked = 0
             let app = try await makeApp(
                 directTransport: nil, systemSchedulePlatform: platform, systemScheduleNow: { now },
-                deviceChannelEnabled: true, legacyEvidence: { asked += 1; return answer }
+                deviceChannelEnabled: true
             )
+            if marked {
+                DeviceChannelV1Marks(defaults: try XCTUnwrap(appDefaults)).insert(accountID: "account-1", instanceID: "instance-1")
+            }
             let runtime = try await select("instance-1", in: app)
             let page = try await showRuntimePage(app, runtime)
             defer { page.close() }
-            let request = Task { @MainActor in
-                try await page.systemScheduleRequest(scheduleParams(requestID: "request-1", operationID: "operation-1", now: now))
-            }
-            if allowed {
-                try await eventually { app.systemScheduleConfirmation != nil }
-                app.confirmSystemSchedule(id: try XCTUnwrap(app.systemScheduleConfirmation).id)
-                let receipt = try jsonObject(try await request.value)
-                XCTAssertEqual(receipt["state"] as? String, "scheduled")
-                // The same document asks no more.
-                _ = try await page.systemScheduleRequest(scheduleParams(requestID: "request-2", operationID: "operation-1", now: now))
-                XCTAssertEqual(asked, 1)
-            } else {
-                do {
-                    _ = try await request.value
-                    XCTFail("\(String(describing: answer)): no positive legacy evidence")
-                } catch {}
-                XCTAssertEqual(platform.scheduleCalls, 0, String(describing: answer))
-                XCTAssertEqual(asked, 1)
-            }
+            do {
+                _ = try await page.systemScheduleRequest(scheduleParams(requestID: "request-1", operationID: "operation-1", now: now))
+                XCTFail("marked: \(marked): refused")
+            } catch {}
+            XCTAssertNil(app.systemScheduleConfirmation)
+            XCTAssertEqual(platform.scheduleCalls, 0)
         }
-    }
-
-    /// Evidence for a document that is no longer verified (its web content
-    /// ended) is not used, cached or fresh.
-    @MainActor
-    func testLegacyEvidenceNeedsTheDocumentStillVerified() async throws {
-        let now = Date(timeIntervalSince1970: 1_800_000_000)
-        let platform = RuntimeSystemSchedulePlatform()
-        var verified = true
-        var asked = 0
-        let app = try await makeApp(
-            directTransport: nil, systemSchedulePlatform: platform, systemScheduleNow: { now },
-            deviceChannelEnabled: true, legacyEvidence: { asked += 1; return true },
-            documentVerified: { verified }
-        )
-        let runtime = try await select("instance-1", in: app)
-        let page = try await showRuntimePage(app, runtime)
-        defer { page.close() }
-        let first = Task { @MainActor in
-            try await page.systemScheduleRequest(scheduleParams(requestID: "request-1", operationID: "operation-1", now: now))
-        }
-        try await eventually { app.systemScheduleConfirmation != nil }
-        app.denySystemSchedule(id: try XCTUnwrap(app.systemScheduleConfirmation).id)
-        _ = try? await first.value
-        XCTAssertEqual(asked, 1)
-        verified = false
-        do {
-            _ = try await page.systemScheduleRequest(scheduleParams(requestID: "request-2", operationID: "operation-2", now: now))
-            XCTFail("the cached evidence's document is no longer verified")
-        } catch {}
-        XCTAssertNil(app.systemScheduleConfirmation)
-        XCTAssertEqual(asked, 1)
-    }
-
-    /// A read that ends after its document stopped being current acts on
-    /// nothing, whatever it found.
-    @MainActor
-    func testALegacyReadThatOutlivesItsDocumentActsOnNothing() async throws {
-        let now = Date(timeIntervalSince1970: 1_800_000_000)
-        let platform = RuntimeSystemSchedulePlatform()
-        var defaults: UserDefaults?
-        let app = try await makeApp(
-            directTransport: nil, systemSchedulePlatform: platform, systemScheduleNow: { now },
-            deviceChannelEnabled: true,
-            legacyEvidence: {
-                // Meanwhile the page spoke v1 (a challenge pinned the binding).
-                defaults.map { DeviceChannelV1Marks(defaults: $0).insert(accountID: "account-1", instanceID: "instance-1") }
-                return true
-            }
-        )
-        defaults = appDefaults
-        let runtime = try await select("instance-1", in: app)
-        let page = try await showRuntimePage(app, runtime)
-        defer { page.close() }
-        do {
-            _ = try await page.systemScheduleRequest(scheduleParams(requestID: "request-1", operationID: "operation-1", now: now))
-            XCTFail("the context changed while the evidence was read")
-        } catch {}
-        XCTAssertEqual(platform.scheduleCalls, 0)
     }
 
     @MainActor
@@ -8317,8 +8229,6 @@ final class DirectPathAppTests: XCTestCase {
         notifications: NotificationsOn? = nil,
         deviceChannel: (store: DeviceLinkStoring, client: DeviceChannelRequesting, results: DeviceResultStoring)? = nil,
         deviceChannelEnabled: Bool = false,
-        legacyEvidence: (@MainActor () async -> Bool?)? = nil,
-        documentVerified: (@MainActor () -> Bool)? = nil,
         // Before `beforeTheAppExists`: an unlabeled trailing closure at a
         // call site keeps meaning that last parameter.
         whenTheAppExists: (AppModel) -> Void = { _ in },
@@ -8455,9 +8365,7 @@ final class DirectPathAppTests: XCTestCase {
                     deviceLinkStore: deviceChannel?.store,
                     deviceChannelClient: deviceChannel?.client,
                     deviceResultStore: deviceChannel?.results,
-                    deviceChannelEnabled: deviceChannelEnabled,
-                    legacyEvidence: legacyEvidence,
-                    documentVerified: documentVerified
+                    deviceChannelEnabled: deviceChannelEnabled
                 )
             }
             return AppModel(
@@ -8480,9 +8388,7 @@ final class DirectPathAppTests: XCTestCase {
                 deviceLinkStore: deviceChannel?.store,
                 deviceChannelClient: deviceChannel?.client,
                 deviceResultStore: deviceChannel?.results,
-                deviceChannelEnabled: deviceChannelEnabled,
-                legacyEvidence: legacyEvidence,
-                documentVerified: documentVerified
+                deviceChannelEnabled: deviceChannelEnabled
             )
         }
         // What every App of this fixture is given before it is waited for.

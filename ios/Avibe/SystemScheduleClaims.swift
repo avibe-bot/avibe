@@ -99,3 +99,58 @@ final class SystemScheduleClaimHandler: DeviceRequestHandling {
         await carryOut(claim, reporter)
     }
 }
+
+/// The old page bridge once this App announces the device channel (#4510
+/// D1): a binding marked v1 never acts on it; one never classified acts only
+/// on fresh positive legacy evidence from the exact verified document the
+/// call came from, read once per document and checked again after the read.
+@MainActor
+final class LegacyBridgeGate {
+    private struct Document: Equatable {
+        let accountID: String
+        let instanceID: String
+        let webView: UUID
+        let epoch: Int
+    }
+
+    private let isMarked: @MainActor (_ accountID: String, _ instanceID: String) -> Bool
+    private let isVerified: @MainActor (SystemScheduleContext) -> Bool
+    private let readEvidence: @MainActor (SystemScheduleContext) async -> Bool?
+    private let isCurrent: @MainActor (SystemScheduleContext) -> Bool
+    private var known: (document: Document, legacy: Bool)?
+
+    /// `isVerified`: the document is still the verified live document of its
+    /// instance in its navigation generation. `readEvidence`: that
+    /// document's own version answer (true legacy, false v1, nil none).
+    /// `isCurrent`: account, binding and document unchanged.
+    init(
+        isMarked: @escaping @MainActor (String, String) -> Bool,
+        isVerified: @escaping @MainActor (SystemScheduleContext) -> Bool,
+        readEvidence: @escaping @MainActor (SystemScheduleContext) async -> Bool?,
+        isCurrent: @escaping @MainActor (SystemScheduleContext) -> Bool
+    ) {
+        self.isMarked = isMarked
+        self.isVerified = isVerified
+        self.readEvidence = readEvidence
+        self.isCurrent = isCurrent
+    }
+
+    func mayAct(_ context: SystemScheduleContext) async -> Bool {
+        guard context.link == nil, let webView = context.webViewIdentity,
+              !isMarked(context.accountID, context.instanceID),
+              isVerified(context)
+        else {
+            return false
+        }
+        let document = Document(
+            accountID: context.accountID, instanceID: context.instanceID, webView: webView,
+            epoch: context.navigationEpoch
+        )
+        if let known, known.document == document { return known.legacy }
+        let evidence = await readEvidence(context)
+        // The same verified document, account and binding as before the read.
+        guard let legacy = evidence, isCurrent(context), isVerified(context) else { return false }
+        known = (document, legacy)
+        return legacy
+    }
+}
