@@ -22183,6 +22183,12 @@ def main():
 
         sys.exit(dispatch_health_cli(argv))
     cache_running_vibe_path()
+    from vibe.cli_device import removed_command_error
+
+    removed = removed_command_error(argv)
+    if removed is not None:
+        print(json.dumps(removed), file=sys.stderr)
+        sys.exit(2)
     if not (argv and argv[0] in (*_INTERNAL_ACTIVATION_COMMANDS, "mcp", "mcp-add", "mcp-discover")):
         parser = build_parser()
         args = parser.parse_args()

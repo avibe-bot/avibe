@@ -44,10 +44,9 @@ controller delivers on it. A sweep that runs once a minute while a device is
 paired (or a continuation is owed) handles what no commit announces: expiry, a
 crashed waiter, a lost hint, cleanup and eligibility. Controller startup
 delivers anything still owed. An instance with no paired device and nothing
-owed has no Health job. The built-in `use-mobile-health` Skill declares
-`requires: mobile-device`, so it appears in Agent Skill catalogs only while a
-device is paired; it stays loadable by name, and `vibe --help` still lists
-`mobile`. A pairing change applies the next time a prompt is built.
+owed has no Health job. Health is part of the `use-devices` Skill and
+`vibe device health` (#4510), which are always listed, so an Agent on an
+unpaired instance can still offer to connect a phone.
 
 ## Verification
 

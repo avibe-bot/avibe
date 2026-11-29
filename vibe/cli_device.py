@@ -474,6 +474,7 @@ def add_device_parser(subparsers) -> None:
 
 # --- removed commands -------------------------------------------------------------
 
+#: Removed in the release that added ``vibe device``; drop after one release.
 _REMOVED = {
     "schedule": (
         "`vibe schedule` was removed. Use `vibe device alarm create --title 'Wake up' --at 2026-12-01T07:00` "
@@ -486,7 +487,8 @@ _REMOVED = {
 }
 
 
-def removed_command_message(argv: list[str]) -> str | None:
-    """The one line a removed top-level command prints, or None."""
+def removed_command_error(argv: list[str]) -> dict | None:
+    """The one-line error a removed top-level command prints, or None."""
 
-    return _REMOVED.get(argv[0]) if argv else None
+    message = _REMOVED.get(argv[0]) if argv else None
+    return None if message is None else {"ok": False, "code": "command_removed", "next": message}
