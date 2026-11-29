@@ -5698,9 +5698,10 @@
       "ownerSessionUnavailable": "管理这个 Task 的 Session 已不可用。请从可用的 Agent Session 创建替代 Task。"
     },
     "onFailure": {
-      "none": "仅通知（无 Agent）",
-      "agent": "升级给 Agent 处理",
-      "auto": "同一错误连续两次，只报告一次"
+      "none": "仅记录",
+      "agent": "每次失败都报告",
+      "auto": "同一错误连续两次，只报告一次",
+      "autoOneShot": "立即报告"
     },
     "sessionPolicy": {
       "createPerRun": "每次运行新建会话",

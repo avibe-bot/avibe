@@ -1907,12 +1907,10 @@ scenarios:
     # ``3578f2b6``. ``test_a_captured_origin_lights_up_the_scope_and_owner_dm_rungs`` has NO
     # red of its own and says so -- overlaid at ``3578f2b6`` the ladder already resolved
     # those rungs from hand-written metadata, which is the evidence for "the reading logic
-    # was never dead". ``test_the_workspace_card_carries_the_creation_origin`` is red at
-    # ``d2c3bf31`` rather than at ``3578f2b6``, a deliberately SPLIT baseline: it imports
-    # round-12+ symbols, and an ``ImportError`` is not evidence of a defect. The new
-    # ``tests/test_origin_links.py`` states the same discipline for itself -- "There is
-    # deliberately no red baseline for this file. It characterises a new pure module, so at
-    # any earlier commit it would only raise ``ImportError``."
+    # was never dead". ``test_workspace_task_notice_does_not_broadcast_its_creation_origin``
+    # now pins the owner-routing policy: only the short Task summary reaches the workspace,
+    # not the captured IM conversation or its permalink. The origin remains available to
+    # the Agent handling the failure.
     # PR6 review round 14 (#1072), #1060's FIELD CASE, CONSUMED. A dead delivery target had
     # no name of its own: a ``once`` watch pinned with ``--session-id`` to a session that
     # later ceased to exist failed its follow-up delivery, retired, and "the only cause

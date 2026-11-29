@@ -1304,8 +1304,10 @@ def _task_add_examples_text() -> str:
         """\
         A message task stores --message and sends it to the target Session on each run.
         A command task (--shell, or a command after '--') runs with no Agent turn.
-        Recurring commands report the second matching failure once, to --session-id or the
-          creating Session, otherwise by notice. One-shot failures notify immediately.
+        By default, a recurring command reports the second matching failure once; a one-shot
+          reports its first failure. Reports go to --session-id or the creating Session.
+          Only if that Session is absent or cannot accept the report does the user get a notice.
+          Use --on-failure none to record failures without sending anything.
         Write cron weekdays as names (mon ... sun): numbers are rejected, because Avibe reads
           0 as Monday and crontab(5) reads it as Sunday.
 
@@ -4562,6 +4564,16 @@ def _reject_session_flags_for_command_task(args, *, help_command: str) -> None:
     )
 
 
+def _reject_command_session_creation(args, *, help_command: str) -> None:
+    if getattr(args, "create_session", False) or getattr(args, "create_session_per_run", False):
+        raise TaskCliError(
+            "command failure reports use an existing Session",
+            code="command_requires_existing_owner",
+            hint="Use --session-id, or omit it to use the creating Session when present.",
+            help_command=help_command,
+        )
+
+
 def _validate_task_timeout(timeout: Optional[float], *, help_command: str) -> None:
     # ``isfinite`` and not just ``>= 0``: ``float("inf") >= 0`` is True, so ``--timeout
     # inf`` used to be stored and then waited on forever, while every reader of the
@@ -4650,12 +4662,15 @@ def _task_add(args, invocation: _ServiceInvocation) -> dict:
         )
         requested_on_failure = getattr(args, "on_failure", None)
         schedule_type = "cron" if args.cron else "at"
-        automatic = has_command and requested_on_failure is None and schedule_type == "cron"
+        automatic = has_command and requested_on_failure is None
         effective_on_failure = "auto" if automatic else requested_on_failure or "none"
-        # A terminal-created recurring command need not invent an Agent or Session.
-        # Its second matching failure takes the ordinary failure-notice route.
+        # Without an owner the report takes the notice path; creating a Session
+        # just to receive the report would hide it from the actual owner.
+        reports_failure = has_command and effective_on_failure != "none"
+        if reports_failure:
+            _reject_command_session_creation(args, help_command="vibe task add --help")
         has_owner = bool(_explicit_flag_names(args, _TASK_SESSION_FLAG_ARGS))
-        if automatic and not has_owner:
+        if reports_failure and not has_owner:
             implicit_id = _default_session_id_from_caller(caller_context)
             if implicit_id:
                 from core.scheduled_tasks import UnresolvableSessionTarget, resolve_session_id_target
@@ -4670,7 +4685,7 @@ def _task_add(args, invocation: _ServiceInvocation) -> dict:
                         raise
                 else:
                     has_owner = True
-        is_pure_command = has_command and (effective_on_failure == "none" or (automatic and not has_owner))
+        is_pure_command = has_command and (not reports_failure or not has_owner)
         _validate_task_action_matrix(
             args,
             has_command=has_command,
@@ -5266,8 +5281,10 @@ def _task_update(args, invocation: _ServiceInvocation) -> dict:
         # to be legal beside a command (``message_without_consumer``). Rejecting it for
         # every command task forbade the exact shape the add path blesses, so the
         # guidance could only be reworded by deleting and recreating the task.
-        unbound_command = task.has_command and (task.on_failure == "none" or (
-            task.on_failure == "auto" and not (task.session_policy or task.session_id or task.session_key)
+        if task.has_command and task.on_failure != "none":
+            _reject_command_session_creation(args, help_command="vibe task update --help")
+        unbound_command = task.has_command and (task.on_failure == "none" or not (
+            task.session_policy or task.session_id or task.session_key or getattr(args, "session_id", None)
         ))
         if unbound_command and message_flags:
             raise TaskCliError(
@@ -21289,7 +21306,7 @@ def build_parser():
         "--on-failure",
         choices=["none", "agent"],
         default=None,
-        help="Override the default: notice on every failure (none), or an Agent turn on every failure (agent)",
+        help="Override the default: only record the failure (none), or report every failure (agent)",
     )
     task_add_parser.add_argument(
         "--timeout",

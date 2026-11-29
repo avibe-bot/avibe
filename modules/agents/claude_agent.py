@@ -8,7 +8,7 @@ from typing import Any, Callable, Literal, Optional
 
 from core.agent_auth_service import classify_auth_error
 from core.agent_tool_policy import runs_in_background as tool_runs_in_background
-from core.backend_failure import backend_failure_notification_output, emit_backend_failure
+from core.backend_failure import backend_failure_notification_output, emit_backend_failure, harness_failure_origin_run_id
 from core.handlers.session_handler import (
     ClaudeBackendDisabledError,
     ClaudeInputNotSentError,
@@ -824,7 +824,7 @@ class ClaudeAgent(BaseAgent):
                     # Only an explicit ``True`` suppresses: the session handler is
                     # duck-typed here, and a handler that returns anything else must
                     # keep the failure visible.
-                    if contained is not True:
+                    if contained is not True and not harness_failure_origin_run_id(context, request):
                         try:
                             from core.message_mirror import persist_agent_message_async
 
@@ -886,6 +886,8 @@ class ClaudeAgent(BaseAgent):
         OAuth. The diagnostic keeps stderr for the user; only this check
         leaves it out.
         """
+        if harness_failure_origin_run_id(context):
+            return False
         if claude_process_exit_signal(get_claude_client_returncode(client)) is not None:
             return False
         evidence = claude_diagnostic_without_stderr(str(terminal_error or ""))
@@ -3394,7 +3396,7 @@ class ClaudeAgent(BaseAgent):
                     # A teardown the service performed itself is already
                     # explained in the log; do not leave a durable failure row
                     # for the web Chat to render.
-                    if not contained:
+                    if not contained and not harness_failure_origin_run_id(context, pending_request):
                         try:
                             from core.message_mirror import persist_agent_message_async
 
@@ -3674,7 +3676,7 @@ class ClaudeAgent(BaseAgent):
                 )
                 # A teardown the service performed itself is contained: no IM
                 # message and no durable failure row on any surface.
-                if contained is not True:
+                if contained is not True and not harness_failure_origin_run_id(context, pending_request):
                     try:
                         from core.message_mirror import persist_agent_message_async
 
@@ -3956,6 +3958,8 @@ class ClaudeAgent(BaseAgent):
         runtime_token = src_payload.get(AGENT_RUNTIME_TURN_TOKEN)
         attribution_keys = (
             "task_trigger_kind",
+            "task_definition_id",
+            "source_kind",
             "task_execution_id",
             "accepted_agent_run_ids",
             "close_after",
@@ -6467,6 +6471,10 @@ class ClaudeAgent(BaseAgent):
         pending = self._pending_requests.get(composite_key) or []
         pending_request = pending[0] if pending else None
         self._adopt_pending_turn_token(context, pending_request)
+
+        if harness_failure_origin_run_id(context, pending_request):
+            await emit_backend_failure(self.controller, context, "claude", text, request=pending_request)
+            return True  # The caller retires this terminal system frame's FIFO owner.
 
         handled = await self.controller.agent_auth_service.maybe_emit_auth_recovery_message(
             context,

@@ -30,6 +30,7 @@ from core.delivery_target import routed_delivery_context
 from core.citations import CitationBundle, materialize_citations
 from core.mention_resolution import render_im_mentions
 from core import failure_notices
+from core.backend_failure import harness_failure_origin_run_id
 from core.message_context import TERMINAL_COMMIT_KEY, resolve_turn_sink_key
 from core.message_mirror import (
     agent_message_exists,
@@ -1698,6 +1699,8 @@ class ConsolidatedMessageDispatcher:
             "failure_id": f"turn:{turn_id}",
             "delivered": False,
         }
+        if origin := harness_failure_origin_run_id(context):
+            metadata["turn_failure_notification"]["harness_failure_origin_run_id"] = origin
         return replace(output_semantics, metadata=metadata)
 
     @staticmethod
@@ -2839,7 +2842,9 @@ class ConsolidatedMessageDispatcher:
         spec = context.platform_specific or {}
         if context.platform == "avibe":
             return None
-        if spec.get("suppress_delivery"):
+        if spec.get("suppress_delivery") or spec.get("source_kind") == "harness_failure_report":
+            # The owner Agent decides whether the user needs to hear about a failure.
+            # Neither the diagnostic nor the stored instruction is an IM prompt.
             return None
         trigger_kind = str(spec.get("task_trigger_kind") or "").strip()
         if trigger_kind not in HARNESS_PROMPT_ECHO_TRIGGER_KINDS:
@@ -3091,6 +3096,14 @@ class ConsolidatedMessageDispatcher:
             and not output_semantics.detached
             and current_runtime_turn
         )
+
+        # A native backend can finish with a visible error result (e.g. Vibey's
+        # refused final row) rather than a separate backend_failure notice. It
+        # has the same owner: preserve the diagnosis and settle, but do not send
+        # or acknowledge it on the Task/Watch's normal output destination.
+        if mutates_turn_lifecycle and is_error and level != "silent" and harness_failure_origin_run_id(context):
+            terminal_error = terminal_error or text
+            level, text, result_footer = "silent", "", None
 
         # Terminal status-bubble reason word for the done/orphan footer:
         # a clean turn is "done" (✅); a failure is "stopped" (⏹) when it was an

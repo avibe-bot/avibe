@@ -3205,7 +3205,15 @@ def workspace_notice_source(conn: Connection, metadata: dict[str, Any]) -> tuple
     Session. Returns ``(session_id, turn_id)``; ``turn_id`` is set only when the
     failure is a Turn of that Session, which is what a retry continues.
     """
-    from storage.models import agent_runs
+    from storage.models import agent_runs, agent_sessions
+
+    if "workspace_creator_session_id" in metadata:
+        # Definition failures link to the Session that created the work, not a
+        # fresh per-run Session or a failed triage Turn. Never offer Retry here.
+        creator = str(metadata["workspace_creator_session_id"] or "").strip()
+        if not creator:
+            return None, None
+        return conn.execute(select(agent_sessions.c.id).where(agent_sessions.c.id == creator)).scalar_one_or_none(), None
 
     failure_id = str(metadata.get("failure_id") or "")
     if failure_id.startswith("turn:"):

@@ -5698,9 +5698,10 @@
       "ownerSessionUnavailable": "The Session that managed this Task is no longer available. Create a replacement Task from an available Agent Session."
     },
     "onFailure": {
-      "none": "Notice only (no Agent)",
-      "agent": "Escalate to an Agent",
-      "auto": "Report the second matching failure once"
+      "none": "Record only",
+      "agent": "Report every failure",
+      "auto": "Report the second matching failure once",
+      "autoOneShot": "Report immediately"
     },
     "sessionPolicy": {
       "createPerRun": "New session each run",

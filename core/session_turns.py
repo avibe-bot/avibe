@@ -426,6 +426,9 @@ def _scheduled_merge_key(row: dict[str, Any]) -> Optional[tuple[str, ...]]:
         str(delivery_alias.get("mode") or ""),
         str(delivery_alias.get("clear_source") or ""),
         str(bool(spec.get("suppress_delivery"))),
+        # Echo and failure routing use the leading Delivery's provenance. Keep
+        # an owner's private triage input out of ordinary prompt batches.
+        str(spec.get("source_kind") == "harness_failure_report"),
         # A batch has one reply-policy hint. Never let an informational input
         # suppress an ordinary request (or inherit its instruction to report).
         str(spec.get("no_reply") is True),
@@ -2162,6 +2165,7 @@ class SessionTurnManager:
         ]
         if denied_remote:
             for delivery, reason in denied_remote:
+                cls._fail_denied_harness_reports(conn, delivery, reason)
                 if not cls._retire_delivery_not_written(
                     conn,
                     session_id,
@@ -2212,6 +2216,35 @@ class SessionTurnManager:
             dispatch_text=dispatch_text,
             attempt_id=attempt_id,
         )
+
+    @staticmethod
+    def _fail_denied_harness_reports(conn: Connection, delivery: dict[str, Any], reason: str) -> None:
+        """An access refusal is a failed failure-report handoff, not a user cancel.
+
+        Before retiring this exact Delivery, settle its report Runs in the same
+        transaction. This preserves the owed notice without dispatching anything;
+        the usual settlement predicate still honors a deliberate cancellation.
+        """
+        from core.scheduled_tasks import is_watch_failure_report
+        from storage.background import settle_agent_runs_for_turn_in_connection
+
+        rows = conn.execute(
+            select(agent_runs.c.id, agent_runs.c.run_type, agent_runs.c.source_kind, agent_runs.c.metadata_json)
+            .where(agent_runs.c.session_id == delivery["session_id"], agent_runs.c.delivery_id == delivery["id"])
+        ).mappings()
+        report_ids = []
+        for row in rows:
+            if row["source_kind"] == "harness_failure_report" or row["run_type"] == "task_escalation":
+                report_ids.append(row["id"])
+            elif row["run_type"] == "watch":
+                try:
+                    metadata = json.loads(row["metadata_json"] or "{}")
+                except (ValueError, TypeError):
+                    continue
+                if is_watch_failure_report("watch", metadata):
+                    report_ids.append(row["id"])
+        if report_ids:
+            settle_agent_runs_for_turn_in_connection(conn, report_ids, ok=False, error=reason)
 
     @staticmethod
     def _remote_delivery_execution_denial(
@@ -5504,6 +5537,9 @@ class SessionTurnManager:
                                 # exhausted retry budget to newer inputs.
                                 receipt["requires_explicit_retry"] = True
                             retire_unwritten = str(initial["id"]) in forced_retire_ids
+                            if retire_unwritten and settled_by == "remote_authorization_denied":
+                                reason = receipt["denials"].get(str(initial["id"]), settled_by)
+                                self._fail_denied_harness_reports(conn, initial, reason)
                             owned_run_terminal = False
                             run_ids = (
                                 []

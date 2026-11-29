@@ -131,6 +131,11 @@ from storage.background import (
     WATCH_HOOK_OUTCOME_EVENT,
     WATCH_HOOK_OUTCOME_METADATA_KEY,
     WATCH_HOOK_OUTCOME_WAITER_FAILURE,
+    definition_owner_session_id,
+    failure_owner_session_id,
+    snapshot_task_failure_owner,
+    is_watch_failure_report,
+    command_run_failure_policy,
     compute_next_run_at,
     notice_write_expectation,
     owed_notice_eligible,
@@ -1229,6 +1234,26 @@ class TaskExecutionRequest:
         payload.pop("observed_activation_identity", None)
         return payload
 
+    @property
+    def is_failure_report(self) -> bool:
+        return self.request_type == "task_escalation" or is_watch_failure_report(self.request_type, self.metadata)
+
+    def for_failure_owner(self) -> TaskExecutionRequest:
+        """A failure report never inherits the success hook's new Session or IM route.
+
+        Apply both at creation and when loading an outbox written before this rule,
+        so scheduling (including its per-Session lock) sees the same route as dispatch.
+        """
+        if self.delivery_id or not self.is_failure_report:
+            return self
+        return replace(
+            self, session_policy="existing", session_key="",
+            session_id=failure_owner_session_id(self.session_id, self.session_policy, self.metadata),
+            deliver_key=None, post_to=None,
+            metadata={key: value for key, value in self.metadata.items()
+                      if key not in (AGENT_RUN_CLOSE_AFTER_METADATA_KEY, "session_fork")},
+        )
+
     @classmethod
     def from_dict(cls, payload: Dict[str, Any]) -> "TaskExecutionRequest":
         return cls(
@@ -1256,7 +1281,7 @@ class TaskExecutionRequest:
             callback_status=payload.get("callback_status"),
             delivery_id=payload.get("delivery_id"),
             metadata=payload.get("metadata") if isinstance(payload.get("metadata"), dict) else {},
-        )
+        ).for_failure_owner()
 
 
 def _agent_run_message_for_request(request: TaskExecutionRequest) -> str:
@@ -2551,6 +2576,8 @@ class TaskExecutionStore:
         self,
         request_id: str,
         snapshot: Optional[dict[str, Any]],
+        *,
+        on_failure: Optional[str] = None,
     ) -> bool:
         """Re-stamp what this in-flight fire is about to run.
 
@@ -2558,7 +2585,8 @@ class TaskExecutionStore:
         """
 
         return self._merge_inflight_metadata(
-            request_id, COMMAND_SNAPSHOT_METADATA_KEY, snapshot
+            request_id, COMMAND_SNAPSHOT_METADATA_KEY, snapshot,
+            also_set={"on_failure": on_failure} if on_failure is not None else None,
         )
 
     def _merge_inflight_metadata(
@@ -2566,15 +2594,17 @@ class TaskExecutionStore:
         request_id: str,
         key: str,
         value: Optional[dict[str, Any]],
+        *,
+        also_set: Optional[dict[str, Any]] = None,
     ) -> bool:
-        """Set (or drop) one metadata key on an in-flight fire.
+        """Set (or drop) a metadata key and its associated facts on an in-flight fire.
 
         The file backend keeps the same keys in the processing payload's ``metadata``
         so a store swapped in by a test observes the same contract as SQLite.
         """
 
         if self._sqlite is not None:
-            return self._sqlite.merge_running_run_metadata(request_id, key, value)
+            return self._sqlite.merge_running_run_metadata(request_id, key, value, also_set=also_set)
         processing_path = self._request_path(request_id, state="processing")
         try:
             payload = json.loads(processing_path.read_text(encoding="utf-8"))
@@ -2590,6 +2620,7 @@ class TaskExecutionStore:
             metadata.pop(key, None)
         else:
             metadata[key] = dict(value)
+        metadata.update(also_set or {})
         payload["metadata"] = metadata
         payload["updated_at"] = _utc_now_iso()
         write_atomic(processing_path, json.dumps(payload, indent=2))
@@ -2808,9 +2839,7 @@ class TaskExecutionStore:
     ) -> Optional[TaskExecutionRequest]:
         run_metadata = dict(metadata or {})
         if drop_definition_resource_context:
-            from storage.resource_access_service import RESOURCE_USER_CONTEXT_METADATA_KEY
-
-            run_metadata.pop(RESOURCE_USER_CONTEXT_METADATA_KEY, None)
+            snapshot_task_failure_owner(run_metadata, session_id, session_policy)
         request = TaskExecutionRequest(
             id=uuid4().hex[:12],
             request_type=run_type,
@@ -2953,7 +2982,7 @@ class TaskExecutionStore:
             agent_id=agent_id,
             session_policy=session_policy,
             metadata=dict(metadata or {}),
-        )
+        ).for_failure_owner()
 
     def enqueue_agent_run(
         self,
@@ -4532,7 +4561,7 @@ class ScheduledTaskService:
 
         try:
             self.request_store.record_command_snapshot(
-                execution_id, command_snapshot(task)
+                execution_id, command_snapshot(task), on_failure=task.on_failure
             )
         except Exception:
             logger.debug(
@@ -6705,6 +6734,14 @@ class ScheduledTaskService:
         # completed delivery. The expectation makes the loser a no-op instead.
         expect = notice_write_expectation(notice)
 
+        run_type = run.get("run_type") or run.get("request_type")
+        policy = command_run_failure_policy(run_type, run.get("metadata"))
+        if policy == "none":
+            # Also honor the snapshotted policy on notices owed by an older service.
+            await self._run_runtime_sync(store.update_owed_failure_notice, run_id, expect=expect,
+                                         state=NOTICE_SKIPPED, skip_reason="on_failure_none")
+            return
+
         streak_facts: Optional[dict[str, Any]] = None
         earlier_unsettled = None
         # ``bypasses_suppression``, not ``is_interruption``: a binding-change notice is
@@ -6713,7 +6750,11 @@ class ScheduledTaskService:
         # ``failure_streak_decision`` would sweep in the definition's surrounding
         # failures and defer the notice behind a canonical row it has nothing to do
         # with.
-        if definition_id and not failure_notices.bypasses_suppression(notice):
+        # The command stamp already chose whether to report this fire. A generic
+        # failure streak would suppress distinct repeat incidents and explicit
+        # per-fire reports, including a failed escalation's own fallback.
+        streak_definition_id = None if policy in {"agent", "auto"} or run_type == "task_escalation" else definition_id
+        if streak_definition_id and not failure_notices.bypasses_suppression(notice):
             earlier_unsettled = await self._run_runtime_sync(
                 store.earliest_unsettled_run_before,
                 definition_id,
@@ -6758,7 +6799,7 @@ class ScheduledTaskService:
             )
         decision = failure_notices.decide(
             run_id=run_id,
-            definition_id=definition_id,
+            definition_id=streak_definition_id,
             notice=notice,
             streak_facts=streak_facts,
             earlier_unsettled=earlier_unsettled,
@@ -7029,12 +7070,91 @@ class ScheduledTaskService:
         answers.
         """
 
+        # Definition failures are work for their owner, not outbound results. In
+        # particular a deliver_key is not authority to send failure diagnostics to IM.
+        kind = str(run.get("run_type") or run.get("request_type") or "")
+        is_report = run.get("source_kind") == "harness_failure_report"
+        definition_failure = kind in {"scheduled", "task_run", "task_escalation", "watch", "watch_runtime"} or is_report
+        if definition_failure and not failure_notices.is_binding_change(notice):
+            return await self._emit_definition_failure(run, notice, evidence)
         body = self._failure_notice_body(run, notice)
+        return await self._emit_notice_to_targets(run, notice, evidence, body, self._failure_notice_targets(run))
+
+    async def _emit_definition_failure(self, run, notice, evidence: DeliveryEvidence) -> bool:
+        metadata = run.get("metadata") or {}
+        kind = str(run.get("run_type") or run.get("request_type") or "")
+        is_report = run.get("source_kind") == "harness_failure_report"
+        if is_report:
+            # This Session refused or failed the handoff. Report the original work,
+            # never recursively start another Turn to handle a failed report.
+            original = await self._store_step(self.request_store.get_run, run.get("parent_run_id"))
+            if original:
+                run = original
+                metadata = run.get("metadata") or {}
+                kind = str(run.get("run_type") or run.get("request_type") or "")
+        definition_id = run.get("task_id") or run.get("definition_id")
+        name, _ = await self._store_step(self._definition_display_fields, definition_id)
+        snapshot = "failure_owner_session_id" in metadata and kind in {"scheduled", "task_run"}
+        owner = (metadata["failure_owner_session_id"] if snapshot else
+                 failure_owner_session_id(run.get("session_id"), run.get("session_policy"), metadata))
+        from storage.resource_access_service import HARNESS_ACCESS_FORBIDDEN_CODE, RESOURCE_USER_CONTEXT_METADATA_KEY
+
+        auth = metadata.get(RESOURCE_USER_CONTEXT_METADATA_KEY)
+        if not snapshot and kind in {"scheduled", "task_run"} and owner and auth is None:
+            # Scheduled fires authorize against the definition rather than copying
+            # remote credentials onto every Run. Never infer local authority when
+            # that definition has since disappeared.
+            task = await self._store_step(self.store.get_task, definition_id)
+            if task is None:
+                owner = None
+            else:
+                auth = (task.metadata or {}).get(RESOURCE_USER_CONTEXT_METADATA_KEY)
+        if HARNESS_ACCESS_FORBIDDEN_CODE in (run.get("error"), metadata.get("failure_code")):
+            owner = None
+        if owner and not is_report and kind != "task_escalation" and not is_watch_failure_report(kind, metadata):
+            report_id = hashlib.sha256(f"harness-failure:{run['id']}".encode()).hexdigest()[:32]
+            # Recover a committed enqueue even if its Session was archived before
+            # the notice claim was acknowledged. Do not route both ways.
+            accepted = await self._store_step(self.request_store.get_run, report_id)
+            if not accepted:
+                try:
+                    target = await self._store_step(resolve_session_id_target, owner)
+                except UnresolvableSessionTarget:
+                    target = None
+                if target:
+                    accepted = await self._store_step(
+                        self.request_store.enqueue_agent_run,
+                        session_id=owner, session_key=target.session_key.to_key(), session_policy="existing",
+                        agent_name=target.agent_name, agent_id=target.agent_id,
+                        source_kind="harness_failure_report", parent_run_id=str(run["id"]), run_id=report_id,
+                        metadata={RESOURCE_USER_CONTEXT_METADATA_KEY: auth} if auth is not None else {},
+                        delivery_intent=AGENT_RUN_DELIVERY_QUEUE,
+                        message=(f"Handle this {'Watch' if kind.startswith('watch') else 'Task'} failure. "
+                                 "Involve the user only if you need their decision or permission.\n\n"
+                                 + await self._store_step(self._failure_notice_body, run, notice)),
+                    )
+            if accepted:
+                evidence.accepted_run_id = report_id
+                self._wake_runtime_work(RuntimeWorkLane.REQUESTS)
+                return True
+        body = self._t(
+            "harness.notice.watchFailedFallback" if kind.startswith("watch") else "harness.notice.taskFailedFallback",
+            name=" ".join(str(name or definition_id or run["id"]).split()),
+        )
+        target = ParsedSessionKey(platform="avibe", scope_type="project", scope_id=WORKSPACE_NOTICE_SESSION_ID)
+        return await self._emit_notice_to_targets(
+            run, notice, evidence, body, [(target, WORKSPACE_NOTICE_SESSION_ID)],
+            workspace_creator_session_id=definition_owner_session_id(metadata) or "",
+        )
+
+    async def _emit_notice_to_targets(
+        self, run, notice, evidence, body, targets, *, workspace_creator_session_id: Optional[str] = None,
+    ) -> bool:
         failure_id = str(notice.get("failure_id") or f"failure:{run['id']}")
         last_rung: Optional[DeliveryEvidence] = None
         first_raise: Optional[DeliveryEvidence] = None
         try:
-            for target, session_id in self._failure_notice_targets(run):
+            for target, session_id in targets:
                 if session_id == WORKSPACE_NOTICE_SESSION_ID:
                     # THE LAZY HALF of the reserved rung: resolve-or-create-or-heal now
                     # that the walk has reached it. ``resolve_workspace_notice_session``
@@ -7098,7 +7218,8 @@ class ScheduledTaskService:
                             if session_id and session_id == run.get("session_id")
                             else None
                         ),
-                        local_error_detail=notice.get("local_error_detail"),
+                        local_error_detail=notice.get("local_error_detail") if workspace_creator_session_id is None else None,
+                        **({"workspace_creator_session_id": workspace_creator_session_id} if workspace_creator_session_id is not None else {}),
                         delivery=rung,
                     )
                 except Exception as exc:
@@ -8495,6 +8616,10 @@ class ScheduledTaskService:
                 deliver_key = task.deliver_key or deliver_key
                 metadata = task.metadata or metadata
 
+        if not session_id and request.is_failure_report:
+            # No Turn to admit: even a disconnected success transport must not hold
+            # up settlement of the Run and its plain workspace notice.
+            return None
         if session_id:
             return resolve_session_id_target(session_id).session_key.platform
         if session_key:
@@ -8689,7 +8814,7 @@ class ScheduledTaskService:
         observed = request.observed_activation_identity
         if observed is not None:
             return _ClaimedRequestBackendResolution(True, observed.backend)
-        backend = str(request.agent_backend or "").strip()
+        backend = "" if request.is_failure_report else str(request.agent_backend or "").strip()
         if backend:
             return _ClaimedRequestBackendResolution(True, backend)
         session_id = str(request.session_id or "").strip()
@@ -8701,6 +8826,10 @@ class ScheduledTaskService:
             if backend:
                 return _ClaimedRequestBackendResolution(True, backend)
 
+        # A vanished owner (or no owner at all) owes a notice even when the
+        # unrelated success Agent recorded on the definition is offline.
+        if request.is_failure_report:
+            return _ClaimedRequestBackendResolution(True)
         agent_id = str(request.agent_id or "").strip()
         agent_name = str(request.agent_name or "").strip()
         if agent_id or agent_name:
@@ -9059,6 +9188,14 @@ class ScheduledTaskService:
                     )
                     session_key = ""
                 elif not (request.session_id or request.session_key):
+                    if request.is_failure_report:
+                        # No turn is possible. Settle the durable outbox row rather
+                        # than create an Agent Session just to announce a failure.
+                        error = request.metadata.get("watch_failure_detail") or self._t(
+                            "harness.notice.watchFailedFallback" if request.request_type == "watch"
+                            else "harness.notice.taskFailedFallback", name=task_id or request.id,
+                        )
+                        return
                     raise ValueError("hook request requires session_id or session_key")
                 dispatch_result = await self._execute_request(
                     session_key=session_key,
@@ -9080,14 +9217,19 @@ class ScheduledTaskService:
                         if request.request_type in {"hook_send", "task_escalation"}
                         else request.request_type
                     ),
-                    agent_name=request.agent_name,
-                    # A composed hook / watch / webhook / escalation prompt is the one
-                    # case where the request itself knows which part a person wrote, so
-                    # its metadata must reach ``_build_context``.
-                    metadata=request.metadata if isinstance(request.metadata, dict) else None,
+                    # The owner Session supplies its own Agent and access check;
+                    # the success hook may name a different one.
+                    agent_name=None if request.is_failure_report else request.agent_name,
+                    # Preserve the Run's stored provenance; classify this dispatch
+                    # like a generic owner report before the hook trigger loses the
+                    # distinction between a command escalation and an ordinary hook.
+                    metadata=(
+                        {**request.metadata, "source_kind": "harness_failure_report"}
+                        if request.is_failure_report else request.metadata
+                    ),
                     user_context=user_context,
                     _capture_dispatch_result=True,
-                    **({"agent_id": request.agent_id} if request.agent_id else {}),
+                    **({"agent_id": request.agent_id} if request.agent_id and not request.is_failure_report else {}),
                 )
                 if isinstance(dispatch_result, TaskDispatchResult):
                     error = dispatch_result.error
@@ -9737,11 +9879,11 @@ class ScheduledTaskService:
         # stamp that authorises this turn.
         escalation_request = None
         repeat = task.on_failure == "auto" and task.schedule_type == "cron"
-        has_maintainer = bool(task.session_id or task.session_key or task.session_policy == "create_per_run")
-        if error and (task.on_failure == "agent" or (repeat and has_maintainer)):
+        owner_id = failure_owner_session_id(task.session_id, task.session_policy, task.metadata)
+        if error and task.on_failure in {"auto", "agent"} and owner_id:
             escalation_request = self.request_store.build_hook_send(
-                session_key=task.session_key or "",
-                session_id=task.session_id,
+                session_key="",
+                session_id=owner_id,
                 prompt=self._escalation_prompt(
                     task,
                     run_id=execution_id,
@@ -9750,10 +9892,9 @@ class ScheduledTaskService:
                     stdout=stdout_value,
                     stderr=stderr_value,
                 ),
-                post_to=task.post_to,
-                deliver_key=task.deliver_key,
+                # Report inside the owner, never to a separate delivery override.
                 agent_name=task.agent_name,
-                session_policy=task.session_policy,
+                session_policy="existing",
                 run_type="task_escalation",
                 definition_id=task.id,
                 source_kind="scheduler",
@@ -9881,7 +10022,7 @@ class ScheduledTaskService:
 
         lines: list[str] = []
         if task.on_failure == "auto":
-            lines.append("Triage this recurring command failure. Contact the user only if a decision or permission is needed.")
+            lines.append("Triage this command failure. Contact the user only if a decision or permission is needed.")
         stored_message = (task.prompt or "").strip()
         if stored_message:
             lines.append(stored_message)

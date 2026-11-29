@@ -94,6 +94,27 @@ class _StubController:
 
 
 class MessageDispatcherScheduledTests(unittest.IsolatedAsyncioTestCase):
+    async def test_definition_terminal_error_result_does_not_send_or_acknowledge_its_diagnosis(self):
+        from storage.background import SQLiteBackgroundTaskStore
+
+        store = SQLiteBackgroundTaskStore()
+        self.addCleanup(store.close)
+        store.enqueue_run({
+            "id": "watch-run", "request_type": "watch", "status": "running", "created_at": "2026-08-01T00:00:01Z",
+        })
+        controller = _StubController()
+        dispatcher = ConsolidatedMessageDispatcher(controller)
+        context = MessageContext(user_id="scheduled", channel_id="C123", platform="slack", platform_specific={
+            "task_trigger_kind": "watch", "task_execution_id": "watch-run", "turn_token": "watch-turn",
+        })
+        await dispatcher.emit_agent_message(context, "result", "model refusal", is_error=True)
+        self.assertEqual(controller.im_client.sent, [])
+        self.assertEqual(store.get_run("watch-run")["status"], "failed")
+        self.assertEqual(store.get_run("watch-run")["error"], "model refusal")
+        notice = store.owed_failure_notice("watch-run")
+        self.assertEqual(notice["state"], "pending")
+        self.assertFalse(notice["turn_notification_delivered"])
+
     async def test_nonterminal_agent_output_records_run_activity(self):
         controller = _StubController()
         dispatcher = ConsolidatedMessageDispatcher(controller)
