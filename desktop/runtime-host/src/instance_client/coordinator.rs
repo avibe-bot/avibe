@@ -248,12 +248,11 @@ impl Coordinator {
                 gate: None,
                 methods: vec![],
             };
-            let forgotten = inner.record.account_id.take();
-            if forgotten.is_some() {
-                // The instance a launch opens again goes with its account.
-                inner.record.last_committed = inner.state.connection.committed.clone();
-            }
-            let forget = forgotten.map(|id| (id, inner.record.clone(), guard));
+            let forget = inner
+                .record
+                .account_id
+                .take()
+                .map(|id| (id, inner.record.clone(), guard));
             (epoch, forget)
         };
         self.view.invalidate(epoch.value);
@@ -1030,12 +1029,9 @@ impl AccountCommit {
         // (2) committed is the old key erased. Every failure before (2) rolls
         // back with the old account untouched; a failure in (3) never
         // restores the old record or undoes the committed account.
-        // The instance a launch opens again belongs to the account it was
-        // opened under: another account that signs in starts from what is open.
-        let same_account = stored == working.record.account_id;
         let retired_id = stored.filter(|old| signed_in && working.record.account_id.as_ref() != Some(old));
         let committed_id = working.record.account_id.clone();
-        working.record.last_committed = remembered(&working.record, &working.state, same_account, false);
+        working.record.last_committed = working.state.connection.committed.clone();
         if let Some(id) = &written_id {
             // Own the key before the blocking write starts. Sign-out waits for
             // this lock and erases even a write whose public commit was fenced.
@@ -1197,7 +1193,7 @@ impl Coordinator {
             return;
         }
         let Ok((recovery_owner, recovery)) = self
-            .escape_outcome(ClientAction::ReturnLocal, Some(epoch.value), Some(owner), true)
+            .escape_outcome(ClientAction::ReturnLocal, Some(epoch.value), Some(owner))
             .await
         else {
             return;
@@ -1226,20 +1222,15 @@ impl Coordinator {
         expected: Option<u64>,
         native_owner: Option<u64>,
     ) -> Result<u64, ClientError> {
-        let (owner, result) = self.escape_outcome(action, expected, native_owner, false).await?;
+        let (owner, result) = self.escape_outcome(action, expected, native_owner).await?;
         result.map(|()| owner)
     }
 
-    /// `recovering`: the return to this computer is this coordinator's own,
-    /// after an opening that failed past the point of going back, and not
-    /// someone leaving the instance: it lands on this computer and forgets
-    /// nothing (`remembered`).
     async fn escape_outcome(
         &self,
         action: ClientAction,
         expected: Option<u64>,
         native_owner: Option<u64>,
-        recovering: bool,
     ) -> Result<(u64, Result<(), ClientError>), ClientError> {
         let signing_out = matches!(action, ClientAction::SignOut { .. });
         let signout_guard = SignoutGuard::acquire(&self.signing_out, signing_out)?;
@@ -1334,11 +1325,7 @@ impl Coordinator {
             } else {
                 RemoteAuxiliary::DisabledIncomplete
             };
-            // Signing out and someone's own return to this computer leave the
-            // instance. A step back, the way home, and the return that follows
-            // a failed opening do not.
-            let left = signing_out || (matches!(action, ClientAction::ReturnLocal) && !recovering);
-            inner.record.last_committed = remembered(&inner.record, &inner.state, true, left);
+            inner.record.last_committed = target.clone();
             refresh_display(&mut inner);
             (epoch, target, inner.record.clone(), old_session, kept)
         };
@@ -1600,43 +1587,6 @@ fn order_catalog(inner: &mut Inner) {
             rank(server, &instance.id),
         )
     });
-}
-
-/// The instance the next launch opens again (`ConnectionRecord::last_committed`),
-/// as a commit or an escape leaves it.
-///
-/// An instance that is open is the one remembered. With this computer open,
-/// the instance remembered before stays remembered, so that a launch which
-/// has restored the account and not yet opened the instance, an opening that
-/// failed, or a launch that was cut short, is followed by another try at the
-/// next launch. It is forgotten only when:
-/// - someone left it (`left`: back to this computer, or signed out);
-/// - the account is no longer the one it was opened under (`same_account`);
-/// - the account's list, read while signed in, no longer has it at that
-///   address (deleted, unbound, transferred or renamed). A list that could
-///   not be read forgets nothing.
-fn remembered(record: &ConnectionRecord, state: &ClientState, same_account: bool, left: bool) -> ClientTarget {
-    let open = &state.connection.committed;
-    let ClientTarget::Remote {
-        instance_id,
-        canonical_origin,
-        ..
-    } = &record.last_committed
-    else {
-        return open.clone();
-    };
-    if left || !same_account || !open.is_local() {
-        return open.clone();
-    }
-    let read = state.account.status == AccountStatus::SignedIn && state.catalog.status == CatalogStatus::Ready;
-    let listed = state.catalog.instances.iter().any(|instance| {
-        instance.id == *instance_id
-            && instance_origin(instance).is_ok_and(|url| url.origin().ascii_serialization() == *canonical_origin)
-    });
-    if read && !listed {
-        return open.clone();
-    }
-    record.last_committed.clone()
 }
 
 fn committed_status(state: &ClientState) -> ConnectionStatus {
