@@ -5239,6 +5239,88 @@ extension NavigationPolicyTests {
         }
     }
 
+    /// A live document counts for the device link only on positive evidence
+    /// (#4510): a main-frame 200 for a Workbench URL of the instance, no
+    /// redirect, and no service worker controlling it. A wrong status, a
+    /// redirect, a Show page, an unreachable instance or a worker's answer
+    /// each leave it not live.
+    @MainActor
+    func testALiveDocumentCountsOnlyOnPositiveEvidence() async throws {
+        let page = "<!doctype html><title>workbench</title>"
+        let worker = """
+            self.addEventListener('install', e => self.skipWaiting());
+            self.addEventListener('activate', e => e.waitUntil(self.clients.claim()));
+            self.addEventListener('fetch', e => e.respondWith(new Response(
+              '<!doctype html><title>worker</title>', {headers: {'Content-Type': 'text/html'}})));
+            """
+        let rows: [(name: String, path: String, live: Bool)] = [
+            ("200 at the root", "/", true),
+            ("200 deeper in the Workbench", "/chat/abc", true),
+            ("404", "/missing", false),
+            ("500", "/broken", false),
+            ("redirected", "/moved", false),
+            ("a Show page", "/show/ses1/", false),
+            ("unreachable", "/", false),
+            ("answered by a service worker", "/", false),
+        ]
+        for row in rows {
+            let server = try LocalHTTPServer { request in
+                switch request.path {
+                case "/", "/chat/abc", "/landing", "/show/ses1/": return .html(page)
+                case "/broken": return LocalHTTPResponse(status: 500, headers: [("Content-Type", "text/html")], body: Data(page.utf8))
+                case "/moved": return LocalHTTPResponse(status: 302, headers: [("Location", "/landing")], body: Data())
+                case "/sw.js": return LocalHTTPResponse(status: 200, headers: [("Content-Type", "text/javascript")], body: Data(worker.utf8))
+                case "/api/session": return .json(#"{"authenticated":true}"#)
+                default: return LocalHTTPResponse(status: 404, headers: [("Content-Type", "text/html")], body: Data(page.utf8))
+                }
+            }
+            let baseURL = try await server.start()
+            defer { server.stop() }
+            let origin = try XCTUnwrap(WebOrigin(url: baseURL, requiresHTTPS: false))
+            if row.name == "unreachable" { server.stop() }
+            var events: [RuntimeNavigationEvent] = []
+            let path = row.path
+            let controller = WebViewController(
+                instanceOrigin: origin,
+                websiteDataStore: .nonPersistent(),
+                runtimeNavigationChanged: { events.append($0) },
+                startURL: { path == "/" ? nil : origin.url.appendingPathComponent(String(path.dropFirst())) },
+                didStartLoading: {},
+                didFinishLoading: {},
+                didFailLoading: {}
+            )
+            let window = host(controller)
+            defer { window.isHidden = true }
+            let webView = try primaryWebView(of: controller)
+            try await waitUntil { events.contains { $0.stage == .finished || $0.stage == .failed } }
+            if row.name == "answered by a service worker" {
+                // Only where this WebView offers service workers at all.
+                let offered = try await webView.evaluateJavaScript("'serviceWorker' in navigator") as? Bool
+                guard offered == true else { continue }
+                _ = try? await webView.callAsyncJavaScript(
+                    "await navigator.serviceWorker.register('/sw.js'); await navigator.serviceWorker.ready; return true",
+                    contentWorld: .page
+                )
+                try await waitUntil {
+                    (try? await webView.evaluateJavaScript("Boolean(navigator.serviceWorker.controller)") as? Bool) == true
+                }
+                let before = events.count
+                webView.reload()
+                try await waitUntil { events.dropFirst(before).contains { $0.stage == .finished } }
+            }
+            if row.live {
+                try await waitUntil { controller.hasLivePrimaryDocument }
+            } else {
+                let clock = ContinuousClock()
+                let settled = clock.now.advanced(by: .seconds(1))
+                while clock.now < settled {
+                    XCTAssertFalse(controller.hasLivePrimaryDocument, row.name)
+                    try await Task.sleep(for: .milliseconds(50))
+                }
+            }
+        }
+    }
+
     /// What counts as the instance's own live document for the device
     /// link's admission (#4510): a live commit, or the cached page once the
     /// instance positively served the same bytes at its own URL in this

@@ -16,6 +16,7 @@ final class DeviceLinkTests: XCTestCase {
     private var defaults: UserDefaults!
     private var store: MemoryDeviceLinkStore!
     private var channel: FakeDeviceChannel!
+    private var server: FakeInstance!
     private var adoption: DeviceLinkAdoption = .none
     private var shellVersion = "2.0 (100)"
     private var randomCount = 0
@@ -30,9 +31,18 @@ final class DeviceLinkTests: XCTestCase {
         addTeardownBlock { UserDefaults().removePersistentDomain(forName: suite) }
         store = MemoryDeviceLinkStore()
         channel = FakeDeviceChannel()
+        server = FakeInstance()
+        installServer()
         adoption = .none
         randomCount = 0
         live = true
+    }
+
+    /// The instance's side, as the contract has it, answers every request
+    /// a test does not answer itself.
+    private func installServer() {
+        let server = server!
+        channel.respond = { server.handle($0) }
     }
 
     /// A coordinator as after launch, once avibe.bot confirmed account-1
@@ -155,14 +165,19 @@ final class DeviceLinkTests: XCTestCase {
         XCTAssertTrue(coordinator.isMarkedV1(accountID: "account-1", instanceID: "instance-1"))
     }
 
-    func testALinkOfThisAppVersionAnswersLinkedWithoutTheNetwork() async throws {
+    func testAConfirmedLinkAnswersLinkedWithoutAskingAgain() async throws {
         let coordinator = makeCoordinator()
         store.records = [linkedRecord(shellVersion: shellVersion)]
+        server.active = [oldBearer]
         let body = try answer(await coordinator.challenge(context(), isCurrent: isLive))
         XCTAssertEqual(body["state"] as? String, "linked")
         XCTAssertEqual(body["device_id"] as? String, "dev_old")
         XCTAssertNil(body["attempt"])
-        XCTAssertTrue(channel.requests.isEmpty)
+        // Kept from before this launch: its instance confirmed it once.
+        XCTAssertEqual(channel.requests.map(\.method), ["PUT"])
+        XCTAssertEqual(channel.requests.first?.bearer, oldBearer)
+        _ = try answer(await coordinator.challenge(context(), isCurrent: isLive))
+        XCTAssertEqual(channel.requests.count, 1)
     }
 
     func testAnotherInstallationsLinkIsWithdrawnBeforeAnythingNew() async throws {
@@ -255,12 +270,14 @@ final class DeviceLinkTests: XCTestCase {
     }
 
     func testDefiniteRefusalsMapToReasonsAndDropTheCandidate() async throws {
-        let cases: [(Int, TimeInterval?, String)] = [
-            (401, nil, "code_invalid"), (403, nil, "ineligible"), (409, nil, "ineligible"),
-            (404, nil, "unsupported"), (426, nil, "unsupported"), (422, nil, "unsupported"),
-            (429, 7.2, "throttled"), (503, nil, "unavailable"),
+        let cases: [(Int, TimeInterval?, String, Int?)] = [
+            (401, nil, "code_invalid", nil), (403, nil, "ineligible", nil), (409, nil, "ineligible", nil),
+            (404, nil, "unsupported", nil), (426, nil, "unsupported", nil), (422, nil, "unsupported", nil),
+            (429, 7.2, "throttled", 8),
+            // An absurd Retry-After is bounded, and a non-finite one left out.
+            (429, 1e300, "throttled", 86_400), (429, .infinity, "throttled", nil),
         ]
-        for (status, retryAfter, reason) in cases {
+        for (status, retryAfter, reason, expected) in cases {
             store.records = []
             let coordinator = makeCoordinator()
             let (attempt, _) = try await challenge(coordinator, context())
@@ -268,10 +285,55 @@ final class DeviceLinkTests: XCTestCase {
             let body = try answer(await coordinator.redeem(context(), attempt: attempt, code: code, isCurrent: isLive))
             XCTAssertEqual(body["state"] as? String, "failed", "\(status)")
             XCTAssertEqual(body["reason"] as? String, reason, "\(status)")
-            XCTAssertEqual(body["retry_after"] as? Int, retryAfter == nil ? nil : 8, "\(status)")
+            XCTAssertEqual(body["retry_after"] as? Int, expected, "\(status) \(String(describing: retryAfter))")
             XCTAssertNil(store.records.first?.candidate, "\(status) installs nothing")
             XCTAssertNil(store.records.first?.current, "\(status)")
         }
+    }
+
+    /// A 503 may come from something in front of the instance after it
+    /// committed: the candidate stays, and its instance is asked about it.
+    func testAnAmbiguousFailureAfterACommitKeepsTheCandidate() async throws {
+        let coordinator = makeCoordinator()
+        let (attempt, _) = try await challenge(coordinator, context())
+        let bearer = try XCTUnwrap(store.records.first?.candidate?.bearer)
+        server.answerAfterCommit = 503
+        let body = try answer(await coordinator.redeem(context(), attempt: attempt, code: code, isCurrent: isLive))
+        XCTAssertEqual(body["reason"] as? String, "unavailable")
+        XCTAssertEqual(server.active, [bearer])
+        XCTAssertEqual(store.records.first?.candidate?.bearer, bearer)
+        XCTAssertEqual(store.records.first?.candidate?.code, code, "the exact code is kept with it")
+        server.answerAfterCommit = nil
+        let recovered = try answer(await coordinator.challenge(context(), isCurrent: isLive))
+        XCTAssertEqual(recovered["state"] as? String, "linked")
+        XCTAssertEqual(store.records.first?.current?.bearer, bearer)
+    }
+
+    func testTheV1MarksAreNeverEvicted() {
+        let marks = DeviceChannelV1Marks(defaults: defaults)
+        marks.insert(accountID: "account-1", instanceID: "first")
+        for index in 0..<600 { marks.insert(accountID: "account-1", instanceID: "instance-\(index)") }
+        XCTAssertTrue(marks.contains(accountID: "account-1", instanceID: "first"))
+        // A relaunch reads the same marks.
+        XCTAssertTrue(DeviceChannelV1Marks(defaults: defaults).contains(accountID: "account-1", instanceID: "first"))
+    }
+
+    func testAnOversizedAnswerIsNoAnswer() async throws {
+        DeviceLinkStubProtocol.body = Data(repeating: 0x20, count: DeviceChannelClient.maxBodyBytes + 1)
+        let client = DeviceChannelClient(protocolClasses: [DeviceLinkStubProtocol.self])
+        do {
+            _ = try await client.send(
+                origin: origin, route: .normal, bearer: nil, method: "POST", path: .redeem,
+                body: ["code": code], timeout: 5
+            )
+            XCTFail("an answer over the limit must not be read as one")
+        } catch {}
+        DeviceLinkStubProtocol.body = Data(#"{"ok":true}"#.utf8)
+        let small = try await client.send(
+            origin: origin, route: .normal, bearer: nil, method: "POST", path: .redeem,
+            body: ["code": code], timeout: 5
+        )
+        XCTAssertEqual(small.body?["ok"] as? Bool, true)
     }
 
     func testALostAnswerKeepsTheCandidateAndTheNextChallengeAsksAboutIt() async throws {
@@ -299,23 +361,30 @@ final class DeviceLinkTests: XCTestCase {
         XCTAssertNil(store.records.first?.candidate)
     }
 
-    func testALostAnswerTheInstanceRefusesIsReplacedByAFreshChallenge() async throws {
+    func testALostCandidateTheInstanceDoesNotHoldIsClosedBeforeAFreshChallenge() async throws {
         let coordinator = makeCoordinator()
         store.records = [sentCandidateRecord()]
-        channel.respond = { _ in DeviceChannelResponse(status: 401, body: nil, retryAfter: nil) }
         let (attempt, _) = try await challenge(coordinator, context())
-        XCTAssertEqual(channel.requests.count, 1)
+        XCTAssertEqual(channel.requests.map(\.method), ["PUT", "DELETE"])
+        let close = try XCTUnwrap(channel.requests.last)
+        XCTAssertEqual(close.bearer, sentBearer)
+        XCTAssertEqual(close.body?["code"] as? String, sentCode)
+        XCTAssertEqual(server.closed, [sentCode])
         XCTAssertEqual(store.records.first?.candidate?.attempt, attempt)
-        XCTAssertNotEqual(store.records.first?.candidate?.bearer, "sent-bearer-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+        XCTAssertNotEqual(store.records.first?.candidate?.bearer, sentBearer)
     }
 
-    func testAnInstanceNotKnowingACandidateProvesNothingWhileItCouldStillRedeem() async throws {
+    func testALostCandidateStaysUntilItsAdmissionIsAcknowledgedClosed() async throws {
         let coordinator = makeCoordinator()
-        store.records = [sentCandidateRecord(issuedAt: clock.addingTimeInterval(-30))]
-        channel.respond = { _ in DeviceChannelResponse(status: 401, body: nil, retryAfter: nil) }
-        let body = try answer(await coordinator.challenge(context(), isCurrent: isLive))
-        XCTAssertEqual(body["state"] as? String, "unavailable")
-        XCTAssertEqual(store.records.first?.candidate?.bearer, "sent-bearer-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+        store.records = [sentCandidateRecord()]
+        for close in [503, 401, 403] {
+            channel.respond = { request in
+                DeviceChannelResponse(status: request.method == "PUT" ? 401 : close, body: nil, retryAfter: nil)
+            }
+            let body = try answer(await coordinator.challenge(context(), isCurrent: isLive))
+            XCTAssertEqual(body["state"] as? String, "unavailable", "close answered \(close)")
+            XCTAssertEqual(store.records.first?.candidate?.bearer, sentBearer, "close answered \(close)")
+        }
     }
 
     func testAnUnclearAnswerAboutALostCandidateNeverReplacesIt() async throws {
@@ -346,21 +415,26 @@ final class DeviceLinkTests: XCTestCase {
 
     func testAnUpdateRotatesTheLinkWithTheCurrentBearer() async throws {
         store.records = [linkedRecord(shellVersion: "1.0 (50)")]
+        server.active = [oldBearer]
         let coordinator = makeCoordinator()
         let (attempt, _) = try await challenge(coordinator, context())
         // The old link stays until the new one is installed.
         XCTAssertEqual(store.records.first?.current?.bearer, oldBearer)
-        channel.respond = { _ in DeviceChannelResponse(status: 200, body: self.linkedBody(device: "dev_old", epoch: 3), retryAfter: nil) }
         _ = try answer(await coordinator.redeem(context(), attempt: attempt, code: code, isCurrent: isLive))
-        XCTAssertEqual(channel.requests.first?.bearer, "old-bearer-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
-        XCTAssertNotEqual(store.records.first?.current?.bearer, "old-bearer-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
-        XCTAssertEqual(store.records.first?.current?.shellVersion, shellVersion)
+        let redeem = try XCTUnwrap(channel.requests.last)
+        XCTAssertEqual(redeem.path, .redeem)
+        XCTAssertEqual(redeem.bearer, oldBearer)
+        let installed = try XCTUnwrap(store.records.first?.current)
+        XCTAssertNotEqual(installed.bearer, oldBearer)
+        XCTAssertEqual(installed.shellVersion, shellVersion)
+        XCTAssertEqual(server.active, [installed.bearer])
     }
 
     func testOnlyARotationAsksTheInstanceForAReplacementCode() async throws {
         let fresh = try answer(await makeCoordinator().challenge(context(), isCurrent: isLive))
         XCTAssertNil(fresh["mode"])
         store.state = DeviceLinkState(links: [linkedRecord(shellVersion: "1.0 (50)")])
+        server.active = [oldBearer]
         let rotation = try answer(await makeCoordinator().challenge(context(), isCurrent: isLive))
         XCTAssertEqual(rotation["mode"] as? String, "rotate")
     }
@@ -394,55 +468,50 @@ final class DeviceLinkTests: XCTestCase {
     }
 
     /// The candidate a redeem carries may commit before or after the
-    /// sign-out's withdrawal reaches the instance, or its answer may be
-    /// lost: in every order it ends withdrawn, and nothing of the detached
-    /// admission is installed.
-    func testASignOutDuringARedeemWithdrawsTheCandidateInEitherOrder() async throws {
-        for order in ["commit-first", "delete-first", "lost"] {
+    /// sign-out's withdrawal reaches the instance, and the withdrawal's
+    /// answer may be lost: in every order, against an instance that checks
+    /// the code, nothing of the detached admission stays active, and its
+    /// cleanup survives a relaunch until acknowledged.
+    func testASignOutDuringARedeemLeavesNothingActiveInEitherOrder() async throws {
+        for order in ["commit-first", "close-first", "close-ack-lost"] {
             store.state = DeviceLinkState()
             channel = FakeDeviceChannel()
+            server = FakeInstance()
+            installServer()
             let coordinator = makeCoordinator()
             let (attempt, _) = try await challenge(coordinator, context())
             let bearer = try XCTUnwrap(store.records.first?.candidate?.bearer)
-            var committed = false
-            let gate = channel.hold()
+            let redeemGate = channel.pause { $0.path == .redeem }
             async let redeemed = coordinator.redeem(context(), attempt: attempt, code: code, isCurrent: isLive)
             try await channel.waitForRequests(1)
-            // The instance's view of the candidate, as each order has it.
-            channel.respond = { request in
-                XCTAssertEqual(request.method, "DELETE", order)
-                return DeviceChannelResponse(status: committed ? 200 : 401, body: nil, retryAfter: nil)
-            }
-            if order == "commit-first" { committed = true }
+            if order == "commit-first" { await redeemGate.arrive() }
+            if order == "close-ack-lost" { channel.loseAnswers { $0.method == "DELETE" } }
             coordinator.signedOut()
             XCTAssertTrue(store.records.isEmpty, order)
             XCTAssertEqual(store.revokes.map(\.bearer), [bearer], order)
+            XCTAssertEqual(store.revokes.first?.code, code, order)
             await coordinator.withdrawPending()
-            if order == "commit-first" {
-                XCTAssertTrue(store.revokes.isEmpty, "\(order): confirmed withdrawn")
-            } else {
-                // Unknown to the instance, but a redeem may still install it.
-                XCTAssertEqual(store.revokes.map(\.bearer), [bearer], order)
-            }
-            if order == "delete-first" { committed = true }
-            gate.release(DeviceChannelResponse(
-                status: order == "lost" ? 504 : 200, body: order == "lost" ? nil : linkedBody(), retryAfter: nil
-            ))
+            // The withdrawal closed that exact admission: the redeem, when it
+            // arrives, can no longer install anything.
+            XCTAssertTrue(server.closed.contains(code), order)
+            await redeemGate.deliver()
             guard case .forbidden = await redeemed else {
                 XCTFail("\(order): a redeem that spans a sign-out answers nothing")
                 continue
             }
             XCTAssertTrue(store.records.isEmpty, order)
-            await coordinator.withdrawPending()
-            if order == "lost" {
-                // Still not provably dead until its code can no longer redeem.
-                XCTAssertEqual(store.revokes.map(\.bearer), [bearer], order)
-                clock = clock.addingTimeInterval(DeviceLinkCandidate.codeLifetime + 1)
-                await coordinator.withdrawPending()
-                clock = Date(timeIntervalSince1970: 1_000_000)
+            XCTAssertTrue(server.active.isEmpty, "\(order): nothing of it active")
+            if order == "close-ack-lost" {
+                XCTAssertEqual(store.revokes.map(\.bearer), [bearer], "\(order): kept until acknowledged")
+                channel.loseAnswers { _ in false }
+                // Relaunch: the same Keychain, a new coordinator.
+                await makeCoordinator().withdrawPending()
             }
-            XCTAssertTrue(store.revokes.isEmpty, "\(order): withdrawn at last")
-            XCTAssertTrue(channel.requests.allSatisfy { $0.bearer != bearer || $0.method == "DELETE" || $0.path == .redeem }, order)
+            XCTAssertTrue(store.revokes.isEmpty, "\(order): acknowledged at last")
+            XCTAssertTrue(server.active.isEmpty, order)
+            XCTAssertTrue(
+                channel.requests.allSatisfy { $0.bearer != bearer || $0.method == "DELETE" || $0.path == .redeem }, order
+            )
         }
     }
 
@@ -462,29 +531,11 @@ final class DeviceLinkTests: XCTestCase {
         XCTAssertEqual(channel.requests.first?.route, .listener(port: 4711, allowsFailover: false))
     }
 
-    /// The window in which a carried candidate may still be installed runs
-    /// from the redeem, not from the challenge: a page may take its time.
-    func testALateRedeemsCandidateStaysWithdrawableUntilItsOwnCodeCannotRedeem() async throws {
-        let coordinator = makeCoordinator()
-        let (attempt, _) = try await challenge(coordinator, context())
-        let bearer = try XCTUnwrap(store.records.first?.candidate?.bearer)
-        clock = clock.addingTimeInterval(170)
-        channel.respond = { _ in throw URLError(.timedOut) }
-        _ = try answer(await coordinator.redeem(context(), attempt: attempt, code: code, isCurrent: isLive))
-        clock = clock.addingTimeInterval(30)
-        channel.respond = { _ in DeviceChannelResponse(status: 401, body: nil, retryAfter: nil) }
-        coordinator.signedOut()
-        await coordinator.withdrawPending()
-        XCTAssertEqual(store.revokes.map(\.bearer), [bearer], "200 s after the challenge, 30 s after the redeem")
-        clock = clock.addingTimeInterval(DeviceLinkCandidate.codeLifetime)
-        await coordinator.withdrawPending()
-        XCTAssertTrue(store.revokes.isEmpty)
-    }
-
     // MARK: Account changes
 
     func testNothingIsUsedUntilTheAccountIsConfirmedAfterLaunch() async throws {
         store.records = [linkedRecord(shellVersion: shellVersion)]
+        server.active = [oldBearer]
         let coordinator = makeCoordinator(confirmed: false)
         guard case .forbidden = await coordinator.challenge(context(), isCurrent: isLive) else {
             return XCTFail("the account state is unknown until avibe.bot answers")
@@ -585,6 +636,7 @@ final class DeviceLinkTests: XCTestCase {
 
     func testALapseStopsEveryUseButKeepsTheLinkForTheSameOwner() async throws {
         store.records = [linkedRecord(shellVersion: shellVersion)]
+        server.active = [oldBearer]
         let coordinator = makeCoordinator()
         coordinator.suspend()
         guard case .forbidden = await coordinator.challenge(context(), isCurrent: isLive) else {
@@ -600,6 +652,30 @@ final class DeviceLinkTests: XCTestCase {
         let body = try answer(await coordinator.challenge(context(), isCurrent: isLive))
         XCTAssertEqual(body["state"] as? String, "linked")
         XCTAssertEqual(body["device_id"] as? String, "dev_old")
+        // Confirmed by its instance on resuming, not taken on trust.
+        XCTAssertEqual(channel.requests.map(\.path), [.manifest])
+    }
+
+    func testALinkRevokedDuringALapseIsNotReportedAndANewOneFollows() async throws {
+        store.records = [linkedRecord(shellVersion: shellVersion)]
+        let coordinator = makeCoordinator()
+        coordinator.suspend()
+        // Revoked on the instance meanwhile.
+        server.active = []
+        coordinator.authenticated(accountID: "account-1", instanceIDs: ["instance-1"])
+        let body = try answer(await coordinator.challenge(context(), isCurrent: isLive))
+        XCTAssertEqual(body["state"] as? String, "challenge")
+        XCTAssertNil(body["mode"], "nothing left to rotate")
+        XCTAssertNil(store.records.first?.current)
+
+        // A transient failure keeps what is there and reports nothing.
+        store.records = [linkedRecord(shellVersion: shellVersion)]
+        coordinator.suspend()
+        coordinator.authenticated(accountID: "account-1", instanceIDs: ["instance-1"])
+        channel.respond = { _ in DeviceChannelResponse(status: 503, body: nil, retryAfter: nil) }
+        let unknown = try answer(await coordinator.challenge(context(), isCurrent: isLive))
+        XCTAssertEqual(unknown["state"] as? String, "unavailable")
+        XCTAssertEqual(store.records.first?.current?.bearer, oldBearer)
     }
 
     func testALapseDuringARedeemInstallsNothingAndKeepsTheCandidateToAskAbout() async throws {
@@ -623,12 +699,12 @@ final class DeviceLinkTests: XCTestCase {
             linkedRecord(instance: "instance-2", shellVersion: shellVersion),
             linkedRecord(account: "account-2", shellVersion: shellVersion),
         ]
-        // An empty list says nothing about instances.
-        coordinator.authenticated(accountID: "account-1", instanceIDs: [])
-        XCTAssertEqual(store.records.count, 2)
-        XCTAssertEqual(store.revokes.map(\.accountID), ["account-2"])
         coordinator.authenticated(accountID: "account-1", instanceIDs: ["instance-1"])
         XCTAssertEqual(store.records.map(\.instanceID), ["instance-1"])
+        XCTAssertEqual(Set(store.revokes.map(\.accountID)), ["account-1", "account-2"])
+        // A confirmed list with no instance ends the rest.
+        coordinator.authenticated(accountID: "account-1", instanceIDs: [])
+        XCTAssertTrue(store.records.isEmpty)
         XCTAssertEqual(Set(store.revokes.map(\.instanceID)), ["instance-1", "instance-2"])
     }
 
@@ -642,7 +718,7 @@ final class DeviceLinkTests: XCTestCase {
             links: [linkedRecord(shellVersion: shellVersion)],
             revokes: [DeviceLinkRevoke(
                 accountID: "a", instanceID: "i", origin: origin, installationID: "n", linkEpoch: 1,
-                bearer: "b", unknownConclusiveAfter: nil
+                bearer: "b", code: nil
             )]
         )
         try keychain.save(state)
@@ -775,13 +851,15 @@ final class DeviceLinkTests: XCTestCase {
 
     private var oldBearer: String { "old-bearer-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" }
 
-    private func sentCandidateRecord(issuedAt: Date = Date(timeIntervalSince1970: 0)) -> DeviceLinkRecord {
+    private var sentBearer: String { "sent-bearer-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" }
+    private var sentCode: String { String(repeating: "S", count: 43) }
+
+    private func sentCandidateRecord() -> DeviceLinkRecord {
         DeviceLinkRecord(
             accountID: "account-1", instanceID: "instance-1", origin: origin,
             installationID: "5eeb24aca55730b9f93cc16472af8b16", current: nil,
             candidate: DeviceLinkCandidate(
-                bearer: "sent-bearer-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", attempt: "x", sent: true,
-                issuedAt: issuedAt
+                bearer: sentBearer, attempt: "x", sent: true, issuedAt: Date(timeIntervalSince1970: 0), code: sentCode
             )
         )
     }
@@ -864,6 +942,59 @@ private final class FakeDeviceChannel: DeviceChannelRequesting, @unchecked Senda
     }
     private var gate: Gate?
 
+    /// The first request `match` takes is held before it reaches the
+    /// instance; `deliver()` lets it arrive there (and be answered) now.
+    final class Pause {
+        fileprivate let match: (Request) -> Bool
+        fileprivate var request: Request?
+        fileprivate var continuation: CheckedContinuation<Result<DeviceChannelResponse, Error>, Never>?
+        fileprivate weak var channel: FakeDeviceChannel?
+        fileprivate init(match: @escaping (Request) -> Bool) { self.match = match }
+
+        fileprivate var arrived: Result<DeviceChannelResponse, Error>?
+
+        /// It reaches the instance now (which acts on it); its answer is
+        /// held back from the App.
+        @MainActor
+        func arrive() async {
+            for _ in 0..<200 where continuation == nil { try? await Task.sleep(for: .milliseconds(5)) }
+            guard arrived == nil, let request, let channel else { return }
+            arrived = channel.answer(request)
+        }
+
+        /// It reaches the instance if it has not, and the App gets the answer.
+        @MainActor
+        func deliver() async {
+            await arrive()
+            guard let arrived, let continuation else { return }
+            self.continuation = nil
+            continuation.resume(returning: arrived)
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+    }
+    private var pauses: [Pause] = []
+    private var losing: (Request) -> Bool = { _ in false }
+
+    func pause(_ match: @escaping (Request) -> Bool) -> Pause {
+        let pause = Pause(match: match)
+        pause.channel = self
+        pauses.append(pause)
+        return pause
+    }
+
+    /// Requests `match` takes reach the instance, but their answers are lost.
+    func loseAnswers(_ match: @escaping (Request) -> Bool) { losing = match }
+
+    fileprivate func answer(_ request: Request) -> Result<DeviceChannelResponse, Error> {
+        do {
+            let response = try respond(request)
+            if losing(request) { return .failure(URLError(.networkConnectionLost)) }
+            return .success(response)
+        } catch {
+            return .failure(error)
+        }
+    }
+
     func hold() -> Gate {
         let gate = Gate()
         self.gate = gate
@@ -884,13 +1015,92 @@ private final class FakeDeviceChannel: DeviceChannelRequesting, @unchecked Senda
     ) async throws -> DeviceChannelResponse {
         let request = Request(origin: origin, route: route, bearer: bearer, method: method, path: path, body: body)
         requests.append(request)
+        if let index = pauses.firstIndex(where: { $0.request == nil && $0.match(request) }) {
+            let pause = pauses.remove(at: index)
+            pause.request = request
+            let result = await withCheckedContinuation { pause.continuation = $0 }
+            return try result.get()
+        }
         if let gate {
             self.gate = nil
             if let pending = gate.pending { return pending }
             return await withCheckedContinuation { gate.continuation = $0 }
         }
-        return try respond(request)
+        return try answer(request).get()
     }
+}
+
+/// The instance's side of the link, as the contract has it: a code admits
+/// one redeem until it is used or closed; a DELETE with a code closes that
+/// admission (and revokes the candidate if it committed); a DELETE of a
+/// retired credential is acknowledged again.
+private final class FakeInstance {
+    var active: Set<String> = []
+    private(set) var closed: Set<String> = []
+    private var retired: Set<String> = []
+    /// The answer a committed redeem gets instead of its reply.
+    var answerAfterCommit: Int?
+
+    private static let oldBearer = "old-bearer-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+
+    private func status(_ status: Int, _ body: [String: Any]? = nil) -> DeviceChannelResponse {
+        DeviceChannelResponse(status: status, body: body, retryAfter: nil)
+    }
+
+    func handle(_ request: FakeDeviceChannel.Request) -> DeviceChannelResponse {
+        switch (request.method, request.path) {
+        case ("PUT", .manifest):
+            guard let bearer = request.bearer, active.contains(bearer) else { return status(401) }
+            return status(200, [
+                "device_channel": 1, "device_id": bearer == Self.oldBearer ? "dev_old" : "dev_1", "link_epoch": 3,
+            ])
+        case ("POST", .redeem):
+            guard let code = request.body?["code"] as? String,
+                  let credential = request.body?["credential"] as? String,
+                  !closed.contains(code)
+            else {
+                return status(401)
+            }
+            if let old = request.bearer {
+                guard active.contains(old) else { return status(401) }
+                active.remove(old)
+                retired.insert(old)
+            }
+            closed.insert(code)
+            active.insert(credential)
+            if let answerAfterCommit { return status(answerAfterCommit) }
+            return status(200, ["device_id": "dev_1", "instance_id": "instance-1", "link_epoch": 3, "device_channel": 1])
+        case ("DELETE", .link):
+            guard let bearer = request.bearer else { return status(401) }
+            if let code = request.body?["code"] as? String {
+                closed.insert(code)
+                active.remove(bearer)
+                retired.insert(bearer)
+                return status(204)
+            }
+            if active.remove(bearer) != nil || retired.contains(bearer) {
+                retired.insert(bearer)
+                return status(204)
+            }
+            return status(401)
+        default:
+            return status(404)
+        }
+    }
+}
+
+/// Answers every request with `body`.
+final class DeviceLinkStubProtocol: URLProtocol {
+    nonisolated(unsafe) static var body = Data()
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Self.body)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() {}
 }
 
 private final class DeviceLinkMemoryKeychain: PushKeychainItemAccessing {

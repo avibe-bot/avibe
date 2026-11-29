@@ -68,17 +68,10 @@ struct DeviceLinkCandidate: Codable, Equatable {
     var sent: Bool
     /// When its challenge went out.
     let issuedAt: Date
-    /// When the redeem that carries it was sent. Its code was issued before
-    /// that and lives 120 s, so past `redeemableUntil` no redeem can
-    /// install this bearer any more.
-    var sentAt: Date?
-
-    var redeemableUntil: Date {
-        (sentAt ?? issuedAt).addingTimeInterval(DeviceLinkCandidate.codeLifetime)
-    }
-    /// The code's 120 s, the redeem's own deadline, and room for an
-    /// instance that handles it late.
-    static let codeLifetime: TimeInterval = 180
+    /// The exact code the redeem carrying it was sent with, recorded before
+    /// it was sent: the only thing that closes that admission if the
+    /// redeem's outcome is never learned (`DELETE /link {code}`).
+    var code: String?
 }
 
 struct DeviceLinkRecord: Codable, Equatable {
@@ -102,9 +95,10 @@ struct DeviceLinkRevoke: Codable, Equatable {
     /// The ended link's epoch; nil for a candidate the instance may hold.
     let linkEpoch: Int?
     let bearer: String
-    /// For a candidate: until then a redeem in flight may still install
-    /// it, so an instance not knowing the bearer (401) proves nothing yet.
-    let unknownConclusiveAfter: Date?
+    /// For a candidate: the code of the redeem that carried it. Its
+    /// withdrawal closes that exact admission as well, so it can no longer
+    /// install the bearer, whichever reaches the instance first.
+    let code: String?
 }
 
 struct DeviceLinkState: Codable, Equatable {
@@ -117,18 +111,18 @@ struct DeviceLinkState: Codable, Equatable {
     /// instance may hold) wait for their withdrawal.
     mutating func retire(_ record: DeviceLinkRecord) {
         links.removeAll { $0.accountID == record.accountID && $0.instanceID == record.instanceID }
-        var ended: [(bearer: String, epoch: Int?, after: Date?)] =
+        var ended: [(bearer: String, epoch: Int?, code: String?)] =
             record.current.map { [($0.bearer, $0.linkEpoch, nil)] } ?? []
         // A candidate a redeem carried may be live, or become live while
-        // that redeem is still on its way: it is withdrawn as well.
+        // that redeem is still on its way: it is withdrawn as well, with the
+        // code that closes its admission.
         if let candidate = record.candidate, candidate.sent {
-            ended.append((candidate.bearer, nil, candidate.redeemableUntil))
+            ended.append((candidate.bearer, nil, candidate.code))
         }
-        for (bearer, epoch, after) in ended where !revokes.contains(where: { $0.bearer == bearer }) {
+        for (bearer, epoch, code) in ended where !revokes.contains(where: { $0.bearer == bearer }) {
             revokes.append(DeviceLinkRevoke(
                 accountID: record.accountID, instanceID: record.instanceID, origin: record.origin,
-                installationID: record.installationID, linkEpoch: epoch, bearer: bearer,
-                unknownConclusiveAfter: after
+                installationID: record.installationID, linkEpoch: epoch, bearer: bearer, code: code
             ))
         }
     }
@@ -226,7 +220,6 @@ struct DeviceLinkKeychainStore: DeviceLinkStoring {
 /// acts for that binding again (security review of #4510, D1).
 struct DeviceChannelV1Marks {
     static let key = "deviceChannel.v1Seen"
-    static let limit = 512
 
     let defaults: UserDefaults
 
@@ -245,7 +238,8 @@ struct DeviceChannelV1Marks {
         var entries = defaults.stringArray(forKey: Self.key) ?? []
         guard !entries.contains(entry) else { return }
         entries.append(entry)
-        defaults.set(Array(entries.suffix(Self.limit)), forKey: Self.key)
+        // Never evicted: dropping one would let the old bridge act again.
+        defaults.set(entries, forKey: Self.key)
     }
 }
 
@@ -284,6 +278,12 @@ protocol DeviceChannelRequesting {
 /// or redirects; through the listener when the host is routed there.
 final class DeviceChannelClient: NSObject, DeviceChannelRequesting, URLSessionTaskDelegate {
     static let maxBodyBytes = 16 * 1024
+    /// URL protocols tried first (tests stand in for the instance).
+    private let protocolClasses: [AnyClass]
+
+    init(protocolClasses: [AnyClass] = []) {
+        self.protocolClasses = protocolClasses
+    }
 
     static func url(origin: String, path: DeviceChannelPath) -> URL? {
         guard let base = URL(string: origin), let host = base.host, !host.isEmpty,
@@ -339,15 +339,25 @@ final class DeviceChannelClient: NSObject, DeviceChannelRequesting, URLSessionTa
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.httpBody = data
         }
-        let session = URLSession(
-            configuration: Self.configuration(route: route, timeout: timeout),
-            delegate: self, delegateQueue: nil
-        )
+        let configuration = Self.configuration(route: route, timeout: timeout)
+        if !protocolClasses.isEmpty {
+            configuration.protocolClasses = protocolClasses + (configuration.protocolClasses ?? [])
+        }
+        let session = URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
-        let (data, response) = try await session.data(for: request)
+        // Read no more than the limit: a larger answer is no answer, and
+        // whatever it was about stays unresolved.
+        let (bytes, response) = try await session.bytes(for: request)
+        var data = Data()
+        for try await byte in bytes {
+            guard data.count < Self.maxBodyBytes else {
+                bytes.task.cancel()
+                throw URLError(.dataLengthExceedsMaximum)
+            }
+            data.append(byte)
+        }
         guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
-        let object = data.count <= Self.maxBodyBytes
-            ? (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] : nil
+        let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
         return DeviceChannelResponse(
             status: http.statusCode,
             body: object,
@@ -456,6 +466,9 @@ final class DeviceLinkCoordinator {
     /// pending, no answer yet since launch): no link is used, and none is
     /// dropped, until avibe.bot confirms the account.
     private(set) var suspended = true
+    /// Bindings whose link its instance confirmed since this launch and the
+    /// last lapse; any other is asked before it is reported or rotated.
+    private var confirmed: Set<String> = []
     private let pendingEraseKey = "deviceLink.erasePending"
     private let defaults: UserDefaults
 
@@ -498,7 +511,9 @@ final class DeviceLinkCoordinator {
 
     private static func failed(_ reason: String, retryAfter: TimeInterval? = nil) -> DeviceLinkOutcome {
         var answer: [String: Any] = ["state": "failed", "reason": reason]
-        if let retryAfter { answer["retry_after"] = Int(retryAfter.rounded(.up)) }
+        if let retryAfter, retryAfter.isFinite, retryAfter >= 0 {
+            answer["retry_after"] = Int(min(retryAfter, 86_400).rounded(.up))
+        }
         return .answer(answer)
     }
 
@@ -618,14 +633,42 @@ final class DeviceLinkCoordinator {
                 )
                 next.candidate = nil
                 marks.insert(accountID: context.accountID, instanceID: context.instanceID)
-            case .rejected(let status) where status == 403 || now() >= candidate.redeemableUntil:
+                confirmed.insert(binding)
+            case .rejected:
+                // Not installed so far. Its admission is closed with its
+                // exact code before anything replaces it, so the redeem can
+                // no longer install it later.
+                guard let code = candidate.code,
+                      await close(candidate.bearer, code: code, origin: context.origin),
+                      generation == eraseGeneration
+                else {
+                    return isCurrent() ? Self.unavailable("unavailable") : .forbidden
+                }
                 next.candidate = nil
-            case .rejected, .unknown:
-                // Not known yet, and a late redeem may still install it.
+            case .unknown:
                 return isCurrent() ? Self.unavailable("unavailable") : .forbidden
             }
             guard write(next, replacing: context) else {
                 return Self.unavailable("local_state_unavailable")
+            }
+        }
+
+        if let current = next.current, !confirmed.contains(binding) {
+            // A link kept from before this launch or a lapse: its instance
+            // confirms it before it is reported or rotated.
+            let verified = await verify(current.bearer, origin: context.origin)
+            guard generation == eraseGeneration else { return .forbidden }
+            switch verified {
+            case .linked:
+                confirmed.insert(binding)
+            case .rejected:
+                // Revoked meanwhile: nothing of it is left; a new link follows.
+                next.current = nil
+                guard write(next, replacing: context) else {
+                    return Self.unavailable("local_state_unavailable")
+                }
+            case .unknown:
+                return isCurrent() ? Self.unavailable("unavailable") : .forbidden
             }
         }
 
@@ -680,6 +723,18 @@ final class DeviceLinkCoordinator {
         default:
             return .unknown
         }
+    }
+
+    /// Closes the admission of a candidate whose redeem's outcome is not
+    /// known, with its exact code: true once the instance acknowledges.
+    private func close(_ bearer: String, code: String, origin: String) async -> Bool {
+        let route = route(origin)
+        guard route != .unavailable else { return false }
+        let response = try? await client.send(
+            origin: origin, route: route, bearer: bearer, method: "DELETE", path: .link,
+            body: ["code": code], timeout: Self.manifestSeconds
+        )
+        return response.map { (200..<300).contains($0.status) } ?? false
     }
 
     private static func linkFields(_ body: [String: Any]) -> (deviceID: String, epoch: Int)? {
@@ -738,7 +793,7 @@ final class DeviceLinkCoordinator {
         guard route != .unavailable else { return Self.failed("unavailable") }
         // From here the instance may install it: kept until known either way.
         record.candidate?.sent = true
-        record.candidate?.sentAt = now()
+        record.candidate?.code = code
         guard write(record, replacing: context) else { return Self.failed("unavailable") }
 
         let response = try? await client.send(
@@ -774,6 +829,7 @@ final class DeviceLinkCoordinator {
             )
             record.candidate = nil
             marks.insert(accountID: context.accountID, instanceID: context.instanceID)
+            confirmed.insert(binding)
             guard write(record, replacing: context) else {
                 // Still `sent` in the Keychain: recovered on the next challenge.
                 return isCurrent() ? Self.failed("unavailable") : .forbidden
@@ -791,8 +847,6 @@ final class DeviceLinkCoordinator {
             outcome = Self.failed("unsupported")
         case 429:
             outcome = Self.failed("throttled", retryAfter: response.retryAfter)
-        case 503:
-            outcome = Self.failed("unavailable")
         default:
             // An answer that does not say whether it was installed.
             return isCurrent() ? Self.failed("unavailable") : .forbidden
@@ -814,6 +868,7 @@ final class DeviceLinkCoordinator {
     func suspend() {
         guard !suspended else { return }
         suspended = true
+        confirmed.removeAll()
         eraseGeneration += 1
         attempts.removeAll()
     }
@@ -823,6 +878,7 @@ final class DeviceLinkCoordinator {
     func signedOut() {
         // No account now: nothing is used until one is confirmed.
         suspended = true
+        confirmed.removeAll()
         eraseGeneration += 1
         attempts.removeAll()
         let ended = update { state in state.links.forEach { state.retire($0) } }
@@ -834,16 +890,16 @@ final class DeviceLinkCoordinator {
         Task { await withdrawPending() }
     }
 
-    /// avibe.bot's answer for the signed-in account: links of another
-    /// account end, and so do links of instances it no longer lists (an
-    /// empty list says nothing about instances). The account's own links
-    /// are usable again.
+    /// avibe.bot's confirmed answer for the signed-in account: links of
+    /// another account end, and so do links of instances it does not list,
+    /// all of them when it lists none. The account's own links are usable
+    /// again, each once its instance confirms it.
     func authenticated(accountID: String, instanceIDs: [String]) {
         suspended = false
         guard case .state(let state) = load() else { return }
         let listed = Set(instanceIDs)
         let gone = state.links.filter {
-            $0.accountID != accountID || (!listed.isEmpty && !listed.contains($0.instanceID))
+            $0.accountID != accountID || !listed.contains($0.instanceID)
         }
         if !gone.isEmpty {
             eraseGeneration += 1
@@ -886,33 +942,14 @@ final class DeviceLinkCoordinator {
             guard route != .unavailable, isActive() else { continue }
             let response = try? await client.send(
                 origin: revoke.origin, route: route,
-                bearer: revoke.bearer, method: "DELETE", path: .link, body: nil,
-                timeout: Self.manifestSeconds
+                bearer: revoke.bearer, method: "DELETE", path: .link,
+                body: revoke.code.map { ["code": $0] }, timeout: Self.manifestSeconds
             )
-            // Confirmed withdrawn, or a credential the instance keeps
-            // revoked (403) or does not know (401). Not knowing a candidate
-            // proves nothing while a redeem may still install it.
-            guard let status = response?.status else { continue }
-            let unknownIsFinal = revoke.unknownConclusiveAfter.map { now() >= $0 } ?? true
-            guard (200..<300).contains(status) || status == 403 || (status == 401 && unknownIsFinal) else {
-                if status == 401, let after = revoke.unknownConclusiveAfter { wake(at: after) }
-                continue
-            }
+            // Only the instance's acknowledgement counts: the exact
+            // credential is retired and, for a candidate, its admission is
+            // closed. Not knowing it (401) or refusing (403) proves neither.
+            guard let status = response?.status, (200..<300).contains(status) else { continue }
             update { $0.revokes.removeAll { $0.bearer == revoke.bearer } }
-        }
-    }
-
-    private var wakeTask: Task<Void, Never>?
-
-    /// Asks again once a candidate's redeem can no longer install it.
-    private func wake(at date: Date) {
-        guard wakeTask == nil else { return }
-        let delay = max(1, date.timeIntervalSince(now()) + 1)
-        wakeTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(delay))
-            guard let self, !Task.isCancelled else { return }
-            self.wakeTask = nil
-            await self.withdrawPending()
         }
     }
 
