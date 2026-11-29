@@ -1885,25 +1885,7 @@ def test_a_sent_notice_is_not_listed_again(tmp_path: Path) -> None:
 def test_a_session_less_definition_now_reaches_the_workspace_inbox(
     tmp_path: Path,
 ) -> None:
-    """The INVERSION of a pin this branch used to carry, kept so the reversal is legible.
-
-    It read ``test_a_session_less_definition_dead_letters_rather_than_going_silent``,
-    and it asserted ``_failure_notice_targets(run) == []`` for a definition with no
-    session and no provenance, then hand-drove the attempt counter to a ``failed`` dead
-    letter, on the argument that a truly session-less workspace surface was a declared
-    Known-By-Design limitation under #1044's still-open plan contract.
-
-    THE PLAN REFUTED THAT WITH TWO DATED CORRECTIONS (``docs/plans/harness-run-reliability.md``
-    :3170-3174 and :3196-3222). The mechanism it names is a reserved
-    workspace-notifications session created lazily on first need — not a widened
-    session-less writer, which really is unreachable — and it puts that session in
-    PR6's scope explicitly, "because without it rung (5) is as empty as the four above
-    it". A dead letter is visible to somebody who goes looking; D1's subject is the
-    runs nobody is watching.
-
-    So the same setup now DELIVERS, and the half of the old pin that was never wrong is
-    kept: the failure is still visible on the definition itself.
-    """
+    """With no owner to handle a failure, the workspace notice and Task health agree."""
 
     from storage.agent_session_rows import WORKSPACE_NOTICE_SESSION_ID
 
@@ -1921,10 +1903,6 @@ def test_a_session_less_definition_now_reaches_the_workspace_inbox(
     assert notice is not None and notice["state"] == "pending"
 
     service = _drain_service(tmp_path, controller, sqlite, requests)
-    rungs = service._failure_notice_targets(sqlite.get_run(run.id))
-    assert [target.to_key() for target, _ in rungs] == [
-        f"avibe::project::{WORKSPACE_NOTICE_SESSION_ID}"
-    ], f"the ladder's last rung must resolve where the four above it cannot: {rungs}"
 
     asyncio.run(service._drain_failure_notices())
 
@@ -1947,7 +1925,7 @@ def test_the_drain_delivers_an_ordinary_failure_once_and_acks_it(tmp_path: Path,
     Every other test in this group isolates one layer. This one runs the tick's
     actual entry point over a real store so the parts are proven to be connected:
     an ordinary claimed-request failure stamps a notice, the drain walks D5's
-    ladder to the definition's delivery key, the notice acks on the receipt, and a
+    ladder to the run's delivery key, the notice acks on the receipt, and a
     SECOND pass sends nothing.
 
     The second pass is the point. It is the crash-between-delivery-and-ack case:
@@ -1962,15 +1940,14 @@ def test_the_drain_delivers_an_ordinary_failure_once_and_acks_it(tmp_path: Path,
     from core.scheduled_tasks import ScheduledTaskService, ScheduledTaskStore
 
     sqlite, requests = _store(tmp_path)
-    _task(sqlite, "task-e2e", name="daily report", deliver_key="slack::channel::C1")
     store = ScheduledTaskStore(tmp_path / "scheduled_tasks.json")
     store._sqlite = sqlite
     store.load()
 
-    run = requests.enqueue_task_run("task-e2e")
+    run = requests.enqueue_agent_run(message="daily report", deliver_key="slack::channel::C1")
     claimed = requests.claim(run.id)
     assert claimed is not None
-    requests.complete(claimed, ok=False, error="backend exploded", task_id="task-e2e")
+    requests.complete(claimed, ok=False, error="backend exploded")
     assert sqlite.owed_failure_notice(run.id)["state"] == "pending"
 
     emitted: list[dict] = []
@@ -2004,7 +1981,7 @@ def test_the_drain_delivers_an_ordinary_failure_once_and_acks_it(tmp_path: Path,
     asyncio.run(service._drain_failure_notices())
 
     assert len(emitted) == 1
-    # Rung (1): the definition's own delivery key.
+    # Rung (1): the run's own delivery key.
     assert (emitted[0]["platform"], emitted[0]["channel_id"]) == ("slack", "C1")
     # Run-derived, so two passes cannot mint two identities — and identical to what
     # the live path would have used, so the drain cannot duplicate a notification the
@@ -2839,14 +2816,13 @@ def test_a_raising_delivery_consumes_an_attempt_instead_of_retrying_forever(
     from core.scheduled_tasks import ScheduledTaskService, ScheduledTaskStore
 
     sqlite, requests = _store(tmp_path)
-    _task(sqlite, "task-raise", deliver_key="slack::channel::C1")
     store = ScheduledTaskStore(tmp_path / "scheduled_tasks.json")
     store._sqlite = sqlite
     store.load()
 
-    run = requests.enqueue_task_run("task-raise")
+    run = requests.enqueue_agent_run(message="go", deliver_key="slack::channel::C1")
     claimed = requests.claim(run.id)
-    requests.complete(claimed, ok=False, error="boom", task_id="task-raise")
+    requests.complete(claimed, ok=False, error="boom")
 
     async def _raising_emit(controller, context, backend, diagnostic, **kwargs):
         raise RuntimeError("auth prompt exploded")
@@ -3544,10 +3520,9 @@ def test_the_drain_does_not_turn_an_owed_notice_into_a_live_auth_prompt(
     controller.agent_auth_service = _ForbiddenAuthService()
 
     sqlite, requests = _store(tmp_path)
-    _task(sqlite, "task-auth", deliver_key="slack::channel::C123")
-    run = requests.enqueue_task_run("task-auth")
+    run = requests.enqueue_agent_run(message="go", deliver_key="slack::channel::C123")
     claimed = requests.claim(run.id)
-    requests.complete(claimed, ok=False, error="401 unauthorized", task_id="task-auth")
+    requests.complete(claimed, ok=False, error="401 unauthorized")
 
     service = _drain_service(tmp_path, controller, sqlite, requests)
 
@@ -3939,10 +3914,9 @@ def test_a_replayed_notice_reaches_the_user_without_touching_the_live_lifecycle(
     controller.agent_auth_service = _ForbiddenAuthService()
 
     sqlite, requests = _store(tmp_path)
-    _task(sqlite, "task-replay", name="daily report", deliver_key="slack::channel::C123")
-    run = requests.enqueue_task_run("task-replay")
+    run = requests.enqueue_agent_run(message="daily report", deliver_key="slack::channel::C123")
     claimed = requests.claim(run.id)
-    requests.complete(claimed, ok=False, error="backend exploded", task_id="task-replay")
+    requests.complete(claimed, ok=False, error="backend exploded")
     assert sqlite.owed_failure_notice(run.id)["state"] == "pending"
 
     async def _forbidden_live_emit(*args, **kwargs):
@@ -3959,7 +3933,7 @@ def test_a_replayed_notice_reaches_the_user_without_touching_the_live_lifecycle(
         scheduled_tasks, "emit_backend_failure", _forbidden_live_emit, raising=False
     )
 
-    service = _drain_service(tmp_path, controller, sqlite, requests)
+    service = _real_translator(_drain_service(tmp_path, controller, sqlite, requests), "en")
     emissions = _spy_emissions(controller)
 
     asyncio.run(service._drain_failure_notices())
@@ -3982,7 +3956,7 @@ def test_a_replayed_notice_reaches_the_user_without_touching_the_live_lifecycle(
     channel, _thread, sent_text = controller.im_client.sent[0]
     assert channel == "C123"
     assert sent_text == emissions[0]["text"]
-    assert "harness.notice.rerun" in sent_text
+    assert "backend exploded" in sent_text
 
     rows = _persisted_messages()
     assert [row["type"] for row in rows] == ["notify"], (
@@ -4017,16 +3991,19 @@ def _second_owner_store(tmp_path: Path) -> tuple[SQLiteBackgroundTaskStore, Task
     return sqlite, requests
 
 
-def _owed_slack_notice(sqlite, requests, definition_id: str) -> str:
+def _owed_slack_notice(sqlite, requests, run_id: str) -> str:
     """One failed run owing one pending notice, addressed at a Slack channel rung."""
 
     from storage.background import NOTICE_PENDING
 
-    _task(sqlite, definition_id, name="daily report", deliver_key="slack::channel::C123")
-    run = requests.enqueue_task_run(definition_id)
+    run = requests.enqueue_agent_run(
+        run_id=run_id,
+        message="daily report",
+        deliver_key="slack::channel::C123",
+    )
     claimed = requests.claim(run.id)
     assert claimed is not None
-    requests.complete(claimed, ok=False, error="backend exploded", task_id=definition_id)
+    requests.complete(claimed, ok=False, error="backend exploded")
     assert sqlite.owed_failure_notice(run.id)["state"] == NOTICE_PENDING
     return run.id
 
@@ -4589,11 +4566,10 @@ def test_a_workbench_addressed_notice_lands_as_a_durable_inbox_row(
     sqlite, requests = _store(tmp_path)
     # No delivery key and no caller provenance: rungs (1), (3) and (4) are empty by
     # construction, so only the workbench-addressed rungs can carry this notice.
-    _task(sqlite, "task-workbench", name="nightly report", session_id="sesWork")
-    run = requests.enqueue_task_run("task-workbench")
+    run = requests.enqueue_agent_run(message="nightly report", session_id="sesWork")
     claimed = requests.claim(run.id)
     assert claimed is not None
-    requests.complete(claimed, ok=False, error="backend exploded", task_id="task-workbench")
+    requests.complete(claimed, ok=False, error="backend exploded")
     assert sqlite.owed_failure_notice(run.id)["state"] == "pending"
 
     service = _drain_service(tmp_path, controller, sqlite, requests)
@@ -4727,17 +4703,14 @@ def test_an_avibe_rung_does_not_ack_on_a_synthetic_send_id(
     _migrated_state_db()
 
     sqlite, requests = _store(tmp_path)
-    _task(
-        sqlite,
-        "task-avibe-ack",
-        name="nightly report",
+    run = requests.enqueue_agent_run(
+        message="nightly report",
         session_id="sesGone",
         metadata={"created_by": {"caller": {"scope_id": "avibe::project::proj-gone"}}},
     )
-    run = requests.enqueue_task_run("task-avibe-ack")
     claimed = requests.claim(run.id)
     assert claimed is not None
-    requests.complete(claimed, ok=False, error="backend exploded", task_id="task-avibe-ack")
+    requests.complete(claimed, ok=False, error="backend exploded")
 
     service = _drain_service(tmp_path, controller, sqlite, requests)
 
@@ -4855,16 +4828,10 @@ def test_a_background_session_notice_is_rerouted_to_the_workspace_inbox(
     )
 
     sqlite, requests = _store(tmp_path)
-    _task(sqlite, "task-background-notice", session_id="sesBackgroundNotice")
-    run = requests.enqueue_task_run("task-background-notice")
+    run = requests.enqueue_agent_run(message="go", session_id="sesBackgroundNotice")
     claimed = requests.claim(run.id)
     assert claimed is not None
-    requests.complete(
-        claimed,
-        ok=False,
-        error="backend exploded",
-        task_id="task-background-notice",
-    )
+    requests.complete(claimed, ok=False, error="backend exploded")
 
     service = _drain_service(tmp_path, controller, sqlite, requests)
     rungs = service._failure_notice_targets(sqlite.get_run(run.id))
@@ -4968,15 +4935,6 @@ def test_a_caller_less_cli_definition_still_delivers_its_failure_notice(
     from core.scheduled_tasks import ScheduledTaskService
 
     service._t = ScheduledTaskService._t.__get__(service, ScheduledTaskService)
-
-    rungs = service._failure_notice_targets(sqlite.get_run(run.id))
-    assert [target.to_key() for target, _ in rungs] == [
-        f"avibe::project::{WORKSPACE_NOTICE_SESSION_ID}"
-    ], f"rung (5) must resolve for a definition with no caller and no session: {rungs}"
-    assert [session_id for _target, session_id in rungs] == [WORKSPACE_NOTICE_SESSION_ID], (
-        "the rung has to carry the session id, or ``persist_agent_message`` has no row "
-        "to resolve the message against"
-    )
 
     asyncio.run(service._drain_failure_notices())
 
@@ -5249,11 +5207,10 @@ def test_an_archived_ordinary_session_is_rerouted_instead_of_acked_into(
     )
 
     sqlite, requests = _store(tmp_path)
-    _task(sqlite, "task-archived", name="nightly report", session_id="sesArchived")
-    run = requests.enqueue_task_run("task-archived")
+    run = requests.enqueue_agent_run(message="nightly report", session_id="sesArchived")
     claimed = requests.claim(run.id)
     assert claimed is not None
-    requests.complete(claimed, ok=False, error="backend exploded", task_id="task-archived")
+    requests.complete(claimed, ok=False, error="backend exploded")
 
     service = _drain_service(tmp_path, controller, sqlite, requests)
 
@@ -5496,13 +5453,12 @@ def test_a_replayed_notice_does_not_finalize_a_live_unrelated_turn(tmp_path: Pat
     controller, _dispatcher, touched = _live_turn_dispatcher()
 
     sqlite, requests = _store(tmp_path)
-    _task(sqlite, "task-live", deliver_key="slack::channel::C123")
     store = ScheduledTaskStore(tmp_path / "scheduled_tasks.json")
     store._sqlite = sqlite
     store.load()
-    run = requests.enqueue_task_run("task-live")
+    run = requests.enqueue_agent_run(message="go", deliver_key="slack::channel::C123")
     claimed = requests.claim(run.id)
-    requests.complete(claimed, ok=False, error="backend exploded", task_id="task-live")
+    requests.complete(claimed, ok=False, error="backend exploded")
 
     controller.platform_settings_managers = {}
     controller.session_turn_gate = None
@@ -11226,25 +11182,11 @@ def test_a_deleted_definition_binding_notice_drops_the_repin_command(tmp_path: P
 # a single trailing section is the cheapest thing to cherry-pick.
 
 
-def _ladder_task(
-    sqlite,
-    definition_id: str,
-    *,
-    first: str,
-    second: str,
-) -> None:
-    """A definition whose ladder has exactly TWO rungs, in a known order.
+def _enqueue_ladder_run(requests, *, first: str, second: str):
+    """An agent run whose first two rungs are its delivery key and caller scope."""
 
-    Rung (1) is the delivery key and rung (3) is caller provenance; the caller
-    carries a ``session_key`` and NOTHING else, because a ``platform`` +
-    ``user_id`` pair would add rung (4) and make "the walk continued" ambiguous
-    about which later rung it reached.
-    """
-
-    _task(
-        sqlite,
-        definition_id,
-        name="daily report",
+    return requests.enqueue_agent_run(
+        message="daily report",
         deliver_key=first,
         metadata={"created_by": {"caller": {"session_key": second}}},
     )
@@ -11285,16 +11227,14 @@ def test_a_raising_ladder_rung_does_not_abandon_the_rest_of_the_walk(
     from core.delivery_evidence import ACK_EVIDENCE_RECEIPT
 
     sqlite, requests = _store(tmp_path)
-    _ladder_task(
-        sqlite,
-        "task-raising-rung",
+    run = _enqueue_ladder_run(
+        requests,
         first="slack::channel::C-FIRST",
         second="slack::channel::C-SECOND",
     )
-    run = requests.enqueue_task_run("task-raising-rung")
     claimed = requests.claim(run.id)
     assert claimed is not None
-    requests.complete(claimed, ok=False, error="backend exploded", task_id="task-raising-rung")
+    requests.complete(claimed, ok=False, error="backend exploded")
 
     attempted: list[str] = []
 
@@ -11349,16 +11289,14 @@ def test_the_walk_deadline_still_cancels_through_a_rung(tmp_path: Path, monkeypa
     import core.scheduled_tasks as scheduled_tasks
 
     sqlite, requests = _store(tmp_path)
-    _ladder_task(
-        sqlite,
-        "task-cancel-rung",
+    run = _enqueue_ladder_run(
+        requests,
         first="slack::channel::C-HANG",
         second="slack::channel::C-NEVER",
     )
-    run = requests.enqueue_task_run("task-cancel-rung")
     claimed = requests.claim(run.id)
     assert claimed is not None
-    requests.complete(claimed, ok=False, error="backend exploded", task_id="task-cancel-rung")
+    requests.complete(claimed, ok=False, error="backend exploded")
 
     attempted: list[str] = []
 
@@ -12121,8 +12059,7 @@ def test_a_watch_that_outlives_its_delivery_target_dies_visibly(
         structured class ``delivery_target_missing``, and the DEFINITION's
         ``last_error``/``last_exit_code`` still describe the healthy waiter — the
         retry sentinel is never blamed;
-    (d) exactly one actionable notice reaches the workspace inbox, through the mandatory
-        workspace rung;
+    (d) exactly one short workspace notice names the Watch without exposing diagnostics;
     (e) a third owner replaying the same row neither duplicates nor erases it.
     """
 
@@ -12133,7 +12070,6 @@ def test_a_watch_that_outlives_its_delivery_target_dies_visibly(
     import core.failure_notices as failure_notices
     from core.watches import ManagedWatchService, ManagedWatchStore, WatchRuntimeStateStore
     from storage.agent_session_rows import WORKSPACE_NOTICE_SESSION_ID
-    from storage.background import NOTICE_PENDING
     from vibe import cli
     from vibe.i18n import t as i18n_t
 
@@ -12268,60 +12204,17 @@ def test_a_watch_that_outlives_its_delivery_target_dies_visibly(
         f"blamed the retry sentinel instead, which sends the operator upstream: {after}"
     )
 
-    # --- (d) exactly one actionable notice, in the workspace inbox ----------
-    #
-    # This half consumes the MANDATORY workspace rung (the other half of this round).
-    # Without it the ladder here holds one unusable rung: rung (5) manufactures
-    # ``avibe::project::sesd46nxp3cz5`` for a row that no longer exists, so
-    # ``persist_agent_message`` writes nothing, no receipt appears, and the receipt-only
-    # ack source correctly refuses the synthetic send id. Under round 12's
-    # only-when-nothing-resolved gate the fallback never fired (``rungs`` is not empty),
-    # all six attempts burned, and the notice dead-lettered with nothing written
-    # anywhere. That silent dead letter is #1060's 3.5 hours, reached through the notice
-    # layer instead of the definition row.
-    #
-    # The loop below is deliberately written to the WEAKER claim — drain until the notice
-    # leaves ``pending``, up to the full attempt budget — so it holds under both the
-    # retired final-attempt design and the round-14 rung, and it is not the assertion.
-    # Which attempt actually delivers is pinned by
-    # ``test_a_walk_whose_preferred_rungs_all_fail_lands_in_the_workspace_inbox``
-    # (the first one); what THIS case owns is that the real four-step field failure ends
-    # with one readable card rather than silence.
-    #
-    # AT LEAST ONCE, not exactly once: the contract is that no scripted run of this
-    # ladder may produce two messages, which is what "exactly one" below asserts. The
-    # residual duplicate window (a claimant that dies after the transport accepted) is
-    # documented on ``CLAIM_LEASE_SECONDS`` and is out of this case's reach.
+    # --- (d) no owner remains; only the short workspace notice is delivered ---
     sqlite_b, requests_b = _default_home_store_pair()
     drain = _execution_service(tmp_path, _live_turn_dispatcher()[0], sqlite_b, requests_b)
-    for _ in range(failure_notices.MAX_ATTEMPTS + 2):
-        state = str((sqlite_b.owed_failure_notice(claimed.id) or {}).get("state") or "")
-        if state not in {"", NOTICE_PENDING}:
-            break
-        # Rewind the backoff rather than sleeping through it, as every other retry
-        # test in this file does.
-        sqlite_b.update_owed_failure_notice(claimed.id, next_attempt_at=None)
-        asyncio.run(drain._drain_failure_notices())
+    asyncio.run(drain._drain_failure_notices())
 
     rows = _persisted_messages()
     assert [(row["platform"], row["type"], row["session_id"]) for row in rows] == [
         ("avibe", "notify", WORKSPACE_NOTICE_SESSION_ID)
     ], f"exactly one actionable notice, in the workspace inbox: {rows}"
     body = str(rows[0]["content_text"])
-    assert "lane-b-pr5" in body, f"the notice must name the watch that died: {body!r}"
-    assert i18n_t("harness.notice.class.deliveryTargetMissing", "en") in body, (
-        f"and name the class, not only the raw error line: {body!r}"
-    )
-    assert i18n_t("harness.notice.watchProcessingFailed", "en").split("{")[0] in body, (
-        f"the fallback must identify event processing rather than waiter failure: {body!r}"
-    )
-    assert i18n_t("harness.notice.watchRetired", "en") not in body, (
-        f"normal one-shot retirement is unrelated to the processing failure: {body!r}"
-    )
-    assert i18n_t("harness.notice.watchPaused", "en").split("{")[0].strip() not in body, (
-        "and must NOT offer ``vibe watch resume`` for a watch that retired — that is "
-        f"the same contradiction (a) closes, restated as copy: {body!r}"
-    )
+    assert body == i18n_t("harness.notice.watchFailedFallback", "en", name="lane-b-pr5")
     settled = sqlite_b.owed_failure_notice(claimed.id)
     assert settled["state"] == NOTICE_SENT, f"the notice must be marked delivered: {settled}"
 
@@ -13087,7 +12980,7 @@ def test_a_disabled_watchs_notice_copy_distinguishes_retired_from_paused(
 # the old outcome. That is the red half, run in the same file as the green one.
 
 
-def _threaded_slack_notice(sqlite, requests, definition_id: str) -> str:
+def _threaded_slack_notice(sqlite, requests, run_id: str) -> str:
     """One owed notice whose only rung is a THREADED Slack channel.
 
     The thread segment is load-bearing: every adapter's post-send bookkeeping is
@@ -13097,16 +12990,14 @@ def _threaded_slack_notice(sqlite, requests, definition_id: str) -> str:
 
     from storage.background import NOTICE_PENDING
 
-    _task(
-        sqlite,
-        definition_id,
-        name="daily report",
+    run = requests.enqueue_agent_run(
+        run_id=run_id,
+        message="daily report",
         deliver_key="slack::channel::C123::thread::1710000000.000100",
     )
-    run = requests.enqueue_task_run(definition_id)
     claimed = requests.claim(run.id)
     assert claimed is not None
-    requests.complete(claimed, ok=False, error="backend exploded", task_id=definition_id)
+    requests.complete(claimed, ok=False, error="backend exploded")
     assert sqlite.owed_failure_notice(run.id)["state"] == NOTICE_PENDING
     return run.id
 
@@ -13252,19 +13143,16 @@ def test_the_pre_guard_adapter_shape_resends_an_already_delivered_notice(
 
     _migrated_state_db()
     sqlite, requests = _store(tmp_path)
-    _task(
-        sqlite,
-        "task-preguard",
-        name="daily report",
+    run = requests.enqueue_agent_run(
+        message="daily report",
         deliver_key="slack::channel::C123::thread::1710000000.000100",
         metadata={
             "created_by": {"caller": {"session_key": "slack::channel::C999::thread::1710000000.000200"}}
         },
     )
-    run = requests.enqueue_task_run("task-preguard")
     claimed = requests.claim(run.id)
     assert claimed is not None
-    requests.complete(claimed, ok=False, error="backend exploded", task_id="task-preguard")
+    requests.complete(claimed, ok=False, error="backend exploded")
 
     controller, _dispatcher, _touched = _live_turn_dispatcher()
     inner, _accepted = _slack_bot_with_broken_bookkeeping()
@@ -13361,7 +13249,7 @@ def test_a_real_send_failure_is_still_undelivered(tmp_path: Path) -> None:
 #   (``test_an_archived_session_ladder_holds_exactly_one_workspace_rung``).
 
 
-def _dead_binding_notice(sqlite, requests, definition_id: str, *, session_id: str = "sesGone"):
+def _dead_binding_notice(sqlite, requests, run_id: str, *, session_id: str = "sesGone"):
     """One owed notice whose ONLY preferred rung names a session row that does not exist.
 
     No ``deliver_key`` (rung 1 empty), no ``created_by`` provenance (rungs 3 and 4
@@ -13373,11 +13261,10 @@ def _dead_binding_notice(sqlite, requests, definition_id: str, *, session_id: st
 
     from storage.background import NOTICE_PENDING
 
-    _task(sqlite, definition_id, name="nightly report", session_id=session_id)
-    run = requests.enqueue_task_run(definition_id)
+    run = requests.enqueue_agent_run(run_id=run_id, message="nightly report", session_id=session_id)
     claimed = requests.claim(run.id)
     assert claimed is not None
-    requests.complete(claimed, ok=False, error="backend exploded", task_id=definition_id)
+    requests.complete(claimed, ok=False, error="backend exploded")
     assert sqlite.owed_failure_notice(run.id)["state"] == NOTICE_PENDING
     return run.id
 
@@ -13598,17 +13485,14 @@ def test_an_archived_session_ladder_holds_exactly_one_workspace_rung(
     _workbench_session("sesArchivedDup", project="proj-archived-dup", status="archived")
 
     sqlite, requests = _store(tmp_path)
-    _task(
-        sqlite,
-        "task-archived-dup",
-        name="nightly report",
+    run = requests.enqueue_agent_run(
+        message="nightly report",
         deliver_key="slack::channel::C123::thread::1710000000.000100",
         session_id="sesArchivedDup",
     )
-    run = requests.enqueue_task_run("task-archived-dup")
     claimed = requests.claim(run.id)
     assert claimed is not None
-    requests.complete(claimed, ok=False, error="backend exploded", task_id="task-archived-dup")
+    requests.complete(claimed, ok=False, error="backend exploded")
 
     service = _drain_service(tmp_path, controller, sqlite, requests)
     rungs = service._failure_notice_targets(sqlite.get_run(run.id))
@@ -13781,9 +13665,9 @@ def test_an_unwritable_workspace_inbox_still_dead_letters_visibly(
     assert "without a persisted receipt" in (notice["error"] or ""), (
         f"and it must say why the last rung was refused: {notice['error']}"
     )
-    # The definition-level surface is unchanged either way, so the dead letter is
-    # still discoverable by somebody who goes looking.
-    assert sqlite.definition_health("task-dead-binding-unwritable")["health"] == "failing"
+    # A failed transport doesn't overwrite the run's original failure.
+    run = sqlite.get_run(run_id)
+    assert (run["status"], run["error"]) == ("failed", "backend exploded")
 
 
 # --- group N: the creation origin the notice names -------------------------
@@ -14074,56 +13958,21 @@ def test_an_unmappable_origin_platform_takes_no_line_rather_than_leaking_itself(
 
 
 def test_a_captured_origin_lights_up_the_scope_and_owner_dm_rungs(tmp_path: Path) -> None:
-    """D5's designed ladder shape, finally REACHABLE.
-
-    Rungs (3) and (4) have always read ``caller["session_key"]`` / ``caller["scope_id"]``
-    and ``caller["platform"]`` / ``caller["user_id"]`` — fields NOTHING in the codebase
-    had ever written. They were dead code: every ladder skipped straight from the bound
-    session to the workbench rung, and the owner DM the plan specifies had never once
-    fired. The origin capture is what lights them up, and this is the consequence to own
-    loudly rather than discover in the field: for newly created definitions an owner DM
-    is now a real delivery attempt.
-
-    NO RED OF ITS OWN, stated plainly because the honest answer is more useful than a
-    manufactured one. Overlaid at 3578f2b6 (round 11) with the same hand-written
-    ``created_by`` metadata, the ladder came back as
-
-        ``[('slack::channel::C999', None),
-           ('slack::channel::C0123::thread::1710000000.000100', None),
-           ('slack::user::U0AUTHOR', None)]``
-
-    — rungs (3) and (4) already resolved correctly. The reading logic was never the
-    defect; nothing in the product ever WROTE those fields, which is what
-    ``tests/test_caller_context.py``'s capture test is red on at that same commit. The
-    only assertion below that would fail at 3578f2b6 is the trailing workspace rung, and
-    that belongs to round 14's always-append change, not to this one. So this is a
-    consequence test: it pins that the capture makes D5's designed shape REACHABLE, and
-    it is the test that will fail if a future change to the origin key set silently
-    unlights the owner DM again.
-
-    ORDER is asserted, not just membership: the definition's own delivery key first, then
-    the creating conversation, then the owner DM, then the workbench rung, and the
-    reserved workspace rung last on every ladder (round-14 always-append). A DM that
-    preceded the definition's own channel would move a routine failure notice out of the
-    shared conversation the team watches and into one person's inbox.
-    """
+    """A non-definition failure can still reach the creating thread and then its owner DM."""
 
     from storage.agent_session_rows import WORKSPACE_NOTICE_SESSION_ID
 
     sqlite, requests = _store(tmp_path)
-    _task(
-        sqlite,
-        "task-origin-ladder",
-        name="nightly report",
+    run = requests.enqueue_agent_run(
+        message="nightly report",
         deliver_key="slack::channel::C999",
         metadata=_origin_metadata(_SLACK_ORIGIN_CALLER),
     )
-    run_id = _failed_run(sqlite, requests, "task-origin-ladder")
 
     service = _drain_service(tmp_path, _StubShell(), sqlite, requests)
     rungs = [
         (target.to_key(), session_id)
-        for target, session_id in service._failure_notice_targets(sqlite.get_run(run_id))
+        for target, session_id in service._failure_notice_targets(sqlite.get_run(run.id))
     ]
 
     assert rungs == [
@@ -14140,26 +13989,8 @@ def test_a_captured_origin_lights_up_the_scope_and_owner_dm_rungs(tmp_path: Path
     assert "slack::channel::C0123" not in [key for key, _ in rungs]
 
 
-def test_the_workspace_card_carries_the_creation_origin(
-    tmp_path: Path,
-) -> None:
-    """The half of the gate that is about the WORKSPACE notice, not the owner DM.
-
-    RED at the CURRENT HEAD (d2c3bf31), pre-change — not at 3578f2b6, because the
-    workspace-notifications rung, its reserved session and its receipt-only ack policy are
-    all round-12-and-later symbols this test imports. At HEAD the card was persisted with
-    a body that named no origin and carried no URL; the red is the absence of the origin
-    line in ``content_text``, and it is the same absence the ``_failure_notice_body``
-    tests above prove against the older baseline.
-
-    THE SCENARIO IS THE POINT, and it is the one where the origin matters most: a
-    definition created in a Slack thread, in an install whose Slack transport is no longer
-    configured. ``validate_platform`` refuses, so ``_build_context`` raises and BOTH origin
-    rungs are unusable — the disposal every unusable rung gets. The workspace card is then
-    the only place the failure surfaces, and it is the only place the user can learn which
-    Slack thread to go look at. Without the origin the card names a definition id and a
-    dead end.
-    """
+def test_workspace_task_notice_does_not_broadcast_its_creation_origin(tmp_path: Path) -> None:
+    """A missing creator does not turn the Slack origin into a failure recipient."""
 
     from storage.agent_session_rows import WORKSPACE_NOTICE_SESSION_ID
     from storage.background import NOTICE_SENT
@@ -14176,32 +14007,21 @@ def test_the_workspace_card_carries_the_creation_origin(
         deliver_key="slack::channel::C0123::thread::1710000000.000100",
         metadata=_origin_metadata(_SLACK_ORIGIN_CALLER),
     )
-    run_id = _failed_run(sqlite, requests, "task-origin-workspace")
-
     service = _real_translator(_drain_service(tmp_path, controller, sqlite, requests), "en")
-
-    def _no_slack_transport(platform: str) -> None:
-        if platform == "slack":
-            raise ValueError("unsupported task platform: slack")
-
-    service.validate_platform = _no_slack_transport
+    run = requests.enqueue_task_run("task-origin-workspace", task=service.store.get_task("task-origin-workspace"))
+    claimed = requests.claim(run.id)
+    assert claimed is not None
+    requests.complete(claimed, ok=False, error="backend exploded")
 
     asyncio.run(service._drain_failure_notices())
 
     rows = _persisted_messages()
     assert [(row["type"], row["session_id"]) for row in rows] == [
         ("notify", WORKSPACE_NOTICE_SESSION_ID)
-    ], f"the premise: only the workspace rung could be delivered to: {rows}"
-    assert sqlite.owed_failure_notice(run_id)["state"] == NOTICE_SENT
-
-    card = rows[0]["content_text"]
-    assert i18n_t("harness.notice.origin", "en").split("{")[0].strip() in card, (
-        f"the workspace card must name the conversation it came from: {card}"
-    )
-    assert "C0123" in card and "1710000000.000100" in card
-    assert _SLACK_ORIGIN_PERMALINK in card, (
-        f"and give the user a way back to it: {card}"
-    )
+    ]
+    assert _avibe_sends(controller) == [WORKSPACE_NOTICE_SESSION_ID]
+    assert sqlite.owed_failure_notice(run.id)["state"] == NOTICE_SENT
+    assert rows[0]["content_text"] == i18n_t("harness.notice.taskFailedFallback", "en", name="nightly report")
 
 
 # --- command-task notice copy (tests/scenarios/harness_command_task) -------
@@ -14590,25 +14410,25 @@ def _capture_notice_emissions(monkeypatch) -> list[dict]:
     return emitted
 
 
-def test_a_failed_command_fire_delivers_exactly_one_command_aware_notice(
-    tmp_path: Path, monkeypatch
+@pytest.mark.parametrize("policy,outcomes", [
+    ("agent", [("A", True), ("A", True)]),
+    ("auto", [("A", False), ("A", True), ("B", False), ("B", True)]),
+])
+def test_an_ownerless_failed_command_fire_delivers_only_a_workspace_summary(
+    tmp_path: Path, monkeypatch, policy, outcomes,
 ) -> None:
-    """SCT-001 — closed loop: a real failing command fire, one command-aware notice.
+    """SCT-001: preserve command diagnostics on the run, not in an outbound notice."""
 
-    Everything real except the outbound send: the subprocess actually runs and exits
-    nonzero, ``_execute_claimed_request`` settles the row through the executor's own
-    path (stamping ``exit_code``/``stderr`` and the owed notice), and
-    ``_drain_failure_notices`` walks the ladder to the definition's delivery key. ONE
-    notice, because the streak machinery is keyed on the definition and a second pass
-    must see the acknowledgement.
-    """
+    from storage.agent_session_rows import WORKSPACE_NOTICE_SESSION_ID
+    from vibe.i18n import t as i18n_t
 
     sqlite, requests = _store(tmp_path)
     _command_task(
         sqlite,
         "task-sct-001",
         name="nightly sync",
-        shell_command="echo boom >&2; exit 7",
+        shell_command="cat reason >&2; exit 7",
+        metadata={"on_failure": policy},
         cwd=str(tmp_path),
         timeout_seconds=30,
     )
@@ -14616,21 +14436,19 @@ def test_a_failed_command_fire_delivers_exactly_one_command_aware_notice(
     emitted = _capture_notice_emissions(monkeypatch)
     service = _real_translator(_command_fire_service(tmp_path, sqlite, requests), "en")
 
-    run = _fire_command_task(service, "task-sct-001")
-    assert run["status"] == "failed", f"the premise: the fire failed: {run['status']!r}"
-    assert run["exit_code"] == 7, f"the row must carry the exit code: {run['exit_code']!r}"
-
-    asyncio.run(service._drain_failure_notices())
-
-    assert len(emitted) == 1, f"exactly one notice for one failed fire: {emitted}"
-    assert (emitted[0]["platform"], emitted[0]["channel_id"]) == ("slack", "C1")
-
-    body = emitted[0]["body"]
-    assert "echo boom >&2; exit 7" in body, f"the delivered notice must name the command: {body}"
-    assert _notice_prefix("harness.notice.commandLine") in body, body
-    assert "7" in body.split(_notice_prefix("harness.notice.commandExit"))[1].splitlines()[0], (
-        f"and the exit code the fire actually produced: {body}"
-    )
+    for reason, should_send in outcomes:
+        (tmp_path / "reason").write_text(reason)
+        run = _fire_command_task(service, "task-sct-001")
+        assert run["status"] == "failed" and run["exit_code"] == 7 and run["stderr"].strip() == reason
+        emitted.clear()
+        asyncio.run(service._drain_failure_notices())
+        if should_send:
+            message, = emitted
+            assert (message["platform"], message["channel_id"]) == ("avibe", WORKSPACE_NOTICE_SESSION_ID)
+            assert message["body"] == i18n_t("harness.notice.taskFailedFallback", "en", name="nightly sync")
+            assert sqlite.owed_failure_notice(run["id"])["state"] == NOTICE_SENT
+        else:
+            assert not emitted and sqlite.owed_failure_notice(run["id"]) is None
 
     emitted.clear()
     asyncio.run(service._drain_failure_notices())

@@ -1,0 +1,235 @@
+"""Task failure delivery is an existing-Session handoff, not an outbound notification."""
+import asyncio
+from unittest.mock import AsyncMock
+
+import pytest
+
+from storage.agent_session_rows import WORKSPACE_NOTICE_SESSION_ID
+from storage.background import COMMAND_SNAPSHOT_METADATA_KEY
+from storage.db import get_cached_sqlite_engine
+from storage.messages_service import get_message
+from tests.test_harness_failure_visibility import (
+    _drain_service, _live_turn_dispatcher, _migrated_state_db, _persisted_messages,
+    _real_translator, _store, _task, _watch, _workbench_session,
+)
+
+
+@pytest.mark.parametrize('case', ['explicit', 'creator', 'absent', 'archived', 'deleted', 'refused'])
+def test_definition_failure_handoff_or_single_plain_notice(tmp_path, case):
+    """A delivery address is not an owner; archived/refused targets do not get a second try."""
+    _migrated_state_db()
+    sqlite, requests = _store(tmp_path)
+    controller, _, _ = _live_turn_dispatcher()
+    creator = None if case == 'absent' else 'sesCreator'
+    if creator:
+        _workbench_session(creator, project='proj-origin', visibility='background')
+    target = 'sesExplicit' if case != 'absent' else None
+    if case not in ('deleted', 'absent'):
+        _workbench_session(target, project='proj-run', status='archived' if case == 'archived' else 'active')
+    _task(sqlite, 'daily', name='Digest', session_id=target,
+          session_policy='create_once' if case == 'creator' else 'existing',
+          metadata={'created_by': {'caller': {'session_id': creator}}} if creator else {},
+          deliver_key='slack::channel::must-not-report-here')
+    service = _real_translator(_drain_service(tmp_path, controller, sqlite, requests), 'zh')
+    fire = requests.enqueue_task_run('daily', task=service.store.get_task('daily'))
+    requests.complete(requests.claim(fire.id), ok=False, error='private stderr: exit code 42', task_id='daily')
+    asyncio.run(service._drain_failure_notices())
+    pending = requests.list_pending()
+    if case in ('creator', 'explicit', 'refused'):
+        assert len(pending) == 1
+        report = pending[0]
+        assert report.session_id == (creator if case == 'creator' else target)
+        assert report.parent_run_id == fire.id and report.session_policy == 'existing'
+        assert 'private stderr' in report.prompt
+        assert not _persisted_messages()
+        if case != 'refused':
+            asyncio.run(service._drain_failure_notices())
+            assert [r.id for r in requests.list_pending()] == [report.id]
+            return
+        # Admission can still refuse an enqueued report. Its failed Run must
+        # fall back exactly once, with the original name/creator, not recurse.
+        requests.complete(requests.claim(report.id), ok=False, error='session refused')
+        asyncio.run(service._drain_failure_notices())
+    assert not requests.list_pending()
+    [message] = _persisted_messages()
+    assert message['session_id'] == WORKSPACE_NOTICE_SESSION_ID
+    with get_cached_sqlite_engine().connect() as conn:
+        public = get_message(conn, message['id'])
+    assert 'Digest' in public['text'] and '。' in public['text']
+    assert all(x not in public['text'] for x in ('private stderr', '42', 'vibe ', '\n', 'session refused'))
+    assert public['content'].get('failure_source') == ({'session_id': creator, 'retry': False} if creator else None)
+
+
+def test_failure_after_the_agent_accepted_a_report_does_not_notify_workspace(tmp_path):
+    from core.scheduled_tasks import TaskExecutionStore
+    from storage import message_deliveries as deliveries
+    from storage.background import attach_agent_run_delivery_in_connection
+    from tests.test_harness_failure_visibility import _execution_service
+    from tests.test_watches import _bare_watch_session_row
+
+    requests = TaskExecutionStore()
+    store = requests.sqlite_backend
+    owner = _bare_watch_session_row(workdir=tmp_path, anchor='owner')
+    report = requests.enqueue_hook_send(session_id=owner, session_key='', session_policy='existing',
+                                        run_type='watch', prompt='handle waiter failure',
+                                        metadata={'watch_hook_outcome': 'waiter_failure'})
+    claimed = requests.claim(report.id)
+    with store.engine.begin() as conn:
+        delivery = deliveries.enqueue_queued(conn, scope_id=None, session_id=owner, text=report.prompt)
+        assert attach_agent_run_delivery_in_connection(conn, report.id, session_id=owner, delivery_id=delivery['id'])
+        deliveries.claim_start_batch(conn, turn_id='report-turn', session_id=owner, backend='codex',
+                                     deliveries=[delivery], dispatch_text=report.prompt)
+        turn = deliveries.get_turn(conn, 'report-turn')
+        assert deliveries.bind_native_start(conn, 'report-turn', expected_version=int(turn['version']),
+                                            runtime_key='key', runtime_turn_id='runtime-turn', native_turn_id='native')
+        assert deliveries.materialize_start_acceptance(conn, turn_id='report-turn', evidence={'kind': 'native_start'})
+    requests.complete(claimed, ok=False, error='backend disconnected after accepting the report')
+    service = _execution_service(tmp_path, _live_turn_dispatcher()[0], store, requests)
+    asyncio.run(service._drain_failure_notices())
+    assert store.owed_failure_notice(report.id)['skip_reason'] == 'owner_accepted'
+    assert not any(m['session_id'] == WORKSPACE_NOTICE_SESSION_ID for m in _persisted_messages())
+
+
+@pytest.mark.parametrize(('source', 'remote', 'after'), [
+    ('scheduler', True, 'edit'),
+    ('scheduler', False, 'edit'),
+    ('manual-id', True, 'delete'),
+    ('manual-id', False, 'delete'),
+])
+def test_handoff_uses_owner_and_authority_of_executed_definition(tmp_path, source, remote, after):
+    """Neither the queued definition nor a later edit can grant authority for this failure."""
+    from tests.scenarios.permissions.test_cli_invocation_authority import _pair_instance, _snapshot
+
+    _migrated_state_db()
+    _pair_instance()
+    auth = _snapshot('editor') if remote else None
+    sqlite, requests = _store(tmp_path)
+    controller, _, _ = _live_turn_dispatcher()
+    _workbench_session('sesOwner', project='proj-owner', visibility='background')
+    _workbench_session('sesOther', project='proj-other')
+    _task(sqlite, 'daily', session_id='sesOther', session_policy='existing',
+          metadata={'resource_user_context': {'sub': 'prior-editor'}})
+    service = _drain_service(tmp_path, controller, sqlite, requests)
+    queued = (requests.enqueue_task_run('daily', source_kind='scheduler', task=service.store.get_task('daily'))
+              if source == 'scheduler' else requests.enqueue_task_run('daily'))
+    metadata = {'created_by': {'caller': {'session_id': 'sesOwner'}}}
+    if auth is not None:
+        metadata['resource_user_context'] = auth
+    _task(sqlite, 'daily', session_id='sesOther', session_policy='create_once', metadata=metadata)
+    service.store.load()
+    service._execute_request = AsyncMock(return_value='backend failure')
+    service._reconcile_jobs_off_loop = AsyncMock()
+    asyncio.run(service._execute_claimed_request(requests.claim(queued.id)))
+    service._execute_request.assert_awaited_once()
+    user_context = service._execute_request.await_args.kwargs['user_context']
+    assert (user_context.subject if user_context else None) == (auth['sub'] if auth else None)
+    assert sqlite.get_run(queued.id)['error'] == 'backend failure'
+    if after == 'delete':
+        assert sqlite.remove_task('daily')
+    else:
+        later_metadata = {} if remote else {'resource_user_context': _snapshot('editor')}
+        _task(sqlite, 'daily', session_id='sesOther', session_policy='existing', metadata=later_metadata)
+    service.store.load()
+    asyncio.run(service._drain_failure_notices())
+    [report] = requests.list_pending()
+    assert report.parent_run_id == queued.id and report.session_id == 'sesOwner'
+    assert report.metadata.get('resource_user_context') == auth
+    assert not _persisted_messages()
+
+
+def test_raw_manual_command_uses_executed_record_only_policy(tmp_path):
+    sqlite, requests = _store(tmp_path)
+    controller, _, _ = _live_turn_dispatcher()
+    _task(sqlite, 'quiet', shell_command='false', metadata={'on_failure': 'none'})
+    service = _drain_service(tmp_path, controller, sqlite, requests)
+    queued = requests.enqueue_task_run('quiet')
+    service._execute_task = AsyncMock(side_effect=RuntimeError('before spawn'))
+    asyncio.run(service._execute_claimed_request(requests.claim(queued.id)))
+    run = sqlite.get_run(queued.id)
+    assert run['error'] == 'before spawn'
+    assert run['metadata'][COMMAND_SNAPSHOT_METADATA_KEY]['shell'] == 'false'
+    assert run['metadata']['on_failure'] == 'none'
+    assert sqlite.owed_failure_notice(queued.id) is None
+
+
+def test_watch_handoff_keeps_the_immutable_request_authority(tmp_path):
+    _migrated_state_db()
+    sqlite, requests = _store(tmp_path)
+    controller, _, _ = _live_turn_dispatcher()
+    _workbench_session('sesOwner', project='proj-watch')
+    _watch(sqlite, 'watch', session_id='sesOwner')
+    auth = {'sub': 'watch-editor'}
+    hook = requests.enqueue_hook_send(session_id='sesOwner', session_key='', session_policy='existing',
+                                      run_type='watch', definition_id='watch', prompt='event',
+                                      metadata={'resource_user_context': auth})
+    requests.complete(requests.claim(hook.id), ok=False, error='backend failure')
+    assert sqlite.remove_task('watch')  # The definition-table soft delete is shared by Tasks and Watches.
+    service = _drain_service(tmp_path, controller, sqlite, requests)
+    asyncio.run(service._drain_failure_notices())
+    [report] = requests.list_pending()
+    assert report.session_id == 'sesOwner' and report.metadata['resource_user_context'] == auth
+
+
+def test_pre_snapshot_task_cannot_borrow_a_local_definition_at_drain(tmp_path):
+    _migrated_state_db()
+    sqlite, requests = _store(tmp_path)
+    controller, _, _ = _live_turn_dispatcher()
+    _workbench_session('sesOwner', project='proj-owner')
+    _task(sqlite, 'daily', session_id='sesOwner', session_policy='existing', metadata={})
+    service = _drain_service(tmp_path, controller, sqlite, requests)
+    # Released scheduler rows carried the target, but stripped origin authority.
+    queued = requests.enqueue_task_run('daily')
+    requests.complete(requests.claim(queued.id), ok=False, error='legacy failure', session_id='sesOwner')
+    asyncio.run(service._drain_failure_notices())
+    assert not requests.list_pending()
+    [notice] = _persisted_messages()
+    assert notice['session_id'] == WORKSPACE_NOTICE_SESSION_ID
+
+
+def test_steered_runs_delivered_callback_does_not_report_the_origin_watch_failure(tmp_path):
+    """The fallback election decides who delivers, not which Session owns the failure."""
+    from tests.test_harness_failure_visibility import _callback_session, _persist_callback_receipt
+
+    _migrated_state_db()
+    sqlite, requests = _store(tmp_path)
+    controller, _, _ = _live_turn_dispatcher()
+    _workbench_session('sesWatchOwner', project='proj-watch', visibility='background')
+    _callback_session(sqlite)
+    _watch(sqlite, 'watch', session_id='sesWatchOwner')
+    im_target = 'slack::channel::not-the-failure-owner'
+    origin = requests.enqueue_hook_send(session_id='sesWatchOwner', session_key='', session_policy='existing',
+                                        run_type='watch', definition_id='watch', prompt='event', deliver_key=im_target)
+    steered = requests.enqueue_agent_run(message='extra work', session_id='sesWatchOwner',
+                                         source_kind='agent', callback_session_id='ses-callback-target', deliver_key=im_target)
+    participants = [origin.id, steered.id]
+    for run_id in participants:
+        assert requests.claim(run_id)
+    sqlite.record_turn_run_outputs(participants, output_id='terminal', text='', terminal_status='failed',
+                                   error='event processor disconnected', provenance={
+                                       'turn_id': 'shared-turn', 'turn_failure_notification': {
+                                           'failure_id': 'turn:shared-turn', 'delivered': False,
+                                           'fallback_run_id': steered.id, 'harness_failure_origin_run_id': origin.id,
+                                       },
+                                   })
+    notice = sqlite.owed_failure_notice(steered.id)
+    assert notice['turn_fallback_run_id'] == steered.id and notice['harness_failure_origin_run_id'] == origin.id
+
+    callback = requests.enqueue_agent_run(message='report to sender', session_id='ses-callback-target',
+                                          source_kind='callback', parent_run_id=steered.id)
+    sqlite.update_callback_status(steered.id, status='sent', callback_run_id=callback.id)
+    requests.complete(requests.claim(callback.id), ok=True)
+    _persist_callback_receipt(sqlite, callback.id, text='delivered to the delegated sender')
+    assert sqlite.turn_callback_state('shared-turn', participant_run_ids=participants) == 'sent'
+
+    service = _real_translator(_drain_service(tmp_path, controller, sqlite, requests), 'en')
+    asyncio.run(service._drain_failure_notices())
+    asyncio.run(service._drain_failure_notices())
+    [report] = requests.list_pending()
+    assert (report.source_kind, report.parent_run_id, report.session_id) == (
+        'harness_failure_report', origin.id, 'sesWatchOwner',
+    )
+    assert not report.deliver_key and not report.post_to
+    assert 'event processor disconnected' in report.prompt
+    assert sqlite.owed_failure_notice(steered.id)['state'] == 'sent'
+    assert not controller.im_client.sent
+    assert not _persisted_messages()

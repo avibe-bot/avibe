@@ -85,6 +85,7 @@ import {
   taskCommandPreview,
   taskIsCommand,
   taskOnFailure,
+  taskOnFailureLabelKey,
   taskTimeout,
   waiterExpectedAlive,
 } from './harnessLifecycle';
@@ -1438,7 +1439,7 @@ export const TaskDetail: React.FC<TaskDetailProps> = ({ task, agent, onToggleEna
           block below mean "only when this fails". */}
       {isCommand && (
         <DetailField label={t('harness.detail.onFailure')}>
-          <span className="text-[12px] text-foreground">{t(`harness.onFailure.${failurePolicy}`)}</span>
+          <span className="text-[12px] text-foreground">{t(`harness.onFailure.${taskOnFailureLabelKey(task)}`)}</span>
         </DetailField>
       )}
       {routesSomewhere && (

@@ -1984,8 +1984,9 @@ def test_agent_service_releases_gate_when_exception_terminal_emit_fails() -> Non
     asyncio.run(_run())
 
 
-def test_agent_service_reports_backend_failure_before_releasing_runtime_turn() -> None:
-    """A caller-owned failure receipt must reach settlement before Turn release."""
+@pytest.mark.parametrize("trigger", ["watch", "agent_run"])
+def test_agent_service_reports_backend_failure_before_releasing_runtime_turn(trigger: str) -> None:
+    """Settlement records who still owes the failure before the runtime gate opens."""
 
     async def _run() -> None:
         from core.backend_failure import emit_backend_failure
@@ -1999,7 +2000,7 @@ def test_agent_service_reports_backend_failure_before_releasing_runtime_turn() -
         request.context.platform_specific = {
             "turn_token": "turn-backend-failure",
             "task_execution_id": "run-backend-failure",
-            "task_trigger_kind": "watch",
+            "task_trigger_kind": trigger,
         }
         emitted: list[tuple[str, object, str]] = []
 
@@ -2029,15 +2030,16 @@ def test_agent_service_reports_backend_failure_before_releasing_runtime_turn() -
         with pytest.raises(RuntimeError, match="backend failed"):
             await service.handle_message("claude", request)
 
-        assert [message_type for message_type, _output, _token in emitted] == [
-            "notify",
-            "result",
-        ]
+        delivered = trigger == "agent_run"
+        assert [message_type for message_type, _output, _token in emitted] == (
+            ["notify", "result"] if delivered else ["result"]
+        )
         terminal = emitted[-1][1]
         assert terminal.metadata["turn_failure_notification"] == {
             "failure_id": "turn:turn-backend-failure",
-            "ack_evidence": "delivery_only",
-            "delivered": True,
+            "ack_evidence": "delivery_only" if delivered else None,
+            "delivered": delivered,
+            **({} if delivered else {"harness_failure_origin_run_id": "run-backend-failure"}),
         }
         assert all(token for _message_type, _output, token in emitted)
         assert request.failure_handled is True

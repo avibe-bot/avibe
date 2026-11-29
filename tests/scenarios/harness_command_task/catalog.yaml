@@ -16,12 +16,12 @@ status_legend:
   planned: scenario id reserved, coverage not written yet
 scenarios:
   - id: SCT-001
-    name: a failed command fire produces exactly one command-aware failure notice
+    name: an ownerless failed command fire delivers only a workspace summary
     status: covered
     kind: failure
     layer: scenario
     backend: shared
-    test: tests/test_harness_failure_visibility.py::test_a_failed_command_fire_delivers_exactly_one_command_aware_notice
+    test: tests/test_harness_failure_visibility.py::test_an_ownerless_failed_command_fire_delivers_only_a_workspace_summary
   - id: SCT-002
     name: a successful command fire notifies nowhere
     status: covered
@@ -470,19 +470,12 @@ scenarios:
     # store now owns the difference (``settle_recovered_run``), so the caller has one path
     # instead of a supported-store branch that silently does nothing.
   - id: SCT-047
-    name: a per-run command records the directory it was described in
+    name: a command cannot allocate a new Session for escalation
     status: covered
     kind: routing
     layer: unit
     backend: shared
-    test: tests/test_cli_task_command.py::test_task_add_per_run_command_records_the_directory_it_was_described_in
-    # ``--create-session-per-run`` stores no ``cwd`` on purpose: that Session is created at
-    # escalation and its workdir resolved then. A command cannot wait for it -- it fires on
-    # the next tick out of the definition's ``cwd`` -- so the documented
-    # ``--shell './scripts/sync.sh'`` ran from ``~/.avibe``, where the script does not
-    # exist and a relative write lands in persisted state. The invocation directory is
-    # recorded for the command's half only: ``session_workdir`` stays unset, or a
-    # scope-bound definition would stop following its Scope's workdir.
+    test: tests/test_cli_task_command.py::test_task_add_cannot_create_a_failure_owner
   - id: SCT-048
     name: a command with nothing to inherit runs where Agent work runs
     status: covered
@@ -562,23 +555,12 @@ scenarios:
     # The working directory is shown for the first time on this pane in the same pass: it
     # was unanswerable from the UI even once SCT-050 could store one.
   - id: SCT-053
-    name: a command task's directory and its Session's survive a policy change separately
+    name: a command cannot change its owner to a per-run Session
     status: covered
     kind: routing
     layer: unit
     backend: shared
-    test: tests/test_cli_task_command.py::test_task_update_retarget_does_not_promote_a_command_cwd_onto_a_new_session
-    # Retargeting at ``--create-session``/``--create-session-per-run`` without naming a
-    # directory carries forward the stored one, reading it off ``task.cwd``. That is the
-    # right source while ``cwd`` has one meaning -- for a message task it IS the Session's
-    # directory -- and the wrong one the moment SCT-050 let the two differ: the command's
-    # directory was promoted into the new Session's placement, so an escalation Session
-    # stopped inheriting from its Scope with nothing in the edit saying so. The Session
-    # half now comes from ``metadata["session_workdir"]``, which a bound definition never
-    # had and a per-run definition leaves unset on purpose (SCT-047). The command half
-    # comes from its own stored value, which also stops a policy change from re-stamping
-    # the directory the UPDATE happened to run from -- SCT-051's rule in the lane the
-    # explicit flag does not cover.
+    test: tests/test_cli_task_command.py::test_task_update_cannot_create_a_replacement_failure_owner
   - id: SCT-054
     name: nothing is called an escalation on a command task that escalates to no one
     status: covered
@@ -613,19 +595,12 @@ scenarios:
     # the terminal fallback, asserted on the copy in ``en`` and ``zh`` because that is
     # where the claim lives.
   - id: SCT-056
-    name: a replacement reusable Session is reserved where the Session belongs, not where the command runs
+    name: updating a legacy reusable command cannot reserve a replacement Session
     status: covered
     kind: routing
     layer: unit
     backend: shared
-    test: tests/test_cli_task_command.py::test_task_update_reserves_a_replacement_session_without_the_commands_directory
-    # SCT-053 split the two halves of ``cwd`` on the read side, then handed the reservation
-    # ``cwd`` -- the variable ``_command_definition_spawn_cwd`` had just overwritten with
-    # the COMMAND's answer. So ``--create-session`` on a command task pinned to a build
-    # directory reserved its replacement escalation Session in that build directory instead
-    # of letting it inherit from its Scope: the defect SCT-053 closed, reintroduced one
-    # line later and through the same field. The reservation reads the Session half it was
-    # always meant to. The add path carried the identical line and is fixed with it.
+    test: tests/test_cli_task_command.py::test_task_update_cannot_create_a_replacement_failure_owner
   - id: SCT-057
     name: repointing a reserved command task's directory does not replace the Session it escalates to
     status: covered

@@ -4202,6 +4202,97 @@ _DEFINITION_EXISTS_SELECT = (
 )
 
 
+@pytest.mark.parametrize("owner", ["explicit", "creator", "absent", "unavailable"])
+def test_terminal_watch_failure_reaches_only_its_owner_or_single_workspace_notice(
+    tmp_path: Path, monkeypatch, owner: str,
+) -> None:
+    """The actual failure outbox + replay must never start a success Session or use its IM override."""
+    from unittest.mock import AsyncMock
+
+    from core.scheduled_tasks import WORKSPACE_NOTICE_SESSION_ID
+    from tests.test_harness_failure_visibility import (
+        _execution_service, _live_turn_dispatcher, _persisted_messages,
+    )
+
+    store, requests = ManagedWatchStore(), TaskExecutionStore()
+    creator = _bare_watch_session_row(workdir=tmp_path, anchor="creator") if owner != "absent" else None
+    explicit = _bare_watch_session_row(workdir=tmp_path, anchor="explicit") if owner == "explicit" else None
+    if owner == "unavailable":
+        creator = "sesCreatorIsGone"
+    metadata = {"created_by": {"caller": {"session_id": creator}}} if creator else {}
+    watch = store.add_watch(
+        name="CI waiter", session_key="", session_id=explicit,
+        session_policy="existing" if explicit else "create_per_run", metadata=metadata,
+        shell_command="exit 7", command=[], prefix="Act on a green build.", cwd=None, mode="once",
+        timeout_seconds=5, lifetime_timeout_seconds=0, retry_exit_codes=[75], retry_delay_seconds=0,
+        post_to=None, deliver_key="slack::channel::success-feed",
+    )
+    watcher = ManagedWatchService(controller=SimpleNamespace(), store=store, request_store=requests,
+                                  runtime_store=WatchRuntimeStateStore(tmp_path / "runtime.json"))
+    watcher._running = True
+    watcher._requires_service_lease = False
+    monkeypatch.setattr(watcher, "_run_cycle", AsyncMock(return_value=_CycleResult(7, "", "missing input", False)))
+    asyncio.run(watcher._run_watch(watch.id))
+    [hook] = requests.list_pending()
+    persisted = requests.get_run(hook.id)
+    assert persisted["session_policy"] == "existing" and persisted["session_id"] == (explicit or creator)
+    assert not persisted["deliver_key"] and not persisted["post_to"]
+    assert persisted["metadata"][WATCH_HOOK_OUTCOME_METADATA_KEY] == WATCH_HOOK_OUTCOME_WAITER_FAILURE
+    assert not store.get_watch(watch.id).enabled
+
+    sqlite = requests.sqlite_backend
+    controller = _live_turn_dispatcher()[0]
+    executor = _execution_service(tmp_path, controller, sqlite, requests)
+    gate = AsyncMock(return_value=None)
+    controller.session_turn_gate = SimpleNamespace(submit_scheduled=gate)
+    monkeypatch.setattr(executor, "_reserve_runtime_session", lambda **kw: pytest.fail("unexpected sibling Session"))
+    claimed = requests.claim(hook.id)
+    assert claimed is not None
+    asyncio.run(executor._execute_claimed_request(claimed))
+    asyncio.run(executor._drain_failure_notices())
+    asyncio.run(executor._drain_failure_notices())
+    if owner in {"explicit", "creator"}:
+        gate.assert_awaited_once()
+        session, context, prompt = gate.await_args.args
+        assert session == (explicit or creator)
+        assert "success-feed" not in context.platform_specific["delivery_key_external"]
+        assert "missing input" in prompt
+        assert not _persisted_messages()
+    else:
+        gate.assert_not_awaited()
+        [row] = _persisted_messages()
+        assert (row["session_id"], row["type"]) == (WORKSPACE_NOTICE_SESSION_ID, "notify")
+        assert "CI waiter" in row["content_text"] and "missing input" not in row["content_text"]
+        assert not requests.list_pending()
+
+
+def test_pending_failure_reports_from_before_upgrade_cannot_start_a_new_session(tmp_path: Path) -> None:
+    """Loading the released queue shape normalizes scheduling as well as dispatch; events retain their route."""
+    from core.scheduled_tasks import TaskExecutionRequest
+
+    for run_type, outcome, is_report in (
+        ("watch", WATCH_HOOK_OUTCOME_WAITER_FAILURE, True),
+        ("watch", WATCH_HOOK_OUTCOME_CIRCUIT_REPAIR, True),
+        ("task_escalation", None, True),
+        ("watch", WATCH_HOOK_OUTCOME_EVENT, False),
+        ("watch", "retrying", False),
+    ):
+        request = TaskExecutionRequest.from_dict({
+            "id": "run1", "request_type": run_type, "session_policy": "create_per_run",
+            "deliver_key": "slack::channel::other", "post_to": "channel",
+            "metadata": {WATCH_HOOK_OUTCOME_METADATA_KEY: outcome,
+                         "created_by": {"caller": {"session_id": "creator"}}},
+        })
+        if is_report:
+            assert (request.session_policy, request.session_id, request.post_to, request.deliver_key) == (
+                "existing", "creator", None, None,
+            )
+        else:
+            assert (request.session_policy, request.session_id, request.deliver_key) == (
+                "create_per_run", None, "slack::channel::other",
+            )
+
+
 def _bare_watch_session_row(*, workdir: Path, anchor: str = "slack_C123") -> str:
     """A real Session row for a watch to be bound to."""
     from config import paths as config_paths

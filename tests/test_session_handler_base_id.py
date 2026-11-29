@@ -6,6 +6,8 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from core.handlers.session_handler import ClaudeSessionNotFoundError, SessionHandler
@@ -481,7 +483,8 @@ def test_claude_session_not_found_error_is_reported_without_cleanup() -> None:
     assert "/tmp/other" in message
 
 
-def test_claude_sdk_buffer_error_cleans_up_broken_session() -> None:
+@pytest.mark.parametrize("trigger", [None, "watch"])
+def test_claude_sdk_buffer_error_cleans_up_broken_session(trigger) -> None:
     controller = _Controller(platform="slack", dm_threads=False)
     controller.im_client = _FakeIM()
     handler = SessionHandler(controller)
@@ -497,6 +500,8 @@ def test_claude_sdk_buffer_error_cleans_up_broken_session() -> None:
 
     handler.cleanup_session = _cleanup_session
     context = MessageContext(user_id="U123", channel_id="C123", platform="slack")
+    if trigger:
+        context.platform_specific = {"task_trigger_kind": trigger, "task_execution_id": "watch-run"}
 
     asyncio.run(
         handler.handle_session_error(
@@ -511,6 +516,9 @@ def test_claude_sdk_buffer_error_cleans_up_broken_session() -> None:
     assert cleanup_key == "slack_C123:/tmp/workdir"
     assert cleanup_task is not None
     assert cleanup_reason == "connection_broken"
+    if trigger:
+        assert controller.im_client.sent_messages == []
+        return
     assert len(controller.im_client.sent_messages) == 1
     _, message = controller.im_client.sent_messages[0]
     assert message == "ERR:Connection to Claude was lost. Please try your message again."
