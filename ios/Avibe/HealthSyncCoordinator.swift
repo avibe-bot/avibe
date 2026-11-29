@@ -83,11 +83,12 @@ final class HealthSyncCoordinator: ObservableObject {
     /// Cleanups still running (`cleanupTask` stays set once one has run).
     private var cleanupsRunning = 0
 
-    /// A connection, restoration, sync, convergence or cleanup under way
-    /// (not the idle poll or retry timers), for voice capture's check before
-    /// it ends a background process.
+    /// A connection, restoration, sync, history read, the connect's foreground
+    /// upload, convergence or cleanup under way (not the idle poll or retry
+    /// timers), for voice capture's check before it ends a background process.
     var hasWorkInFlight: Bool {
-        connecting != nil || restoring || syncTask != nil || convergeTask != nil || cleanupsRunning > 0
+        connecting != nil || restoring || syncTask != nil || historyTask != nil || foregroundUpload != nil
+            || convergeTask != nil || cleanupsRunning > 0
     }
     private var uploadingIDs: Set<String> = []
     private var backgroundDelivery = false

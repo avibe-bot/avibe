@@ -987,6 +987,25 @@ final class HealthSyncTests: XCTestCase {
 
     private func isRecent(_ body: [String: Any]) -> Bool { body["stream"] as? String == "recent" }
 
+    // Observable contract: a history read in progress counts as work in
+    // flight, so voice capture's end-process option never cuts it off before
+    // its slice is durably queued.
+    @MainActor
+    func testAHistoryReadCountsAsWorkInFlight() async throws {
+        let fixture = try coordinatorFixture(savedIdentity: true)
+        fixture.coordinator.protectedDataAvailable = { true }
+        fixture.client.historyOffer = ["version": 1, "from": "2026-11-11", "complete": false, "accepted_seq": 0]
+        fixture.reader.oldest = try localDay("2026-11-01")
+        fixture.reader.holdQueries = true
+        await fixture.coordinator.resume(foreground: false)
+        try await eventually { fixture.reader.slices.count == 1 }
+        XCTAssertTrue(fixture.coordinator.hasWorkInFlight)
+        fixture.reader.holdQueries = false
+        fixture.reader.releaseQuery()
+        try await eventually { fixture.uploader.uploads.count == 1 }
+        try await eventually { !fixture.coordinator.hasWorkInFlight }
+    }
+
     // Observable contract: a phone with nothing older than the seeded frontier
     // sends only the completion envelope as its first history upload, with no
     // invented empty day, and then stops.
@@ -3284,6 +3303,7 @@ final class HealthFakeReader: HealthDataReading {
     func query(days: Int, through lastDay: Date, now: Date) async throws -> HealthQueryWindow {
         slices.append((days, lastDay))
         queriedMetrics.append(metrics)
+        if holdQueries { await withCheckedContinuation { queryContinuation = $0 } }
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = .current
         let aggregation = try HealthDayAggregation(days: days, now: now, calendar: calendar, through: lastDay)
