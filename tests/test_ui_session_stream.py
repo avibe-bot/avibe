@@ -867,12 +867,18 @@ def test_route_timeout_observes_controller_queue_without_republishing(
     dispatch_mock = AsyncMock(side_effect=timeout_after_controller_queues)
     with patch("vibe.internal_client.dispatch_async", dispatch_mock):
         client = app.test_client()
-        response = client.post(
-            f"/api/sessions/{session_id}/messages",
-            json={"text": "already queued by the controller"},
-            headers=csrf_headers(client),
-        )
+        path = f"/api/sessions/{session_id}/messages"
+        submission = {"text": "already queued by the controller", "metadata": {"client_message_id": "lost-ack"}}
+        response = client.post(path, json=submission, headers=csrf_headers(client))
+        with create_sqlite_engine().begin() as conn:
+            message_deliveries.set_draft(conn, session_id, "next thought")
+        replay = client.post(path, json=submission, headers=csrf_headers(client))
 
+    assert replay.status_code == 202
+    assert replay.get_json()["queued"] is True
+    assert replay.get_json()["id"] == response.get_json()["id"]
+    assert replay.get_json()["draft_advanced"] is False
+    assert replay.get_json()["draft"]["text"] == "next thought"
     assert response.status_code == 504
     body = response.get_json()
     assert body["dispatch_error"] == "dispatch_pending"
@@ -884,6 +890,98 @@ def test_route_timeout_observes_controller_queue_without_republishing(
     assert [row["id"] for row in queued] == [body["id"]]
     assert "message.new" not in [event_type for event_type, _data in published]
     assert [event_type for event_type, _data in published].count("queue.updated") == 1
+
+
+def test_concurrent_client_send_reuses_the_in_flight_delivery(isolated_state, tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from storage.models import message_deliveries as deliveries
+    from vibe.ui_server import app
+
+    _, session_id = _make_session(tmp_path)
+    path = f"/api/sessions/{session_id}/messages"
+    entered, finish = Event(), Event()
+
+    async def dispatch(payload):
+        if not entered.is_set():
+            entered.set()
+            assert finish.wait(10)
+        row = _settle_reserved_delivery(payload, state="accepted")
+        return {"status_code": 202, "body": {"delivery_state": row["state"], "message_id": row["message_id"]}}
+
+    def post(text):
+        client = app.test_client()
+        return client.post(
+            path, json={"text": text, "metadata": {"client_message_id": "same"}}, headers=csrf_headers(client)
+        )
+
+    with (
+        patch("vibe.internal_client.dispatch_async", AsyncMock(side_effect=dispatch)) as dispatch_mock,
+        ThreadPoolExecutor(1) as pool,
+    ):
+        first = pool.submit(post, "original")
+        try:
+            assert entered.wait(10)
+            duplicate = post("changed on retry")
+        finally:
+            finish.set()
+        original = first.result()
+        accepted = post("one more retry")
+    assert duplicate.status_code == 202
+    assert duplicate.get_json()["text"] == "original"
+    assert duplicate.get_json()["delivery_id"] == original.get_json()["id"]
+    assert accepted.status_code == 200
+    assert accepted.get_json()["id"] == original.get_json()["id"]
+    dispatch_mock.assert_awaited_once()
+    with create_sqlite_engine().connect() as conn:
+        assert conn.scalars(select(deliveries.c.id).where(deliveries.c.session_id == session_id)).all() == [
+            original.get_json()["id"]
+        ]
+
+
+def test_client_send_key_is_per_reader_session_and_24h_from_submission(isolated_state, tmp_path, monkeypatch):
+    from core.services import sessions as sessions_service
+    from vibe.ui_server import app
+
+    config = _save_config(tmp_path, paired=True)
+    scope, session = _make_session(tmp_path)
+    with create_sqlite_engine().begin() as conn:
+        other_session = sessions_service.create_session(
+            conn, scope_id=scope, agent_backend="claude", agent_name="worker"
+        )["id"]
+    base = "https://alex.avibe.bot"
+
+    def send(reader, target=session, key="one"):
+        client = app.test_client()
+        client.set_cookie(
+            remote_access.SESSION_COOKIE_NAME,
+            remote_session_cookie(config, f"{reader}@example.com", reader, role="owner"),
+            domain="alex.avibe.bot",
+        )
+        response = client.post(
+            f"/api/sessions/{target}/messages",
+            base_url=base,
+            headers=csrf_headers(client, base),
+            json={"text": "hi", "metadata": {"client_message_id": key}},
+            environ_base={"REMOTE_ADDR": "203.0.113.10"},
+        )
+        assert response.status_code == 202, response.get_json()
+        return response.get_json()["delivery_id"]
+
+    now = "2026-05-26T20:00:00Z"
+    monkeypatch.setattr(message_deliveries, "utc_now_iso", lambda: now)
+    with patch(
+        "vibe.internal_client.dispatch_async", AsyncMock(return_value={"status_code": 202, "body": {}})
+    ) as dispatch:
+        original = send("alice")
+        assert len({original, send("bob"), send("alice", other_session), send("alice", key="two")}) == 4
+        now = "2026-05-27T19:59:59Z"
+        assert send("alice") == original
+        now = "2026-05-27T20:00:00Z"
+        replacement = send("alice")
+        assert replacement != original and send("alice") == replacement
+        assert dispatch.await_count == 5
 
 
 def test_startup_has_no_type_owned_pending_recovery(isolated_state, tmp_path):

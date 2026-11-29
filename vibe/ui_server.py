@@ -16131,6 +16131,32 @@ async def sessions_messages_create(session_id: str):
 
             broker.publish("message.updated", answered)
 
+    def _replay(existing: dict, conn) -> dict:
+        from storage import message_deliveries
+
+        state = existing["state"]
+        # Accepted segments can share one transcript Message. Return its
+        # canonical id, while preserving this segment's delivery_id.
+        accepted = (
+            messages_service.get_message(conn, existing["message_id"], session_id=session_id)
+            if existing.get("message_id") else None
+        )
+        body = accepted or message_deliveries.public_delivery_payload(existing)
+        body.update(
+            delivery_id=existing["id"], delivery_state=state, duplicate=True,
+            draft=_session_draft_payload(message_deliveries.get_draft_state(conn, session_id)),
+            draft_advanced=False,
+        )
+        status = 200 if accepted else 202
+        if state == "queued":
+            body.update(type="queued", queued=True)
+        elif state == "reserved":
+            body["dispatch_error"] = "dispatch_pending"
+        elif state == "retired":
+            body["dispatch_error"] = "dispatch_failed"
+            status = 409
+        return {"_response": {"body": body, "status": status}}
+
     def _persist_user_row() -> dict | None:
         """Atomically persist one unaccepted submission as a Delivery."""
         nonlocal reserved_answer
@@ -16157,7 +16183,17 @@ async def sessions_messages_create(session_id: str):
                     reserved_answer = None
                 elif refused is not None:
                     # Return after the transaction commits the immutable refusal receipt.
-                    return {"_answer_result": refused}
+                    return {"_response": refused}
+            # The notice action has its own durable identity. Ordinary sends take
+            # their 24h key under the same write lock as the new reservation.
+            dedupe_key = message_deliveries.composer_delivery_key(
+                session_id, _notification_user_key_for_context(getattr(g, "authorization_context", None)),
+                (payload.get("metadata") or {}).get("client_message_id"),
+            )
+            if dedupe_key is not None:
+                existing = message_deliveries.existing_composer_delivery(conn, dedupe_key)
+                if existing is not None:
+                    return _replay(existing, conn)
             delivery_id = message_deliveries.new_delivery_id()
             message_metadata = resource_access_service.metadata_with_resource_user_context(
                 {
@@ -16224,7 +16260,7 @@ async def sessions_messages_create(session_id: str):
                     envelope=envelope,
                 )
             else:
-                row = admit_input(conn, envelope, delivery_id=delivery_id).delivery
+                row = admit_input(conn, envelope, delivery_id=delivery_id, dedupe_key=dedupe_key).delivery
             if reserved_answer is not None:
                 message_answers.bind(conn, session_id, web_push_user_key, reserved_answer, row["id"])
             if not answer_action and not retry_for:
@@ -16263,8 +16299,8 @@ async def sessions_messages_create(session_id: str):
         if continue_agent is None:
             raise
         return jsonify({"error": str(err)}), 403
-    if message is not None and "_answer_result" in message:
-        result = message["_answer_result"]
+    if message is not None and "_response" in message:
+        result = message["_response"]
         if result.get("publish_answer"):
             _publish_answered_message()
         return jsonify(result["body"]), result["status"]

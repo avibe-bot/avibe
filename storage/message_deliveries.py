@@ -5,7 +5,7 @@ import json
 import time
 import uuid
 from collections.abc import Mapping
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable, Literal
 
 from sqlalchemy import (
@@ -249,6 +249,26 @@ def get_delivery_by_dedupe(conn: Connection, dedupe_key: str) -> dict[str, Any] 
         conn,
         select(message_deliveries).where(message_deliveries.c.dedupe_key == dedupe_key),
     )
+
+
+def composer_delivery_key(session_id: str, reader: str, client_id: object) -> str | None:
+    if not isinstance(client_id, str) or not client_id.strip():
+        return None
+    # Hash a framed tuple, not delimiter-joined caller-controlled strings.
+    identity = json.dumps([session_id, reader, client_id], separators=(",", ":"))
+    return f"composer:v1:{_sha256_text(identity)}"
+
+
+def existing_composer_delivery(conn: Connection, key: str) -> dict[str, Any] | None:
+    """Caller holds the write lock through admission. Only release this key on expiry."""
+    row = get_delivery_by_dedupe(conn, key)
+    if row is not None:
+        submitted = datetime.fromisoformat(row["submitted_at"].replace("Z", "+00:00"))
+        now = datetime.fromisoformat(utc_now_iso().replace("Z", "+00:00"))
+        if now < submitted + timedelta(hours=24):
+            return row
+        conn.execute(update(message_deliveries).where(message_deliveries.c.id == row["id"]).values(dedupe_key=None))
+    return None
 
 
 def get_delivery_by_native_identity(
