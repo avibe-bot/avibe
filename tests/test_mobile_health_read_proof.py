@@ -52,6 +52,43 @@ def offline(monkeypatch):
     return calls
 
 
+def test_health_storage_entry_points_refuse_even_with_a_live_service_proof(store, paired_service, monkeypatch):
+    from storage import mobile_health_reads
+    from vibe.authorization import AuthorizationContext, invocation_authority
+
+    sweep()
+    calls = offline(monkeypatch)
+    assert run('status')['connected'] and not calls
+    from storage import remote_access_authorization_service as binding
+    cloud = V2Config.load().remote_access.vibe_cloud
+    transition = binding.begin_instance_binding_transition(instance_id=cloud.instance_id, instance_kind=cloud.instance_kind)
+    assert binding.complete_instance_binding_transition(instance_id=cloud.instance_id, instance_kind=cloud.instance_kind,
+                                                       generation=transition['generation'])
+    owner = AuthorizationContext(is_remote=True, instance_role='owner', subject=SUBJECT, instance_id=cloud.instance_id)
+    with invocation_authority(owner):
+        assert run('status')['connected'] and not calls
+    with store.transaction(read_only=True) as db:
+        previous = list(db.execute('SELECT id FROM accesses'))
+    member = AuthorizationContext(is_remote=True, instance_role='member', subject='member', instance_id='instance')
+    with invocation_authority(member):
+        for operation in (
+            lambda: mobile_read_proof.local_result(lambda *_: pytest.fail('entered admitted cache')),
+            store.status, store.calendar_today, store.revoke,
+            lambda: store.read(['steps'], '2025-11-01', '2026-11-18', by='month', caller='test'),
+            lambda: store.create_request('health.refresh', {}), lambda: store.show_request('absent'),
+            lambda: store.arm_wait('absent', 'waiter', 1),
+            lambda: mobile_health_reads.snapshot_metric(None, {}, 'steps', None, None, None),
+            lambda: mobile_health_reads.read_metric(None, {}, 'steps', None, None, 'day', None, None, None),
+        ):
+            with pytest.raises(MobileError) as refused:
+                operation()
+            assert (refused.value.code, refused.value.status, refused.value.details) == ('health_owner_session_required', 403, None)
+    with store.transaction(read_only=True) as db:
+        assert list(db.execute('SELECT id FROM accesses')) == previous
+        assert db.execute('SELECT count(*) FROM health_days').fetchone()[0] > 0
+    assert store.status()['connected'] and not calls
+
+
 def test_cold_cli_reads_service_proof_without_network(store, paired_service, monkeypatch, record_property):
     """The CLI has neither the service's process state nor pytest's in-process mocks."""
     import json
