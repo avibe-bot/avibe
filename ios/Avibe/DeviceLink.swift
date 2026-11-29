@@ -945,10 +945,17 @@ final class DeviceLinkCoordinator {
                 bearer: revoke.bearer, method: "DELETE", path: .link,
                 body: revoke.code.map { ["code": $0] }, timeout: Self.manifestSeconds
             )
-            // Only the instance's acknowledgement counts: the exact
-            // credential is retired and, for a candidate, its admission is
-            // closed. Not knowing it (401) or refusing (403) proves neither.
-            guard let status = response?.status, (200..<300).contains(status) else { continue }
+            // A candidate counts as withdrawn only on the instance's
+            // acknowledgement that its admission is closed: not knowing it
+            // (401) or refusing (403) proves nothing while a redeem may
+            // still install it. A committed link's bearer cannot become
+            // active again, so an instance that does not know it (401) or
+            // holds it revoked (403) has retired it too.
+            guard let status = response?.status,
+                  (200..<300).contains(status) || (revoke.code == nil && (status == 401 || status == 403))
+            else {
+                continue
+            }
             update { $0.revokes.removeAll { $0.bearer == revoke.bearer } }
         }
     }

@@ -572,6 +572,8 @@ final class DeviceLinkTests: XCTestCase {
             accountID: moved.accountID, instanceID: moved.instanceID, origin: "https://old-address.example",
             installationID: moved.installationID, current: moved.current, candidate: nil
         )]
+        // The old address does not answer.
+        channel.respond = { _ in throw URLError(.cannotFindHost) }
         for _ in 0..<2 {
             let body = try answer(await coordinator.challenge(context(), isCurrent: isLive))
             XCTAssertEqual(body["reason"] as? String, "revoke_pending")
@@ -593,6 +595,31 @@ final class DeviceLinkTests: XCTestCase {
         XCTAssertTrue(channel.requests.allSatisfy { $0.method == "DELETE" })
         XCTAssertEqual(Set(channel.requests.compactMap(\.bearer)).count, 2)
         XCTAssertTrue(coordinator.isMarkedV1(accountID: "account-1", instanceID: "instance-1"))
+    }
+
+    /// An ended link's bearer the instance no longer knows (a reset, the
+    /// idle fence) or holds revoked is retired: it does not block the
+    /// instance for good. A candidate's needs the acknowledged close.
+    func testAnEndedLinkTheInstanceNoLongerKnowsIsRetired() async throws {
+        store.records = [linkedRecord(shellVersion: shellVersion)]
+        let coordinator = makeCoordinator()
+        for refusal in [401, 403] {
+            store.state = DeviceLinkState(links: [linkedRecord(shellVersion: shellVersion)])
+            channel.respond = { _ in DeviceChannelResponse(status: refusal, body: nil, retryAfter: nil) }
+            coordinator.signedOut()
+            coordinator.authenticated(accountID: "account-1", instanceIDs: ["instance-1"])
+            await coordinator.withdrawPending()
+            XCTAssertTrue(store.revokes.isEmpty, "\(refusal)")
+        }
+        installServer()
+        let body = try answer(await coordinator.challenge(context(), isCurrent: isLive))
+        XCTAssertEqual(body["state"] as? String, "challenge")
+
+        store.state = DeviceLinkState(links: [sentCandidateRecord()])
+        channel.respond = { _ in DeviceChannelResponse(status: 401, body: nil, retryAfter: nil) }
+        coordinator.signedOut()
+        await coordinator.withdrawPending()
+        XCTAssertEqual(store.revokes.map(\.bearer), [sentBearer])
     }
 
     func testAnUnconfirmedWithdrawalSurvivesARelaunchAndBlocksANewLink() async throws {
@@ -626,6 +653,7 @@ final class DeviceLinkTests: XCTestCase {
         store.locked = true
         coordinator.signedOut()
         store.locked = false
+        channel.respond = { _ in throw URLError(.notConnectedToInternet) }
         coordinator.authenticated(accountID: "account-1", instanceIDs: ["instance-1"])
         // The old link is not used: it is withdrawn first.
         let body = try answer(await coordinator.challenge(context(), isCurrent: isLive))
