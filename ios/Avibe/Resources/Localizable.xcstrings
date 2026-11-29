@@ -216,13 +216,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "The Agents on your instance can read this data. If you let other people use your instance, they may reach it through those Agents too. Your data may be sent to the AI model services used by those Agents and saved in conversation history."
+            "value": "The Agents on your instance can read this data. If you let other people use your instance, they may reach it through those Agents too. Your Agents may send this data to the AI model services they use, and it stays in the conversations that used it."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "你实例上的 Agent 可以读取这些数据。如果你让其他人使用你的实例，他们也可能通过 Agent 读到。数据可能发送给这些 Agent 使用的 AI 模型服务，并保存在会话记录中。"
+            "value": "你实例上的 Agent 可以读取这些数据。如果你让其他人使用你的实例，他们也可能通过 Agent 读到。你的 Agent 可能把数据发给它使用的 AI 模型服务，数据也会留在用到它的会话里。"
           }
         }
       }
