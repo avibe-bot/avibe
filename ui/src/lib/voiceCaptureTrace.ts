@@ -38,6 +38,15 @@ export type VoiceTrackState = 'none' | 'ended' | 'live' | 'live_muted' | 'live_d
 /** Why a prewarmed audio context was not used for this take. */
 export type VoicePrewarmDrop = 'hidden' | 'state' | 'constructor' | 'module_failed' | 'stalled' | 'rate';
 
+/** Where the page's hold-start threshold came from: `/api/asr/status` (`status`) or the page's default (`default`). */
+export type HoldStartSource = 'status' | 'default';
+
+/** The page's hold-start threshold actually applied to a press, and where it came from. */
+export type HoldStartApplied = {
+  ms: number;
+  source: HoldStartSource;
+};
+
 const MIC_ERRORS = new Set([
   'NotAllowedError',
   'NotFoundError',
@@ -71,6 +80,69 @@ const MAX_TRACK_EVENTS = 24;
 
 const now = (): number => (typeof performance !== 'undefined' ? performance.now() : Date.now());
 const ms = (value: number): number => Math.max(0, Math.round(value));
+const safeMs = (value: number): number => (Number.isFinite(value) ? ms(value) : 0);
+
+// Page hold-to-talk presses lifted before the hold was recognised (plain clicks/taps), aggregated
+// in memory and flushed on the next capture trace (no per-click flood, no content).
+const MAX_HOLD_TAP_SAMPLES = 512;
+
+type PageHoldTapStats = {
+  count: number;
+  opened: number;
+  w50: number;
+  w80: number;
+  w100: number;
+  w120: number;
+  samples: number[];
+  sampleCursor: number;
+  lastHoldStart: HoldStartApplied | undefined;
+};
+
+const emptyPageHoldTaps = (): PageHoldTapStats => ({
+  count: 0,
+  opened: 0,
+  w50: 0,
+  w80: 0,
+  w100: 0,
+  w120: 0,
+  samples: [],
+  sampleCursor: 0,
+  lastHoldStart: undefined,
+});
+
+let pageHoldTaps = emptyPageHoldTaps();
+
+const medianMs = (samples: readonly number[]): number => {
+  const sorted = [...samples].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  if (sorted.length % 2 === 1) return sorted[mid]!;
+  return Math.round((sorted[mid - 1]! + sorted[mid]!) / 2);
+};
+
+/** Records a page hold-to-talk press lifted before the hold was recognised (a plain click/tap),
+ *  to be flushed in aggregate on the next capture trace. */
+export const notePageHoldTap = (tap: {
+  durationMs: number;
+  opened: boolean;
+  holdStart?: HoldStartApplied | null;
+}): void => {
+  const duration = safeMs(tap.durationMs);
+  pageHoldTaps.count += 1;
+  if (tap.opened) pageHoldTaps.opened += 1;
+  if (duration >= 50) pageHoldTaps.w50 += 1;
+  if (duration >= 80) pageHoldTaps.w80 += 1;
+  if (duration >= 100) pageHoldTaps.w100 += 1;
+  if (duration >= 120) pageHoldTaps.w120 += 1;
+  if (pageHoldTaps.samples.length < MAX_HOLD_TAP_SAMPLES) {
+    pageHoldTaps.samples.push(duration);
+  } else {
+    pageHoldTaps.samples[pageHoldTaps.sampleCursor] = duration;
+    pageHoldTaps.sampleCursor = (pageHoldTaps.sampleCursor + 1) % MAX_HOLD_TAP_SAMPLES;
+  }
+  if (tap.holdStart && Number.isFinite(tap.holdStart.ms)) {
+    pageHoldTaps.lastHoldStart = { ms: ms(tap.holdStart.ms), source: tap.holdStart.source };
+  }
+};
 
 // Page history since voice capture loaded: how often the page has been hidden (another app, a
 // locked screen) and when it last was. On iOS the page's audio stops in the background.
@@ -238,6 +310,20 @@ export type VoiceCaptureTraceEvent = {
   pressMs?: number;
   /** In the iOS App, why the App did not follow the press this take came from (lib/nativeVoiceHold). */
   holdMiss?: HoldMiss;
+  /** On a page press-and-hold (or a trace flushing page clicks), the hold-start threshold actually
+   *  applied (ms) and whether it came from `/api/asr/status` (`status`) or the page default (`default`). */
+  holdStartThresholdMs?: number;
+  holdStartSource?: HoldStartSource;
+  /** Page hold-to-talk presses lifted before the hold was recognised since the previous capture
+   *  trace: total count, how many opened the microphone, how many lasted at least 50/80/100/120 ms,
+   *  and their median duration (ms). */
+  holdTaps?: number;
+  holdTapsOpen?: number;
+  holdTapsW50?: number;
+  holdTapsW80?: number;
+  holdTapsW100?: number;
+  holdTapsW120?: number;
+  holdTapsMedianMs?: number;
   micMs?: number;
   mic?: string;
   totalMs: number;
@@ -285,6 +371,7 @@ export class VoiceCaptureTrace {
   readonly entry: VoiceCaptureEntry;
   /** In the iOS App, why the App did not follow the press this take came from. */
   holdMiss: HoldMiss | undefined;
+  private holdStartConfig: HoldStartApplied | undefined;
   private pressMs: number | undefined;
   dictationId: string | undefined;
   private readonly startedAt = now();
@@ -331,6 +418,12 @@ export class VoiceCaptureTrace {
   /** The press this take came from began at `pressedAt` (`Date.now()`). */
   pressed(pressedAt: number): void {
     this.pressMs = Math.max(0, Math.round(Date.now() - pressedAt));
+  }
+
+  /** The page's hold-start threshold actually applied to this press, and where it came from. */
+  holdStart(thresholdMs: number, source: HoldStartSource): void {
+    if (!Number.isFinite(thresholdMs)) return;
+    this.holdStartConfig = { ms: ms(thresholdMs), source };
   }
 
   /** A start time for `micSettled`. */
@@ -449,6 +542,8 @@ export class VoiceCaptureTrace {
     const session = audioSession();
     const stateEnd = session?.state && AUDIO_SESSION_STATES.has(session.state) ? session.state : undefined;
     const peak = this.activity.peak();
+    const taps = pageHoldTaps.count > 0 ? pageHoldTaps : null;
+    const holdStart = this.holdStartConfig ?? taps?.lastHoldStart;
     return {
       event: 'capture_trace',
       outcome,
@@ -461,6 +556,18 @@ export class VoiceCaptureTrace {
       ...(this.stopKind ? { stop: this.stopKind } : {}),
       ...(this.pressMs !== undefined ? { pressMs: this.pressMs } : {}),
       ...(this.holdMiss ? { holdMiss: this.holdMiss } : {}),
+      ...(holdStart ? { holdStartThresholdMs: holdStart.ms, holdStartSource: holdStart.source } : {}),
+      ...(taps
+        ? {
+            holdTaps: taps.count,
+            holdTapsOpen: taps.opened,
+            holdTapsW50: taps.w50,
+            holdTapsW80: taps.w80,
+            holdTapsW100: taps.w100,
+            holdTapsW120: taps.w120,
+            holdTapsMedianMs: medianMs(taps.samples),
+          }
+        : {}),
       ...(this.micMs !== undefined ? { micMs: this.micMs, mic: this.micResult } : {}),
       totalMs: ms(now() - this.startedAt),
       pageAgeMs: ms(now()),
@@ -508,7 +615,9 @@ export class VoiceCaptureTrace {
     if (this.emitted) return;
     this.emitted = true;
     try {
-      emitVoiceTelemetry(this.toEvent(outcome));
+      const event = this.toEvent(outcome);
+      emitVoiceTelemetry(event);
+      if (event.holdTaps !== undefined) pageHoldTaps = emptyPageHoldTaps();
     } catch {
       // Instrumentation cannot change what the take did.
     }

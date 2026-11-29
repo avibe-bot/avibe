@@ -15808,6 +15808,8 @@ def asr_telemetry():
             "off", "viewport", "unlisted", "closed", "hidden", "covered", "limit",
             "pending", "refused", "outside", "failed", "gone", "unanswered",
         },
+        # On a page press-and-hold, where the applied hold-start threshold came from.
+        "holdStartSource": {"status", "default"},
     }
     outcome = payload.get("outcome")
     if not isinstance(outcome, str) or outcome not in enum_fields["outcome"]:
@@ -15875,6 +15877,16 @@ def asr_telemetry():
         "recorderBytes",
         "decodedSegments",
         "fileSegments",
+        # On a page press-and-hold (Chrome, Desktop App), the applied hold-start threshold and
+        # aggregate stats of presses lifted before hold recognition since the last trace.
+        "holdStartThresholdMs",
+        "holdTaps",
+        "holdTapsOpen",
+        "holdTapsW50",
+        "holdTapsW80",
+        "holdTapsW100",
+        "holdTapsW120",
+        "holdTapsMedianMs",
     }
     for key in integer_fields:
         if key not in payload:
