@@ -179,6 +179,8 @@ MODEL_HUB_BACKENDS = tuple(backend for backend in AGENT_BACKENDS if backend != "
 MODEL_HUB_NATIVE_BACKENDS = tuple(
     backend for backend in NATIVE_CLI_BACKENDS if backend in MODEL_HUB_BACKENDS
 )
+# Native fixed-menu backends whose Hub menu follows assigned Source rows.
+MODEL_HUB_SOURCE_MENU_BACKENDS = frozenset({"codex", "claude"})
 MODEL_HUB_LEGACY_CREATED_AT = "1970-01-01T00:00:00Z"
 _LEGACY_CLAUDE_FAMILY_ALIASES = {
     "fable": "fable",
@@ -3030,7 +3032,7 @@ class ModelHubAgentSupplyConfig(ModelHubSnapshotNode):
         if (not isinstance(model_order, list)
                 or any(not isinstance(mid, str) or not mid.strip() or _contains_model_hub_credential_material(mid) for mid in model_order)
                 or len(set(model_order)) != len(model_order)
-                or (model_order and backend not in {"codex", "claude"})):
+                or (model_order and backend not in MODEL_HUB_SOURCE_MENU_BACKENDS)):
             raise ValueError("Invalid Hub model order preference")
         removed_model_ids = payload.get("removed_model_ids", [])
         if (

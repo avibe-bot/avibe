@@ -1153,8 +1153,8 @@ class ModelHubRuntimeRouter:
         process_scope: Optional[str],
         turn_id: Optional[str],
         listed_only: bool = False,
+        view: ModelHubConfig | None = None,
     ) -> ModelHubError:
-        view = None
         if listed_only:
             # A backend that addresses only listed rows cannot take a manual
             # Route retained for an id its list does not hold.
@@ -1390,6 +1390,7 @@ class ModelHubRuntimeRouter:
                 requested_model=requested_model,
                 process_scope=process_scope,
                 turn_id=turn_id,
+                view=config,
             )
 
         target_model = resolution.target_model

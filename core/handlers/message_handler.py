@@ -1983,8 +1983,12 @@ class MessageHandler(BaseHandler):
             return None
 
         def move():
+            config = store.load()
+            project = getattr(self.controller.model_hub_service, "project_offer_menu", None)
+            if callable(project) and backend in config.agents:
+                config = project(config, backend)
             succession = retired_route_succession(
-                store.load(),
+                config,
                 backend,
                 stored_model=row.get("model"),
                 stored_reasoning_effort=row.get("reasoning_effort"),

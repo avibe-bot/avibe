@@ -901,7 +901,7 @@ class ModelHubTurnGateway:
         if self._authorized_token(request, backend) is None:
             return self._error_response(status=401, code="authentication_error")
         try:
-            models = self.service.backend_catalog_models(backend)
+            models = await asyncio.to_thread(self.service.backend_catalog_models, backend)
         except ModelHubError as exc:
             return self._error_response(status=exc.status, code=exc.code)
         rows = [

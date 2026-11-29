@@ -24,6 +24,7 @@ capability:
     - tests/test_vibey_agent.py
     - tests/test_model_hub_evidence_rules.py
     - tests/test_model_hub_config.py
+    - tests/test_hub_source_offers.py
     - tests/test_model_hub_legacy_opencode_migration.py
     - tests/test_member_management_parity.py
     - tests/test_model_hub_resolution.py

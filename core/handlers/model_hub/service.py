@@ -3478,6 +3478,9 @@ class ModelHubService:
     ) -> tuple[ModelHubRouteHopConfig, ...]:
         """Expose matching inventory evidence for a prospective catalog row."""
 
+        for row in config.agents[backend].models:
+            if row.id == menu_model and isinstance(row, OfferedModel):
+                return row.listed_hops
         automatic = replace(
             config,
             agents={**config.agents, backend: replace(
@@ -5622,6 +5625,11 @@ class ModelHubService:
             },
         )
 
+    def _source_impact_view(self, config: ModelHubConfig) -> ModelHubConfig:
+        for backend in NATIVE_OFFER_BACKENDS:
+            config = self.project_offer_menu(config, backend)
+        return config
+
     async def delete_source(
         self,
         source_id: str,
@@ -5634,7 +5642,8 @@ class ModelHubService:
             previous = self.store.load()
             config = self._clone_config(previous)
             source = self._source(config, source_id)
-            removed_hops = [item for item in self._effective_hop_refs(previous) if item["source_id"] == source_id]
+            before_view = await asyncio.to_thread(self._source_impact_view, previous)
+            removed_hops = [item for item in self._effective_hop_refs(before_view) if item["source_id"] == source_id]
             config.sources = [item for item in config.sources if item.id != source_id]
             if source.protocol == "search":
                 _maintain_search_service_order(config, source_id, add=False)
@@ -5644,10 +5653,8 @@ class ModelHubService:
                     route.hops = tuple(hop for hop in route.hops if hop.source_id != source_id)
                     if normalized_model_hub_override(route) is None:
                         agent.routes.pop(model_id)
-            would_interrupt = self._introduced_interruptions(
-                previous,
-                config,
-            )
+            after_view = await asyncio.to_thread(self._source_impact_view, config)
+            would_interrupt = self._introduced_interruptions(before_view, after_view)
             self._require_guard_plan(
                 force=force,
                 confirmed_remove_hops=confirmed_remove_hops,
@@ -6161,8 +6168,10 @@ class ModelHubService:
                 backend,
                 payload.get("order"),
             )
-            removed = self._removed_effective_hops(previous, config, backend=backend)
-            interrupted = self._introduced_interruptions(previous, config)
+            before_view = await asyncio.to_thread(self.project_offer_menu, previous, cast(BackendName, backend))
+            after_view = await asyncio.to_thread(self.project_offer_menu, config, cast(BackendName, backend))
+            removed = self._removed_effective_hops(before_view, after_view, backend=backend)
+            interrupted = self._introduced_interruptions(before_view, after_view)
             self._require_guard_plan(
                 force=payload.get("force") is True,
                 confirmed_remove_hops=payload.get("would_remove_hops"),
@@ -6172,7 +6181,11 @@ class ModelHubService:
                 error="source_in_route_chain" if removed else "source_last_supplier",
             )
             await self._commit_synced(previous, config)
-            return self._agent_payload(config, agent)
+            return await self._mutation_agent_payload(config, agent)
+
+    async def _mutation_agent_payload(self, config: ModelHubConfig, agent: ModelHubAgentSupplyConfig) -> dict:
+        live = self.recovery.annotations(config)
+        return await asyncio.to_thread(self._agent_payload, config, agent, live_recovery=live)
 
     def get_agent_sources(self, backend: str) -> dict:
         config = self.store.load()
@@ -6458,11 +6471,7 @@ class ModelHubService:
         *, live_recovery: Mapping[str, SourceRecoveryAnnotation] | None = None,
         fast_catalog: FastModeCatalog | None = None,
     ) -> dict:
-        """``fast_catalog`` is a freshly read fast-tier index, from a caller off the loop.
-
-        Without one, the payload uses the index last read, which takes no I/O:
-        mutation responses are built on the controller loop.
-        """
+        """Build a read-only menu on a worker with the caller's recovery snapshot."""
         backend = cast(BackendName, agent.backend)
         config = self.project_offer_menu(config, backend)
         agent = config.agents[backend]
@@ -6758,8 +6767,16 @@ class ModelHubService:
 
     def agent_model_candidates(self, backend: str) -> dict:
         agent_backend = cast(BackendName, backend)
-        config = self.project_offer_menu(self.store.load(), agent_backend)
-        agent = self._agent(config, backend)
+        raw = self.store.load()
+        agent = self._agent(raw, backend)
+        # Add's supplier readback includes eligible restores, but never put a
+        # tombstoned offer in the visible menu simply to inspect its suppliers.
+        subject = replace(raw, agents={**raw.agents, agent_backend: replace(agent, removed_model_ids=[])})
+        config = self.project_offer_menu(subject, agent_backend)
+        projected = config.agents[agent_backend]
+        agent = replace(projected, removed_model_ids=agent.removed_model_ids, models=[
+            row for row in projected.models if not isinstance(row, OfferedModel) or row.id not in agent.removed_model_ids
+        ])
         from vibe.models_dev_catalog import native_protocol_for_model_id
 
         def protocol_payload(model_id: str) -> dict[str, str]:
@@ -7555,14 +7572,14 @@ class ModelHubService:
                 not_on[effort] = list(dict.fromkeys(refusing))
         return {"omitted": omitted, "not_on": not_on}
 
-    def _effort_capable_hop_may_recover(
+    async def _effort_capable_hop_may_recover(
         self, backend: str, model_id: str, supply_channel: Any, request: Any
     ) -> bool:
         """Whether a temporarily blocked hop of this route does not refuse the request's effort."""
 
-        resolution = self._invocation_resolution(
-            self.store.load(), cast(BackendName, backend), model_id, supply_channel,
-        )
+        name = cast(BackendName, backend)
+        _, config = await self._read_invocation_view(name)
+        resolution = self._invocation_resolution(config, name, model_id, supply_channel, projected=True)
         return any(
             hop.source is not None
             and hop.model_id is not None
@@ -8299,7 +8316,7 @@ class ModelHubService:
                     # A committed switch is applied only once the runtime has
                     # adopted it; a retry of the same mode finishes that.
                     if name not in self._pending_builtin_catalog_refresh:
-                        return self._agent_payload(previous, agent)
+                        return await self._mutation_agent_payload(previous, agent)
                     committed = previous
                 else:
                     try:
@@ -8316,7 +8333,7 @@ class ModelHubService:
                     self._pending_builtin_catalog_refresh.add(name)
             await self._refresh_backend_catalog(name)
             self._pending_builtin_catalog_refresh.discard(name)
-            return self._agent_payload(committed, self._agent(committed, backend))
+            return await self._mutation_agent_payload(committed, self._agent(committed, backend))
 
     async def reorder_agent_chains(
         self,
@@ -8789,12 +8806,16 @@ class ModelHubService:
                         # Suppression belongs to the vacated identity, not the row's origin.
                         # A built-in can have been removed and then manually re-added.
                         agent.removed_model_ids.append(old)
+                agent.model_order = list(dict.fromkeys(moves.get(mid, mid) for mid in agent.model_order))
                 agent.removed_model_ids = [mid for mid in agent.removed_model_ids if mid not in moves.values()]
                 agent.models = [replace(row, id=moves[row.id]) if row.id in moves else row for row in agent.models]
                 baseline_models = [replace(row, id=moves[row.id]) if row.id in moves else row for row in baseline_models]
             # A restored offer clears a deletion; it is not explicit membership.
             # Build from the same locked revision as the three-way catalog merge.
-            offers = {row.id: row for row in self._hub_offer_rows(config, cast(BackendName, backend), include_removed=True)} if backend in NATIVE_OFFER_BACKENDS else {}
+            offer_rows = await asyncio.to_thread(
+                self._hub_offer_rows, config, cast(BackendName, backend), include_removed=True,
+            ) if backend in NATIVE_OFFER_BACKENDS else []
+            offers = {row.id: row for row in offer_rows}
             saved_ids = {row.id for row in agent.models}
             active_offers = set(offers).difference(agent.removed_model_ids)
             current_by_id = {model.id: model for model in agent.models}
@@ -8806,6 +8827,12 @@ class ModelHubService:
                 for model in desired_models
                 if model.id not in baseline_by_id
             ]
+            if backend in NATIVE_OFFER_BACKENDS and agent.mode == "hub":
+                for mid in caller_added_model_ids:
+                    if (mid in agent.removed_model_ids and desired_by_id[mid].origin == "provider"
+                            and mid not in offers):
+                        # A stale provider restore cannot create lasting membership.
+                        raise ModelHubError("backend_model_conflict", status=409)
             parsed_expected_suppliers = self._parse_expected_suppliers(
                 expected_suppliers,
                 caller_added_model_ids,
@@ -8849,8 +8876,11 @@ class ModelHubService:
                 )
                 if admission_error is not None:
                     raise ModelHubError(admission_error)
+            supplier_view = replace(config, agents={**config.agents, agent_backend: replace(
+                agent, models=[*agent.models, *offer_rows],
+            )}) if offer_rows else config
             projections = self._project_expected_suppliers(
-                config,
+                supplier_view,
                 agent_backend,
                 parsed_expected_suppliers,
             )
@@ -8870,7 +8900,10 @@ class ModelHubService:
                 if base is not None and desired_by_id[mid] != base:
                     raise ModelHubError("backend_model_locked", status=409)
                 if base is None and desired_by_id[mid] != ModelHubBackendModelConfig.from_payload(offers[mid].to_payload()):
-                    raise ModelHubError("backend_model_locked", status=409)
+                    # The built-in Add group and provider group can name the same
+                    # model. Restore its ID; neither client's metadata is stored.
+                    if not (mid in agent.removed_model_ids and mid in builtin_ids and desired_by_id[mid].origin == "builtin"):
+                        raise ModelHubError("backend_model_locked", status=409)
             if set(moves.values()) & offers.keys():
                 raise ModelHubError("backend_model_locked", status=409)
             merged_by_id = dict(current_by_id)
@@ -8973,7 +9006,9 @@ class ModelHubService:
                 for model in desired_models:
                     if model.id not in ordered_ids and model.id in merged_by_id:
                         ordered_ids.append(model.id)
-            if order_changed and backend in NATIVE_OFFER_BACKENDS and agent.mode == "hub":
+            if baseline_survivors != desired_existing and backend in NATIVE_OFFER_BACKENDS and agent.mode == "hub":
+                if any(mid not in current_by_id for mid in desired_existing):
+                    raise ModelHubError("backend_model_conflict", status=409)
                 # Leave dormant preferences at their previous slots. They take
                 # effect only if a Source lists that model again. This staged
                 # change shares the membership save and its conflict guards.
@@ -9044,10 +9079,20 @@ class ModelHubService:
             # SQLite selections now refer to the new catalog. Engine sync failure
             # must not roll the file back over them; reconcile on next demand.
             await self._commit_synced(previous, config, rollback_on_sync_failure=not moves)
-            await self._refresh_backend_catalog(cast(BackendName, backend))
+            if backend in NATIVE_OFFER_BACKENDS and agent.mode == "hub":
+                name = cast(BackendName, backend)
+                self._pending_builtin_catalog_refresh.add(name)
+                try:
+                    await self._refresh_backend_catalog(name)
+                except ModelHubError:
+                    logger.warning("Catalog saved for %s; runtime notification is pending", name)
+                else:
+                    self._pending_builtin_catalog_refresh.discard(name)
+            else:
+                await self._refresh_backend_catalog(cast(BackendName, backend))
             committed = self.store.load()
             result = {
-                "agent": self._agent_payload(
+                "agent": await self._mutation_agent_payload(
                     committed,
                     self._agent(committed, backend),
                 )
@@ -9232,10 +9277,12 @@ class ModelHubService:
                 else []
             )
             self._prune_invalidated_route_hops(config, [*retired_hops, *invalidated])
-            removed_hops = self._removed_effective_hops(previous, config)
+            before_view = await asyncio.to_thread(self._source_impact_view, previous)
+            after_view = await asyncio.to_thread(self._source_impact_view, config)
+            removed_hops = self._removed_effective_hops(before_view, after_view)
             removed_hops.extend(item for item in retired_hops if item not in removed_hops)
             removed_hops.extend(item for item in invalidated if item not in removed_hops)
-            would_interrupt = self._introduced_interruptions(previous, config)
+            would_interrupt = self._introduced_interruptions(before_view, after_view)
             self._require_guard_plan(
                 force=force,
                 confirmed_remove_hops=confirmed_remove_hops,
@@ -9634,13 +9681,30 @@ class ModelHubService:
     def agent_chain(self, backend: str, model_id: object) -> dict:
         if backend not in MODEL_HUB_BACKENDS or not isinstance(model_id, str) or not model_id:
             raise ModelHubError("mapping_target_unavailable", status=409)
-        config = self.store.load()
+        config = self.project_offer_menu(self.store.load(), cast(BackendName, backend))
         return self._agent_chain(config, backend, model_id, live_recovery=self.recovery.annotations(config))
+
+    async def read_agent_chain(self, backend: str, model_id: object) -> dict:
+        if backend not in MODEL_HUB_BACKENDS or not isinstance(model_id, str) or not model_id:
+            raise ModelHubError("mapping_target_unavailable", status=409)
+        config = await asyncio.to_thread(lambda: self.project_offer_menu(self.store.load(), cast(BackendName, backend)))
+        live = self.recovery.annotations(config)
+        return await asyncio.to_thread(self._agent_chain, config, backend, model_id, live_recovery=live)
+
+    async def read_agent_chains(self, backend: str) -> list[dict]:
+        if backend not in MODEL_HUB_BACKENDS:
+            raise ModelHubError("mapping_target_unavailable", status=409)
+        config = await asyncio.to_thread(lambda: self.project_offer_menu(self.store.load(), cast(BackendName, backend)))
+        live = self.recovery.annotations(config)
+        return await asyncio.to_thread(self._chains_from_view, config, backend, live)
 
     def agent_chains(self, backend: str) -> list[dict]:
         if backend not in MODEL_HUB_BACKENDS:
             raise ModelHubError("mapping_target_unavailable", status=409)
-        config = self.store.load()
+        config = self.project_offer_menu(self.store.load(), cast(BackendName, backend))
+        return self._chains_from_view(config, backend, self.recovery.annotations(config))
+
+    def _chains_from_view(self, config, backend, live_recovery):
         agent = self._agent(config, backend)
         if agent.mode == "direct":
             raise self._direct_mode_error()
@@ -9650,7 +9714,6 @@ class ModelHubService:
             config,
             cast(BackendName, backend),
         )
-        live_recovery = self.recovery.annotations(config)
         hidden = self._hidden_retired_model_ids(agent) - {requested_model}
         return [
             self._agent_chain(
@@ -11096,6 +11159,11 @@ class ModelHubService:
             self.recovery.release(source.id, generation)
         return event_reason, persisted
 
+    async def _read_terminal_chain(self, *, backend: BackendName, model_id: str):
+        def read():
+            return self.project_offer_menu(self.store.load(), backend)
+        return self._inspect_terminal_chain(backend=backend, model_id=model_id, config=await asyncio.to_thread(read))
+
     def _inspect_terminal_chain(
         self,
         *,
@@ -11109,8 +11177,8 @@ class ModelHubService:
         only part of what is stored; by default the stored config is inspected.
         """
 
-        config = config if config is not None else self.store.load()
-        config = self.project_offer_menu(config, backend)
+        if config is None:
+            config = self.project_offer_menu(self.store.load(), backend)
         resolution = resolve_model_hub_turn(
             config,
             backend,
@@ -11124,7 +11192,7 @@ class ModelHubService:
         )
         return config, resolution
 
-    def _produce_attempt_terminal_outcome(
+    async def _produce_attempt_terminal_outcome(
         self,
         *,
         backend: BackendName,
@@ -11150,7 +11218,7 @@ class ModelHubService:
         if category == "served":
             return produce_turn_outcome("turn.served")
         if category == "request_nonfallback":
-            config, resolution = self._inspect_terminal_chain(backend=backend, model_id=model_id)
+            config, resolution = await self._read_terminal_chain(backend=backend, model_id=model_id)
             return produce_turn_outcome(
                 "turn.request_nonfallback",
                 config=config,
@@ -11183,7 +11251,7 @@ class ModelHubService:
         if category != "fallback_source":
             raise AssertionError("attempt terminal producer received a non-failure")
 
-        config, resolution = self._inspect_terminal_chain(
+        config, resolution = await self._read_terminal_chain(
             backend=backend,
             model_id=model_id,
         )
@@ -11406,7 +11474,7 @@ class ModelHubService:
             return HandleSettlement(
                 outcome=outcome,
                 decision=decision,
-                turn_outcome=self._produce_attempt_terminal_outcome(
+                turn_outcome=await self._produce_attempt_terminal_outcome(
                     backend=resolved.backend,
                     model_id=resolved.requested_model_id,
                     source_id=resolved.source_id,
@@ -11442,7 +11510,7 @@ class ModelHubService:
         return HandleSettlement(
             outcome=outcome,
             decision=decision,
-            turn_outcome=self._produce_attempt_terminal_outcome(
+            turn_outcome=await self._produce_attempt_terminal_outcome(
                 backend=resolved.backend,
                 model_id=resolved.requested_model_id,
                 source_id=resolved.source_id,
@@ -11500,20 +11568,22 @@ class ModelHubService:
             now=self.now(),
         )
 
+    def _invocation_view(self, config: ModelHubConfig, backend: BackendName) -> ModelHubConfig:
+        # An already launched gateway may finish its Hub turn after a switch to Direct.
+        if config.agents[backend].mode != "hub":
+            config = replace(config, agents={**config.agents, backend: replace(config.agents[backend], mode="hub")})
+        return self.project_offer_menu(config, backend)
+
     def _invocation_resolution(
         self,
         config: ModelHubConfig,
         backend: BackendName,
         model_id: str,
         supply_channel: Literal["hub"] | None = None,
+        *, projected: bool = False,
     ) -> ModelHubTurnResolution:
-        if config.agents[backend].mode != "hub":
-            # Only Hub turns reach the gateway. One admitted before a switch to
-            # Direct keeps resolving its routes until it ends; new turns launch
-            # Direct, so they never get here.
-            config = self._clone_config(config)
-            config.agents[backend].mode = "hub"
-        config = self.project_offer_menu(config, backend)
+        if not projected:
+            config = self._invocation_view(config, backend)
         live_recovery = self.recovery_annotations(config)
         resolution = resolve_model_hub_turn(
             config,
@@ -11527,6 +11597,12 @@ class ModelHubService:
         if resolution.channel == "direct":
             raise ModelHubError("mapping_target_unavailable", status=409)
         return resolution
+
+    async def _read_invocation_view(self, backend: BackendName) -> tuple[ModelHubConfig, ModelHubConfig]:
+        def read():
+            raw = self.store.load()
+            return raw, self._invocation_view(raw, backend)
+        return await asyncio.to_thread(read)
 
     async def _invoke_admitted(
         self,
@@ -11547,6 +11623,7 @@ class ModelHubService:
         fast_catalog: FastModeCatalog | None = None,
     ) -> InvokeHandle:
         while True:
+            raw, view = await self._read_invocation_view(backend)
             await self._mutation_lock.acquire()
             held = True
             generation: int | None = None
@@ -11567,8 +11644,10 @@ class ModelHubService:
 
             try:
                 config = self.store.load()
+                if config != raw:
+                    continue  # A writer won while the off-loop projection was being built.
                 resolution = self._invocation_resolution(
-                    config, backend, requested_model_id, supply_channel,
+                    view, backend, requested_model_id, supply_channel, projected=True,
                 )
                 pinned_hop = _pinned_hop(request, backend)
                 candidates = [
@@ -12036,11 +12115,13 @@ class ModelHubService:
                 pass
             else:
                 engine_prepared = True
-        async with self._mutation_lock:
-            config = self.store.load()
-            resolution = self._invocation_resolution(
-                config, cast(BackendName, backend), model_id, supply_channel,
-            )
+        name = cast(BackendName, backend)
+        while True:
+            raw, config = await self._read_invocation_view(name)
+            async with self._mutation_lock:
+                if self.store.load() == raw:
+                    resolution = self._invocation_resolution(config, name, model_id, supply_channel, projected=True)
+                    break
         event_agent = cast(EventAgent, backend)
         candidate_hops = list(resolution.candidate_hops)
         if pinned_hop is not None and all((hop.source_id, hop.model_id) != pinned_hop for hop in candidate_hops):
@@ -12050,7 +12131,7 @@ class ModelHubService:
         if not candidate_hops:
             projection_config, projection_resolution = config, resolution
             if supply_channel is not None:
-                projection_config, projection_resolution = self._inspect_terminal_chain(
+                projection_config, projection_resolution = await self._read_terminal_chain(
                     backend=cast(BackendName, backend),
                     model_id=model_id,
                 )
@@ -12093,14 +12174,15 @@ class ModelHubService:
         unsupported_reason: str | None = None
         effort_rejected_sources: list[str] = []
         while True:
+            if raw != self.store.load():
+                raw, config = await self._read_invocation_view(name)
             async with self._mutation_lock:
                 if recovery_request is not None and recovery_request.expired:
                     window_closed = not non_retryable_failure
                     break
-                config = self.store.load()
-                resolution = self._invocation_resolution(
-                    config, cast(BackendName, backend), model_id, supply_channel,
-                )
+                if raw != self.store.load():
+                    continue
+                resolution = self._invocation_resolution(config, name, model_id, supply_channel, projected=True)
                 inspection = next(
                     (
                         hop for hop in resolution.candidate_hops
@@ -12414,7 +12496,7 @@ class ModelHubService:
                         if outcome.http_status is not None and 400 <= outcome.http_status <= 599
                         else 502
                     ),
-                    turn_outcome=self._produce_attempt_terminal_outcome(
+                    turn_outcome=await self._produce_attempt_terminal_outcome(
                         backend=cast(BackendName, backend),
                         model_id=model_id,
                         source_id=source.id,
@@ -12480,7 +12562,7 @@ class ModelHubService:
         if (
             unsupported_reason == "effort_unsupported"
             and failed_source is None
-            and self._effort_capable_hop_may_recover(backend, model_id, supply_channel, request)
+            and await self._effort_capable_hop_may_recover(backend, model_id, supply_channel, request)
         ):
             # A hop that does not refuse this effort is only blocked for now:
             # the request waits for it like any other, rather than ending here.
@@ -12501,7 +12583,7 @@ class ModelHubService:
                     else None
                 ),
             )
-        final_config, final_resolution = self._inspect_terminal_chain(
+        final_config, final_resolution = await self._read_terminal_chain(
             backend=cast(BackendName, backend),
             model_id=model_id,
         )
@@ -12591,9 +12673,9 @@ class ModelHubService:
                     pending.start()
                     if pending.expired:
                         raise self._recovery_exhausted(exc, pending.reason) from exc
-                    config = self.store.load()
+                    _, config = await self._read_invocation_view(kwargs["backend"])
                     resolution = self._invocation_resolution(
-                        config, kwargs["backend"], kwargs["model_id"], supply_channel,
+                        config, kwargs["backend"], kwargs["model_id"], supply_channel, projected=True,
                     )
                     request = kwargs.get("request")
                     if any(

@@ -77,6 +77,7 @@ capabilities:
       - tests/test_model_hub_vibey_consumer.py
       - tests/test_model_hub_hosted_pinning.py
       - tests/test_model_hub_config.py
+      - tests/test_hub_source_offers.py
       - tests/test_model_hub_legacy_opencode_migration.py
       - tests/test_model_hub_persisted_migration.py
       - tests/test_native_process_inventory.py

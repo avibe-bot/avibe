@@ -1519,6 +1519,8 @@ def test_model_hub_config_round_trip_and_serializer_completeness(monkeypatch, tm
         # Omitted while empty, so populate it to exercise its serializer.
         "hosted_tools": {"web_search": {"enabled": True, "executor": None}},
     }
+    # Rank is omitted until someone reorders; exercise the populated path on disk and via the API.
+    hub_payload["agents"]["claude"]["model_order"] = ["claude-opus-test"]
     config = default_config()
     config.model_hub = ModelHubConfig.from_payload(hub_payload)
     config.save()

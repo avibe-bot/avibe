@@ -18,7 +18,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Optional
 
-from config.v2_config import normalized_model_hub_override
+from config.v2_config import MODEL_HUB_SOURCE_MENU_BACKENDS, normalized_model_hub_override
 
 # Lowest to highest. An effort the list drops moves to the nearest one below it, else above.
 _EFFORT_ORDER = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
@@ -77,7 +77,7 @@ def retired_route_succession(
     # Codex and Claude Hub menus include read-time Source offers. A saved
     # model is only an ID: absence may be a temporary withdrawal, not a
     # retirement. Admission must refuse it rather than dispatch the default.
-    if (backend not in {"codex", "claude"} and stored_model and not serves(stored_model)
+    if (backend not in MODEL_HUB_SOURCE_MENU_BACKENDS and stored_model and not serves(stored_model)
             and agent_model and agent_model != stored_model and serves(agent_model)):
         model_pair = (stored_model, agent_model)
         target = agent_model
