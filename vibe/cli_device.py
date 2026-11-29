@@ -576,6 +576,13 @@ def next_for_request(capability: Capability | None, request: dict) -> str | None
 
     state = request.get("state")
     reason = request.get("reason")
+    if request.get("item_state") in {"unknown", "canceling"}:
+        # Create matched an earlier identical request whose effect is uncertain; nothing new was made.
+        noun = request.get("capability") or "item"
+        return (
+            f"Nothing new was created: an earlier request for this {noun} exists, and whether it took effect is "
+            f"uncertain. Run `vibe device {noun} list` and do not create it again."
+        )
     own = capability.request_next if capability else {}
     action = str(request.get("operation", "")).rpartition(".")[2]
     template = (

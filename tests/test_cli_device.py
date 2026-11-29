@@ -99,6 +99,10 @@ def test_success_and_error_use_the_standard_envelope(monkeypatch, capsys):
         ("health", {"operation": "health.connect", "state": "waiting_for_user", "notified": True},
          "chooses in iOS what to share"),
         ("alarm", {"operation": "alarm.create", "state": "done", "notified": True}, None),
+        ("alarm", {"operation": "alarm.create", "state": "done", "notified": True, "item_state": "unknown",
+                   "capability": "alarm"}, "Nothing new was created"),
+        ("reminder", {"operation": "reminder.create", "state": "waiting_for_user", "notified": True,
+                      "item_state": "canceling", "capability": "reminder"}, "`vibe device reminder list`"),
     ],
 )
 def test_request_next_follows_state_reason_and_delivery(capability, fields, expected):
