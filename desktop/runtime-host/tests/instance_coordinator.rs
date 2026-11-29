@@ -3317,8 +3317,8 @@ fn on_instance(client: &Coordinator, id: &str) -> bool {
     matches!(&client.state().connection.committed, ClientTarget::Remote { instance_id, .. } if instance_id == id)
 }
 
-/// A launch restores the account first and opens the remembered instance
-/// after it. The Desktop can end in between (it is quit again, or dies): the
+/// AUTH-SETUP-176. A launch restores the account first and opens the
+/// remembered instance after it. The Desktop can end in between (it is quit again, or dies): the
 /// instance is then still the one the next launch opens. It used to be
 /// replaced by this computer as soon as the account was restored, so one
 /// launch that was cut short left every later one on this computer.
@@ -3363,10 +3363,10 @@ async fn a_launch_cut_short_before_its_instance_opens_still_remembers_it() {
     assert!(f.http.replies.lock().unwrap().is_empty());
 }
 
-/// An instance that does not open at a launch (it cannot be reached, or its
-/// view cannot be shown) leaves this launch on this computer and stays the
-/// one the next launch opens. Opening it later in the same run is an
-/// ordinary opening.
+/// AUTH-SETUP-176. An instance that does not open at a launch (it cannot be
+/// reached, or its view cannot be shown) leaves this launch on this computer
+/// and stays the one the next launch opens. Opening it later in the same run
+/// is an ordinary opening.
 #[tokio::test]
 async fn an_instance_that_does_not_open_at_a_launch_is_opened_at_the_next() {
     let session = catalog("account-a", &["one"]);
@@ -3447,10 +3447,10 @@ async fn an_instance_that_does_not_open_at_a_launch_is_opened_at_the_next() {
     assert!(on_instance(&next, "one"));
 }
 
-/// What forgets the remembered instance, after a launch that could not open
-/// it as much as at any other time: someone going back to this computer or
-/// signing out, another account, and the account's list no longer having it
-/// at that address.
+/// AUTH-SETUP-176. What forgets the remembered instance, after a launch that
+/// could not open it as much as at any other time: someone going back to
+/// this computer or signing out, another account, and the account's list no
+/// longer having it at that address.
 #[tokio::test]
 async fn only_leaving_an_instance_or_losing_it_forgets_it() {
     let session = catalog("account-a", &["one"]);
