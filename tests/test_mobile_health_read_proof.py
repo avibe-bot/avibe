@@ -59,6 +59,14 @@ def test_health_storage_entry_points_refuse_even_with_a_live_service_proof(store
     sweep()
     calls = offline(monkeypatch)
     assert run('status')['connected'] and not calls
+    from storage import remote_access_authorization_service as binding
+    cloud = V2Config.load().remote_access.vibe_cloud
+    transition = binding.begin_instance_binding_transition(instance_id=cloud.instance_id, instance_kind=cloud.instance_kind)
+    assert binding.complete_instance_binding_transition(instance_id=cloud.instance_id, instance_kind=cloud.instance_kind,
+                                                       generation=transition['generation'])
+    owner = AuthorizationContext(is_remote=True, instance_role='owner', subject=SUBJECT, instance_id=cloud.instance_id)
+    with invocation_authority(owner):
+        assert run('status')['connected'] and not calls
     with store.transaction(read_only=True) as db:
         previous = list(db.execute('SELECT id FROM accesses'))
     member = AuthorizationContext(is_remote=True, instance_role='member', subject='member', instance_id='instance')

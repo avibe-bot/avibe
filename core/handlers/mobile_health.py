@@ -63,12 +63,6 @@ def current_identity(store: MobileStore, *, retire=True, service_sweep=False) ->
         from storage import mobile_read_proof
         reservation = mobile_read_proof.reserve(store, config, observed)
     identity = live_owner(config)
-    # A command may use this observation only for the account it represents.
-    # Independent service sweeps keep their own transfer/retirement authority.
-    from vibe.authorization import current_invocation_authority
-    if current_invocation_authority() is not None:
-        from core.mobile_health_authority import require_health_subject
-        require_health_subject(identity['id'], identity.get('owner_subject'), identity.get('owner'))
     # External I/O never owns local locks. Preserve both epoch and enrollment fences.
     with config_file_lock():
         current = V2Config.load()

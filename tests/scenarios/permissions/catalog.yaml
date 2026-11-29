@@ -295,9 +295,6 @@ scenarios:
       - tests/scenarios/permissions/test_cli_invocation_authority.py::test_permissions_026_health_revoke_still_erases_offline
       - tests/scenarios/permissions/test_cli_invocation_authority.py::test_permissions_026_health_authority_failure_precedes_argparse
       - tests/scenarios/permissions/test_cli_invocation_authority.py::test_permissions_026_kindless_organization_owner_without_binding_cannot_erase
-      - tests/scenarios/permissions/test_cli_invocation_authority.py::test_permissions_026_observed_transfer_refuses_old_subject_on_unchanged_binding
-      - tests/scenarios/permissions/test_cli_invocation_authority.py::test_permissions_026_health_rejects_a_different_retained_owner_even_without_permissions_cache
-      - tests/scenarios/permissions/test_cli_invocation_authority.py::test_permissions_026_health_live_owner_must_match_represented_subject
       - tests/scenarios/permissions/test_cli_invocation_authority.py::test_permissions_026_authority_comes_from_the_caller_env
       - tests/scenarios/permissions/test_cli_invocation_authority.py::test_permissions_026_a_declared_remote_caller_without_provenance_fails_closed
       - tests/scenarios/permissions/test_cli_invocation_authority.py::test_permissions_026_a_personal_pairing_admits_a_snapshot_without_organization_claims

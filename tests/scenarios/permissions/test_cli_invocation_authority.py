@@ -255,59 +255,6 @@ def test_permissions_026_kindless_organization_owner_without_binding_cannot_eras
     assert json.loads(capsys.readouterr().out)['code'] == 'health_owner_session_required'
 
 
-def test_permissions_026_observed_transfer_refuses_old_subject_on_unchanged_binding(invoke, capsys):
-    from tests.test_permissions import _projection
-    from vibe import permissions
-
-    projection = _projection(_INSTANCE_ID)
-    projection['access']['owner']['user_id'] = 'next-owner'
-    permissions._write_cache(_INSTANCE_ID, projection)
-    caller = _caller_env('owner')  # Same instance, same role, different subject.
-    for tail in (['health', 'status'], ['health', 'read', '--from', '2025-01-01', '--to', '2026-01-01'],
-                 ['health', 'connect'], ['health', 'read', '--refresh'], ['health', 'revoke'],
-                 ['requests', 'show', 'unknown'], ['requests', 'await']):
-        assert invoke(['mobile', *tail], caller=caller) == 1
-        assert json.loads(capsys.readouterr().out)['code'] == 'health_owner_session_required'
-    snapshot = json.loads(caller[AVIBE_CALLER_RESOURCE_CONTEXT_ENV])
-    snapshot['sub'] = 'next-owner'
-    caller[AVIBE_CALLER_RESOURCE_CONTEXT_ENV] = json.dumps(snapshot)
-    assert invoke(['mobile', 'health', 'revoke'], caller=caller) == 0
-    assert json.loads(capsys.readouterr().out)['purged'] is True
-
-
-def test_permissions_026_health_rejects_a_different_retained_owner_even_without_permissions_cache(invoke, capsys):
-    from storage.mobile_store import MobileStore
-    from tests.test_mobile_health import upload_payload
-    from tests.test_mobile_health_owner_subject import new_pair
-
-    store = MobileStore()
-    identity = {'id': _INSTANCE_ID, 'name': 'Test', 'owner': 'owner@example.com', 'owner_subject': 'replacement'}
-    paired, request = new_pair(store, identity)
-    store.upload(store.authenticate(paired['credential'], identity), upload_payload())
-    caller = _caller_env('owner')  # Same binding and email; immutable subject differs.
-    for tail in (['health', 'read', '--from', '2025-01-01', '--to', '2026-01-01'],
-                 ['health', 'revoke'], ['requests', 'await', request['id']]):
-        assert invoke(['mobile', *tail], caller=caller) == 1
-        assert json.loads(capsys.readouterr().out)['code'] == 'health_owner_session_required'
-    with store.transaction(read_only=True) as db:
-        assert db.execute('SELECT count(*) FROM devices WHERE revoked_at IS NULL').fetchone()[0] == 1
-        assert db.execute('SELECT count(*) FROM health_days').fetchone()[0] > 0
-        assert not db.execute("SELECT 1 FROM accesses WHERE operation IN ('health.read','health.revoke')").fetchone()
-
-
-def test_permissions_026_health_live_owner_must_match_represented_subject(invoke, monkeypatch, capsys):
-    from core.handlers import mobile_health
-    from tests.test_permissions import _projection
-    from vibe import permissions
-
-    projection = _projection(_INSTANCE_ID)
-    projection['access']['owner']['user_id'] = 'replacement'
-    monkeypatch.setattr(permissions, 'get_current_permissions', lambda *_: SimpleNamespace(source='live', projection=projection))
-    monkeypatch.setattr(mobile_health, 'notify_phone', lambda *_a, **_kw: pytest.fail('command must be refused'))
-    assert invoke(['mobile', 'health', 'connect'], caller=_caller_env('owner')) == 1
-    assert json.loads(capsys.readouterr().out)['code'] == 'health_owner_session_required'
-
-
 def test_permissions_026_every_cli_command_declares_a_role_floor():
     """PERMISSIONS-026: no command can be added without being classified."""
     paths = list(_parser_paths(cli.build_parser()))

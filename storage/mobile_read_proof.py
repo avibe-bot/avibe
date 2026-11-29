@@ -273,7 +273,7 @@ class ReadAdmission:
 
 @_optional
 def local_result(operation):
-    from core.mobile_health_authority import HEALTH_AUTHORITY_REQUIRED, require_health_command_authority, require_health_subject
+    from core.mobile_health_authority import require_health_command_authority
 
     require_health_command_authority()  # A refusal is not a cache miss.
     record = _slot()
@@ -282,13 +282,8 @@ def local_result(operation):
     proof = ReadAdmission(record)
     try:
         proof.check_external()
-        require_health_subject(record['scope'][0], record['subject'])
         store = MobileStore(existing_only=True)  # No config/registry lock across any private work.
         return operation(store, proof)
-    except MobileError as error:
-        if error.code == HEALTH_AUTHORITY_REQUIRED:
-            raise
-        return None
     except Exception:
         # The entire optional producer (private open, parsing, reduction and
         # commit) is speculative. Only the live path may return a diagnostic.

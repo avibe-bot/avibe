@@ -13,7 +13,7 @@ from core.handlers.mobile_health import (
     current_identity, live_owner, owner_error_details, notify_phone, publish_request_card, wait_for_request,
 )
 from core.mobile_health_authority import (
-    HEALTH_AUTHORITY_REQUIRED, HEALTH_AUTHORITY_MESSAGE, HEALTH_AUTHORITY_NEXT, require_health_subject,
+    HEALTH_AUTHORITY_REQUIRED, HEALTH_AUTHORITY_MESSAGE, HEALTH_AUTHORITY_NEXT,
 )
 from core.mobile_health_contract import METRICS, MobileError, metrics
 from storage.lock import MigrationFileLock, remove_unheld_lock
@@ -186,8 +186,7 @@ def _execute(args) -> dict:
             return {'kind': 'mobile_health', **result}
     if args.mobile_group == "health" and command == "status":
         try:
-            owner = live_owner()  # Unresolved diagnostics must not create or open the private store.
-            require_health_subject(owner['id'], owner.get('owner_subject'), owner.get('owner'))
+            live_owner()  # Unresolved diagnostics must not create or open the private store.
             store = MobileStore()
             current_identity(store)
         except MobileError as error:

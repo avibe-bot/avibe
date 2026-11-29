@@ -666,12 +666,6 @@ def _read_cache(instance_id: str) -> PermissionsProjectionResult | None:
     )
 
 
-def cached_instance_owner(instance_id: str) -> dict | None:
-    """Locally observed owner for this instance. No remote call or cache refresh."""
-    cached = _read_cache(instance_id)
-    return cached.projection['access']['owner'] if cached is not None else None
-
-
 def _read_pairing_bound_cache(
     instance_id: str,
     pairing_guard: Callable[[], None],
