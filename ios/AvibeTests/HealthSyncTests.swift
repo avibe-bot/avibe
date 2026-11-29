@@ -987,6 +987,26 @@ final class HealthSyncTests: XCTestCase {
 
     private func isRecent(_ body: [String: Any]) -> Bool { body["stream"] as? String == "recent" }
 
+    // Observable contract: a 429/503 on the connect's foreground upload goes
+    // through the error policy first, so the background handoff waits for
+    // Retry-After instead of sending again at once.
+    @MainActor
+    func testARateLimitedForegroundUploadWaitsForRetryAfter() async throws {
+        let fixture = try coordinatorFixture()
+        fixture.client.historyOffer = Self.offer
+        fixture.client.uploadErrors = [HealthSyncError.http(503, "retry_later", 600)]
+        let operation = fixture.connect()
+        try await eventually { fixture.coordinator.consent != nil }
+        fixture.coordinator.answerConsent(true)
+        let state = await operation.value
+        XCTAssertEqual(state, "connected")
+        try await eventually { fixture.client.uploadCalls.count == 1 }
+        try await eventually { fixture.reader.observer != nil }
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertTrue(fixture.uploader.uploads.isEmpty, "no resend inside Retry-After")
+        XCTAssertEqual(try HealthDeviceStore(directory: fixture.directory).state.uploads.count, 1, "kept queued")
+    }
+
     // Observable contract: a history read in progress counts as work in
     // flight, so voice capture's end-process option never cuts it off before
     // its slice is durably queued.
@@ -3429,6 +3449,7 @@ final class HealthFakeClient: HealthDeviceRequesting {
     /// The instance's `health_history` manifest offer; nil is a released instance.
     var historyOffer: [String: Any]?
     var uploadCalls: [Call] { calls.filter { $0.path.hasSuffix("/health/days") } }
+    var uploadErrors: [Error] = []
     var pairedDeviceID = "device-1"
     var holdResults = false
     var resultErrors: [Error] = []
@@ -3533,6 +3554,7 @@ final class HealthFakeClient: HealthDeviceRequesting {
             return Self.issuedTicket()
         }
         if path.hasSuffix("/health/days") {
+            if !uploadErrors.isEmpty { throw uploadErrors.removeFirst() }
             return ["accepted_seq": body?["device_seq"] ?? 0, "received_at": "2026-11-29T00:00:00Z"]
         }
         if path.hasSuffix("/requests/claim") {

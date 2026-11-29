@@ -1457,7 +1457,10 @@ final class HealthSyncCoordinator: ObservableObject {
                 uploadCompleted(id: id, result: .failure(error))
                 throw error
             }
-            // A transient failure hands the queued file to the background session.
+            // A transient failure hands the queued file to the background
+            // session, after the error policy has recorded any Retry-After.
+            await handle(error, expectedEpoch: token)
+            try requireCurrent(token)
             try await drainUploads()
             try await waitForUpload(id)
             return
