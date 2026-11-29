@@ -9,7 +9,8 @@ The adapter and everything behind it have always received an event as the
 the model does not know. ``MESSAGE_EVENT`` and ``CARD_ACTION_EVENT`` are those
 shapes, as of lark-oapi 1.7.5, so nothing downstream sees a difference. A
 payload the SDK's models refused (a list where an object belongs) is refused
-here too. ``tests/test_feishu_events.py`` holds all of it against the SDK.
+here too. ``tests/test_feishu_events.py`` holds all of it to what that SDK
+delivered, recorded before the adapter dropped it.
 """
 
 from __future__ import annotations
@@ -178,9 +179,3 @@ class FeishuEventDispatcher:
             return None
         logger.debug("Ignoring Feishu event of type %s", event_type)
         return None
-
-    # lark-oapi's long-connection client calls its handler by these names.
-    def _do_without_validation(self, payload: bytes) -> Optional[Dict[str, Any]]:
-        return self.handle(payload)
-
-    do_without_validation = _do_without_validation

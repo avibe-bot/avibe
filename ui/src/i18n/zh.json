@@ -4508,7 +4508,7 @@
     "appSecret": "App Secret",
     "appSecretPlaceholder": "输入 App Secret",
     "appSecretHint": "在开放平台点击显示并复制",
-    "proxyUrlLarkLimitation": "提示：当前 lark-oapi 没有代理钩子，SDK 消息通道不会走此代理；身份验证及直连 REST 调用会遵循该代理。",
+    "proxyUrlLarkLimitation": "提示：此代理只用于凭据校验；飞书的消息和事件直接连接，不经过此代理。",
     "validateCredentials": "验证凭证",
     "credentialsValidated": "凭证验证通过",
     "authFailed": "验证失败",

@@ -15002,7 +15002,7 @@ def _local_cli_installation_items(*, language: str = "en") -> list[dict]:
         # A successful package-manager exit only proves that its metadata was
         # written.  RECORD is the wheel-level evidence that every installed
         # file is still present and unchanged; this is what catches an
-        # interrupted dependency copy such as a half-written lark-oapi tree.
+        # interrupted dependency copy such as a half-written package tree.
         if any(site_packages.glob("*.dist-info")):
             integrity = verify_site_packages(site_packages)
             if integrity.ok:
