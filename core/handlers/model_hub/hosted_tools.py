@@ -470,7 +470,9 @@ def admitted_image(config: ModelHubConfig, choice: ImageChoice, *, evidence: Hos
     return source
 
 
-def freeze_turn_tools(config: ModelHubConfig, *, evidence: HostedEvidence, spec_for: SpecLookup) -> TurnHostedTools:
+def freeze_turn_tools(
+    config: ModelHubConfig, *, evidence: HostedEvidence, spec_for: SpecLookup, source_filter: bool = False,
+) -> TurnHostedTools:
     """What a Vibey turn's first resolution freezes (§3.4). With no image model, ``image_generate`` is not declared."""
 
     enabled = enabled_tools(config)
@@ -494,8 +496,8 @@ def freeze_turn_tools(config: ModelHubConfig, *, evidence: HostedEvidence, spec_
     return TurnHostedTools(
         tools, executors, images,
         # The source filter needs every web_search call to reach the gateway, so the main model never searches natively.
-        prefer_native=False if search.source_filter else search.prefer_native if SEARCH_SERVICES_ACTIVE else None,
-        source_filter=search.source_filter,
+        prefer_native=False if source_filter else search.prefer_native if SEARCH_SERVICES_ACTIVE else None,
+        source_filter=source_filter,
     )
 
 

@@ -5,13 +5,16 @@ and the implementation differ, the "Implementation" sections win.
 
 ## Implementation (phase 1)
 
-- **Setting.** Stored as `model_hub.hosted_tools.web_search.source_filter: true` (absent means off). It lives on that
-  entry because a release before it ignores an unknown field there, and drops it on its next save, which turns the
-  experiment off; an unknown `model_hub` key would fail the load. A non-boolean value reads as off. Owner-only API:
-  `GET` / `PUT /api/settings/experimental/source-filter` (`{"enabled": bool}`), answering the switch, the hook folder
-  and each script's `found` and `last_failure`.
-- **Freeze.** `freeze_turn_tools` records `TurnHostedTools.source_filter` and forces `prefer_native = False`, so the
-  main model never searches natively; `web_fetch` is function-only already. A change applies from the next turn.
+- **Setting.** Owner-only `GET` / `PUT /api/settings/experimental/source-filter` accepts partial updates to
+  `enabled`, `scope` and `session_ids`; `GET .../sessions` discovers selectable Sessions. The additive
+  `model_hub.hosted_tools.web_search.source_filter_policy` object stores that policy. The released `source_filter`
+  boolean is true only for enabled/all, so older releases cannot widen selected scope on downgrade. Old true
+  upgrades to all; new enables default to selected; empty selected means no effects. Damaged policy disables the
+  experiment. See [Session scope API](vibey-source-filter-session-scope-api.md) for the wire and compatibility contract.
+- **Freeze.** First resolution checks the actual active Vibey Session and freezes one effective boolean in
+  `TurnHostedTools.source_filter`. Only affected Turns force `prefer_native = False`, suppressing main-model native
+  search; `web_fetch` is function-only already. The same snapshot covers local after hooks. Scope/list/lifecycle
+  changes apply next Turn, never mid-Turn; missing Session context is inactive.
 - **Hooks.** `core/handlers/model_hub/source_filter.py` wraps `ModelHubService.run_hosted_tool` for `web_search` and
   `web_fetch`. The local tool adapter uses the same executor for after-only `read` and command hooks (below).
   The model's own arguments take the usual `parse_call` check first; arguments a before hook writes

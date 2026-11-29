@@ -106,6 +106,7 @@ _RETAINED_OWNER_ROUTES = {
     ("DELETE", "/api/mcp/{name}"),
     # The source filter runs the Owner's local hook scripts on every search and fetch: Owner-only.
     ("GET", "/api/settings/experimental/source-filter"),
+    ("GET", "/api/settings/experimental/source-filter/sessions"),
     ("PUT", "/api/settings/experimental/source-filter"),
     ("GET", "/api/mcp/{name}/oauth/start"),
     ("POST", "/api/mcp/{name}/oauth/complete"),
@@ -230,10 +231,10 @@ def test_complete_registered_api_management_inventory():
     #   1 Antigravity model catalog read (Editor, like Claude/Codex models).
     # Three independent engine channel controls are owner-only, including metadata refresh.
     # Two Owner unbind methods and four direct-loopback-only RB2 confirmation methods.
-    # + 2 Owner-only Settings › Experimental › Source filter methods (local hook scripts).
+    # + 3 Owner-only Settings › Experimental › Source filter methods (settings and Session candidates).
     # + 2 Member Direct picker removal/restore methods (write and the read of what it hides).
     # + 1 Viewer session transcript find method (GET /api/sessions/{session_id}/messages/find).
-    assert len(endpoints) == 400
+    assert len(endpoints) == 401
     assert ("GET", "/api/sessions/{session_id}/messages/find") in endpoints
     assert http_authorization_policy("GET", "/api/sessions/ses_1/messages/find").minimum_role == "viewer"
     for method in ("GET", "POST"):
