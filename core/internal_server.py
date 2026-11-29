@@ -832,6 +832,11 @@ def create_app(
         armed = watchdog.arm_warm_census(controller)
         return {"armed": armed, "controller_pid": os.getpid()}
 
+    @app.post('/internal/device-owner-proof/refresh')
+    async def _refresh_device_owner_proof():
+        from storage.mobile_read_proof import refresh_service_proof
+        return {'ready': await asyncio.to_thread(refresh_service_proof)}
+
     @app.get("/internal/health")
     async def _health() -> dict[str, Any]:
         from vibe.desktop_runtime import desktop_runtime_id

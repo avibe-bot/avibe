@@ -5,7 +5,9 @@ reservation too: a late success cannot resurrect an invalidated observation.
 """
 from __future__ import annotations
 
+from concurrent.futures import Future
 from contextlib import closing, contextmanager
+from dataclasses import dataclass
 from functools import wraps
 import json
 import os
@@ -13,6 +15,7 @@ import secrets
 import sqlite3
 import stat
 import sys
+import threading
 
 from config import paths
 from config.atomic_io import write_atomic
@@ -23,7 +26,7 @@ from vibe.account_session_revoke import pairing_epoch
 from vibe.binding_admission import reset_in_progress
 from vibe.connection_settings import suspend_elapsed
 from vibe.device_metadata import binding_key
-from vibe.runtime import process_start_token, service_lock_held_by
+from vibe.runtime import current_process_owns_service_instance, process_start_token, service_lock_held_by
 
 MAX_AGE = 180
 
@@ -61,9 +64,9 @@ def _registry():
 def _optional(fn):
     """Failure of an optimization must not skip the ordinary live operation."""
     @wraps(fn)
-    def attempt(*args):
+    def attempt(*args, **kwargs):
         try:
-            return fn(*args)
+            return fn(*args, **kwargs)
         except (OSError, ValueError, sqlite3.DatabaseError):
             return None
     return attempt
@@ -93,7 +96,8 @@ def _scope(cfg):
 
 
 def _pending(conn, mid):
-    return conn.execute(
+    execute = getattr(conn, 'exec_driver_sql', None) or conn.execute
+    return execute(
         'SELECT 1 FROM device_health_links WHERE mobile_id=? AND cleanup_pending=1 '
         'UNION ALL SELECT 1 FROM device_health_owner_checks WHERE mobile_id=? LIMIT 1', (mid, mid),
     ).fetchone() is not None
@@ -105,14 +109,17 @@ def _generation(pid):
     return process_start_token(pid) if service_lock_held_by(pid) else None
 
 
-def _fresh(record):
+def _age(record):
     started = record.get('verified')
     if type(started) not in (int, float) or not record.get('generation'):
-        return False
+        return None
     try:
-        return (_generation(record.get('pid')) == record['generation'] and 0 <= suspend_elapsed() - started < MAX_AGE)
+        if _generation(record.get('pid')) == record['generation']:
+            age = suspend_elapsed() - started
+            return age if 0 <= age < MAX_AGE else None
     except (OSError, OverflowError, ValueError, AttributeError):
-        return False
+        pass
+    return None
 
 
 @_optional
@@ -140,11 +147,11 @@ def reserve(store, config, observed):
             return record, suspend_elapsed()
 
 
-def _admitted(record, store, db, reg):
-    dev = store.active_device(db)
+def _admitted(record, db, reg):
+    dev = MobileStore.read_enrollment(db)
     return (dev and dev['id'] == record.get('device') and dev['instance_id'] == record['scope'][0]
             and dev['owner_subject'] and dev['owner_subject'] == record.get('subject')
-            and not _pending(reg, dev['id']) and store.read_owner_settled(db, dev['owner_subject']))
+            and not _pending(reg, dev['id']) and MobileStore.read_owner_settled(db, dev['owner_subject']))
 
 
 @_optional
@@ -158,10 +165,10 @@ def publish(store, reservation, identity):
         if _scope(V2Config.load()) != record['scope']:
             return
         with _registry() as reg, store.transaction() as db:
-            if _slot() != record or not _admitted(record, store, db, reg):
+            if _slot() != record or not _admitted(record, db, reg):
                 return
             verified = {**record, 'verified': started}
-            if _fresh(verified):
+            if _age(verified) is not None:
                 write_atomic(_path(), json.dumps(verified))
 
 
@@ -169,7 +176,7 @@ def publish(store, reservation, identity):
 def local_result(operation):
     """A miss is not a denial. Do not open private SQLite for a missing/stale preflight."""
     hint = _slot()
-    if not _fresh(hint):
+    if _age(hint) is None:
         return None
     with config_file_lock():
         scope = _scope(V2Config.load())
@@ -177,7 +184,7 @@ def local_result(operation):
             return None
         with _registry() as reg:
             record = _slot()
-            if record.get('scope') != scope or not _fresh(record) or not isinstance(record.get('device'), str):
+            if record.get('scope') != scope or _age(record) is None or not isinstance(record.get('device'), str):
                 return None
             if _pending(reg, record['device']):
                 return None
@@ -187,6 +194,92 @@ def local_result(operation):
                 return None  # A surviving hint cannot replace the live status preflight.
             store.cleanup()
             with store.transaction() as db:
-                if not _admitted(record, store, db, reg) or reset_in_progress() or not _fresh(record):
+                if not _validated_locked(record, scope, reg, db):
                     return None
                 return operation(store, db)
+
+
+@dataclass(frozen=True)
+class OwnerProof:
+    instance_id: str
+    binding: str
+    pairing_epoch: str
+    owner_subject: str
+    age_seconds: float
+
+
+def _validated_locked(record, scope, registry, db):
+    if not scope or scope != record.get('scope') or not _admitted(record, db, registry) or reset_in_progress():
+        return None
+    age = _age(record)
+    return None if age is None else OwnerProof(scope[0], scope[2], scope[1], record['subject'], age)
+
+
+@_optional
+def validate_schedule_proof_locked(config, registry_conn, *, health_conn=None) -> OwnerProof | None:
+    """Schedule only. Caller holds config → registry BEGIN IMMEDIATE → private writer.
+
+    Do not carry the result outside the releasing transaction. While the witness
+    is a Health enrollment, its private writer transaction must still be held.
+    No network, new transactions, migration or value-row access.
+    """
+    if health_conn is None or not health_conn.in_transaction:
+        return None
+    return _validated_locked(_slot(), _scope(config), registry_conn, health_conn)
+
+
+_flight_lock = threading.Lock()
+_flight: Future | None = None
+
+
+def refresh_service_proof(store=None) -> bool:
+    """Controller only. An eligibility sweep and overlapping misses share its one GET."""
+    from core.handlers.mobile_health import current_identity
+
+    global _flight
+    scheduled = store is not None
+    if not scheduled and not current_process_owns_service_instance():
+        return False
+    with _flight_lock:
+        flight = _flight
+        if flight is None:
+            flight = _flight = Future()
+            leader = True
+        else:
+            leader = False
+    if not leader:
+        return flight.result()
+    try:
+        if not scheduled and local_result(lambda _store, _db: True):
+            ready = True  # Hint only. Admission must use validate_schedule_proof_locked.
+        elif not scheduled and not mobile_store_path().is_file():
+            ready = False
+        else:
+            store = store or MobileStore(existing_only=True)
+            if store.active_device():
+                current_identity(store, service_sweep=True)
+            ready = bool(local_result(lambda _store, _db: True)) if not scheduled else _age(_slot()) is not None
+        flight.set_result(ready)
+        return ready
+    except MobileError as exc:
+        if exc.code == 'instance_eligibility_unavailable':
+            flight.set_result(False)
+            return False
+        flight.set_exception(exc)
+        raise
+    except BaseException as exc:
+        flight.set_exception(exc)
+        raise
+    finally:
+        with _flight_lock:
+            _flight = None
+
+
+def prepare_schedule_proof() -> bool:
+    """Outside all locks, only after local schedule/caller/link preflight. Not authority."""
+    if local_result(lambda _store, _db: True):
+        return True
+    if current_process_owns_service_instance():
+        return refresh_service_proof()
+    from vibe.internal_client import prepare_schedule_proof_sync
+    return prepare_schedule_proof_sync()

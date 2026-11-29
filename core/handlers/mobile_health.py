@@ -269,7 +269,8 @@ def maintenance_pass(request_store, *, check_eligibility: bool = False) -> bool:
         store.cleanup()
     if check_eligibility and store.active_device():
         try:
-            current_identity(store, service_sweep=True)
+            from storage.mobile_read_proof import refresh_service_proof
+            refresh_service_proof(store)
         except MobileError as error:
             if error.code != "instance_eligibility_unavailable":
                 logger.info("mobile policy code=%s", error.code)

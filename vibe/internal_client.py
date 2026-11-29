@@ -1408,6 +1408,19 @@ async def desktop_capabilities(
         raise InternalServerUnavailable(str(exc)) from exc
 
 
+def prepare_schedule_proof_sync(socket_path: Optional[Path] = None) -> bool:
+    """No data or proof is transported: ask the owner service to refresh once."""
+    try:
+        endpoint = _resolve_endpoint(socket_path)
+        with httpx.Client(transport=_sync_transport(endpoint), base_url=endpoint.base_url,
+                          headers=endpoint.headers, timeout=httpx.Timeout(20.0, connect=1.0)) as client:
+            response = client.post('/internal/device-owner-proof/refresh')
+            _validate_response(response, endpoint)
+            return response.status_code == 200 and response.json() == {'ready': True}
+    except (httpx.TransportError, OSError, ValueError, InternalServerUnavailable):
+        return False
+
+
 def health_identity_sync(socket_path: Optional[Path] = None) -> dict[str, Any] | None:
     """Synchronous Controller identity probe for CLI lifecycle decisions."""
 

@@ -103,8 +103,11 @@ relax device revocation authority or modify iOS cleanup behavior.
 ## Bounded proof for local reads (#4510)
 
 On a personal instance, plain `health status` and `health read` may use the
-paired service's most recent successful live check. Only its minute sweep can
-issue proof. Age is measured from **before** the GET, on a suspend-inclusive
+paired service's most recent successful live check. Only the controller's
+eligibility sweep can issue proof, normally once per minute. Concurrent
+schedule misses may ask it to run once: the controller shares one in-flight
+GET, including an unsuccessful one. Plain Health misses retain their live
+fallback and do not trigger or join the schedule refresher. Age is measured from **before** the GET, on a suspend-inclusive
 clock of the same boot: `0 <= age < 180 seconds`. This allows one missed sweep
 plus jitter. An outage never extends that window. `read --refresh`, upload,
 connect and all other live checks stay live; explicit revoke still works offline.
@@ -115,8 +118,19 @@ service lock: a restart, rollback, reboot or unverifiable generation is a miss.
 Old versions ignore the record. As for the private schema, switch all runtime
 writers together; a mix of independently installed verifiers is not supported.
 The new service must sweep before the new reader can use proof again. This
-uses existing local process identity and locks rather than introducing an IPC
-operation that would still require a durable cross-process invalidation fence.
+uses existing local process identity and locks. Internal IPC transports only
+the schedule refresh hint, not an attestation, identities or private data.
+
+For schedule consumers, `prepare_schedule_proof()` runs outside locks **after**
+local caller/link preflight. Its boolean result is not authorization. At actual
+release, `validate_schedule_proof_locked(config, registry_conn, health_conn=...)`
+returns the instance/binding/pairing epoch, exact owner subject and age, or a
+miss. It does not take another lock or query Cloud. The caller holds config,
+main registry and the private writer transaction, checks the exact target link,
+current credential, stored operation, policy and ACL, and repeats at poll wake
+or push handoff. This interface does not authorize any Health mutation or
+link issue, redeem or rotation. This issuer stage requires an active Health
+enrollment; a schedule-only phone must not be asked for Health consent.
 
 The config, registry and private-store fences cover the instance and pairing
 epoch, device binding, reset intent, exact active enrollment, immutable owner

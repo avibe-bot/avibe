@@ -62,10 +62,11 @@ def test_cold_cli_reads_service_proof_without_network(store, paired_service, mon
 
     monkeypatch.setattr(mobile_read_proof, 'suspend_elapsed', suspend_elapsed)
     sweep()
-    program = """import sys
+    program = """from storage import mobile_store
 from unittest.mock import patch
 from vibe.cli import main
-with patch('socket.socket.connect', side_effect=AssertionError('unexpected network connection')):
+with (patch.object(mobile_store, '_now', return_value='2026-11-18T01:00:00+00:00'),
+      patch('socket.socket.connect', side_effect=AssertionError('unexpected network connection'))):
     main()
 """
     for op in ('status', 'read'):
@@ -146,6 +147,48 @@ def test_fenced_snapshot_or_live_fallback(store, paired_service, monkeypatch, ch
     assert run('status')['read_allowed'] is allowed
     # The reset marker refuses before network; every other ineligible case tries live.
     assert len(calls) == (0 if allowed or change == 'reset' else 1)
+
+
+@pytest.mark.parametrize('success', [True, False])
+def test_service_shares_one_schedule_refresh_and_rechecks_age_under_transaction(store, paired_service, monkeypatch, success):
+    from concurrent.futures import Future, ThreadPoolExecutor
+    from threading import Event
+    from config.v2_config import config_file_lock
+
+    ticks, projection, _ = paired_service
+    started, joined = Event(), Event()
+    calls = []
+    class ObservedFlight(Future):
+        def result(self, timeout=None):
+            joined.set()
+            return super().result(timeout)
+    monkeypatch.setattr(mobile_read_proof, 'Future', ObservedFlight)
+    def lookup(_):
+        calls.append(True)
+        started.set()
+        assert joined.wait(5)
+        return SimpleNamespace(source='live' if success else 'cache', projection=projection)
+    monkeypatch.setattr(permissions, 'get_current_permissions', lookup)
+    with ThreadPoolExecutor(2) as pool:
+        first = pool.submit(mobile_read_proof.prepare_schedule_proof)
+        assert started.wait(5)
+        second = pool.submit(mobile_read_proof.prepare_schedule_proof)
+        assert first.result(5) is success and second.result(5) is success
+    assert len(calls) == 1
+    if success:
+        with config_file_lock(), get_cached_sqlite_engine().begin() as reg:
+            reg.exec_driver_sql('BEGIN IMMEDIATE')
+            with store.transaction() as db:
+                cfg = V2Config.load()
+                validate = mobile_read_proof.validate_schedule_proof_locked
+                assert validate(cfg, reg) is None  # A Health witness also needs the private fence.
+                ticks[0] += 179
+                proof = validate(cfg, reg, health_conn=db)
+                assert (proof.instance_id, proof.owner_subject, proof.age_seconds) == ('inst_123', SUBJECT, 179)
+                assert (proof.pairing_epoch, proof.binding) == (pairing_epoch(cfg), device_binding(cfg))
+                ticks[0] += 1
+                assert validate(cfg, reg, health_conn=db) is None
+    assert len(calls) == 1
 
 
 def test_request_time_counts_even_for_a_slow_successful_sweep(paired_service, monkeypatch):

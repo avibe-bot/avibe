@@ -954,6 +954,14 @@ class MobileStore:
             publish_mobile_schedule_changed()
 
     @staticmethod
+    def read_enrollment(conn):
+        row = conn.execute('SELECT id,instance_id,owner_subject,last_seen FROM devices WHERE revoked_at IS NULL '
+                           'ORDER BY created_at DESC LIMIT 1').fetchone()
+        if row and row[3] > _after(_now(), days=-60):
+            return dict(id=row[0], instance_id=row[1], owner_subject=row[2])
+        return None
+
+    @staticmethod
     def read_owner_settled(conn, subject):
         now = _now()
         return (conn.execute('SELECT 1 FROM history_owner WHERE id=1 AND owner_subject=?', (subject,)).fetchone()
