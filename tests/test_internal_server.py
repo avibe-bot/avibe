@@ -664,7 +664,7 @@ def test_model_hub_rpc_uses_controller_owned_service(monkeypatch, env_value):
         monkeypatch.setenv("VIBE_MODEL_HUB_ENABLED", env_value)
     controller = _build_controller_double()
     controller.model_hub_service = MagicMock()
-    controller.model_hub_service.list_sources.return_value = [{"id": "src_owned"}]
+    controller.model_hub_service.read_sources = AsyncMock(return_value=[{"id": "src_owned"}])
     app = internal_server.create_app(controller)
 
     async def _go():
@@ -679,7 +679,7 @@ def test_model_hub_rpc_uses_controller_owned_service(monkeypatch, env_value):
 
     assert response.status_code == 200
     assert response.json() == {"ok": True, "result": [{"id": "src_owned"}]}
-    controller.model_hub_service.list_sources.assert_called_once_with()
+    controller.model_hub_service.read_sources.assert_awaited_once_with()
 
 
 def test_model_hub_rpc_is_stably_disabled_without_touching_service(monkeypatch):

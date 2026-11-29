@@ -101,6 +101,7 @@ from .adapter import (
     ObservationDiscovery,
     ObservationOutcome,
     MODEL_PROTOCOLS,
+    SignInRequired,
     SourceObservation,
     SearchCredentialCheck,
     SourceBinding,
@@ -810,6 +811,14 @@ class UnavailableEngineAdapter:
         expected_count: int,
     ) -> dict[str, Any]:
         return {"statement": "no_card"}
+
+    async def subscription_renewal_mark(
+        self, source_id: str, vendor: str, credential_ref: str, identity: str, *, confirm: bool = False,
+    ) -> bool:
+        return False
+
+    async def subscription_sign_in_required(self, bindings: Mapping[str, tuple[str, str]]) -> dict[str, SignInRequired]:
+        return {}
 
     async def subscription_quota(self, source_id: str, vendor: str, credential_ref: str) -> dict[str, Any]:
         raise SubscriptionQuotaError("unavailable")
@@ -3357,12 +3366,11 @@ class ModelHubService:
         listed = next((item for item in previous.sources if item.id == source.id), None)
         if not (
             listed is not None
-            and listed.state.status == "cooldown"
+            and (listed.state.status == "cooldown" or await self._confirmed_subscription_expiry(listed))
             and source_identity(listed) == source_identity(source)
         ):
-            # A listing proves the credential and endpoint, so it retires an
-            # error. It is not inference evidence: any pause of an unchanged
-            # Source (quota, rate, upstream) stays, as its live deadline does.
+            # A listing cannot retire a cooldown or prove that an expired subscription
+            # renewed: the engine can list its local models without contacting the provider.
             source.state = ModelHubSourceStateConfig(status="standby")
         removed_hops, interrupted = self._guard_inventory_mutation(
             previous,
@@ -4352,6 +4360,56 @@ class ModelHubService:
         if completed is None:
             raise ModelHubError("flow_not_found", status=404)
         return completed, None
+
+    async def _confirmed_subscription_expiry(self, source: ModelHubSourceConfig, *, confirm: bool = False) -> bool:
+        if source.kind != "subscription" or source.supply_channel != "hub" or not source.credential_ref:
+            return False
+        if not confirm and (
+            source.state.status != "needs_action" or source.state.detail_key != "models.source.needs_action.oauth_expired"
+        ):
+            return False
+        # The same UI detail was shipped for inference rejections. Only a v8
+        # confirmation for this identity changes its existing recovery rules.
+        mark = getattr(self.adapter, "subscription_renewal_mark", None)
+        return callable(mark) and await mark(
+            source.id, source.vendor, source.credential_ref, identity_digest(source), confirm=confirm,
+        )
+
+    async def read_sources(self) -> list[dict]:
+        await self._reconcile_subscription_sign_in()
+        self.request_inventory_refresh()
+        return self.list_sources()
+
+    async def _reconcile_subscription_sign_in(self) -> None:
+        reader = getattr(self.adapter, "subscription_sign_in_required", None)
+        if not callable(reader):
+            return
+        sources = [s for s in self.store.load().sources if s.kind == "subscription" and s.supply_channel == "hub" and s.credential_ref]
+        if not sources:
+            return
+        # Capture the generation *before* requesting a fresh inventory. OAuth may complete
+        # while that read is in flight, even reusing the same file and credential ref.
+        identities = {s.id: source_identity(s) for s in sources}
+        try:
+            reports = await reader({s.id: (s.vendor, s.credential_ref) for s in sources})
+        except Exception:
+            # v0-only, stopped or temporarily unreachable: no evidence either way.
+            return
+        if not reports:
+            return
+        async with self._mutation_lock:
+            for source_id, report in reports.items():
+                config = self.store.load()
+                current = next((s for s in config.sources if s.id == source_id), None)
+                if (
+                    current is not None and identities.get(source_id) == source_identity(current)
+                    and await self._confirmed_subscription_expiry(current, confirm=True)
+                ):
+                    self._latest_source_attempt_generation[source_id] = self._mint_settlement_generation()
+                    await self._write_source_blocker_locked(
+                        config, current, backend="system", model_id=None, reason="credential_expired",
+                        detail_key="models.source.needs_action.oauth_expired", renewal=report,
+                    )
 
     def list_sources(self) -> list[dict]:
         config = self.store.load()
@@ -5748,7 +5806,7 @@ class ModelHubService:
                     confirmed_interruptions=confirmed_interruptions,
                 )
             except ModelHubError as exc:
-                if exc.code != "discovery_failed":
+                if exc.code != "discovery_failed" or await self._confirmed_subscription_expiry(source):
                     raise
                 source.state = ModelHubSourceStateConfig(
                     status="error",
@@ -9906,11 +9964,12 @@ class ModelHubService:
         config: ModelHubConfig,
         source: ModelHubSourceConfig,
         *,
-        backend: BackendName,
-        model_id: str,
+        backend: EventAgent,
+        model_id: str | None,
         detail_key: str,
         reason: EventReason,
         emit_event: bool = True,
+        renewal: SignInRequired | None = None,
     ) -> bool:
         status: Literal["error", "needs_action"] = (
             "error"
@@ -9932,14 +9991,15 @@ class ModelHubService:
             # A blocked grant must not keep reporting the windows it had while usable.
             self.quota.forget(source.id)
         if persisted and emit_event:
-            self._record_event(
-                agent=cast(EventAgent, backend),
+            await run_owned_in_thread(
+                self._record_event, agent=backend,
                 kind="needs_action",
                 model_id=model_id,
                 reason=reason,
                 from_source=source.id,
                 from_label=source.display_name,
-                now=self.now(),
+                provider_code=renewal.provider_code if renewal else None,
+                now=(renewal.occurred_at if renewal else None) or self.now(),
             )
         return persisted
 
@@ -10976,7 +11036,7 @@ class ModelHubService:
                 return event_reason, False
             if not self._settlement_current(current, generation):
                 return event_reason, False
-            if not source_settlement_allowed(current.state.status, event_reason):
+            if not source_settlement_allowed(current.state.status, event_reason) or await self._confirmed_subscription_expiry(current):
                 return event_reason, False
             if settlement_rule.status == "cooldown":
                 retry_at = None

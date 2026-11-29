@@ -783,6 +783,61 @@ def test_oauth_retained_material_vocabulary_and_pairing_guard() -> None:
             )
 
 
+@pytest.mark.asyncio
+async def test_v8_renewal_evidence_is_bound_and_closed(tmp_path, monkeypatch):
+    store = EngineStateStore(tmp_path / "engine")
+    src = "src_fixture123"
+    name = "claude-account.json"
+    ref = store.bind_oauth_credential(src, "anthropic", name)
+    owned_file = {"type": "claude", "prefix": store.credential_metadata(ref)["prefix"]}
+    store.write_oauth_auth_file(name, owned_file)
+    client = EngineClient(EngineConnection("http://127.0.0.1:1", "fixture-management", "fixture-gateway"))
+    supervisor = SimpleNamespace(state_store=store, client_if_running=lambda: client)
+    adapter = CLIProxyEngineAdapter(supervisor=supervisor, state_store=store)
+    row = {"id": name, "name": name, "provider": "claude", "requires_sign_in": True,
+           "renewal_event": {"occurred_at": "2026-07-22T18:00:00Z"},
+           "refresh_error": {"code": "refresh_token_expired", "message": "Bearer never-record-this"},
+           "status_message": "invalid_grant"}
+    rows = [row]
+    def response(method, path, *, headers, timeout):
+        assert (method, path) == ("GET", "/v8/management/credentials")
+        assert headers == {"X-Management-Key": "fixture-management"}
+        return {"files": rows}
+    monkeypatch.setattr(client, "_request_json", response)
+
+    async def read():
+        return await adapter.subscription_sign_in_required({src: ("anthropic", ref)})
+
+    result = (await read())[src]
+    assert result.provider_code == "refresh_token_expired"
+    assert result.occurred_at.isoformat() == "2026-07-22T18:00:00+00:00"
+    assert "never-record-this" not in repr(result)
+    row["refresh_error"]["code"] = "untrusted-provider-text"
+    assert (await read())[src].provider_code is None
+    for flag in (False, None, "true"):
+        row["requires_sign_in"] = flag
+        assert await read() == {}
+    row["requires_sign_in"] = True
+    rows.append(dict(row))  # Ambiguous same-name inventory is not a binding.
+    assert await read() == {}
+    rows.pop()
+    row["name"] = "superseded.json"
+    assert await read() == {}
+    row["name"], row["provider"] = name, "codex"
+    assert await read() == {}
+    row["provider"] = "claude"
+    assert await adapter.subscription_sign_in_required({"src_other123": ("anthropic", ref)}) == {}
+
+    # Same filename, same provider, but another Source's grant. Even a swap
+    # during the inventory request is not authority to mark the original owner.
+    def swap_during_read(*args, **kwargs):
+        store.write_oauth_auth_file(name, {**owned_file, "prefix": "avibe-foreign"})
+        return response(*args, **kwargs)
+    monkeypatch.setattr(client, "_request_json", swap_during_read)
+    assert await read() == {}
+    assert await read() == {}
+
+
 def test_orphaned_oauth_cleanup_keeps_ref_until_deletes_are_confirmed(
     tmp_path: Path,
 ) -> None:

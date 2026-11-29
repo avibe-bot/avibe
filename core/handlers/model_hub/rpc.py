@@ -78,8 +78,7 @@ async def dispatch_model_hub_rpc(
     payload: dict[str, Any],
 ) -> Any:
     if operation == "list_sources":
-        service.request_inventory_refresh()
-        return service.list_sources()
+        return await service.read_sources()
     if operation == "observe_source":
         return await service.observe_source(payload.get("observation"))
     if operation == "create_source":

@@ -8214,6 +8214,128 @@ def _renewal_fixture(tmp_path):
     return service, store, adapter, source
 
 
+def _v8_renewal_fixture(tmp_path):
+    from types import SimpleNamespace
+    from vibe.model_hub_runtime.adapter import CLIProxyEngineAdapter
+    from vibe.model_hub_runtime.state import EngineStateStore
+
+    service, store, adapter, source = _renewal_fixture(tmp_path)
+    grant_store = EngineStateStore(tmp_path / "engine")
+    source.credential_ref = grant_store.bind_oauth_credential(source.id, source.vendor, "fixture.json")
+    runtime = CLIProxyEngineAdapter(supervisor=SimpleNamespace(state_store=grant_store), state_store=grant_store)
+    adapter.subscription_renewal_mark = runtime.subscription_renewal_mark
+    return service, store, adapter, source
+
+
+@pytest.mark.asyncio
+async def test_sources_read_persists_engine_sign_in_required_and_reauth_clears_it(tmp_path):
+    from core.handlers.model_hub.adapter import SignInRequired
+    from core.handlers.model_hub.classification import ResolutionDecision
+    from core.handlers.model_hub.rpc import dispatch_model_hub_rpc
+    from vibe.model_hub_runtime.client import EngineClientError
+
+    service, store, adapter, source = _v8_renewal_fixture(tmp_path)
+    report = {}
+    unsupported = False
+
+    async def renewal(bindings):
+        assert bindings == {source.id: ("anthropic", source.credential_ref)}
+        if unsupported:
+            raise EngineClientError("fixture v0-only engine", status_code=404)
+        return report.copy()
+    adapter.subscription_sign_in_required = renewal
+
+    async def state():
+        rows = await dispatch_model_hub_rpc(service, "list_sources", {})
+        return next(row["state"] for row in rows if row["id"] == source.id)
+
+    assert (await state())["status"] == "standby"
+    unsupported = True
+    assert (await state())["status"] == "standby"
+    unsupported = False
+    failure_at = datetime(2026, 7, 22, 18, tzinfo=timezone.utc)
+    earlier = service._reserve_settlement_generation(source.id)
+    report[source.id] = SignInRequired(provider_code="invalid_grant", occurred_at=failure_at)
+    assert (await state())["detail_key"] == "models.source.needs_action.oauth_expired"
+    await service._settle_fallback_source(
+        source, ResolutionDecision("fallback", reason="credential_revoked"), backend="claude", model_id=source.models[0].id,
+        settlement_generation=earlier,
+    )
+    assert store.load().sources[0].state.detail_key == "models.source.needs_action.oauth_expired"
+    assert (await state())["status"] == "needs_action"
+    # Listing CPA's local models, successfully or not, is not a sign-in. Inspect the
+    # stored state directly so another Sources read cannot hide a temporary unblock.
+    await service.refresh_source(source.id)
+    assert store.load().sources[0].state.detail_key == "models.source.needs_action.oauth_expired"
+    listing = adapter.discover_models
+    async def failed_listing(*args, **kwargs):
+        raise ModelHubError("discovery_failed", status=502)
+    adapter.discover_models = failed_listing
+    with pytest.raises(ModelHubError, match="discovery_failed"):
+        await service.refresh_source(source.id)
+    adapter.discover_models = listing
+    assert store.load().sources[0].state.detail_key == "models.source.needs_action.oauth_expired"
+    [event] = service.events.list()
+    assert (event["reason"], event["provider_code"], event["ts"]) == ("credential_expired", "invalid_grant", failure_at.isoformat())
+    unsupported = True  # Losing v8 support on restart cannot undo the durable transition.
+    restarted, restarted_store, _ = _service(tmp_path, adapter)
+    restarted_store.config = ModelHubConfig.from_payload(store.load().to_payload())
+    service = restarted
+    assert (await state())["status"] == "needs_action"
+    await service.refresh_source(source.id)
+    assert restarted_store.load().sources[0].state.detail_key == "models.source.needs_action.oauth_expired"
+    flow = (await service.reauth_source(source.id, {"acknowledge_irreversible": True}))["flow"]["flow_id"]
+    adapter.flows[flow] = replace(adapter.flows[flow], state="success", credential_ref=source.credential_ref)
+    await service.oauth_status(flow)
+    assert (await state())["status"] == "standby"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("confirmed", [False, True])
+async def test_legacy_expiry_keeps_listing_recovery_unless_v8_confirms_current_grant(tmp_path, confirmed):
+    from core.handlers.model_hub.adapter import SignInRequired
+    from vibe.model_hub_runtime.client import EngineClientError
+
+    service, store, adapter, source = _v8_renewal_fixture(tmp_path)
+    source.state = ModelHubSourceStateConfig(status="needs_action", detail_key="models.source.needs_action.oauth_expired")
+    async def renewal(bindings):
+        if confirmed:
+            return {source.id: SignInRequired("invalid_grant", None)}
+        raise EngineClientError("Not Found", status_code=404)
+    adapter.subscription_sign_in_required = renewal
+    await service.read_sources()
+    await service.refresh_source(source.id)
+    assert store.load().sources[0].state.status == ("needs_action" if confirmed else "standby")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("same_handle", [True, False])
+async def test_sources_read_discards_old_engine_report_across_reauth(tmp_path, same_handle):
+    from core.handlers.model_hub.adapter import SignInRequired
+    from core.handlers.model_hub.rpc import dispatch_model_hub_rpc
+
+    service, _, adapter, source = _v8_renewal_fixture(tmp_path)
+    new_ref = source.credential_ref if same_handle else "cred_replaced"
+    observed, release = asyncio.Event(), asyncio.Event()
+
+    async def renewal(bindings):
+        observed.set()
+        await release.wait()
+        return {source.id: SignInRequired(provider_code="invalid_grant", occurred_at=None)}
+    adapter.subscription_sign_in_required = renewal
+    read = asyncio.create_task(dispatch_model_hub_rpc(service, "list_sources", {}))
+    try:
+        await asyncio.wait_for(observed.wait(), timeout=2)
+        flow = (await service.reauth_source(source.id, {"acknowledge_irreversible": True}))["flow"]["flow_id"]
+        adapter.flows[flow] = replace(adapter.flows[flow], state="success", credential_ref=new_ref)
+        await service.oauth_status(flow)
+    finally:
+        release.set()
+    [row] = await read
+    assert row["state"]["status"] == "standby" and row["credential_generation"]
+    assert not any(e["reason"] == "credential_expired" for e in service.events.list())
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("disposition", [
     RetainedMaterialDisposition.UNKNOWN,

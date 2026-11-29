@@ -576,6 +576,13 @@ class EngineClient:
             timeout=timeout,
         )
 
+    def credential_inventory_v8(self) -> dict[str, Any]:
+        """A status read, separate from v0's frozen auth-files and OAuth flow fingerprints."""
+        return self._request_json(
+            "GET", "/v8/management/credentials",
+            headers={"X-Management-Key": self.connection.management_key}, timeout=2.0,
+        )
+
     def put_config_yaml(self, text: str, *, timeout: float | None = None) -> dict[str, Any]:
         """Replace the running engine config through its hot-reload endpoint."""
         return self._request_json_projection(
