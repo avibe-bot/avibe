@@ -503,12 +503,24 @@ final class DirectPathControllerTests: XCTestCase {
         XCTAssertFalse(stream.isCancelled)
         XCTAssertEqual(try ProxyConfigurationWrites.count(), writes + 1)
         try await eventually { stream.isCancelled }
-        // Nothing gives it back while the App is away.
+        // Nothing gives it back while the App is away, until the App itself
+        // asks: then the same wait follows that write, before its request.
         XCTAssertEqual(harness.currentRoutes.map(\.allowFailover), [false])
+        let asked = clock.now
+        harness.controller.noteAppRequest()
+        XCTAssertEqual(harness.currentRoutes.map(\.allowFailover), [true])
+        XCTAssertGreaterThanOrEqual(asked.duration(to: clock.now), .milliseconds(300))
+        // The next stay starts without it again.
+        harness.enterForeground()
+        try await eventually { harness.controller.listenerState == .ready }
+        XCTAssertEqual(try ProxyConfigurationWrites.count(), writes + 2)
+        harness.enterBackground()
+        XCTAssertEqual(harness.currentRoutes.map(\.allowFailover), [false])
+        XCTAssertEqual(try ProxyConfigurationWrites.count(), writes + 3)
 
         harness.enterForeground()
         XCTAssertEqual(harness.currentRoutes.map(\.allowFailover), [true])
-        XCTAssertEqual(try ProxyConfigurationWrites.count(), writes + 2)
+        XCTAssertEqual(try ProxyConfigurationWrites.count(), writes + 4)
         try await eventually { harness.controller.listenerState == .ready }
         XCTAssertEqual(harness.currentRoutes.map(\.allowFailover), [true])
     }

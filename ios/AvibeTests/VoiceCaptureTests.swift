@@ -1066,8 +1066,10 @@ final class VoiceCaptureTests: XCTestCase {
         DirectAppRequests.willSend = { order.append("told \($0 == store)") }
         defer { DirectAppRequests.willSend = previous }
         // A gate at fault ends the request before any document is made.
+        // Not in front: there the gate is read once (in front a fault is
+        // waited on, by the real clock).
         let client = VoiceCaptureInstanceClient(
-            target: target, gate: { order.append("gate"); return .fault }, isActive: { true }, sleep: { _ in }
+            target: target, gate: { order.append("gate"); return .fault }, isActive: { false }, sleep: { _ in }
         )
         defer { client.close() }
         for _ in 0..<2 {
@@ -1078,9 +1080,7 @@ final class VoiceCaptureTests: XCTestCase {
                 XCTAssertEqual(error as? Failure, .directFault)
             }
         }
-        XCTAssertEqual(order.first, "told true")
-        XCTAssertEqual(order.filter { $0 == "told true" }.count, 2)
-        XCTAssertEqual(order.firstIndex(of: "gate"), 1)
+        XCTAssertEqual(order, ["told true", "gate", "told true", "gate"])
     }
 
     /// Avibe already in front at the press: a start that fails there is

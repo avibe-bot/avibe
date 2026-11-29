@@ -1564,6 +1564,12 @@ final class DirectPathController {
     /// transport closes its connection as soon as this turn returns to it.
     private func closeFailoverForTheBackground() {
         appRequestedInBackground = false
+        writeFailoverPolicyAndSettle()
+    }
+
+    /// Writes the policy and, when a route changed, waits in place for it to
+    /// reach WebKit before whatever depends on it follows in this turn.
+    private func writeFailoverPolicyAndSettle() {
         if writeFailoverPolicy(), timing.backgroundRouteSettleSeconds > 0 {
             Thread.sleep(forTimeInterval: timing.backgroundRouteSettleSeconds)
         }
@@ -1572,13 +1578,16 @@ final class DirectPathController {
     /// The App itself is about to make a request through a WebView of the
     /// account's store (`DirectAppRequests`). In the background its routes
     /// get fail-over back, in this turn, before the request leaves: with the
-    /// App's port closed that is the only way it can arrive.
+    /// App's port closed that is the only way it can arrive. The same short
+    /// wait follows the write as at the background, for the same reason:
+    /// the request must not reach WebKit before the route does. Once per
+    /// stay, and nothing is on screen then.
     func noteAppRequest() {
         guard isInBackground, !appRequestedInBackground else {
             return
         }
         appRequestedInBackground = true
-        writeFailoverPolicy()
+        writeFailoverPolicyAndSettle()
     }
 
     /// The Action Button's hidden view is starting a load of the instance.
