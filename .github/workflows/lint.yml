@@ -246,7 +246,9 @@ jobs:
           path: ~/.cache/uv
           key: ${{ runner.os }}-${{ runner.arch }}-ci-uv-0.13.7-py3.12-${{ hashFiles('pyproject.toml', 'uv.lock') }}
       - name: Install package and test dependencies
-        run: uv pip install --system -e . --group dev
+        # PyPI can expose the lxml sdist before its Linux wheels. Accept a
+        # compatible wheel instead of requiring XML headers on the runner.
+        run: uv pip install --system --only-binary lxml -e . --group dev
       - name: Validate removed-feature compatibility contract
         run: |
           pytest -q tests/test_memory_removal.py tests/test_admin_notifications.py \
@@ -641,7 +643,7 @@ jobs:
         # jsonschema) cannot drift from pyproject.
         # Release dependency tests build/rebuild tiny wheel/sdist fixtures;
         # install their build frontends so those acceptance cases cannot skip.
-        run: uv pip install --system -e . --group dev hatchling hatch-vcs tomlkit editables
+        run: uv pip install --system --only-binary lxml -e . --group dev hatchling hatch-vcs tomlkit editables
 
       # Only the tests run with loopback alone, so no process a test starts can
       # reach past it; installing dependencies above still needs the network.
@@ -717,7 +719,7 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}-ci-uv-0.13.7-py3.12-${{ hashFiles('pyproject.toml', 'uv.lock') }}
       - name: Install package and test dependencies
         if: steps.manifest.outputs.changed == 'true'
-        run: uv pip install --system -e . --group dev
+        run: uv pip install --system --only-binary lxml -e . --group dev
       - name: Compare the hosted passthrough of both engines
         if: steps.manifest.outputs.changed == 'true'
         env:
@@ -876,7 +878,7 @@ jobs:
 
       # Deciding what a workflow's pytest command selects collects test modules.
       - name: Install package and test deps
-        run: uv pip install --system -e . --group dev
+        run: uv pip install --system --only-binary lxml -e . --group dev
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
         with:
@@ -924,7 +926,7 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}-ci-uv-0.13.7-py3.12-${{ hashFiles('pyproject.toml', 'uv.lock') }}
 
       - name: Install package and test deps
-        run: uv pip install --system -e . --group dev
+        run: uv pip install --system --only-binary lxml -e . --group dev
 
       - name: Guard the migration graph against every released version
         run: |
@@ -1023,7 +1025,7 @@ jobs:
 
       - name: Install package and test dependencies
         run: |
-          uv pip install --system dist/*.whl pytest
+          uv pip install --system ${{ runner.os == 'Linux' && '--only-binary lxml' || '' }} dist/*.whl pytest
 
       - name: Prepare Show Runtime manifest for fixture wheels
         if: runner.os == 'Linux'

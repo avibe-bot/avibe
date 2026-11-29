@@ -1053,7 +1053,9 @@ class UpdateChecker:
                 if result:
                     delivered = True
                     logger.info(f"Sent update notification to admin {uid}")
-                else:
+                elif user_platform != "wechat":
+                    # WeChat logs the reason on every None return. Repeating it here
+                    # would also attach the scoped recipient to a redacted refusal.
                     logger.warning(f"Failed to send update notification to admin {uid}: send_dm returned None")
             except Exception as e:
                 logger.error(f"Failed to send update notification to admin {uid}: {e}")

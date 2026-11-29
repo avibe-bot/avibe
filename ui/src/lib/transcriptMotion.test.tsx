@@ -1,0 +1,402 @@
+/** @vitest-environment jsdom */
+
+import { useLayoutEffect, useRef } from 'react';
+import { act, cleanup, render } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import {
+  BeforeCommit,
+  ITEM_KEY_ATTRIBUTE,
+  REVEAL_ATTRIBUTE,
+  SUMMARY_ATTRIBUTE,
+  useTranscriptMotion,
+} from './transcriptMotion';
+
+type FakeAnimationRecord = {
+  target: HTMLElement;
+  keyframes: Keyframe[];
+  options: KeyframeAnimationOptions;
+  animation: FakeAnimation;
+};
+
+class FakeAnimation {
+  id = '';
+  startTime: number | null = 0;
+  currentTime: number | null = 0;
+  playState: AnimationPlayState = 'running';
+  readonly effect: {
+    target: HTMLElement;
+    getKeyframes: () => Keyframe[];
+    getComputedTiming: () => { fill: FillMode; duration: number };
+    getTiming: () => KeyframeAnimationOptions;
+  };
+  readonly finished: Promise<Animation>;
+  private resolveFinished!: (value: Animation) => void;
+  private rejectFinished!: (reason?: unknown) => void;
+  private settled = false;
+
+  constructor(
+    target: HTMLElement,
+    private readonly keyframes: Keyframe[],
+    private readonly options: KeyframeAnimationOptions,
+    private readonly registry: Map<HTMLElement, Set<FakeAnimation>>,
+  ) {
+    this.effect = {
+      target,
+      getKeyframes: () => this.keyframes,
+      getComputedTiming: () => ({
+        fill: this.options.fill ?? 'none',
+        duration: Number(this.options.duration ?? 0),
+      }),
+      getTiming: () => this.options,
+    };
+    this.finished = new Promise<Animation>((resolve, reject) => {
+      this.resolveFinished = resolve;
+      this.rejectFinished = reject;
+    });
+    // Avoid unhandled rejections when animations are cancelled during cleanup or replacement.
+    void this.finished.catch(() => {});
+    const set = registry.get(target) ?? new Set<FakeAnimation>();
+    set.add(this);
+    registry.set(target, set);
+  }
+
+  finish() {
+    if (this.settled) return;
+    this.settled = true;
+    this.playState = 'finished';
+    this.currentTime = Number(this.options.duration ?? 0);
+    this.resolveFinished(this as unknown as Animation);
+  }
+
+  cancel() {
+    this.playState = 'idle';
+    this.registry.get(this.effect.target)?.delete(this);
+    if (!this.settled) {
+      this.settled = true;
+      this.rejectFinished(new DOMException('Animation cancelled', 'AbortError'));
+    }
+  }
+}
+
+function rect(top: number, height: number, width = 400): DOMRect {
+  return {
+    top,
+    bottom: top + height,
+    left: 0,
+    right: width,
+    width,
+    height,
+    x: 0,
+    y: top,
+    toJSON: () => ({}),
+  };
+}
+
+describe('transcriptMotion clip-path disclosures', () => {
+  let registry: Map<HTMLElement, Set<FakeAnimation>>;
+  let records: FakeAnimationRecord[];
+  let nowMs: number;
+  let reducedMotion: boolean;
+  const origAnimate = HTMLElement.prototype.animate;
+  const origGetAnimations = HTMLElement.prototype.getAnimations;
+  const origDocGetAnimations = document.getAnimations;
+  const origMatchMedia = window.matchMedia;
+  const origTimeline = Object.getOwnPropertyDescriptor(document, 'timeline');
+
+  const setMotionTokens = () => {
+    const root = document.documentElement.style;
+    root.setProperty('--motion-duration-instant', '100ms');
+    root.setProperty('--motion-duration-fast', '160ms');
+    root.setProperty('--motion-duration-base', '240ms');
+    root.setProperty('--motion-ease-enter', 'cubic-bezier(0.22, 1, 0.36, 1)');
+    root.setProperty('--motion-ease-exit', 'cubic-bezier(0.4, 0, 1, 1)');
+    root.setProperty('--motion-ease-move', 'cubic-bezier(0.32, 0.72, 0, 1)');
+    root.setProperty('--motion-disclose-open-duration', '440ms');
+    root.setProperty('--motion-disclose-close-duration', '350ms');
+    root.setProperty('--motion-handover-duration', '240ms');
+    root.setProperty('--motion-beat', '120ms');
+    root.setProperty('--motion-offset', '8');
+    root.setProperty('--motion-scale-enter', '0.96');
+  };
+
+  beforeEach(() => {
+    registry = new Map();
+    records = [];
+    nowMs = 1000;
+    reducedMotion = false;
+    setMotionTokens();
+
+    vi.spyOn(performance, 'now').mockImplementation(() => nowMs);
+    Object.defineProperty(document, 'timeline', {
+      configurable: true,
+      get: () => ({ currentTime: nowMs }),
+    });
+    window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+      matches: query.includes('prefers-reduced-motion') ? reducedMotion : false,
+      media: query,
+      onchange: null,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    }));
+    HTMLElement.prototype.animate = function animate(keyframes, options) {
+      const normalized = Array.isArray(keyframes) ? (keyframes as Keyframe[]) : [];
+      const opts: KeyframeAnimationOptions = typeof options === 'number' ? { duration: options } : (options ?? {});
+      const anim = new FakeAnimation(this, normalized, opts, registry);
+      records.push({ target: this, keyframes: normalized, options: opts, animation: anim });
+      return anim as unknown as Animation;
+    };
+    HTMLElement.prototype.getAnimations = function getAnimations() {
+      return [...(registry.get(this) ?? [])] as unknown as Animation[];
+    };
+    document.getAnimations = () =>
+      [...registry.values()].flatMap((set) => [...set]) as unknown as Animation[];
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+    HTMLElement.prototype.animate = origAnimate;
+    HTMLElement.prototype.getAnimations = origGetAnimations;
+    document.getAnimations = origDocGetAnimations;
+    window.matchMedia = origMatchMedia;
+    if (origTimeline) Object.defineProperty(document, 'timeline', origTimeline);
+    else delete (document as { timeline?: unknown }).timeline;
+  });
+
+  const clipRecordsFor = (el: HTMLElement) =>
+    records.filter((record) => record.target === el && record.keyframes.some((frame) => 'clipPath' in frame));
+
+  it('reveals and folds a single-node disclosure via clip-path without injecting any opaque curtain', async () => {
+    let noteDisclosure!: (target: EventTarget) => void;
+
+    function Harness({ open, closing = false, loading = false, panelHeight = 200 }: { open: boolean; closing?: boolean; loading?: boolean; panelHeight?: number }) {
+      const scrollRef = useRef<HTMLDivElement>(null);
+      const columnRef = useRef<HTMLDivElement>(null);
+      const pinnedRef = useRef(false);
+      const motion = useTranscriptMotion({ scrollRef, columnRef, pinnedRef, sessionId: 's1' });
+      noteDisclosure = motion.noteDisclosure;
+      useLayoutEffect(() => {
+        const scroller = scrollRef.current;
+        const column = columnRef.current;
+        if (!scroller || !column) return;
+        scroller.getBoundingClientRect = () => rect(0, 800);
+        column.getBoundingClientRect = () => rect(0, 600);
+        const chip = column.querySelector<HTMLElement>('[data-transcript-key="activity:1"]')!;
+        const after = column.querySelector<HTMLElement>('[data-message-id="m2"]')!;
+        const panel = chip.querySelector<HTMLElement>(`[${REVEAL_ATTRIBUTE}]`);
+        const summary = chip.querySelector<HTMLElement>(`[${SUMMARY_ATTRIBUTE}]`);
+        const chipHeight = open || closing ? panelHeight : 28;
+        chip.getBoundingClientRect = () => rect(40, chipHeight);
+        if (panel) panel.getBoundingClientRect = () => rect(40, panelHeight);
+        if (summary) summary.getBoundingClientRect = () => rect(40, 28);
+        after.getBoundingClientRect = () => rect(40 + chipHeight + 12, 48);
+        motion.afterCommit(() => false, false);
+      });
+      return (
+        <div ref={scrollRef}>
+          <div ref={columnRef}>
+            <BeforeCommit onBefore={motion.capture} />
+            <div {...{ [ITEM_KEY_ATTRIBUTE]: 'activity:1' }}>
+              {!open && !closing ? (
+                <button type="button" aria-expanded="false">Pill</button>
+              ) : (
+                <>
+                  <div {...{ [REVEAL_ATTRIBUTE]: '' }} aria-hidden={closing || undefined}>
+                    <button type="button" aria-expanded={!closing}>Panel</button>
+                    {loading && <div aria-busy="true">Skeleton</div>}
+                  </div>
+                  <span {...{ [SUMMARY_ATTRIBUTE]: '' }}>Pill copy</span>
+                </>
+              )}
+            </div>
+            <div data-message-id="m2">Next row</div>
+          </div>
+        </div>
+      );
+    }
+
+    const { container, rerender } = render(<Harness open={false} />);
+    const toggle = container.querySelector<HTMLElement>('button[aria-expanded="false"]')!;
+    noteDisclosure(toggle);
+    rerender(<Harness open loading panelHeight={200} />);
+
+    // Zero legacy curtain nodes are injected into the DOM.
+    expect(container.querySelector('[data-transcript-curtain]')).toBeNull();
+    expect(container.querySelector('[data-transcript-curtain-clip]')).toBeNull();
+
+    const panel = container.querySelector<HTMLElement>(`[${REVEAL_ATTRIBUTE}]`)!;
+    const openClips = clipRecordsFor(panel);
+    expect(openClips).toHaveLength(1);
+    // Opens from pill height (28px -> bottom inset 172px) to full height + 8px pad (-8px),
+    // preserving top (-16px) and horizontal (-24px) bleeds.
+    expect(openClips[0].keyframes[0].clipPath).toBe('inset(-16px -24px 172px -24px)');
+    expect(openClips[0].keyframes[1].clipPath).toBe('inset(-16px -24px -8px -24px)');
+
+    // Late loading growth (resettle) extends the clip edge smoothly without injecting a curtain.
+    nowMs = 1150;
+    rerender(<Harness open loading={false} panelHeight={280} />);
+    expect(container.querySelector('[data-transcript-curtain]')).toBeNull();
+    const resettledClips = clipRecordsFor(panel);
+    expect(resettledClips.length).toBe(2);
+    expect(openClips[0].animation.playState).toBe('idle');
+    expect(resettledClips[1].keyframes.at(-1)?.clipPath).toBe('inset(-16px -24px -8px -24px)');
+
+    // Once the opening clip finishes, it is cancelled cleanly so clip-path returns to none at rest.
+    await act(async () => {
+      resettledClips[1].animation.finish();
+      await Promise.resolve();
+    });
+    expect(resettledClips[1].animation.playState).toBe('idle');
+
+    // Closing folds the panel back to the pill's height (28px -> bottom inset 252px) and holds until unmount.
+    nowMs = 2000;
+    rerender(<Harness open={false} closing panelHeight={280} />);
+    expect(container.querySelector('[data-transcript-curtain]')).toBeNull();
+    const closeClip = clipRecordsFor(panel).at(-1)!;
+    expect(closeClip.keyframes[0].clipPath).toBe('inset(-16px -24px -8px -24px)');
+    expect(closeClip.keyframes[1].clipPath).toBe('inset(-16px -24px 252px -24px)');
+    expect(closeClip.options.fill).toBe('both');
+
+    // Unmounting the panel after closing completes cleans up the held clip animation.
+    rerender(<Harness open={false} closing={false} panelHeight={280} />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(closeClip.animation.playState).toBe('idle');
+  });
+
+  it('clips multi-node Harness groups across members and collapse bar, and turns mid-flight without snapping', async () => {
+    let noteDisclosure!: (target: EventTarget) => void;
+
+    function GroupHarness({ open, closing = false }: { open: boolean; closing?: boolean }) {
+      const scrollRef = useRef<HTMLDivElement>(null);
+      const columnRef = useRef<HTMLDivElement>(null);
+      const pinnedRef = useRef(false);
+      const motion = useTranscriptMotion({ scrollRef, columnRef, pinnedRef, sessionId: 's2' });
+      noteDisclosure = motion.noteDisclosure;
+      useLayoutEffect(() => {
+        const scroller = scrollRef.current;
+        const column = columnRef.current;
+        if (!scroller || !column) return;
+        scroller.getBoundingClientRect = () => rect(0, 800);
+        column.getBoundingClientRect = () => rect(0, 800);
+        const head = column.querySelector<HTMLElement>('[data-harness-group="g1"]')!;
+        const after = column.querySelector<HTMLElement>('[data-message-id="after"]')!;
+        const summary = head.querySelector<HTMLElement>(`[${SUMMARY_ATTRIBUTE}]`);
+        if (open || closing) {
+          head.getBoundingClientRect = () => rect(20, 24);
+          if (summary) summary.getBoundingClientRect = () => rect(20, 76);
+          const m1 = column.querySelector<HTMLElement>('[data-transcript-key="harness-member:h1"]')!;
+          const m2 = column.querySelector<HTMLElement>('[data-transcript-key="harness-member:h2"]')!;
+          const collapse = column.querySelector<HTMLElement>('[data-transcript-key="harness-collapse:g1"]')!;
+          m1.getBoundingClientRect = () => rect(56, 60);
+          m2.getBoundingClientRect = () => rect(128, 60);
+          collapse.getBoundingClientRect = () => rect(200, 24);
+          after.getBoundingClientRect = () => rect(236, 40);
+        } else {
+          head.getBoundingClientRect = () => rect(20, 76);
+          after.getBoundingClientRect = () => rect(108, 40);
+        }
+        motion.afterCommit(() => false, false);
+      });
+      return (
+        <div ref={scrollRef}>
+          <div ref={columnRef}>
+            <BeforeCommit onBefore={motion.capture} />
+            <div data-harness-group="g1" data-harness-members="h1 h2">
+              <button type="button" aria-expanded={open && !closing}>Group</button>
+              {(open || closing) && <span {...{ [SUMMARY_ATTRIBUTE]: '' }}>Folded</span>}
+            </div>
+            {(open || closing) && (
+              <>
+                <div {...{ [ITEM_KEY_ATTRIBUTE]: 'harness-member:h1', [REVEAL_ATTRIBUTE]: '' }} aria-hidden={closing || undefined}>M1</div>
+                <div {...{ [ITEM_KEY_ATTRIBUTE]: 'harness-member:h2', [REVEAL_ATTRIBUTE]: '' }} aria-hidden={closing || undefined}>M2</div>
+                <div {...{ [ITEM_KEY_ATTRIBUTE]: 'harness-collapse:g1', [REVEAL_ATTRIBUTE]: '' }} aria-hidden={closing || undefined}>Collapse</div>
+              </>
+            )}
+            <div data-message-id="after">After</div>
+          </div>
+        </div>
+      );
+    }
+
+    const { container, rerender } = render(<GroupHarness open={false} />);
+    noteDisclosure(container.querySelector('button[aria-expanded="false"]')!);
+    rerender(<GroupHarness open />);
+
+    const m1 = container.querySelector<HTMLElement>('[data-transcript-key="harness-member:h1"]')!;
+    const m2 = container.querySelector<HTMLElement>('[data-transcript-key="harness-member:h2"]')!;
+    const collapse = container.querySelector<HTMLElement>('[data-transcript-key="harness-collapse:g1"]')!;
+    expect(container.querySelector('[data-transcript-curtain]')).toBeNull();
+
+    // Every opened node receives a sampled clipPath animation ending fully revealed (-8px bottom inset).
+    for (const node of [m1, m2, collapse]) {
+      const clips = clipRecordsFor(node);
+      expect(clips).toHaveLength(1);
+      expect(clips[0].keyframes.at(-1)?.clipPath).toBe('inset(-16px -24px -8px -24px)');
+    }
+    // Second member starts fully clipped above its -16px top bleed (height 60 + 16 = 76px).
+    expect(clipRecordsFor(m2)[0].keyframes[0].clipPath).toBe('inset(-16px -24px 76px -24px)');
+
+    // Mid-flight reversal: close 100ms into opening; the fold starts from the current drawn edge
+    // (shorter than full 350ms duration) rather than snapping to fully open first.
+    nowMs = 1100;
+    rerender(<GroupHarness open={false} closing />);
+    const foldClip = clipRecordsFor(m2).at(-1)!;
+    expect(Number(foldClip.options.duration)).toBeLessThan(350);
+    expect(foldClip.keyframes.at(-1)?.clipPath).toBe('inset(-16px -24px 76px -24px)');
+  });
+
+  it('skips clip-path animation under prefers-reduced-motion: reduce', () => {
+    reducedMotion = true;
+    let noteDisclosure!: (target: EventTarget) => void;
+
+    function ReducedHarness({ open }: { open: boolean }) {
+      const scrollRef = useRef<HTMLDivElement>(null);
+      const columnRef = useRef<HTMLDivElement>(null);
+      const pinnedRef = useRef(false);
+      const motion = useTranscriptMotion({ scrollRef, columnRef, pinnedRef, sessionId: 's3' });
+      noteDisclosure = motion.noteDisclosure;
+      useLayoutEffect(() => {
+        const scroller = scrollRef.current;
+        const column = columnRef.current;
+        if (!scroller || !column) return;
+        scroller.getBoundingClientRect = () => rect(0, 800);
+        column.getBoundingClientRect = () => rect(0, 600);
+        const chip = column.querySelector<HTMLElement>('[data-transcript-key="activity:r"]')!;
+        const panel = chip.querySelector<HTMLElement>(`[${REVEAL_ATTRIBUTE}]`);
+        chip.getBoundingClientRect = () => rect(40, open ? 200 : 28);
+        if (panel) panel.getBoundingClientRect = () => rect(40, 200);
+        motion.afterCommit(() => false, false);
+      });
+      return (
+        <div ref={scrollRef}>
+          <div ref={columnRef}>
+            <BeforeCommit onBefore={motion.capture} />
+            <div {...{ [ITEM_KEY_ATTRIBUTE]: 'activity:r' }}>
+              {!open ? (
+                <button type="button" aria-expanded="false">Pill</button>
+              ) : (
+                <div {...{ [REVEAL_ATTRIBUTE]: '' }}>Panel</div>
+              )}
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    const { container, rerender } = render(<ReducedHarness open={false} />);
+    noteDisclosure(container.querySelector('button[aria-expanded="false"]')!);
+    rerender(<ReducedHarness open />);
+
+    const panel = container.querySelector<HTMLElement>(`[${REVEAL_ATTRIBUTE}]`)!;
+    expect(clipRecordsFor(panel)).toHaveLength(0);
+    expect(container.querySelector('[data-transcript-curtain]')).toBeNull();
+    // Opacity fade still runs under reduced motion.
+    expect(records.some((record) => record.target === panel && record.keyframes.some((frame) => 'opacity' in frame))).toBe(true);
+  });
+});

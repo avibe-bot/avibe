@@ -361,6 +361,7 @@ final class WebViewFactory {
         SystemScheduleCancelRequest,
         SystemScheduleAdmission
     ) async -> [String: Any]?
+    private let deviceLinkAdmission: (WKWebView, WebOrigin) -> DeviceLinkAdmission?
     private var outerScrollLockControllers: [
         ObjectIdentifier: OuterScrollLockController
     ] = [:]
@@ -437,6 +438,9 @@ final class WebViewFactory {
         },
         systemScheduleCancel: { [weak self] webView, request, origin in
             await self?.systemScheduleCancel(webView, request, origin)
+        },
+        deviceLinkAdmission: { [weak self] webView, origin in
+            self?.deviceLinkAdmission(webView, origin)
         }
     )
 
@@ -477,6 +481,7 @@ final class WebViewFactory {
             SystemScheduleCancelRequest,
             SystemScheduleAdmission
         ) async -> [String: Any]? = { _, _, _ in nil },
+        deviceLinkAdmission: @escaping (WKWebView, WebOrigin) -> DeviceLinkAdmission? = { _, _ in nil },
         pushCoordinator: NativePushCoordinator? = nil
     ) {
         self.instanceOrigin = instanceOrigin
@@ -504,6 +509,7 @@ final class WebViewFactory {
         self.systemScheduleCapabilities = systemScheduleCapabilities
         self.systemScheduleRequest = systemScheduleRequest
         self.systemScheduleCancel = systemScheduleCancel
+        self.deviceLinkAdmission = deviceLinkAdmission
         self.pushCoordinator = pushCoordinator
     }
 
@@ -663,7 +669,65 @@ final class WebViewController: UIViewController {
     /// only once a document replaces it.
     private var cachedPageUncovered = false
     /// The cached navigation in flight or shown, until a live one starts.
-    private var cachedNavigation: WKNavigation?
+    private var cachedNavigation: WKNavigation? {
+        didSet { cachedPageMatchEpoch = nil }
+    }
+    /// The navigation generation whose committed primary document is
+    /// positively the instance's live Workbench page: a main-frame 200 for
+    /// a Workbench URL of the instance's origin, no redirect on the way,
+    /// and no service worker controlling the document. A document restored
+    /// from WebKit's back-forward cache gets no response, so never counts.
+    private var primaryDocumentVerifiedEpoch: Int?
+    /// The primary navigation in progress: its main-frame response was a
+    /// Workbench 200 of the instance (`decidePolicyFor navigationResponse`),
+    /// and whether the server redirected it on the way.
+    private var primaryResponseVerified = false
+    private var primaryNavigationRedirected = false
+    /// The navigation generation in which the page shown from the cache was
+    /// found to be exactly what the instance serves now at its URL
+    /// (`checkCachedPageIsCurrent`): a fresh 200, no redirect, the same
+    /// bytes and security headers. Any later navigation voids it.
+    private var cachedPageMatchEpoch: Int?
+    /// The primary WebView shows a live document of the instance, or the
+    /// cached one its instance positively confirmed in this navigation
+    /// generation. Neither the cached page connecting nor the absence of a
+    /// reported mismatch counts (#4510, the device link's admission).
+    var hasLivePrimaryDocument: Bool {
+        primaryDocumentVerifiedEpoch == systemScheduleNavigationEpoch
+            || (cachedNavigation != nil && cachedPageMatchEpoch == systemScheduleNavigationEpoch)
+    }
+
+    /// The response header only the instance's Workbench document carries
+    /// (set by the instance on its Workbench HTML, never by page content).
+    static let workbenchHeader = "X-Avibe-Workbench"
+
+    /// The instance's own Workbench document: a 200 HTML answer carrying the
+    /// instance's Workbench mark, for a Workbench URL of the instance.
+    static func isWorkbenchResponse(status: Int?, url: URL?, headers: [String: String], of origin: WebOrigin) -> Bool {
+        let lowered = Dictionary(headers.map { ($0.key.lowercased(), $0.value) }, uniquingKeysWith: { first, _ in first })
+        guard status == 200, let url, isWorkbenchURL(url, of: origin),
+              lowered[workbenchHeader.lowercased()] == "1",
+              lowered["content-type"]?.lowercased().hasPrefix("text/html") == true
+        else {
+            return false
+        }
+        return true
+    }
+
+    /// A Workbench page of the instance: its origin, and not a Show page,
+    /// a published page or an API answer.
+    static func isWorkbenchURL(_ url: URL, of origin: WebOrigin) -> Bool {
+        guard WebOrigin(url: url, requiresHTTPS: false) == origin else { return false }
+        let path = url.path
+        for prefix in ["/show", "/p", "/api"] where path == prefix || path.hasPrefix(prefix + "/") {
+            return false
+        }
+        return true
+    }
+
+    /// Whether a service worker controls the primary document, asked in the
+    /// App's own content world so the page cannot answer for itself.
+    private static let controlledScript = "return Boolean(navigator.serviceWorker && navigator.serviceWorker.controller);"
     /// Whether the primary WebView has had a live document of the instance.
     private var hasLoadedLive = false
     /// The cache serves only a runtime's first load (not a reload after the
@@ -749,6 +813,7 @@ final class WebViewController: UIViewController {
         SystemScheduleCancelRequest,
         SystemScheduleAdmission
     ) async -> [String: Any]?
+    private let deviceLinkAdmission: (WebOrigin) -> DeviceLinkAdmission?
     private var popupRecords: [ObjectIdentifier: PopupRecord] = [:]
     private var activeDownloads: [ObjectIdentifier: WKDownload] = [:]
     private var downloadContexts: [ObjectIdentifier: DownloadContext] = [:]
@@ -874,6 +939,16 @@ final class WebViewController: UIViewController {
             systemScheduleCancel: { [weak self] _, request, admission in
                 await self?.systemScheduleCancel(request, admission)
             },
+            deviceLinkAdmission: { [weak self] sourceWebView, origin in
+                // The live primary document only: not a page shown from
+                // the cache before its instance confirmed those bytes.
+                guard let self, self.hasLivePrimaryDocument,
+                      self.isTrustedPrimaryScheduleSource(sourceWebView, origin: origin)
+                else {
+                    return nil
+                }
+                return self.deviceLinkAdmission(origin)
+            },
             pushCoordinator: pushCoordinator
         )
         retainedWebViewFactory = factory
@@ -961,6 +1036,7 @@ final class WebViewController: UIViewController {
             SystemScheduleCancelRequest,
             SystemScheduleAdmission
         ) async -> [String: Any]? = { _, _ in nil },
+        deviceLinkAdmission: @escaping (WebOrigin) -> DeviceLinkAdmission? = { _ in nil },
         accountFallbackVisibilityChanged: @escaping (Bool) -> Void = { _ in },
         pageColorSchemeChanged: @escaping (PageColorScheme?) -> Void = { _ in },
         runtimeNavigationChanged: @escaping (RuntimeNavigationEvent) -> Void = { _ in },
@@ -1003,6 +1079,7 @@ final class WebViewController: UIViewController {
         self.systemScheduleCapabilities = systemScheduleCapabilities
         self.systemScheduleRequest = systemScheduleRequest
         self.systemScheduleCancel = systemScheduleCancel
+        self.deviceLinkAdmission = deviceLinkAdmission
         self.didStartLoading = didStartLoading
         self.didFinishLoading = didFinishLoading
         self.didFailLoading = didFailLoading
@@ -1439,13 +1516,30 @@ final class WebViewController: UIViewController {
     /// (`replaceStaleCachedPage`).
     private func checkCachedPageIsCurrent(in webView: WKWebView) {
         guard let shown = shownCachedPage, let pageCache else { return }
+        let epoch = systemScheduleNavigationEpoch
         Task { @MainActor [weak self, weak webView] in
             guard let webView, let self else { return }
             guard let fresh = try? await self.fetchOwnResponse(in: webView) else { return }
             guard !self.isInvalidatedForAccountTransition else { return }
-            if !RuntimePageCapture.matches(
+            if RuntimePageCapture.matches(
                 shown, status: fresh.status, fetched: fresh.headers, body: fresh.body
             ) {
+                // The instance serves the page shown from the cache as is,
+                // at its own URL: a positive match for this document only.
+                let answered = URL(string: fresh.url)
+                // The mark on both: the captured document and the fresh answer.
+                if !fresh.redirected, !fresh.controlled, let answered,
+                   Self.isWorkbenchResponse(status: fresh.status, url: answered, headers: fresh.headers, of: self.instanceOrigin),
+                   Self.isWorkbenchResponse(status: 200, url: shown.url, headers: shown.headers, of: self.instanceOrigin),
+                   WebOrigin(url: answered, requiresHTTPS: false) == self.instanceOrigin,
+                   answered.path.isEmpty || answered.path == "/",
+                   answered.query == nil, answered.fragment == nil,
+                   self.cachedNavigation != nil, self.retainedWebView === webView,
+                   self.systemScheduleNavigationEpoch == epoch
+                {
+                    self.cachedPageMatchEpoch = epoch
+                }
+            } else {
                 pageCache.remove()
                 let build = self.instanceOrigin.serialized + " "
                     + SHA256.hash(data: fresh.body).map { String(format: "%02x", $0) }.joined()
@@ -1495,7 +1589,7 @@ final class WebViewController: UIViewController {
     /// origin and cookies in an isolated world: status, headers and bytes.
     private func fetchOwnResponse(
         in webView: WKWebView
-    ) async throws -> (status: Int, headers: [String: String], body: Data)? {
+    ) async throws -> (status: Int, headers: [String: String], body: Data, redirected: Bool, url: String, controlled: Bool)? {
         let result = try await webView.callAsyncJavaScript(
             """
             const response = await fetch(url, {
@@ -1509,7 +1603,10 @@ final class WebViewController: UIViewController {
             return {
               status: response.status,
               headers: Object.fromEntries(response.headers.entries()),
-              body: btoa(binary)
+              body: btoa(binary),
+              redirected: response.redirected,
+              url: response.url,
+              controlled: Boolean(navigator.serviceWorker && navigator.serviceWorker.controller)
             };
             """,
             arguments: ["url": instanceOrigin.url.absoluteString],
@@ -1524,7 +1621,10 @@ final class WebViewController: UIViewController {
         else {
             return nil
         }
-        return (status, headers, body)
+        return (
+            status, headers, body, result["redirected"] as? Bool ?? true, result["url"] as? String ?? "",
+            result["controlled"] as? Bool ?? true
+        )
     }
 
     /// The load gate may have changed. A held automatic load is decided
@@ -2693,6 +2793,14 @@ extension WebViewController: WKNavigationDelegate {
         }
         let isPrimaryMainFrame = isPrimaryWebView(webView)
             && navigationResponse.isForMainFrame
+        if isPrimaryMainFrame {
+            let http = navigationResponse.response as? HTTPURLResponse
+            primaryResponseVerified = Self.isWorkbenchResponse(
+                status: http?.statusCode, url: http?.url,
+                headers: (http?.allHeaderFields ?? [:]).reduce(into: [String: String]()) { $0["\($1.key)"] = "\($1.value)" },
+                of: instanceOrigin
+            )
+        }
         preparePrimaryNavigationSettlement(
             for: webView,
             isMainFrame: isPrimaryMainFrame
@@ -2823,6 +2931,8 @@ extension WebViewController: WKNavigationDelegate {
                 leaveCachedPage()
             }
             systemScheduleNavigationEpoch += 1
+            primaryResponseVerified = false
+            primaryNavigationRedirected = false
             preparePrimaryNavigationSettlement(for: webView, isMainFrame: true)
             primaryWebContentTerminationHandled = false
             primaryNavigationInProgress = true
@@ -2843,6 +2953,34 @@ extension WebViewController: WKNavigationDelegate {
         }
     }
 
+    func webView(
+        _ webView: WKWebView,
+        didReceiveServerRedirectForProvisionalNavigation navigation: WKNavigation!
+    ) {
+        guard acceptsRuntimeCallback(from: webView), isPrimaryWebView(webView) else { return }
+        primaryNavigationRedirected = true
+    }
+
+    /// A committed primary document counts as live only once it is known
+    /// that no service worker answered for it; anything else voids it.
+    private func verifyCommittedDocument(in webView: WKWebView, live: Bool) {
+        primaryDocumentVerifiedEpoch = nil
+        guard live else { return }
+        let epoch = systemScheduleNavigationEpoch
+        Task { @MainActor [weak self, weak webView] in
+            guard let webView else { return }
+            let controlled = try? await webView.callAsyncJavaScript(
+                Self.controlledScript, contentWorld: Self.pageCacheWorld
+            ) as? Bool
+            guard let self, controlled == false, self.retainedWebView === webView,
+                  self.systemScheduleNavigationEpoch == epoch, !self.isInvalidatedForAccountTransition
+            else {
+                return
+            }
+            self.primaryDocumentVerifiedEpoch = epoch
+        }
+    }
+
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation?) {
         guard acceptsRuntimeCallback(from: webView) else {
             return
@@ -2851,6 +2989,14 @@ extension WebViewController: WKNavigationDelegate {
         NativeHoldCapture.shared.stop(webView: webView)
         retainedWebViewFactory?.resetForNavigationCommit(in: webView)
         if isPrimaryWebView(webView) {
+            verifyCommittedDocument(
+                in: webView,
+                live: (navigation == nil || navigation !== cachedNavigation)
+                    && primaryResponseVerified && !primaryNavigationRedirected
+            )
+            // Used once: a later commit needs a response of its own.
+            primaryResponseVerified = false
+            primaryNavigationRedirected = false
             if navigation !== cachedNavigation, cachedNavigation != nil {
                 // A live document replaced the cached page.
                 leaveCachedPage()
@@ -2965,6 +3111,8 @@ extension WebViewController: WKNavigationDelegate {
         NativeHoldCapture.shared.stop(webView: webView)
         cancelPendingDialogs(for: webView)
         if isPrimaryWebView(webView) {
+            primaryDocumentVerifiedEpoch = nil
+            cachedPageMatchEpoch = nil
             guard !primaryWebContentTerminationHandled else {
                 return
             }

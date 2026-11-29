@@ -2231,6 +2231,8 @@ final class MobileOnboardingTests: XCTestCase {
         XCTAssertNil(NativeShellMetadata.capabilities["navigation"])
         XCTAssertEqual(NativeShellMetadata.capabilities["systemSchedule"], 1)
         XCTAssertEqual(NativeShellMetadata.capabilities["device"], 1)
+        // Announced only once the whole #4510 App half ships.
+        XCTAssertNil(NativeShellMetadata(shellVersion: "1", userAgentVersion: "1").capabilities["deviceLink"])
         // Withdrawn (11-21): the methods stay recognized but refuse.
         // Lock Screen progress is switched off again (11-28).
         XCTAssertNil(NativeShellMetadata.capabilities["lockScreenProgress"])
@@ -2248,6 +2250,8 @@ final class MobileOnboardingTests: XCTestCase {
                 "app.showInstances",
                 "badge.set",
                 "device.describe",
+                "device.linkChallenge",
+                "device.linkRedeem",
                 "direct.handover",
                 "direct.measure",
                 "direct.preference",

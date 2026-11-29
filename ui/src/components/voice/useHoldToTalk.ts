@@ -28,7 +28,7 @@ import { IS_APPLE, isIosDevice } from '../../lib/platform';
 import { ShowPageVoiceDictation } from '../../lib/showPageVoiceDictation';
 import { requestVoiceInputStream } from '../../lib/voiceInput';
 import type { VoiceContextSource } from '../../lib/voiceContext';
-import { micErrorName, VoiceCaptureTrace } from '../../lib/voiceCaptureTrace';
+import { micErrorName, notePageHoldTap, VoiceCaptureTrace, type HoldStartApplied } from '../../lib/voiceCaptureTrace';
 import type { VoiceTakeKeep } from '../../lib/voiceTakeKeeper';
 import { createVoiceLevel } from '../../lib/voiceLevel';
 import { VOICE_MESSAGE_METADATA, type VoiceMessageMetadata } from '../../lib/voiceMessage';
@@ -97,7 +97,12 @@ export const MOUSE_HOLD_GESTURE: Partial<HoldGesture> = {
  *  iPhone App's holds use (`audio_asr.app_hold_start_ms`), else the App's own default. Nothing is
  *  recorded before the hold; a press that ends first closes it. */
 const PAGE_MIC_DEFAULT_MS = 50;
-const pressMicAfterMs = (): number => appHoldStartMs() ?? PAGE_MIC_DEFAULT_MS;
+const pressMicStart = (): HoldStartApplied => {
+  const configured = appHoldStartMs();
+  return configured !== undefined
+    ? { ms: configured, source: 'status' }
+    : { ms: PAGE_MIC_DEFAULT_MS, source: 'default' };
+};
 /** A take shorter than this is a slip, not a message. */
 export const HOLD_MIN_TAKE_MS = 500;
 
@@ -165,9 +170,11 @@ type Press = {
   taken: boolean;
   /** A mouse (or trackpad) press: the App times a finger, and its word is not for this one. */
   mouse: boolean;
-  /** The microphone this press opened (`pressMicAfterMs`), until its take takes it at the hold. */
+  /** The microphone this press opened (`pressMicStart`), until its take takes it at the hold. */
   mic: Promise<MediaStream> | null;
   micTimer: ReturnType<typeof setTimeout> | null;
+  /** The hold-start threshold actually applied to this press, when its timer was armed. */
+  holdStart: HoldStartApplied | null;
 };
 
 /** What the gesture reads from a pointer event, React's or the window's. */
@@ -600,6 +607,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     const pageMic = !adopt && !(granted && hasNativeVoiceCapture());
     // The microphone the press opened is this take's from here: it records from now on.
     const opened = pageMic ? press.current?.mic ?? null : null;
+    const holdStart = pageMic ? press.current?.holdStart ?? null : null;
     if (press.current) {
       if (press.current.micTimer) clearTimeout(press.current.micTimer);
       press.current.micTimer = null;
@@ -610,6 +618,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       pressedAt,
       // The page's own take of a press the App did not follow, or could not record: why.
       ...(!adopt && press.current?.miss ? { holdMiss: press.current.miss } : {}),
+      ...(holdStart ? { holdStart } : {}),
       // The App records once the microphone is allowed; its first answer is still WebKit's.
       ...(adopt ? { nativeCapture: { adopt } } : granted && hasNativeVoiceCapture() ? { nativeCapture: true } : {}),
       before: '',
@@ -752,6 +761,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       const ask = Symbol('permission-ask');
       permissionAsk.current = ask;
       const trace = new VoiceCaptureTrace('hold');
+      if (current.holdStart) trace.holdStart(current.holdStart.ms, current.holdStart.source);
       const requestedAt = trace.mark();
       const request = navigator.mediaDevices?.getUserMedia
         ? navigator.mediaDevices.getUserMedia({ audio: true })
@@ -1033,6 +1043,13 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     if (!current || event.pointerId !== current.pointerId) return;
     if (!take.current) {
       if (phaseRef.current !== 'pressing') return;
+      if (!current.reached && !hasNativeVoiceCapture() && availableRef.current !== false) {
+        notePageHoldTap({
+          durationMs: Date.now() - current.startedAt,
+          opened: Boolean(current.mic),
+          holdStart: current.holdStart,
+        });
+      }
       // Released before the hold: a tap, handled inside the gesture so it may focus.
       end(null);
       latest.current.onTap?.();
@@ -1045,7 +1062,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     if (press.current && event.pointerId === press.current.pointerId) systemTook();
   }, [systemTook]);
 
-  /** At `pressMicAfterMs` into a press: open the microphone, so the take records from the hold on.
+  /** At `pressMicStart` into a press: open the microphone, so the take records from the hold on.
    *  Only where a take may record and the microphone is known to be allowed: a press never
    *  brings up a permission question (that stays the hold's, which records on the next one). */
   const openMic = useCallback(async (startedAt: number, permission: Promise<PermissionState | null>) => {
@@ -1163,12 +1180,15 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       mouse: event.pointerType === 'mouse',
       mic: null,
       micTimer: null,
+      holdStart: null,
     };
     // The App records its own takes; in a page, the device is started while the press is held,
     // where a take may record: nothing about the microphone is asked before this account's yes.
     if (!hasNativeVoiceCapture() && availableRef.current === true && voiceConsentForPress() === 'granted') {
+      const start = pressMicStart();
+      press.current.holdStart = start;
       const permission = permissionState();
-      press.current.micTimer = setTimeout(() => void openMic(startedAt, permission), pressMicAfterMs());
+      press.current.micTimer = setTimeout(() => void openMic(startedAt, permission), start.ms);
     }
     setOutcome(null);
     setProgress(0);
