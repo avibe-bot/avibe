@@ -158,6 +158,9 @@ def test_explicit_proven_unlinked_or_legacy_target(flow, legacy, code):
 def test_retire_delayed_epoch_after_relink_and_collect(flow, enrollment):
     ctx, _, _, _ = flow
     old = create(ctx)
+    with MobileStore(existing_only=True).transaction() as private:
+        private.execute("UPDATE channel_requests SET lease_token='sticky' WHERE id=?",(old['id'],))
+        private.execute("UPDATE channel_items SET state='set' WHERE id=?",(old['id'],))
     with get_cached_sqlite_engine().begin() as db:
         registry.revoke(db, registry.links.c.device_id=='phone', int(time.time()))
     token, challenge = candidate()
@@ -171,6 +174,8 @@ def test_retire_delayed_epoch_after_relink_and_collect(flow, enrollment):
         assert records[old['id']]['continuation'] == 'consumed' and records[old['id']]['state'] == 'canceled'
         assert records[old['id']]['epoch'] != records[new['id']]['epoch']
         assert records[new['id']]['state'] == 'waiting_for_device'
+        assert not db.execute('SELECT 1 FROM channel_items WHERE epoch=?',(records[old['id']]['epoch'],)).fetchone()
+        assert db.execute('SELECT args FROM channel_items WHERE id=?',(new['id'],)).fetchone()
         at = records[old['id']]['collect_at']
         assert at >= time.time()+604798
         queue.collect(db,at-1)
@@ -206,6 +211,8 @@ def test_callback_admission_and_retry_after_committed_run(flow, monkeypatch):
     ctx, _, _, _ = flow
     req = create(ctx)
     store = scheduled_tasks.TaskExecutionStore()
+    with get_cached_sqlite_engine().begin() as db:
+        db.execute(service.settings.insert().values(binding='binding',subject='person',device_id='phone',schedule_on=0))
     with MobileStore(existing_only=True).transaction() as db:
         db.execute('UPDATE channel_requests SET deadline=0')
     original = service._release

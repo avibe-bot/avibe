@@ -123,8 +123,8 @@ def _end(db, row, state, reason, now, *, consume=False, os_identifier=None):
         return
     removal = row["operation"].endswith(".cancel")
     if removal:
-        if state == 'expired':
-            # No durable admission: expiry is not evidence about the OS item.
+        if state == 'expired' or (state == 'canceled' and not row['lease_token']):
+            # No durable admission: expiry/withdrawal cannot alter known OS state.
             item_state = 'set' if row['removal_prior_state'] == 'set' else 'unknown'
         else:
             item_state = 'absent' if state == 'done' else 'unknown'
@@ -315,7 +315,12 @@ def retire(db, epoch, now):
             db.execute("UPDATE channel_requests SET continuation='consumed',waiter=NULL,waiter_until=NULL WHERE id=?",
                        (row['id'],))
     if len(rows) < 100:
-        db.execute('DELETE FROM channel_epochs WHERE epoch=?', (epoch,))
+        # A retired management epoch cannot address OS items again. Forget
+        # detached private labels only; never send an OS removal or delete by device.
+        removed = db.execute('DELETE FROM channel_items WHERE id IN (SELECT id FROM channel_items WHERE epoch=? LIMIT 100) '
+                             'AND epoch=?', (epoch,epoch)).rowcount
+        if removed < 100:
+            db.execute('DELETE FROM channel_epochs WHERE epoch=?', (epoch,))
 
 
 def claim_callback(db, row, now, *, waiter_status):

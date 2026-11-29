@@ -175,8 +175,8 @@ def test_push_discloses_only_to_exact_attested_native_target(flow, monkeypatch, 
         deliveries.append({'subscription':subscription,'payload':json.loads(data),'ttl':ttl})
     monkeypatch.setattr(web_push, 'send_web_push', transport)
     if fence in {'age', 'veto', 'pairing', 'archive', 'operation','handoff_age','handoff_archive'}:
-        with pytest.raises(MobileError):
-            create(ctx)
+        accepted = create(ctx)
+        assert accepted['id'].startswith('dreq_') and 'title' not in accepted and not accepted['notified']
         assert not deliveries
         return
     if fence == 'cancel_only':

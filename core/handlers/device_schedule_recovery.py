@@ -58,11 +58,15 @@ def _maintain(now):
 
 def next_wake(now):
     """Read only scheduling metadata. An absent store or pre-channel schema needs no job."""
+    with get_cached_sqlite_engine().connect() as registry:
+        marker = service._incarnation(registry)
+        if marker is None:
+            return None
     path = mobile_store_path()
     try:
         info = path.lstat()
     except FileNotFoundError:
-        return None
+        raise MobileError('private_storage_unavailable', 503) from None
     if path.parent.is_symlink() or info.st_nlink != 1 or not stat.S_ISREG(info.st_mode):
         raise MobileError('private_storage_unavailable', 503)
     with get_cached_sqlite_engine().connect() as registry, closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
@@ -115,11 +119,19 @@ def recover(request_store):
     with service._release(ctx=caller, existing_queue=True) as (db, private, owner, now, _):
         for row in service._rows(db, owner, now):
             queue.expire(private, row['epoch'], now, schedule_only=True)
-            for req in private.execute("SELECT id FROM channel_requests WHERE epoch=? AND ended IS NOT NULL "
+            batch_size = 0
+            for req in private.execute("SELECT id,waiter,waiter_until FROM channel_requests WHERE epoch=? AND ended IS NOT NULL "
                     "AND continuation IN ('pending','claimed') AND operation IN "
-                    "('alarm.create','alarm.cancel','reminder.create','reminder.cancel') ORDER BY ended,id LIMIT 100",
+                    "('alarm.create','alarm.cancel','reminder.create','reminder.cancel') ORDER BY ended,id",
                     (row['epoch'],)):
+                if req['waiter']:
+                    disposition = _waiter_status(req['waiter'])
+                    if disposition == 'held' or (disposition != 'free' and now < (req['waiter_until'] or now)):
+                        continue
                 ready.append(req['id'])
+                batch_size += 1
+                if batch_size == 100:
+                    break
     delivered = False
     for rid in ready:
         with service._release(ctx=caller, existing_queue=True, callback=True) as (db, private, owner, now, _):
@@ -132,8 +144,8 @@ def recover(request_store):
             except MobileError:
                 private.execute("UPDATE channel_requests SET continuation='consumed' WHERE id=?", (rid,))
                 continue
-            if req['operation'].endswith('.create') and not service._on(db, row):
-                continue
+            # Report the status of already-admitted work even when new phone
+            # scheduling is off. A live waiter, not the schedule switch, defers a callback.
             if not queue.claim_callback(private, req, now, waiter_status=_waiter_status):
                 continue
             facts = {k: req[k] for k in ('id', 'operation', 'state')}

@@ -1,0 +1,190 @@
+"""Ordering at final schedule admission, and what the caller learns after a commit."""
+from contextlib import contextmanager
+import json
+import sqlite3
+import sys
+from threading import Event
+from types import SimpleNamespace
+from concurrent.futures import ThreadPoolExecutor
+import time
+
+import pytest
+
+from core.handlers import devices, device_schedule as service, device_schedule_recovery as recovery
+from core.mobile_health_contract import MobileError
+from storage import device_channel_registry as registry, device_request_store as queue
+from storage.db import get_cached_sqlite_engine
+from storage.mobile_store import MobileStore, mobile_store_path
+from tests.test_device_channel_schedule_flow import create, flow as flow
+from tests.test_device_channel_service import enrollment as enrollment
+from tests.test_device_schedule_admission import POLL
+from vibe import ui_device_channel_routes as routes
+
+
+def test_exclusive_private_admission_cannot_outlive_clock(flow, monkeypatch):
+    ctx, proof, _, post = flow
+    create(ctx)
+    clock = [100.0]
+    monkeypatch.setattr(service,'time',SimpleNamespace(time=time.time,monotonic=lambda:clock[0]))
+    proof.age_seconds = 179.9
+    reached = Event()
+    real = MobileStore.transaction
+    @contextmanager
+    def transaction(self, **kw):
+        if kw.get('exclusive'):
+            reached.set()
+        with real(self,**kw) as db:
+            yield db
+    monkeypatch.setattr(MobileStore,'transaction',transaction)
+    # Acquire the rollback-journal read lock after MobileStore's schema opener,
+    # exactly when the first-lease transaction is about to acquire its commit lock.
+    reader = sqlite3.connect(mobile_store_path())
+    @contextmanager
+    def blocked(self, **kw):
+        if kw.get('exclusive'):
+            entered.set()
+            assert proceed.wait(3)
+        with transaction(self,**kw) as db:
+            yield db
+    entered,proceed = Event(),Event()
+    monkeypatch.setattr(MobileStore,'transaction',blocked)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        outcome = pool.submit(post,routes.CLAIM_PATH,POLL)
+        try:
+            assert entered.wait(3)
+            reader.execute('BEGIN')
+            reader.execute('SELECT id FROM channel_requests').fetchall()
+            proceed.set()
+            assert reached.wait(3)
+            clock[0] += .2
+        finally:
+            proceed.set()
+            reader.close()
+        assert outcome.result(5).status_code == 503
+    with MobileStore(existing_only=True).transaction(read_only=True) as db:
+        assert db.execute('SELECT lease_token FROM channel_requests').fetchone()[0] is None
+
+
+def test_detach_after_selection_aborts_lease(flow,monkeypatch):
+    ctx, _, _, post = flow
+    create(ctx)
+    original_worker, original_claim = service.claim_once, queue.claim
+    current = []
+    def worker(token,data,*,detached):
+        current.append(detached)
+        return original_worker(token,data,detached=detached)
+    def selected(*a,**kw):
+        response = original_claim(*a,**kw)
+        assert response['requests']
+        current[0].set()
+        return response
+    monkeypatch.setattr(service,'claim_once',worker)
+    monkeypatch.setattr(queue,'claim',selected)
+    assert post(routes.CLAIM_PATH,POLL).status_code == 409
+    with MobileStore(existing_only=True).transaction(read_only=True) as db:
+        assert db.execute('SELECT lease_token FROM channel_requests').fetchone()[0] is None
+
+
+def test_immediate_held_return_supersedes_sleeping_poll(flow,monkeypatch):
+    ctx, _, _, post = flow
+    next_id, tokens = [], []
+    worker = service.claim_once
+    def capture(token,data,**kw):
+        tokens.append(token)
+        return worker(token,data,**kw)
+    monkeypatch.setattr(service,'claim_once',capture)
+    def sleeping(_):
+        first = create(ctx)
+        # The outer request owns the test client's ASGI portal; the second
+        # worker is independent, as it would be on another native connection.
+        immediate = worker(tokens[0],{**POLL,'wait_seconds':3})
+        assert [r['id'] for r in immediate['requests']] == [first['id']]
+        next_id.append(devices.create_request(ctx,'alarm.create',{'title':'Other','at':first['fire_at']})['request']['id'])
+    monkeypatch.setattr(service,'_poll_sleep',sleeping)
+    assert post(routes.CLAIM_PATH,{**POLL,'wait_seconds':4}).json() == {'requests':[]}
+    with MobileStore(existing_only=True).transaction(read_only=True) as db:
+        assert db.execute('SELECT lease_token FROM channel_requests WHERE id=?',next_id).fetchone()[0] is None
+
+
+@pytest.mark.parametrize('rotate',[False,True])
+def test_real_push_wrapper_uses_only_admitted_encryption_keys(flow,monkeypatch,rotate):
+    from core import web_push
+    from storage import device_push_registry as pushes, web_push_service
+    ctx, _, _, _ = flow
+    endpoint = 'https://avibe.bot/api/push/apns/'+'a'*43
+    def subscription(db,key):
+        return web_push_service.upsert_subscription(db,user_key='remote:person',device_id='registration',payload={
+            'endpoint':endpoint,'keys':{'auth':'auth-'+key,'p256dh':'key-'+key}})
+    with get_cached_sqlite_engine().begin() as db:
+        selected = subscription(db,'initial')
+        pushes.attest(db,selected,'signed','binding','person','phone','fixture@example.invalid','owner')
+    def signer(_):
+        if rotate:
+            with get_cached_sqlite_engine().begin() as db:
+                new = subscription(db,'new')
+                assert new['id']==selected['id']
+        return object()
+    sent = []
+    monkeypatch.setattr(web_push,'load_or_create_vapid_keys',lambda:SimpleNamespace(private_key_pem='fixture'))
+    monkeypatch.setitem(sys.modules,'py_vapid',SimpleNamespace(Vapid=SimpleNamespace(from_pem=signer)))
+    monkeypatch.setitem(sys.modules,'pywebpush',SimpleNamespace(webpush=lambda **kw:sent.append(kw)))
+    request = create(ctx)
+    assert request['notified'] == (not rotate)
+    if rotate:
+        assert not sent
+    else:
+        delivery, = sent
+        assert delivery['subscription_info']['keys'] == {'auth':'auth-initial','p256dh':'key-initial'}
+        assert json.loads(delivery['data'])['intent']['title'] == 'Wake up'
+
+
+def test_recovery_checks_main_witness_first(flow,monkeypatch):
+    ctx, _, _, _ = flow
+    with monkeypatch.context() as m:
+        m.setattr(recovery,'mobile_store_path',lambda:pytest.fail('touched private path before first channel use'))
+        assert recovery.next_wake(time.time()) is None
+    create(ctx)
+    path = mobile_store_path()
+    path.rename(path.with_suffix('.test-saved'))
+    with pytest.raises(MobileError,match='private_storage_unavailable'):
+        recovery.next_wake(time.time())
+
+
+def test_committed_withdrawal_returns_id_and_keeps_prior_item_state(flow,monkeypatch):
+    ctx, _, _, post = flow
+    request = create(ctx)
+    with MobileStore(existing_only=True).transaction() as db:
+        row = db.execute('SELECT * FROM channel_requests').fetchone()
+        queue._end(db,row,'done',None,time.time())
+    removal = devices.cancel_item(ctx,'alarm',request['id'])['request']
+    monkeypatch.setattr(service,'_schedule_changed',lambda:(_ for _ in ()).throw(OSError('unavailable')))
+    answer = devices.cancel_request(ctx,removal['id'])['request']
+    assert answer['id'] == removal['id'] and answer['state'] == 'canceled' and 'title' not in answer
+    assert devices.list_items(ctx,'alarm')['items'][0]['state'] == 'set'
+
+
+def test_only_successful_native_traffic_advances_activity(flow):
+    ctx, _, _, post = flow
+    req = create(ctx)
+    def age():
+        prior = int(time.time()) - registry.IDLE + 20
+        with get_cached_sqlite_engine().begin() as db:
+            db.execute(registry.links.update().values(last_seen=prior))
+        return prior
+    def seen():
+        with get_cached_sqlite_engine().connect() as db:
+            return db.scalar(registry.links.select().with_only_columns(registry.links.c.last_seen))
+    prior = age()
+    devices.show_request(ctx,req['id'])
+    assert seen() == prior
+    claim, = post(routes.CLAIM_PATH,POLL).json()['requests']
+    assert seen() > prior
+    prior = age()
+    payload = {'id':req['id'],'phase':'waiting_for_user','lease_token':'bad'}
+    assert post(routes.PROGRESS_PATH,payload).status_code == 409 and seen() == prior
+    assert post(routes.PROGRESS_PATH,{**payload,'lease_token':claim['lease_token']}).status_code == 200 and seen()>prior
+    prior = age()
+    result = {k:claim[k] for k in ('id','item_id','generation','lease_token','operation')}
+    result['receipt'] = dict(contract=1,requestId=req['id'],operationId=req['id'],kind='alarm',state='scheduled',
+        systemIdentifier='test-os-id',fireAt=claim['args']['fire_at'],timeZone='UTC',authorization='authorized',error=None)
+    assert post(routes.RESULT_PATH,result).status_code == 200 and seen()>prior
