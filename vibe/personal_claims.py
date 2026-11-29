@@ -816,7 +816,8 @@ class RebindClaims(RedirectClaims):
                         elif flow.unbind_operation:
                             raise ClaimError('reset_not_eligible')
                         if confirmation is None:
-                            connected = mobile_store_path().is_file() and MobileStore(existing_only=True).active_device() is not None
+                            # A reset clears kept history too, even with no phone linked.
+                            connected = mobile_store_path().is_file() and MobileStore(existing_only=True).holds_health()
                             if action == 'unbind':
                                 flow.unbind_evidence = binding_reset._unbind_candidate(cfg)
                             flow.reset_action = action

@@ -81,6 +81,19 @@ def owner_matches(row, identity):
     )
 
 
+def same_person(row, owner, owner_subject):
+    """Owner identity without the instance: a new instance id is not a new person."""
+    row = dict(row)
+    if owner_subject is not None:
+        return row.get("owner_subject") == owner_subject
+    return row.get("owner_subject") is None and row.get("owner") == owner
+
+
+def _proven(proof, subject):
+    return bool(proof and proof["subject"] == subject and proof["device_id"]
+                and proof["linked_at"] and not proof["cleanup_pending"])
+
+
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -171,6 +184,9 @@ class MobileStore:
                 # Preserve the consent extension introduced before schema v2.
                 if not any(col[1] == "consent_device_id" for col in conn.execute("PRAGMA table_info(requests)")):
                     conn.execute("ALTER TABLE requests ADD COLUMN consent_device_id TEXT")
+                # The one owner whose health history the store holds; an owner change purges it.
+                conn.execute("CREATE TABLE IF NOT EXISTS history_owner ("
+                             "id INTEGER PRIMARY KEY CHECK(id=1), owner TEXT, owner_subject TEXT)")
                 # Private-store schema owns these indexes (not the shared state's Alembic schema).
                 # Null-subject candidates and exact provenance must not scan historical work.
                 for statement in (
@@ -449,7 +465,8 @@ class MobileStore:
                 self._revoke_device(conn, row["id"], now)
                 refusal = MobileError("device_revoked", 403)
             elif not owner_matches(row, identity):
-                self._revoke_device(conn, row["id"], now, purge=True)
+                self._revoke_device(conn, row["id"], now,
+                                    purge=not same_person(row, identity["owner"], identity.get("owner_subject")))
                 refusal = MobileError("instance_not_eligible", 403)
             else:
                 conn.execute("UPDATE devices SET last_seen=? WHERE id=?", (now, row["id"]))
@@ -755,9 +772,7 @@ class MobileStore:
         instance = identity["id"]
 
         def proven(column, value):
-            proof = proof_for(column, value) if proof_for else None
-            return bool(proof and proof["subject"] == subject and proof["device_id"]
-                        and proof["linked_at"] and not proof["cleanup_pending"])
+            return _proven(proof_for(column, value) if proof_for else None, subject)
 
         proven_devices = set()
         for row in conn.execute("SELECT * FROM devices WHERE owner_subject IS NULL AND revoked_at IS NULL"):
@@ -819,19 +834,11 @@ class MobileStore:
                 args = (instance, owner)
             if not retire:
                 return
-            devices = conn.execute(f'SELECT id FROM devices WHERE revoked_at IS NULL AND {other}', args).fetchall()
+            devices = conn.execute(f'SELECT * FROM devices WHERE revoked_at IS NULL AND {other}', args).fetchall()
             for row in devices:
-                self._revoke_device(conn, row['id'], now, purge=True)
-            # History kept from ended links must never pass to another owner.
-            # Unproven legacy provenance counts as another owner.
-            # Each branch is an indexed search over devices of another owner, not all history.
-            previous = ('SELECT id FROM devices WHERE owner_subject IS NULL '
-                        'UNION ALL SELECT id FROM devices WHERE owner_subject < ?2 '
-                        'UNION ALL SELECT id FROM devices WHERE owner_subject > ?2 '
-                        'UNION ALL SELECT id FROM devices WHERE owner_subject = ?2 AND instance_id != ?1'
-                        if owner_subject is not None else
-                        'SELECT id FROM devices WHERE owner_subject IS NULL AND (instance_id != ?1 OR owner != ?2)')
-            history = conn.execute(f'DELETE FROM health_days WHERE device_id IN ({previous})', args).rowcount
+                # A new instance id for the same person ends the link but keeps history.
+                self._revoke_device(conn, row['id'], now, purge=not same_person(row, owner, owner_subject))
+            history = self._settle_history_owner(conn, instance, owner, owner_subject, proof_for)
             # Expired codes grant no authority and remain ordinary cleanup work.
             codes = conn.execute(f'DELETE FROM pairings WHERE expires_at>? AND {other}', (now, *args)).rowcount
             requests = conn.execute(f"UPDATE requests SET state='canceled',ended_at=? WHERE state IN ('queued','claimed')"
@@ -840,6 +847,36 @@ class MobileStore:
                 return
             self._audit(conn, 'health.revoke', caller='instance-policy')
         publish_mobile_schedule_changed()
+
+    @staticmethod
+    def _settle_history_owner(conn, instance, owner, owner_subject, proof_for) -> int:
+        """History kept from ended links never passes to another owner.
+
+        O(1) while the owner is unchanged; on a change, ended devices of anyone
+        else lose their days once. Under a subject, an ended legacy device keeps
+        its days only with exact registry proof; unproven provenance is another owner.
+        """
+        held = conn.execute("SELECT owner, owner_subject FROM history_owner WHERE id=1").fetchone()
+        if held and same_person(held, owner, owner_subject):
+            return 0
+        purged = 0
+        for row in conn.execute("SELECT * FROM devices WHERE revoked_at IS NOT NULL").fetchall():
+            if same_person(row, owner, owner_subject):
+                continue
+            if (owner_subject is not None and row["owner_subject"] is None and row["instance_id"] == instance
+                    and proof_for and _proven(proof_for("mobile_id", row["id"]), owner_subject)):
+                conn.execute("UPDATE devices SET owner_subject=? WHERE id=?", (owner_subject, row["id"]))
+                continue
+            purged += conn.execute("DELETE FROM health_days WHERE device_id=?", (row["id"],)).rowcount
+        conn.execute("INSERT INTO history_owner(id,owner,owner_subject) VALUES(1,?,?) ON CONFLICT(id) DO UPDATE "
+                     "SET owner=excluded.owner,owner_subject=excluded.owner_subject", (owner, owner_subject))
+        return purged
+
+    def holds_health(self) -> bool:
+        """A linked phone or kept history: what a full revoke would clear."""
+        with self.transaction() as conn:
+            return (self.active_device(conn) is not None
+                    or conn.execute("SELECT 1 FROM health_days LIMIT 1").fetchone() is not None)
 
     def revoke_confirmed_pairing(self, device_id: str, *, instance: str, owner: str, owner_subject=None,
                                  legacy_subject_proven=False) -> None:
@@ -854,6 +891,9 @@ class MobileStore:
                             and row["owner_subject"] is None and row["instance_id"] == instance)
             if not legacy_match and not owner_matches(row, {"id": instance, "owner": owner, "owner_subject": owner_subject}):
                 return
+            if legacy_match:
+                # The proof makes this history the subject's: keep it through the next owner check.
+                conn.execute("UPDATE devices SET owner_subject=? WHERE id=?", (owner_subject, device_id))
             self._revoke_device(conn, device_id, _now())
             self._audit(conn, 'health.revoke', caller='device_sign_out')
         publish_mobile_schedule_changed()

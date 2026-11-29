@@ -1089,6 +1089,16 @@ def _device_rows(binding: Binding) -> list[dict[str, Any]]:
     ]
 
 
+def _health_held() -> bool:
+    """Unbind clears kept history as well as a linked phone."""
+    try:
+        from storage.mobile_store import MobileStore
+
+        return MobileStore(existing_only=True).holds_health()
+    except Exception:
+        return False
+
+
 def _health_connected() -> bool:
     try:
         from storage.mobile_store import MobileStore
@@ -1353,7 +1363,8 @@ def describe() -> dict[str, Any]:
         "state_error": _standing_refusal_for(binding),
         "unrecognized_change": state.get("unrecognized_change"),
         "cleanup": cleanup,
-        "health": {"connected": _health_connected(), "cleanup": "pending" if health_pending else "none"},
+        # Read by unbind: true while a full revoke would clear anything.
+        "health": {"connected": _health_held(), "cleanup": "pending" if health_pending else "none"},
     }
 
 

@@ -69,6 +69,48 @@ def test_subject_change_with_identical_email_revokes(store):
     assert counts(store)[:2] == (0, 0)
 
 
+def test_new_instance_id_for_the_same_subject_keeps_history_isolated(store):
+    """An instance id change ends links but is not an owner change; reads stay per instance."""
+    identity = subject_identity()
+    ended, _ = new_pair(store, identity)
+    store.upload(store.authenticate(ended['credential'], identity), upload_payload())
+    store.revoke(device_id=ended['device_id'])
+    live, _ = new_pair(store, identity)
+    store.upload(store.authenticate(live['credential'], identity), upload_payload(day='2026-11-17'))
+    store.retire_other_identities(instance='inst_new', owner=IDENTITY['owner'], owner_subject=SUBJECT,
+                                  expected_device=live['device_id'])
+    assert store.active_device() is None
+    assert counts(store)[0] == 4
+    with pytest.raises(MobileError, match='device_revoked'):
+        store.authenticate(live['credential'], identity)
+
+
+def test_unchanged_owner_check_does_not_walk_ended_devices(store):
+    """Tombstones of the same owner add no steady-state work to the owner check."""
+    identity = subject_identity()
+    with store.transaction() as conn:
+        conn.executemany(
+            "INSERT INTO devices(id,credential_hash,instance_id,owner,owner_subject,name,app_version,metrics,"
+            "created_at,last_seen,revoked_at) VALUES(?,?,?,?,?,'old','1','[]','2026-01-01','2026-01-01','2026-01-02')",
+            [(f'old-{i}', f'hash-{i}', IDENTITY['id'], IDENTITY['owner'], SUBJECT, ) for i in range(1000)])
+    kwargs = dict(instance=IDENTITY['id'], owner=IDENTITY['owner'], owner_subject=SUBJECT, expected_device=None)
+    store.retire_other_identities(**kwargs)
+    original = store.transaction
+    statements = []
+
+    from contextlib import contextmanager
+
+    @contextmanager
+    def traced():
+        with original() as conn:
+            conn.set_trace_callback(statements.append)
+            yield conn
+
+    store.transaction = traced
+    store.retire_other_identities(**kwargs)
+    assert statements and not any('revoked_at IS NOT NULL' in sql or 'health_days' in sql for sql in statements)
+
+
 def test_owner_change_purges_history_kept_from_ended_links(store):
     """History kept after sign-out never passes to a different subject, even with no live phone."""
     identity = subject_identity()
@@ -337,6 +379,18 @@ def test_deferred_signout_owner_proof_preserves_or_revokes_exact_pairing(store, 
     assert bool(store.active_device()) is not should_revoke
     # Sign-out ends the link; the owner's history stays.
     assert counts(store)[:2] == ((2, 0) if should_revoke else (2, 2))
+    if answer == 'same':
+        # A proven legacy pairing keeps its days through the next owner check and a reconnection,
+        # even once sign-out cleanup has removed its registry link.
+        with get_cached_sqlite_engine().begin() as conn:
+            conn.execute(device_health_links.delete().where(device_health_links.c.mobile_id == paired['device_id']))
+        assert mobile_health.current_identity(store)['owner_subject'] == SUBJECT
+        assert counts(store)[0] == 2
+        again, _ = new_pair(store, subject_identity())
+        link_device(again['device_id'])
+        assert mobile_health.current_identity(store)['owner_subject'] == SUBJECT
+        read = store.read(['steps'], '2026-11-18', '2026-11-18', caller='synthetic-agent')
+        assert read['metrics']['steps']['items'][0]['value']['count'] == 987654321
 
 
 def test_native_notification_uses_authorization_subject_not_claim_email(store, mobile_http, monkeypatch):

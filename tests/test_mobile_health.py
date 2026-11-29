@@ -171,6 +171,32 @@ def test_history_follows_the_owner_and_the_connected_phone_wins_a_shared_day(sto
     assert items[2]["received_at"] == mine
 
 
+def test_kept_history_without_a_phone_still_counts_as_held_for_a_reset(store, clock):
+    assert not store.holds_health()
+    paired, _ = pair_device(store)
+    store.upload(device_for(store, paired), upload_payload())
+    store.revoke(device_id=paired["device_id"])
+    assert store.active_device() is None and store.holds_health()
+    store.revoke()
+    assert not store.holds_health()
+
+
+def test_later_receipt_wins_a_day_only_ended_phones_hold(store, clock):
+    first, request = pair_device(store, installation="phone-a")
+    store.upload(device_for(store, first), upload_payload(day="2026-11-16"))
+    store.cancel_request(request["id"])
+    clock[0] += timedelta(seconds=1)
+    second, request = pair_device(store, installation="phone-b", legacy_initial=True)
+    store.upload(device_for(store, second), upload_payload(day="2026-11-16", names=("steps",), empty=True))
+    store.cancel_request(request["id"])
+    store.revoke(device_id=first["device_id"])
+    store.revoke(device_id=second["device_id"])
+    clock[0] += timedelta(seconds=1)
+    pair_device(store, installation="phone-c", legacy_initial=True)
+    item = store.read(["steps"], "2026-11-16", "2026-11-16", caller="codex")["metrics"]["steps"]["items"][0]
+    assert item["availability"] == "empty"
+
+
 def test_owner_change_and_explicit_clear_remove_history_of_ended_links(store, clock):
     paired, _ = pair_device(store)
     store.upload(device_for(store, paired), upload_payload())

@@ -520,9 +520,15 @@ vibe mobile requests await <request-id> [--timeout S]
 - **History is deleted only by:**
   - `vibe mobile health revoke` (disconnect and clear): every device, all history.
   - An owner change: a different owner (subject, or email for legacy
-    records), including unproven legacy provenance, loses all history of the
-    previous owner's devices, linked or ended.
+    records) loses all history of the previous owner's devices, linked or
+    ended. The store records the one owner its history belongs to
+    (`history_owner`), so an unchanged owner costs one row read. Under a
+    subject, an ended legacy device keeps its days only if a sign-out proved it
+    or exact registry proof still exists. A new instance id for the same person
+    ends links but is not an owner change; reads stay per instance.
   - Binding reset (unbind / bind as a new computer), which runs the full revoke.
+    Its previews report Health as affected while any history is kept, even
+    with no phone linked.
 - **Logs:** IDs, operation, state, error codes only; no values.
 - **Known exposure:** after an agent reads, values enter its conversation
   record and model context.
