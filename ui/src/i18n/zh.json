@@ -6128,6 +6128,7 @@
     },
     "agentActivity": {
       "hosted": {
+        "keylessKeenable": "Keenable（免费）",
         "keylessParallel": "Parallel (free)",
         "keylessExa": "Exa（免费）",
         "rateLimitSwitch": "{{sources}}限流，已改用 {{provider}}。冷却结束后会自动重试，也可在 模型 › 工具 中立即重试。",

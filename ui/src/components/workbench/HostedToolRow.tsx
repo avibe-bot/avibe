@@ -11,7 +11,6 @@ import clsx from 'clsx';
 import { ChatImage } from '../ui/chat-image';
 import { useInstanceAuthorization } from '../../context/InstanceAuthorizationContext';
 import { apiKeyVendorPreset, ALL_API_KEY_VENDOR_PRESETS } from '../settings/models/apiKeyVendors';
-import { KEYLESS_EXA_SOURCE_ID } from '../settings/models/searchServices';
 import { serverText } from '../settings/models/serverCopy';
 import { hostedCompleted, type HostedActivity, type HostedActivityImage, type HostedToolName } from '../../lib/hostedActivity';
 
@@ -38,21 +37,29 @@ const presetLabel = (provider: string | undefined): string | null =>
  *  neither stays as it is, as for a row stored without a Source. The IM line reads the same rule. */
 const SERVICE_RATE_LIMITED_REASON = ['reason', 'service_rate_limited'].join('.');
 
-const BUILTIN_SEARCH_LABELS = new Map(
+const BUILTIN_SEARCH_VENDORS = new Map(
   ALL_API_KEY_VENDOR_PRESETS
     .filter((preset) => preset.built_in && preset.protocol === 'search' && preset.source_id)
-    .map((preset) => [preset.source_id!, preset.label]),
+    .map((preset) => [preset.source_id!, preset]),
 );
-const BUILTIN_SEARCH_SOURCE_IDS = new Set(BUILTIN_SEARCH_LABELS.keys());
+const BUILTIN_SEARCH_SOURCE_IDS = new Set(BUILTIN_SEARCH_VENDORS.keys());
 
-const builtinKey = (sourceId: string | undefined): string | undefined => ({
+const BUILTIN_KEYS = {
   src_exakeyless: 'chat.agentActivity.hosted.keylessExa',
+  src_keenablekeyless: 'chat.agentActivity.hosted.keylessKeenable',
   src_localfetch: 'chat.agentActivity.hosted.fetch.local',
   src_jinakeyless: 'chat.agentActivity.hosted.fetch.jina',
-})[sourceId ?? ''];
-const sourceLabel = (sourceId: string | undefined, label: string, t: TFunction): string => {
+} as const;
+const builtinKey = (sourceId: string | undefined) =>
+  sourceId && sourceId in BUILTIN_KEYS ? BUILTIN_KEYS[sourceId as keyof typeof BUILTIN_KEYS] : undefined;
+const localizedBuiltinLabel = (sourceId: string | undefined, t: TFunction): string | undefined => {
   const key = builtinKey(sourceId);
-  return key ? t(key, { defaultValue: label }) as string : BUILTIN_SEARCH_LABELS.get(sourceId ?? '') ?? label;
+  return key ? t(key) as string : undefined;
+};
+const sourceLabel = (sourceId: string | undefined, label: string, t: TFunction): string => {
+  const localized = localizedBuiltinLabel(sourceId, t);
+  if (localized) return localized;
+  return BUILTIN_SEARCH_VENDORS.get(sourceId ?? '')?.label ?? label;
 };
 const switchLabel = (card: HostedActivity, name: string, t: TFunction): string => {
   const ids = [...new Set((card.attempts ?? []).filter((a) => a.label === name).map((a) => a.source_id))];
@@ -60,7 +67,8 @@ const switchLabel = (card: HostedActivity, name: string, t: TFunction): string =
 };
 
 const runnerLabel = (card: HostedActivity, t: TFunction): string | null => {
-  if (builtinKey(card.source_id)) return sourceLabel(card.source_id, '', t);
+  const localized = localizedBuiltinLabel(card.source_id, t);
+  if (localized) return localized;
   const vendor = presetLabel(card.provider);
   if (vendor && card.executor_kind !== 'service') return vendor;
   return card.source_name ?? vendor ?? card.provider ?? null;
@@ -316,7 +324,7 @@ const HostedDetail: React.FC<{ card: HostedActivity }> = ({ card }) => {
   const cost = useHostedCost(card);
   if (card.fetch) return <HostedFetchDetail card={card} cost={cost} />;
   const completed = hostedCompleted(card);
-  const where = completed ? [card.source_id === KEYLESS_EXA_SOURCE_ID ? t('chat.agentActivity.hosted.keylessExa') : card.source_name ?? runnerLabel(card, t), card.model].filter(Boolean).join(' · ') : '';
+  const where = completed ? [localizedBuiltinLabel(card.source_id, t) ?? card.source_name ?? runnerLabel(card, t), card.model].filter(Boolean).join(' · ') : '';
   const ran = card.executor_kind === 'service' ? 'ranService' : RAN_KEY[card.mode];
   const facts = [
     where && t(`chat.agentActivity.hosted.${ran}`, { where }),
