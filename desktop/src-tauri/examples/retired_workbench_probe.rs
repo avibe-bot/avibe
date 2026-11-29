@@ -47,7 +47,9 @@
 //! no longer in the window. And a window in which another view already holds
 //! the keyboard, as the App Lock cover does in a window built while the app is
 //! locked, must keep it there: the stand-in is a plain view that accepts the
-//! keyboard, not the lock's own cover.
+//! keyboard, not the lock's own cover. The lock asks the same module whom the
+//! keyboard goes back to when its cover comes out (`restored`); that answer is
+//! read here for the holders a cover can have recorded.
 //!
 //! WebKit throttles timers in a hidden page, nearly to nothing within seconds,
 //! so silence alone proves nothing; the weak reference and the stream decide.
@@ -467,6 +469,56 @@ mod native {
         receiver.recv_timeout(std::time::Duration::from_secs(10)).unwrap()
     }
 
+    /// Whom `restored` gives a window's keyboard back to, for each holder a
+    /// cover can have recorded. Each answer is "page", "same" (the recorded
+    /// holder), "none" or "other".
+    pub struct Restored {
+        pub nothing: &'static str,
+        pub window_itself: &'static str,
+        pub view_taken_out: &'static str,
+        pub view_in_window: &'static str,
+    }
+
+    pub fn restored(window: &WebviewWindow) -> Restored {
+        use avibe_desktop_lib::macos_first_responder::restored;
+        use objc2_app_kit::NSResponder;
+        let (sender, receiver) = std::sync::mpsc::channel();
+        window
+            .with_webview(move |platform| {
+                let mtm = MainThreadMarker::new().unwrap();
+                // SAFETY: Tauri hands out the live WKWebView and its NSWindow
+                // on the main thread.
+                let page = unsafe { Retained::retain(platform.inner().cast::<NSView>()) }.unwrap();
+                let window = unsafe { Retained::retain(platform.ns_window().cast::<NSWindow>()) }.unwrap();
+                let content = window.contentView().unwrap();
+                let name = |answer: Option<Retained<NSResponder>>, before: Option<&NSResponder>| match answer {
+                    None => "none",
+                    Some(answer) if std::ptr::eq(&*answer, &**page as &NSResponder) => "page",
+                    Some(answer) if before.is_some_and(|before| std::ptr::eq(&*answer, before)) => "same",
+                    Some(_) => "other",
+                };
+                let itself: Retained<NSResponder> = Retained::into_super(window.clone());
+                let out: Retained<Cover> = unsafe { msg_send![Cover::alloc(mtm), initWithFrame: content.bounds()] };
+                let out: Retained<NSResponder> = Retained::into_super(Retained::into_super(out));
+                // In the window's content, beside the page and hidden, so
+                // that the page stays the one page on show.
+                let inside: Retained<Cover> = unsafe { msg_send![Cover::alloc(mtm), initWithFrame: content.bounds()] };
+                inside.setHidden(true);
+                content.addSubview(&inside);
+                let inside: Retained<NSResponder> = Retained::into_super(Retained::into_super(inside));
+                sender
+                    .send(Restored {
+                        nothing: name(restored(&window, None), None),
+                        window_itself: name(restored(&window, Some(itself.clone())), Some(&itself)),
+                        view_taken_out: name(restored(&window, Some(out.clone())), Some(&out)),
+                        view_in_window: name(restored(&window, Some(inside.clone())), Some(&inside)),
+                    })
+                    .unwrap();
+            })
+            .unwrap();
+        receiver.recv_timeout(std::time::Duration::from_secs(10)).unwrap()
+    }
+
     /// Whether the tracked WKWebView has been deallocated.
     pub fn freed(app: &AppHandle, label: &str) -> bool {
         let (sender, receiver) = std::sync::mpsc::channel();
@@ -600,6 +652,19 @@ fn main() {
                         after.holder
                     );
                     println!("item 3: a window built without focus gives its web view the keyboard once it is brought forward, and leaves it with a view that already holds it");
+
+                    // Whom the lock gives the keyboard back to at unlock.
+                    let back = native::restored(&app_window);
+                    println!(
+                        "the keyboard goes back to: {} when nothing was recorded, {} for the window itself, {} for a view taken out of the window, {} for a view still in it",
+                        back.nothing, back.window_itself, back.view_taken_out, back.view_in_window
+                    );
+                    assert_eq!(
+                        (back.nothing, back.window_itself, back.view_taken_out, back.view_in_window),
+                        ("page", "page", "page", "same"),
+                        "a holder that is no longer a view in the window must give way to the page, and one that is must keep the keyboard"
+                    );
+                    println!("item 4: at unlock the keyboard goes back to its holder if that is still a view in the window, and to the window's page otherwise");
                 }
 
                 println!("retired workbench probe passed");

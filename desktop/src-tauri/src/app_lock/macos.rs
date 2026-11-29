@@ -773,7 +773,10 @@ fn restore_cover(cover: Cover) {
         }
         window.setTitle(&cover.title);
         cover.view.removeFromSuperview();
-        if let Some(responder) = cover.responder.and_then(|r| r.load()) {
+        // Back to whoever held the keyboard before the cover, unless that is
+        // no longer a view in this window: then to the window's page.
+        let before = cover.responder.and_then(|r| r.load());
+        if let Some(responder) = crate::macos_first_responder::restored(&window, before) {
             window.makeFirstResponder(Some(&responder));
         }
     }
