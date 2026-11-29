@@ -435,18 +435,65 @@ def test_workflow_requires_two_workers_and_no_fresh_build_in_workers():
     worker, verdict = jobs['pr-shard'], jobs['pr-full-verdict']
     assert worker['strategy'] == {'fail-fast': False, 'matrix': {'shard': [0, 1]}}
     assert worker['needs'] == 'simulator' and worker['runs-on'] == jobs['simulator']['runs-on'] == 'xcode-27'
-    assert worker['if'] == "github.event_name == 'pull_request' && inputs.fast-native && needs.simulator.outputs.route == 'split'"
+    assert worker['if'] == ("github.event_name == 'pull_request' && inputs.fast-native && needs.simulator.outputs.route == 'split' && "
+                            "needs.simulator.outputs.plan != '' && needs.simulator.outputs.products != ''")
     inputs = jobs['pr-full-inputs']
     assert inputs['needs'] == ['simulator', 'pr-shard'] and inputs['runs-on'] == 'ubuntu-latest'
     assert inputs['if'] == "always() && github.event_name == 'pull_request' && inputs.fast-native && needs.simulator.outputs.route != 'inline'"
     assert verdict['needs'] == ['simulator', 'pr-full-inputs'] and verdict['runs-on'] == 'xcode-27'
     assert verdict['if'] == "needs.pr-full-inputs.result == 'success'"
     assert not any(j.get('continue-on-error') for j in (worker, inputs, verdict))
-    guard = inputs['steps'][0]['run']
-    for route, build, workers, plan in [('split', 'success', 'success', 'hash'), ('split', 'failure', 'success', 'hash'),
-                                        ('split', 'success', 'skipped', 'hash'), ('split', 'success', 'cancelled', 'hash'),
-                                        ('split', 'success', 'failure', 'hash'), ('split', 'success', 'success', ''),
-                                        ('', 'success', 'skipped', ''), ('unknown', 'success', 'success', 'hash')]:
-        proc = subprocess.run(['bash', '-c', guard], env={**os.environ, 'BUILD': build, 'WORKERS': workers, 'ROUTE': route, 'PLAN_SHA': plan})
-        assert (proc.returncode == 0) == (route == 'split' and build == workers == 'success' and bool(plan))
+    producer_check = jobs['simulator']['steps'][-1]
+    receipt_check, worker_check = inputs['steps']
+    assert producer_check['if'] == "steps.native.outputs.route == 'split'"
+    assert jobs['simulator']['outputs']['products'] == producer_check['env']['PRODUCTS_ID'] == '${{ steps.products.outputs.artifact-id }}'
+    assert jobs['simulator']['outputs']['plan'] == producer_check['env']['PLAN_SHA'] == '${{ steps.native.outputs.plan }}'
+    assert producer_check['run'] == receipt_check['run']
+    assert receipt_check['env'] == {'PLAN_SHA': '${{ needs.simulator.outputs.plan }}', 'PRODUCTS_ID': '${{ needs.simulator.outputs.products }}'}
+    downloads = [s['with'] for j in (worker, verdict) for s in j['steps'] if s.get('with', {}).get('path') == '${{ runner.temp }}/shard-input']
+    assert len(downloads) == 2 and all(d['artifact-ids'] == receipt_check['env']['PRODUCTS_ID'] for d in downloads)
+    digest = 'a' * 64
+    for plan, products, valid in [(digest, '123', True), ('', '123', False), (digest, '', False),
+                                  ('broken', '123', False), (digest, '0', False), (digest, '1,2', False)]:
+        # Independently check the exported values even if GitHub withholds a
+        # producer output after the producing step itself succeeded.
+        env = dict(os.environ, PLAN_SHA=plan, PRODUCTS_ID=products)
+        assert (subprocess.run(['bash', '-c', receipt_check['run']], env=env).returncode == 0) == valid
+    guard = worker_check['run']
+    for route, build, workers in [('split', 'success', 'success'), ('split', 'failure', 'success'),
+                                  ('split', 'success', 'skipped'), ('split', 'success', 'cancelled'),
+                                  ('split', 'success', 'failure'), ('', 'success', 'skipped'), ('unknown', 'success', 'success')]:
+        proc = subprocess.run(['bash', '-c', guard], env=dict(os.environ, BUILD=build, WORKERS=workers, ROUTE=route))
+        assert (proc.returncode == 0) == (route == 'split' and build == workers == 'success')
     assert 'build-for-testing' not in str(worker)
+
+
+@pytest.mark.parametrize(('route', 'plan', 'products', 'expected'), [
+    ('split', 'a' * 64, '42', (True, 'success', True)),
+    ('split', '', '42', (False, 'failure', False)),
+    ('split', 'a' * 64, '', (False, 'failure', False)),
+    ('inline', '', '', (False, 'skipped', False)),
+])
+def test_exported_outputs_gate_both_mac_allocations(route, plan, products, expected):
+    jobs = yaml.safe_load((ROOT / '.github/workflows/ios-shell.yml').read_text())['jobs']
+    # Replay the workflow's simple conjunctions with a successful PR build;
+    # an output missing at the job boundary need not imply producer failure.
+    substitutions = {'github.event_name': '"pull_request"', 'inputs.fast-native': 'true == true', 'always()': 'true == true',
+                     'needs.simulator.outputs.route': '"$ROUTE"', 'needs.simulator.outputs.plan': '"$PLAN_SHA"',
+                     'needs.simulator.outputs.products': '"$PRODUCTS_ID"', 'needs.pr-full-inputs.result': '"$INPUTS"'}
+    env = dict(os.environ, ROUTE=route, PLAN_SHA=plan, PRODUCTS_ID=products, BUILD='success')
+
+    def scheduled(job):
+        condition = jobs[job]['if']
+        for expr, replacement in substitutions.items():
+            condition = condition.replace(expr, replacement)
+        return subprocess.run(['bash', '-c', f'[[ {condition} ]]'], env=env).returncode == 0
+
+    worker = scheduled('pr-shard')
+    env['WORKERS'] = 'success' if worker else 'skipped'
+    inputs = 'skipped'
+    if scheduled('pr-full-inputs'):
+        inputs = 'success' if all(subprocess.run(['bash', '-c', s['run']], env=env).returncode == 0
+                                  for s in jobs['pr-full-inputs']['steps']) else 'failure'
+    env['INPUTS'] = inputs
+    assert (worker, inputs, scheduled('pr-full-verdict')) == expected

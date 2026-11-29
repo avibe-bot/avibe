@@ -291,9 +291,18 @@ jobs:
           compression-level: 0
           retention-days: 1
 
+      - name: Check split outputs before scheduling workers
+        if: steps.native.outputs.route == 'split'
+        env:
+          PLAN_SHA: ${{ steps.native.outputs.plan }}
+          PRODUCTS_ID: ${{ steps.products.outputs.artifact-id }}
+        run: &check-products '[[ "$PLAN_SHA" =~ ^[0-9a-f]{64}$ && "$PRODUCTS_ID" =~ ^[1-9][0-9]*$ ]]'
+
   pr-shard:
     needs: simulator
-    if: github.event_name == 'pull_request' && inputs.fast-native && needs.simulator.outputs.route == 'split'
+    if: >-
+      github.event_name == 'pull_request' && inputs.fast-native && needs.simulator.outputs.route == 'split' &&
+      needs.simulator.outputs.plan != '' && needs.simulator.outputs.products != ''
     strategy:
       fail-fast: false
       matrix:
@@ -336,13 +345,17 @@ jobs:
     if: always() && github.event_name == 'pull_request' && inputs.fast-native && needs.simulator.outputs.route != 'inline'
     runs-on: ubuntu-latest
     steps:
-      - name: Require successful build and both workers
+      - name: Require producer plan and product artifact ID
         env:
           PLAN_SHA: ${{ needs.simulator.outputs.plan }}
+          PRODUCTS_ID: ${{ needs.simulator.outputs.products }}
+        run: *check-products
+      - name: Require successful build and both workers
+        env:
           ROUTE: ${{ needs.simulator.outputs.route }}
           BUILD: ${{ needs.simulator.result }}
           WORKERS: ${{ needs.pr-shard.result }}
-        run: '[[ "$ROUTE" == split && "$BUILD" == success && "$WORKERS" == success && -n "$PLAN_SHA" ]]'
+        run: '[[ "$ROUTE" == split && "$BUILD" == success && "$WORKERS" == success ]]'
 
   pr-full-verdict:
     needs: [simulator, pr-full-inputs]
