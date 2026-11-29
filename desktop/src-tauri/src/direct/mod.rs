@@ -544,8 +544,21 @@ impl Client {
                 if remaining.is_zero() {
                     break FaultCode::Expired;
                 }
-                if link.reselection.lock().unwrap().expired(link.clock.now()) {
-                    break FaultCode::PathUnselected;
+                let path = match link.path_state() {
+                    Ok(path) => path,
+                    Err(reason) => break reason,
+                };
+                {
+                    let _writer = writer.lock().unwrap();
+                    if !tx.borrow().as_ref().is_some_and(|current| Arc::ptr_eq(current, &link)) {
+                        break FaultCode::Superseded;
+                    }
+                    if let Some(path) = path {
+                        link.remember(path);
+                    }
+                    if accepting && health.has_changed().is_ok() {
+                        PathStatus::publish(&status, path, false);
+                    }
                 }
                 // Tokio's timer may pause during suspend. Bound idle teardown
                 // latency after wake; stream admissions and I/O check directly.
@@ -561,16 +574,9 @@ impl Client {
                         }
                     },
                     next=paths.next()=>{
-                        let Some(snapshot) = next else {break FaultCode::ConnectionEnded};
-                        let observed = link.judged(snapshot);
-                        let path = match link.reselection.lock().unwrap().observe(link.clock.now(), observed) {
-                            Ok(path) => path,
-                            Err(code) => break code,
-                        };
-                        if let Some(path) = path { link.remember(path); }
-                        let _writer=writer.lock().unwrap();
-                        if !tx.borrow().as_ref().is_some_and(|current|Arc::ptr_eq(current,&link)) {break FaultCode::Superseded;}
-                        if accepting && health.has_changed().is_ok() {PathStatus::publish(&status,path,false);}
+                        // Notification only: snapshot positives cannot supersede an
+                        // ordered refusal. Sample the shared authority at loop entry.
+                        if next.is_none() { break FaultCode::ConnectionEnded; }
                     }
                 }
             };

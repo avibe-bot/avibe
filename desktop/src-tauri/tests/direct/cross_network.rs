@@ -21,7 +21,8 @@ fn a_selection_gap_can_recover_once_before_its_original_deadline_but_a_refusal_i
     assert_eq!(gap.observe(at(3009), Ok(Relay)), Ok(Some(Relay)));
     assert_eq!(gap.observe(at(3100), none), Ok(None));
     assert_eq!(gap.observe(at(6000), none), Ok(None));
-    assert!(gap.expired(at(6100)));
+    // The first observation after suspend may already see an allowed path.
+    // The original deadline still wins, with no monitor tick in between.
     assert_eq!(gap.observe(at(6100), Ok(Relay)), Err(FaultCode::PathUnselected));
     let mut waiting = Reselection::default();
     assert_eq!(waiting.observe(at(1), none), Ok(None));
@@ -29,6 +30,8 @@ fn a_selection_gap_can_recover_once_before_its_original_deadline_but_a_refusal_i
         waiting.observe(at(2), Err(FaultCode::PathRefusedRelay)),
         Err(FaultCode::PathRefusedRelay)
     );
+    assert_eq!(waiting.observe(at(3), Ok(Lan(Ipv4))), Err(FaultCode::PathRefusedRelay));
+    assert_eq!(waiting.observe(at(4), none), Err(FaultCode::PathRefusedRelay));
 }
 
 fn parse(addresses: Value, relay: Value) -> Option<Offer> {
