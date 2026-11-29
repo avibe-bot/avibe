@@ -173,6 +173,33 @@ final class SystemScheduleTests: XCTestCase {
         XCTAssertEqual(platform.scheduleCalls, 1)
     }
 
+    /// A claimed cancel decided in time is not undone by the clock passing
+    /// before its driver runs: a create confirmed meanwhile joins a cancel
+    /// that was admitted, and both answer `cancelled`.
+    @MainActor
+    func testAClaimedCancelIsDecidedWhenItsSlotIsInstalled() async throws {
+        let (directory, store) = try makeStore()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let owner = try XCTUnwrap(store.managementOwner(accountID: "account-1"))
+        var clock = now
+        let platform = SystemSchedulePlatformSpy()
+        let coordinator = SystemScheduleCoordinator(platform: platform, store: store, now: { clock })
+        let context = claimedContext(owner: owner)
+        XCTAssertNil(coordinator.prepare(makeRequest(requestID: "create"), context: context))
+        let cancel = Task { @MainActor in
+            await coordinator.cancel(self.makeCancelRequest(), context: context,
+                deadline: self.now.addingTimeInterval(1), stillCurrent: { true })
+        }
+        await Task.yield()
+        clock = now.addingTimeInterval(2)
+        let created = await coordinator.schedule(makeRequest(requestID: "create"), context: context,
+            creationFence: { nil }, postWriteFence: { nil })
+        let cancelled = await cancel.value
+        XCTAssertEqual(cancelled.state, .cancelled)
+        XCTAssertEqual(created.state, .cancelled)
+        XCTAssertEqual(platform.scheduleCalls, 0)
+    }
+
     /// An admission write that failed after its rename is written back at
     /// once: a reopened ledger holds the record as it was, so recovery
     /// removes nothing.

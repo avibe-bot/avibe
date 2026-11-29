@@ -1702,8 +1702,8 @@ final class SystemScheduleCoordinator {
     }
 
     /// `deadline`: a claimed removal's (#4510). It gates only the first
-    /// durable decision to make the item absent, checked under its slot just
-    /// before that write: past it, nothing starts (`expired`: this attempt
+    /// durable decision to make the item absent, decided once under its
+    /// slot, with no await before that decision's write: past it, nothing starts (`expired`: this attempt
     /// did not start a removal; the item keeps its state). A proven outcome
     /// is replayed, and a removal already admitted is completed whatever the
     /// time. `onAdmitted` runs once the decision is durable.
@@ -1771,13 +1771,17 @@ final class SystemScheduleCoordinator {
         {
             return cancelFailure(request, code: "expired", record: record)
         }
+        // Decided here, as the slot that excludes every other writer of this
+        // item is installed: a create that joins it meets this decision, not
+        // a later clock.
+        let late = deadline.map { now() >= $0 }
         let slot = ExecutionSlot(key: executionKey)
         slot.revoked = .cancelled
         slot.cleanupRequested = true
         executions[executionKey] = slot
         return await join(slot, requestID: request.requestID, isCancel: true, driver: {
             let receipt = await self.driveCancel(
-                request, context: context, deadline: deadline, onAdmitted: onAdmitted, slot: slot,
+                request, context: context, late: late, onAdmitted: onAdmitted, slot: slot,
                 stillCurrent: stillCurrent
             )
             slot.cleanupReceipt = receipt
@@ -1788,7 +1792,7 @@ final class SystemScheduleCoordinator {
     private func driveCancel(
         _ request: SystemScheduleCancelRequest,
         context: SystemScheduleContext,
-        deadline: Date?,
+        late: Bool?,
         onAdmitted: @MainActor () -> Void,
         slot: ExecutionSlot,
         stillCurrent: @escaping @MainActor () -> Bool
@@ -1815,14 +1819,14 @@ final class SystemScheduleCoordinator {
             // result yet. A cancel in time fences it for good (#4510 L40); a
             // late one leaves it to be asked again.
             if record.lifecycle == .closedNoItem, !record.effectMayExist, record.createState == .staleContext {
-                if let deadline, now() >= deadline {
+                if late == true {
                     return cancelFailure(request, code: "expired", record: record)
                 }
                 record.createState = .cancelled
                 record.lastError = nil
                 record.generation += 1
                 record.updatedAt = now()
-                guard persist(record, admission: deadline != nil) else {
+                guard persist(record, admission: late != nil) else {
                     return cancelFailure(request, code: "local_state_write_failed")
                 }
                 onAdmitted()
@@ -1836,7 +1840,7 @@ final class SystemScheduleCoordinator {
             return cancelFailure(request, code: "item_not_managed")
         }
         if record.lifecycle == .reserved {
-            if let deadline, now() >= deadline {
+            if late == true {
                 return cancelFailure(request, code: "expired", record: record)
             }
             record.lifecycle = .closedNoItem
@@ -1845,7 +1849,7 @@ final class SystemScheduleCoordinator {
             record.lastError = nil
             record.generation += 1
             record.updatedAt = now()
-            guard persist(record, admission: deadline != nil) else {
+            guard persist(record, admission: late != nil) else {
                 return cancelFailure(request, code: "local_state_write_failed")
             }
             onAdmitted()
@@ -1853,7 +1857,7 @@ final class SystemScheduleCoordinator {
         }
         // The removal is admitted here, at its ledger write, and only in
         // time; one admitted earlier is completed whatever the time.
-        if let deadline, now() >= deadline,
+        if late == true,
            ![.managedCleanupPending, .detachedCleanupPending].contains(record.lifecycle) {
             return cancelFailure(request, code: "expired", record: record)
         }
@@ -1864,7 +1868,7 @@ final class SystemScheduleCoordinator {
         record.effectMayExist = true
         record.generation += 1
         record.updatedAt = now()
-        guard persist(record, admission: deadline != nil) else {
+        guard persist(record, admission: late != nil) else {
             return cancelFailure(request, code: "local_state_write_failed")
         }
         onAdmitted()
