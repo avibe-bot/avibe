@@ -198,6 +198,165 @@ final class DirectIrohTransportTests: XCTestCase {
         XCTAssertEqual(harness.reports, Array(repeating: .answeredWithoutLink, count: 3))
     }
 
+    // MARK: A link that connects and carries nothing
+
+    /// The third dial in a row that connects and whose probe gets no `200`
+    /// is followed by a wait of a minute, and the next one by five, whatever
+    /// asks meanwhile: a new selection of the instance, a return to the
+    /// foreground, an update of the same network, the ladder. Nothing is
+    /// asked of the instance while it lasts.
+    func testLinksThatConnectAndCarryNothingAreDialledAgainOnlyAfterAWait() async throws {
+        let harness = Harness()
+        func dialThatCarriesNothing() {
+            harness.engine.prepare().connection.resolve(
+                harness.makeConnection(answers: [DirectIrohFakeConnection.refused])
+            )
+            harness.rendezvous.answer(DirectIrohFixtures.ready(client: harness.engine.key.endpointID))
+        }
+
+        dialThatCarriesNothing()
+        harness.select()
+        try await eventually("the first is closed") {
+            harness.log.count(of: "connection.close") == 1 && harness.scheduler.pending == [0.25]
+        }
+        dialThatCarriesNothing()
+        XCTAssertTrue(harness.scheduler.fire(0.25))
+        try await eventually("the second is closed") {
+            harness.log.count(of: "connection.close") == 2 && harness.scheduler.pending == [1]
+        }
+        // The third: not the ladder's five seconds, a minute.
+        dialThatCarriesNothing()
+        XCTAssertTrue(harness.scheduler.fire(1))
+        try await eventually("the third is closed, and the next waits a minute") {
+            harness.log.count(of: "connection.close") == 3 && harness.scheduler.pending == [60]
+        }
+        let asked = harness.rendezvous.requests.count
+        XCTAssertEqual(asked, 3)
+
+        // What restarts the ladder does not end the wait.
+        harness.clock.now += 10
+        harness.select(DirectIrohFixtures.selection(2))
+        XCTAssertEqual(harness.scheduler.pending, [50])
+        harness.clock.now += 10
+        harness.notifications.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
+        harness.notifications.post(name: UIApplication.willEnterForegroundNotification, object: nil)
+        XCTAssertEqual(harness.scheduler.pending, [40])
+        harness.clock.now += 10
+        harness.network.change()
+        XCTAssertTrue(harness.scheduler.fire(0.5))
+        XCTAssertEqual(harness.scheduler.pending, [30])
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(harness.rendezvous.requests.count, asked)
+        XCTAssertEqual(harness.log.count(of: "bind"), 3)
+
+        // The wait is over: one dial. It carries nothing either, and the
+        // next waits five minutes, though the ladder began again.
+        dialThatCarriesNothing()
+        harness.clock.now += 30
+        XCTAssertTrue(harness.scheduler.fire(30))
+        try await eventually("the fourth is closed, and the next waits five minutes") {
+            harness.log.count(of: "connection.close") == 4 && harness.scheduler.pending == [300]
+        }
+        XCTAssertEqual(harness.rendezvous.requests.count, asked + 1)
+    }
+
+    /// An answer that was asked for while the third such dial was still
+    /// under way arrives after the wait began: it is not dialled either.
+    func testAnAnswerAskedForBeforeTheWaitBeganIsNotDialled() async throws {
+        let harness = Harness()
+        for wait in [0.25, 1] {
+            harness.engine.prepare().connection.resolve(
+                harness.makeConnection(answers: [DirectIrohFakeConnection.refused])
+            )
+            harness.rendezvous.answer(DirectIrohFixtures.ready(client: harness.engine.key.endpointID))
+            if wait == 0.25 {
+                harness.select()
+            } else {
+                XCTAssertTrue(harness.scheduler.fire(0.25))
+            }
+            try await eventually("the link is closed") { harness.scheduler.pending == [wait] }
+        }
+        // The third dial does not end yet, and its answer's refresh comes
+        // due meanwhile: the rendezvous is asked, and does not answer yet.
+        let third = harness.engine.prepare()
+        harness.rendezvous.answer(DirectIrohFixtures.ready(client: harness.engine.key.endpointID))
+        XCTAssertTrue(harness.scheduler.fire(1))
+        try await eventually("the instance is dialled") { third.dials.count == 1 }
+        XCTAssertTrue(harness.scheduler.fire(240))
+        try await eventually("the rendezvous is asked meanwhile") {
+            harness.rendezvous.requests.count == 4 && harness.rendezvous.held.count == 1
+        }
+        // The dial connects and carries nothing: the wait begins.
+        third.connection.resolve(harness.makeConnection(answers: [DirectIrohFakeConnection.refused]))
+        try await eventually("the third is closed, and the next waits a minute") {
+            harness.log.count(of: "connection.close") == 3 && harness.scheduler.pending == [60]
+        }
+        // Now the answer asked for before arrives.
+        harness.rendezvous.held[0].resolve(DirectIrohFixtures.ready(client: harness.engine.key.endpointID))
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertEqual(harness.log.count(of: "bind"), 3)
+        XCTAssertEqual(harness.scheduler.pending, [60])
+        XCTAssertEqual(harness.rendezvous.requests.count, 4)
+    }
+
+    /// Another network ends the wait at once: another interface, or other
+    /// addresses. So does a dial that passes; and a dial that never
+    /// connected is not one of the three.
+    func testAnotherNetworkOrALinkThatAnswersEndsTheWait() async throws {
+        let harness = Harness()
+        @discardableResult
+        func dial(answering answer: Data) -> DirectIrohFakeConnection {
+            let connection = harness.makeConnection(answers: [answer])
+            harness.engine.prepare().connection.resolve(connection)
+            harness.rendezvous.answer(DirectIrohFixtures.ready(generation: "boot:1", client: harness.engine.key.endpointID))
+            return connection
+        }
+        dial(answering: DirectIrohFakeConnection.refused)
+        harness.select()
+        try await eventually("the first is closed") { harness.scheduler.pending == [0.25] }
+        // One that does not connect at all: the ladder goes on, the count
+        // of links that carried nothing does not.
+        harness.engine.prepare().connection.fail()
+        harness.rendezvous.answer(DirectIrohFixtures.ready(generation: "boot:1", client: harness.engine.key.endpointID))
+        XCTAssertTrue(harness.scheduler.fire(0.25))
+        try await eventually("no connection") { harness.scheduler.pending == [1] }
+        dial(answering: DirectIrohFakeConnection.refused)
+        XCTAssertTrue(harness.scheduler.fire(1))
+        try await eventually("the second is closed") { harness.scheduler.pending == [5] }
+        dial(answering: DirectIrohFakeConnection.refused)
+        XCTAssertTrue(harness.scheduler.fire(5))
+        try await eventually("the third is closed, and the next waits a minute") {
+            harness.scheduler.pending == [60]
+        }
+        let asked = harness.rendezvous.requests.count
+
+        // The same network reporting something else about itself: still held.
+        harness.network.change()
+        XCTAssertTrue(harness.scheduler.fire(0.5))
+        XCTAssertEqual(harness.scheduler.pending, [60])
+        // Another network: asked at once, and this link answers.
+        let connection = dial(answering: DirectIrohFakeConnection.established)
+        harness.network.networkIdentity = Data([2])
+        harness.network.change()
+        XCTAssertTrue(harness.scheduler.fire(0.5))
+        try await eventually("the path comes up on the other network") {
+            harness.reports.last == .usable(generation: "boot:1")
+        }
+        XCTAssertEqual(harness.rendezvous.requests.count, asked + 1)
+
+        // It answered: the count starts again. Lost, then two links that
+        // carry nothing are followed by the ladder only.
+        dial(answering: DirectIrohFakeConnection.refused)
+        connection.drop()
+        try await eventually("the rendezvous is asked again") { harness.scheduler.pending.contains(0.25) }
+        XCTAssertTrue(harness.scheduler.fire(0.25))
+        try await eventually("the first after the loss is closed") { harness.scheduler.pending.contains(1) }
+        dial(answering: DirectIrohFakeConnection.refused)
+        XCTAssertTrue(harness.scheduler.fire(1))
+        try await eventually("the ladder, not a wait") { harness.scheduler.pending.contains(5) }
+        XCTAssertFalse(harness.scheduler.pending.contains(60))
+    }
+
     func testADialThatDoesNotAnswerEndsAtItsBoundAndALateConnectionIsClosed() async throws {
         var timing = Harness.patientTiming
         timing.dialSeconds = 0.05
@@ -434,6 +593,33 @@ final class DirectIrohTransportTests: XCTestCase {
     /// An IPv6 link-local address (fe80::/10).
     private func linkLocal(_ last: UInt8) -> [UInt8] {
         ipv6([0xFE, 0x80], last)
+    }
+
+    /// Which network this is, for a wait before the next dial: the
+    /// interfaces that are up and their routable addresses, and nothing
+    /// else. Addresses here are from the documentation ranges.
+    func testTheNetworksIdentityIsItsInterfacesAndTheirRoutableAddresses() {
+        let wifi = address("en0", [192, 0, 2, 10])
+        let cell = address("pdp_ip0", ipv6([0x20, 0x01, 0x0D, 0xB8], 7))
+        let base = DirectIrohNetworkIdentity.digest(of: [wifi, cell])
+        // The order they are read in, the same one twice, loopback and
+        // link-local addresses change nothing.
+        XCTAssertEqual(DirectIrohNetworkIdentity.digest(of: [cell, wifi, wifi]), base)
+        XCTAssertEqual(
+            DirectIrohNetworkIdentity.digest(of: [
+                wifi, cell, address("lo0", [127, 0, 0, 1]), address("lo0", ipv6([], 1)),
+                address("en0", linkLocal(9)), address("utun3", linkLocal(4)), address("en0", [169, 254, 3, 4]),
+            ]),
+            base
+        )
+        // Another address on the same interface, an interface gone, one
+        // more (a VPN with a routable address), or the same address on
+        // another interface: another network.
+        XCTAssertNotEqual(DirectIrohNetworkIdentity.digest(of: [address("en0", [192, 0, 2, 11]), cell]), base)
+        XCTAssertNotEqual(DirectIrohNetworkIdentity.digest(of: [cell]), base)
+        XCTAssertNotEqual(DirectIrohNetworkIdentity.digest(of: [wifi, cell, address("utun4", [198, 18, 0, 1])]), base)
+        XCTAssertNotEqual(DirectIrohNetworkIdentity.digest(of: [address("en1", [192, 0, 2, 10]), cell]), base)
+        XCTAssertNotEqual(DirectIrohNetworkIdentity.digest(of: []), base)
     }
 
     /// Every change that can matter to the path is seen, and what cannot is

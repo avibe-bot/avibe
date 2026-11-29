@@ -645,6 +645,12 @@ final class DirectIrohFakeNetwork: DirectIrohNetworkMonitoring {
     private var onChange: (@MainActor () -> Void)?
     /// What the stand-in says the monitor ignored so far.
     var ignoredUpdates = 0
+    /// Which network the stand-in says this is.
+    var networkIdentity: Data? = Data([1])
+
+    func identity() -> Data? {
+        networkIdentity
+    }
 
     var isWatching: Bool {
         onChange != nil
