@@ -5560,6 +5560,12 @@ def _config_payload_for_context(config: Any, authorization_context: Any) -> dict
         if authorization_context is None or not authorization_context.is_instance_owner:
             for key in ("direct", "public_relay_trial"):
                 result["remote_access"]["vibe_cloud"].pop(key, None)
+            # Members can manage ordinary config, but this Owner-only policy
+            # names private Sessions. Redact only the HTTP projection: saves
+            # must still use the complete persistence serializer.
+            web_search = result["model_hub"].get("hosted_tools", {}).get("web_search", {})
+            web_search.pop("source_filter_policy", None)
+            web_search.pop("source_filter", None)
         return result
     return api.non_owner_config_payload(config)
 

@@ -127,7 +127,8 @@ def test_candidates_search_background_bot_nonvibey_and_pagination(catalog):
                 source_filter_session_entries(conn, ["sesSelected"], authorization_context=AuthorizationContext(instance_role=role))
 
 
-def test_agent_lifecycle_and_key_bounded_runtime_eligibility(catalog):
+@pytest.mark.asyncio
+async def test_agent_lifecycle_and_key_bounded_runtime_eligibility(catalog, tmp_path):
     engine, insert = catalog
     with engine.begin() as conn:
         conn.execute(agents.insert().values(
@@ -135,13 +136,27 @@ def test_agent_lifecycle_and_key_bounded_runtime_eligibility(catalog):
             source="user", metadata_json="{}", created_at=NOW, updated_at=NOW,
         ))
     insert("sesAgent", agent_id="agent_scope", agent_name="Scoped Agent")
-    insert("sesAgentLegacy", agent_name="Scoped Agent")
+    legacy_ids = []
+    for index, spelling in enumerate(("Scoped Agent", "scoped-agent", "SCOPED-AGENT", "Scoped.Agent")):
+        session_id = f"sesAgentLegacy{index}"
+        insert(session_id, agent_name=spelling)
+        legacy_ids.append(session_id)
     insert("sesUnpinned", backend="")
     with engine.begin() as conn:
         conn.execute(state_meta.insert().values(key="default_agent_name", value_json='"Scoped Agent"', updated_at=NOW))
         entries = source_filter_session_entries(conn, ["sesUnpinned"], authorization_context=OWNER)
         assert entries[0]["backend"] == "vibey" and entries[0]["selectable"]
         assert "sesUnpinned" in {item["id"] for item in list_source_filter_sessions(conn, authorization_context=OWNER)["sessions"]}
+    # Discovery, saved status and PUT admission must agree with the runtime's
+    # supported legacy-name normalization, including punctuation, not just case.
+    with engine.connect() as conn:
+        entries = source_filter_session_entries(conn, legacy_ids, authorization_context=OWNER)
+        assert all(item["selectable"] for item in entries)
+        found = list_source_filter_sessions(conn, q="sesAgentLegacy", authorization_context=OWNER)["sessions"]
+        assert {item["id"] for item in found if item["selectable"]} == set(legacy_ids)
+    service, _, _ = _service(tmp_path)
+    saved = await service.set_source_filter({"session_ids": legacy_ids})
+    assert saved["eligible_count"] == len(legacy_ids)
     reads = []
 
     def capture(conn, cursor, statement, parameters, context, executemany):
@@ -152,7 +167,8 @@ def test_agent_lifecycle_and_key_bounded_runtime_eligibility(catalog):
     try:
         with engine.connect() as conn:
             assert source_filter_session_eligible(conn, "sesAgent")
-            assert source_filter_session_eligible(conn, "sesAgentLegacy")
+            for session_id in legacy_ids:
+                assert source_filter_session_eligible(conn, session_id)
     finally:
         event.remove(engine, "before_cursor_execute", capture)
     with engine.connect() as conn:
@@ -190,6 +206,65 @@ def test_agent_lifecycle_and_key_bounded_runtime_eligibility(catalog):
         assert source_filter_session_eligible(conn, "sesAgent")  # Removing a Bot does not disable its ordinary Agent Sessions.
         assert list_source_filter_sessions(conn, q="ses_scope", authorization_context=OWNER)["sessions"] == []
         assert source_filter_session_entries(conn, ["ses_scope"], authorization_context=OWNER)[0]["inactive_reason"] == "unavailable"
+
+
+@pytest.mark.parametrize("visibility", ["foreground", "background"])
+def test_runtime_owned_identity_stays_hidden_before_visibility_repair(catalog, visibility):
+    """The reserved notice row can look ordinary until lazy repair; visibility is not its identity."""
+    from storage.agent_session_rows import WORKSPACE_NOTICE_SESSION_ID
+
+    engine, insert = catalog
+    insert(WORKSPACE_NOTICE_SESSION_ID, title="Private runtime notices", visibility=visibility)
+    with engine.connect() as conn:
+        assert list_source_filter_sessions(
+            conn, q=WORKSPACE_NOTICE_SESSION_ID, include_background=True, authorization_context=OWNER,
+        )["sessions"] == []
+        entry = source_filter_session_entries(conn, [WORKSPACE_NOTICE_SESSION_ID], authorization_context=OWNER)[0]
+        assert entry["status"] == "unavailable" and entry["title"] is None and entry["backend"] is None
+        assert not source_filter_session_eligible(conn, WORKSPACE_NOTICE_SESSION_ID)
+
+
+@pytest.mark.parametrize("metadata", ["not-json", "[]", "null"])
+def test_damaged_agent_metadata_disables_only_its_filtering(catalog, tmp_path, metadata):
+    """A readable legacy Agent must not make the new SQL overlay abort ordinary Turn preflight."""
+    engine, insert = catalog
+    with engine.begin() as conn:
+        conn.execute(agents.insert().values(
+            id="agent_damaged", name="Damaged Agent", normalized_name="damaged-agent", backend="vibey", enabled=1,
+            source="user", metadata_json=metadata, created_at=NOW, updated_at=NOW,
+        ))
+    insert("sesDamaged", agent_id="agent_damaged")
+    service, store, _ = _service(tmp_path)
+    config = store.load()
+    config.hosted_tools["web_search"] = ModelHubHostedToolConfig(
+        source_filter_policy=ModelHubSourceFilterPolicy(True, "all", ("sesDamaged",)),
+    )
+    assert not service.freeze_turn_hosted_tools(config, session_id="sesDamaged").source_filter
+    assert service.freeze_turn_hosted_tools(config, session_id="sesSelected").source_filter
+    with engine.connect() as conn:
+        saved = source_filter_session_entries(conn, ["sesDamaged"], authorization_context=OWNER)[0]
+        assert saved["inactive_reason"] == "unavailable" and not saved["selectable"]
+        candidates = list_source_filter_sessions(conn, authorization_context=OWNER)["sessions"]
+        assert "sesDamaged" not in {item["id"] for item in candidates}
+        assert "sesSelected" in {item["id"] for item in candidates}
+        searched = list_source_filter_sessions(conn, q="sesDamaged", authorization_context=OWNER)["sessions"]
+        assert len(searched) == 1 and not searched[0]["selectable"]
+
+
+def test_unicode_title_search_filters_before_paging_and_escapes_wildcards(catalog):
+    """SQLite's ASCII-only ILIKE misses real title matches and can yield incorrect pages."""
+    engine, insert = catalog
+    insert("sesUnicodeA", title="Équipe Straße %_\\notes")
+    insert("sesUnicodeB", title="éQUIPE STRASSE %_\\notes")
+    insert("sesUnicodeBackground", title="Équipe Straße %_\\notes", visibility="background")
+    insert("sesUnicodeDecoy", title="Équipe Straße XXnotes")
+    with engine.connect() as conn:
+        first = list_source_filter_sessions(conn, q="équipe strasse %_\\", limit=1, authorization_context=OWNER)
+        second = list_source_filter_sessions(conn, q="ÉQUIPE STRASSE %_\\", limit=1, page=2, authorization_context=OWNER)
+        assert [row["id"] for row in first["sessions"] + second["sessions"]] == ["sesUnicodeB", "sesUnicodeA"]
+        assert first["next_page"] == 2 and second["next_page"] is None
+        included = list_source_filter_sessions(conn, q="ÉQUIPE STRASSE %_\\", include_background=True, authorization_context=OWNER)
+        assert {row["id"] for row in included["sessions"]} == {"sesUnicodeA", "sesUnicodeB", "sesUnicodeBackground"}
 
 
 @pytest.mark.asyncio

@@ -11,9 +11,27 @@ from typing import Any, Iterable
 from sqlalchemy import and_, case, func, literal, or_, select
 from sqlalchemy.engine import Connection
 
+from storage.agent_session_rows import WORKSPACE_NOTICE_SESSION_ID
 from storage.db import escape_sql_like
 from storage.models import agent_sessions as sessions, agents, scope_settings, scopes
 from vibe.authorization import AuthorizationContext, require_instance_role
+
+
+def _normalized_agent_name(value: Any) -> str | None:
+    from core.vibe_agents import normalize_agent_name
+
+    try:
+        return normalize_agent_name(value)
+    except ValueError:
+        return None
+
+
+def _agent_metadata():
+    valid = func.json_valid(agents.c.metadata_json) == 1
+    # CASE must guard the input, not just the WHERE clause: SQLite may evaluate
+    # JSON extraction before other predicates. Non-object metadata is uncertain.
+    safe = case((valid, agents.c.metadata_json), else_="{}")
+    return safe, and_(valid, func.json_type(safe) == "object")
 
 
 def _projection(*, default_agent_id: str | None = None, runtime_name: str | None = None, runtime: bool = False):
@@ -27,10 +45,7 @@ def _projection(*, default_agent_id: str | None = None, runtime_name: str | None
         agents.c.id == sessions.c.agent_id,
         and_(
             or_(sessions.c.agent_id.is_(None), sessions.c.agent_id == ""),
-            or_(
-                agents.c.name == sessions.c.agent_name,
-                agents.c.normalized_name == func.lower(sessions.c.agent_name),
-            ),
+            agents.c.normalized_name == func.source_filter_agent_name(sessions.c.agent_name),
         ),
         # Before its first dispatch an unpinned Session follows the instance
         # default. Settings reads resolve it with the existing routing owner;
@@ -43,10 +58,11 @@ def _projection(*, default_agent_id: str | None = None, runtime_name: str | None
     if runtime:
         agent_join = agents.c.normalized_name == runtime_name if runtime_name else agents.c.id == sessions.c.agent_id
     backend = func.coalesce(agents.c.backend, sessions.c.agent_backend)
-    bot = func.json_extract(agents.c.metadata_json, "$.bot.handle")
+    metadata, valid_metadata = _agent_metadata()
+    bot = func.json_extract(metadata, "$.bot.handle")
     bot_session = or_(sessions.c.id == "ses_main", sessions.c.id == literal("ses_").concat(bot))
     available = and_(
-        sessions.c.visibility.in_(("foreground", "background")),
+        or_(agents.c.id.is_(None), valid_metadata),
         or_(scope_settings.c.enabled.is_(None), scope_settings.c.enabled == 1),
         or_(
             ~linked,
@@ -56,14 +72,14 @@ def _projection(*, default_agent_id: str | None = None, runtime_name: str | None
                 # an enabled Agent retains the usability of its durable Sessions.
                 and_(
                     agents.c.archived_at.is_not(None),
-                    func.coalesce(func.json_extract(agents.c.metadata_json, "$._avibe_archive.was_enabled"), 1) != 0,
+                    func.coalesce(func.json_extract(metadata, "$._avibe_archive.was_enabled"), 1) != 0,
                 ),
             )),
         ),
         or_(
             ~func.coalesce(bot_session, False),
             and_(
-                func.json_extract(agents.c.metadata_json, "$.bot.removed_at").is_(None),
+                func.json_extract(metadata, "$.bot.removed_at").is_(None),
                 agents.c.archived_at.is_(None),
             ),
         ),
@@ -83,6 +99,9 @@ def _projection(*, default_agent_id: str | None = None, runtime_name: str | None
         sessions.outerjoin(agents, agent_join)
         .outerjoin(scopes, scopes.c.id == sessions.c.scope_id)
         .outerjoin(scope_settings, scope_settings.c.scope_id == sessions.c.scope_id)
+    ).where(
+        sessions.c.id != WORKSPACE_NOTICE_SESSION_ID,
+        sessions.c.visibility.in_(("foreground", "background")),
     )
     return query, reason
 
@@ -90,6 +109,12 @@ def _projection(*, default_agent_id: str | None = None, runtime_name: str | None
 def _settings_projection(conn: Connection):
     from core.vibe_agents import resolve_effective_default_agent
 
+    # Settings queries may scan candidates off-loop; keep routing normalization
+    # and Unicode title folding inside SQL so eligibility/search precede paging.
+    # Registration is connection-local, with no schema or persisted data change.
+    raw = conn.connection.driver_connection
+    raw.create_function("source_filter_agent_name", 1, _normalized_agent_name, deterministic=True)
+    raw.create_function("source_filter_casefold", 1, lambda value: str(value or "").casefold(), deterministic=True)
     default = resolve_effective_default_agent(conn)
     return _projection(default_agent_id=default.id if default else None)
 
@@ -131,7 +156,6 @@ def source_filter_session_entries(
     for offset in range(0, len(ids), 200):
         rows = conn.execute(query.where(
             sessions.c.id.in_(ids[offset:offset + 200]),
-            sessions.c.visibility.in_(("foreground", "background")),
         )).mappings()
         found.update((row["id"], _entry(row)) for row in rows)
     return [found.get(session_id) or _unavailable(session_id) for session_id in ids]
@@ -139,20 +163,13 @@ def source_filter_session_entries(
 
 def source_filter_session_eligible(conn: Connection, session_id: str) -> bool:
     """Controller-owned predicate, including member Turns; returns no Session metadata."""
-    from core.vibe_agents import normalize_agent_name
-
     # Legacy name-only references can contain spaces/punctuation. Normalize with
     # the routing owner, then use its unique index; never scan the Agent catalog
     # on each Turn to emulate normalization in a join.
     row = conn.execute(select(sessions.c.agent_id, sessions.c.agent_name).where(sessions.c.id == session_id)).first()
     if row is None:
         return False
-    name = None
-    if not row.agent_id and row.agent_name:
-        try:
-            name = normalize_agent_name(row.agent_name)
-        except ValueError:
-            pass
+    name = _normalized_agent_name(row.agent_name) if not row.agent_id and row.agent_name else None
     query, reason = _projection(runtime=True, runtime_name=name)
     return conn.execute(query.with_only_columns(sessions.c.id).where(
         sessions.c.id == session_id, sessions.c.agent_id.is_(row.agent_id),
@@ -178,8 +195,9 @@ def list_source_filter_sessions(
         ))
     # Removed Bots retain their Session for reconnect, but cannot be rediscovered
     # by browsing/search. A previously selected id remains removable in settings.
-    bot = func.json_extract(agents.c.metadata_json, "$.bot.handle")
-    bot_removed = func.json_extract(agents.c.metadata_json, "$.bot.removed_at")
+    metadata, _ = _agent_metadata()
+    bot = func.json_extract(metadata, "$.bot.handle")
+    bot_removed = func.json_extract(metadata, "$.bot.removed_at")
     query = query.where(
         sessions.c.status == "active", visibility,
         or_(
@@ -190,7 +208,7 @@ def list_source_filter_sessions(
     if q:
         like = escape_sql_like(q)
         query = query.where(or_(
-            sessions.c.title.ilike(f"%{like}%", escape="\\"),
+            func.source_filter_casefold(sessions.c.title).like(f"%{escape_sql_like(q.casefold())}%", escape="\\"),
             sessions.c.id.ilike(f"{like}%", escape="\\"),
         ))
     else:

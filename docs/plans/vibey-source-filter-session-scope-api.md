@@ -41,15 +41,17 @@ The UI serializes its writes; simultaneous independent list commits are last-wri
 
 | Query | Default | Contract |
 | --- | --- | --- |
-| `q` | empty | Up to 200 characters; case-insensitive title substring or id prefix, literal LIKE metacharacters |
+| `q` | empty | Up to 200 characters; Unicode case-folded title substring or ASCII id prefix, literal LIKE metacharacters |
 | `include_background` | `false` | `true`/`false` or `1`/`0`; an id match also finds background Sessions without this flag |
 | `page` | `1` | Integer 1–1,000,000 |
 | `limit` | `50` | Integer 1–100 |
 
 It returns the existing success envelope with `sessions` and `next_page` (number or null), in recent activity,
 creation and id descending order. Without a query, only selectable active Vibey Sessions appear. A query can
-also return active other-backend or unavailable entries as disabled results. System Sessions and removed Bots
-are never browse/search candidates; selected unavailable ids remain removable through the status response.
+also return active other-backend or unavailable entries as disabled results. System Sessions (including the
+reserved workspace-notice id before visibility repair) and removed Bots are never browse/search candidates;
+saved system ids resolve only to an unavailable placeholder with no metadata. Other selected unavailable ids
+remain removable through the status response.
 A background title alone does not bypass the background filter. Active Bots' permanent Sessions are included.
 Selection belongs to the saved list, not to the current query/page.
 
@@ -62,7 +64,9 @@ Each entry has `id`, nullable `title`, `backend`, `agent_name`, `scope_id`, `sco
 - `inactive_reason`: null, `archived`, `unsupported_backend` or `unavailable`.
 
 Discovery/status are Owner-only, including for organization members. They expose no messages, workdirs or
-credentials. The existing native UI dispatch and CSRF boundary are unchanged; the controller is reached through
+credentials. The generic config HTTP projection also removes both policy and legacy shadow below Owner,
+without changing the persistence serializer or unrelated-save preservation. The existing native UI dispatch
+and CSRF boundary are unchanged; the controller is reached through
 the existing Model Hub RPC client. Runtime eligibility is an internal boolean predicate, not an Owner-only read:
 member-owned Turns must still obey the instance owner's chosen policy.
 
@@ -72,8 +76,10 @@ The Vibey router supplies the actual id from its owned `vibey:<session_id>` proc
 An enabled policy must include that id, and its persisted Session must be active, usable and Vibey, not system,
 archived, associated with an unusable Agent or removed Bot, or in a disabled scope. A retained archived Agent
 follows the existing runtime reference-usability rule; archiving an Agent is not archiving its Sessions. Settings
-reads resolve an unpinned Session's current default through the shared routing owner; dispatch pins that binding
-before runtime resolution. Missing context is inactive.
+reads resolve an unpinned Session's current default through the shared routing owner; legacy name-only
+references use the routing owner's normalization in both settings and runtime. Dispatch pins the binding before
+runtime resolution. Invalid/non-object Agent metadata makes that entry ineligible without aborting a Turn or
+other discovery results. Missing context is inactive.
 The lookup is off the controller loop, keyed by the one Session id; the predicate returns no Session metadata.
 
 The result is frozen once in `TurnHostedTools.source_filter`. The same value suppresses main-model native search,
@@ -86,6 +92,8 @@ and does not activate filtering. Existing durable recovery and committed-result 
 
 `tests/test_source_filter_session_scope.py` owns upgrade/downgrade/damage handling, scoped writes and eligibility,
 query/pagination/identity rules, the indexed runtime lookup plan, real router/correlation next-Turn freezing and
-the HTTP → remote client → controller RPC path with Owner/member/editor/viewer and CSRF checks. Existing shared
+the HTTP → remote client → in-process controller RPC path with Owner/member/editor/viewer and CSRF checks
+(the transport is stubbed). `tests/test_member_management_parity.py` covers generic config read/write response
+redaction and persistence across roles. Existing shared
 hook and Vibey local-tool tests continue to own execution, progress suppression, failure and recovery behavior.
 No scripts, prompts, credentials or installed configuration are modified by implementation tests.
