@@ -945,8 +945,16 @@ final class DirectPathAppTests: XCTestCase {
     @MainActor
     func testWithTheChannelOffNothingIsClaimed() async throws {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
-        let (app, _, _, _) = try await claimedScheduleApp(now: now, platform: RuntimeSystemSchedulePlatform())
-        XCTAssertFalse(app.deviceRequests.handlesAnyOperation)
+        let (app, _, channel, _) = try await claimedScheduleApp(now: now, platform: RuntimeSystemSchedulePlatform())
+        // Its manifest offers no schedule, and no claim goes out.
+        await app.deviceRequests.manifestChanged()
+        app.deviceRequests.refresh()
+        try await Task.sleep(for: .milliseconds(100))
+        let manifest = try XCTUnwrap(channel.requests.last { $0.path == .manifest })
+        let capabilities = manifest.body?["capabilities"] as? [String: Any] ?? [:]
+        XCTAssertNil(capabilities["alarm"])
+        XCTAssertNil(capabilities["reminder"])
+        XCTAssertFalse(channel.requests.contains { $0.path == .claim })
     }
 
     // MARK: The old bridge once the App announces the channel (#4510 D1)
