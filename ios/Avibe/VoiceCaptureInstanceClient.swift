@@ -70,11 +70,12 @@ struct VoiceCaptureTarget: Equatable {
 /// account's: there its connection would be in the page's pool, and a
 /// request made with the App's port closed would leave one that takes the
 /// page at the return (`InstanceSessionCopy`). The store is given the
-/// instance's session cookie from the account's store before the first
-/// load, and once more if the instance answers 401; it has no route of the
-/// App, so these requests never pass the App's local listener and go by
-/// WebKit's ordinary path, in front and in the background, whatever the
-/// connection choice is. The store ends with the view.
+/// instance's session cookie from the account's store once its document
+/// has loaded and before any request, and once more if the instance says
+/// there is no session; it has no route of the App, so these requests
+/// never pass the App's local listener and go by WebKit's ordinary path,
+/// in front and in the background, whatever the connection choice is. The
+/// store ends with the view.
 @MainActor
 final class VoiceCaptureInstanceClient: NSObject, WKNavigationDelegate {
     enum Failure: Error, Equatable {
@@ -546,20 +547,8 @@ final class VoiceCaptureInstanceClient: NSObject, WKNavigationDelegate {
     }
 
     private func load() async throws {
-        // A store of this client's own, in memory, with no route of the
-        // App: given the account's session before anything is loaded in it.
+        // A store of this client's own, in memory, with no route of the App.
         let store = WKWebsiteDataStore.nonPersistent()
-        let copied = await copySession(into: store)
-        guard !closed else {
-            gaveUp(loadingFor, "closed")
-            throw Failure.closed
-        }
-        // Nothing is known of the session, so nothing is asked without it:
-        // a 401 here would read as signed out.
-        if copied == .noAnswer {
-            gaveUp(loadingFor, "session no_answer")
-            throw Failure.offline
-        }
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = store
         let webView = WKWebView(frame: .zero, configuration: configuration)
@@ -574,6 +563,24 @@ final class VoiceCaptureInstanceClient: NSObject, WKNavigationDelegate {
                 cachePolicy: .reloadIgnoringLocalCacheData,
                 timeoutInterval: 10
             ))
+        }
+        // The document first (it needs no session), the session after it,
+        // and only then a request. The order matters: in a process that has
+        // made no WebView yet (launched in the background for a take),
+        // WebKit answers a read of the account's cookies at once with none,
+        // and with what the store holds only once something has been loaded
+        // (measured 2026-11-30, docs/plans/remote-direct-ios.md section 8).
+        // Copied before the load, a signed-in account read as signed out.
+        let copied = await copySession(into: store)
+        guard !closed else {
+            gaveUp(loadingFor, "closed")
+            throw Failure.closed
+        }
+        // Nothing is known of the session, so nothing is asked without it:
+        // a 401 here would read as signed out.
+        if copied == .noAnswer {
+            gaveUp(loadingFor, "session no_answer")
+            throw Failure.offline
         }
     }
 

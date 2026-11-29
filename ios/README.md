@@ -561,16 +561,20 @@ the main Bot acts on the user's computer.
   (`WKWebsiteDataStore.nonPersistent()`), not on the account's (2026-11-30).
   On the account's store it shared WebKit's connection pool with the page:
   a request made with the App's port closed left a connection there that
-  took the page at the return (the direct path's section below). Before
-  each load of its document the store is given the instance's session
-  cookie from the account's named store (`InstanceSessionCopy`): that one
+  took the page at the return (the direct path's section below). Once its
+  document has loaded (`/api/csrf-token` needs no session) and before any
+  request, the store is given the instance's session cookie from the
+  account's named store (`InstanceSessionCopy`): that one
   cookie (`__Host-vibe_remote_session`, for exactly that host, `Secure`,
   `HttpOnly`, path `/`), through WebKit's cookie store. It is the only
   native code handed that cookie; the cookie is not logged, kept in a
   property or written to disk, and nothing is copied back (the instance
-  renews by sliding, and sign-out revokes the session by its id). If the
-  instance answers 401 the session is copied once more, once per client,
-  and the request made again. A cookie store that does not answer within
+  renews by sliding, and sign-out revokes the session by its id). The order
+  is deliberate: a process that has made no WebView yet (launched in the
+  background for a take) is answered "no cookies" at once by WebKit,
+  whatever the store holds, until something has been loaded. If the
+  instance answers 401 `remote_access_login_required` the session is copied
+  once more, once per client, and the request made again. A cookie store that does not answer within
   3 s fails the request as unreachable (`session no_answer`), never as
   signed out. The store ends with the view; an account change waits for
   the view as before.

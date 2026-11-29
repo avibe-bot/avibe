@@ -29,6 +29,10 @@ import WebKit
 ///   `cookieName`, for exactly this host and no other domain, `Secure`,
 ///   `HttpOnly`, path `/`. Anything else under that name is left where it
 ///   is;
+/// - it is read only after something has been loaded in this process: a
+///   process that has made no WebView yet is answered "no cookies" at once,
+///   whatever the store holds, so the client copies after its document has
+///   loaded (`VoiceCaptureInstanceClient.load`);
 /// - nothing is copied back. The instance renews a session by sliding: the
 ///   cookie a client was given stays valid until its own expiry, and the
 ///   page's next request gets the page's own renewal. Sign-out revokes the

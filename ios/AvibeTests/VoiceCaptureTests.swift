@@ -1052,11 +1052,10 @@ final class VoiceCaptureTests: XCTestCase {
     /// did, a request under way when the App leaves would keep fail-over on
     /// those routes for that stay.
     func testARequestToAnInstanceTellsTheDirectPathNothing() async throws {
-        let store = UUID()
         let target = VoiceCaptureTarget(
             accountID: "a", instanceID: "i",
             origin: try XCTUnwrap(WebOrigin.parseConfigured("https://instance-one.invalid")),
-            storeIdentifier: store
+            storeIdentifier: UUID()
         )
         var told = 0
         let previous = DirectAppRequests.begin
@@ -1065,23 +1064,19 @@ final class VoiceCaptureTests: XCTestCase {
             return nil
         }
         defer { DirectAppRequests.begin = previous }
-        var client: VoiceCaptureInstanceClient? = VoiceCaptureInstanceClient(target: target)
+        let client = VoiceCaptureInstanceClient(target: target)
+        defer { client.close() }
+        // Nothing answers at that name: the document's load fails, and the
+        // account's store is never opened (the session is copied only
+        // after the document has loaded).
         do {
-            _ = try await XCTUnwrap(client).request("GET", "/api/x")
+            _ = try await client.request("GET", "/api/x")
             XCTFail("nothing answers for that host")
         } catch {
             XCTAssertEqual(error as? Failure, .offline)
         }
-        XCTAssertNotNil(client?.releaseBarrier, "its document was loaded for")
+        XCTAssertNotNil(client.releaseBarrier, "its document was loaded for")
         XCTAssertEqual(told, 0)
-
-        // The account's named store was opened for the copy: removed (or
-        // left to WebKit, which alone may still hold it).
-        client?.close()
-        let owners: [@MainActor () -> Bool] = [{ [weak client] in client != nil }]
-        client = nil
-        let failure = await FixtureStoreRemoval.remove(store) { owners.contains { $0() } }
-        XCTAssertNil(failure, String(describing: failure))
     }
 
     /// Avibe already in front at the press: a start that fails there is
