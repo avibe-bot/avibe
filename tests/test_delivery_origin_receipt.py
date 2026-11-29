@@ -60,6 +60,42 @@ def test_released_scheduler_does_not_ignore_a_damaged_container(top, broken):
     assert record_authority({**record, "metadata_json": ""}).snapshot == {}
 
 
+def test_lifecycle_append_preserves_refused_admission(tmp_path):
+    """Recording a retry hold may append an event, but cannot repair its authority envelope."""
+    from core.delivery_authority import REFUSED
+
+    engine = create_sqlite_engine(tmp_path / "history.sqlite")
+    schema.create_all(engine)
+    with engine.begin() as conn:
+        _seed_session(conn)
+        queued = store.enqueue_queued(conn, scope_id=None, session_id="ses_authority", text="fixture")
+        row = store.get_delivery(conn, queued["id"])
+        original = json.loads(row["delivery_history_json"])
+        # A missing version is representable on the released schema. Other
+        # invalid versions can be rejected by SQLite before any append.
+        original.pop("version")
+        original["extension"] = "keep"
+        damaged = store.cas_delivery(conn, row["id"], expected_version=row["version"], expected_states=("queued",),
+                                     values={"delivery_history_json": json.dumps(original)})
+        assert store.execution_authority(conn, damaged) == REFUSED
+        hold = {"kind": "start", "outcome": "not_written", "receipt": {"requires_explicit_retry": True}}
+        after = store.cas_delivery(conn, row["id"], expected_version=damaged["version"], expected_states=("queued",),
+                                   values={}, history_event=hold)
+        saved = json.loads(after["delivery_history_json"])
+        assert {**saved, "events": saved["events"][:-1]} == original
+        assert store.requires_explicit_start_retry(after)
+        assert store.execution_authority(conn, store.get_delivery(conn, row["id"])) == REFUSED
+    engine.dispose()
+
+
+@pytest.mark.parametrize("version", [False, 2])
+def test_history_codec_never_rewrites_an_unrecognized_version(version):
+    prior = {"version": version, "events": [{"kind": "submitted"}], "other": 3}
+    result = json.loads(store._append_history_value(json.dumps(prior), {"kind": "queued"}))
+    assert type(result["version"]) is type(version) and result["version"] == version
+    assert {**result, "events": result["events"][:-1]} == prior
+
+
 @pytest.mark.parametrize("represented", [False, True])
 def test_origin_survives_released_history_append_and_materialization(tmp_path, represented):
     engine = create_sqlite_engine(tmp_path / "receipt.sqlite")

@@ -164,13 +164,12 @@ def _json_object(value: Any) -> dict[str, Any]:
 
 def _history(value: Any) -> dict[str, Any]:
     parsed = _json_object(value)
-    # Lifecycle readers must still see a released retry hold even when its
-    # admission receipt is unreadable. Validate the latter only at authority use.
+    # Lifecycle readers can inspect events independently of the admission
+    # envelope. Writers (including carry cleanup) must preserve its version,
+    # even when missing or unknown: upgrading it here could turn denial into
+    # permission. A fresh envelope is created only at admission.
     events = parsed.get("events")
-    return {
-        "version": 1,
-        "events": list(events) if isinstance(events, list) else [],
-    }
+    return {**parsed, "events": list(events) if isinstance(events, list) else []}
 
 
 def _append_history_value(value: Any, event: dict[str, Any]) -> str:
