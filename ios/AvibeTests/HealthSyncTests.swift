@@ -861,6 +861,7 @@ final class HealthSyncTests: XCTestCase {
     func testConnectWithHistorySendsTheRecentWindowFirstInTheForeground() async throws {
         let fixture = try coordinatorFixture()
         fixture.client.historyOffer = Self.offer
+        fixture.coordinator.historyEnabled = true
         let operation = fixture.connect()
         try await eventually { fixture.coordinator.consent != nil }
         fixture.coordinator.answerConsent(true)
@@ -901,6 +902,7 @@ final class HealthSyncTests: XCTestCase {
         let fixture = try coordinatorFixture(savedIdentity: true)
         fixture.coordinator.protectedDataAvailable = { true }
         fixture.client.historyOffer = ["version": 1, "from": "2026-11-11", "complete": false, "accepted_seq": 0]
+        fixture.coordinator.historyEnabled = true
         fixture.reader.oldest = try localDay("2026-09-01")
         await fixture.coordinator.resume(foreground: false)
         var expected: [(to: String, from: String, complete: Bool)] = [
@@ -938,6 +940,7 @@ final class HealthSyncTests: XCTestCase {
         var unlocked = false
         fixture.coordinator.protectedDataAvailable = { unlocked }
         fixture.client.historyOffer = ["version": 1, "from": "2026-11-11", "complete": false, "accepted_seq": 0]
+        fixture.coordinator.historyEnabled = true
         fixture.reader.oldest = try localDay("2026-11-01")
         await fixture.coordinator.resume(foreground: false)
         try await Task.sleep(for: .milliseconds(100))
@@ -965,11 +968,13 @@ final class HealthSyncTests: XCTestCase {
         let fixture = try coordinatorFixture(savedIdentity: true)
         fixture.coordinator.protectedDataAvailable = { true }
         fixture.client.historyOffer = ["version": 1, "from": "2026-11-11", "complete": false, "accepted_seq": 0]
+        fixture.coordinator.historyEnabled = true
         fixture.reader.oldest = try localDay("2026-01-01")
         await fixture.coordinator.resume(foreground: false)
         try await eventually { fixture.uploader.uploads.count == 1 }
         let manifests = fixture.client.calls.filter { $0.path.hasSuffix("/manifest") }.count
         fixture.client.historyOffer = ["version": 1, "from": "2026-10-12", "complete": false, "accepted_seq": 1]
+        fixture.coordinator.historyEnabled = true
         await fixture.uploader.fail(fixture.uploader.uploads[0], HealthSyncError.http(409, "history_conflict", nil))
         try await eventually { fixture.uploader.uploads.count == 2 }
         XCTAssertGreaterThan(fixture.client.calls.filter { $0.path.hasSuffix("/manifest") }.count, manifests)
@@ -987,6 +992,38 @@ final class HealthSyncTests: XCTestCase {
 
     private func isRecent(_ body: [String: Any]) -> Bool { body["stream"] as? String == "recent" }
 
+    // Observable contract: until #4510 ships whole (the channel's release
+    // switch), an instance that offers history gets exactly the released
+    // behaviour: the 30-day first read on the background session, no
+    // `stream` key, no history walk, and the released consent wording.
+    @MainActor
+    func testWhileTheReleaseSwitchIsOffAnOfferChangesNothing() async throws {
+        XCTAssertFalse(DeviceChannelRelease.shipsV1)
+        let fixture = try coordinatorFixture()
+        XCTAssertFalse(fixture.coordinator.historyEnabled)
+        fixture.coordinator.protectedDataAvailable = { true }
+        fixture.client.historyOffer = ["version": 1, "from": "2026-11-11", "complete": false, "accepted_seq": 0]
+        fixture.reader.oldest = try localDay("2026-01-01")
+        let operation = fixture.connect()
+        try await eventually { fixture.coordinator.consent != nil }
+        fixture.coordinator.answerConsent(true)
+        let state = await operation.value
+        XCTAssertEqual(state, "connected")
+        try await eventually { !fixture.uploader.uploads.isEmpty }
+        XCTAssertEqual(fixture.reader.days.first, 30)
+        XCTAssertNil(fixture.uploader.payload(fixture.uploader.uploads[0])["stream"])
+        XCTAssertTrue(fixture.client.uploadCalls.isEmpty)
+        await fixture.uploader.acknowledge(fixture.uploader.uploads[0])
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(fixture.reader.oldestQueries, 0, "no history walk")
+        XCTAssertTrue(fixture.reader.slices.isEmpty)
+        XCTAssertNil(fixture.coordinator.historyAdvertisement)
+        let target = HealthConnectionTarget(accountID: "account-1", instanceID: "instance-1", name: "Fixture", origin: fixture.origin.serialized)
+        XCTAssertFalse(HealthConsentView(request: HealthConsentRequest(target: target, metrics: ["steps"]), answer: { _ in }).history)
+        XCTAssertEqual(HealthConsentView.explanation(history: false), String(localized: "health.explanation"))
+        XCTAssertNotEqual(HealthConsentView.explanation(history: true), HealthConsentView.explanation(history: false))
+    }
+
     // Observable contract: a 429/503 on the connect's foreground upload goes
     // through the error policy first, so the background handoff waits for
     // Retry-After instead of sending again at once.
@@ -994,6 +1031,7 @@ final class HealthSyncTests: XCTestCase {
     func testARateLimitedForegroundUploadWaitsForRetryAfter() async throws {
         let fixture = try coordinatorFixture()
         fixture.client.historyOffer = Self.offer
+        fixture.coordinator.historyEnabled = true
         fixture.client.uploadErrors = [HealthSyncError.http(503, "retry_later", 600)]
         let operation = fixture.connect()
         try await eventually { fixture.coordinator.consent != nil }
@@ -1015,6 +1053,7 @@ final class HealthSyncTests: XCTestCase {
         let fixture = try coordinatorFixture(savedIdentity: true)
         fixture.coordinator.protectedDataAvailable = { true }
         fixture.client.historyOffer = ["version": 1, "from": "2026-11-11", "complete": false, "accepted_seq": 0]
+        fixture.coordinator.historyEnabled = true
         fixture.reader.oldest = try localDay("2026-11-01")
         fixture.reader.holdQueries = true
         await fixture.coordinator.resume(foreground: false)
@@ -1034,6 +1073,7 @@ final class HealthSyncTests: XCTestCase {
         let fixture = try coordinatorFixture(savedIdentity: true)
         fixture.coordinator.protectedDataAvailable = { true }
         fixture.client.historyOffer = ["version": 1, "from": "2026-11-11", "complete": false, "accepted_seq": 0]
+        fixture.coordinator.historyEnabled = true
         fixture.reader.oldest = nil
         await fixture.coordinator.resume(foreground: false)
         try await eventually { fixture.uploader.uploads.count == 1 }
@@ -1072,6 +1112,7 @@ final class HealthSyncTests: XCTestCase {
         XCTAssertNil(fixture.uploader.payload(fixture.uploader.uploads[0])["stream"])
 
         fixture.client.historyOffer = Self.offer
+        fixture.coordinator.historyEnabled = true
         await fixture.coordinator.resume(foreground: false)
         try await eventually { (try? HealthDeviceStore(directory: fixture.directory).state.history?.metrics) != ["steps"] }
         let history = try XCTUnwrap(try HealthDeviceStore(directory: fixture.directory).state.history)

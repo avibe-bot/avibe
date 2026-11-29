@@ -108,6 +108,10 @@ final class HealthSyncCoordinator: ObservableObject {
     /// are sent or replayed only while it is set; nil before this process's
     /// first manifest reply or when the instance offers no history.
     private(set) var historyAdvertisement: [String: Any]?
+    /// Recent-first and the history walk ship with the rest of #4510 behind
+    /// the channel's release switch; while it is off an instance's offer is
+    /// ignored and every upload is exactly as released.
+    var historyEnabled = DeviceChannelRelease.shipsV1
     /// One history slice is read at a time, only while unlocked and idle.
     private var historyTask: Task<Void, Never>?
     /// A new wake for counting history read failures: each resume.
@@ -1476,7 +1480,7 @@ final class HealthSyncCoordinator: ObservableObject {
     /// lose their `stream` key and queued history slices are dropped.
     private func applyHistoryAdvertisement(_ response: [String: Any]) throws {
         guard let store else { return }
-        let offer = response["health_history"] as? [String: Any]
+        let offer = historyEnabled ? response["health_history"] as? [String: Any] : nil
         let from = offer?["from"] as? String
         guard let offer, (offer["version"] as? NSNumber)?.intValue == 1,
               let accepted = offer["accepted_seq"] as? NSNumber, CFGetTypeID(accepted) != CFBooleanGetTypeID(),

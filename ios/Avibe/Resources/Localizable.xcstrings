@@ -200,6 +200,22 @@
         "en": {
           "stringUnit": {
             "state": "translated",
+            "value": "Avibe reads only the data you allow and syncs it to this personal instance, so you can follow your status over time. Synced data stays until you choose to clear it. It never writes to Apple Health."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Avibe 只读取你允许的数据，同步到这个个人实例，用来长期了解你的状态。已同步的数据会一直保留，直到你选择清空。Avibe 不会向 Apple 健康写入数据。"
+          }
+        }
+      }
+    },
+    "health.explanation.history" : {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
             "value": "Avibe reads only the data you allow, including your earlier records, and syncs it to this personal instance, so you can follow your status over time. Synced data stays until you choose to clear it. It never writes to Apple Health."
           }
         },

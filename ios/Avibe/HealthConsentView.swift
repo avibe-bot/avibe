@@ -3,7 +3,14 @@ import SwiftUI
 struct HealthConsentView: View {
     let request: HealthConsentRequest
     let answer: (Bool) -> Void
+    /// The history wording ships with the rest of #4510 behind the channel's
+    /// release switch.
+    var history = DeviceChannelRelease.shipsV1
     @State private var showsPrivacyDetails = false
+
+    static func explanation(history: Bool) -> String {
+        history ? String(localized: "health.explanation.history") : String(localized: "health.explanation")
+    }
 
     private var metricList: String {
         let labels = request.metrics.map { metric in
@@ -86,7 +93,7 @@ struct HealthConsentView: View {
                                 .textSelection(.enabled)
                         }
                         Section {
-                            Text(String(localized: "health.explanation"))
+                            Text(Self.explanation(history: history))
                             Text(String(localized: "health.ai_disclosure"))
                         }
                         Section {
