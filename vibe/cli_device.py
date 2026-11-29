@@ -339,8 +339,8 @@ HEALTH = Capability(
             "To stop one iPhone and keep the data, run `vibe device health disconnect --device ID`."
         ),
         "health_read_changed": (
-            "Health data was arriving while this read ran, so it returned nothing. Run the same read again; "
-            "no reconnect or --refresh is needed."
+            "Run the same read again. If the user is waiting, say that Health history is still arriving on "
+            "this instance; nothing failed."
         ),
         "not_connected": "Health is not connected. Run `vibe device health connect`; the user approves on the iPhone.",
         "confirmation_required": (
