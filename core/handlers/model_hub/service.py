@@ -132,6 +132,8 @@ from .events import (
     build_resolution_event,
     contains_credential_material,
 )
+from .inventory_receipts import InventoryReceipts
+from .oauth_settlement import Settlement, active_settlement, inventory_wait_started
 from .capability_evidence import (
     CapabilityEvidenceStore,
     EvidenceFeature,
@@ -1676,6 +1678,8 @@ class ModelHubService:
         self.store = store
         self.adapter = adapter
         self.events = events
+        self.inventory_receipts = InventoryReceipts(events.path.parent)
+        self._logged_oauth_settlements: dict[str, None] = {}
         self.provenance = provenance or BoundedProvenanceStore(
             paths.get_state_dir() / "model_hub_turn_provenance.json"
         )
@@ -1787,7 +1791,7 @@ class ModelHubService:
         self._background_discovery_stop: asyncio.Event | None = None
         # Process-local schedule state: an unchanged listing persists nothing,
         # and a restart rediscovers stale Sources one tick after startup.
-        self._background_discovery_checked: dict[str, datetime] = {}
+        self._background_discovery_checked: dict[str, tuple[tuple, datetime]] = {}
         self._background_discovery_retries: dict[str, _DiscoveryRetry] = {}
         self._background_discovery_caught_up = False
         self._background_discovery_inflight: set[str] = set()
@@ -2647,6 +2651,7 @@ class ModelHubService:
         for task in retiring:
             task.cancel()
         await asyncio.gather(*retiring, return_exceptions=True)
+        await self.inventory_receipts.drain()
         async with self._runtime_lifecycle_lock:
             await self.adapter.stop()
 
@@ -2765,6 +2770,7 @@ class ModelHubService:
         *,
         start_engine: bool = True,
     ) -> list[DiscoveredModel]:
+        inventory_wait_started()
         if source.protocol == "search":
             return []
         if not source.credential_ref:
@@ -2895,13 +2901,16 @@ class ModelHubService:
         base_url: str | None,
         credential_ref: str,
         protocol_order: tuple[str, ...],
+        *, start_engine: bool = True,
     ) -> SourceObservation:
+        inventory_wait_started()
         try:
             observation = await self.adapter.observe_source(
                 vendor,
                 base_url,
                 credential_ref,
                 protocol_order,
+                **({} if start_engine else {"start_engine": False}),
             )
         except asyncio.TimeoutError:
             observation = make_source_observation(
@@ -3594,6 +3603,8 @@ class ModelHubService:
         # prevents a duplicate browser retry from revoking the winning source's
         # credential while still retaining rollback ownership before discovery.
         self._ensure_config_writable()
+        timing = Settlement()
+        token = None
         async with self._mutation_lock:
             rollback_credential_ref: Optional[str] = None
             source_id = ""
@@ -3656,6 +3667,7 @@ class ModelHubService:
                 discovered: list[DiscoveredModel] | None
                 if channel == "hub":
                     rollback_credential_ref = cast(str, flow.credential_ref)
+                    token = active_settlement.set(timing)
                     from vibe.model_hub_runtime.adapter import hub_subscription_serving_protocol
 
                     # Commit consent against the engine's serving interface. This
@@ -3787,6 +3799,11 @@ class ModelHubService:
                     except OSError:
                         pass
                 raise
+            finally:
+                if token is not None:
+                    active_settlement.reset(token)
+                    self._log_settlement(oauth_ref, timing, "setup", vendor,
+                        source.credential_generation if persisted else None, "success" if persisted else "failure")
 
     @staticmethod
     def _source_matches_binding(
@@ -4018,6 +4035,22 @@ class ModelHubService:
             raise
 
     async def _settle_hub_renewal(self, flow_id: str, replacement_ref: str) -> dict:
+        timing = Settlement()
+        token = active_settlement.set(timing)
+        try:
+            return await self._settle_hub_renewal_locked(flow_id, replacement_ref, timing)
+        finally:
+            active_settlement.reset(token)
+
+    def _log_settlement(self, flow_id, timing, operation, vendor, generation, outcome):
+        if flow_id in self._logged_oauth_settlements:
+            return
+        if len(self._logged_oauth_settlements) >= 256:
+            self._logged_oauth_settlements.pop(next(iter(self._logged_oauth_settlements)))
+        self._logged_oauth_settlements[flow_id] = None
+        timing.emit(operation, vendor, generation, outcome)
+
+    async def _settle_hub_renewal_locked(self, flow_id: str, replacement_ref: str, timing: Settlement) -> dict:
         async with self._mutation_lock:
             binding = self._oauth_binding(flow_id)
             completed = self._completed_reauth_result(binding)
@@ -4109,6 +4142,9 @@ class ModelHubService:
                         except OSError:
                             pass
                 raise
+            finally:
+                self._log_settlement(flow_id, timing, "reauthorization", binding.vendor,
+                    source.credential_generation if source else None, "success" if committed else "failure")
 
             if old_credential_ref and old_credential_ref != replacement_ref:
                 try:
@@ -4279,11 +4315,14 @@ class ModelHubService:
                 self._is_hub_unsuccessful_terminal(binding, flow)
                 and binding.source_id is not None
             ):
+                timing = Settlement()
                 async with self._mutation_lock:
-                    await self._materialize_failed_hub_flow(
-                        binding,
-                        flow,
-                    )
+                    try:
+                        await self._materialize_failed_hub_flow(binding, flow)
+                    finally:
+                        self._log_settlement(flow_id, timing,
+                            "reauthorization" if binding.intent == "reauth" else "setup",
+                            binding.vendor, None, flow.state)
             return flow, None
         if binding.source_id is None or binding.vendor is None:
             raise ModelHubError("flow_not_found", status=404)
@@ -4659,7 +4698,9 @@ class ModelHubService:
                     Literal["anthropic", "openai_responses", "openai_chat", "google"],
                     observation.protocol,
                 )
+            setup_listing = None
             if observation is not None and observation.discovery is ObservationDiscovery.SUCCEEDED:
+                setup_listing = observation.models if observation.authenticated is True else None
                 self._apply_discovered_models(
                     source,
                     manual_models,
@@ -4700,6 +4741,8 @@ class ModelHubService:
                         pass
                     else:
                         source = candidate
+                        if not source.verification_pending:
+                            setup_listing = discovered
 
             # AC-29 requires the canonical Source validator to run before any
             # permanent credential is provisioned. The placeholder is never saved.
@@ -4764,6 +4807,8 @@ class ModelHubService:
                 async with self._mutation_lock:
                     await self._commit_new_source_locked(source)
                     persisted = True
+                    if setup_listing is not None and source.protocol != "search":
+                        self.inventory_receipts.publish(source, self.inventory_receipts.ticket(), setup_listing)
                 return self._source_creation_result(source.to_payload())
             except asyncio.CancelledError:
                 persisted = self._persisted_credential(
@@ -5688,14 +5733,26 @@ class ModelHubService:
         confirmed_remove_hops: object = None,
         confirmed_interruptions: object = None,
     ) -> dict:
+        observed = self._source(self.store.load(), source_id)
+        if observed.supply_channel == "native_cli" or observed.protocol == "search":
+            raise ModelHubError("discovery_failed")
+        ticket = self.inventory_receipts.ticket()
+        basis = source_identity(observed), observed.last_discovered_at
+        failure = None
+        try:
+            model_ids = await self._discover(observed)
+        except ModelHubError as exc:
+            failure = exc
         async with self._mutation_lock:
             previous = self.store.load()
             config = self._clone_config(previous)
             source = self._source(config, source_id)
-            if source.supply_channel == "native_cli" or source.protocol == "search":
-                raise ModelHubError("discovery_failed")
+            if (source_identity(source), source.last_discovered_at) != basis:
+                raise ModelHubError("mapping_target_unavailable", status=409)
             try:
-                model_ids = await self._discover(source)
+                if failure is not None:
+                    raise failure
+                self.inventory_receipts.publish(source, ticket, model_ids)
                 removed_hops, would_interrupt = await self._finalize_source_discovery(
                     previous,
                     config,
@@ -5847,11 +5904,12 @@ class ModelHubService:
     def _background_listed_at(self, source: ModelHubSourceConfig) -> datetime | None:
         """The latest successful listing, persisted or process-local."""
 
+        checked = self._background_discovery_checked.get(source.id)
         listed = [
             instant for instant in (
                 parse_model_hub_timestamp(source.last_discovered_at)
                 if source.last_discovered_at else None,
-                self._background_discovery_checked.get(source.id),
+                checked[1] if checked is not None and checked[0] == source_identity(source) else None,
             )
             if instant is not None
         ]
@@ -5919,12 +5977,25 @@ class ModelHubService:
         if observed is None or not self._background_discovery_eligible(observed):
             return
         basis = (source_identity(observed), observed.last_discovered_at)
+        ticket = self.inventory_receipts.ticket()
         marked: frozenset[str] | None = None
         try:
-            discovered = await asyncio.wait_for(
-                self._discover(observed, start_engine=False),
-                timeout=_SOURCE_DISCOVERY_TIMEOUT_SECONDS,
-            )
+            proved_protocol = None
+            if observed.kind == "subscription" and observed.verification_pending and not observed.last_discovered_at:
+                # First observation belongs to discovery, never to the login or its lock.
+                observation = await self._observe_provisioned_credential(observed.vendor, observed.base_url,
+                    observed.credential_ref, MODEL_PROTOCOLS, start_engine=False)
+                if observation.authenticated is False or observation.discovery is ObservationDiscovery.FAILED:
+                    raise ModelHubError("discovery_failed")
+                proved_protocol = observation.protocol if observation.authenticated is True else None
+            else:
+                observation = None
+            if observation is not None and observation.discovery is ObservationDiscovery.SUCCEEDED:
+                discovered = list(observation.models)
+            else:
+                discovered = await asyncio.wait_for(
+                    self._discover(observed, start_engine=False), timeout=_SOURCE_DISCOVERY_TIMEOUT_SECONDS,
+                )
             async with self._mutation_lock:
                 previous = self.store.load()
                 current = next(
@@ -5946,15 +6017,21 @@ class ModelHubService:
                 marked = marks.get(basis[0])
                 updated = self._clone_config(previous)
                 source = self._source(updated, source_id)
+                if proved_protocol is not None:
+                    source.protocol = proved_protocol
                 overrides = self._merge_discovered_models(source, discovered)
+                if source.protocol == current.protocol:
+                    self.inventory_receipts.publish(current, ticket, discovered)
                 disowned = (marked or frozenset()) - {
                     canonical_model_id(model.id) for model in discovered
                 }
                 if disowned:
                     _drop_discovered_models(source, disowned)
-                if self._inventory_fingerprint(source) != self._inventory_fingerprint(current):
+                if source.protocol != current.protocol or self._inventory_fingerprint(source) != self._inventory_fingerprint(current):
                     if not self._moves_supply(previous, updated):
                         await self._commit_synced(previous, updated)
+                        if source.protocol != current.protocol:
+                            self.inventory_receipts.publish(source, ticket, discovered)
                         self._record_reasoning_tier_overrides(source, overrides)
                     else:
                         # A disowned row may leave on its own when the rest of
@@ -5979,7 +6056,7 @@ class ModelHubService:
         except Exception as exc:
             self._record_background_discovery_failure(observed, exc)
             return
-        self._background_discovery_checked[source_id] = self.now()
+        self._background_discovery_checked[source_id] = (basis[0], self.now())
         marks = self._stale_listings.get(source_id)
         if marks is None:
             return

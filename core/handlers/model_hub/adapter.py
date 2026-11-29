@@ -1012,6 +1012,8 @@ class EngineAdapter(Protocol):
         base_url: str | None,
         credential_ref: str,
         protocol_order: Sequence[str],
+        *,
+        start_engine: bool = True,
     ) -> SourceObservation:
         """Observe connectivity, authentication, protocol, and inventory.
 

@@ -3441,10 +3441,10 @@ class AgentAuthSetupScenarioTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(terminal["source"]["id"], source.id)
         self.assertEqual(terminal["source"]["credential_ref"], "cred_consent01")
         self.assertEqual(terminal["source"]["state"]["status"], "standby")
-        self.assertIn(
-            "claude-opus-4-6",
-            [model["id"] for model in terminal["source"]["models"]],
-        )
+        self.assertEqual(terminal["source"]["models"], [])
+        self.assertTrue(terminal["source"]["verification_pending"])
+        await harness.service.refresh_source(source.id)
+        self.assertIn("claude-opus-4-6", [model.id for model in harness.store.config.sources[0].models])
         agent = harness.service.get_agent_sources("claude")
         self.assertEqual(agent["sources"]["order"], [source.id])
         self.assertEqual(agent["supply_status"], "ok")
@@ -3631,7 +3631,7 @@ class AgentAuthSetupScenarioTests(unittest.IsolatedAsyncioTestCase):
                 source_id = started["flow"]["source_id"]
                 harness.adapter.complete(flow_id)
 
-                with self.assertRaises(ModelHubError) as refused:
+                with patch("vibe.model_hub_runtime.adapter.hub_subscription_serving_protocol", return_value=None), self.assertRaises(ModelHubError) as refused:
                     await harness.service.oauth_status(flow_id)
 
                 self.assertEqual(refused.exception.code, "discovery_failed")
@@ -3639,13 +3639,8 @@ class AgentAuthSetupScenarioTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(
                     refused.exception.detail, "modelHub.errors.discovery_failed"
                 )
-                # Observation was attempted for the finished grant, across the
-                # whole protocol order: the refusal is a proof that failed, not
-                # a path that was never taken.
-                self.assertEqual(
-                    harness.adapter.observation_calls,
-                    [(vendor, None, MODEL_PROTOCOLS)],
-                )
+                # No known serving protocol: refuse custody without listing a grant.
+                self.assertEqual(harness.adapter.observation_calls, [])
                 # Clean: no Source, credential revoked and unjournaled, flow
                 # forgotten so the same vendor can be started again.
                 self.assertEqual(harness.store.config.sources, [])
@@ -3718,6 +3713,10 @@ class AgentAuthSetupScenarioTests(unittest.IsolatedAsyncioTestCase):
                 # the same reason as the protocol above.
                 self.assertEqual(source["display_name"], seeded_source_name(vendor))
                 self.assertEqual(source["credential_ref"], "cred_consent01")
+                self.assertEqual(source["models"], [])
+                self.assertEqual(harness.adapter.observation_calls, [])
+                await harness.service._refresh_source_in_background(source["id"])
+                source = harness.service.list_sources()[0]
                 self.assertEqual(
                     [model["id"] for model in source["models"]],
                     [f"{vendor}-plan-model"],
@@ -5443,6 +5442,7 @@ def test_hub_oauth_model_free_observation_closed_loop(
     client.management_request.side_effect = management_request
     supervisor = Mock(lifecycle=None, _published_release=None)
     supervisor.client.return_value = client
+    supervisor.client_if_running.return_value = client
     transport = CLIProxyEngineAdapter(supervisor=supervisor, state_store=state_store)
     service, store, adapter = _service(tmp_path)
     # Simulate consent and engine lifecycle, but run the actual bound-credential
@@ -5476,7 +5476,8 @@ def test_hub_oauth_model_free_observation_closed_loop(
         # Retain the completed OAuth grant as unverified and use best-effort
         # inventory; neither a 401 nor a schema response proves it unusable.
         assert source["state"]["status"] == "standby"
-        assert [model["id"] for model in source["models"]] == ["gpt-5.6"]
+        assert source["models"] == []
+        assert not api_calls and not inventory_calls
         assert service.list_sources() == [source]
         assert all(
             grant[key] not in json.dumps(terminal)
@@ -5484,6 +5485,9 @@ def test_hub_oauth_model_free_observation_closed_loop(
         )
         assert (await service.oauth_status(h.flow_id))["source"] == source
         assert adapter.revoked == []
+        await service._refresh_source_in_background(source["id"])
+        await service.inventory_receipts.drain()
+        assert service.inventory_receipts.read(store.config.sources[0]) == ("gpt-5.6",)
         assert len(api_calls) == 1
         assert api_calls[0]["header"]["Authorization"] == "Bearer $TOKEN$"
         assert len(inventory_calls) == 1

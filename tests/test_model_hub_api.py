@@ -330,7 +330,7 @@ class FakeAdapter:
             return ApiKeyModelsCheck(authenticated=None)
         return ApiKeyModelsCheck(authenticated=None, models=tuple(models))
 
-    async def observe_source(self, vendor, base_url, credential_ref, protocol_order):
+    async def observe_source(self, vendor, base_url, credential_ref, protocol_order, *, start_engine=True):
         self.observed_protocol_orders.append(tuple(protocol_order))
         if self.observation is not None:
             return self.observation
@@ -8305,7 +8305,17 @@ def test_hub_reauth_replaces_pending_flow_unknown_to_restarted_adapter(
     assert restarted_adapter.oauth_start_calls == [(source.id, "anthropic")]
 
 
-def test_completed_hub_renewal_survives_poll_cancellation_before_config_lock(tmp_path, monkeypatch):
+def _assert_single_settlement(caplog, operation, vendor, generation, outcome):
+    lines = [r.getMessage() for r in caplog.records if r.name == "core.handlers.model_hub.oauth_settlement"]
+    assert len(lines) == 1
+    assert re.fullmatch(
+        rf"hub_oauth_settlement operation={operation} vendor={vendor} generation={generation} "
+        rf"outcome={outcome} duration_ms=\d+ inventory_wait=no", lines[0]
+    )
+
+
+def test_completed_hub_renewal_survives_poll_cancellation_before_config_lock(tmp_path, monkeypatch, caplog):
+    caplog.set_level("INFO", logger="core.handlers.model_hub.oauth_settlement")
     from dataclasses import replace
 
     async def run():
@@ -8341,11 +8351,13 @@ def test_completed_hub_renewal_survives_poll_cancellation_before_config_lock(tmp
         assert current.credential_ref == source.credential_ref
         assert not any(model.id == "prior-inventory" for model in current.models)
         assert service.oauth_flows.binding(fid).completed
+        await service.oauth_status(fid)
+        _assert_single_settlement(caplog, "reauthorization", "anthropic", current.credential_generation, "success")
 
     asyncio.run(run())
 
 
-def test_hub_reauth_refreshes_discovery_when_engine_reuses_credential_ref(
+def test_hub_reauth_discards_old_inventory_without_listing_the_reused_handle(
     tmp_path,
 ):
     service, store, adapter = _service(tmp_path)
@@ -8397,10 +8409,9 @@ def test_hub_reauth_refreshes_discovery_when_engine_reuses_credential_ref(
 
     assert result["recovered"] is True
     assert result["source"]["state"]["status"] == "standby"
-    assert {model["id"] for model in result["source"]["models"]} == {
-        "claude-opus-4-6",
-        "claude-sonnet-4-6",
-    }
+    assert result["source"]["models"] == []
+    assert result["source"]["credential_generation"] != source.credential_generation
+    assert service.inventory_receipts.read(store.config.sources[0]) is None
     assert adapter.revoked == []
     assert service.revocations.list() == []
 
@@ -8444,31 +8455,12 @@ def test_completed_hub_reauth_blocks_recovery_before_discovery(tmp_path):
 
 def test_concurrent_completed_hub_reauth_materializes_once(tmp_path):
     async def run_race():
-        class BlockingDiscoveryAdapter(FakeAdapter):
-            def __init__(self):
-                super().__init__()
-                self.discovery_calls = 0
-                self.discovery_started = asyncio.Event()
-                self.release_discovery = asyncio.Event()
-
-            async def discover_models(
-                self,
-                vendor,
-                protocol,
-                base_url,
-                credential_ref,
-                *,
-                start_engine=True,
-            ):
-                self.discovery_calls += 1
-                if self.discovery_calls > 1:
-                    raise ModelDiscoveryError("duplicate materialization")
-                self.discovery_started.set()
-                await self.release_discovery.wait()
-                return (DiscoveredModel(id="claude-opus-4-6"),)
+        class NoRenewalDiscoveryAdapter(FakeAdapter):
+            async def discover_models(self, *_args, **_kwargs):
+                pytest.fail("renewal must not invoke optional discovery")
 
         store = MemoryStore()
-        adapter = BlockingDiscoveryAdapter()
+        adapter = NoRenewalDiscoveryAdapter()
         service = ModelHubService(
             store=store,
             adapter=adapter,
@@ -8507,17 +8499,33 @@ def test_concurrent_completed_hub_reauth_materializes_once(tmp_path):
             }
         )
 
+        # Race the durable credential write, not an inventory read the renewal
+        # no longer performs. Both polls must observe a single generation.
+        writing, release = asyncio.Event(), asyncio.Event()
+        commit = service._commit_synced
+        generations = []
+
+        async def held_commit(previous, config, **kwargs):
+            generations.append(config.sources[0].credential_generation)
+            writing.set()
+            await asyncio.wait_for(release.wait(), 3)
+            await commit(previous, config, **kwargs)
+
+        service._commit_synced = held_commit
         first = asyncio.create_task(service.oauth_status(flow["flow_id"]))
-        await adapter.discovery_started.wait()
-        second = asyncio.create_task(service.oauth_status(flow["flow_id"]))
-        await asyncio.sleep(0)
-        adapter.release_discovery.set()
-        results = await asyncio.gather(first, second)
-        return results, service, store, adapter, flow["flow_id"]
+        try:
+            await asyncio.wait_for(writing.wait(), 3)
+            second = asyncio.create_task(service.oauth_status(flow["flow_id"]))
+            await asyncio.sleep(0)
+        finally:
+            release.set()
+        results = await asyncio.wait_for(asyncio.gather(first, second), 3)
+        return results, service, store, generations, flow["flow_id"]
 
-    results, service, store, adapter, flow_id = asyncio.run(run_race())
+    results, service, store, generations, flow_id = asyncio.run(run_race())
 
-    assert adapter.discovery_calls == 1
+    assert generations == [store.config.sources[0].credential_generation]
+    assert generations[0] is not None
     assert results[0] == results[1]
     assert store.config.sources[0].state.status == "standby"
     binding = service.oauth_flows.binding(flow_id)
@@ -9090,6 +9098,7 @@ def test_failed_hub_oauth_source_creation_keeps_flow_when_ref_cleanup_is_not_dur
                     "kind": "subscription",
                     "vendor": "anthropic",
                     "display_name": "Rollback subscription",
+                    "models": [ModelHubModelConfig(id="claude-test", provenance="manual").to_payload()],
                     "supply_channel": "hub",
                     "oauth_flow_ref": flow["flow_id"],
                 },
@@ -9120,11 +9129,11 @@ def test_cancelled_hub_oauth_source_creation_fails_when_ref_cleanup_is_not_durab
     async def scenario():
         observing = asyncio.Event()
 
-        async def blocked_observation(*_args, **_kwargs):
+        async def blocked_commit(*_args, **_kwargs):
             observing.set()
             await asyncio.Event().wait()
 
-        adapter.observe_source = blocked_observation
+        service._commit_new_source_locked = blocked_commit
         task = asyncio.create_task(
             _create_source(
                 service,
@@ -9311,15 +9320,16 @@ def test_hub_reauth_returns_terminal_tail_when_registry_completion_fails(
     assert result["flow"]["state"] == "success"
     assert result["source"]["state"]["status"] == "standby"
     assert result["recovered"] is False
-    assert result["interrupted_pairs"] == []
+    # Registry failure does not undo consent. Without a listing for the new
+    # grant, the old subscription model is a real supply gap, not a recovery.
+    assert result["interrupted_pairs"] == [{"backend": "claude", "model_id": "claude-opus-4-6", "agents": []}]
+    assert store.config.sources[0].credential_generation is not None
+    assert service.inventory_receipts.read(store.config.sources[0]) is None
     assert completion_calls == (2 if registry_failure == "missing" else 1)
 
 
-@pytest.mark.parametrize("failure", ["discovery", "sync"])
-def test_failed_same_handle_hub_reauth_requires_user_action(
-    tmp_path,
-    failure,
-):
+def test_failed_same_handle_hub_reauth_sync_requires_user_action(tmp_path, caplog):
+    caplog.set_level("INFO", logger="core.handlers.model_hub.oauth_settlement")
     service, store, adapter = _service(tmp_path)
     source = ModelHubSourceConfig(
         id="src_huboauth01",
@@ -9349,19 +9359,14 @@ def test_failed_same_handle_hub_reauth_requires_user_action(
         }
     )
 
-    async def fail_discovery(vendor, protocol, base_url, credential_ref, *, start_engine=True):
-        raise ModelDiscoveryError("safe discovery failure")
-
-    if failure == "discovery":
-        adapter.discover_models = fail_discovery
-    else:
-        adapter.fail_sync = True
+    adapter.fail_sync = True
     with pytest.raises(ModelHubError) as exc_info:
         asyncio.run(service.oauth_status(flow["flow_id"]))
 
-    assert exc_info.value.code == ("discovery_failed" if failure == "discovery" else "engine_down")
+    assert exc_info.value.code == "engine_down"
     persisted = store.config.sources[0]
     assert persisted.credential_ref == "cred_hub_reused"
+    _assert_single_settlement(caplog, "reauthorization", "anthropic", r"vp_[0-9a-f]{32}", "failure")
     # The material behind the reused ref may be the new grant's, so the Source leaves the earlier grant's identity.
     assert persisted.credential_generation is not None and persisted.verification_pending == persisted.credential_generation
     assert persisted.models == []
@@ -9503,14 +9508,13 @@ def test_failed_hub_reauth_preserves_prior_source_and_revokes_replacement(
         separators=(",", ":"),
     )
 
-    async def fail_discovery(vendor, protocol, base_url, credential_ref, *, start_engine=True):
-        raise ModelDiscoveryError("safe discovery failure")
-
-    adapter.discover_models = fail_discovery
+    # Optional discovery cannot fail a renewal. Inject a failure at the
+    # actual commit boundary to retain the replacement-custody rollback test.
+    adapter.fail_sync = True
     with pytest.raises(ModelHubError) as exc_info:
         asyncio.run(service.oauth_status(flow["flow_id"]))
 
-    assert exc_info.value.code == "discovery_failed"
+    assert exc_info.value.code == "engine_down"
     assert (
         json.dumps(
             store.config.to_payload(),
@@ -9725,6 +9729,7 @@ def test_failed_hub_oauth_source_creation_revokes_credential(tmp_path):
                     "kind": "subscription",
                     "vendor": "anthropic",
                     "display_name": "Rollback subscription",
+                    "models": [ModelHubModelConfig(id="claude-test", provenance="manual").to_payload()],
                     "supply_channel": "hub",
                     "oauth_flow_ref": flow["flow_id"],
                 },
@@ -9738,7 +9743,8 @@ def test_failed_hub_oauth_source_creation_revokes_credential(tmp_path):
     assert service.oauth_flows.channel(flow["flow_id"]) is None
 
 
-def test_completed_hub_setup_settles_without_inventory(tmp_path, monkeypatch):
+def test_completed_hub_setup_settles_without_inventory(tmp_path, monkeypatch, caplog):
+    caplog.set_level("INFO", logger="core.handlers.model_hub.oauth_settlement")
     from dataclasses import replace
 
     async def run():
@@ -9764,6 +9770,7 @@ def test_completed_hub_setup_settles_without_inventory(tmp_path, monkeypatch):
             assert result["source"]["verification_pending"]
             assert store.load().sources[0].credential_generation
             assert not store.load().sources[0].models
+            _assert_single_settlement(caplog, "setup", "openai", store.load().sources[0].credential_generation, "success")
         finally:
             started.cancel()
             if not poll.done():
@@ -9795,7 +9802,9 @@ def test_completed_hub_oauth_persists_only_a_response_proven_protocol(tmp_path):
 
     result = asyncio.run(service.oauth_status(flow["flow_id"]))
 
-    assert result["source"]["protocol"] == "openai_chat"
+    assert result["source"]["protocol"] == "openai_responses"
+    assert not result["source"]["models"] and not adapter.observed_protocol_orders
+    asyncio.run(service._refresh_source_in_background(result["source"]["id"]))
     assert store.config.sources[0].protocol == "openai_chat"
     assert store.config.sources[0].credential_ref == "cred_oauth_proven"
     assert store.config.sources[0].models[0].reasoning_efforts == ["low", "medium", "high", "xhigh", "max"]
@@ -9876,12 +9885,22 @@ def test_concurrent_completed_hub_oauth_flow_has_single_credential_owner(tmp_pat
             "oauth_flow_ref": flow["flow_id"],
         }
 
-        adapter.block_next_sync = True
+        # An unlisted grant need not produce any engine binding to sync.
+        # Block at the credential commit itself; a second claimant must wait.
+        entered, release = asyncio.Event(), asyncio.Event()
+        commit = service._commit_new_source_locked
+
+        async def blocked_commit(*args, **kwargs):
+            entered.set()
+            await release.wait()
+            return await commit(*args, **kwargs)
+
+        service._commit_new_source_locked = blocked_commit
         first = asyncio.create_task(_create_source(service, payload))
-        await adapter.sync_started.wait()
+        await asyncio.wait_for(entered.wait(), 2)
         second = asyncio.create_task(_create_source(service, payload))
         await asyncio.sleep(0)
-        adapter.release_sync.set()
+        release.set()
         return await asyncio.gather(first, second, return_exceptions=True), store, adapter
 
     results, store, adapter = asyncio.run(run_race())
@@ -10193,10 +10212,9 @@ def test_cancel_materializes_terminal_successful_hub_reauth(tmp_path):
 
     persisted = store.config.sources[0]
     assert persisted.state.status == "standby"
-    assert {model.id for model in persisted.models} == {
-        "claude-opus-4-6",
-        "claude-sonnet-4-6",
-    }
+    assert persisted.models == []
+    assert persisted.credential_generation is not None and persisted.verification_pending == persisted.credential_generation
+    assert service.inventory_receipts.read(store.config.sources[0]) is None
     binding = service.oauth_flows.binding(flow["flow_id"])
     assert binding is not None
     assert binding.completed is True

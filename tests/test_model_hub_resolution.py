@@ -276,7 +276,7 @@ class FakeAdapter:
             return ApiKeyModelsCheck(authenticated=None)
         return ApiKeyModelsCheck(authenticated=None, models=tuple(models))
 
-    async def observe_source(self, vendor, base_url, credential_ref, protocol_order):
+    async def observe_source(self, vendor, base_url, credential_ref, protocol_order, *, start_engine=True):
         self.observed_protocol_orders.append(tuple(protocol_order))
         if self.discovery_started is not None:
             self.discovery_started.set()

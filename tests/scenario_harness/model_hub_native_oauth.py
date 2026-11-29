@@ -389,6 +389,7 @@ class FakeHubOAuthAdapter(UnavailableEngineAdapter):
         base_url: str | None,
         credential_ref: str,
         protocol_order,
+        *, start_engine=True,
     ) -> SourceObservation:
         self.observation_calls.append((vendor, base_url, tuple(protocol_order)))
         return self.observation

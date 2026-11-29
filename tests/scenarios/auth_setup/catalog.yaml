@@ -93,7 +93,7 @@ scenarios:
     backend: shared
     test: tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_duplicate_native_source_is_rejected_before_login_starts
   - id: AUTH-SETUP-109
-    name: Hub re-auth requires acknowledgement and converges its repaired Source projection
+    name: Hub re-auth commits the new grant before independent inventory discovery
     status: covered
     kind: negative_path
     layer: scenario
@@ -156,7 +156,7 @@ scenarios:
     backend: shared
     test: tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_unproven_hub_subscription_grant_refuses_and_leaves_no_source
   - id: AUTH-SETUP-118
-    name: Hub-only subscription grant binds to a Gateway Source and supplies its models
+    name: Hub-only subscription grant binds before its independent complete listing supplies models
     status: covered
     kind: happy_path
     layer: scenario
