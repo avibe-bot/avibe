@@ -5752,7 +5752,8 @@ class ModelHubService:
             try:
                 if failure is not None:
                     raise failure
-                self.inventory_receipts.publish(source, ticket, model_ids)
+                if model_ids is not None and source.credential_ref:
+                    self.inventory_receipts.publish(source, ticket, model_ids)
                 removed_hops, would_interrupt = await self._finalize_source_discovery(
                     previous,
                     config,
