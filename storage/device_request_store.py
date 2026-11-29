@@ -17,7 +17,10 @@ from storage.mobile_store import MobileStore
 
 PENDING = ("waiting_for_device", "waiting_for_user")
 LEASE_SECONDS = 60
-SCHEMA = """
+_RETIRING = ("operation IN ('alarm.create','reminder.create','alarm.cancel','reminder.cancel') "
+             "AND (ended IS NULL OR continuation IN ('pending','claimed'))")
+_RETIRE_BATCH = ('SELECT * FROM channel_requests INDEXED BY chq_retiring WHERE epoch=? AND ' + _RETIRING + ' LIMIT 100')
+SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS channel_requests (
  id TEXT PRIMARY KEY, epoch TEXT NOT NULL, device_id TEXT NOT NULL,
  device_name TEXT NOT NULL, instance_id TEXT NOT NULL, subject TEXT NOT NULL,
@@ -31,6 +34,7 @@ CREATE TABLE IF NOT EXISTS channel_requests (
 );
 CREATE INDEX IF NOT EXISTS chq_ready ON channel_requests(epoch,state,created);
 CREATE INDEX IF NOT EXISTS chq_due ON channel_requests(epoch,state,deadline);
+CREATE INDEX IF NOT EXISTS chq_retiring ON channel_requests(epoch) WHERE {_RETIRING};
 CREATE INDEX IF NOT EXISTS chq_callback_ready ON channel_requests(epoch,ended,id)
  WHERE ended IS NOT NULL AND continuation IN ('pending','claimed')
  AND operation IN ('alarm.create','alarm.cancel','reminder.create','reminder.cancel');
@@ -307,9 +311,7 @@ def collect(db, now):
 def retire(db, epoch, now):
     # Never interpret a lost account proof as retirement. The caller holds a
     # main writer and has positive evidence for this exact former epoch.
-    scope = "epoch=? AND operation IN ('alarm.create','reminder.create','alarm.cancel','reminder.cancel')"
-    rows = db.execute('SELECT * FROM channel_requests WHERE '+scope+
-                      " AND (ended IS NULL OR continuation IN ('pending','claimed')) LIMIT 100", (epoch,)).fetchall()
+    rows = db.execute(_RETIRE_BATCH, (epoch,)).fetchall()
     for row in rows:
         if row['ended'] is None:
             _end(db, row, 'canceled', 'link_revoked', now, consume=True)

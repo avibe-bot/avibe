@@ -25,6 +25,14 @@ The instance release switch is `core.device_channel_release.SHIPS_V1`, the count
 
 A read issued inside the positively verified primary Workbench document, in the App's own content world, using that document's cookies, with no cache and no redirect, counts as the signed-in primary page's fresh uncached version response. The result is usable only for the verified binding and current navigation generation. Native code never fetches `/api/version` itself and never holds the cookie.
 
+## Schedule command outcomes
+
+Create means **ensure one matching managed item**, not “repeat this invocation.” Under one writer, match the authorized originating Session, owner, binding, selected device and management epoch, capability, and canonical title, instant and zone. Never group commands without a Session. Reuse an unfinished request or a completed create whose item is still `set`; `set` is last confirmed evidence, not a live OS read. If the matching item is `unknown` or `canceling`, create nothing: return the original `request.id` and `request.state` plus `request.item_state` equal to `unknown` or `canceling`. The CLI keys on that field, not the create result or its `reason`. Inspect the capability list; do not issue another create to resolve doubt. Retain the originating Session with the actionable item beyond request-history collection. Once the item is confirmed absent, a new create is independent.
+
+If the first create or cancellation commit is ambiguous, return `MobileError('execution_unknown', 503)` without details or a claimed request ID. Check the list, or show a previously known request ID; do not automatically replay. A confirmed withdrawal returns status and identity only, even when item cancellation withdraws the original unleased create.
+
+For inline and standalone waits with an owed continuation, write the terminal result to the command's output before committing consumption. The guarantee is **written to command output or a callback queued**, not that the Session recorded it. A crash after output and before consumption may do both. An ordinary successful wait does not also queue a callback. If the receiver dies after output and consumption, status remains available via list/show. Archive, revocation, and the originating command's own withdrawal remain authorized dispositions.
+
 ## Claim times
 
 Each claim has two UTC RFC 3339 fields and **no bare `expires_at`**:

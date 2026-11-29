@@ -475,18 +475,26 @@ def claim_once(token, data, *, detached=None):
         detached = PollAttachment()
     until = time.monotonic() + wait
     installed = False
+    presenting = False
     try:
+        if poll_id:
+            # This commit fences the predecessor even if no candidate can be
+            # admitted, or the worker dies before its first scan. NULL expiry
+            # means not presenting: replacement is not evidence of reach.
+            with _release(token=token, registry_only=True, registry_write=True) as (db, _, _, _, row):
+                if detached.is_set():
+                    raise MobileError('poll_detached', 409)
+                epoch = row['epoch']
+                db.execute(links.links.update().where(links.links.c.epoch == epoch).values(
+                    poll_id=poll_id, poll_until=None))
+            installed = True
         while True:
-            if detached is not None and detached.is_set():
-                return {'requests': []}
+            if detached.is_set():
+                raise MobileError('poll_detached', 409)
             admission = Admission()
             with _release(token=token, attachment=detached, admission=admission) as (db, private, owner, now, row):
-                if (detached is not None and detached.is_set()) or (installed and row['poll_id'] != poll_id):
-                    return {'requests': []}  # superseded by a more recent foreground poll
-                if poll_id and not installed:
-                    # Supersede the older request even if this one immediately
-                    # returns work. Only a request that sleeps advertises reach.
-                    db.execute(links.links.update().where(links.links.c.epoch==row['epoch']).values(poll_id=None,poll_until=None))
+                if installed and (row['poll_id'] != poll_id or row['epoch'] != epoch):
+                    return {'requests': []}  # superseded; this empty scan still needs admission
                 claimed = queue.claim(private, _target(row), now, schedule_only=True, allow_create=data['allow_create'], exclude=exclude,
                                       request_id=data.get('request_id'), allowed=lambda req: _deliverable(db, owner, row, req),
                                       first_lease=admission.first_lease)
@@ -497,19 +505,20 @@ def claim_once(token, data, *, detached=None):
                 remaining = until - time.monotonic()
                 if claimed['requests'] or remaining <= 0 or not wait:
                     return claimed
-                if not installed:
+                if not presenting:
                     if not detached.attach(_poll_path(poll_id)):
-                        return {'requests': []}
-                    db.execute(links.links.update().where(links.links.c.epoch == row['epoch']).values(
-                        poll_id=poll_id, poll_until=now + wait + 1))
-                    installed = True
+                        raise MobileError('poll_detached', 409)
+                    db.execute(links.links.update().where(links.links.c.epoch == epoch,
+                        links.links.c.poll_id == poll_id).values(poll_until=now + remaining + 1))
+                    presenting = True
             # CLI writers are separate processes. Only the foreground request polls;
             # no store transaction, owner proof or bearer-derived target is reused.
             _poll_sleep(min(remaining, 0.35))
     except LeaseDeadline:
-        # The candidate scan staged a first lease, but it never committed. A
-        # fresh poll/recovery expires it; retained leases never take this branch.
-        return {'requests': []}
+        # The failed lease admits nothing. Admit the empty response separately;
+        # if proof or attachment was lost, do not substitute a successful poll.
+        with _release(token=token, existing_queue=True, attachment=detached):
+            return {'requests': []}
     finally:
         detached.set()
         if installed:

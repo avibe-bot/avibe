@@ -60,6 +60,26 @@ def test_callback_and_existence_probes_use_outstanding_index(flow):
             assert 'chq_callback_ready' in plan and 'TEMP B-TREE' not in plan, plan
 
 
+def test_retirement_search_skips_disposed_history_even_on_empty_pass(flow):
+    ctx, _, _, _ = flow
+    create(ctx)
+    with MobileStore(existing_only=True).transaction() as db:
+        epoch, = db.execute('SELECT epoch FROM channel_requests').fetchone()
+        for expected in (1, 0):
+            traced = []
+            db.set_trace_callback(traced.append)
+            try:
+                queue.retire(db, epoch, time.time())
+            finally:
+                db.set_trace_callback(None)
+            sql, = (stmt for stmt in traced if stmt.lstrip().upper().startswith('SELECT * FROM CHANNEL_REQUESTS'))
+            plan = ' '.join(r[3] for r in db.execute('EXPLAIN QUERY PLAN ' + sql))
+            assert 'SEARCH channel_requests USING INDEX chq_retiring (epoch=?)' in plan, plan
+            assert 'TEMP B-TREE' not in plan
+            assert db.execute('SELECT count(*) FROM channel_requests WHERE ended IS NULL').fetchone()[0] == 0
+            assert sum(stmt.startswith('UPDATE channel_requests SET state=') for stmt in set(traced)) == expected
+
+
 def test_claim_waits_for_registry_admission_and_sees_committed_archive(flow):
     ctx, _, provider, post = flow
     req = create(ctx)
