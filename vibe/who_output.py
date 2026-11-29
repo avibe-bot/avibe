@@ -28,7 +28,8 @@ def _state(row):
 
 
 def _session(row, *, full=False):
-    lines = [f"{row['ref']} {row['title']} · {_state(row)} · from {row['from']}"]
+    origin = f" · from {row['from']}" if row["from"] is not None else ""
+    lines = [f"{row['ref']} {row['title']} · {_state(row)}{origin}"]
     own = row["own_line"]
     if own:
         n = own["turns_since"]

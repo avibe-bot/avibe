@@ -275,13 +275,32 @@ def test_cli_set_clear_and_bot_memory_are_local_to_the_test_home(tmp_path, monke
     # Removing the Bot role retains its active Session for reconnection, but
     # it must not reappear as an ordinary Session (including direct lookups).
     with BotService() as service:
+        with service.engine.begin() as conn:
+            run(conn, "assign", "other", "agent_run", "succeeded", bot.session_id)
+            message(
+                conn,
+                "other",
+                "assignment",
+                "harness",
+                "Check the build",
+                AT,
+                {"scheduled_provenance": {"platform_specific": {"task_execution_id": "assign"}}},
+            )
         service.remove_bot("product")
+    child = json.loads(invoke("--session-id", "other", "--json")[1])["session"]
+    assert child["from_session_id"] is None and child["from"] is None
+    header = invoke("--session-id", "other")[1].splitlines()[0]
+    assert "from" not in header and "product" not in header
     assert "ses_product" not in invoke("--all", "--json")[1]
     assert invoke("--session-id", "ses_product")[0] == 1
     monkeypatch.setenv("AVIBE_SESSION_ID", "ses_product")
     assert invoke("set", "No longer a Bot")[0] == 1
     with BotService() as service:
         service.set_bot("product", display_name="Product")
+    monkeypatch.delenv("AVIBE_SESSION_ID")
+    child = json.loads(invoke("--session-id", "other", "--json")[1])["session"]
+    assert (child["from_session_id"], child["from"]) == ("ses_product", "@<bot:product>")
+    assert "from @<bot:product>" in invoke("--session-id", "other")[1]
     assert json.loads(invoke("--session-id", "ses_product", "--json")[1])["session"]["ref"] == "@<bot:product>"
 
 

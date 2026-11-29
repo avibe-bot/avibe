@@ -369,7 +369,7 @@ class Roster:
                 ids[r["session_id"]] = None
                 if len(ids) > COUNT_WINDOW:
                     break
-        return [sid for sid in ids if not self.hidden(sid)]
+        return [sid for sid in ids if not self.hidden(sid)], len(ids) > COUNT_WINDOW
 
     def detail(self, sid):
         row = self.session(sid)
@@ -392,13 +392,16 @@ class Roster:
             )
         ]
         defs.extend(("Task", n) for n in self.tasks(sid))
-        children = self.children(sid)
+        children, more_children = self.children(sid)
         waits = [f'{kind} "{_cut(name, 80)}"' for kind, name in defs[:2]]
         if len(defs) > 2:
             waits.append(f"+{min(len(defs), COUNT_WINDOW) - 2}{'+' if len(defs) > COUNT_WINDOW else ''}")
         waits.extend("you" if c == self.caller else self.ref(c) for c in children[:3])
-        if len(children) > 3:
-            waits.append(f"+{min(len(children), COUNT_WINDOW) - 3}{'+' if len(children) > COUNT_WINDOW else ''}")
+        if len(children) > 3 or more_children:
+            waits.append(f"+{max(0, min(len(children), COUNT_WINDOW) - 3)}{'+' if more_children else ''}")
+        from_label = "the user" if not parent else "you" if parent == self.caller else self.ref(parent)
+        if self.hidden(parent):
+            parent = from_label = None
         return dict(
             session_id=sid,
             ref=self.ref(sid),
@@ -407,7 +410,7 @@ class Roster:
             state_since=since,
             age_seconds=_seconds(self.now, since),
             from_session_id=parent,
-            **{"from": "you" if parent and parent == self.caller else self.ref(parent) if parent else "the user"},
+            **{"from": from_label},
             doing=own["text"] if own and not own["possibly_stale"] else goal,
             own_line=own,
             last=last or None,
@@ -431,11 +434,11 @@ class Roster:
             matter_count=len(matters),
         )
         if detail:
-            ids = self.children(bot.session_id)
+            ids, more_children = self.children(bot.session_id)
             out.update(
                 matters=matters[: ALL_LIMIT if all_rows else 4],
                 open_count=min(len(ids), COUNT_WINDOW),
-                open_count_is_lower_bound=len(ids) > COUNT_WINDOW,
+                open_count_is_lower_bound=more_children,
                 dispatched=[self.detail(i) for i in ids[: ALL_LIMIT if all_rows else ROW_LIMIT] if self.session(i)],
             )
         return out
@@ -504,7 +507,8 @@ class Roster:
                 ):
                     activity[r["id"]] = r["last_active_at"]
                     yours.add(r["id"])
-            yours.update(self.children(self.caller))
+            children, _ = self.children(self.caller)
+            yours.update(children)
             # Lead with this caller's distinct peers, not a sample of the entire
             # machine or the time a receipt last touched the pair. Each peer costs
             # one Session PK lookup, irrespective of the number of dispatches.
