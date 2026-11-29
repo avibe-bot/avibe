@@ -133,6 +133,7 @@ from storage.background import (
     WATCH_HOOK_OUTCOME_WAITER_FAILURE,
     definition_owner_session_id,
     failure_owner_session_id,
+    TASK_FAILURE_OWNER_KEY,
     snapshot_task_failure_owner,
     is_watch_failure_report,
     command_run_failure_policy,
@@ -2572,22 +2573,25 @@ class TaskExecutionStore:
             request_id, COMMAND_WORKER_METADATA_KEY, identity
         )
 
-    def record_command_snapshot(
-        self,
-        request_id: str,
-        snapshot: Optional[dict[str, Any]],
-        *,
-        on_failure: Optional[str] = None,
-    ) -> bool:
-        """Re-stamp what this in-flight fire is about to run.
+    def record_task_execution_snapshot(self, request: TaskExecutionRequest, task: ScheduledTask) -> bool:
+        """Pin the owner, authority and command policy of the definition actually dispatched.
 
-        See ``SQLiteBackgroundTaskStore.record_command_snapshot``.
+        Task execution reloads the definition; enqueue may have seen an older version
+        or, for a raw manual request, only its id. Write before any command or Turn
+        can run (and settle elsewhere). Watch requests never reload their definition.
         """
-
-        return self._merge_inflight_metadata(
-            request_id, COMMAND_SNAPSHOT_METADATA_KEY, snapshot,
-            also_set={"on_failure": on_failure} if on_failure is not None else None,
-        )
+        metadata = task.metadata or {}
+        owner = snapshot_task_failure_owner(metadata, task.session_id, task.session_policy, request.id)
+        facts = {
+            COMMAND_SNAPSHOT_METADATA_KEY: command_snapshot(task),
+            "on_failure": task.on_failure if task.has_command else None,
+            "created_by": metadata.get("created_by"),
+        }
+        prior = request.metadata or {}
+        changes = {key: value for key, value in facts.items() if prior.get(key) != value}
+        if prior.get(TASK_FAILURE_OWNER_KEY) == owner and not changes:
+            return True
+        return self._merge_inflight_metadata(request.id, TASK_FAILURE_OWNER_KEY, owner, also_set=changes)
 
     def _merge_inflight_metadata(
         self,
@@ -2838,10 +2842,16 @@ class TaskExecutionStore:
         schedule_missed: bool = False,
     ) -> Optional[TaskExecutionRequest]:
         run_metadata = dict(metadata or {})
+        request_id = uuid4().hex[:12]
         if drop_definition_resource_context:
-            snapshot_task_failure_owner(run_metadata, session_id, session_policy)
+            from storage.resource_access_service import RESOURCE_USER_CONTEXT_METADATA_KEY
+
+            run_metadata[TASK_FAILURE_OWNER_KEY] = snapshot_task_failure_owner(
+                run_metadata, session_id, session_policy, request_id
+            )
+            run_metadata.pop(RESOURCE_USER_CONTEXT_METADATA_KEY, None)
         request = TaskExecutionRequest(
-            id=uuid4().hex[:12],
+            id=request_id,
             request_type=run_type,
             task_id=definition_id,
             session_key=session_key,
@@ -3904,7 +3914,7 @@ class TaskExecutionStore:
 
         ``complete`` composes that payload from the caller's ``TaskExecutionRequest``,
         which is the copy taken at ENQUEUE: every in-flight write went to the processing
-        file and to nothing the caller holds. ``record_command_snapshot`` is one --
+        file and to nothing the caller holds. ``record_task_execution_snapshot`` is one --
         SCT-028's re-stamp of the command the executor really spawned, after its
         post-claim reload of the definition -- so starting from the request alone
         discarded it, and the completed run reported the definition as it stood BEFORE
@@ -4544,28 +4554,6 @@ class ScheduledTaskService:
         except Exception:
             logger.debug(
                 "failed to clear command worker for %s", execution_id, exc_info=True
-            )
-
-    def _record_executed_command(self, execution_id: str, task: ScheduledTask) -> None:
-        """Correct the run's command snapshot to the definition actually being run.
-
-        The enqueue stamped the definition as it stood THEN; this stamps it as it
-        stands at the moment of execution, which is the copy the fire will really
-        spawn (``_execute_claimed_request`` re-reads the definition after claiming).
-        An edit committed in that window otherwise left the notice, the escalation
-        prompt and the Workbench run detail naming a command that never ran.
-
-        Best-effort like the worker stamp: a store hiccup must degrade the record,
-        not fail a command that is about to run correctly.
-        """
-
-        try:
-            self.request_store.record_command_snapshot(
-                execution_id, command_snapshot(task), on_failure=task.on_failure
-            )
-        except Exception:
-            logger.debug(
-                "failed to record executed command for %s", execution_id, exc_info=True
             )
 
     def _reap_orphaned_command_workers(self) -> None:
@@ -6734,6 +6722,21 @@ class ScheduledTaskService:
         # completed delivery. The expectation makes the loser a no-op instead.
         expect = notice_write_expectation(notice)
 
+        origin_id = notice.get("harness_failure_origin_run_id")
+        origin = None
+        if origin_id and origin_id != run_id:
+            origin = await self._run_runtime_sync(store.get_run, origin_id)
+        origin_run = origin or run
+        origin_kind = origin_run.get("run_type") or origin_run.get("request_type")
+        if (origin_run.get("delivery_id") and (
+            origin_kind == "task_escalation" or origin_run.get("source_kind") == "harness_failure_report"
+            or is_watch_failure_report(origin_kind, origin_run.get("metadata"))
+        ) and await self._run_runtime_sync(store.failure_report_accepted, origin_run["delivery_id"])):
+            # A failed subsequent Turn is not a failed handoff. The Agent already
+            # received this report; neither notify the user nor start another Turn.
+            await self._run_runtime_sync(store.update_owed_failure_notice, run_id, expect=expect,
+                                         state=NOTICE_SKIPPED, skip_reason="owner_accepted")
+            return
         run_type = run.get("run_type") or run.get("request_type")
         policy = command_run_failure_policy(run_type, run.get("metadata"))
         if policy == "none":
@@ -6781,7 +6784,11 @@ class ScheduledTaskService:
         # read failure propagates to the drain loop's per-row handler and the row is
         # retried later, which errs toward one message rather than two.
         turn_id = failure_notices.notice_turn_id(notice)
-        if turn_id and hasattr(store, "turn_callback_state"):
+        if origin_id:
+            # A steered participant's callback answers its sender, not the owner
+            # of the automation that started the failed Turn.
+            callback_status = None
+        elif turn_id and hasattr(store, "turn_callback_state"):
             participant_run_ids = notice.get("turn_participant_run_ids")
             callback_status = await self._run_runtime_sync(
                 store.turn_callback_state,
@@ -6914,7 +6921,12 @@ class ScheduledTaskService:
         # nothing from the counter. ``attempt`` still governs everything BELOW — the
         # backoff instant, ``MAX_ATTEMPTS``, and the dead letter — because those are
         # properties of the row, not of the address.
-        emit = asyncio.ensure_future(self._emit_failure_notice(run, notice, evidence))
+        emitting_run = origin_run
+        if origin_id and origin_id != run_id and origin is None:
+            # The originating Run was removed. Never fall back to broadcasting an
+            # unrelated participant's private diagnostics to its delivery address.
+            emitting_run = {"id": origin_id, "run_type": "scheduled"}
+        emit = asyncio.ensure_future(self._emit_failure_notice(emitting_run, notice, evidence))
         try:
             delivered = await asyncio.wait_for(
                 emit, timeout=failure_notices.NOTICE_DELIVERY_TIMEOUT_SECONDS
@@ -7094,21 +7106,21 @@ class ScheduledTaskService:
                 kind = str(run.get("run_type") or run.get("request_type") or "")
         definition_id = run.get("task_id") or run.get("definition_id")
         name, _ = await self._store_step(self._definition_display_fields, definition_id)
-        snapshot = "failure_owner_session_id" in metadata and kind in {"scheduled", "task_run"}
-        owner = (metadata["failure_owner_session_id"] if snapshot else
-                 failure_owner_session_id(run.get("session_id"), run.get("session_policy"), metadata))
         from storage.resource_access_service import HARNESS_ACCESS_FORBIDDEN_CODE, RESOURCE_USER_CONTEXT_METADATA_KEY
 
-        auth = metadata.get(RESOURCE_USER_CONTEXT_METADATA_KEY)
-        if not snapshot and kind in {"scheduled", "task_run"} and owner and auth is None:
-            # Scheduled fires authorize against the definition rather than copying
-            # remote credentials onto every Run. Never infer local authority when
-            # that definition has since disappeared.
-            task = await self._store_step(self.store.get_task, definition_id)
-            if task is None:
-                owner = None
-            else:
-                auth = (task.metadata or {}).get(RESOURCE_USER_CONTEXT_METADATA_KEY)
+        if kind in {"scheduled", "task_run"}:
+            # No current definition can prove the authority of an earlier fire. A
+            # legacy Run without this snapshot therefore only owes a plain notice.
+            snapshot = metadata.get(TASK_FAILURE_OWNER_KEY)
+            owner = auth = None
+            if (isinstance(snapshot, dict) and snapshot.get("run_id") == run["id"]
+                    and RESOURCE_USER_CONTEXT_METADATA_KEY in snapshot):
+                auth = snapshot[RESOURCE_USER_CONTEXT_METADATA_KEY]
+                if (auth is None or isinstance(auth, dict)) and isinstance(snapshot.get("session_id"), str):
+                    owner = snapshot["session_id"]
+        else:
+            owner = failure_owner_session_id(run.get("session_id"), run.get("session_policy"), metadata)
+            auth = metadata.get(RESOURCE_USER_CONTEXT_METADATA_KEY)
         if HARNESS_ACCESS_FORBIDDEN_CODE in (run.get("error"), metadata.get("failure_code")):
             owner = None
         if owner and not is_report and kind != "task_escalation" and not is_watch_failure_report(kind, metadata):
@@ -9142,6 +9154,10 @@ class ScheduledTaskService:
                     or task.last_run_id != request.id
                 ):
                     raise ValueError(self._t("harness.task.scheduleReplaced"))
+                if not await self._store_step(self.request_store.record_task_execution_snapshot, request, task):
+                    # A different terminal owner already settled this Run.
+                    should_complete = False
+                    return
                 task_agent_id = (
                     request.agent_id
                     if task.agent_name and task.agent_name == request.agent_name
@@ -9746,7 +9762,6 @@ class ScheduledTaskService:
             and task.retired_at is not None
             else None
         )
-        await self._store_step(self._record_executed_command, execution_id, task)
 
         spawn_cwd = (
             task.cwd

@@ -2226,11 +2226,12 @@ class SessionTurnManager:
         the usual settlement predicate still honors a deliberate cancellation.
         """
         from core.scheduled_tasks import is_watch_failure_report
-        from storage.background import settle_agent_runs_for_turn_in_connection
+        from storage.background import TEARDOWN_CONDEMNED_RUN_STATUSES, settle_agent_runs_for_turn_in_connection
 
         rows = conn.execute(
             select(agent_runs.c.id, agent_runs.c.run_type, agent_runs.c.source_kind, agent_runs.c.metadata_json)
             .where(agent_runs.c.session_id == delivery["session_id"], agent_runs.c.delivery_id == delivery["id"])
+            .where(agent_runs.c.status.in_(TEARDOWN_CONDEMNED_RUN_STATUSES))
         ).mappings()
         report_ids = []
         for row in rows:

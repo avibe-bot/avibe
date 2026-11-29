@@ -13653,6 +13653,53 @@ def test_execute_request_forwards_request_metadata_into_the_context(
     assert contexts[0].platform_specific["harness_display_prompt"] == "check the deploy"
 
 
+@pytest.mark.parametrize(("run_type", "outcome", "expect_echo"), [
+    ("agent_run", None, False),
+    ("task_escalation", None, False),
+    ("watch", "waiter_failure", False),
+    ("watch", "circuit_repair", False),
+    ("watch", "event", True),
+])
+def test_owner_failure_input_does_not_echo_to_im(monkeypatch, tmp_path, run_type, outcome, expect_echo):
+    """A foreground IM owner receives the full report, but its channel gets no prompt echo."""
+    from core.message_dispatcher import ConsolidatedMessageDispatcher
+    from tests.test_message_dispatcher_scheduled import _StubController
+
+    owner = _make_avibe_session(monkeypatch, tmp_path, platform="slack", scope_type="channel", scope_native_id="C123")
+    controller = _StubController()
+    controller.platform_settings_managers = {"slack": controller.get_settings_manager_for_context(None)}
+    dispatcher = ConsolidatedMessageDispatcher(controller)
+    inputs = []
+
+    async def submit(session_id, context, text, **kwargs):
+        inputs.append((session_id, text))
+        await dispatcher.emit_harness_prompt(context, text)
+        return "started"
+
+    controller.session_turn_gate = SimpleNamespace(submit_scheduled=submit, in_flight={})
+    requests = TaskExecutionStore()
+    service = ScheduledTaskService(controller=controller, store=ScheduledTaskStore(), request_store=requests)
+    prompt = "Inspect this job.\nPrivate command output."
+    if run_type == "agent_run":
+        run = requests.enqueue_agent_run(session_id=owner, message=prompt, source_kind="harness_failure_report")
+    else:
+        run = requests.enqueue_hook_send(
+            session_key="", session_id=owner, session_policy="existing", run_type=run_type, prompt=prompt,
+            metadata={"harness_display_prompt": "Inspect this job.", "watch_hook_outcome": outcome},
+        )
+    claimed = requests.claim(run.id)
+    assert claimed is not None
+    asyncio.run(service._execute_claimed_request(claimed))
+
+    assert inputs == [(owner, prompt)]
+    if expect_echo:
+        assert len(controller.im_client.sent) == 1
+        assert "Inspect this job." in controller.im_client.sent[0][2]
+        assert "Private command output." not in controller.im_client.sent[0][2]
+    else:
+        assert controller.im_client.sent == []
+
+
 def test_claimed_request_hands_its_metadata_to_the_execution(monkeypatch, tmp_path: Path) -> None:
     """The enqueued-request lane is where hook / watch / webhook / escalation runs are
     executed, so the request's own metadata must reach ``_execute_request`` there."""
@@ -20625,9 +20672,9 @@ def test_both_run_stores_settle_a_fire_with_the_command_it_ran(
         claimed = store.claim(queued.id)
         assert claimed is not None, f"{label}: could not claim the fire"
         # The executor's re-stamp: the definition was edited between enqueue and claim.
-        assert store.record_command_snapshot(
-            claimed.id, {"shell": "echo edited", "argv": []}, on_failure="none"
-        ), f"{label}: the executed snapshot did not land on the in-flight row"
+        executed = ScheduledTask.from_dict({**task.to_dict(), "shell_command": "echo edited",
+                                            "metadata": {**task.metadata, "on_failure": "none"}})
+        assert store.record_task_execution_snapshot(claimed, executed), f"{label}: failed to record execution"
 
         assert (
             store.complete(claimed, ok=False, exit_code=7, stderr="edited\n")

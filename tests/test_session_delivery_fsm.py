@@ -976,6 +976,35 @@ def test_fifo_scheduled_segment_does_not_merge_different_source_sessions(manager
     assert _row(engine, str(queued[1].delivery_id))["turn_id"] is None
 
 
+@pytest.mark.parametrize("first_is_report", [False, True])
+def test_queued_owner_report_and_ordinary_prompt_start_separate_turns(managers, first_is_report):
+    manager, _other, engine, _engine_b, starts = managers
+    active, _ = asyncio.run(_activate(manager, text="active"))
+    inputs = []
+    for report in (first_is_report, not first_is_report):
+        text = "private diagnostic" if report else "ordinary request"
+        request = DeliveryRequest(
+            session_id="ses_fsm", priority="p3", content=text,
+            source="harness", author="harness", message_type="harness",
+            metadata={SCHEDULED_PROVENANCE_KEY: {"platform_specific": {
+                "task_trigger_kind": "agent_run", "source_kind": "harness_failure_report" if report else "cli",
+            }}},
+        )
+        result = asyncio.run(manager.deliver(request, context=_context()))
+        inputs.append((text, result.delivery_id))
+
+    assert asyncio.run(manager.terminalize_turn(active))
+    assert [text for turn, text in starts if turn != active] == [inputs[0][0]]
+    assert _row(engine, inputs[1][1])["state"] == "queued"
+    first_turn = _row(engine, inputs[0][1])["turn_id"]
+    context = _context()
+    context.platform_specific.update(turn_token=first_turn, agent_runtime_turn_token=f"runtime-{first_turn}")
+    manager.on_native_start(context, backend="codex", runtime_key=f"key-{first_turn}", runtime_turn_id=f"runtime-{first_turn}")
+    assert asyncio.run(manager.terminalize_turn(first_turn))
+    assert [text for turn, text in starts if turn != active] == [text for text, _ in inputs]
+    assert _row(engine, inputs[1][1])["turn_id"] != first_turn
+
+
 @pytest.mark.anyio
 async def test_scheduled_submit_passes_metadata_separately_to_native_steering(managers) -> None:
     manager, _other, engine, _engine_b, _starts = managers
@@ -6640,15 +6669,16 @@ def _insert_queued_delivery_with_run(
             )
 
 
-@pytest.mark.parametrize("denied_when", ["fifo_claim", "native_start"])
+@pytest.mark.parametrize(("denied_when", "cancel_requested"), [("fifo_claim", 0), ("native_start", 0), ("fifo_claim", 1)])
 def test_access_refused_report_handoff_owes_failure_instead_of_silent_cancellation(
-    managers, monkeypatch, denied_when: str,
+    managers, monkeypatch, denied_when: str, cancel_requested: int,
 ) -> None:
     """An ACL change can refuse a report before or after claim; neither starts a Turn."""
     manager, _other, engine, _engine_b, starts = managers
     delivery_id = delivery_store.new_delivery_id()
     _insert_queued_delivery_with_run(
         engine, delivery_id=delivery_id, text="triage", now="2026-08-01T00:00:01Z", run_id="report",
+        cancel_requested=cancel_requested,
     )
     with engine.begin() as conn:
         conn.execute(update(agent_runs).where(agent_runs.c.id == "report").values(
@@ -6667,9 +6697,13 @@ def test_access_refused_report_handoff_owes_failure_instead_of_silent_cancellati
     assert _row(engine, delivery_id)["state"] == "retired"
     with engine.connect() as conn:
         run = conn.execute(select(agent_runs).where(agent_runs.c.id == "report")).mappings().one()
-    assert run["status"] == "failed"
-    assert run["error"] == "remote_project_access_forbidden"
-    assert json.loads(run["metadata_json"])["owed_failure_notice"]["state"] == "pending"
+    if cancel_requested:
+        assert run["status"] == "canceled"
+        assert "owed_failure_notice" not in json.loads(run["metadata_json"])
+    else:
+        assert run["status"] == "failed"
+        assert run["error"] == "remote_project_access_forbidden"
+        assert json.loads(run["metadata_json"])["owed_failure_notice"]["state"] == "pending"
 
 
 @pytest.mark.parametrize(

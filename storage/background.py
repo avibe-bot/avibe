@@ -412,17 +412,21 @@ def failure_owner_session_id(session_id: Any, session_policy: Any, metadata: Any
     return definition_owner_session_id(metadata)
 
 
-def snapshot_task_failure_owner(metadata: dict[str, Any], session_id: Any, session_policy: Any) -> None:
+TASK_FAILURE_OWNER_KEY = "task_failure_owner"
+
+
+def snapshot_task_failure_owner(metadata: dict[str, Any], session_id: Any, session_policy: Any,
+                                run_id: str) -> dict[str, Any]:
+    """Bind a deferred handoff to this fire, independently of its execution Session."""
     from storage.resource_access_service import RESOURCE_USER_CONTEXT_METADATA_KEY
 
-    # A deferred failure handoff must survive a deleted or edited definition,
-    # without executing a remote creator's work as local. Only a fire that can
-    # hand off needs to keep that authority. The key's presence distinguishes
-    # new Runs from those that predate this snapshot (including local Runs).
     owner = failure_owner_session_id(session_id, session_policy, metadata)
-    metadata["failure_owner_session_id"] = owner
-    if owner is None:
-        metadata.pop(RESOURCE_USER_CONTEXT_METADATA_KEY, None)
+    auth = metadata.get(RESOURCE_USER_CONTEXT_METADATA_KEY)
+    if RESOURCE_USER_CONTEXT_METADATA_KEY in metadata and not isinstance(auth, dict):
+        owner = None  # Malformed provenance is not a local grant.
+    # The id distinguishes runtime provenance from free-form definition metadata
+    # copied verbatim to a legacy Run. Null authority explicitly records local.
+    return {"run_id": run_id, "session_id": owner, RESOURCE_USER_CONTEXT_METADATA_KEY: auth if owner else None}
 
 
 def task_resume_block(metadata: Any, session_id: Any) -> Optional[dict[str, str]]:
@@ -4661,7 +4665,12 @@ class SQLiteBackgroundTaskStore:
                     and values.get("run_type") == "scheduled"
                     and definition["definition_type"] == "scheduled"
                 ):
-                    snapshot_task_failure_owner(metadata, definition["session_id"], definition["session_policy"])
+                    from storage.resource_access_service import RESOURCE_USER_CONTEXT_METADATA_KEY
+
+                    metadata[TASK_FAILURE_OWNER_KEY] = snapshot_task_failure_owner(
+                        metadata, definition["session_id"], definition["session_policy"], values["id"]
+                    )
+                    metadata.pop(RESOURCE_USER_CONTEXT_METADATA_KEY, None)
                 # Internal Run provenance: a definition's free-form metadata
                 # cannot claim that this enqueue owned the lifecycle transition.
                 metadata.pop(TASK_SCHEDULE_CONSUMED_METADATA_KEY, None)
@@ -5478,6 +5487,13 @@ class SQLiteBackgroundTaskStore:
                     counts[state] += value
                 counts["total"] += value
         return counts
+
+    def failure_report_accepted(self, delivery_id: str) -> bool:
+        """Native acceptance, unlike an outbox enqueue, proves the Agent got the report."""
+        with self.engine.connect() as conn:
+            return conn.execute(
+                select(message_deliveries.c.state).where(message_deliveries.c.id == delivery_id)
+            ).scalar_one_or_none() == "accepted"
 
     def get_run(self, run_id: str) -> Optional[dict[str, Any]]:
         from core.notification_categories import category_expression

@@ -55,6 +55,8 @@ def test_losing_an_unadmitted_report_owner_owes_exactly_one_fallback(tmp_path: P
                                               reclaim_mode=RECLAIM_PAUSE, reclaim_reason="new_session") == 1
     assert requests.get_run(report.id)["status"] == "failed"
     assert db.owed_failure_notice(report.id)["state"] == "pending"
+    # Workbench timestamps have second precision; advance to the next eligible drain tick.
+    db.update_owed_failure_notice(report.id, next_attempt_at=None)
     asyncio.run(service._drain_failure_notices())
     asyncio.run(service._drain_failure_notices())
     assert [(m["session_id"], m["type"]) for m in _persisted_messages()] == [(WORKSPACE_NOTICE_SESSION_ID, "notify")], db.owed_failure_notice(report.id)
@@ -63,8 +65,8 @@ def test_losing_an_unadmitted_report_owner_owes_exactly_one_fallback(tmp_path: P
         assert db.owed_failure_notice(parent.id) == receipt
 
 
-@pytest.mark.parametrize("cancel", ["explicit", "already_accepted"])
-def test_archive_does_not_invent_a_fallback_for_declined_or_accepted_work(tmp_path: Path, cancel: str):
+@pytest.mark.parametrize("cancel", ["explicit", "native_start_in_flight"])
+def test_archive_does_not_invent_a_fallback_for_declined_or_possibly_accepted_work(tmp_path: Path, cancel: str):
     requests = TaskExecutionStore()
     db = requests.sqlite_backend
     owner = _bare_watch_session_row(workdir=tmp_path, anchor="owner")
@@ -73,19 +75,21 @@ def test_archive_does_not_invent_a_fallback_for_declined_or_accepted_work(tmp_pa
     if cancel == "explicit":
         db.cancel_run(report.id)
     else:
-        from storage.message_deliveries import insert_delivery
+        from storage.message_deliveries import claim_start_batch
 
         with db.engine.begin() as conn:
-            delivery = insert_delivery(conn, session_id=owner, delivery_id="accepted1", priority="p3",
-                                       state="accepted", snapshot={}, dispatch_text="report")
+            delivery = enqueue_queued(conn, scope_id=None, session_id=owner, text="report")
             assert attach_agent_run_delivery_in_connection(conn, report.id, session_id=owner, delivery_id=delivery["id"])
+            claim_start_batch(conn, session_id=owner, backend="codex", turn_id="started1",
+                              deliveries=[delivery], dispatch_text="report")
     with db.engine.begin() as conn:
         archive_session(conn, owner)
     assert db.owed_failure_notice(report.id) is None
 
 
 @pytest.mark.parametrize("kind", ["watch", "task_escalation"])
-def test_legacy_report_is_durably_bound_to_creator_at_claim_not_only_in_memory(tmp_path: Path, kind: str):
+@pytest.mark.parametrize("delivery_owned", [False, True])
+def test_legacy_report_is_durably_bound_to_creator_at_claim_not_only_in_memory(tmp_path: Path, kind: str, delivery_owned: bool):
     requests = TaskExecutionStore()
     db = requests.sqlite_backend
     owner = _bare_watch_session_row(workdir=tmp_path, anchor="owner")
@@ -98,6 +102,14 @@ def test_legacy_report_is_durably_bound_to_creator_at_claim_not_only_in_memory(t
         # Released SQLite outbox: the success-only Session is already on this row.
         conn.execute(update(agent_runs).where(agent_runs.c.id == report.id).values(
             session_id=success_session, session_policy="create_once", deliver_key="slack::channel::success"))
+        if delivery_owned:
+            delivery = enqueue_queued(conn, scope_id=None, session_id=success_session, text="report")
+            assert attach_agent_run_delivery_in_connection(conn, report.id, session_id=success_session, delivery_id=delivery["id"])
+    if delivery_owned:
+        assert requests.claim(report.id) is None
+        row = requests.get_run(report.id)
+        assert (row["session_id"], row["delivery_id"]) == (success_session, delivery["id"])
+        return
     assert requests.claim(report.id).session_id == owner
     with db.engine.begin() as conn:
         delivery = enqueue_queued(conn, scope_id=None, session_id=owner, text="report")
