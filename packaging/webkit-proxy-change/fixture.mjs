@@ -318,7 +318,10 @@ function failureListener(kind, port) {
       const c = byHost.get(host);
       if (!c) { client.destroy(); return; }
       log(kind === 'refuse' ? 'proxy_refused' : 'proxy_stall_connect', {port, connection, case:c.id, host, target});
-      if (kind === 'refuse') client.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+      // A gate cell's refusal is the App's listener with no leg to offer: 502.
+      if (kind === 'refuse') client.end(c.action?.startsWith('gate')
+        ? 'HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n'
+        : 'HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
     });
     client.on('close', () => { stalledClients.delete(client); log('failure_listener_close', {connection}); });
     client.on('error', () => stalledClients.delete(client));

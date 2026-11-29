@@ -640,7 +640,7 @@ final class WebKitProxyChangeTests: XCTestCase {
             // And left alone for a while: does anything end by itself?
             try await Task.sleep(for: .seconds(20))
             _ = try await browser.fetch("after-idle-20s")
-        case "gateReturn", "gateControl", "gateCap", "gateExpired", "gateRedirect":
+        case "gateReturn", "gateReturnLong", "gateControl", "gateCap", "gateExpired", "gateRedirect":
             // The built page, through the route to the port, signed in.
             await browser.route("direct", allowFailover: fixture.allowFailover ?? true)
             try await browser.open(fixture.path ?? "/")
@@ -661,7 +661,8 @@ final class WebKitProxyChangeTests: XCTestCase {
             var failure: Error?
             do {
                 guard closed["ok"] as? Bool == true else { throw ProbeError("the port was not closed: \(closed)") }
-                try await Task.sleep(for: .seconds(2))
+                // `gateReturnLong`: hidden as long as the in-flight cells are.
+                try await Task.sleep(for: .seconds(fixture.action == "gateReturnLong" ? 6 : 2))
                 if fixture.action == "gateExpired" {
                     let gate1 = try await control("/gate-session?host=\(fixture.host)&state=missing")
                     await browser.record("session", gate1)
@@ -691,6 +692,12 @@ final class WebKitProxyChangeTests: XCTestCase {
                 try await Task.sleep(for: .seconds(8))
                 let gate5 = try await control("/gate-summary?host=\(fixture.host)&since=\(mark)")
                 await browser.record("after-return", gate5)
+                if fixture.action == "gateReturnLong" {
+                    // When does the stream come back after a longer stay?
+                    try await Task.sleep(for: .seconds(14))
+                    let gate9 = try await control("/gate-summary?host=\(fixture.host)&since=\(mark)")
+                    await browser.record("after-22s", gate9)
+                }
                 if fixture.action == "gateExpired" || fixture.action == "gateRedirect" {
                     // Run 46133326060: no sign-in within these 8 s. Whether one
                     // comes later, by a read the page makes by itself.
@@ -705,7 +712,8 @@ final class WebKitProxyChangeTests: XCTestCase {
             let reopened = try await control("/proxy-listener?state=open&host=\(fixture.host)")
             if failure != nil { await browser.record("listener-open", reopened) }
             if let failure { throw failure }
-        case "gateInflight", "gateInflightPage":
+        case "gateInflight", "gateInflightPage", "gateInflightNoFailover", "gateInflightPageNoFailover",
+             "gateInflightNoFailover502":
             // What becomes of a request that is in flight when the App cuts
             // its connections and closes its port at the background (field,
             // 2026-11-29: after a return the page was on a connection of
@@ -720,7 +728,12 @@ final class WebKitProxyChangeTests: XCTestCase {
             guard (loaded["requests"] as? Int ?? 0) > 0, loaded["origin"] as? Int == 0
             else { throw ProbeError("the page did not load through the port: \(loaded)") }
             let before = (try await control("/gate-mark"))["count"] as? Int ?? 0
-            if fixture.action == "gateInflight" {
+            // The candidate fix: no fail-over on the route while the App is
+            // in the background (`…NoFailover…`), put back at the return.
+            let noFailover = fixture.action.contains("NoFailover")
+            let testReads = fixture.action == "gateInflight" || fixture.action == "gateInflightNoFailover"
+                || fixture.action == "gateInflightNoFailover502"
+            if testReads {
                 // Three reads the test starts from the page and the instance
                 // answers after 8 s: two GETs and a POST.
                 let start = "(()=>{window.__inflight={};for(const [k,m] of [['get','GET'],['get2','GET'],['post','POST']]){const t=performance.now();window.__inflight[k]={state:'pending'};fetch('/api/gate-slow?ms=8000&id='+k,{method:m,cache:'no-store'}).then(r=>{window.__inflight[k]={state:'answered',status:r.status,via:r.headers.get('x-avibe-via'),ms:Math.round(performance.now()-t)}},e=>{window.__inflight[k]={state:'failed',error:String(e),ms:Math.round(performance.now()-t)}});}return {ok:true,count:3}})()"
@@ -746,6 +759,10 @@ final class WebKitProxyChangeTests: XCTestCase {
             let hidden = await browser.setVisible(false)
             await browser.record("hidden", hidden)
             let mark = (try await control("/gate-mark"))["count"] as? Int ?? 0
+            if noFailover {
+                // Written before anything is cut, as the App would.
+                await browser.route("direct", allowFailover: false)
+            }
             let closed = try await control("/proxy-listener?state=closed&host=\(fixture.host)")
             await browser.record("listener-closed", closed)
             var failure: Error?
@@ -757,7 +774,7 @@ final class WebKitProxyChangeTests: XCTestCase {
                 try await Task.sleep(for: .seconds(5))
                 let later = try await control("/gate-summary?host=\(fixture.host)&since=\(mark)")
                 await browser.record("closed-6s", later)
-                if fixture.action == "gateInflight" {
+                if testReads {
                     _ = try? await browser.observe("inflight-hidden", expression: "({ok:true, ...window.__inflight})")
                 } else {
                     let unslowed = try await control("/gate-slow?host=\(fixture.host)&ms=0")
@@ -773,16 +790,35 @@ final class WebKitProxyChangeTests: XCTestCase {
                 let opened = try await control("/proxy-listener?state=open&host=\(fixture.host)")
                 await browser.record("listener-open", opened)
                 guard opened["ok"] as? Bool == true else { throw ProbeError("the port was not opened again: \(opened)") }
+                if fixture.action == "gateInflightNoFailover502" {
+                    // The fake-IP case: back in front the listener has no
+                    // leg to offer and answers 502, with fail-over allowed
+                    // again. The page must work, on WebKit's own path.
+                    await browser.route("refuse", allowFailover: true)
+                } else if noFailover {
+                    await browser.route("direct", allowFailover: true)
+                }
                 _ = try await browser.observe("bridge-answers", expression: "window.__gate.hold(false)")
                 try await Task.sleep(for: .seconds(8))
                 let after = try await control("/gate-summary?host=\(fixture.host)&since=\(back)")
                 await browser.record("after-return", after)
-                if fixture.action == "gateInflight" {
+                // When the stream comes back, if it had not by then.
+                try await Task.sleep(for: .seconds(14))
+                let late = try await control("/gate-summary?host=\(fixture.host)&since=\(back)")
+                await browser.record("after-22s", late)
+                if noFailover {
+                    // The first minute after the return, whole.
+                    try await Task.sleep(for: .seconds(38))
+                    let minute = try await control("/gate-summary?host=\(fixture.host)&since=\(back)")
+                    await browser.record("after-60s", minute)
+                }
+                if testReads {
                     _ = try? await browser.observe("inflight-final", expression: "({ok:true, ...window.__inflight})")
                 }
                 _ = try? await browser.observe("page-after", expression: "window.__gate.snapshot()")
             } catch { failure = error }
-            // Opened and unslowed again whatever happened above.
+            // Opened, unslowed and with fail-over again whatever happened above.
+            await browser.route("direct", allowFailover: true)
             _ = try? await control("/gate-slow?host=\(fixture.host)&ms=0")
             let reopened = try await control("/proxy-listener?state=open&host=\(fixture.host)")
             if failure != nil { await browser.record("listener-open", reopened) }
