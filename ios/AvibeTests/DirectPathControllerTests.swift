@@ -528,9 +528,7 @@ final class DirectPathControllerTests: XCTestCase {
     /// A request the App itself makes in the background needs fail-over
     /// (its port is closed there): it says so first, the route gets
     /// fail-over back in that turn, once, and keeps it for that stay. The
-    /// next stay in the background starts without it again. An Action
-    /// Button take's load says so too, and an automatic host is not thereby
-    /// one whose choice waits for the next launch.
+    /// next stay in the background starts without it again.
     @MainActor
     func testAnAppRequestInTheBackgroundGetsFailoverBackForThatStay() async throws {
         let harness = try Harness(
@@ -538,7 +536,6 @@ final class DirectPathControllerTests: XCTestCase {
             test: self
         )
         let controller = harness.controller
-        let url = try XCTUnwrap(URL(string: "https://\(one)"))
         try await harness.signIn()
         try await harness.select("instance-1")
         XCTAssertEqual(harness.currentRoutes.map(\.allowFailover), [true])
@@ -569,11 +566,6 @@ final class DirectPathControllerTests: XCTestCase {
         XCTAssertEqual(try ProxyConfigurationWrites.count(), writes + 2)
         harness.enterBackground()
         XCTAssertEqual(harness.currentRoutes.map(\.allowFailover), [false])
-
-        // A take's load is the App's own request.
-        controller.noteVoiceLoad(forInstanceURL: url)
-        XCTAssertEqual(harness.currentRoutes.map(\.allowFailover), [true])
-        XCTAssertFalse(controller.directOnlyNeedsRelaunch(forInstanceURL: url))
     }
 
     /// A request of the App's own that began in front and is still under
@@ -625,8 +617,7 @@ final class DirectPathControllerTests: XCTestCase {
     }
 
     /// 「仅直连和中继」 is as it was: its route has no fail-over in front
-    /// or in the background, and the App's own request does not open it
-    /// (only a voice take does, by its own rule).
+    /// or in the background, and the App's own request does not open it.
     @MainActor
     func testAStrictRouteIsUnchangedByTheBackgroundRule() async throws {
         let harness = try Harness(
@@ -1405,60 +1396,6 @@ final class DirectPathControllerTests: XCTestCase {
         harness.transport.report(.usable(generation: "new"), for: try XCTUnwrap(harness.transport.selections.last))
         try await eventually { controller.isDirectOnlyLinked(forInstanceURL: url) }
         XCTAssertEqual(controller.strictFailureCount(forInstanceURL: url), 0)
-    }
-
-    /// The Action Button's hidden view loads a direct-only host while the
-    /// listener is closed for the background: its route is opened to
-    /// failover and the choice waits for the next launch, in one step, and
-    /// the route stays open after the return (no silent re-strict). The
-    /// page's own kind of load, in the same state, does neither: it cannot
-    /// leave a route without failover.
-    @MainActor
-    func testAVoiceLoadOnAClosedStrictRouteOpensFailoverAndWaitsForTheNextLaunch() async throws {
-        let harness = try Harness(test: self)
-        let url = try XCTUnwrap(URL(string: "https://\(one)"))
-        let controller = harness.controller
-        controller.setDirectOnly(true, forInstanceURL: url)
-        try await harness.signIn()
-        try await harness.select("instance-1")
-        XCTAssertFalse(try XCTUnwrap(harness.currentRoutes.first).allowFailover)
-        harness.enterBackground()
-        try await eventually { controller.listenerState != .ready }
-
-        // The page's view never loads on a held gate; its note changes nothing.
-        controller.noteInstanceLoad(forInstanceURL: url)
-        XCTAssertFalse(controller.directOnlyNeedsRelaunch(forInstanceURL: url))
-        XCTAssertFalse(try XCTUnwrap(harness.currentRoutes.first).allowFailover)
-
-        controller.noteVoiceLoad(forInstanceURL: url)
-        XCTAssertTrue(controller.directOnlyNeedsRelaunch(forInstanceURL: url))
-        XCTAssertTrue(try XCTUnwrap(harness.currentRoutes.first).allowFailover)
-
-        // Back in front with the link up: still open, and not linked as
-        // direct-only, for the rest of this process.
-        harness.enterForeground()
-        try await eventually { controller.listenerState == .ready }
-        try await eventually { harness.transport.selections.count > 1 }
-        harness.transport.report(.usable(generation: "g2"), for: try XCTUnwrap(harness.transport.selections.last))
-        try await Task.sleep(for: .milliseconds(300))
-        XCTAssertTrue(try XCTUnwrap(harness.currentRoutes.first).allowFailover)
-        XCTAssertFalse(controller.isDirectOnlyLinked(forInstanceURL: url))
-        XCTAssertTrue(controller.directOnlyNeedsRelaunch(forInstanceURL: url))
-    }
-
-    /// While the listener serves, a voice load is the page's kind: nothing
-    /// is opened and nothing waits.
-    @MainActor
-    func testAVoiceLoadWhileTheListenerServesChangesNothing() async throws {
-        let harness = try Harness(test: self)
-        let url = try XCTUnwrap(URL(string: "https://\(one)"))
-        let controller = harness.controller
-        controller.setDirectOnly(true, forInstanceURL: url)
-        try await harness.signIn()
-        try await harness.select("instance-1")
-        controller.noteVoiceLoad(forInstanceURL: url)
-        XCTAssertFalse(controller.directOnlyNeedsRelaunch(forInstanceURL: url))
-        XCTAssertFalse(try XCTUnwrap(harness.currentRoutes.first).allowFailover)
     }
 
     @MainActor
@@ -2527,8 +2464,8 @@ final class DirectPathControllerTests: XCTestCase {
 
     // MARK: The load gate
 
-    /// A caller with no runtime (the voice take's hidden WebView) asks by
-    /// instance URL. The answer is the runtime gate's, and it keeps
+    /// A caller with no runtime asks by instance URL. The answer is the
+    /// runtime gate's, and it keeps
     /// answering for a host that is still routed after its runtime closed.
     @MainActor
     func testTheLoadGateByInstanceURLNeedsNoRuntimeAndFollowsTheRouteAndTheListener() async throws {
@@ -2715,94 +2652,6 @@ final class DirectPathControllerTests: XCTestCase {
         squatter.close()
         try await eventually { harness.controller.loadGate(for: runtime) == .open }
         XCTAssertEqual(harness.controller.listenerState, .ready)
-    }
-
-    /// What the Action Button's voice take does with that gate: its client
-    /// waits out a held gate (five seconds) and then loads, so the gate of
-    /// a port that may be someone else's must never read as held. It reads
-    /// as the refusing value, and the client settles on it in the background
-    /// at once and in front after at most `gateWait` (the listener re-binds
-    /// in front, #4241), with no load, and says so.
-    @MainActor
-    func testAVoiceTakeLoadsNothingWhileAStrangerHoldsThePort() async throws {
-        let listening = try listeningSockets()
-        let harness = try Harness(timing: .recovering, test: self)
-        try await harness.signIn()
-        try await harness.select("instance-1")
-        let runtime = try XCTUnwrap(harness.lastOpened)
-        let origin = harness.origin("instance-1")
-        let store = harness.websiteDataStore.identifier
-        let port = try harness.listenerPort(since: listening)
-        let controller = harness.controller
-        // The gate as the voice take asks it: by its own host, on the
-        // current store, with no runtime.
-        let gate: () -> DirectLoadGate = {
-            VoiceCaptureLoadGate.gate(for: origin, store: store, currentStore: store) {
-                controller.loadGate(forInstanceURL: $0)
-            }
-        }
-        XCTAssertEqual(gate(), .open)
-
-        harness.enterBackground()
-        try await eventually { await !LoopbackClient.canConnect(to: port) }
-        let squatter = try ControlListener(
-            family: AF_INET,
-            address: "127.0.0.1",
-            port: port.rawValue,
-            reuseAddress: true
-        )
-        defer { squatter.close() }
-        harness.enterForeground()
-        try await eventually { harness.controller.listenerRecovery?.portMayBeForeign == true }
-        XCTAssertEqual(harness.controller.loadGate(for: runtime), .fault)
-
-        for inFront in [true, false] {
-            if !inFront {
-                harness.enterBackground()
-            }
-            // In the background settled at once; in front after the client's
-            // whole wait (a clock the steps advance), and on the fault, never
-            // on a value that would load.
-            var slept = 0
-            var clock = ContinuousClock.now
-            let settled = await VoiceCaptureInstanceClient.settledGate(
-                gate: gate,
-                isActive: { inFront },
-                sleep: { step in
-                    slept += 1
-                    clock += step
-                },
-                now: { clock }
-            )
-            XCTAssertEqual(settled, .fault, "in front: \(inFront)")
-            XCTAssertEqual(
-                slept,
-                inFront ? Int(VoiceCaptureInstanceClient.gateWait / VoiceCaptureInstanceClient.gateStep) : 0,
-                "in front: \(inFront)"
-            )
-
-            let client = VoiceCaptureInstanceClient(
-                target: VoiceCaptureTarget(
-                    accountID: "account-1",
-                    instanceID: "instance-1",
-                    origin: origin,
-                    storeIdentifier: store
-                ),
-                gate: gate,
-                isActive: { inFront }
-            )
-            do {
-                _ = try await client.status()
-                XCTFail("A voice take loaded against a port that may be someone else's.")
-            } catch {
-                XCTAssertEqual(error as? VoiceCaptureInstanceClient.Failure, .directFault, "in front: \(inFront)")
-            }
-            XCTAssertEqual(client.failures.count, 1, "in front: \(inFront)")
-            XCTAssertTrue(
-                client.failures.first?.contains("direct_fault") == true,
-                "in front: \(inFront), \(client.failures)"
-            )
-        }
     }
 
     /// Backgrounds and returns in quick succession, including a return
@@ -3487,28 +3336,6 @@ extension DirectPathTiming {
         foregroundSeconds: 600,
         retrySeconds: [0.1]
     )
-
-    /// `recovering`, and patient with the background's question to the
-    /// port as well: for a test that asks once and expects the port's own
-    /// answer. With the App's bounds (0.3 s for the port's answer, 3 s for
-    /// the listener's own socket) an answer that arrives late is `fault`
-    /// by design, and a hosted runner stalls for seconds at a time: the
-    /// port refused within 33 ms and the answer still came after the bound.
-    /// Nothing is slept through: the gate answers the moment the listener's
-    /// socket has closed and the port has answered, and these bounds are
-    /// only how long a stalled runner is given before that counts as a
-    /// failure (as `eventually` gives 30 s). One ask is kept, not a retry,
-    /// because a retry would also pass a gate that said `fault` first.
-    /// The App's own two bounds are pinned in
-    /// `testThePortsAnswerDecidesOnlyInTheStayItWasAskedIn`.
-    static let askingThePort = DirectPathTiming(
-        listenerWaitSeconds: 30,
-        rebindSeconds: 10,
-        foregroundSeconds: 600,
-        retrySeconds: [0.1],
-        ownCloseSeconds: 30,
-        portProbeSeconds: 30
-    )
 }
 
 /// The public origin in a test: every host resolves to one public address,
@@ -3848,7 +3675,7 @@ extension DirectPathControllerTests {
         try await eventually { harness.status("instance-1").races.count == 3 }
         XCTAssertEqual(harness.status("instance-1").preferred, .direct)
         var answered: DirectHandoverOutcome?
-        harness.controller.handover(for: harness.origin("instance-1"), other: .voice) { answered = $0 }
+        harness.controller.handover(for: harness.origin("instance-1"), other: .child) { answered = $0 }
         XCTAssertEqual(answered, .skipped(.otherDocuments))
         // And recorded by itself, with what refused it and the path present
         // when it was asked, for this instance's next request only.
@@ -3857,7 +3684,7 @@ extension DirectPathControllerTests {
         let record = try XCTUnwrap(asked.json.first)
         XCTAssertTrue(record.hasPrefix(#"{"age_s":0,"ms":"#), record)
         XCTAssertTrue(
-            record.hasSuffix(#","refused":"other_documents","other":"voice","closed":0,"kept":0,"path":"relay"}"#),
+            record.hasSuffix(#","refused":"other_documents","other":"child","closed":0,"kept":0,"path":"relay"}"#),
             record
         )
         XCTAssertEqual(harness.pathUse.pendingHandovers(for: DirectPathUse.Scope(store: store, host: two)).json, [])
@@ -4020,176 +3847,5 @@ extension DirectPathControllerTests {
         // Nothing of all this told the transport a path had failed.
         XCTAssertTrue(harness.transport.failedTags.isEmpty)
         XCTAssertEqual(harness.transport.openedTags.values.count, 1)
-    }
-}
-
-extension DirectPathControllerTests {
-    // MARK: The background's load check
-
-    /// A load made in the background (a voice take) asks the port itself:
-    /// the synchronous gate cannot know what took the port since the App
-    /// left. In front the two are the same. In the background a refused
-    /// connection leaves the gate's answer, anything that accepts is
-    /// foreign, and neither is asked before the listener's own socket has
-    /// closed. Asking records nothing.
-    @MainActor
-    func testInTheBackgroundAStrangerOnThePortIsForeignAndAClosedPortIsTheGatesOwnAnswer() async throws {
-        let listening = try listeningSockets()
-        let harness = try Harness(timing: .askingThePort, test: self)
-        try await harness.signIn()
-        try await harness.select("instance-1")
-        let controller = harness.controller
-        let routed = try XCTUnwrap(harness.lastOpened).instance.url
-        let unrouted = harness.origin("instance-2").url
-        let port = try harness.listenerPort(since: listening)
-
-        // In front: the synchronous gate, whatever it says.
-        XCTAssertEqual(controller.loadGate(forInstanceURL: routed), .open)
-        let inFront = await controller.backgroundLoadCheck(forInstanceURL: routed)
-        XCTAssertEqual(inFront, .gate(.open))
-
-        // The App leaves, and the gate is asked in the same turn: the
-        // listener's own socket is still open, and would accept. The answer
-        // waits until it has closed, and is then that nothing listens.
-        harness.enterBackground()
-        XCTAssertEqual(controller.loadGate(forInstanceURL: routed), .held)
-        let leaving = await controller.backgroundLoadCheck(forInstanceURL: routed)
-        XCTAssertEqual(leaving, .gate(.held))
-        let stillListening = await LoopbackClient.canConnect(to: port)
-        XCTAssertFalse(stillListening)
-        XCTAssertEqual(controller.listenerState, .closedForBackground)
-
-        // Another process takes the port. The synchronous gate still says
-        // held, on which a background take loads; the port says otherwise.
-        let stranger = try ControlListener(
-            family: AF_INET,
-            address: "127.0.0.1",
-            port: port.rawValue,
-            reuseAddress: true
-        )
-        defer { stranger.close() }
-        XCTAssertEqual(controller.loadGate(forInstanceURL: routed), .held)
-        let taken = await controller.backgroundLoadCheck(forInstanceURL: routed)
-        XCTAssertEqual(taken, .foreign)
-        // Nothing was recorded or changed by asking.
-        XCTAssertEqual(controller.loadGate(forInstanceURL: routed), .held)
-        XCTAssertTrue(controller.listenerFailures.isEmpty)
-        XCTAssertNil(controller.listenerRecovery)
-        XCTAssertEqual(controller.listenerState, .closedForBackground)
-        // A host with no route is not sent to the port: nothing is asked.
-        XCTAssertEqual(controller.loadGate(forInstanceURL: unrouted), .open)
-        let other = await controller.backgroundLoadCheck(forInstanceURL: unrouted)
-        XCTAssertEqual(other, .gate(.open))
-
-        // The stranger lets the port go: nothing listens, the gate's own.
-        stranger.close()
-        try await eventually {
-            await controller.backgroundLoadCheck(forInstanceURL: routed) == .gate(.held)
-        }
-
-        // Back in front the port is the listener's again, and it is not
-        // asked: the answer is the gate's, also while the return is held.
-        harness.enterForeground()
-        let returning = controller.loadGate(forInstanceURL: routed)
-        let asked = await controller.backgroundLoadCheck(forInstanceURL: routed)
-        XCTAssertTrue([DirectBackgroundCheck(returning), .gate(.open)].contains(asked), "\(asked) after \(returning)")
-        try await eventually { controller.listenerState == .ready }
-        let served = await controller.backgroundLoadCheck(forInstanceURL: routed)
-        XCTAssertEqual(served, .gate(.open))
-    }
-
-    /// The wait for the listener's own socket has a bound, and what is
-    /// still unknown at the bound is undecided, for that reason. An attempt to bind that was
-    /// running when the App left is waited for like a close.
-    @MainActor
-    func testInTheBackgroundTheListenersOwnSocketIsWaitedForUpToABound() async throws {
-        // No time at all for the wait: asked in the turn the App leaves,
-        // the listener's socket is still open, and that is all that is known.
-        let impatient = try Harness(
-            timing: DirectPathTiming(
-                listenerWaitSeconds: 30, rebindSeconds: 10, foregroundSeconds: 600,
-                retrySeconds: [0.1], ownCloseSeconds: 0
-            ),
-            test: self
-        )
-        try await impatient.signIn()
-        try await impatient.select("instance-1")
-        let url = try XCTUnwrap(impatient.lastOpened).instance.url
-        impatient.enterBackground()
-        let unknown = await impatient.controller.backgroundLoadCheck(forInstanceURL: url)
-        XCTAssertEqual(unknown, .undecided(.ownSocketOpen))
-        // Once it has closed there is nothing to wait for, bound or not.
-        try await eventually { impatient.controller.listenerState == .closedForBackground }
-        try await eventually {
-            await impatient.controller.backgroundLoadCheck(forInstanceURL: url) == .gate(.held)
-        }
-
-        // No time to ask the port at all: once the App's own socket has
-        // closed, the answer is that the port gave none.
-        let mute = try Harness(
-            timing: DirectPathTiming(
-                listenerWaitSeconds: 30, rebindSeconds: 10, foregroundSeconds: 600,
-                retrySeconds: [0.1], portProbeSeconds: 0
-            ),
-            test: self
-        )
-        try await mute.signIn()
-        try await mute.select("instance-1")
-        let muteURL = try XCTUnwrap(mute.lastOpened).instance.url
-        mute.enterBackground()
-        try await eventually { mute.controller.listenerState == .closedForBackground }
-        let noAnswer = await mute.controller.backgroundLoadCheck(forInstanceURL: muteURL)
-        XCTAssertEqual(noAnswer, .undecided(.noAnswer))
-
-        // The App returns and leaves again at once: the return's attempt to
-        // bind the port is under way. Asked now, the answer waits for that
-        // attempt to end and its socket to close.
-        let listening = try listeningSockets()
-        let harness = try Harness(timing: .askingThePort, test: self)
-        try await harness.signIn()
-        try await harness.select("instance-1")
-        let routed = try XCTUnwrap(harness.lastOpened).instance.url
-        let port = try harness.listenerPort(since: listening)
-        harness.enterBackground()
-        try await eventually { harness.controller.listenerState == .closedForBackground }
-        harness.enterForeground()
-        harness.enterBackground()
-        let waited = await harness.controller.backgroundLoadCheck(forInstanceURL: routed)
-        XCTAssertEqual(waited, .gate(.held))
-        let stillListening = await LoopbackClient.canConnect(to: port)
-        XCTAssertFalse(stillListening)
-        XCTAssertEqual(harness.controller.listenerState, .closedForBackground)
-    }
-
-    /// What the port's answer makes of the gate, case by case.
-    func testThePortsAnswerDecidesOnlyInTheStayItWasAskedIn() {
-        typealias Controller = DirectPathController
-        for gate in [DirectLoadGate.open, .held] {
-            // Refused: nothing listens, so the gate's own answer.
-            XCTAssertEqual(Controller.backgroundCheck(.refused, stay: .same, otherwise: gate), .gate(gate))
-            // Accepted by something: foreign. No answer within the bound, or
-            // the App's own socket not closed in time: undecided, and why.
-            XCTAssertEqual(Controller.backgroundCheck(.accepted, stay: .same, otherwise: gate), .foreign)
-            XCTAssertEqual(Controller.backgroundCheck(.undecided, stay: .same, otherwise: gate), .undecided(.noAnswer))
-            XCTAssertEqual(Controller.backgroundCheck(nil, stay: .same, otherwise: gate), .undecided(.ownSocketOpen))
-            for probe in [DirectPortProbe.accepted, .refused, .undecided, nil] {
-                // Back in front: the listener's own port, and the gate's answer.
-                XCTAssertEqual(Controller.backgroundCheck(probe, stay: .ended, otherwise: gate), .gate(gate))
-                // Away again after a return: nothing was learnt of this stay.
-                XCTAssertEqual(Controller.backgroundCheck(probe, stay: .another, otherwise: gate), .undecided(.stayChanged))
-            }
-        }
-        // A gate that is already a fault is foreign, whatever the port said.
-        XCTAssertEqual(Controller.backgroundCheck(.refused, stay: .same, otherwise: .fault), .foreign)
-        XCTAssertEqual(Controller.backgroundCheck(nil, stay: .ended, otherwise: .fault), .foreign)
-        XCTAssertEqual(DirectBackgroundCheck(.held), .gate(.held))
-        XCTAssertEqual(DirectBackgroundCheck(.fault), .foreign)
-        XCTAssertEqual(DirectPathTiming.standard.portProbeSeconds, 0.3)
-        XCTAssertEqual(DirectPathTiming.standard.ownCloseSeconds, 3)
-        // An ordinary host's first load waits 2 s for the listener (11-27);
-        // the foreground watchdog's bound stays above it.
-        XCTAssertEqual(DirectPathTiming.standard.listenerWaitSeconds, 2)
-        XCTAssertEqual(DirectPathTiming.standard.strictOpenSeconds, 10)
-        XCTAssertGreaterThan(DirectPathTiming.standard.foregroundSeconds, DirectPathTiming.standard.listenerWaitSeconds)
     }
 }

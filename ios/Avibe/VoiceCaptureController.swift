@@ -1211,10 +1211,6 @@ final class VoiceCaptureController {
             case .consentRequired: return Refusal(reason: .consent, needsApp: true)
             case .olderAvibe: return Refusal(reason: .updateAvibe, needsApp: false)
             case .unavailable: return Refusal(reason: .voiceUnavailable, needsApp: false)
-            // The App's local listener cannot serve now (another process holds
-            // its port): it recovers by itself, and the take is sent then.
-            case .directFault:
-                return Refusal(reason: .offline, needsApp: false, transient: true)
             default: return Refusal(reason: .offline, needsApp: false, transient: true)
             }
         } catch {
@@ -1345,9 +1341,6 @@ final class VoiceCaptureController {
             // A "no" given since: stop, send nothing, keep nothing.
             case .consentRequired: return .needsApp(.consent)
             case .signIn: return .needsApp(.signIn)
-            // The listener recovers by itself: sent again then.
-            case .directFault:
-                return .kept(.offline, automatic: true)
             default:
                 let reason: VoiceCaptureAttributes.Reason =
                     take.text == nil && failure != .offline ? .transcriptionFailed : .offline
@@ -2286,7 +2279,6 @@ enum VoiceCaptureLaunch {
             + "byPress=\(byPress ? 1 : 0) scene=\(everActive ? 1 : 0) presses=\(presses) "
             + "session=\(VoiceCaptureAudioState.active ? 1 : 0) launch=\(launchState) "
             + "prevEnd=\(VoiceCaptureEndSwitch.takeLastDecision() ?? "-")"
-            + VoiceCapturePortChecks.line()
         presses += 1
         let session = AVAudioSession.sharedInstance()
         return facts + " " + audioContext(

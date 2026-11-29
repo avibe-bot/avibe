@@ -25,12 +25,14 @@
 		100000000000000000000163 /* DirectMeasure.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000163 /* DirectMeasure.swift */; };
 		100000000000000000000165 /* DirectPathUse.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000165 /* DirectPathUse.swift */; };
 		100000000000000000000167 /* DirectProbation.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000167 /* DirectProbation.swift */; };
+		10000000000000000000016A /* InstanceSessionCopy.swift in Sources */ = {isa = PBXBuildFile; fileRef = 20000000000000000000016A /* InstanceSessionCopy.swift */; };
 		1000000000000000000000F2 /* DirectTransport.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2000000000000000000000F2 /* DirectTransport.swift */; };
 		1000000000000000000000F3 /* DirectConnectListenerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2000000000000000000000F3 /* DirectConnectListenerTests.swift */; };
 		1000000000000000000000F4 /* DirectPathControllerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2000000000000000000000F4 /* DirectPathControllerTests.swift */; };
 		100000000000000000000164 /* DirectMeasureTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000164 /* DirectMeasureTests.swift */; };
 		100000000000000000000166 /* DirectPathUseTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000166 /* DirectPathUseTests.swift */; };
 		100000000000000000000168 /* DirectProbationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000168 /* DirectProbationTests.swift */; };
+		10000000000000000000016B /* InstanceSessionCopyTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 20000000000000000000016B /* InstanceSessionCopyTests.swift */; };
 		100000000000000000000169 /* direct_probation_cases.json in Resources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000169 /* direct_probation_cases.json */; };
 		1000000000000000000000F5 /* DirectPathAppTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2000000000000000000000F5 /* DirectPathAppTests.swift */; };
 		1000000000000000000000F6 /* DirectPublicBackend.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2000000000000000000000F6 /* DirectPublicBackend.swift */; };
@@ -250,12 +252,14 @@
 		200000000000000000000163 /* DirectMeasure.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DirectMeasure.swift; sourceTree = "<group>"; };
 		200000000000000000000165 /* DirectPathUse.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DirectPathUse.swift; sourceTree = "<group>"; };
 		200000000000000000000167 /* DirectProbation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DirectProbation.swift; sourceTree = "<group>"; };
+		20000000000000000000016A /* InstanceSessionCopy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InstanceSessionCopy.swift; sourceTree = "<group>"; };
 		2000000000000000000000F2 /* DirectTransport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DirectTransport.swift; sourceTree = "<group>"; };
 		2000000000000000000000F3 /* DirectConnectListenerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DirectConnectListenerTests.swift; sourceTree = "<group>"; };
 		2000000000000000000000F4 /* DirectPathControllerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DirectPathControllerTests.swift; sourceTree = "<group>"; };
 		200000000000000000000164 /* DirectMeasureTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DirectMeasureTests.swift; sourceTree = "<group>"; };
 		200000000000000000000166 /* DirectPathUseTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DirectPathUseTests.swift; sourceTree = "<group>"; };
 		200000000000000000000168 /* DirectProbationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DirectProbationTests.swift; sourceTree = "<group>"; };
+		20000000000000000000016B /* InstanceSessionCopyTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InstanceSessionCopyTests.swift; sourceTree = "<group>"; };
 		200000000000000000000169 /* direct_probation_cases.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = "../tests/fixtures/direct_probation_cases.json"; sourceTree = "<group>"; };
 		2000000000000000000000F5 /* DirectPathAppTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DirectPathAppTests.swift; sourceTree = "<group>"; };
 		2000000000000000000000F6 /* DirectPublicBackend.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DirectPublicBackend.swift; sourceTree = "<group>"; };
@@ -488,6 +492,7 @@
 				200000000000000000000163 /* DirectMeasure.swift */,
 				200000000000000000000165 /* DirectPathUse.swift */,
 				200000000000000000000167 /* DirectProbation.swift */,
+				20000000000000000000016A /* InstanceSessionCopy.swift */,
 				2000000000000000000000F6 /* DirectPublicBackend.swift */,
 				2000000000000000000000F2 /* DirectTransport.swift */,
 				2000000000000000000000A1 /* FormAccessoryBar.swift */,
@@ -575,6 +580,7 @@
 				200000000000000000000164 /* DirectMeasureTests.swift */,
 				200000000000000000000166 /* DirectPathUseTests.swift */,
 				200000000000000000000168 /* DirectProbationTests.swift */,
+				20000000000000000000016B /* InstanceSessionCopyTests.swift */,
 				2000000000000000000000F7 /* DirectPublicBackendTests.swift */,
 				2000000000000000000000FA /* DeviceDescriptionTests.swift */,
 				2000000000000000000001F1 /* NativeScreenCaptureTests.swift */,
@@ -1095,6 +1101,7 @@
 				100000000000000000000163 /* DirectMeasure.swift in Sources */,
 				100000000000000000000165 /* DirectPathUse.swift in Sources */,
 				100000000000000000000167 /* DirectProbation.swift in Sources */,
+				10000000000000000000016A /* InstanceSessionCopy.swift in Sources */,
 				1000000000000000000000F6 /* DirectPublicBackend.swift in Sources */,
 				1000000000000000000000F2 /* DirectTransport.swift in Sources */,
 				1000000000000000000000A1 /* FormAccessoryBar.swift in Sources */,
@@ -1168,6 +1175,7 @@
 				100000000000000000000164 /* DirectMeasureTests.swift in Sources */,
 				100000000000000000000166 /* DirectPathUseTests.swift in Sources */,
 				100000000000000000000168 /* DirectProbationTests.swift in Sources */,
+				10000000000000000000016B /* InstanceSessionCopyTests.swift in Sources */,
 				1000000000000000000000F7 /* DirectPublicBackendTests.swift in Sources */,
 				1000000000000000000000FA /* DeviceDescriptionTests.swift in Sources */,
 				1000000000000000000001F1 /* NativeScreenCaptureTests.swift in Sources */,
