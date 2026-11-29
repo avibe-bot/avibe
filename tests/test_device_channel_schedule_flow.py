@@ -90,7 +90,8 @@ def test_cli_schedule_through_native_receipt(flow):
     shown = devices.show_request(ctx, req['id'])['request']
     assert (shown['state'], shown['title'], shown['fire_at'], shown['time_zone']) == (
         'done', 'Wake up', claim['args']['fire_at'], 'UTC')
-    assert devices.cancel_request(ctx, req['id']) == {'request': shown}
+    withdrawn = devices.cancel_request(ctx, req['id'])['request']
+    assert withdrawn == {k:shown[k] for k in ('id','capability','operation','device_id','device','state','notified')}
     removal = devices.cancel_item(ctx, 'alarm', req['id'])['request']
     assert removal['operation'] == 'alarm.cancel' and removal['id'] != req['id']
     assert 'title' not in removal

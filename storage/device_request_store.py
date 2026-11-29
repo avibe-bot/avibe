@@ -239,7 +239,7 @@ def _instant(stamp: float) -> str:
     return datetime.fromtimestamp(stamp, timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
-def claim(db, target, now, *, allow_create, exclude, request_id=None, allowed, schedule_only=False):
+def claim(db, target, now, *, allow_create, exclude, request_id=None, allowed, schedule_only=False, first_lease=None):
     """allowed(row) rechecks current capability/grant and originating Session ACL, under registry lock."""
     expire(db, target.epoch, now, schedule_only=schedule_only)
     params = [target.epoch, *PENDING]
@@ -263,6 +263,8 @@ def claim(db, target, now, *, allow_create, exclude, request_id=None, allowed, s
         # lease timestamp shown to its holder. Preserve that value on recovery.
         lease_until = row['lease_until'] if row['lease_until'] is not None else row['deadline']
         if not row['lease_token']:
+            if first_lease is not None:
+                first_lease(row['deadline'])
             lease_until = now + LEASE_SECONDS
             db.execute('UPDATE channel_requests SET lease_token=?, lease_until=? WHERE id=?',
                        (token, lease_until, row['id']))

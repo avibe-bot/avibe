@@ -1,0 +1,96 @@
+"""Two local boundaries: authority at release; command acceptance at commit."""
+from __future__ import annotations
+
+from contextlib import contextmanager
+from contextvars import ContextVar
+
+from core.mobile_health_contract import MobileError
+
+
+_current = ContextVar('device_schedule_admission', default=None)
+
+
+class LeaseDeadline(Exception):
+    """Internal rollback: do not publish the staged first lease."""
+
+
+class Admission:
+    """A per-transaction decision, never a reusable owner proof."""
+    def __init__(self):
+        self.idle_until = None
+        self.first_deadline = None
+        self.push_deadline = None
+        self.ttl = None
+
+    @contextmanager
+    def bind(self):
+        token = _current.set(self)
+        try:
+            yield
+        finally:
+            _current.reset(token)
+
+    def target(self, until):
+        self.idle_until = until if self.idle_until is None else min(self.idle_until, until)
+
+    def first_lease(self, deadline):
+        self.first_deadline = deadline
+
+    def decide(self, *, wall, monotonic, proof, started, attachment=None):
+        # Both clock reads are HERE, after any writer/attachment contention, not
+        # carried over from the scan. A sticky lease has no first_deadline.
+        now = wall()
+        if attachment is not None and attachment.is_set():
+            raise MobileError('poll_detached', 409)
+        if not 0 <= proof.age_seconds + monotonic() - started < 180:
+            raise MobileError('instance_eligibility_unavailable', 503)
+        if self.idle_until is not None and now >= self.idle_until:
+            raise MobileError('link_revoked', 403)
+        if self.first_deadline is not None and now >= self.first_deadline:
+            raise LeaseDeadline
+        if self.push_deadline is not None:
+            self.ttl = int(self.push_deadline - now)
+            if self.ttl <= 0:
+                raise MobileError('push_delivery_unavailable', 409)
+        return now
+
+
+def selected_links(rows, idle):
+    serving = _current.get()
+    if serving is not None:
+        for row in rows:
+            serving.target(row['last_seen'] + idle)
+    return rows
+
+
+class AcceptedReceipt:
+    """The fallback exists iff the private commit returned successfully."""
+    def __init__(self):
+        self.pending = self.accepted = None
+
+    @staticmethod
+    def facts(request):
+        return {k:request[k] for k in ('id','capability','operation','device_id','device','state','notified')}
+
+    def stage(self, response):
+        self.pending = {k:self.facts(v) for k,v in response.items()}
+
+    def committed(self):
+        self.accepted = self.pending
+
+    def observed(self, response):
+        # An authorized later outcome can refine delivery facts, never add
+        # intent to the fallback. Keep both IDs for a withdrawing command.
+        for key, row in response.items():
+            self.accepted[key] = self.facts(row)
+        return response
+
+    @classmethod
+    def run(cls, command, *args):
+        receipt = cls()
+        try:
+            return command(receipt, *args)
+        except Exception:
+            if receipt.accepted is None:
+                raise
+            return receipt.accepted

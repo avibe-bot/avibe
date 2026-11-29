@@ -138,6 +138,56 @@ def test_real_push_wrapper_uses_only_admitted_encryption_keys(flow,monkeypatch,r
         assert json.loads(delivery['data'])['intent']['title'] == 'Wake up'
 
 
+@pytest.mark.parametrize('sticky', [False, True])
+def test_request_deadline_at_final_admission(flow, monkeypatch, sticky):
+    ctx, _, _, post = flow
+    req = create(ctx)
+    first = post(routes.CLAIM_PATH, POLL).json()['requests'][0] if sticky else None
+    base = int(time.time())
+    clock = [base + .1]
+    with MobileStore(existing_only=True).transaction() as db:
+        db.execute('UPDATE channel_requests SET deadline=? WHERE id=?', (base + .2,req['id']))
+    monkeypatch.setattr(service,'time',SimpleNamespace(time=lambda:clock[0],monotonic=time.monotonic))
+    original = queue.claim
+    def scanned(*args, **kw):
+        chosen = original(*args, **kw)
+        assert chosen['requests']
+        clock[0] = base + .3
+        return chosen
+    monkeypatch.setattr(queue,'claim',scanned)
+    released = post(routes.CLAIM_PATH, POLL).json()['requests']
+    if sticky:
+        assert [r['lease_token'] for r in released] == [first['lease_token']]
+    else:
+        assert released == []
+        with MobileStore(existing_only=True).transaction(read_only=True) as db:
+            assert db.execute('SELECT lease_token FROM channel_requests WHERE id=?',(req['id'],)).fetchone()[0] is None
+
+
+@pytest.mark.parametrize('after', [False, True])
+def test_command_acceptance_begins_only_at_confirmed_private_commit(flow, monkeypatch, after):
+    ctx, _, _, _ = flow
+    original = MobileStore.transaction
+    @contextmanager
+    def fault(self, **kw):
+        with original(self, **kw) as db:
+            yield db
+            if kw.get('after_commit') and not after:
+                raise OSError('before commit')
+        if kw.get('after_commit'):
+            raise OSError('after commit during teardown')
+    monkeypatch.setattr(MobileStore,'transaction',fault)
+    if after:
+        accepted = create(ctx)
+        assert set(accepted) == {'id','operation','capability','state','device_id','device','notified'}
+    else:
+        with pytest.raises(OSError, match='before commit'):
+            create(ctx)
+    with MobileStore(existing_only=True).transaction(read_only=True) as db:
+        ids = [r[0] for r in db.execute('SELECT id FROM channel_requests')]
+    assert ids == ([accepted['id']] if after else [])
+
+
 def test_recovery_checks_main_witness_first(flow,monkeypatch):
     ctx, _, _, _ = flow
     with monkeypatch.context() as m:

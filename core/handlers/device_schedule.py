@@ -14,6 +14,7 @@ from sqlalchemy import select
 
 from config.v2_config import V2Config, config_file_lock
 from core import device_channel_contract as wire
+from core.handlers.device_schedule_admission import Admission, AcceptedReceipt, LeaseDeadline, selected_links
 from core.mobile_health_contract import MobileError, integer, object_fields, text
 from storage import device_channel_registry as links, device_request_store as queue, workbench_sessions_service as sessions
 from storage import mobile_read_proof
@@ -56,9 +57,9 @@ def _session(db, sid, authority, *, edit=False):
 
 
 def _rows(db, owner, now):
-    return db.execute(select(links.links).where(links.scoped(links.links, owner), links.links.c.pairing_epoch == owner.pairing_epoch,
+    return selected_links(db.execute(select(links.links).where(links.scoped(links.links, owner), links.links.c.pairing_epoch == owner.pairing_epoch,
         links.links.c.credential_hash.is_not(None), links.links.c.revoked_at.is_(None),
-        links.links.c.last_seen > now-links.IDLE).order_by(links.links.c.device_id)).mappings().all()
+        links.links.c.last_seen > now-links.IDLE).order_by(links.links.c.device_id)).mappings().all(), links.IDLE)
 
 
 _QUEUE_KEY = 'device_channel_queue_incarnation_v1'
@@ -69,7 +70,7 @@ def _incarnation(db):
 
 
 @contextmanager
-def _release(*, ctx=None, token=None, existing_queue=False, registry_write=False, registry_only=False, prepared=False, selected=None, callback=False, attachment=None):
+def _release(*, ctx=None, token=None, existing_queue=False, registry_write=False, registry_only=False, prepared=False, selected=None, callback=False, attachment=None, admission=None, receipt=None):
     from core.handlers.devices import _enabled, _scope
     _enabled()
     auth = _caller(ctx) if token is None else None
@@ -113,11 +114,13 @@ def _release(*, ctx=None, token=None, existing_queue=False, registry_write=False
                 proof.owner_subject and 0 <= proof.age_seconds < 180):
             raise MobileError('instance_eligibility_unavailable', 503)
         owner = links.Owner(binding, instance, proof.owner_subject, pairing)
-        now = int(time.time())
+        admission = admission or Admission()
+        now = time.time()
         row = None
         if token is not None:
             row = links.known_device(db, token, now)
             links.require_owner(row, owner)
+            admission.target(row['last_seen'] + links.IDLE)
         else:
             if auth.is_remote and (auth.subject, auth.instance_id) != (owner.subject, owner.instance):
                 raise MobileError('instance_access_forbidden', 403)
@@ -125,24 +128,23 @@ def _release(*, ctx=None, token=None, existing_queue=False, registry_write=False
         if not links.active_link_locked(db, instance_id=instance, binding=binding, owner_subject=owner.subject,
                                         pairing_epoch=pairing, now=now):
             raise MobileError('device_unavailable', 409)
-        def confirm():
-            if proof.age_seconds + time.monotonic() - started >= 180:
-                raise MobileError('instance_eligibility_unavailable', 503)
-            if row is not None and row['last_seen'] <= int(time.time()) - links.IDLE:
-                raise MobileError('link_revoked', 403)
+        def confirm(attachment=None):
+            return admission.decide(wall=time.time, monotonic=time.monotonic, proof=proof,
+                                    started=started, attachment=attachment)
 
         if registry_only:
-            yield db, None, owner, now, row
+            with admission.bind():
+                yield db, None, owner, now, row
             confirm()
             return
         marker = _incarnation(db)
         if marker is None:
             raise MobileError('private_storage_unavailable', 503)
         store = MobileStore(existing_only=True)
-        with ExitStack() as commit_guard, store.transaction(exclusive=attachment is not None) as private:
+        with (ExitStack() as commit_guard, admission.bind(),
+              store.transaction(exclusive=True, after_commit=receipt.committed if receipt is not None else None) as private):
             queue.require_incarnation(private, json.loads(marker))
-            confirm()
-            yield db, private, owner, int(time.time()), row
+            yield db, private, owner, confirm(), row
             # BEGIN EXCLUSIVE acquired the rollback-journal commit lock before
             # selection. Hold the attachment mutex from the last check through
             # the private COMMIT. Detach cannot pass this admission in between.
@@ -153,7 +155,7 @@ def _release(*, ctx=None, token=None, existing_queue=False, registry_write=False
             if row is not None:
                 db.execute(links.links.update().where(links.links.c.epoch == row['epoch'],
                     links.links.c.credential_hash == row['credential_hash']).values(last_seen=int(time.time())))
-            confirm()
+            confirm(attachment)
 
 
 def _target(row):
@@ -250,27 +252,18 @@ def wait_request(ctx, request_id, seconds):
 
 
 def create_request(ctx, operation, args, *, device=None, wait=0):
-    until = _wait_bound(wait)
+    return AcceptedReceipt.run(_create_command, ctx, operation, args, device, _wait_bound(wait))
+
+
+def _create_command(receipt, ctx, operation, args, device, until):
     with ExitStack() as stack:
-        req, waiter = _create_schedule(stack, ctx, operation, args, device, until)
-        return _accepted(ctx, req, waiter, until)
+        req, waiter = _create_schedule(stack, ctx, operation, args, device, until, receipt)
+        return receipt.observed(_follow_up(ctx, req, waiter, until))
 
 
-def _receipt(request, *, notified=None):
-    # Facts already admitted by this command. Do not redisclose private intent,
-    # target labels or times when a later authorization/readback is unavailable.
-    return {**{k:request[k] for k in ('id','operation','state')},
-            'notified': request['notified'] if notified is None else notified}
-
-
-def _accepted(ctx, request, waiter, until):
-    try:
-        _schedule_changed()
-        return _finish_wait(ctx, request['id'], waiter, until) if waiter else _after_enqueue(ctx, request)
-    except Exception:
-        # The private commit has already succeeded. No post-commit outage may
-        # turn it into a rejected command or an invitation to enqueue again.
-        return {'request': _receipt(request)}
+def _follow_up(ctx, request, waiter, until):
+    _schedule_changed()
+    return _finish_wait(ctx, request['id'], waiter, until) if waiter else _after_enqueue(ctx, request)
 
 
 def _schedule_changed():
@@ -334,16 +327,17 @@ def _after_enqueue(ctx, request):
     # Only the bounded proof fetch happens here, outside transport/config/DB locks.
     # The transport receives no title until it calls admit at its local handoff.
     def admit():
-        with _release(ctx=ctx, existing_queue=True, prepared=True) as (db, private, owner, now, _):
+        admission = Admission()
+        with _release(ctx=ctx, existing_queue=True, prepared=True, admission=admission) as (db, private, owner, now, _):
             row, req = _stored_schedule(private, db, owner, now, request['id'])
             target = exact_native_target(db, owner.binding, owner.subject, row['device_id'])
-            ttl = int(req['deadline'] - time.time())
+            admission.push_deadline = req['deadline']
             if (not target or (row['epoch'], row['credential_hash'], _encryption_target(target)) != reserved_target
                     or (req['operation'], req['args'], req['session_id'], req['deadline']) != intent_facts
                     or req['state'] not in queue.PENDING or req['lease_token'] or not req['alert_reserved']
-                    or ttl <= 0 or present(row, req['operation'], now) or not _deliverable(db, owner, row, req)):
+                    or present(row, req['operation'], now) or not _deliverable(db, owner, row, req)):
                 raise MobileError('push_delivery_unavailable', 409)
-            return encoded, ttl
+        return encoded, admission.ttl
 
     if mobile_read_proof.prepare_schedule_proof():
         try:
@@ -358,15 +352,15 @@ def _after_enqueue(ctx, request):
                     private.execute('UPDATE channel_requests SET notified=1 WHERE id=?', (req['id'],))
                     return {'request': {**queue.public(req), 'notified': True}}
             except Exception:
-                return {'request':_receipt(request, notified=True)}
+                return {'request':{**AcceptedReceipt.facts(request), 'notified':True}}
     return show_request(ctx, request['id'])
 
 
-def _create_schedule(stack, ctx, operation, args, device, until):
+def _create_schedule(stack, ctx, operation, args, device, until, receipt):
     if operation not in {'alarm.create','reminder.create'}:
         raise MobileError('invalid_operation')
     cap = operation.split('.')[0]
-    with _release(ctx=ctx, selected=device) as (db, private, owner, now, _):
+    with _release(ctx=ctx, selected=device, receipt=receipt) as (db, private, owner, now, _):
         eligible = []
         for row in _rows(db, owner, now):
             if device is not None and device != row['device_id']:
@@ -384,7 +378,9 @@ def _create_schedule(stack, ctx, operation, args, device, until):
         row, zone = eligible[0]
         args = wire.schedule_args(args, zone)
         request, _ = queue.create(private, _target(row), operation, args, ctx.session_id, now)
-        return queue.public(request), _reserve_wait(stack, private, row, request, ctx, until)
+        public = queue.public(request)
+        receipt.stage({'request':public})
+        return public, _reserve_wait(stack, private, row, request, ctx, until)
 
 
 def list_items(ctx, capability, *, device=None):
@@ -417,30 +413,35 @@ def show_request(ctx, request_id):
 
 
 def cancel_request(ctx, request_id):
-    with _release(ctx=ctx, existing_queue=True) as (db, private, owner, now, _):
+    return AcceptedReceipt.run(_withdraw_command, ctx, request_id)
+
+
+def _withdraw_command(receipt, ctx, request_id):
+    with _release(ctx=ctx, existing_queue=True, receipt=receipt) as (db, private, owner, now, _):
         row, _ = _stored_schedule(private, db, owner, now, request_id)
-        response = queue.withdraw(private, _target(row), request_id, ctx.session_id, now)
-    try:
-        _schedule_changed()
-        if 'cleanup_request' in response:
-            response['cleanup_request'] = _after_enqueue(ctx, response['cleanup_request'])['request']
-        return response
-    except Exception:
-        return {key:_receipt(value) for key,value in response.items()}
+        receipt.stage(queue.withdraw(private, _target(row), request_id, ctx.session_id, now))
+    _schedule_changed()
+    if 'cleanup_request' in receipt.accepted:
+        cleanup = _after_enqueue(ctx, receipt.accepted['cleanup_request'])['request']
+        receipt.observed({'cleanup_request':cleanup})
+    return receipt.accepted
 
 
 def cancel_item(ctx, capability, item_id, *, device=None, wait=0):
     if capability not in {'alarm', 'reminder'}:
         raise MobileError('invalid_operation')
-    until = _wait_bound(wait)
+    return AcceptedReceipt.run(_cancel_command, ctx, capability, item_id, device, _wait_bound(wait))
+
+
+def _cancel_command(receipt, ctx, capability, item_id, device, until):
     with ExitStack() as stack:
-        req, waiter = _cancel_schedule(stack, ctx, capability, item_id, device, until)
-        return _accepted(ctx, req, waiter, until)
+        req, waiter = _cancel_schedule(stack, ctx, capability, item_id, device, until, receipt)
+        return receipt.observed(_follow_up(ctx, req, waiter, until))
 
 
-def _cancel_schedule(stack, ctx, capability, item_id, device, until):
+def _cancel_schedule(stack, ctx, capability, item_id, device, until, receipt):
     text(item_id)
-    with _release(ctx=ctx, existing_queue=True) as (db, private, owner, now, _):
+    with _release(ctx=ctx, existing_queue=True, receipt=receipt) as (db, private, owner, now, _):
         item = private.execute('SELECT * FROM channel_items WHERE id=? AND capability=?', (item_id, capability)).fetchone()
         if item is not None:
             for row in _rows(db, owner, now):
@@ -449,7 +450,9 @@ def _cancel_schedule(stack, ctx, capability, item_id, device, until):
                 if (item['epoch'], item['device_id'], item['instance_id'], item['subject']) == (
                         row['epoch'], row['device_id'], owner.instance, owner.subject):
                     req, _ = queue.cancel_item(private, _target(row), capability, item_id, ctx.session_id, now)
-                    return queue.public(req), _reserve_wait(stack, private, row, req, ctx, until)
+                    public = queue.public(req)
+                    receipt.stage({'request':public})
+                    return public, _reserve_wait(stack, private, row, req, ctx, until)
         raise MobileError('item_not_found', 404)
 
 
@@ -475,7 +478,8 @@ def claim_once(token, data, *, detached=None):
         while True:
             if detached is not None and detached.is_set():
                 return {'requests': []}
-            with _release(token=token, attachment=detached) as (db, private, owner, now, row):
+            admission = Admission()
+            with _release(token=token, attachment=detached, admission=admission) as (db, private, owner, now, row):
                 if (detached is not None and detached.is_set()) or (installed and row['poll_id'] != poll_id):
                     return {'requests': []}  # superseded by a more recent foreground poll
                 if poll_id and not installed:
@@ -483,7 +487,8 @@ def claim_once(token, data, *, detached=None):
                     # returns work. Only a request that sleeps advertises reach.
                     db.execute(links.links.update().where(links.links.c.epoch==row['epoch']).values(poll_id=None,poll_until=None))
                 claimed = queue.claim(private, _target(row), now, schedule_only=True, allow_create=data['allow_create'], exclude=exclude,
-                                      request_id=data.get('request_id'), allowed=lambda req: _deliverable(db, owner, row, req))
+                                      request_id=data.get('request_id'), allowed=lambda req: _deliverable(db, owner, row, req),
+                                      first_lease=admission.first_lease)
                 if detached is not None and detached.is_set():
                     # No returned lease: abort the private transaction even if the
                     # disconnect arrived during candidate selection.
@@ -500,6 +505,10 @@ def claim_once(token, data, *, detached=None):
             # CLI writers are separate processes. Only the foreground request polls;
             # no store transaction, owner proof or bearer-derived target is reused.
             _poll_sleep(min(remaining, 0.35))
+    except LeaseDeadline:
+        # The candidate scan staged a first lease, but it never committed. A
+        # fresh poll/recovery expires it; retained leases never take this branch.
+        return {'requests': []}
     finally:
         detached.set()
         if installed:
