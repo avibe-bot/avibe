@@ -64,7 +64,7 @@ def test_missing_opencode_agent_hint_does_not_mention_codex():
     assert "Codex" not in sent
 
 
-def test_dispatched_missing_agent_preserves_primary_delivery_in_terminal_contract():
+def test_agent_run_missing_agent_preserves_primary_delivery_in_terminal_contract():
     controller = _StubController()
     handler = MessageHandler(controller)
     context = MessageContext(
@@ -74,7 +74,9 @@ def test_dispatched_missing_agent_preserves_primary_delivery_in_terminal_contrac
         platform_specific={
             "turn_token": "turn-missing-agent",
             "task_execution_id": "run-missing-agent",
-            "task_trigger_kind": "scheduled",
+            # An ordinary Agent Run keeps its immediate notification. Task/Watch
+            # origins instead carry an unacknowledged, owner-routed failure.
+            "task_trigger_kind": "agent_run",
         },
     )
     request = AgentRequest(

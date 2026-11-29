@@ -10815,6 +10815,7 @@ def test_hfr_477_non_owner_manual_failure_preserves_retired_one_shot_projection(
         shell_command="echo manual failure >&2; exit 7",
         cwd=str(tmp_path),
         schedule_type="at",
+        metadata={"on_failure": "auto"},
     )
     if retirement_reason == "schedule_consumed":
         owner = requests.enqueue_task_run(
@@ -11536,8 +11537,11 @@ def test_one_shot_late_executor(tmp_path: Path, monkeypatch, late_seconds, comma
                 await recovered._drain_failure_notices()
                 await recovered._drain_failure_notices()
                 assert len(sent) == 1
-                assert sent[0][0] == "avibe::channel::creator"
-                assert "did not run" in sent[0][1]
+                # The creator ID has no Session row. Its channel is not an owner:
+                # only the workspace gets a plain fallback; the Run keeps the reason.
+                assert sent[0][0] == f"avibe::project::{scheduled_tasks.WORKSPACE_NOTICE_SESSION_ID}"
+                assert task.id in sent[0][1] and "\n" not in sent[0][1]
+                assert "did not run" in owner["error"]
                 assert requests._sqlite.owed_failure_notice(owner["id"])["state"] == "sent"
                 requests._sqlite.enqueue_run({
                     "id": "later-manual-failure", "definition_id": task.id,
