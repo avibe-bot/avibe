@@ -133,14 +133,39 @@ const DEMO_SESSIONS: CocoonSessionItem[] = [
     backend: 'antigravity',
     backendLabel: 'Antigravity',
   },
+  {
+    id: 'ses_ar15k8p2w3y',
+    titleZh: '旧版行业报告整理',
+    titleEn: 'Legacy industry report',
+    contextZh: '市场研究',
+    contextEn: 'Market Research',
+    activeAtZh: '11 月 12 日',
+    activeAtEn: 'Nov 12',
+    kind: 'project',
+    backend: 'vibey',
+    backendLabel: 'Vibey',
+    archived: true,
+  },
 ];
 
 const SELECTED_TWO = ['ses_wk92m4x7a1p', 'ses_research_bot'];
+const SELECTED_WITH_ARCHIVED = ['ses_wk92m4x7a1p', 'ses_research_bot', 'ses_ar15k8p2w3y'];
+
+// Finalized Product copy for the shipped `settings.experimental.sourceFilter.usageNote` key
+// (ui/design/AGENTS.md): stays in frame `copy` fixture until implementation moves it to `src/i18n`.
+const PROPOSED_USAGE_NOTE = {
+  zh: '开启后，适用的 Vibey 会话改用 Avibe 的搜索工具，web_search、web_fetch、read 和 bash 都会先经过你的脚本。脚本可能调用模型，会让这些会话变慢，建议只在需要的会话里开启。',
+  en: "When on, the Vibey sessions it applies to use Avibe's search tools, and web_search, web_fetch, read and bash pass through your scripts first. Scripts may call a model and slow those sessions down, so turn it on only where you need it.",
+};
 
 type Device = 'phone' | 'desktop';
 const size = (device: Device, height: number) => (device === 'phone' ? { ...IPHONE_17_PRO, height } : { width: 1440, height });
 
-const baseFixtures = settingsFixtures();
+const baseFixtures = settingsFixtures({}, {
+  copy: {
+    'settings.experimental.sourceFilter.usageNote': PROPOSED_USAGE_NOTE,
+  },
+});
 
 const listFrame = (
   name: string,
@@ -175,10 +200,20 @@ const detailFrame = (
 });
 
 const designFrames = frames([
-  // Experimental list row with scope-aware status badge.
+  // Experimental list row with scope-aware status badges (Off is covered by shipped source-filter.design.tsx).
   listFrame('desktop-list-selected', 'desktop', '桌面 · 实验性列表 · 已开启（指定 2 个会话）', 720, {
     enabled: true,
     scope: 'selected',
+    selectedCount: 2,
+  }),
+  listFrame('desktop-list-empty', 'desktop', '桌面 · 实验性列表 · 已开启（未选会话）', 720, {
+    enabled: true,
+    scope: 'selected',
+    selectedCount: 0,
+  }),
+  listFrame('desktop-list-all', 'desktop', '桌面 · 实验性列表 · 已开启（所有会话）', 720, {
+    enabled: true,
+    scope: 'all',
     selectedCount: 2,
   }),
   listFrame('phone-list-selected', 'phone', '手机 · 实验性列表 · 已开启（指定 2 个会话）', IPHONE_17_PRO.height, {
@@ -188,10 +223,10 @@ const designFrames = frames([
   }),
 
   // Main detail page states (desktop).
-  detailFrame('desktop-selected', 'desktop', '桌面 · 信息茧房 · 指定会话（已选 2 个）', 1180, {
+  detailFrame('desktop-selected', 'desktop', '桌面 · 信息茧房 · 指定会话（已选 3 个，含 1 条已归档）', 1250, {
     status: statusOn,
     scope: 'selected',
-    selectedIds: SELECTED_TWO,
+    selectedIds: SELECTED_WITH_ARCHIVED,
     sessions: DEMO_SESSIONS,
   }),
   detailFrame('desktop-empty', 'desktop', '桌面 · 信息茧房 · 指定会话（空白名单 / 零选择）', 1080, {

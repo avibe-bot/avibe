@@ -66,6 +66,7 @@ export type CocoonSessionItem = {
   backend: 'vibey' | 'claude' | 'antigravity' | 'codex' | 'opencode';
   backendLabel: string;
   archived?: boolean;
+  unavailable?: boolean;
 };
 
 export type LocalizedText = string | { zh: string; en: string };
@@ -95,6 +96,9 @@ function useSessionLabel(item: CocoonSessionItem) {
 
 const SessionKindBadge: React.FC<{ item: CocoonSessionItem }> = ({ item }) => {
   const d = useDraft();
+  if (item.unavailable) {
+    return <Badge variant="secondary" className="px-1.5 py-0 text-[10px]">{d('不可用', 'Unavailable')}</Badge>;
+  }
   if (item.archived) {
     return <Badge variant="secondary" className="px-1.5 py-0 text-[10px]">{d('已归档', 'Archived')}</Badge>;
   }
@@ -183,6 +187,7 @@ const SelectedSessionSummaryRow: React.FC<{ item: CocoonSessionItem }> = ({ item
   const d = useDraft();
   const { title, context, activeAt } = useSessionLabel(item);
   const nonVibey = item.backend !== 'vibey';
+  const mutedRow = item.archived || item.unavailable || nonVibey;
   return (
     <div
       data-whitelisted-session={item.id}
@@ -194,7 +199,7 @@ const SelectedSessionSummaryRow: React.FC<{ item: CocoonSessionItem }> = ({ item
         </span>
         <div className="flex min-w-0 flex-1 flex-col gap-0.5">
           <div className="flex flex-wrap items-center gap-1.5">
-            <span className={clsx('min-w-0 truncate text-[13px] font-medium', item.archived || nonVibey ? 'text-muted' : 'text-foreground')}>
+            <span className={clsx('min-w-0 truncate text-[13px] font-medium', mutedRow ? 'text-muted' : 'text-foreground')}>
               {title}
             </span>
             <SessionKindBadge item={item} />
@@ -214,7 +219,7 @@ const SelectedSessionSummaryRow: React.FC<{ item: CocoonSessionItem }> = ({ item
         type="button"
         variant="ghost"
         size="icon"
-        aria-label={d(`从白名单移除 ${title}`, `Remove ${title} from whitelist`)}
+        aria-label={d(`移除 ${title}`, `Remove ${title}`)}
         className="size-8 shrink-0 text-muted hover:text-foreground"
         onClick={noop}
       >
@@ -244,7 +249,7 @@ const PickerSessionRow: React.FC<{
         unsupported
           ? 'cursor-not-allowed border-transparent bg-surface-wash/40 opacity-65'
           : checked
-            ? 'border-mint/35 bg-mint-soft/70'
+            ? 'border-mint/40 bg-mint-soft'
             : 'border-transparent hover:bg-surface-wash',
       )}
     >
@@ -295,7 +300,7 @@ const SessionWhitelistPickerDialog: React.FC<{
   };
 
   const visible = sessions.filter((item) => {
-    if (item.archived && !selectedSet.has(item.id)) return false;
+    if ((item.archived || item.unavailable) && !selectedSet.has(item.id)) return false;
     if (item.kind === 'background' && !includeBackground && !selectedSet.has(item.id)) {
       // Exact/prefix ID search can still locate a background Vibey session directly.
       if (!(searching && item.id.toLowerCase().includes(needle))) return false;
@@ -369,7 +374,7 @@ const SessionWhitelistPickerDialog: React.FC<{
               </p>
               <p className="max-w-sm text-[12px] leading-relaxed text-muted">
                 {d(
-                  '可尝试其他关键词、粘贴会话 ID，或开启下方「包含后台会话」。已勾选的会话不会受影响。',
+                  '可尝试其他关键词、粘贴会话 ID，或开启下方「包含后台会话」。已勾选的会话保持勾选。',
                   'Try another keyword, paste a session ID, or turn on “Include background sessions” below. Already selected sessions stay checked.',
                 )}
               </p>
@@ -557,8 +562,8 @@ export const ProposedSettingsSourceFilterPage: React.FC<{ state: SourceFilterWhi
               <ListChecks className="size-3.5 shrink-0 text-mint-ink" />
               <span>
                 {d(
-                  `已记住 ${selectedSessions.length} 个白名单会话，重新开启后沿用；关闭期间不影响任何会话。`,
-                  `${selectedSessions.length} whitelisted ${selectedSessions.length === 1 ? 'session is' : 'sessions are'} remembered for when you turn this back on. No sessions are affected while off.`,
+                  `已记住 ${selectedSessions.length} 个选中的会话，重新开启后沿用；关闭期间不影响任何会话。`,
+                  `${selectedSessions.length} selected ${selectedSessions.length === 1 ? 'session is' : 'sessions are'} remembered for when you turn this back on. No sessions are affected while off.`,
                 )}
               </span>
             </div>
@@ -615,18 +620,10 @@ export const ProposedSettingsSourceFilterPage: React.FC<{ state: SourceFilterWhi
                   </div>
                 </>
               ) : (
-                <div className="flex flex-col items-start gap-3 border-t border-border bg-surface-wash/40 px-4 py-5 sm:flex-row sm:items-center sm:justify-between md:px-5">
-                  <div className="flex flex-col gap-1">
-                    <span className="text-[13px] font-medium text-foreground">
-                      {d('尚未选择任何会话', 'No sessions selected yet')}
-                    </span>
-                    <span className="text-[12px] leading-relaxed text-muted">
-                      {d(
-                        '空白名单不会影响任何会话。从列表搜索并勾选需要启用信息茧房的 Vibey 会话。',
-                        'An empty whitelist affects no sessions. Search and check the Vibey sessions you want to include.',
-                      )}
-                    </span>
-                  </div>
+                <div className="flex flex-col items-start gap-3 border-t border-border bg-surface-wash/40 px-4 py-4 sm:flex-row sm:items-center sm:justify-between md:px-5">
+                  <span className="min-w-0 text-[13px] font-medium leading-snug text-foreground">
+                    {d('还没选会话，暂不生效', 'No sessions selected yet, so nothing changes')}
+                  </span>
                   <Button type="button" variant="brand" size="sm" className="shrink-0" onClick={noop}>
                     <Search className="size-3.5" />
                     {d('选择会话', 'Choose sessions')}
