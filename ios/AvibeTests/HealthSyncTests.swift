@@ -987,6 +987,30 @@ final class HealthSyncTests: XCTestCase {
 
     private func isRecent(_ body: [String: Any]) -> Bool { body["stream"] as? String == "recent" }
 
+    // Observable contract: a phone with nothing older than the seeded frontier
+    // sends only the completion envelope as its first history upload, with no
+    // invented empty day, and then stops.
+    @MainActor
+    func testNothingOlderSendsOnlyTheCompletionEnvelope() async throws {
+        let fixture = try coordinatorFixture(savedIdentity: true)
+        fixture.coordinator.protectedDataAvailable = { true }
+        fixture.client.historyOffer = ["version": 1, "from": "2026-11-11", "complete": false, "accepted_seq": 0]
+        fixture.reader.oldest = nil
+        await fixture.coordinator.resume(foreground: false)
+        try await eventually { fixture.uploader.uploads.count == 1 }
+        let upload = fixture.uploader.uploads[0]
+        let body = fixture.uploader.payload(upload)
+        XCTAssertEqual(body["stream"] as? String, "history")
+        XCTAssertEqual(body["complete"] as? Bool, true)
+        XCTAssertNil(body["window"])
+        XCTAssertNil(body["items"])
+        XCTAssertEqual(body["metrics"] as? [String], HealthQueryWindow.legacyMetrics)
+        XCTAssertTrue(fixture.reader.slices.isEmpty, "nothing to read")
+        await fixture.uploader.acknowledgeHistory(upload, from: "2026-11-11", complete: true)
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(fixture.uploader.uploads.count, 1)
+    }
+
     // Observable contract: an instance that no longer offers history (a
     // rollback) never receives an extended envelope: a queued recent file
     // loses its `stream` key before it is sent, and progress kept for another
