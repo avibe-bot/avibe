@@ -427,6 +427,34 @@ final class AppModel: ObservableObject {
     /// on its unread set, not a zero badge, retires notifications.
     private var reconciledRuntimeIdentity: Int?
     private weak var runtimeController: WebViewController?
+    /// The device channel's links (#4510).
+    private lazy var deviceLink = DeviceLinkCoordinator(
+        store: DeviceLinkKeychainStore(),
+        defaults: defaults,
+        client: DeviceChannelClient(),
+        shellVersion: NativeShellMetadata().shellVersion,
+        route: { [weak self] origin in
+            guard let url = URL(string: origin) else { return .unavailable }
+            return self?.directPathController?.nativeRoute(forInstanceURL: url) ?? .normal
+        },
+        manifestBody: {
+            DeviceChannelManifest.body(
+                appVersion: NativeShellMetadata().shellVersion,
+                osVersion: "\(UIDevice.current.systemName) \(UIDevice.current.systemVersion)",
+                timeZone: TimeZone.current.identifier
+            )
+        },
+        adoption: { [weak self] accountID, instanceID in
+            // Health moves onto the link in its own change (#4510 D7); until
+            // then an instance it is paired with is not linked, and neither
+            // is any while its pairing cannot be read.
+            guard let self else { return .blocked }
+            let identity: HealthDeviceIdentity?
+            do { identity = try self.healthCredentials.load() } catch { return .blocked }
+            return identity?.accountID == accountID && identity?.instanceID == instanceID ? .blocked : .none
+        },
+        isActive: { UIApplication.shared.applicationState == .active }
+    )
     private var pendingRuntimeReleaseBarriers: [
         WebsiteDataStoreReleaseBarrier
     ] = []
@@ -471,6 +499,7 @@ final class AppModel: ObservableObject {
         },
         onHealthAccountEvent: { [weak self] event in
             self?.healthSync?.accountEvent(event)
+            self?.deviceLinkAccountEvent(event)
         },
         onPreparePushLogout: { [weak self] reason in
             // Signing out or another account: the badge counted this
@@ -883,6 +912,18 @@ final class AppModel: ObservableObject {
                 MainActor.assumeIsolated {
                     self?.runtimeOpenWillEnterForeground()
                 }
+            },
+            // Each activation, the first one at launch included: ended
+            // device links not yet confirmed withdrawn go out (#4510).
+            runtimeOpenNotificationCenter.addObserver(
+                forName: UIApplication.didBecomeActiveNotification,
+                object: nil,
+                queue: nil
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, self.deviceLink.hasPendingWithdrawal else { return }
+                    Task { await self.deviceLink.withdrawPending() }
+                }
             }
         ]
 
@@ -890,6 +931,9 @@ final class AppModel: ObservableObject {
             await self?.systemScheduleCoordinator.retryPendingCleanup()
             await self?.bootstrap()
         }
+        // Ended device links their instances have not confirmed withdrawn:
+        // sent now and whenever the network returns (#4510).
+        deviceLink.watchNetwork()
     }
 
     deinit {
@@ -1089,7 +1133,8 @@ final class AppModel: ObservableObject {
               WebOrigin(url: runtime.instance.url) == origin,
               runtimeIdentity == context.runtimeIdentity,
               runtimeController?.primaryScheduleWebViewIdentity == context.webViewIdentity,
-              runtimeController?.trustedPrimaryScheduleNavigationEpoch(origin: origin) == context.navigationEpoch
+              runtimeController?.trustedPrimaryScheduleNavigationEpoch(origin: origin) == context.navigationEpoch,
+              !deviceLink.isMarkedV1(accountID: context.accountID, instanceID: context.instanceID)
         else { return false }
         return systemScheduleCoordinator.isActive(owner: context.owner)
     }
@@ -1433,7 +1478,10 @@ final class AppModel: ObservableObject {
             WebOrigin(url: runtime.instance.url)?.serialized == origin.serialized,
             let navigationEpoch = runtimeController?
                 .trustedPrimaryScheduleNavigationEpoch(origin: origin),
-            sessionCoordinator.currentAccount?.id == runtime.account.id
+            sessionCoordinator.currentAccount?.id == runtime.account.id,
+            // A binding that has shown device channel v1 never uses the old
+            // bridge again, whatever page asks (#4510 D1).
+            !deviceLink.isMarkedV1(accountID: runtime.account.id, instanceID: runtime.instance.id)
         else {
             return .invalid
         }
@@ -3778,6 +3826,72 @@ final class AppModel: ObservableObject {
             appVersion: NativeShellMetadata().shellVersion,
             systemVersion: "\(UIDevice.current.systemName) \(UIDevice.current.systemVersion)"
         )
+    }
+
+    /// Admits `device.linkChallenge` and `device.linkRedeem` from `origin`'s
+    /// page (the bridge has already checked it is the live primary
+    /// document): only for the selected instance, on the settled account,
+    /// in front. What it admits is checked again after every wait.
+    func captureDeviceLinkAdmission(origin: WebOrigin) -> DeviceLinkAdmission? {
+        guard let context = currentDeviceLinkContext(origin: origin) else { return nil }
+        let isCurrent: @MainActor () -> Bool = { [weak self] in
+            self?.currentDeviceLinkContext(origin: origin) == context
+        }
+        return DeviceLinkAdmission(
+            challenge: { [weak self] in
+                guard let self else { return .forbidden }
+                return await self.deviceLink.challenge(context, isCurrent: isCurrent)
+            },
+            redeem: { [weak self] attempt, code in
+                guard let self else { return .forbidden }
+                return await self.deviceLink.redeem(context, attempt: attempt, code: code, isCurrent: isCurrent)
+            }
+        )
+    }
+
+    private func currentDeviceLinkContext(origin: WebOrigin) -> DeviceLinkContext? {
+        guard
+            DeviceChannelRelease.shipsV1,
+            UIApplication.shared.applicationState == .active,
+            case .browser(let runtime) = route,
+            sessionCoordinator.isSelectedRuntime(runtime),
+            WebOrigin(url: runtime.instance.url)?.serialized == origin.serialized,
+            let accountID = sessionCoordinator.settledAccountID,
+            accountID == runtime.account.id,
+            sessionCoordinator.currentAccount?.id == accountID,
+            let controller = runtimeController,
+            controller.hasLivePrimaryDocument,
+            let navigationEpoch = controller.trustedPrimaryScheduleNavigationEpoch(origin: origin),
+            let webViewIdentity = controller.primaryScheduleWebViewIdentity
+        else {
+            return nil
+        }
+        return DeviceLinkContext(
+            accountID: accountID,
+            instanceID: runtime.instance.id,
+            origin: origin.serialized,
+            installationID: nativePushCoordinator.deviceIdentifier(forInstanceID: runtime.instance.id),
+            document: DeviceLinkDocument(
+                runtimeIdentity: runtimeIdentity,
+                webViewIdentity: webViewIdentity,
+                navigationEpoch: navigationEpoch
+            )
+        )
+    }
+
+    /// Links follow the account: the person signing out ends them all;
+    /// a lapsed or unknown account session only stops their use until
+    /// avibe.bot confirms the same account, whose answer also ends another
+    /// account's links and those of instances it no longer lists.
+    private func deviceLinkAccountEvent(_ event: HealthAccountEvent) {
+        switch event {
+        case .signedOut(explicit: true):
+            deviceLink.signedOut()
+        case .signedOut(explicit: false), .authorizationUnavailable:
+            deviceLink.suspend()
+        case .authenticated(let accountID, let instanceIDs):
+            deviceLink.authenticated(accountID: accountID, instanceIDs: instanceIDs)
+        }
     }
 
     /// A one-use Health binding ticket for the selected instance's page
