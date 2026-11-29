@@ -996,6 +996,95 @@ def test_find_handles_unhashable_health_card_gfm_cjk_citations_and_warm_cache(is
         assert parse_calls == before_third_b
 
 
+def test_find_parser_level_footnotes_preserve_literal_containers_refs_and_linear_work(isolated_state, monkeypatch):
+    """Parser-level GFM footnote handling preserves apparent definitions inside literal containers
+    (list-nested fenced code, multiline `<pre>` HTML blocks), resolves enclosing document reference
+    definitions inside footnote bodies, and scans blank-line runs in strictly linear time."""
+    from markdown_it.rules_block.state_block import StateBlock
+
+    engine = create_sqlite_engine()
+    with engine.begin() as conn:
+        scope_id = _seed_scope(conn, native_id="proj_fn_parser")
+        _seed_session(conn, scope_id, "ses_fn_parser")
+        # 1. List item whose fenced code block contains ONLY `[^doc]: shown-in-code`
+        _insert_msg(
+            conn,
+            scope_id,
+            "ses_fn_parser",
+            "agent",
+            "- ```md\n  [^doc]: shown-in-code\n  ```",
+            "2026-11-29T10:00:00Z",
+            msg_id="m_list_fence",
+        )
+        # 2. Multiline `<pre>` HTML block containing `[^doc]: shown-in-pre`
+        _insert_msg(
+            conn,
+            scope_id,
+            "ses_fn_parser",
+            "agent",
+            "<pre>\n[^doc]: shown-in-pre\n</pre>",
+            "2026-11-29T10:01:00Z",
+            msg_id="m_pre_html",
+        )
+        # 3. Footnote body referencing an enclosing document link reference definition `[url]: /hidden`
+        _insert_msg(
+            conn,
+            scope_id,
+            "ses_fn_parser",
+            "agent",
+            "See[^x].\n\n[^x]: uses [docs][url].\n\n[url]: /hidden",
+            "2026-11-29T10:02:00Z",
+            msg_id="m_ref_in_fn",
+        )
+
+    with engine.connect() as conn:
+        assert messages_service.find_in_session(conn, session_id="ses_fn_parser", query="[^doc]: shown-in-code") == {
+            "matches": [{"message_id": "m_list_fence", "count": 1}],
+            "total": 1,
+        }
+        assert messages_service.find_in_session(conn, session_id="ses_fn_parser", query="[^doc]: shown-in-pre") == {
+            "matches": [{"message_id": "m_pre_html", "count": 1}],
+            "total": 1,
+        }
+        assert messages_service.find_in_session(conn, session_id="ses_fn_parser", query="uses docs.") == {
+            "matches": [{"message_id": "m_ref_in_fn", "count": 1}],
+            "total": 1,
+        }
+        assert messages_service.find_in_session(conn, session_id="ses_fn_parser", query="[docs][url]") == {
+            "matches": [],
+            "total": 0,
+        }
+        assert messages_service.find_in_session(conn, session_id="ses_fn_parser", query="/hidden") == {
+            "matches": [],
+            "total": 0,
+        }
+
+    # 4. Assert linear (not quadratic) line inspection across 8 / 16 / 32 / 64 blank lines
+    # preceding an indented footnote continuation.
+    orig_is_empty = StateBlock.isEmpty
+    counts: dict[int, int] = {}
+    for blanks in (8, 16, 32, 64):
+        calls = 0
+
+        def _counted_is_empty(self: StateBlock, line: int) -> bool:
+            nonlocal calls
+            calls += 1
+            return orig_is_empty(self, line)
+
+        monkeypatch.setattr(StateBlock, "isEmpty", _counted_is_empty)
+        doc = "See[^a].\n\n[^a]: first" + ("\n" * (blanks + 1)) + "    second\n\nAfter"
+        blocks = messages_service._markdown_visible_blocks(doc)
+        assert blocks == ["See1.", "After", "first", "second"]
+        counts[blanks] = calls
+
+    delta_8_16 = counts[16] - counts[8]
+    delta_16_32 = counts[32] - counts[16]
+    delta_32_64 = counts[64] - counts[32]
+    assert delta_8_16 == 8
+    assert delta_16_32 == 16
+    assert delta_32_64 == 32
+
+
 def test_find_live_mention_enrichment_is_caller_scoped_and_bot_is_denied_over_http(isolated_state, monkeypatch):
     """Live mention enrichment respects caller AuthorizationContext, ordinary link labels in agent
     replies preserve escaped `<…>` markers, user marker-destination links keep visible labels, and

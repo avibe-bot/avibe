@@ -24,6 +24,8 @@ from typing import Any, Iterable, Mapping, Optional
 from markdown_it import MarkdownIt
 from markdown_it.common.utils import isMdAsciiPunct, isPunctChar, isWhiteSpace
 from markdown_it.parser_inline import ParserInline
+from markdown_it.rules_block.state_block import StateBlock
+from markdown_it.rules_core.state_core import StateCore
 from markdown_it.rules_inline.state_inline import Scanned, StateInline
 from sqlalchemy import and_, bindparam, case, delete, func, literal, or_, select, update
 from sqlalchemy.engine import Connection
@@ -662,8 +664,6 @@ _SECRET_REQUEST_RE = re.compile(r"\$<([A-Za-z_][A-Za-z0-9_]*)>")
 _MARKDOWN_CODE_SPAN_RE = re.compile(r"```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]*`")
 _INDENTED_CODE_LINE_RE = re.compile(r"^(?: {4}|\t)")
 _TASK_LIST_PREFIX_RE = re.compile(r"^\[[ xX]\][ \t]+")
-_FOOTNOTE_DEF_RE = re.compile(r"^ {0,3}(?:> ?)*\[\^([^\]\s]+)\]:[ \t]*(.*)$")
-_FOOTNOTE_REF_RE = re.compile(r"(?<!\\)\[\^([^\]\s]+)\]")
 _NON_AGENT_KEY_RE = re.compile(r"[^a-z0-9_-]+")
 _INLINE_CODE_SPAN_RE = re.compile(r"(?<!`)(`+)(?!`)(?:(?!\r?\n\r?\n)[\s\S])*?(?<!`)\1(?!`)")
 
@@ -725,8 +725,210 @@ class _CjkFriendlyParserInline(ParserInline):
         return state.tokens
 
 
+def _dedent_columns(line: str, max_cols: int, bs_count: int = 0) -> str:
+    """Strip up to ``max_cols`` leading indentation columns (expanding 4-col tabs)."""
+    col = 0
+    idx = 0
+    length = len(line)
+    while idx < length and col < max_cols:
+        ch = line[idx]
+        if ch == " ":
+            col += 1
+            idx += 1
+        elif ch == "\t":
+            tab_w = 4 - ((col + bs_count) % 4)
+            if col + tab_w > max_cols:
+                return " " * (col + tab_w - max_cols) + line[idx + 1 :]
+            col += tab_w
+            idx += 1
+        else:
+            break
+    return line[idx:]
+
+
+def _update_fn_fence_state(
+    dedented: str,
+    fence_char: str | None,
+    fence_len: int,
+) -> tuple[str | None, int, bool]:
+    """Track fenced code state inside a footnote definition so lines after a closed fence
+    never lazily continue the footnote."""
+    stripped = dedented.lstrip(" ")
+    indent = len(dedented) - len(stripped)
+    if fence_char is not None:
+        if (
+            indent <= 3
+            and stripped.startswith(fence_char * fence_len)
+            and stripped.strip() == fence_char * len(stripped.strip())
+        ):
+            return None, 0, True
+        return fence_char, fence_len, False
+    if indent <= 3 and (stripped.startswith("```") or stripped.startswith("~~~")):
+        ch = stripped[0]
+        run_len = len(stripped) - len(stripped.lstrip(ch))
+        if ch != "`" or "`" not in stripped[run_len:]:
+            return ch, run_len, False
+    return None, 0, False
+
+
+def _gfm_footnote_def(state: StateBlock, startLine: int, endLine: int, silent: bool) -> bool:
+    """Parser-level GFM footnote definition block rule (runs after code/fence/html_block/
+    blockquote/list recognition, in strictly O(N) linear time, sharing ``state.env``)."""
+    if state.is_code_block(startLine):
+        return False
+    pos = state.bMarks[startLine] + state.tShift[startLine]
+    max_pos = state.eMarks[startLine]
+    if pos + 4 >= max_pos:
+        return False
+    src = state.src
+    if src[pos] != "[" or src[pos + 1] != "^":
+        return False
+
+    close_idx = pos + 2
+    while close_idx < max_pos:
+        ch = src[close_idx]
+        if ch == "]":
+            break
+        if ch in (" ", "\t", "\n", "\r", "["):
+            return False
+        close_idx += 1
+    if close_idx == pos + 2 or close_idx + 1 >= max_pos or src[close_idx] != "]" or src[close_idx + 1] != ":":
+        return False
+    if silent:
+        return True
+
+    norm_id = src[pos + 2 : close_idx].lower()
+    body_start = close_idx + 2
+    while body_start < max_pos and src[body_start] in (" ", "\t"):
+        body_start += 1
+    first_line = src[body_start:max_pos]
+
+    fence_char, fence_len, just_closed_fence = _update_fn_fence_state(first_line, None, 0)
+    fn_lines: list[str] = [first_line]
+    pending_blanks: list[str] = []
+    terminator_rules = state.md.block.ruler.getRules("paragraph")
+
+    cur = startLine + 1
+    while cur < endLine:
+        if state.isEmpty(cur):
+            pending_blanks.append("")
+            cur += 1
+            continue
+        if state.sCount[cur] - state.blkIndent >= 4:
+            if pending_blanks:
+                fn_lines.extend(pending_blanks)
+                pending_blanks.clear()
+            dedented = _dedent_columns(
+                src[state.bMarks[cur] : state.eMarks[cur]],
+                state.blkIndent + 4,
+                state.bsCount[cur],
+            )
+            fence_char, fence_len, just_closed_fence = _update_fn_fence_state(dedented, fence_char, fence_len)
+            fn_lines.append(dedented)
+            cur += 1
+            continue
+        # Non-blank line with indent < blkIndent + 4:
+        # Buffered blank lines always end the footnote; otherwise allow lazy paragraph
+        # continuation only when the preceding line is an open paragraph line and no
+        # paragraph-interrupting block rule matches at `cur`.
+        if pending_blanks or state.sCount[cur] < state.blkIndent or just_closed_fence or fence_char is not None:
+            break
+        if not fn_lines[-1].strip():
+            break
+        if any(rule(state, cur, endLine, True) for rule in terminator_rules):
+            break
+        dedented = _dedent_columns(
+            src[state.bMarks[cur] : state.eMarks[cur]],
+            state.blkIndent + 4,
+            state.bsCount[cur],
+        )
+        fn_lines.append(dedented)
+        cur += 1
+
+    # Every line between the last content line and `cur` was blank, so advancing straight to
+    # `cur` guarantees each blank line is inspected at most once (strictly linear time).
+    state.line = cur
+
+    footnotes = state.env.setdefault("footnotes", {"defs": {}, "order": [], "ordinals": {}})
+    if norm_id not in footnotes["defs"]:
+        fn_src = "\n".join(fn_lines)
+        fn_tokens: list[Any] = []
+        if fn_src.strip():
+            state.md.block.parse(fn_src, state.md, state.env, fn_tokens)
+        footnotes["defs"][norm_id] = fn_tokens
+    return True
+
+
+def _gfm_footnote_ref(state: StateInline, silent: bool) -> bool:
+    """Parser-level GFM footnote reference inline rule (runs after escape/backticks)."""
+    # Return False in silent mode so parseLinkLabel does not mistake `[^a]` inside
+    # `[label [^a]](url)` for a forbidden nested link.
+    if silent:
+        return False
+    pos = state.pos
+    max_pos = state.posMax
+    if pos + 3 >= max_pos:
+        return False
+    src = state.src
+    if src[pos] != "[" or src[pos + 1] != "^":
+        return False
+    footnotes = state.env.get("footnotes")
+    if not footnotes or not footnotes.get("defs"):
+        return False
+    close_idx = pos + 2
+    while close_idx < max_pos:
+        ch = src[close_idx]
+        if ch == "]":
+            break
+        if ch in (" ", "\t", "\n", "\r", "["):
+            return False
+        close_idx += 1
+    if close_idx == pos + 2 or close_idx >= max_pos or src[close_idx] != "]":
+        return False
+    norm_id = src[pos + 2 : close_idx].lower()
+    if norm_id not in footnotes["defs"]:
+        return False
+    if not silent:
+        ordinals = footnotes["ordinals"]
+        ordinal = ordinals.get(norm_id)
+        if ordinal is None:
+            order = footnotes["order"]
+            order.append(norm_id)
+            ordinal = len(order)
+            ordinals[norm_id] = ordinal
+        tok = state.push("text", "", 0)
+        tok.content = str(ordinal)
+    state.pos = close_idx + 1
+    return True
+
+
+def _gfm_footnote_tail(state: StateCore) -> None:
+    """Parse inline tokens for referenced footnotes using the shared document ``state.env``
+    (preserving document reference links and resolving recursive note-to-note references)."""
+    footnotes = state.env.get("footnotes")
+    if not footnotes:
+        return
+    defs = footnotes.get("defs")
+    order = footnotes.get("order")
+    if not defs or not order:
+        return
+    idx = 0
+    while idx < len(order):
+        fn_id = order[idx]
+        idx += 1
+        fn_tokens = defs.get(fn_id)
+        if not fn_tokens:
+            continue
+        for tok in fn_tokens:
+            if tok.type == "inline":
+                tok.children = []
+                state.md.inline.parse(tok.content, state.md, state.env, tok.children)
+        state.tokens.extend(fn_tokens)
+
+
 def _build_find_markdown() -> MarkdownIt:
-    # CommonMark + GFM tables + single/double-tilde strikethrough + CJK-friendly `*` flanking.
+    # CommonMark + GFM tables + single/double-tilde strikethrough + GFM footnotes +
+    # CJK-friendly `*` flanking.
     # html=True recognizes raw HTML blocks/inline tags as html_block/html_inline tokens (so
     # Markdown inside `<div>**bold** [docs](/url) &amp;</div>` is NOT reparsed), and we emit
     # their tok.content verbatim as inert text — matching ReactMarkdown without skipHtml.
@@ -735,6 +937,14 @@ def _build_find_markdown() -> MarkdownIt:
         "commonmark",
         {"html": True, "strikethrough_single_tilde": True},
     ).enable(["table", "strikethrough"])
+    md.block.ruler.before(
+        "reference",
+        "gfm_footnote_def",
+        _gfm_footnote_def,
+        {"alt": ["paragraph", "reference", "blockquote", "list"]},
+    )
+    md.inline.ruler.before("link", "gfm_footnote_ref", _gfm_footnote_ref)
+    md.core.ruler.after("inline", "gfm_footnote_tail", _gfm_footnote_tail)
     cjk_inline = _CjkFriendlyParserInline()
     cjk_inline.ruler = md.inline.ruler
     cjk_inline.ruler2 = md.inline.ruler2
@@ -1265,145 +1475,6 @@ def _mark_bound_citation_links(
     return "".join(out)
 
 
-def _strip_blockquote_prefix(line: str) -> tuple[str, str]:
-    """Split leading CommonMark blockquote markers (`> `) from the inner container line."""
-    m = re.match(r"^( {0,3}(?:> ?)+)", line)
-    if not m:
-        return "", line
-    return m.group(1), line[m.end() :]
-
-
-def _extract_gfm_footnotes(text: str) -> tuple[str, list[str]]:
-    """Extract GFM footnote definitions (container-aware for blockquoted fences and
-    multi-paragraph indented continuations) using case-insensitive first-definition-wins
-    normalization, resolving recursive note-to-note references with cycle guards."""
-    if "[^" not in text:
-        return text, []
-
-    lines = text.split("\n")
-    body_lines: list[str] = []
-    defs: dict[str, list[str]] = {}
-    ignored_duplicate_fn = False
-    in_fence_char: str | None = None
-    in_fence_len = 0
-    in_fence_bq_depth = 0
-    active_fn: str | None = None
-    active_bq_depth = 0
-
-    def _next_nonblank_is_indented(start_idx: int, req_bq_depth: int) -> bool:
-        for scan in range(start_idx, len(lines)):
-            bq, inner = _strip_blockquote_prefix(lines[scan])
-            if not inner.strip():
-                continue
-            return bq.count(">") == req_bq_depth and (inner.startswith("    ") or inner.startswith("\t"))
-        return False
-
-    for idx_line, line in enumerate(lines):
-        bq_prefix, inner = _strip_blockquote_prefix(line)
-        bq_depth = bq_prefix.count(">")
-        stripped = inner.lstrip(" ")
-        indent = len(inner) - len(stripped)
-
-        if in_fence_char is not None:
-            if bq_depth < in_fence_bq_depth:
-                # Left the blockquote that owned the fenced code block.
-                in_fence_char = None
-            else:
-                body_lines.append(line)
-                if (
-                    indent <= 3
-                    and stripped.startswith(in_fence_char * in_fence_len)
-                    and stripped.strip() == in_fence_char * len(stripped.strip())
-                ):
-                    in_fence_char = None
-                continue
-
-        if indent <= 3 and (stripped.startswith("```") or stripped.startswith("~~~")):
-            active_fn = None
-            ignored_duplicate_fn = False
-            ch = stripped[0]
-            run_len = len(stripped) - len(stripped.lstrip(ch))
-            if ch != "`" or "`" not in stripped[run_len:]:
-                in_fence_char = ch
-                in_fence_len = run_len
-                in_fence_bq_depth = bq_depth
-            body_lines.append(line)
-            continue
-
-        if (active_fn is not None or ignored_duplicate_fn) and bq_depth == active_bq_depth:
-            if inner.startswith("    ") or inner.startswith("\t"):
-                if active_fn is not None:
-                    defs[active_fn].append(inner[4:] if inner.startswith("    ") else inner[1:])
-                continue
-            if not inner.strip() and _next_nonblank_is_indented(idx_line + 1, active_bq_depth):
-                if active_fn is not None:
-                    defs[active_fn].append("")
-                continue
-
-        fn_match = _FOOTNOTE_DEF_RE.match(line)
-        if fn_match:
-            norm_id = fn_match.group(1).strip().lower()
-            active_bq_depth = bq_depth
-            if norm_id in defs:
-                active_fn = None
-                ignored_duplicate_fn = True
-            else:
-                active_fn = norm_id
-                ignored_duplicate_fn = False
-                defs[norm_id] = [fn_match.group(2)]
-            continue
-
-        active_fn = None
-        active_bq_depth = 0
-        ignored_duplicate_fn = False
-        body_lines.append(line)
-
-    if not defs:
-        return text, []
-
-    referenced_order: list[str] = []
-    ordinals: dict[str, int] = {}
-
-    def _replace_refs_in_prose(prose_text: str) -> str:
-        from core.mention_resolution import _SKIP_SEGMENT_RE
-
-        def _sub_segment(seg: str) -> str:
-            def _repl(m: re.Match[str]) -> str:
-                norm_id = m.group(1).strip().lower()
-                if norm_id not in defs:
-                    return m.group(0)
-                if norm_id not in ordinals:
-                    referenced_order.append(norm_id)
-                    ordinals[norm_id] = len(referenced_order)
-                return str(ordinals[norm_id])
-
-            lines_out = []
-            for ln in seg.split("\n"):
-                lines_out.append(ln if _INDENTED_CODE_LINE_RE.match(ln) else _FOOTNOTE_REF_RE.sub(_repl, ln))
-            return "\n".join(lines_out)
-
-        parts: list[str] = []
-        cursor = 0
-        for m in _SKIP_SEGMENT_RE.finditer(prose_text):
-            parts.append(_sub_segment(prose_text[cursor : m.start()]))
-            parts.append(m.group(0))
-            cursor = m.end()
-        parts.append(_sub_segment(prose_text[cursor:]))
-        return "".join(parts)
-
-    cleaned_body = _replace_refs_in_prose("\n".join(body_lines))
-    # Worklist resolves note-to-note references against the same definition/ordinal map (cycle-safe).
-    footnote_bodies: list[str] = []
-    idx = 0
-    while idx < len(referenced_order):
-        fn_id = referenced_order[idx]
-        idx += 1
-        resolved_note = _replace_refs_in_prose("\n".join(defs[fn_id]).strip())
-        if resolved_note:
-            footnote_bodies.append(resolved_note)
-    return cleaned_body, footnote_bodies
-
-
 def _prepare_markdown_for_find(
     raw_text: str,
     body: str,
@@ -1519,17 +1590,15 @@ def _markdown_visible_blocks(
     *,
     citation_pairs: set[tuple[str, str]] | None = None,
     citation_sentinel: str | None = None,
-    _extract_footnotes: bool = True,
 ) -> list[str]:
     """Project Markdown source into rendered leaf text blocks matching ``rehypeFindHighlights``."""
-    main_body, footnote_bodies = _extract_gfm_footnotes(text) if _extract_footnotes else (text, [])
     blocks: list[str] = []
     # Track whether the very first direct child block of a `list_item_open` is a `paragraph_open`
     # so `- # [x] Heading` keeps `[x] Heading` while `- [x] Task` strips the checkbox marker.
     expect_task_para = False
     in_task_para = False
 
-    for tok in _FIND_MARKDOWN.parse(main_body):
+    for tok in _FIND_MARKDOWN.parse(text):
         if tok.type == "list_item_open":
             expect_task_para = True
             in_task_para = False
@@ -1559,15 +1628,6 @@ def _markdown_visible_blocks(
             if tok.type in ("paragraph_close", "list_item_close"):
                 in_task_para = False
 
-    for fn_body in footnote_bodies:
-        blocks.extend(
-            _markdown_visible_blocks(
-                fn_body,
-                citation_pairs=citation_pairs,
-                citation_sentinel=citation_sentinel,
-                _extract_footnotes=False,
-            )
-        )
     return blocks
 
 
