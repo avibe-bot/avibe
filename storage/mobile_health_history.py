@@ -11,7 +11,6 @@ def install(conn):
     if not any(col[1] == "grouping" for col in conn.execute("PRAGMA table_info(accesses)")):
         conn.execute("ALTER TABLE accesses ADD COLUMN grouping TEXT")
     conn.execute("CREATE INDEX IF NOT EXISTS devices_health_read ON devices(instance_id,owner_subject,owner)")
-    conn.execute("CREATE INDEX IF NOT EXISTS health_days_last_receipt ON health_days(device_id,received_at DESC)")
     conn.execute("CREATE TABLE IF NOT EXISTS health_history ("
                  "device_id TEXT PRIMARY KEY REFERENCES devices(id), from_day TEXT NOT NULL, "
                  "complete INTEGER NOT NULL DEFAULT 0, seq INTEGER NOT NULL DEFAULT 0)")
