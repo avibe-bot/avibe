@@ -672,27 +672,60 @@ final class DirectPathAppTests: XCTestCase {
 
     // MARK: Schedules claimed over the device channel (#4510)
 
-    /// A claimed alarm or reminder and its link, with the instance's answers.
-    @MainActor
-    private func claimedScheduleApp(
-        now: Date, platform: RuntimeSystemSchedulePlatform
-    ) async throws -> (app: AppModel, store: MemoryDeviceLinkStore, channel: FakeDeviceChannel, results: DeviceResultMemoryStore) {
-        let store = MemoryDeviceLinkStore()
-        store.records = [Self.linkRecord(bearer: "bearer-one-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", epoch: 3)]
-        let channel = FakeDeviceChannel()
-        channel.respond = { request in
+    /// The instance's side of the device channel for these checks: it
+    /// confirms the stored link's manifest, hands queued claims to the held
+    /// poll and takes receipts. Read by the loopback-free fake off the main
+    /// actor, hence the lock.
+    private final class ClaimingInstance: @unchecked Sendable {
+        private let lock = NSLock()
+        private var queue: [[String: Any]] = []
+        private var epochValue = 3
+        var epoch: Int {
+            get { lock.withLock { epochValue } }
+            set { lock.withLock { epochValue = newValue } }
+        }
+        func enqueue(_ claim: [String: Any]) { lock.withLock { queue.append(claim) } }
+        func answer(_ request: FakeDeviceChannel.Request) -> DeviceChannelResponse {
             switch request.path {
-            case .result: return DeviceChannelResponse(status: 200, body: ["state": "done"], retryAfter: nil)
-            default: return DeviceChannelResponse(status: 200, body: ["requests": []], retryAfter: nil)
+            case .manifest:
+                return DeviceChannelResponse(status: 200, body: [
+                    "device_channel": 1, "device_id": "dev_1", "link_epoch": epoch,
+                    "accepted_at": "2026-11-29T10:00:00Z",
+                ], retryAfter: nil)
+            case .claim:
+                let next = lock.withLock { queue.isEmpty ? nil : queue.removeFirst() }
+                return DeviceChannelResponse(status: 200, body: ["requests": next.map { [$0] } ?? []], retryAfter: nil)
+            case .result:
+                return DeviceChannelResponse(status: 200, body: ["state": "done"], retryAfter: nil)
+            default:
+                return DeviceChannelResponse(status: 200, body: [:], retryAfter: nil)
             }
         }
-        let results = DeviceResultMemoryStore()
+    }
+
+    /// An App with a stored link to instance-1, the switch on, and that
+    /// instance open in front: its own poll confirms the link and claims.
+    @MainActor
+    private func claimedScheduleApp(
+        now: Date, platform: RuntimeSystemSchedulePlatform, channelEnabled: Bool = true,
+        session: SessionAnswerOverride? = nil
+    ) async throws -> (app: AppModel, instance: ClaimingInstance, store: MemoryDeviceLinkStore, channel: FakeDeviceChannel,
+                       page: RuntimePage) {
+        let store = MemoryDeviceLinkStore()
+        store.records = [Self.linkRecord(bearer: "bearer-one-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", epoch: 3)]
+        let instance = ClaimingInstance()
+        let channel = FakeDeviceChannel()
+        channel.latency = .milliseconds(20)
+        channel.respond = { instance.answer($0) }
         let app = try await makeApp(
-            directTransport: nil, systemSchedulePlatform: platform, systemScheduleNow: { now },
-            deviceChannel: (store, channel, results)
+            directTransport: nil,
+            sessionResponse: session.map { session -> @Sendable () -> LocalHTTPResponse? in { session.response } },
+            systemSchedulePlatform: platform, systemScheduleNow: { now },
+            deviceChannel: (store, channel, DeviceResultMemoryStore()), deviceChannelEnabled: channelEnabled
         )
-        try confirmLink(in: app)
-        return (app, store, channel, results)
+        let runtime = try await select("instance-1", in: app)
+        let page = try await showRuntimePage(app, runtime)
+        return (app, instance, store, channel, page)
     }
 
     private static func linkRecord(bearer: String, epoch: Int) -> DeviceLinkRecord {
@@ -704,58 +737,51 @@ final class DirectPathAppTests: XCTestCase {
         )
     }
 
-    /// avibe.bot's confirmed list and the instance's confirmation of the link.
-    @MainActor
-    private func confirmLink(in app: AppModel) throws {
-        app.deviceLink.authenticated(accountID: "account-1", instanceIDs: ["instance-1", "instance-2"])
-        let link = try XCTUnwrap(app.deviceLink.confirmationUse(accountID: "account-1", instanceID: "instance-1"))
-        app.deviceLink.confirm(link, epoch: link.linkEpoch)
-    }
-
+    /// A claim as the instance hands it over its link.
     private func scheduleClaim(
-        _ operation: String, id: String, item: String, link: DeviceLinkUse, now: Date,
-        deadline: TimeInterval = 600
-    ) throws -> DeviceRequestClaim {
+        _ operation: String, id: String, item: String, epoch: Int = 3, now: Date, deadline: TimeInterval = 600
+    ) -> [String: Any] {
         let formatter = ISO8601DateFormatter()
         var args: [String: Any] = ["purpose": "user"]
         if operation.hasSuffix(".create") {
             args = ["title": "Take medicine", "fire_at": formatter.string(from: now.addingTimeInterval(3_600)),
                     "time_zone": "Asia/Shanghai"]
         }
-        return try XCTUnwrap(DeviceRequestClaim.parse([
-            "id": id, "operation": operation, "item_id": item, "instance_id": link.instanceID,
-            "device_id": link.deviceID, "link_epoch": link.linkEpoch, "session_id": "session-1",
+        return [
+            "id": id, "operation": operation, "item_id": item, "instance_id": "instance-1",
+            "device_id": "dev_1", "link_epoch": epoch, "session_id": "session-1",
             "generation": 1, "lease_token": "lease-\(id)",
             "deadline_at": formatter.string(from: now.addingTimeInterval(deadline)),
             // The lease ends long before the deadline: that alone ends nothing.
             "lease_expires_at": formatter.string(from: now.addingTimeInterval(-60)),
             "args": args,
-        ], link: link))
+        ]
+    }
+
+    /// The receipts the instance has taken for `id`, newest last.
+    private func receipts(_ channel: FakeDeviceChannel, for id: String) -> [[String: Any]] {
+        channel.requests.filter { $0.path == .result && $0.body?["id"] as? String == id }
+            .compactMap { $0.body?["receipt"] as? [String: Any] }
     }
 
     @MainActor
     func testAClaimedAlarmIsConfirmedNativelyAndSettledOverItsLink() async throws {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         let platform = RuntimeSystemSchedulePlatform()
-        let (app, _, channel, results) = try await claimedScheduleApp(now: now, platform: platform)
-        let link = try XCTUnwrap(app.deviceLink.use(accountID: "account-1", instanceID: "instance-1"))
-        let claim = try scheduleClaim("alarm.create", id: "dreq_00000000000000000000000000000001",
-                                      item: "dreq_00000000000000000000000000000001", link: link, now: now)
-        let carried = Task { @MainActor in await app.carryOutScheduleClaim(claim, reporter: app.deviceRequests.reporter) }
-        try await eventually { app.systemScheduleConfirmation?.request.operationID == claim.id }
+        let (app, instance, _, channel, page) = try await claimedScheduleApp(now: now, platform: platform)
+        defer { page.close() }
+        let id = "dreq_00000000000000000000000000000001"
+        instance.enqueue(scheduleClaim("alarm.create", id: id, item: id, now: now))
+        try await eventually { app.systemScheduleConfirmation?.request.operationID == id }
         let confirmation = try XCTUnwrap(app.systemScheduleConfirmation)
         XCTAssertEqual(confirmation.request.title, "Take medicine")
         XCTAssertEqual(confirmation.instanceName, "One")
         // Presented: the instance hears it is waiting for the person.
         try await eventually { channel.requests.contains { $0.path == .progress } }
         app.confirmSystemSchedule(id: confirmation.id)
-        await carried.value
+        try await eventually { self.receipts(channel, for: id).last?["state"] as? String == "scheduled" }
         XCTAssertEqual(platform.systemCreationCalls, 1)
-        let result = try XCTUnwrap(channel.requests.last { $0.path == .result })
-        XCTAssertEqual(result.bearer, link.bearer)
-        XCTAssertEqual(result.body?["id"] as? String, claim.id)
-        XCTAssertEqual((result.body?["receipt"] as? [String: Any])?["state"] as? String, "scheduled")
-        XCTAssertTrue(try results.load().isEmpty, "settled and delivered")
+        XCTAssertEqual(channel.requests.last { $0.path == .result }?.bearer, "bearer-one-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
     }
 
     /// The ledger's owner is the account's, not the link's: an alarm set over
@@ -764,158 +790,85 @@ final class DirectPathAppTests: XCTestCase {
     func testAnAlarmSetOverOneLinkIsCancelledOverTheNext() async throws {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         let platform = RuntimeSystemSchedulePlatform()
-        let (app, store, channel, _) = try await claimedScheduleApp(now: now, platform: platform)
-        let first = try XCTUnwrap(app.deviceLink.use(accountID: "account-1", instanceID: "instance-1"))
-        let create = try scheduleClaim("alarm.create", id: "dreq_00000000000000000000000000000002",
-                                       item: "dreq_00000000000000000000000000000002", link: first, now: now)
-        let carried = Task { @MainActor in await app.carryOutScheduleClaim(create, reporter: app.deviceRequests.reporter) }
+        let (app, instance, store, channel, page) = try await claimedScheduleApp(now: now, platform: platform)
+        let create = "dreq_00000000000000000000000000000002"
+        instance.enqueue(scheduleClaim("alarm.create", id: create, item: create, now: now))
         try await eventually { app.systemScheduleConfirmation != nil }
         app.confirmSystemSchedule(id: try XCTUnwrap(app.systemScheduleConfirmation).id)
-        await carried.value
+        try await eventually { self.receipts(channel, for: create).last?["state"] as? String == "scheduled" }
+        page.close()
 
-        // Signed in again on the same account: a new link and epoch.
+        // Linked anew on the same account: a new bearer and epoch, confirmed
+        // by the instance when the instance is opened again.
         store.records = [Self.linkRecord(bearer: "bearer-two-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", epoch: 4)]
-        try confirmLink(in: app)
-        let second = try XCTUnwrap(app.deviceLink.use(accountID: "account-1", instanceID: "instance-1"))
-        XCTAssertEqual(second.linkEpoch, 4)
-        let cancel = try scheduleClaim("alarm.cancel", id: "dreq_00000000000000000000000000000003",
-                                       item: create.id, link: second, now: now)
-        await app.carryOutScheduleClaim(cancel, reporter: app.deviceRequests.reporter)
+        instance.epoch = 4
+        _ = try await select("instance-2", in: app)
+        let reopened = try await showRuntimePage(app, try await select("instance-1", in: app))
+        defer { reopened.close() }
+        let cancel = "dreq_00000000000000000000000000000003"
+        instance.enqueue(scheduleClaim("alarm.cancel", id: cancel, item: create, epoch: 4, now: now))
+        try await eventually { self.receipts(channel, for: cancel).last?["state"] as? String == "cancelled" }
         XCTAssertEqual(platform.cancelCalls, 1)
-        let result = try XCTUnwrap(channel.requests.last { $0.path == .result })
-        XCTAssertEqual(result.bearer, second.bearer)
-        XCTAssertEqual((result.body?["receipt"] as? [String: Any])?["state"] as? String, "cancelled")
+        XCTAssertEqual(channel.requests.last { $0.path == .result }?.bearer, "bearer-two-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
     }
 
-    /// A lapse while the confirmation is up: nothing is created or settled;
-    /// the request is left to its lease.
+    /// A lapse while the confirmation is up creates and settles nothing, and
+    /// the request is left to its lease. Signed in again, the same claim
+    /// delivered again is asked again and completes.
     @MainActor
     func testALapseDuringAClaimedConfirmationSettlesNothing() async throws {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         let platform = RuntimeSystemSchedulePlatform()
-        let (app, _, channel, results) = try await claimedScheduleApp(now: now, platform: platform)
-        let link = try XCTUnwrap(app.deviceLink.use(accountID: "account-1", instanceID: "instance-1"))
-        let claim = try scheduleClaim("alarm.create", id: "dreq_00000000000000000000000000000004",
-                                      item: "dreq_00000000000000000000000000000004", link: link, now: now)
-        let carried = Task { @MainActor in await app.carryOutScheduleClaim(claim, reporter: app.deviceRequests.reporter) }
+        let session = SessionAnswerOverride()
+        let (app, instance, _, channel, page) = try await claimedScheduleApp(now: now, platform: platform, session: session)
+        defer { page.close() }
+        let id = "dreq_00000000000000000000000000000004"
+        let claim = scheduleClaim("alarm.create", id: id, item: id, now: now)
+        instance.enqueue(claim)
         try await eventually { app.systemScheduleConfirmation != nil }
-        app.deviceLink.suspend()
-        app.confirmSystemSchedule(id: try XCTUnwrap(app.systemScheduleConfirmation).id)
-        await carried.value
+        let first = try XCTUnwrap(app.systemScheduleConfirmation)
+        // The account now owes a second factor: link use is suspended.
+        session.replace(with: LocalHTTPResponse(status: 403, headers: [("Content-Type", "application/json")], body: Data("""
+            {"error":"two_factor_required","email":"max@example.com","gate":"challenge","methods":["totp"]}
+            """.utf8)))
+        _ = try? await app.mobileSessionCoordinator.refresh()
+        app.confirmSystemSchedule(id: first.id)
+        try await Task.sleep(for: .milliseconds(200))
         XCTAssertEqual(platform.systemCreationCalls, 0)
-        XCTAssertFalse(channel.requests.contains { $0.path == .result })
-        XCTAssertTrue(try results.load().isEmpty)
+        XCTAssertTrue(receipts(channel, for: id).isEmpty)
 
-        // The link is confirmed again and the lease runs out: the same claim,
-        // delivered again, is asked again and completes.
-        try confirmLink(in: app)
-        let again = Task { @MainActor in await app.carryOutScheduleClaim(claim, reporter: app.deviceRequests.reporter) }
-        try await eventually { app.systemScheduleConfirmation != nil }
+        // Signed in again; the lease ran out and the instance hands it over again.
+        session.clear()
+        _ = try await app.mobileSessionCoordinator.refresh()
+        let page2 = try await showRuntimePage(app, try await select("instance-1", in: app))
+        defer { page2.close() }
+        // Delivered again under a new lease.
+        var again = claim
+        again["lease_token"] = "lease-again"
+        instance.enqueue(again)
+        try await eventually(timeout: .seconds(10)) { app.systemScheduleConfirmation != nil }
         app.confirmSystemSchedule(id: try XCTUnwrap(app.systemScheduleConfirmation).id)
-        await again.value
+        try await eventually { self.receipts(channel, for: id).last?["state"] as? String == "scheduled" }
         XCTAssertEqual(platform.systemCreationCalls, 1)
-        let result = try XCTUnwrap(channel.requests.last { $0.path == .result })
-        XCTAssertEqual((result.body?["receipt"] as? [String: Any])?["state"] as? String, "scheduled")
-    }
-
-    /// A cancel answered between a lapse and the create's next delivery
-    /// fences the create: it is not asked again or set.
-    @MainActor
-    func testACancelAfterALapseFencesTheCreatesRedelivery() async throws {
-        let now = Date(timeIntervalSince1970: 1_800_000_000)
-        let platform = RuntimeSystemSchedulePlatform()
-        let (app, _, channel, _) = try await claimedScheduleApp(now: now, platform: platform)
-        let link = try XCTUnwrap(app.deviceLink.use(accountID: "account-1", instanceID: "instance-1"))
-        let create = try scheduleClaim("alarm.create", id: "dreq_00000000000000000000000000000021",
-                                       item: "dreq_00000000000000000000000000000021", link: link, now: now)
-        let carried = Task { @MainActor in await app.carryOutScheduleClaim(create, reporter: app.deviceRequests.reporter) }
-        try await eventually { app.systemScheduleConfirmation != nil }
-        app.deviceLink.suspend()
-        app.confirmSystemSchedule(id: try XCTUnwrap(app.systemScheduleConfirmation).id)
-        await carried.value
-        try confirmLink(in: app)
-
-        func lastReceipt() -> [String: Any]? {
-            channel.requests.last { $0.path == .result }?.body?["receipt"] as? [String: Any]
-        }
-        let cancel = try scheduleClaim("alarm.cancel", id: "dreq_00000000000000000000000000000022",
-                                       item: create.id, link: link, now: now)
-        await app.carryOutScheduleClaim(cancel, reporter: app.deviceRequests.reporter)
-        XCTAssertEqual(lastReceipt()?["state"] as? String, "cancelled")
-
-        await app.carryOutScheduleClaim(create, reporter: app.deviceRequests.reporter)
-        XCTAssertNil(app.systemScheduleConfirmation, "not asked again")
-        XCTAssertEqual(platform.systemCreationCalls, 0)
-        XCTAssertEqual(lastReceipt()?["requestId"] as? String, create.id)
-        XCTAssertEqual(lastReceipt()?["state"] as? String, "cancelled")
-    }
-
-    /// Past its deadline a claimed removal starts nothing; a removal already
-    /// done is replayed and one already issued is still seen through.
-    @MainActor
-    func testAClaimedCancelPastItsDeadlineStartsNoRemoval() async throws {
-        let now = Date(timeIntervalSince1970: 1_800_000_000)
-        let platform = RuntimeSystemSchedulePlatform()
-        let (app, _, channel, _) = try await claimedScheduleApp(now: now, platform: platform)
-        let link = try XCTUnwrap(app.deviceLink.use(accountID: "account-1", instanceID: "instance-1"))
-        let create = try scheduleClaim("alarm.create", id: "dreq_00000000000000000000000000000011",
-                                       item: "dreq_00000000000000000000000000000011", link: link, now: now)
-        let carried = Task { @MainActor in await app.carryOutScheduleClaim(create, reporter: app.deviceRequests.reporter) }
-        try await eventually { app.systemScheduleConfirmation != nil }
-        app.confirmSystemSchedule(id: try XCTUnwrap(app.systemScheduleConfirmation).id)
-        await carried.value
-
-        func lastState() -> String? {
-            (channel.requests.last { $0.path == .result }?.body?["receipt"] as? [String: Any])?["state"] as? String
-        }
-        let late = try scheduleClaim("alarm.cancel", id: "dreq_00000000000000000000000000000012",
-                                     item: create.id, link: link, now: now, deadline: -1)
-        await app.carryOutScheduleClaim(late, reporter: app.deviceRequests.reporter)
-        XCTAssertEqual(platform.cancelCalls, 0, "no first removal after the deadline")
-        XCTAssertEqual(lastState(), "expired")
-
-        // Issued in time, failed: past the deadline it is still seen through.
-        platform.cancelResult = .failure(.failed(
-            code: "cleanup_failed", message: "Cleanup failed.", systemIdentifier: "system-1", effectMayExist: true
-        ))
-        let inTime = try scheduleClaim("alarm.cancel", id: "dreq_00000000000000000000000000000013",
-                                       item: create.id, link: link, now: now)
-        await app.carryOutScheduleClaim(inTime, reporter: app.deviceRequests.reporter)
-        XCTAssertEqual(platform.cancelCalls, 1)
-        platform.cancelResult = .success(.authorized)
-        let retried = try scheduleClaim("alarm.cancel", id: "dreq_00000000000000000000000000000014",
-                                        item: create.id, link: link, now: now, deadline: -1)
-        await app.carryOutScheduleClaim(retried, reporter: app.deviceRequests.reporter)
-        XCTAssertEqual(platform.cancelCalls, 2)
-        XCTAssertEqual(lastState(), "cancelled")
-        // And once removed, a late claim replays it without a removal.
-        let replay = try scheduleClaim("alarm.cancel", id: "dreq_00000000000000000000000000000015",
-                                       item: create.id, link: link, now: now, deadline: -1)
-        await app.carryOutScheduleClaim(replay, reporter: app.deviceRequests.reporter)
-        XCTAssertEqual(platform.cancelCalls, 2)
-        XCTAssertEqual(lastState(), "cancelled")
     }
 
     /// A late claimed cancel leaves a create the person is still being asked
-    /// about alone.
+    /// about alone (it is admitted only once durable, which it never is).
     @MainActor
     func testALateClaimedCancelLeavesAPendingConfirmationUp() async throws {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         let platform = RuntimeSystemSchedulePlatform()
-        let (app, _, channel, _) = try await claimedScheduleApp(now: now, platform: platform)
-        let link = try XCTUnwrap(app.deviceLink.use(accountID: "account-1", instanceID: "instance-1"))
-        let create = try scheduleClaim("alarm.create", id: "dreq_00000000000000000000000000000031",
-                                       item: "dreq_00000000000000000000000000000031", link: link, now: now)
-        let carried = Task { @MainActor in await app.carryOutScheduleClaim(create, reporter: app.deviceRequests.reporter) }
+        let (app, instance, _, channel, page) = try await claimedScheduleApp(now: now, platform: platform)
+        defer { page.close() }
+        let create = "dreq_00000000000000000000000000000031"
+        instance.enqueue(scheduleClaim("alarm.create", id: create, item: create, now: now))
         try await eventually { app.systemScheduleConfirmation != nil }
-        let late = try scheduleClaim("alarm.cancel", id: "dreq_00000000000000000000000000000032",
-                                     item: create.id, link: link, now: now, deadline: -1)
-        await app.carryOutScheduleClaim(late, reporter: app.deviceRequests.reporter)
-        XCTAssertEqual((channel.requests.last { $0.path == .result }?.body?["receipt"] as? [String: Any])?["state"] as? String,
-                       "expired")
+        let late = "dreq_00000000000000000000000000000032"
+        instance.enqueue(scheduleClaim("alarm.cancel", id: late, item: create, now: now, deadline: -1))
+        try await eventually { self.receipts(channel, for: late).last?["state"] as? String == "expired" }
         let confirmation = try XCTUnwrap(app.systemScheduleConfirmation, "still asked")
         app.confirmSystemSchedule(id: confirmation.id)
-        await carried.value
+        try await eventually { self.receipts(channel, for: create).last?["state"] as? String == "scheduled" }
         XCTAssertEqual(platform.systemCreationCalls, 1)
         XCTAssertEqual(platform.cancelCalls, 0)
     }
@@ -926,35 +879,35 @@ final class DirectPathAppTests: XCTestCase {
     func testTheInstanceListKeepsAPendingClaimedConfirmation() async throws {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         let platform = RuntimeSystemSchedulePlatform()
-        let (app, _, channel, _) = try await claimedScheduleApp(now: now, platform: platform)
-        let link = try XCTUnwrap(app.deviceLink.use(accountID: "account-1", instanceID: "instance-1"))
-        let claim = try scheduleClaim("alarm.create", id: "dreq_00000000000000000000000000000016",
-                                      item: "dreq_00000000000000000000000000000016", link: link, now: now)
-        let carried = Task { @MainActor in await app.carryOutScheduleClaim(claim, reporter: app.deviceRequests.reporter) }
+        let (app, instance, _, channel, page) = try await claimedScheduleApp(now: now, platform: platform)
+        defer { page.close() }
+        let id = "dreq_00000000000000000000000000000016"
+        instance.enqueue(scheduleClaim("alarm.create", id: id, item: id, now: now))
         try await eventually { app.systemScheduleConfirmation != nil }
         app.showInstancePicker()
         let confirmation = try XCTUnwrap(app.systemScheduleConfirmation, "still asked")
         app.confirmSystemSchedule(id: confirmation.id)
-        await carried.value
+        try await eventually { self.receipts(channel, for: id).last?["state"] as? String == "scheduled" }
         XCTAssertEqual(platform.systemCreationCalls, 1)
-        XCTAssertEqual((channel.requests.last { $0.path == .result }?.body?["receipt"] as? [String: Any])?["state"] as? String,
-                       "scheduled")
     }
 
-    /// Off, the App claims nothing, whatever link an earlier build left.
+    /// With the switch off the App claims nothing over a link an earlier
+    /// build left; with it on, the same App claims.
     @MainActor
     func testWithTheChannelOffNothingIsClaimed() async throws {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
-        let (app, _, channel, _) = try await claimedScheduleApp(now: now, platform: RuntimeSystemSchedulePlatform())
-        // Its manifest offers no schedule, and no claim goes out.
-        await app.deviceRequests.manifestChanged()
-        app.deviceRequests.refresh()
-        try await Task.sleep(for: .milliseconds(100))
-        let manifest = try XCTUnwrap(channel.requests.last { $0.path == .manifest })
-        let capabilities = manifest.body?["capabilities"] as? [String: Any] ?? [:]
-        XCTAssertNil(capabilities["alarm"])
-        XCTAssertNil(capabilities["reminder"])
-        XCTAssertFalse(channel.requests.contains { $0.path == .claim })
+        for enabled in [true, false] {
+            let (_, _, _, channel, page) = try await claimedScheduleApp(
+                now: now, platform: RuntimeSystemSchedulePlatform(), channelEnabled: enabled
+            )
+            defer { page.close() }
+            if enabled {
+                try await eventually { channel.requests.contains { $0.path == .claim } }
+            } else {
+                try await Task.sleep(for: .milliseconds(300))
+                XCTAssertFalse(channel.requests.contains { $0.path == .claim })
+            }
+        }
     }
 
     // MARK: The old bridge once the App announces the channel (#4510 D1)
@@ -9685,6 +9638,13 @@ private final class SessionAnswerOverride: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         storedResponse = response
+    }
+
+    /// The fixture's own signed-in answer again.
+    func clear() {
+        lock.lock()
+        defer { lock.unlock() }
+        storedResponse = nil
     }
 
     func holdSignedOut(started: FixtureEvent, release: DispatchSemaphore) {

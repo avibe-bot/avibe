@@ -438,7 +438,7 @@ final class AppModel: ObservableObject {
     private let deviceChannelClient: DeviceChannelRequesting
     private let deviceResultStore: DeviceResultStoring
     /// The device channel's links (#4510).
-    private(set) lazy var deviceLink = DeviceLinkCoordinator(
+    private lazy var deviceLink = DeviceLinkCoordinator(
         store: deviceLinkStore,
         defaults: defaults,
         client: deviceChannelClient,
@@ -467,7 +467,7 @@ final class AppModel: ObservableObject {
     )
     /// Requests claimed over the device links (#4510).
     private var deviceRequestsReady = false
-    private(set) lazy var deviceRequests = DeviceRequestLoop(
+    private lazy var deviceRequests = DeviceRequestLoop(
         links: deviceLink,
         client: deviceChannelClient,
         route: { [weak self] origin in
@@ -1464,7 +1464,7 @@ final class AppModel: ObservableObject {
     /// link. The ledger's management owner is the account's, not the
     /// link's, so an item set over an earlier link of this iPhone and
     /// account stays cancellable over a new one.
-    func carryOutScheduleClaim(_ claim: DeviceRequestClaim, reporter: DeviceRequestReporter) async {
+    private func carryOutScheduleClaim(_ claim: DeviceRequestClaim, reporter: DeviceRequestReporter) async {
         guard let owner = systemScheduleCoordinator.managementOwner(accountID: claim.link.accountID) else {
             // The local ledger cannot be read: left to its lease.
             return
