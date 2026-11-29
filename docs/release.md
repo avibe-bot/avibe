@@ -149,13 +149,16 @@ remain mandatory.
 
 ## Completing a stable release
 
-A stable `v*` release is done only when every item below holds. The release
-Session checks each one before it reports the release complete.
+A stable `v*` release is done only when every surface has it, never core-only.
+The release Session checks each item before it reports the release complete.
 
-- Core and PyPI are published, and the desktop installers are complete in the
-  release.
+- Every Desktop gate, the guest gate included, passed on the RC whose commit
+  the stable tag reuses.
+- Core, PyPI and the desktop installers for all three platforms go out together
+  from that tag; none is held back for later.
 - The mirror index lists the release with all its assets, and the `latest/`
-  installer links point at it.
+  installer links point at it, so the update check and the download page offer
+  it on every platform.
 - **The iPhone App ships in the same step.** The iOS coordinator moves the
   latest TestFlight build from the internal group to the public group when
   the stable is published. The public group follows the internal group's
