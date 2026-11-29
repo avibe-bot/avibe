@@ -31,12 +31,14 @@ import { parseBot, parseBotLimit, type AgentBotSummary, type Bot, type BotEmojiA
 import { parseNotificationPreferences, type InboxCategory, type NotificationPreferences } from '../lib/notificationPreferences';
 import { mcpPath } from '../lib/mcpPath';
 import { parseHomePreferences, type HomePreferences } from '../lib/homePreferences';
+import { clearLiveSessionTitles, setLiveSessionTitle } from '../lib/liveSessionTitles';
 import type { TurnActivityGroupWire } from '../lib/agentActivity';
 import type { AgentGraphParams, AgentGraphResult, AgentGraphVisibility } from '../lib/agentGraph';
 import {
   nativeDirectBaselineState,
   nativeDirectHandover,
   nativeDirectHandoverAvailable,
+  nativeDirectPageHidden,
   nativeDirectPathKind,
   nativeDirectPathReported,
   nativeDirectPreference,
@@ -45,7 +47,8 @@ import {
   subscribeNativeDirectBaseline,
   type NativeDirectPathKind,
 } from '../lib/native';
-import { holdPageRequests, installPageFetchCounting, pageConnectionsQuiet } from '../lib/pageConnections';
+import { holdPageRequests, installPageFetchCounting, pageConnectionsHeldBy, pageConnectionsQuiet } from '../lib/pageConnections';
+import { setPageWhyReader, type PageWhy } from '../lib/pageReport';
 import { onPageReactivated, type PageReactivationListener } from '../lib/pageActivity';
 import { createWorkbenchEventSource } from '../lib/workbenchEventSource';
 import type { ScopeKind, ScopeSettingsChange } from '../lib/scopeSettingsPatch';
@@ -3065,6 +3068,11 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     fruitless: 0,
     // A hand-over was made and its stream has not said yet how it came in.
     awaitingVerdict: false,
+    // The page has asked the shell and waits for its answer.
+    asking: false,
+    // The last hand-over closed nothing and kept nothing: the shell had no
+    // connection of this page's to close.
+    closedNothing: false,
     // The one pending retry, and when it is due: for when the spacing ends,
     // or sooner if something asks to look again before that.
     retryTimer: null as number | null,
@@ -3291,6 +3299,7 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     envelope?: WorkbenchEventEnvelope,
   ): Promise<void> => {
     clearReadCacheMatching(isAuthorizationSensitiveReadPath);
+    clearLiveSessionTitles();
     // Every local snapshot is an authorization-sensitive read too. Dropping them
     // here, not only overwriting them on the next read, keeps a document that
     // closes before that read from painting revoked rows on its next start.
@@ -3344,7 +3353,10 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     // An answer, not a failed read: the session expired. Phase 1 cannot recheck
     // what this reader may still see once they sign back in, so the stored
     // history goes (docs/plans/local-sync-store.md decision D7).
-    if (session.remote && !session.authenticated) void wipeLocalStore();
+    if (session.remote && !session.authenticated) {
+      clearLiveSessionTitles();
+      void wipeLocalStore();
+    }
     void checkAccessDigest(session);
     return session;
   };
@@ -3354,6 +3366,7 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
    *  would otherwise go unnoticed), and every surface catches up. */
   const announceStreamGap = () => {
     noteLocalStoreStreamGap();
+    clearLiveSessionTitles();
     if (remoteReaderRef.current) void readAuthSession({ quiet: true }).catch(() => undefined);
     // A voice answer changed while the stream was away (``voice.consent.updated``) is read again.
     void refreshVoiceConsent();
@@ -3764,6 +3777,9 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (!envelope) return;
       if (envelope.data.session_id) {
         clearSessionReadCache(envelope.data.session_id);
+        if (envelope.data.event === 'updated' && 'title' in envelope.data) {
+          setLiveSessionTitle(envelope.data.session_id, envelope.data.title);
+        }
         if (envelope.data.event === 'archived') {
           clearSessionDraftCaches(envelope.data.session_id);
         }
@@ -3791,6 +3807,9 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const envelope = parseWorkbenchEnvelope<InboxSession>(e.data);
       if (!envelope) return;
       clearSessionReadCache(envelope.data.session_id);
+      if (envelope.data.session_id && 'title' in envelope.data) {
+        setLiveSessionTitle(envelope.data.session_id, envelope.data.title);
+      }
       dispatchToWorkbenchHandlers((handlers) => {
         handlers.onAny?.(envelope);
         handlers.onInboxSessionUpdated?.(envelope.data);
@@ -3912,10 +3931,18 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       failWorkbenchEventStream();
       // EventSource does not expose a failed response's status or JSON body.
       // Probe through apiFetch, then inspect the successful /api/session form;
-      // both 401s and the 200 refresh payload enter the shared login recovery.
-      void apiFetch('/api/session', { cache: 'no-store' })
-        .then(recoverRemoteAuthFromSessionProbe)
-        .catch(() => undefined);
+      // both 401s and a 200 `authenticated: false` enter the shared login recovery.
+      //
+      // Not from a hidden page in a shell with a direct path
+      // (`nativeDirectPageHidden`): the request would take the page off that
+      // path. Nothing is lost by waiting: no stream opens while the page is
+      // hidden, and the one the return opens reads the session itself and
+      // fails into this probe.
+      if (!nativeDirectPageHidden()) {
+        void apiFetch('/api/session', { cache: 'no-store' })
+          .then(recoverRemoteAuthFromSessionProbe)
+          .catch(() => undefined);
+      }
       dispatchToWorkbenchHandlers((handlers) => handlers.onError?.(err));
     };
   }
@@ -4121,6 +4148,8 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       state.lastAt = Date.now();
       state.count += 1;
       state.awaitingVerdict = true;
+      state.closedNothing = false;
+      state.asking = true;
       closeActiveWorkbenchEventSource();
       setWorkbenchEventConnectionState('reconnecting');
       // No new request may reuse a public connection while the shell decides
@@ -4130,8 +4159,10 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       try {
         result = await nativeDirectHandover();
       } finally {
+        state.asking = false;
         releaseRequests();
       }
+      state.closedNothing = result !== null && result.skipped === undefined && result.closed === 0 && result.kept === 0;
       // Opened again at once, and its handshake announces the gap, as after a
       // closure.
       rebuildWorkbenchEventsAfterClosure();
@@ -4158,6 +4189,48 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   };
   attemptDirectHandoverRef.current = attemptDirectHandover;
+  // Why this page is not on the direct path now, for the instance's log
+  // (lib/pageReport): the first that applies of `attemptDirectHandover`'s
+  // gates, each by its word, and of what its last attempt found (`not_ours`,
+  // before the bounds and the spacing, so that it names the cause while they
+  // hold). `idle` is what is left when the page has been told it arrives
+  // another way, none of them holds, and no attempt is under way; an attempt
+  // that found no subscriber to the stream reads so too.
+  const directHandoverWhy = (): PageWhy | null => {
+    const state = directHandoverRef.current;
+    if (!nativeDirectHandoverAvailable() || state.disposed) return null;
+    if (nativeDirectBaselineState() !== 'ready') return 'not_ready';
+    if (
+      nativeDirectPreference() !== 'direct'
+      || (nativeDirectPathReported() && !isDirectAddressPath(nativeDirectPathKind()))
+    ) return 'no_path';
+    if (pageOnDirectPath()) return 'on_path';
+    if (state.asking) return 'asked';
+    // Waiting for a quiet page. When nothing is open at this instant, the
+    // write this word leaves with is the request that keeps it busy.
+    if (state.running) return `quiet_${pageConnectionsHeldBy() ?? 'request'}`;
+    if (state.awaitingVerdict && !state.arrived) return 'verdict';
+    // Not told yet how it arrives (its stream is still opening, or has not
+    // said): nothing acts until it is, whether or not a hand-over was made.
+    // Every page is here between its load and its stream's first word.
+    if (pageVia() === null) return 'verdict';
+    // The one hand-over of this stretch is spent, and the page arrives
+    // another way: held by the bound (a shell that names no path arms again
+    // only when its preference leaves the direct path).
+    if (!state.armed) return 'cap';
+    if (state.closedNothing && pageVia() === 'other') return 'not_ours';
+    const sinceLast = Date.now() - state.lastAt;
+    if (
+      sinceLast < DIRECT_HANDOVER_BOUNDS_RESET_MS
+      && (state.count >= DIRECT_HANDOVER_MAX || state.fruitless >= DIRECT_HANDOVER_MAX_FRUITLESS)
+    ) return 'cap';
+    if (sinceLast < (state.arrived || state.halfMet ? DIRECT_HANDOVER_ARRIVAL_SPACING_MS : DIRECT_HANDOVER_SPACING_MS)) {
+      return 'spacing';
+    }
+    return 'idle';
+  };
+  const directHandoverWhyRef = useRef(directHandoverWhy);
+  directHandoverWhyRef.current = directHandoverWhy;
   // The page said it did not come in directly, by its stream or by a
   // request, while the App prefers direct (it opened on a pooled public
   // connection, as on a first load; or one of the two fell back to one, or
@@ -4191,6 +4264,7 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     // One object for the provider's life; named here for the clean-up.
     const handover = directHandoverRef.current;
     handover.disposed = false;
+    const stopPageWhy = setPageWhyReader(() => directHandoverWhyRef.current());
     // A request that says it did not come in directly, between two streams:
     // its connection fell back, or was never moved. Only on a change of the
     // request's own word; the stream's is heard in its handshake.
@@ -4241,6 +4315,7 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       stopRequestVia();
       stopDirectPreference();
       stopDirectBaseline();
+      stopPageWhy();
       if (handover.retryTimer !== null) window.clearTimeout(handover.retryTimer);
       handover.retryTimer = null;
       handover.disposed = true;

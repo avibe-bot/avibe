@@ -1577,6 +1577,8 @@ def _note_remote_path_use(identity: dict[str, Any], *, owner: bool) -> None:
         (str(identity.get("sub")), str(identity.get("browser_session_id"))),
         direct=direct,
         owner=owner,
+        page=(direct_path_use.page_sample(request.headers.getlist("x-avibe-page"))
+              if request.path.startswith("/api/") else None),
     )
 
 
@@ -4513,8 +4515,11 @@ async def _event_websocket(websocket: WebSocket, handler: Callable):
         return
 
     async def response():
+        # The adapter counts the accepted stream open as a request, but its
+        # synthetic GET must not carry a page report from the socket handshake.
         scope = {
             **websocket.scope,
+            "headers": [(key, value) for key, value in websocket.scope["headers"] if key.lower() != b"x-avibe-page"],
             "type": "http",
             "method": "GET",
             "scheme": "https" if websocket.scope["scheme"] == "wss" else "http",
@@ -9369,6 +9374,9 @@ def direct_rendezvous():
     rendezvous_state.log_listener_faults(payload.get("listener_faults"))
     rendezvous_state.log_leg_faults(payload.get("leg_faults"))
     rendezvous_state.log_path_use(payload.get("path_use"))
+    rendezvous_state.log_path_guard(payload.get("path_guard"))
+    rendezvous_state.log_public_faults(payload.get("public_faults"))
+    rendezvous_state.log_route_fallbacks(payload.get("route_fallbacks"))
     rendezvous_state.log_startup(payload.get("startup"))
     rendezvous_state.log_handovers(payload.get("handovers"))
     rendezvous_state.log_slow_store_removals(payload.get("slow_store_removals_ms"))
@@ -11438,6 +11446,25 @@ async def direct_model_visibility(backend: str, starlette_request: FastAPIReques
         except ValueError:
             return jsonify({"ok": False, "error": "invalid_model_visibility"}), 400
         return jsonify({"ok": True})
+
+    return await _dispatch_native_ui_request(starlette_request, handler)
+
+
+@app.get("/api/backend/{backend}/models/visibility", include_in_schema=False)
+async def direct_model_menu_read(backend: str, starlette_request: FastAPIRequest):
+    """A Direct menu and its restore list (rows the backend offers now that the menu hides), for Settings · Models.
+
+    ``?live=1`` lets OpenCode read its options live, which may start it; otherwise it answers from its cache.
+    """
+
+    async def handler():
+        from modules.agents.catalog import is_native_cli_backend
+        from vibe import api
+
+        if not is_native_cli_backend(backend):
+            return jsonify({"ok": False, "error": "invalid_model_visibility"}), 400
+        answer = await api.direct_menu_and_removals(backend, live=request.args.get("live") == "1")
+        return jsonify(answer), (200 if answer.get("ok") else 502)
 
     return await _dispatch_native_ui_request(starlette_request, handler)
 
@@ -14379,7 +14406,10 @@ def sessions_activity(session_id: str):
             return jsonify({"error": str(err)}), 404
         if group_id:
             group = agent_activity_service.get_turn_group(
-                conn, session_id=session_id, group_id=group_id
+                conn,
+                session_id=session_id,
+                group_id=group_id,
+                authorization_context=authorization_context,
             )
             if group is None:
                 return jsonify({"error": "activity group not found"}), 404
@@ -15443,6 +15473,16 @@ _VOICE_MIC_RESULTS = {
 _VOICE_CONTEXT_STATES = {"running", "suspended", "interrupted", "closed", "other"}
 _VOICE_TRACK_STATES = {"none", "ended", "live", "live_muted", "live_disabled", "live_muted_disabled"}
 _VOICE_AUDIO_SESSION_STATES = {"active", "interrupted", "inactive"}
+_VOICE_INPUT_PORTS = {
+    "MicrophoneBuiltIn",
+    "MicrophoneWired",
+    "BluetoothHFP",
+    "USBAudio",
+    "CarAudio",
+    "LineIn",
+    "none",
+    "other",
+}
 _VOICE_CAPTURE_ATTEMPT_ENUMS = {
     # "microphone": a fresh microphone, which earlier releases tried; "native": the iOS App
     # recorded the take itself (ui/src/lib/nativeVoiceCapture.ts).
@@ -15460,6 +15500,9 @@ _VOICE_CAPTURE_ATTEMPT_ENUMS = {
     # A hold the iOS App recognised itself: whether its microphone opened at touch-down
     # ("early"), was only prepared then ("quiet"), or opened at recognition ("late").
     "hold": {"early", "quiet", "late"},
+    # The App's input before and after its engine's configuration changed under the take.
+    "holdCfgFrom": _VOICE_INPUT_PORTS,
+    "holdCfgTo": _VOICE_INPUT_PORTS,
 }
 _VOICE_CAPTURE_ATTEMPT_INTS = {
     "atMs",
@@ -15511,6 +15554,13 @@ _VOICE_CAPTURE_ATTEMPT_INTS = {
     "holdTapsC80",
     "holdTapsC100",
     "holdTapsC120",
+    # How often the App's engine started again after its configuration changed under the take,
+    # and the last change's input rate and channels before and after.
+    "holdRestarts",
+    "holdCfgFromHz",
+    "holdCfgFromCh",
+    "holdCfgToHz",
+    "holdCfgToCh",
 }
 _VOICE_RECORDER_TYPES = {"audio/mp4", "audio/webm", "audio/ogg"}
 _VOICE_CAPTURE_MAX_ATTEMPTS = 8
@@ -16858,6 +16908,10 @@ def _workbench_event_payload_for_context(context, event_type: str, payload: str)
     from vibe.authorization import INSTANCE_SCOPED_REFETCH_EVENTS
 
     if event_type in {"message.new", "message.updated"}:
+        from core.mention_resolution import (
+            enrich_message_rows_in_conn,
+            extract_mention_candidates,
+        )
         from storage.message_deliveries import public_message_metadata
 
         try:
@@ -16866,20 +16920,70 @@ def _workbench_event_payload_for_context(context, event_type: str, payload: str)
             return None
         if not isinstance(envelope, dict) or not isinstance(envelope.get("data"), dict):
             return None
-        data = envelope["data"]
-        if "metadata" not in data:
+        data = dict(envelope["data"])
+        changed = False
+        if "metadata" in data:
+            data["metadata"] = public_message_metadata(
+                data.get("metadata"),
+                include_local_error_detail=_has_runtime_management_access(context),
+            )
+            changed = True
+        text = data.get("text")
+        author = str(data.get("author") or "").strip()
+        content = data.get("content") if isinstance(data.get("content"), dict) else None
+        has_refs = bool(content and isinstance(content.get("references"), list) and content["references"])
+        needs_resolve = (
+            author in {"agent", "harness"}
+            and isinstance(text, str)
+            and any(extract_mention_candidates(text, include_bare_sessions=True))
+        ) or has_refs
+        if needs_resolve:
+            try:
+                with _projects_engine().connect() as conn:
+                    enrich_message_rows_in_conn(
+                        conn, [data], authorization_context=context
+                    )
+                changed = True
+            except Exception:
+                logger.debug("workbench event: mention enrichment failed", exc_info=True)
+        if not changed:
             return payload
         return json.dumps(
             {
                 **envelope,
-                "data": {
-                    **data,
-                    "metadata": public_message_metadata(
-                        data.get("metadata"),
-                        include_local_error_detail=_has_runtime_management_access(context),
-                    ),
-                },
+                "data": data,
             },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+    if event_type == "inbox.session.updated":
+        from core.mention_resolution import (
+            extract_mention_candidates,
+            render_plain_mentions_in_conn,
+        )
+
+        try:
+            envelope = json.loads(payload)
+        except (TypeError, json.JSONDecodeError):
+            return payload
+        data = envelope.get("data") if isinstance(envelope, dict) else None
+        preview = data.get("preview_text") if isinstance(data, dict) else None
+        if not isinstance(preview, str) or not any(
+            extract_mention_candidates(preview, include_bare_sessions=True)
+        ):
+            return payload
+        try:
+            with _projects_engine().connect() as conn:
+                rendered = render_plain_mentions_in_conn(
+                    conn, preview, authorization_context=context
+                )
+        except Exception:
+            logger.debug("workbench event: inbox preview mention render failed", exc_info=True)
+            return payload
+        if rendered == preview:
+            return payload
+        return json.dumps(
+            {**envelope, "data": {**data, "preview_text": rendered}},
             ensure_ascii=False,
             separators=(",", ":"),
         )
@@ -17232,6 +17336,8 @@ def inbox_list():
             scope_ids=accessible_scope_ids,
             hidden_session_ids=hidden_session_ids,
             category=category,
+            authorization_context=getattr(g, "authorization_context", None),
+            resolve_mentions=True,
         )
         # Pagination-independent unread map for the sidebar badges (a session
         # with unread may sit past the first inbox page) + header totals.

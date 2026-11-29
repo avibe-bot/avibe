@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import contextlib
+import copy
 import hashlib
 import json
 import logging
@@ -14,6 +15,7 @@ import ssl
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -64,6 +66,7 @@ from vibe.opencode_config import (
 )
 from vibe.build_identity import get_build_identity
 from vibe.desktop_backends import (
+    CURL_INSTALL_RETRY_FLAGS,
     DESKTOP_BACKEND_INSTALL_TIMEOUT_SECONDS,
     DESKTOP_BACKEND_LOCK_TIMEOUT_SECONDS,
     DESKTOP_BACKEND_PROBE_TIMEOUT_SECONDS,
@@ -162,8 +165,6 @@ from core.dependency_network import DependencyNetworkError, dependency_error_mes
 
 
 logger = logging.getLogger(__name__)
-
-_CURL_INSTALL_RETRY_FLAGS = "--retry 2 --retry-delay 1 --connect-timeout 10 --max-time 120"
 
 # Cache per cwd: { cwd: { "data": ..., "updated_at": ... } }
 _OPENCODE_OPTIONS_CACHE: dict[str, dict] = {}
@@ -7047,13 +7048,123 @@ def detect_cli(binary: str, backend: str | None = None) -> dict:
     return probe_cli_sync(backend, path, env=_command_env_for(path)).payload()
 
 
+class _InflightDictEntry:
+    __slots__ = ("task", "waiter_count")
+
+    def __init__(self, task: asyncio.Task[dict]) -> None:
+        self.task = task
+        self.waiter_count = 0
+
+
+_DETECT_CLI_INFLIGHT: dict[tuple[Any, ...], _InflightDictEntry] = {}
+_ANTIGRAVITY_AUTH_INFLIGHT: dict[tuple[Any, ...], _InflightDictEntry] = {}
+
+
+def _antigravity_auth_generation_path() -> Path:
+    return paths.get_state_dir() / "antigravity-auth-generation"
+
+
+def _read_antigravity_auth_generation() -> str:
+    try:
+        return _antigravity_auth_generation_path().read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def bump_antigravity_auth_epoch() -> None:
+    """Invalidate in-flight Antigravity passive auth probes after auth cutovers."""
+    generation = uuid.uuid4().hex
+    path = _antigravity_auth_generation_path()
+    tmp_path: Optional[str] = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            "w",
+            dir=path.parent,
+            encoding="utf-8",
+            delete=False,
+            prefix=".antigravity-auth-generation-",
+        ) as tmp_file:
+            tmp_path = tmp_file.name
+            tmp_file.write(f"{generation}\n")
+            tmp_file.flush()
+        os.replace(tmp_path, path)
+        tmp_path = None
+    except OSError as exc:
+        logger.warning("Failed to persist Antigravity auth generation marker: %s", exc)
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+async def _coalesce_inflight_dict(
+    registry: dict[tuple[Any, ...], _InflightDictEntry],
+    key: tuple[Any, ...],
+    coro_factory: Callable[[], Any],
+) -> dict:
+    """Coalesce concurrent in-flight dict probes on the same loop without TTL caching."""
+    loop = asyncio.get_running_loop()
+    loop_key = (id(loop), *key)
+    entry = registry.get(loop_key)
+    if entry is None or entry.task.done() or entry.task.get_loop() is not loop:
+        task = asyncio.create_task(coro_factory())
+        entry = _InflightDictEntry(task)
+        registry[loop_key] = entry
+
+        def _cleanup(
+            done_task: asyncio.Task[Any],
+            *,
+            _key: tuple[Any, ...] = loop_key,
+            _entry: _InflightDictEntry = entry,
+        ) -> None:
+            if registry.get(_key) is _entry:
+                registry.pop(_key, None)
+            if not done_task.cancelled():
+                done_task.exception()
+
+        task.add_done_callback(_cleanup)
+
+    entry.waiter_count += 1
+    cancelled = False
+    try:
+        result = await asyncio.shield(entry.task)
+    except asyncio.CancelledError:
+        cancelled = True
+        entry.waiter_count -= 1
+        if entry.waiter_count == 0:
+            if registry.get(loop_key) is entry:
+                registry.pop(loop_key, None)
+            if not entry.task.done():
+                entry.task.cancel()
+                try:
+                    await entry.task
+                except BaseException:
+                    pass
+        raise
+    finally:
+        if not cancelled:
+            entry.waiter_count -= 1
+        if entry.task.done() and registry.get(loop_key) is entry:
+            registry.pop(loop_key, None)
+    return copy.deepcopy(result)
+
+
 async def detect_cli_async(binary: str, backend: str | None = None) -> dict:
-    backend, path = await asyncio.to_thread(_cli_detection_target, binary, backend)
-    if path is None:
-        return CliHealth(False, None, "missing", reason="not_found").payload()
-    if backend is None:
-        return CliHealth(True, path, "unknown").payload()
-    return (await probe_cli(backend, path, env=_command_env_for(path))).payload()
+    async def _probe() -> dict:
+        resolved_backend, path = await asyncio.to_thread(_cli_detection_target, binary, backend)
+        if path is None:
+            return CliHealth(False, None, "missing", reason="not_found").payload()
+        if resolved_backend is None:
+            return CliHealth(True, path, "unknown").payload()
+        return (await probe_cli(resolved_backend, path, env=_command_env_for(path))).payload()
+
+    return await _coalesce_inflight_dict(
+        _DETECT_CLI_INFLIGHT,
+        (str(binary or ""), str(backend or "")),
+        _probe,
+    )
 
 
 def check_cli_exec(path: str) -> dict:
@@ -7532,11 +7643,17 @@ async def _telegram_get_me(bot_token: str, proxy_url: str | None = None) -> dict
     return result.get("result") or {}
 
 
+async def _opencode_menu_data(data: dict, apply_removals: bool) -> dict:
+    return await asyncio.to_thread(opencode_direct_menu, data) if apply_removals else data
+
+
 async def opencode_options_async(
     cwd: str,
     *,
     model_hub_models: dict[str, Any] | None = None,
+    apply_removals: bool = True,
 ) -> dict:
+    """OpenCode's model options. In Direct mode, the menu (``apply_removals=False``: the full live list)."""
     # Expand ~ to user home directory
     expanded_cwd = os.path.expanduser(cwd)
     cache_entry = _OPENCODE_OPTIONS_CACHE.get(expanded_cwd, {})
@@ -7595,7 +7712,7 @@ async def opencode_options_async(
             and cache_projection_matches
             and cache_mode_matches
         ):
-            return {"ok": True, "data": cache_data, "cached": True}
+            return {"ok": True, "data": await _opencode_menu_data(cache_data, apply_removals), "cached": True}
         config = to_app_config(v2_config)
         if not config.opencode:
             return {"ok": False, "error": "opencode disabled"}
@@ -7723,7 +7840,7 @@ async def opencode_options_async(
             "model_hub_projection": projection_key,
             "mode": "direct",
         }
-        return {"ok": True, "data": data}
+        return {"ok": True, "data": await _opencode_menu_data(data, apply_removals)}
     except Exception as exc:
         logger.warning("OpenCode options fetch failed: %s", exc, exc_info=True)
         if (
@@ -7732,7 +7849,12 @@ async def opencode_options_async(
             and cache_projection_matches
             and cache_mode_matches
         ):
-            return {"ok": True, "data": cache_data, "cached": True, "warning": str(exc)}
+            return {
+                "ok": True,
+                "data": await _opencode_menu_data(cache_data, apply_removals),
+                "cached": True,
+                "warning": str(exc),
+            }
         return {"ok": False, "error": str(exc)}
     finally:
         if lease is not None:
@@ -8647,13 +8769,238 @@ def codex_agents(cwd: Optional[str] = None) -> dict:
 
 
 def claude_models(*, schedule_refresh: bool = True) -> dict:
-    """Return the immediate shared Claude model-catalog snapshot."""
-    return backend_model_catalog.backend_model_snapshot("claude", schedule_refresh=schedule_refresh)
+    """Claude's Direct menu: what every surface (Web, IM, ``vibe agent models``) offers."""
+    return direct_model_menu("claude", schedule_refresh=schedule_refresh)
 
 
 def antigravity_models(*, schedule_refresh: bool = True) -> dict:
-    """Return the immediate shared Antigravity model-catalog snapshot."""
-    return backend_model_catalog.backend_model_snapshot("antigravity", schedule_refresh=schedule_refresh)
+    """Antigravity's Direct menu: what every surface (Web, IM, ``vibe agent models``) offers."""
+    return direct_model_menu("antigravity", schedule_refresh=schedule_refresh)
+
+
+# Direct menus: the stable selection IDs the native backend offers, less those removed in Settings · Models.
+# Every surface reads them through the functions below; docs/plans/effective-model-menu.md is the
+# contract. Removing hides a row from menus only: a Session or Agent already on it keeps it.
+
+
+def _direct_menu_rows(ids) -> list:
+    from core.handlers.direct_model_menu import PickerModel
+
+    rows = []
+    for model_id in dict.fromkeys(ids):
+        try:
+            rows.append(PickerModel(model_id))
+        except ValueError:
+            continue
+    return rows
+
+
+def _direct_menu_ids(backend: str, ids, *, removed: bool = False) -> list[str]:
+    """The IDs of ``ids`` (OpenCode's live options, in order) its Direct menu offers, or with ``removed`` hides.
+
+    OpenCode's options are read live from its own server, so they are the supply; the other backends read
+    their account's inventory in ``direct_model_menu``. Storage IO: call off the event loop.
+    """
+    from core.handlers.direct_model_menu import read_menu
+
+    menu = read_menu(backend, None, fallback=_direct_menu_rows(ids), removed=removed)
+    return [row.id for row in menu.models]
+
+
+def _direct_menu_identity(backend: str) -> Optional[str]:
+    """The current account scope a Claude, Codex or Antigravity Direct menu reads, or None when unproven."""
+    from core.handlers.direct_inventory_identity import inventory_identity
+
+    try:
+        return inventory_identity(backend, V2Config.load())
+    except Exception:
+        logger.debug("Direct menu identity unavailable for %s", backend, exc_info=True)
+        return None
+
+
+def direct_model_menu(
+    backend: str,
+    *,
+    schedule_refresh: bool = True,
+    removed: bool = False,
+    snapshot: Optional[dict] = None,
+) -> dict:
+    """A Claude, Codex or Antigravity Direct menu, in the catalog snapshot's shape.
+
+    The rows are the last good answer the backend gave for the current account (published by the native
+    refresh), else the public catalog, less the rows removed in Settings · Models; ``removed`` answers the
+    restore list instead. An inventory row's label and efforts come from the backend's answer, falling back
+    to the catalog's. Reads only stored state: it never asks the CLI. Storage IO: call off the event loop.
+    """
+    from core.handlers.direct_model_menu import read_menu
+
+    snapshot = snapshot or backend_model_catalog.backend_model_snapshot(
+        backend, schedule_refresh=schedule_refresh, catalog_only=True
+    )
+    if not snapshot.get("ok"):
+        return snapshot
+    labels = snapshot.get("model_labels") or {}
+    options = snapshot.get("reasoning_options") or {}
+    menu = read_menu(
+        backend,
+        _direct_menu_identity(backend),
+        fallback=_direct_menu_rows(snapshot.get("models") or []),
+        removed=removed,
+    )
+    models: list[str] = []
+    model_labels: dict[str, str] = {}
+    reasoning_options = {"": options.get("", [])}
+    for row in menu.models:
+        models.append(row.id)
+        label = row.label or labels.get(row.id)
+        if label and label != row.id:
+            model_labels[row.id] = label
+        if row.reasoning_efforts is not None:
+            reasoning_options[row.id] = backend_model_catalog.reasoning_option_items(row.reasoning_efforts)
+        elif row.id in options:
+            reasoning_options[row.id] = options[row.id]
+    observed = menu.observed_at is not None
+    return {
+        **snapshot,
+        "models": models,
+        "model_labels": model_labels,
+        "reasoning_options": reasoning_options,
+        **({"source": "native (last answer)", "sources": ["native"], "observed_at": menu.observed_at} if observed else {}),
+    }
+
+
+def _opencode_menu_rows(data: dict) -> list[tuple[str, dict, str, object]]:
+    """(picker value, provider, model id, model info) for every model an OpenCode options payload lists."""
+    from modules.agents.opencode.utils import opencode_model_picker_value
+
+    rows = []
+    models = data.get("models") if isinstance(data.get("models"), dict) else {}
+    for provider in models.get("providers") or []:
+        if not isinstance(provider, dict):
+            continue
+        provider_id = provider.get("id") or provider.get("provider_id") or provider.get("name")
+        items = provider.get("models")
+        if isinstance(items, dict):
+            pairs = list(items.items())
+        elif isinstance(items, list):
+            pairs = [(item.get("id"), item) for item in items if isinstance(item, dict)]
+        else:
+            pairs = []
+        for model_id, info in pairs:
+            if isinstance(provider_id, str) and provider_id and isinstance(model_id, str) and model_id:
+                rows.append((opencode_model_picker_value(provider_id, model_id, info), provider, model_id, info))
+    return rows
+
+
+def opencode_menu_values(data: dict) -> list[str]:
+    """The picker values (``provider/id``, or a Hub-projected bare ID) an OpenCode options payload lists."""
+    return list(dict.fromkeys(value for value, *_ in _opencode_menu_rows(data)))
+
+
+def opencode_direct_menu(data: dict, *, removed: bool = False) -> dict:
+    """An OpenCode Direct options payload as its menu shows it (``removed``: only the rows it hides).
+
+    Values are the picker's ``provider/id`` keys. Storage IO: call off the event loop.
+    """
+    rows = _opencode_menu_rows(data)
+    values = [value for value, *_ in rows]
+    kept = set(_direct_menu_ids("opencode", values, removed=removed))
+    if not removed and kept == set(values):
+        return data
+    dropped = {(id(provider), model_id) for value, provider, model_id, _ in rows if value not in kept}
+    providers = []
+    for provider in (data.get("models") or {}).get("providers") or []:
+        if not isinstance(provider, dict):
+            providers.append(provider)
+            continue
+        items = provider.get("models")
+        if isinstance(items, dict):
+            items = {key: info for key, info in items.items() if (id(provider), key) not in dropped}
+        elif isinstance(items, list):
+            items = [info for info in items if not (isinstance(info, dict) and (id(provider), info.get("id")) in dropped)]
+        providers.append({**provider, "models": items})
+    reasoning = data.get("reasoning_options")
+    return {
+        **data,
+        "models": {**(data.get("models") or {}), "providers": providers},
+        **(
+            {"reasoning_options": {key: value for key, value in reasoning.items() if key in kept}}
+            if isinstance(reasoning, dict)
+            else {}
+        ),
+    }
+
+
+def removed_menu_entries(backend: str) -> list[dict]:
+    """The rows a Direct menu hides, as menu entries (``value``, ``reasoning_efforts``).
+
+    Removing takes a model off menus, not off a Session, Agent or route already on it, so a check of such a
+    stored choice still finds it here. Reads the catalog snapshot or OpenCode's cached options (any working
+    directory); starts no CLI.
+    """
+    if not is_native_cli_backend(backend):
+        return []
+    if backend != "opencode":
+        hidden = direct_model_menu(backend, schedule_refresh=False, removed=True)
+        return _flat_catalog_models(hidden) if hidden.get("ok") else []
+    # Every working directory's cached options: the CLI reads the configured default directory, the Web
+    # pickers `~`. A removed row any of them supplies is still a valid stored choice.
+    entries: dict[str, dict] = {}
+    for cached in list(_OPENCODE_OPTIONS_CACHE.values()):
+        data = cached.get("data") if cached.get("mode") == "direct" else None
+        if not data:
+            continue
+        reasoning = data.get("reasoning_options") or {}
+        for value in opencode_menu_values(opencode_direct_menu(data, removed=True)):
+            entries.setdefault(value, {"value": value, "reasoning_efforts": _effort_values(reasoning.get(value))})
+    return list(entries.values())
+
+
+async def direct_menu_and_removals(backend: str, *, live: bool = False) -> dict:
+    """A Direct backend's menu and its restore list from one read, as Settings · Models shows them.
+
+    ``models`` is the menu the Session pickers offer (the same functions answer them); ``removed`` the rows
+    the backend offers now that the menu hides. OpenCode answers from its cached options unless ``live``
+    (reading them live may start OpenCode); with nothing cached, ``models`` is None.
+    """
+    if backend == "opencode":
+        if live:
+            options = await opencode_options_async("~", apply_removals=False)
+            if not options.get("ok"):
+                return {"ok": False, "error": options.get("error") or "opencode_options_unavailable"}
+            data = options.get("data") or {}
+        else:
+            cached = _OPENCODE_OPTIONS_CACHE.get(os.path.expanduser("~"), {})
+            data = cached.get("data") if cached.get("mode") == "direct" else None
+            if not data:
+                return {"ok": True, "models": None, "removed": []}
+
+        def split() -> dict:
+            return {
+                "ok": True,
+                "models": [{"id": v, "label": v} for v in opencode_menu_values(opencode_direct_menu(data))],
+                "removed": [
+                    {"id": v, "label": v} for v in opencode_menu_values(opencode_direct_menu(data, removed=True))
+                ],
+            }
+
+        return await asyncio.to_thread(split)
+
+    def read() -> dict:
+        snapshot = backend_model_catalog.backend_model_snapshot(backend, catalog_only=True)
+        if not snapshot.get("ok"):
+            return {"ok": False, "error": snapshot.get("error") or "model_catalog_unavailable"}
+
+        def rows(removed: bool) -> list[dict]:
+            menu = direct_model_menu(backend, removed=removed, snapshot=snapshot)
+            labels = menu.get("model_labels") or {}
+            return [{"id": m, "label": labels.get(m) or m} for m in menu["models"]]
+
+        # As the pickers do, Settings reads again while a remote catalog refresh may answer differently.
+        pending = bool(snapshot.get("catalog_refresh_pending"))
+        return {"ok": True, "models": rows(False), "removed": rows(True), "catalog_refresh_pending": pending}
+
+    return await asyncio.to_thread(read)
 
 
 def _effort_values(reasoning_entries: object) -> list[str]:
@@ -8712,6 +9059,7 @@ def _opencode_model_options(
     if cached_only:
         cached = _OPENCODE_OPTIONS_CACHE.get(os.path.expanduser(resolved_cwd), {})
         data = cached.get("data") if cached.get("mode") == "direct" else None
+        data = opencode_direct_menu(data) if data else None
         raw = {"ok": bool(data), "data": data}
     else:
         raw = opencode_options(resolved_cwd)
@@ -9332,12 +9680,30 @@ def _run_desktop_backend_install(name: str, truncate_output, *, version: str | N
         version_kw = {"version": version} if version is not None else {}
         result = install_desktop_backend(name, activate=_activate, **version_kw)
     except DesktopBackendError as exc:
-        return {
+        raw_output = exc.output or str(exc) or None
+        logger.warning(
+            "Desktop backend install failed for %s (code=%s, exit_code=%s): %s",
+            name,
+            exc.code,
+            exc.exit_code,
+            raw_output,
+        )
+        hint_code, hint_params = _recognize_install_failure(
+            raw_output,
+            timed_out=(exc.code == "install_timeout"),
+        )
+        language = _configured_backend_language()
+        payload: dict[str, Any] = {
             "ok": False,
             "code": exc.code,
             "message": _desktop_backend_install_message(name, exc.code),
-            "output": truncate_output(exc.output) if exc.output else None,
+            "hint": _install_failure_hint(hint_code, hint_params, language),
+            "hint_params": hint_params,
+            "output": truncate_output(raw_output) if raw_output else None,
         }
+        if exc.exit_code is not None:
+            payload["exit_code"] = exc.exit_code
+        return payload
     health = detect_cli(result.path, name)
     if health["status"] != "ok":
         # Publication/activation already committed. Report failed verification,
@@ -9439,7 +9805,7 @@ def _repair_broken_cli(name: str, selected: str, truncate_output, *, version: st
         # Check before network activity, then in the actual non-login bootstrap
         # shell. No startup hook/imported function can restore the old PATH.
         consumer = [bash, "--noprofile", "--norc", "-s", "--", "--no-modify-path"]
-        download = shlex.join([curl, "-fsSL", *shlex.split(_CURL_INSTALL_RETRY_FLAGS), "https://opencode.ai/install"])
+        download = shlex.join([curl, "-fsSL", *shlex.split(CURL_INSTALL_RETRY_FLAGS), "https://opencode.ai/install"])
         # Prefix the guard to the streamed script rather than sourcing a pipe
         # through /dev/stdin (macOS bash may see an empty source before data arrives).
         script = "set -euo pipefail; " + guard + "{ printf '%s\\n' " + shlex.quote(guard) + "; " + download + "; } | " + shlex.join(consumer)
@@ -9455,7 +9821,7 @@ def _repair_broken_cli(name: str, selected: str, truncate_output, *, version: st
             bash, curl = resolve_cli_path("bash"), resolve_cli_path("curl")
             if not bash or not curl:
                 return _cli_repair_refusal(name)
-            cmd = [bash, "--noprofile", "--norc", "-c", "set -euo pipefail; " + shlex.join([curl, "-fsSL", *shlex.split(_CURL_INSTALL_RETRY_FLAGS), "https://claude.ai/install.sh"]) + " | " + shlex.join([bash, "--noprofile", "--norc"])]
+            cmd = [bash, "--noprofile", "--norc", "-c", "set -euo pipefail; " + shlex.join([curl, "-fsSL", *shlex.split(CURL_INSTALL_RETRY_FLAGS), "https://claude.ai/install.sh"]) + " | " + shlex.join([bash, "--noprofile", "--norc"])]
     elif name == "antigravity":
         if version is not None:
             return _antigravity_pinned_version_unsupported()
@@ -9469,7 +9835,7 @@ def _repair_broken_cli(name: str, selected: str, truncate_output, *, version: st
             bash, curl = resolve_cli_path("bash"), resolve_cli_path("curl")
             if not bash or not curl:
                 return _cli_repair_refusal(name)
-            cmd = [bash, "--noprofile", "--norc", "-c", "set -euo pipefail; " + shlex.join([curl, "-fsSL", *shlex.split(_CURL_INSTALL_RETRY_FLAGS), "https://antigravity.google/cli/install.sh"]) + " | " + shlex.join([bash, "--noprofile", "--norc"])]
+            cmd = [bash, "--noprofile", "--norc", "-c", "set -euo pipefail; " + shlex.join([curl, "-fsSL", *shlex.split(CURL_INSTALL_RETRY_FLAGS), "https://antigravity.google/cli/install.sh"]) + " | " + shlex.join([bash, "--noprofile", "--norc"])]
     else:
         return _cli_repair_refusal(name)
     return _run_install_command(name, cmd, truncate_output, mode="repair", env=command_env, expected_path=source.destination)
@@ -9722,7 +10088,7 @@ def _curl_installer_command(url: str, consumer: str) -> list[str]:
     return [
         "bash",
         "-c",
-        f"set -euo pipefail; curl -fsSL {_CURL_INSTALL_RETRY_FLAGS} {url} | {consumer}",
+        f"set -euo pipefail; curl -fsSL {CURL_INSTALL_RETRY_FLAGS} {url} | {consumer}",
     ]
 
 
@@ -9747,6 +10113,9 @@ _NPM_REQUEST_URL_RE = re.compile(r"request to (?P<url>\S+) failed")
 _CURL_UNREACHABLE_RE = re.compile(
     r"^curl: \((?:6\) Could not resolve host: (?P<dns_host>\S+)|(?:7|28)\) Failed to connect to (?P<connect_host>\S+) port)",
     re.MULTILINE,
+)
+_ANTIGRAVITY_SCRIPT_UNREACHABLE_RE = re.compile(
+    r"Fatal: Failed to download (?:release package|release manifest|binary) from (?P<url>https?://\S+)"
 )
 _GITHUB_API_FORBIDDEN_RE = re.compile(r"\b403\b.*\bapi\.github\.com\b|\bapi\.github\.com\b.*\b403\b")
 _GITHUB_RATE_LIMIT_URL = "https://api.github.com/rate_limit"
@@ -9813,6 +10182,11 @@ def _recognize_install_failure(output: str | None, *, timed_out: bool = False) -
     curl = _CURL_UNREACHABLE_RE.search(text)
     if curl:
         return "network_unreachable", {"host": curl.group("dns_host") or curl.group("connect_host")}
+    script_net = _ANTIGRAVITY_SCRIPT_UNREACHABLE_RE.search(text)
+    if script_net:
+        host = urllib.parse.urlsplit(script_net.group("url").rstrip(".,;:")).hostname
+        if host:
+            return "network_unreachable", {"host": host}
     return "install_failed", {}
 
 
@@ -13649,6 +14023,8 @@ def remove_backend_api_key(backend: str) -> dict:
                 target.auth_mode_set = True
 
         update_config_fields(_clear_auth_fields)
+        if backend == "antigravity":
+            bump_antigravity_auth_epoch()
     except Exception as exc:  # noqa: BLE001
         logger.warning("V2Config clear during remove-key failed for %s: %s", backend, exc)
         # The disk key is already gone (the user-visible truth — report
@@ -14454,52 +14830,68 @@ async def get_antigravity_auth_async() -> dict:
     default_cli = default_cli_for_backend("antigravity") or "agy"
 
     adc = await asyncio.to_thread(detect_antigravity_adc)
-    cli_health = await detect_cli_async(configured_cli or default_cli, "antigravity")
-    if cli_health["status"] == "ok":
-        binary = cli_health["path"] or await asyncio.to_thread(
-            resolve_antigravity_cli_path, configured_cli or default_cli
-        )
-        probe = await probe_antigravity_passive_status(binary, config=cfg, auth_mode=auth_mode)
-    else:
-        probe = _passive_status(
-            ok=False,
-            uncertain=True,
-            error="cli_not_found" if cli_health["status"] == "missing" else "cli_broken",
-        )
+    generation = await asyncio.to_thread(_read_antigravity_auth_generation)
+    key = (
+        configured_cli or default_cli,
+        auth_mode,
+        hashlib.sha256(api_key.encode("utf-8")).hexdigest() if api_key else "",
+        base_url,
+        gcp_project,
+        gcp_location,
+        bool(adc["present"]),
+        str(adc["path"] or ""),
+        generation,
+    )
 
-    authenticated = bool(probe.get("authenticated"))
-    if auth_mode == "gemini-api-key":
-        credentials_present = bool(api_key)
-    elif auth_mode == "agent-platform":
-        credentials_present = bool(adc["present"]) or authenticated
-    else:
-        credentials_present = authenticated
+    async def _probe() -> dict:
+        cli_health = await detect_cli_async(configured_cli or default_cli, "antigravity")
+        if cli_health["status"] == "ok":
+            binary = cli_health["path"] or await asyncio.to_thread(
+                resolve_antigravity_cli_path, configured_cli or default_cli
+            )
+            probe = await probe_antigravity_passive_status(binary, config=cfg, auth_mode=auth_mode)
+        else:
+            probe = _passive_status(
+                ok=False,
+                uncertain=True,
+                error="cli_not_found" if cli_health["status"] == "missing" else "cli_broken",
+            )
 
-    return {
-        "ok": True,
-        "auth_mode": auth_mode,
-        "active_auth_mode": auth_mode if authenticated else "none",
-        "auth_mode_uncertain": bool(probe.get("uncertain")),
-        "authenticated": authenticated,
-        "credentials_present": credentials_present,
-        "catalog_available": False,
-        "inference_verified": False,
-        "cli_installed": bool(cli_health["found"]),
-        "cli_version": cli_health.get("version"),
-        "has_api_key": bool(api_key),
-        "api_key_length": len(api_key),
-        "api_key_masked": _mask_api_key(api_key),
-        "base_url": base_url or None,
-        "gcp_project": gcp_project or None,
-        "gcp_location": gcp_location or None,
-        "adc_present": bool(adc["present"]),
-        "adc_source": adc["source"],
-        "adc_command": adc["login_command"],
-        "auth_methods": probe.get("auth_methods") or list(ANTIGRAVITY_AUTH_MODES),
-        "supports_logout": bool(probe.get("supports_logout", False)),
-        "has_oauth_credentials": authenticated and auth_mode in {"oauth-personal", "oauth-business"},
-        "error": probe.get("error"),
-    }
+        authenticated = bool(probe.get("authenticated"))
+        if auth_mode == "gemini-api-key":
+            credentials_present = bool(api_key)
+        elif auth_mode == "agent-platform":
+            credentials_present = bool(adc["present"]) or authenticated
+        else:
+            credentials_present = authenticated
+
+        return {
+            "ok": True,
+            "auth_mode": auth_mode,
+            "active_auth_mode": auth_mode if authenticated else "none",
+            "auth_mode_uncertain": bool(probe.get("uncertain")),
+            "authenticated": authenticated,
+            "credentials_present": credentials_present,
+            "catalog_available": False,
+            "inference_verified": False,
+            "cli_installed": bool(cli_health["found"]),
+            "cli_version": cli_health.get("version"),
+            "has_api_key": bool(api_key),
+            "api_key_length": len(api_key),
+            "api_key_masked": _mask_api_key(api_key),
+            "base_url": base_url or None,
+            "gcp_project": gcp_project or None,
+            "gcp_location": gcp_location or None,
+            "adc_present": bool(adc["present"]),
+            "adc_source": adc["source"],
+            "adc_command": adc["login_command"],
+            "auth_methods": probe.get("auth_methods") or list(ANTIGRAVITY_AUTH_MODES),
+            "supports_logout": bool(probe.get("supports_logout", False)),
+            "has_oauth_credentials": authenticated and auth_mode in {"oauth-personal", "oauth-business"},
+            "error": probe.get("error"),
+        }
+
+    return await _coalesce_inflight_dict(_ANTIGRAVITY_AUTH_INFLIGHT, key, _probe)
 
 
 @_native_auth_write("antigravity")
@@ -14581,6 +14973,7 @@ def save_antigravity_auth(payload: dict) -> dict:
     update_config_fields(_apply_antigravity_auth)
     if validation_error:
         return {"ok": False, "message": validation_error["message"]}
+    bump_antigravity_auth_epoch()
 
     try:
         restart = restart_backend(
@@ -16027,8 +16420,8 @@ def set_opencode_default_provider(payload: dict) -> dict:
 
 
 def codex_models(*, schedule_refresh: bool = True) -> dict:
-    """Return the immediate shared Codex model-catalog snapshot."""
-    return backend_model_catalog.backend_model_snapshot("codex", schedule_refresh=schedule_refresh)
+    """Codex's Direct menu: what every surface (Web, IM, ``vibe agent models``) offers."""
+    return direct_model_menu("codex", schedule_refresh=schedule_refresh)
 
 
 def _lark_api_base(domain: str = "feishu") -> str:
