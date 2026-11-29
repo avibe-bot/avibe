@@ -5335,8 +5335,9 @@ extension NavigationPolicyTests {
             ("live load", false, true, false, false, true, false),
             ("cached, matched", true, true, false, false, true, false),
             // Captured before the instance marked its Workbench: the fresh
-            // answer's mark does not make the old copy one.
-            ("cached without the mark, matched bytes", true, true, false, false, false, false),
+            // answer's mark does not make the old copy one. (Its replacement
+            // by the live page is held, so the old copy stays on screen.)
+            ("cached without the mark, matched bytes", true, true, false, true, false, false),
             ("cached, same bytes behind a redirect", true, true, true, false, false, false),
             ("cached, sign-in needed, live load held", true, false, false, true, false, false),
             // Away to another live page and back: the cached document may
