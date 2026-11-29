@@ -68,18 +68,23 @@ enum InstanceSessionCopy {
         return found.count == 1 ? found[0] : nil
     }
 
-    /// Copies `host`'s session from the account's cookie store to the
-    /// client's.
+    /// Copies `host`'s session from the account's store to the client's.
+    ///
+    /// It takes the stores, not their cookie stores, and so holds both
+    /// until it returns: a `WKHTTPCookieStore` does not keep its data store
+    /// alive, and one whose store has gone answers at once with nothing
+    /// and stores nothing (seen in this change's first simulator run, with
+    /// two stores in memory that only their cookie stores still named).
     static func copy(
-        from account: WKHTTPCookieStore,
-        to client: WKHTTPCookieStore,
+        from account: WKWebsiteDataStore,
+        to client: WKWebsiteDataStore,
         host: String
     ) async -> Outcome {
         await copy(
             host: host,
             within: answerWait,
-            read: { account.getAllCookies($0) },
-            store: { session, done in client.setCookie(session, completionHandler: done) }
+            read: { account.httpCookieStore.getAllCookies($0) },
+            store: { session, done in client.httpCookieStore.setCookie(session, completionHandler: done) }
         )
     }
 

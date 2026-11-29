@@ -54,30 +54,33 @@ final class InstanceSessionCopyTests: XCTestCase {
     /// as it was (still `HttpOnly`), and the account's store keeps what it
     /// had. With no session for the host nothing is copied.
     func testTheSessionAloneIsCopiedAndTheAccountsStoreKeepsWhatItHad() async throws {
-        let account = WKWebsiteDataStore.nonPersistent().httpCookieStore
+        // The stores are held to the end: a cookie store does not keep its
+        // data store alive.
+        let account = WKWebsiteDataStore.nonPersistent()
+        let client = WKWebsiteDataStore.nonPersistent()
+        let empty = WKWebsiteDataStore.nonPersistent()
+        defer { withExtendedLifetime((account, client, empty)) {} }
         let host = "one.example"
         for cookie in [
             try Self.cookie(host: host), try Self.cookie(host: "two.example"), try Self.cookie("other", host: host),
         ] {
-            await account.setCookie(cookie)
+            await account.httpCookieStore.setCookie(cookie)
         }
-        let client = WKWebsiteDataStore.nonPersistent().httpCookieStore
         let outcome = await Copy.copy(from: account, to: client, host: host)
         XCTAssertEqual(outcome, .copied)
-        let copied = await client.allCookies()
+        let copied = await client.httpCookieStore.allCookies()
         XCTAssertEqual(copied.map(\.name), [Copy.cookieName])
         XCTAssertEqual(copied.map(\.domain), [host])
         XCTAssertEqual(copied.map(\.path), ["/"])
         XCTAssertEqual(copied.map(\.isHTTPOnly), [true])
         XCTAssertEqual(copied.map(\.isSecure), [true])
         XCTAssertEqual(copied.map(\.sameSitePolicy), [.sameSiteLax], "as the instance set it")
-        let kept = await account.allCookies()
+        let kept = await account.httpCookieStore.allCookies()
         XCTAssertEqual(kept.count, 3)
 
-        let empty = WKWebsiteDataStore.nonPersistent().httpCookieStore
         let none = await Copy.copy(from: account, to: empty, host: "three.example")
         XCTAssertEqual(none, .none)
-        let nothing = await empty.allCookies()
+        let nothing = await empty.httpCookieStore.allCookies()
         XCTAssertTrue(nothing.isEmpty)
     }
 

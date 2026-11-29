@@ -511,8 +511,8 @@ final class VoiceCaptureInstanceClient: NSObject, WKNavigationDelegate {
     /// The account's session, copied into `store` (`InstanceSessionCopy`).
     private func copySession(into store: WKWebsiteDataStore) async -> InstanceSessionCopy.Outcome {
         await InstanceSessionCopy.copy(
-            from: WKWebsiteDataStore(forIdentifier: target.storeIdentifier).httpCookieStore,
-            to: store.httpCookieStore,
+            from: WKWebsiteDataStore(forIdentifier: target.storeIdentifier),
+            to: store,
             host: target.origin.host
         )
     }
