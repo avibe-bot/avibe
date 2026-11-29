@@ -1011,6 +1011,29 @@ final class HealthSyncTests: XCTestCase {
         let body = fixture.uploader.payload(fixture.uploader.uploads[0])
         XCTAssertEqual(body["stream"] as? String, "history")
         XCTAssertEqual((body["failures"] as? [[String: Any]])?.compactMap { $0["metric"] as? String }, ["sleep"])
+        XCTAssertEqual(body["complete"] as? Bool, false, "an undiscovered type leaves the lower bound unknown")
+    }
+
+    // Observable contract: with a type still undiscovered and nothing
+    // readable below the frontier, the walk waits instead of sending the
+    // completion that would end it for good.
+    @MainActor
+    func testAnUndiscoveredTypeNeverCompletesTheWalk() async throws {
+        let fixture = try coordinatorFixture(savedIdentity: true, history: true)
+        fixture.coordinator.protectedDataAvailable = { true }
+        fixture.client.historyOffer = ["version": 1, "from": "2026-11-11", "complete": false, "accepted_seq": 2]
+        fixture.reader.oldest = nil
+        fixture.reader.oldestFailures = ["sleep": "internal"]
+        for wake in 1...4 {
+            await fixture.coordinator.resume(foreground: false)
+            try await eventually { fixture.reader.oldestQueries == wake }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertTrue(fixture.uploader.uploads.isEmpty, "no completion while a type is undiscovered")
+        fixture.reader.oldestFailures = [:]
+        await fixture.coordinator.resume(foreground: false)
+        try await eventually { fixture.uploader.uploads.count == 1 }
+        XCTAssertEqual(fixture.uploader.payload(fixture.uploader.uploads[0])["complete"] as? Bool, true)
     }
 
     // Observable contract: a phone restored in the background whose frontier

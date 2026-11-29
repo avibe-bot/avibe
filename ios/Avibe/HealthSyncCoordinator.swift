@@ -1636,12 +1636,25 @@ final class HealthSyncCoordinator: ObservableObject {
                 // A type whose discovery fails is retried in later wakes like a
                 // failing read; at the limit the walk goes on without it, and
                 // its slice read fails and is sent as a failure the same way.
-                guard try reachedLimit(Set(discovery.failures.keys).intersection(metrics)) else { return }
+                let undiscovered = Set(discovery.failures.keys).intersection(metrics)
+                guard try reachedLimit(undiscovered) else { return }
                 let oldest = discovery.day
                 var limit = HealthHistory.sliceDays
                 while true {
-                    let slice = HealthHistory.next(from: from, oldest: oldest, sent: history.acceptedSeq > 0,
+                    var slice = HealthHistory.next(from: from, oldest: oldest, sent: history.acceptedSeq > 0,
                                                    limit: limit, calendar: calendar)
+                    // An undiscovered type leaves the lower bound unknown: walk
+                    // what the readable types reach, but never claim complete.
+                    // With nothing readable left below the frontier, wait for
+                    // discovery to recover rather than end the walk.
+                    if !undiscovered.isEmpty {
+                        switch slice {
+                        case .completionOnly: return
+                        case .window(let through, let days, let complete):
+                            if complete, oldest.map({ $0 > through }) ?? true { return }
+                            slice = .window(through: through, days: days, complete: false)
+                        }
+                    }
                     guard case .window(let through, let days, let complete) = slice else {
                         _ = try store.enqueueHistory { HealthHistory.completionPayload(metrics: metrics, sequence: $0) }
                         break
