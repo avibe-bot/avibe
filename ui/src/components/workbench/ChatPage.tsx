@@ -1799,9 +1799,16 @@ export const ChatPage: React.FC = () => {
     }
   }, [api, olderCursor, sessionId, isChatSnapshotPainted, prependOlder]);
 
+  const cancelFindForSendRef = useRef<(() => void) | null>(null);
+
   const reloadLatestMessages = useCallback(
     async (options?: ReloadLatestWindowOptions): Promise<boolean> => {
       if (!sessionId) return false;
+      // Non-Find callers (Jump to latest, send, retry, deep-link) take ownership of the
+      // live tail: retire any pending Find around_id or restore work immediately.
+      if (!options?.isCancelled) {
+        cancelFindForSendRef.current?.();
+      }
       const claimTranscriptSnapshot = beginTranscriptSnapshotRead(sessionId);
       try {
         const restored = await loadRestoredLatestWindow(
@@ -2598,8 +2605,6 @@ export const ChatPage: React.FC = () => {
     return () => window.clearInterval(interval);
   }, [working, runtimeState.background_activities.length, runtimeState.pending_activity_output_count, runtimeState.connection, eventStreamConnected, syncTurnState]);
 
-  const cancelFindForSendRef = useRef<(() => void) | null>(null);
-
   const sendMessage = useCallback(
     async (
       text: string,
@@ -3324,6 +3329,8 @@ export const ChatPage: React.FC = () => {
     // update would otherwise re-run it, and its cleanup would cancel the
     // in-flight around-fetch — dropping the fetched window so ``msg`` never
     // scrolls/clears) (Codex P2).
+    // Deep-link jump takes ownership of the transcript: retire any pending Find navigation.
+    cancelFindForSendRef.current?.();
     if (messagesRef.current.some((m) => m.id === targetMsg)) {
       setJumpTarget(targetMsg);
       startHighlight(targetMsg);
@@ -3986,6 +3993,7 @@ export const ChatPage: React.FC = () => {
           onLoadOlder={loadOlderMessages}
           needsLatestReload={historicalWindow}
           onReloadLatest={reloadLatestMessages}
+          onJumpToLatest={chatFind.clearSavedReadingPosition}
           jumpTarget={jumpTarget}
           onJumpHandled={() => setJumpTarget(null)}
           highlightedId={highlightedId}
@@ -5288,6 +5296,7 @@ interface TranscriptProps {
   onLoadOlder: (whenSettled: () => Promise<void>) => void | Promise<boolean>;
   needsLatestReload: boolean;
   onReloadLatest: () => Promise<boolean>;
+  onJumpToLatest?: () => void;
   // Deep-link jump (P5): the message id to scroll to once it's in the DOM, a
   // callback to ack the jump (so it runs once per target), and the id currently
   // highlighted (~3s mint fade on the matching row).
@@ -5385,6 +5394,7 @@ export const Transcript: React.FC<TranscriptProps> = ({
   onLoadOlder,
   needsLatestReload,
   onReloadLatest,
+  onJumpToLatest,
   jumpTarget,
   onJumpHandled,
   highlightedId,
@@ -6000,6 +6010,7 @@ export const Transcript: React.FC<TranscriptProps> = ({
   }, [isAtRest, scrollToBottom, setFollowingTail, stopGlideToLatest, whenSettled]);
 
   const jumpToLatest = useCallback(() => {
+    onJumpToLatest?.();
     if (!needsLatestReload) {
       glideToLatest();
       return;
@@ -6007,7 +6018,7 @@ export const Transcript: React.FC<TranscriptProps> = ({
     void reloadLatestRef.current().then((installed) => {
       if (installed) requestAnimationFrame(() => glideToLatest());
     });
-  }, [needsLatestReload, glideToLatest]);
+  }, [needsLatestReload, glideToLatest, onJumpToLatest]);
   useEffect(() => stopGlideToLatest, [stopGlideToLatest]);
 
   // The one path that starts an older-page load, so upward input and the
