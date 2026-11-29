@@ -75,6 +75,14 @@ const pmTranscriptFor = (lang: Lang) => [
 const spokenFor = (lang: Lang) => L(lang,
   { text: '文案定稿交给我，截图让设计周五前出，', stash: '公告等我看过再发' },
   { text: 'I’ll take the final copy. Ask design for the screenshots by Friday, ', stash: 'and hold the announcement until I’ve read it' });
+// Shot 6b (an alternative for the owner): the main Bot answers from synced Health data. Synthetic
+// numbers, a friendly tone, one gentle suggestion; no medical claims.
+const healthChatFor = (lang: Lang) => [
+  message('ses_main', 'h1', 'user', L(lang, '这周我睡得怎么样，走得够吗？', 'How did I sleep and move this week?'), 3),
+  message('ses_main', 'h2', 'agent', L(lang,
+    '看了你同步过来的健康数据：\n\n- 昨晚睡了 **7 小时 12 分**，比这周平均多 25 分钟。\n- 这周日均 **8,460 步**，周三最多，走了 11,200 步。\n\n周末可以找一天出去多走走，把这周的步数再往上提一点。',
+    'Here’s what your synced Health data shows:\n\n- Last night you slept **7 h 12 min**, 25 minutes more than your average this week.\n- You averaged **8,460 steps** a day; Wednesday was your best at 11,200.\n\nMaybe plan a longer walk one day this weekend to round off the week?'), 2),
+];
 const config = (lang: Lang) => ({ '/api/config': { ...settingsConfig, language: lang } });
 
 const designFrames = frames([
@@ -138,6 +146,23 @@ const designFrames = frames([
     const spec = shot(switcher, `sheet-default-${lang}`, `5-instances-${lang}`, `App Store 5 · Instances · ${lang}`);
     const fixtures = spec.fixtures ?? {};
     return { ...spec, fixtures: { ...fixtures, api: { ...fixtures.api, '/api/config': { ...settingsConfig, language: lang } } } };
+  }),
+  // 6b. The main Bot answers from Health data (alternative to 6).
+  ...(['en', 'zh'] as const).map((lang): FrameSpec => {
+    const bots = teamFor(lang);
+    const main = bots.find((each) => each.handle === 'main')!;
+    return own(`6b-health-chat-${lang}`, `App Store 6b · Health in a conversation · ${lang}`, {
+      route: '/chat/ses_main',
+      fixtures: {
+        ...teamFixtures,
+        bots,
+        inboxSessions: inboxFor(lang),
+        botStatus: {},
+        unreadBySession: { ses_pm: 2, ses_site: 3 },
+        api: noModel({ ...agentsApi, ...botConversationApi(main, bots, healthChatFor(lang)), ...config(lang) }),
+      },
+      render: () => <PhoneConversation />,
+    });
   }),
   // 6. Connect Apple Health (the App's page for the Health notification), with every type it reads.
   shot(healthLanding, 'phone', '6-health', 'App Store 6 · Connect Apple Health', {
