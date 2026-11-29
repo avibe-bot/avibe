@@ -108,6 +108,15 @@ final class HealthSyncCoordinator: ObservableObject {
     /// are sent or replayed only while it is set; nil before this process's
     /// first manifest reply or when the instance offers no history.
     private(set) var historyAdvertisement: [String: Any]?
+    /// The Health grant incarnation (device-channel.md, Health uploads) that
+    /// the instance issued at consent or reported on the candidate-
+    /// authenticated manifest; the device-channel side assigns it. A query
+    /// freezes the value current when it starts and its outbox entry carries
+    /// it unchanged on every retry; a change drops entries stamped with any
+    /// other, failing their waiters. nil: no grant (the released channel).
+    var currentGrantID: String? {
+        didSet { if currentGrantID != oldValue { dropForeignGrantUploads() } }
+    }
     /// Recent-first and the history walk ship with the rest of #4510 behind
     /// the channel's release switch; while it is off an instance's offer is
     /// ignored and every upload is exactly as released. Fixed at construction,
@@ -999,6 +1008,7 @@ final class HealthSyncCoordinator: ObservableObject {
             // last 8 days of the whole confirmed set; the history walk, not a
             // 30-day first or expansion read, fills everything older.
             let recent = self.historyAdvertisement != nil
+            let grant = self.currentGrantID
             let pendingBackfill = recent ? [] : store.state.backfillMetrics ?? []
             let requested = requestID.flatMap { store.state.completed[$0]?.states.keys.map { $0 } }
             let backfill = !pendingBackfill.isEmpty && (backfillOnly || requested.map { Set($0).isSubset(of: Set(pendingBackfill)) } == true)
@@ -1018,6 +1028,9 @@ final class HealthSyncCoordinator: ObservableObject {
             let seq = try store.nextSequence()
             var payload = window.payload(sequence: seq)
             // Read the offer again: a manifest without it may have come back during the query.
+            // Data read under a grant that changed meanwhile is never relabelled.
+            guard self.currentGrantID == grant else { throw HealthSyncError.code("grant_retired") }
+            if let grant { payload["grant_id"] = grant }
             if recent, self.historyAdvertisement != nil {
                 payload["stream"] = "recent"
                 // A marked recent upload is this wake's seed; no extra one is asked for.
@@ -1076,6 +1089,7 @@ final class HealthSyncCoordinator: ObservableObject {
         guard let store, !store.state.suspended, let identity else { return }
         try requireAccount()
         if let retryAfter, retryAfter > now() { throw HealthSyncError.http(503, "retry_later", retryAfter.timeIntervalSince(now())) }
+        dropForeignGrantUploads()
         // Send one monotonic sequence at a time; background completion advances it.
         // An extended envelope waits for this process's manifest to offer history.
         if let id = store.state.uploads.first, !uploadingIDs.contains(id), id != foregroundUpload,
@@ -1125,7 +1139,11 @@ final class HealthSyncCoordinator: ObservableObject {
                   accepted.int64Value > 0,
                   accepted.compare(NSNumber(value: accepted.int64Value)) == .orderedSame,
                   let data = try JSONSerialization.jsonObject(with: Data(contentsOf: completedStore.file(id))) as? [String: Any],
-                  data["device_seq"] as? NSNumber == accepted else { throw HealthSyncError.code("invalid_ack") }
+                  data["device_seq"] as? NSNumber == accepted,
+                  // The matching incarnation and stream: a late ACK for a retired
+                  // grant, or a history answer, never clears this entry.
+                  data["grant_id"] as? String == response["grant_id"] as? String,
+                  response["history"] == nil else { throw HealthSyncError.code("invalid_ack") }
             try completedStore.removeUpload(id) {
                 if (data["failures"] as? [[String: Any]])?.isEmpty == true {
                     $0.initialBackfillPending = false
@@ -1173,6 +1191,14 @@ final class HealthSyncCoordinator: ObservableObject {
                 }
                 self.finishWaiters(id, result: .failure(error))
                 await self.handle(error, expectedEpoch: token)
+                // The entry belonged to a retired grant: read again under the current one.
+                if (error as? HealthSyncError)?.code == "grant_retired", self.epoch == token, self.currentGrantID != nil {
+                    Task { @MainActor [weak self] in
+                        guard let self, self.epoch == token else { return }
+                        _ = try? await self.synchronize(waitForUpload: false)
+                        if self.epoch == token { self.requestConvergence() }
+                    }
+                }
                 // A retired payload is progress; a transient failure only retries.
                 if terminal { if self.epoch == token { self.requestConvergence() } } else { self.scheduleRetry(token) }
             }
@@ -1442,6 +1468,77 @@ final class HealthSyncCoordinator: ObservableObject {
         return ["protected_data_unavailable", "capability_unavailable", "user_declined", "contract_unsupported"].contains(code) ? code : "internal"
     }
 
+    // MARK: Grant incarnation (device-channel.md, Health uploads)
+
+    private func entryGrant(_ file: URL) -> String? {
+        guard let data = try? Data(contentsOf: file),
+              let body = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        return body["grant_id"] as? String
+    }
+
+    /// Drops a queued recent upload locally: its waiters fail and any request
+    /// it would have answered reads failed. None of it succeeds.
+    private func discardUpload(_ id: String, store: HealthDeviceStore, error: Error) throws {
+        try store.removeUpload(id) {
+            for key in $0.completed.keys where $0.completed[key]?.uploadID == id {
+                $0.completed[key]?.uploadID = nil
+                $0.completed[key]?.outcome = "failed"
+                $0.completed[key]?.error = "internal"
+                if let states = $0.completed[key]?.states {
+                    $0.completed[key]?.states = states.mapValues { _ in "internal" }
+                }
+            }
+        }
+        uploadingIDs.remove(id)
+        finishWaiters(id, result: .failure(error))
+    }
+
+    /// Entries stamped with a grant other than the current one (or stamped
+    /// while none is current) can never write; drop them before sending.
+    private func dropForeignGrantUploads() {
+        guard let store else { return }
+        let retired = HealthSyncError.code("grant_retired")
+        for id in store.state.uploads where id != foregroundUpload {
+            let grant = entryGrant(store.file(id))
+            guard grant != nil || currentGrantID != nil, grant != currentGrantID else { continue }
+            // An unstamped legacy entry waits for `reconcileAfterAdoption()`.
+            guard grant != nil else { continue }
+            try? discardUpload(id, store: store, error: retired)
+        }
+        if let id = store.state.history?.uploads.first, let grant = entryGrant(store.file(id)), grant != currentGrantID {
+            uploadingIDs.remove(id)
+            try? store.removeHistoryUploads()
+        }
+    }
+
+    /// After verified, durable adoption (device-channel.md, switch §5): the
+    /// released App may have dropped its outbox head on 426. Discard the whole
+    /// legacy outbox and fail its waiters (nothing succeeds by migration), then
+    /// queue one freshly read recent window on a sequence above this App's own
+    /// last one. History resumes from the frontier the manifest reported. Call
+    /// after the adoption write, `suspended = false`, and storing the
+    /// manifest reply's grant and history. Local only; throws only if the
+    /// store cannot be written.
+    func reconcileAfterAdoption() throws {
+        guard let store else { throw HealthSyncError.code("not_connected") }
+        let adopted = HealthSyncError.code("connection_changed")
+        for id in store.state.uploads { try discardUpload(id, store: store, error: adopted) }
+        for id in store.state.history?.uploads ?? [] { uploadingIDs.remove(id) }
+        try store.removeHistoryUploads()
+        let token = epoch
+        Task { @MainActor [weak self] in
+            guard let self, self.epoch == token else { return }
+            do {
+                _ = try await self.synchronize(waitForUpload: false)
+                if self.epoch == token { self.requestConvergence() }
+            } catch {
+                guard self.epoch == token else { return }
+                await self.handle(error, expectedEpoch: token)
+                if !Self.isTerminal(error) { self.scheduleRetry(token) }
+            }
+        }
+    }
+
     // MARK: Recent first, then history (health-data.md #4510 §4)
 
     /// The connect's first upload. With the instance's history offer: the
@@ -1558,6 +1655,7 @@ final class HealthSyncCoordinator: ObservableObject {
             let data = try JSONSerialization.jsonObject(with: Data(contentsOf: store.file(id))) as? [String: Any]
             guard let accepted = response["accepted_seq"] as? NSNumber, CFGetTypeID(accepted) != CFBooleanGetTypeID(),
                   let sent = data?["device_seq"] as? NSNumber, accepted == sent,
+                  data?["grant_id"] as? String == response["grant_id"] as? String,
                   let progress = response["history"] as? [String: Any],
                   let from = progress["from"] as? String, HealthHistory.day(from, calendar: HealthHistory.calendar()) != nil,
                   let complete = progress["complete"] as? Bool else { throw HealthSyncError.code("invalid_ack") }
@@ -1587,7 +1685,7 @@ final class HealthSyncCoordinator: ObservableObject {
                     // Other refusals (a 422 shape error) also suspend through handle().
                     try? self.store?.removeHistoryUploads()
                     self.markManifestDue()
-                    if !["stale_seq", "history_conflict", "unsupported_metric", "invalid_ack"].contains(code ?? "") {
+                    if !["stale_seq", "history_conflict", "unsupported_metric", "invalid_ack", "grant_retired"].contains(code ?? "") {
                         await self.handle(error, expectedEpoch: token)
                     }
                     if self.epoch == token { self.requestConvergence() }
@@ -1619,6 +1717,12 @@ final class HealthSyncCoordinator: ObservableObject {
             let calendar = HealthHistory.calendar()
             guard let from = HealthHistory.day(fromName, calendar: calendar) else { return }
             let metrics = history.metrics
+            let grant = self.currentGrantID
+            func stamped(_ body: [String: Any]) -> [String: Any] {
+                var body = body
+                if let grant { body["grant_id"] = grant }
+                return body
+            }
             let through = HealthHistory.name(calendar.date(byAdding: .day, value: -1, to: from)!, calendar: calendar)
             /// Counts this wake against each failing metric for the window
             /// ending on `through`; true once every failing metric reached the
@@ -1669,7 +1773,8 @@ final class HealthSyncCoordinator: ObservableObject {
                         }
                     }
                     guard case .window(let through, let days, let complete) = slice else {
-                        _ = try store.enqueueHistory { HealthHistory.completionPayload(metrics: metrics, sequence: $0) }
+                        guard self.currentGrantID == grant else { return }
+                        _ = try store.enqueueHistory { stamped(HealthHistory.completionPayload(metrics: metrics, sequence: $0)) }
                         break
                     }
                     self.reader.configure(metrics: metrics)
@@ -1690,7 +1795,8 @@ final class HealthSyncCoordinator: ObservableObject {
                         limit = max(1, days / 2)
                         continue
                     }
-                    _ = try store.enqueueHistory { HealthHistory.payload(window, sequence: $0, complete: complete) }
+                    guard self.currentGrantID == grant else { return }
+                    _ = try store.enqueueHistory { stamped(HealthHistory.payload(window, sequence: $0, complete: complete)) }
                     break
                 }
             } catch {

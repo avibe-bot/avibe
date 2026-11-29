@@ -987,6 +987,82 @@ final class HealthSyncTests: XCTestCase {
 
     private func isRecent(_ body: [String: Any]) -> Bool { body["stream"] as? String == "recent" }
 
+    private static let grantA = String(repeating: "a", count: 32)
+    private static let grantB = String(repeating: "b", count: 32)
+
+    // Observable contract (device-channel.md, Health uploads): an upload
+    // carries the grant current when its query started; an ACK clears it only
+    // when it echoes that grant; a change of grant drops entries stamped with
+    // another, failing their waiters, and nothing is relabelled.
+    @MainActor
+    func testUploadsCarryTheirGrantAndOnlyAMatchingAckClearsThem() async throws {
+        let fixture = try coordinatorFixture(savedIdentity: true)
+        await fixture.coordinator.resume(foreground: false)
+        fixture.coordinator.currentGrantID = Self.grantA
+        let observer = try XCTUnwrap(fixture.reader.observer)
+        await observer()
+        try await eventually { fixture.uploader.uploads.count == 1 }
+        let first = fixture.uploader.uploads[0]
+        XCTAssertEqual(fixture.uploader.payload(first)["grant_id"] as? String, Self.grantA)
+        // An ACK for another incarnation is no ACK.
+        await fixture.uploader.onComplete?(first.id, .success(["accepted_seq": first.sequence, "grant_id": Self.grantB]))
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertTrue(try HealthDeviceStore(directory: fixture.directory).state.uploads.contains(first.id))
+        // A new grant drops the old entry locally; it is never sent relabelled.
+        fixture.coordinator.currentGrantID = Self.grantB
+        XCTAssertFalse(try HealthDeviceStore(directory: fixture.directory).state.uploads.contains(first.id))
+        await observer()
+        try await eventually { fixture.uploader.uploads.count == 2 }
+        XCTAssertEqual(fixture.uploader.payload(fixture.uploader.uploads[1])["grant_id"] as? String, Self.grantB)
+        await fixture.uploader.acknowledge(fixture.uploader.uploads[1])
+        try await eventually { (try? HealthDeviceStore(directory: fixture.directory).state.uploads.isEmpty) == true }
+    }
+
+    // Observable contract: `409 grant_retired` ends that one entry, never the
+    // link, and the data is read again under the current grant.
+    @MainActor
+    func testGrantRetiredDropsTheEntryAndReadsAgain() async throws {
+        let fixture = try coordinatorFixture(savedIdentity: true)
+        await fixture.coordinator.resume(foreground: false)
+        fixture.coordinator.currentGrantID = Self.grantA
+        let observer = try XCTUnwrap(fixture.reader.observer)
+        await observer()
+        try await eventually { fixture.uploader.uploads.count == 1 }
+        let reads = fixture.reader.days.count
+        await fixture.uploader.fail(fixture.uploader.uploads[0], HealthSyncError.http(409, "grant_retired", nil))
+        try await eventually { fixture.uploader.uploads.count == 2 }
+        XCTAssertGreaterThan(fixture.reader.days.count, reads)
+        XCTAssertNil(fixture.coordinator.notice, "the link is untouched")
+        XCTAssertFalse(try HealthDeviceStore(directory: fixture.directory).state.suspended)
+        XCTAssertNotNil(fixture.credentials.identity)
+    }
+
+    // Observable contract (device-channel.md, switch §5): after adoption the
+    // whole legacy outbox is discarded and its waiters fail (nothing succeeds
+    // by migration); one fresh recent window goes out on a sequence above the
+    // App's own last one.
+    @MainActor
+    func testReconcileAfterAdoptionDiscardsTheLegacyOutboxAndSendsOneFreshWindow() async throws {
+        let fixture = try coordinatorFixture(savedIdentity: true)
+        await fixture.coordinator.resume(foreground: false)
+        let observer = try XCTUnwrap(fixture.reader.observer)
+        await observer()
+        try await eventually { fixture.uploader.uploads.count == 1 }
+        let legacy = fixture.uploader.uploads[0]
+        fixture.coordinator.currentGrantID = Self.grantA
+        XCTAssertTrue(try HealthDeviceStore(directory: fixture.directory).state.uploads.contains(legacy.id),
+                      "an unstamped legacy entry waits for reconciliation")
+        try fixture.coordinator.reconcileAfterAdoption()
+        XCTAssertFalse(try HealthDeviceStore(directory: fixture.directory).state.uploads.contains(legacy.id))
+        try await eventually { fixture.uploader.uploads.count == 2 }
+        let fresh = fixture.uploader.uploads[1]
+        XCTAssertGreaterThan(fresh.sequence.int64Value, legacy.sequence.int64Value)
+        XCTAssertEqual(fixture.uploader.payload(fresh)["grant_id"] as? String, Self.grantA)
+        // A late ACK for the discarded upload changes nothing.
+        await fixture.uploader.acknowledge(legacy)
+        XCTAssertTrue(try HealthDeviceStore(directory: fixture.directory).state.uploads.contains(fresh.id))
+    }
+
     // Observable contract: a 426 on the connect's foreground upload suspends
     // sync, and the recent-first order never registers observers afterwards
     // (which would turn background delivery back on for a suspended link).
@@ -3584,12 +3660,17 @@ final class HealthFakeUploader: HealthUploading {
     }
     @MainActor
     func acknowledge(_ upload: Upload) async {
-        await onComplete?(upload.id, .success(["accepted_seq": upload.sequence]))
+        // Like the instance, the ACK echoes the upload's grant incarnation.
+        var ack: [String: Any] = ["accepted_seq": upload.sequence]
+        if let grant = payload(upload)["grant_id"] { ack["grant_id"] = grant }
+        await onComplete?(upload.id, .success(ack))
     }
     @MainActor
     func acknowledgeHistory(_ upload: Upload, from: String, complete: Bool) async {
-        await onComplete?(upload.id, .success(["accepted_seq": upload.sequence, "received_at": "2026-11-29T00:00:00Z",
-                                               "history": ["from": from, "complete": complete]]))
+        var ack: [String: Any] = ["accepted_seq": upload.sequence, "received_at": "2026-11-29T00:00:00Z",
+                                  "history": ["from": from, "complete": complete]]
+        if let grant = payload(upload)["grant_id"] { ack["grant_id"] = grant }
+        await onComplete?(upload.id, .success(ack))
     }
     @MainActor
     func fail(_ upload: Upload, _ error: Error) async {
