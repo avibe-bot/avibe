@@ -1036,7 +1036,7 @@ export const AgentDetection: React.FC<AgentDetectionProps> = ({ data, onNext, on
             readyLabel={t('onboarding.setup.enabled')}
             disabledLabel={t('onboarding.setup.notEnabled')}
             refreshKey={chipRefresh[name]}
-            externallyBusy={!!refreshingAgents[name]}
+            externallyBusy={!!refreshingAgents[name] || !!pendingWrites[name]}
             popoverAlign="left"
             onVisual={(visual) => setVisuals((current) => (current[name] === visual ? current : { ...current, [name]: visual }))}
             onOperationChange={(pending) => {

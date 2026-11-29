@@ -297,6 +297,43 @@ describe('assistant installation presentation', () => {
     expect(popover?.className).toContain('md:left-0');
     expect(popover?.className).not.toContain('md:right-0');
   });
+  it('preserves in-flight lifecycle busy state when collapsing and reopening More assistants', async () => {
+    const saved = data();
+    saved.agents.opencode.enabled = true;
+    saved.agents.opencode.status = 'ok';
+    const upgrade = pending<{ ok: boolean; path: string; message: string }>();
+    mock.api.detectCli.mockResolvedValue({ found: true, status: 'ok' as const, path: '/isolated/bin/opencode' });
+    mock.api.getBackendConnection.mockImplementation(async (backend) => ({
+      ok: true, backend, installed: true, enabled: true, auth: 'api_key', application: 'applied', ready: true, entry_eligible: true,
+    }));
+    mock.api.getBackendRuntime.mockResolvedValue({
+      ok: true, name: 'opencode', enabled: true, cli_path: saved.agents.opencode.cli_path, resolved_path: '/isolated/bin/opencode',
+      installed: true, status: 'ok', current_version: '1.0.0', latest_version: '1.1.0', has_update: true,
+      supports_restart: false, process_status: 'stopped',
+    });
+    mock.api.installAgent.mockReturnValue(upgrade.promise);
+    render(wrap(<AgentDetection data={saved} onNext={vi.fn()} />));
+    unfold();
+    const updateChip = await row('OpenCode').findByRole('button', { name: en.backendLifecycle.statusUpdateAvailable });
+    fireEvent.click(updateChip);
+    fireEvent.click(await row('OpenCode').findByRole('button', { name: en.backendLifecycle.upgradeNow }));
+    expect(mock.api.installAgent).toHaveBeenCalledTimes(1);
+
+    // Collapse while the upgrade is still running, then reopen: the remounted chip stays busy
+    // (externallyBusy from parent pendingWrites) so a duplicate upgrade cannot be started.
+    fireEvent.click(screen.getByRole('button', { name: en.onboarding.setup.moreAssistantsHide }));
+    await waitFor(() => expect(screen.queryByLabelText('OpenCode')).toBeNull());
+    unfold();
+    expect(await row('OpenCode').findByRole('button', { name: en.backendLifecycle.statusUpdating })).toBeTruthy();
+
+    mock.api.getBackendRuntime.mockResolvedValue({
+      ok: true, name: 'opencode', enabled: true, cli_path: 'opencode', resolved_path: '/isolated/bin/opencode',
+      installed: true, status: 'ok', current_version: '1.1.0', latest_version: '1.1.0', has_update: false,
+      supports_restart: false, process_status: 'stopped',
+    });
+    await act(async () => upgrade.resolve({ ok: true, path: '/isolated/bin/opencode', message: '' }));
+    await waitFor(() => expect(row('OpenCode').getByRole('button', { name: en.onboarding.setup.enabled })).toBeTruthy());
+  });
   it('does not undo a newer disable when an install finishes', async () => {
     const saved = { ...data(), capabilities: { model_hub: { enabled: true } } };
     saved.agents.claude.enabled = false;

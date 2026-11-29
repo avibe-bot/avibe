@@ -78,7 +78,7 @@ const overlaps = (a: Box, b: Box) => a.x < b.x + b.width && b.x < a.x + a.width 
 test('the lineup keeps Proposal A order, hub-and-spoke intro, 4-tile Hub destinations, and reversible fold', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   await serveProduct(page);
-  await serveLineup(page);
+  await serveLineup(page, { vibey: 'gpt-5.6-sol' });
   await openOnboarding(page);
   await freezeAt(page, PHASES['codex-working']);
 
