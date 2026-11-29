@@ -27,6 +27,11 @@ const off: SourceFilterStatus = {
     after_read: { found: false, last_failure: null },
     after_bash: { found: false, last_failure: null },
   },
+  scope: 'selected',
+  session_ids: [],
+  selected_sessions: [],
+  selected_count: 0,
+  eligible_count: 0,
 };
 // On, with each state a script shows: found, not found (skipped), and a last run that failed.
 const on: SourceFilterStatus = {
@@ -43,6 +48,11 @@ const on: SourceFilterStatus = {
       last_failure: { at: new Date(DESIGN_NOW - 28 * 60_000).toISOString(), reason: 'it timed out after 600 s' },
     },
   },
+  scope: 'all',
+  session_ids: [],
+  selected_sessions: [],
+  selected_count: 0,
+  eligible_count: 0,
 };
 
 const fixtures = (status: SourceFilterStatus) => settingsFixtures({

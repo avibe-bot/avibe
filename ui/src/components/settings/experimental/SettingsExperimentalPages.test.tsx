@@ -58,15 +58,15 @@ afterEach(() => {
 });
 
 describe.each([
-  { lng: 'en', title: 'Information cocoon', use: 'Use information cocoon', on: 'On', missing: 'Not Found' },
-  { lng: 'zh', title: '信息茧房', use: '启用信息茧房', on: '已开启', missing: '未找到' },
-])('Settings › Experimental ($lng)', ({ lng, title, use, on, missing }) => {
+  { lng: 'en', title: 'Information cocoon', use: 'Use information cocoon', onAll: 'On · All sessions', missing: 'Not Found' },
+  { lng: 'zh', title: '信息茧房', use: '启用信息茧房', onAll: '已开启 · 所有会话', missing: '未找到' },
+])('Settings › Experimental ($lng)', ({ lng, title, use, onAll, missing }) => {
   it('lists the renamed experiment without changing its route or adding a switch', async () => {
     apiFetch.mockResolvedValue(answer(status(true)));
     await page(lng);
     const row = await screen.findByRole('link', { name: new RegExp(title) });
     expect(row.getAttribute('href')).toBe('/settings/experimental/source-filter');
-    await screen.findByText(on);
+    await screen.findByText(onAll);
     expect(screen.queryByRole('switch')).toBeNull();
   });
 
@@ -76,11 +76,11 @@ describe.each([
     await screen.findByRole('heading', { name: title });
     await screen.findByText(use);
     // Owner-facing trade-off stays visible before enabling, not only beside installed scripts.
-    const note = await screen.findByText(lng === 'en' ? /Vibey replaces the model's built-in search/ : /Vibey 不再使用模型内置搜索/);
+    const note = await screen.findByText(lng === 'en' ? /Vibey sessions it applies to use Avibe's search tools/ : /适用的 Vibey 会话改用 Avibe 的搜索工具/);
     for (const tool of ['web_search', 'web_fetch', 'read', 'bash']) expect(note.textContent).toContain(tool);
-    expect(note.textContent).toContain(lng === 'en' ? 'scripts may call a model' : '脚本中可能调用模型');
-    expect(note.textContent).toContain(lng === 'en' ? "slow down the Agent's overall work" : '使 Agent 整体工作变慢');
-    expect(note.textContent).toContain(lng === 'en' ? 'leave it off for everyday use' : '日常不建议开着');
+    expect(note.textContent).toContain(lng === 'en' ? 'Scripts may call a model' : '脚本可能调用模型');
+    expect(note.textContent).toContain(lng === 'en' ? 'slow those sessions down' : '会让这些会话变慢');
+    expect(note.textContent).toContain(lng === 'en' ? 'turn it on only where you need it' : '建议只在需要的会话里开启');
     const toggle = await screen.findByRole('switch');
     await waitFor(() => expect((toggle as HTMLButtonElement).disabled).toBe(false));
     expect(screen.queryByText('before_search.py')).toBeNull();
