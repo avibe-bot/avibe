@@ -436,10 +436,17 @@ def test_workflow_requires_two_workers_and_no_fresh_build_in_workers():
     assert worker['strategy'] == {'fail-fast': False, 'matrix': {'shard': [0, 1]}}
     assert worker['needs'] == 'simulator' and worker['runs-on'] == jobs['simulator']['runs-on'] == 'xcode-27'
     assert worker['if'] == "github.event_name == 'pull_request' && inputs.fast-native && needs.simulator.outputs.route == 'split'"
-    assert verdict['needs'] == ['simulator', 'pr-shard'] and verdict['if'].startswith('always() &&')
-    assert not any(j.get('continue-on-error') for j in (worker, verdict))
-    guard = verdict['steps'][0]['run']
-    for build, workers in [('success', 'success'), ('failure', 'success'), ('success', 'skipped'), ('success', 'cancelled'), ('success', '')]:
-        proc = subprocess.run(['bash', '-c', guard], env={**os.environ, 'BUILD': build, 'WORKERS': workers, 'ROUTE': 'split', 'PLAN_SHA': 'hash'})
-        assert (proc.returncode == 0) == (build == workers == 'success')
+    inputs = jobs['pr-full-inputs']
+    assert inputs['needs'] == ['simulator', 'pr-shard'] and inputs['runs-on'] == 'ubuntu-latest'
+    assert inputs['if'] == "always() && github.event_name == 'pull_request' && inputs.fast-native && needs.simulator.outputs.route != 'inline'"
+    assert verdict['needs'] == ['simulator', 'pr-full-inputs'] and verdict['runs-on'] == 'xcode-27'
+    assert verdict['if'] == "needs.pr-full-inputs.result == 'success'"
+    assert not any(j.get('continue-on-error') for j in (worker, inputs, verdict))
+    guard = inputs['steps'][0]['run']
+    for route, build, workers, plan in [('split', 'success', 'success', 'hash'), ('split', 'failure', 'success', 'hash'),
+                                        ('split', 'success', 'skipped', 'hash'), ('split', 'success', 'cancelled', 'hash'),
+                                        ('split', 'success', 'failure', 'hash'), ('split', 'success', 'success', ''),
+                                        ('', 'success', 'skipped', ''), ('unknown', 'success', 'success', 'hash')]:
+        proc = subprocess.run(['bash', '-c', guard], env={**os.environ, 'BUILD': build, 'WORKERS': workers, 'ROUTE': route, 'PLAN_SHA': plan})
+        assert (proc.returncode == 0) == (route == 'split' and build == workers == 'success' and bool(plan))
     assert 'build-for-testing' not in str(worker)

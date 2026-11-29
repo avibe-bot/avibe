@@ -331,20 +331,26 @@ jobs:
           compression-level: 0
           retention-days: 7
 
-  pr-full-verdict:
+  pr-full-inputs:
     needs: [simulator, pr-shard]
     if: always() && github.event_name == 'pull_request' && inputs.fast-native && needs.simulator.outputs.route != 'inline'
-    # No Mac is needed to reject missing routing, a failed build or a lost worker.
-    runs-on: ${{ needs.simulator.outputs.route == 'split' && needs.pr-shard.result == 'success' && 'xcode-27' || 'ubuntu-latest' }}
-    env:
-      PLAN_SHA: ${{ needs.simulator.outputs.plan }}
+    runs-on: ubuntu-latest
     steps:
       - name: Require successful build and both workers
         env:
+          PLAN_SHA: ${{ needs.simulator.outputs.plan }}
           ROUTE: ${{ needs.simulator.outputs.route }}
           BUILD: ${{ needs.simulator.result }}
           WORKERS: ${{ needs.pr-shard.result }}
         run: '[[ "$ROUTE" == split && "$BUILD" == success && "$WORKERS" == success && -n "$PLAN_SHA" ]]'
+
+  pr-full-verdict:
+    needs: [simulator, pr-full-inputs]
+    if: needs.pr-full-inputs.result == 'success'
+    runs-on: xcode-27
+    env:
+      PLAN_SHA: ${{ needs.simulator.outputs.plan }}
+    steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: *pinned-xcode
       - name: Download this attempt's result bundles
