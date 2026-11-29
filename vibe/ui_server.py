@@ -14406,9 +14406,9 @@ def sessions_messages_find(session_id: str):
     """Case-insensitive substring find within one session's rendered transcript.
 
     Uses the same session authorization check as ``sessions_messages_list`` and
-    returns chronological ``{matches: [{message_id, count}], total}`` so the UI
-    can show exact occurrence counts across unloaded history and fetch target
-    slices on demand via ``?around_id=``.
+    returns chronological ``{matches: [{message_id, count}], total}`` with
+    provisional per-message occurrence counts (reconciled by the client once a
+    message is loaded) so the UI can navigate unloaded history via ``?around_id=``.
     """
     from core.services import sessions as workbench_sessions_service
     from storage import messages_service

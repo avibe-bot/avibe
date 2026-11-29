@@ -643,11 +643,11 @@ def search_messages(
 
 
 _FIND_BATCH_SIZE = 256
-_FIND_PROXY_IMG_RE = re.compile(r"!\[[^\]\n]*\]\(/api/media/[^)\s]+\)")
-_FIND_MD_IMG_RE = re.compile(r"!\[([^\]\n]*)\]\([^)\n]+\)")
-_FIND_MD_LINK_RE = re.compile(r"\[([^\]\n]+)\]\([^)\n]+\)")
-_FIND_MD_REF_LINK_RE = re.compile(r"\[([^\]\n]+)\]\[[^\]\n]*\]")
-_FIND_MD_REF_DEF_RE = re.compile(r"(?m)^ {0,3}\[[^\]\n]+\]:[ \t]+\S[^\n]*$")
+_FIND_PROXY_IMG_RE = re.compile(r"!\[[^\[\]\n]*\]\(/api/media/[^()\s]+\)")
+_FIND_MD_IMG_RE = re.compile(r"!\[([^\[\]\n]*)\]\([^()\n]+\)")
+_FIND_MD_LINK_RE = re.compile(r"\[([^\[\]\n]+)\]\([^()\n]+\)")
+_FIND_MD_REF_LINK_RE = re.compile(r"\[([^\[\]\n]+)\]\[[^\[\]\n]*\]")
+_FIND_MD_REF_DEF_RE = re.compile(r"(?m)^ {0,3}\[[^\[\]\n]+\]:[ \t]+\S[^\n]*$")
 _FIND_MD_FENCE_RE = re.compile(r"(?m)^ {0,3}(?:`{3,}|~{3,})[^\n]*$")
 _FIND_MD_PREFIX_RE = re.compile(r"(?m)^ {0,3}(?:> ?|#{1,6}[ \t]+)")
 _FIND_MD_MARKUP_RE = re.compile(r"\*\*|__|~~|`+|\*")
@@ -687,9 +687,13 @@ def _replace_find_mentions(text: str, references: list[Mapping[str, Any]]) -> st
     session_titles: dict[str, str] = {}
     for ref in references:
         kind = ref.get("kind")
-        if kind == "bot" and isinstance(ref.get("handle"), str):
-            handle = ref["handle"]
-            bot_names[handle] = str(ref.get("display_name") or handle)
+        if (
+            kind == "bot"
+            and isinstance(ref.get("handle"), str)
+            and isinstance(ref.get("display_name"), str)
+            and ref["display_name"]
+        ):
+            bot_names[ref["handle"]] = ref["display_name"]
         elif kind == "agent" and isinstance(ref.get("name"), str):
             name = ref["name"]
             agent_names[name] = name
@@ -697,7 +701,7 @@ def _replace_find_mentions(text: str, references: list[Mapping[str, Any]]) -> st
         elif (
             kind == "session"
             and isinstance(ref.get("session_id"), str)
-            and ref.get("openable") is not False
+            and ref.get("openable") is True
         ):
             sid = ref["session_id"]
             session_titles[sid] = str(ref.get("title") or sid)
@@ -747,9 +751,7 @@ def _is_searchable_transcript_row(
     include_harness: bool,
 ) -> bool:
     msg_type = str(row.get("type") or "")
-    if msg_type == VAULT_TYPE:
-        return False
-    if not include_harness and msg_type == HARNESS_TYPE:
+    if not include_harness and msg_type in (HARNESS_TYPE, VAULT_TYPE):
         return False
     if (
         msg_type == NOTIFY_TYPE
@@ -822,6 +824,20 @@ def find_in_session(
                 text = row.get("content_text") or fallback or ""
                 if not text:
                     continue
+                # Never trust persisted mention display names or openable flags before live
+                # caller-scoped enrichment: agent/harness rows resolve solely from live DB
+                # state, and user rows strip stored titles/bot display names until re-verified.
+                author = str(row.get("author") or "").strip()
+                had_stored_refs = isinstance(content.get("references"), list)
+                if author in {"agent", "harness"}:
+                    content.pop("references", None)
+                elif had_stored_refs:
+                    content["references"] = [
+                        {k: v for k, v in ref.items() if k not in ("openable", "display_name")}
+                        if isinstance(ref, dict)
+                        else ref
+                        for ref in content["references"]
+                    ]
                 entry = {
                     "id": row["id"],
                     "author": row.get("author"),
@@ -832,7 +848,7 @@ def find_in_session(
                     "metadata": metadata,
                 }
                 candidates.append(entry)
-                if "@<" in text or "#<" in text or isinstance(content.get("references"), list):
+                if "@<" in text or "#<" in text or had_stored_refs:
                     mention_candidates.append(entry)
 
             if mention_candidates:

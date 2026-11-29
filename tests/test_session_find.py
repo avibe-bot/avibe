@@ -6,7 +6,7 @@ import json
 import uuid
 
 import pytest
-from sqlalchemy import text as sa_text
+from sqlalchemy import event
 
 from storage import messages_service, project_access_service
 from storage.db import create_sqlite_engine
@@ -137,6 +137,18 @@ def test_find_in_session_ordering_counts_filtering_and_light_normalization(isola
             message_type="harness",
             source="harness",
         )
+        # Vault status rows render as harness rows (searchable when include_harness=True, hidden when False).
+        m_vault = _insert_msg(
+            conn,
+            scope_id,
+            "ses_main_1",
+            "harness",
+            "Vault release approved",
+            "2026-11-29T10:02:30Z",
+            msg_id="m_vault",
+            message_type="vault",
+            source="harness",
+        )
         # Non-rendered / hidden types must never be returned.
         _insert_msg(
             conn, scope_id, "ses_main_1", "agent", "Hidden assistant release",
@@ -145,10 +157,6 @@ def test_find_in_session_ordering_counts_filtering_and_light_normalization(isola
         _insert_msg(
             conn, scope_id, "ses_main_1", "agent", "Hidden agent_initiated release",
             "2026-11-29T10:03:30Z", msg_id="m_hidden_init", message_type="agent_initiated",
-        )
-        _insert_msg(
-            conn, scope_id, "ses_main_1", "agent", "Hidden vault release",
-            "2026-11-29T10:03:45Z", msg_id="m_hidden_vault", message_type="vault",
         )
         _insert_msg(
             conn, scope_id, "ses_main_1", "harness", "Hidden health card release",
@@ -168,18 +176,31 @@ def test_find_in_session_ordering_counts_filtering_and_light_normalization(isola
             "total": 0,
         }
 
+        # Capture the exact SQL and bind parameters executed by find_in_session.
+        captured_sql: list[tuple[str, object]] = []
+
+        def _capture_sql(_conn, _cursor, statement, parameters, _context, _executemany):
+            if "FROM messages" in statement and "EXPLAIN" not in statement:
+                captured_sql.append((statement, parameters))
+
+        event.listen(engine, "before_cursor_execute", _capture_sql)
+        try:
+            res = messages_service.find_in_session(conn, session_id="ses_main_1", query="release")
+        finally:
+            event.remove(engine, "before_cursor_execute", _capture_sql)
+
         # Case-insensitive counts across rendered transcript rows in chronological order.
-        res = messages_service.find_in_session(conn, session_id="ses_main_1", query="release")
         assert res == {
             "matches": [
                 {"message_id": m1, "count": 2},
                 {"message_id": m2, "count": 4},
                 {"message_id": m_harness, "count": 1},
+                {"message_id": m_vault, "count": 1},
             ],
-            "total": 7,
+            "total": 8,
         }
 
-        # include_harness=False omits harness rows.
+        # include_harness=False omits harness and vault rows.
         res_no_harness = messages_service.find_in_session(
             conn, session_id="ses_main_1", query="release", include_harness=False
         )
@@ -206,16 +227,11 @@ def test_find_in_session_ordering_counts_filtering_and_light_normalization(isola
                 "total": 0,
             }
 
-        # Query plan uses the session transcript index (no full-table scan).
-        plan_rows = conn.execute(
-            sa_text(
-                "EXPLAIN QUERY PLAN "
-                "SELECT id FROM messages WHERE session_id = 'ses_main_1' "
-                "AND type IN ('user', 'result') "
-                "ORDER BY coalesce(delivered_at, created_at) ASC, id ASC"
-            )
-        ).fetchall()
-        plan_text = " ".join(str(row) for row in plan_rows)
+        # Query plan on the ACTUAL captured statement uses the session transcript index.
+        assert captured_sql, "expected find_in_session to execute SELECT FROM messages"
+        stmt_sql, stmt_params = captured_sql[0]
+        raw_cur = conn.connection.driver_connection.execute(f"EXPLAIN QUERY PLAN {stmt_sql}", stmt_params)
+        plan_text = " ".join(str(row) for row in raw_cur.fetchall())
         assert "ix_messages_session_transcript_id" in plan_text
 
 
@@ -305,6 +321,44 @@ def test_find_mentions_are_caller_scoped_and_http_auth_matches_messages(isolated
             "2026-11-29T10:00:00Z",
             msg_id="m_mentions",
         )
+        # Persisted formerly-open reference on an agent row with NO other resolvable target:
+        # after grant revocation, the stale sidecar title MUST NOT leak to a restricted viewer.
+        _insert_msg(
+            conn,
+            scope_open,
+            "sesopen00001",
+            "agent",
+            "Only #<sessecret001> here.",
+            "2026-11-29T10:00:10Z",
+            msg_id="m_stale_agent_ref",
+            content={
+                "references": [
+                    {
+                        "kind": "session",
+                        "session_id": "sessecret001",
+                        "title": "Classified Roadmap",
+                        "openable": True,
+                    }
+                ]
+            },
+        )
+        # Persisted user-row references for a revoked session and an unauthorized Bot:
+        # neither stale title nor stale Bot display_name may substitute for a restricted viewer.
+        _insert_msg(
+            conn,
+            scope_open,
+            "sesopen00001",
+            "user",
+            "Ask @<bot:main> about #<sessecret001>.",
+            "2026-11-29T10:00:20Z",
+            msg_id="m_stale_user_ref",
+            content={
+                "references": [
+                    {"kind": "bot", "handle": "main", "display_name": "SecretBotAlias"},
+                    {"kind": "session", "session_id": "sessecret001", "title": "Classified Roadmap"},
+                ]
+            },
+        )
         _insert_msg(conn, scope_secret, "sessecret001", "user", "top_secret_hit", "2026-11-29T10:00:00Z", msg_id="m_sec")
         _insert_msg(conn, None, "sesunscoped1", "user", "unscoped_needle", "2026-11-29T10:00:00Z", msg_id="m_unscoped")
         _insert_msg(conn, None, "ses_main", "user", "unscoped_needle", "2026-11-29T10:00:00Z", msg_id="m_bot")
@@ -322,17 +376,28 @@ def test_find_mentions_are_caller_scoped_and_http_auth_matches_messages(isolated
     )
 
     with engine.connect() as conn:
-        # Owner resolves both the session title and agent name.
+        # Owner resolves both the session title (across all 3 rows) and agent name.
         assert messages_service.find_in_session(
             conn, session_id="sesopen00001", query="Classified Roadmap", authorization_context=None
-        ) == {"matches": [{"message_id": "m_mentions", "count": 1}], "total": 1}
+        ) == {
+            "matches": [
+                {"message_id": "m_mentions", "count": 1},
+                {"message_id": "m_stale_agent_ref", "count": 1},
+                {"message_id": "m_stale_user_ref", "count": 1},
+            ],
+            "total": 3,
+        }
         assert messages_service.find_in_session(
             conn, session_id="sesopen00001", query="@vibey", authorization_context=None
         ) == {"matches": [{"message_id": "m_mentions", "count": 1}], "total": 1}
 
-        # Restricted viewer MUST NOT see the restricted session's title leaked through mention resolution.
+        # Restricted viewer MUST NOT see the restricted session's title or stale Bot display name
+        # leaked through persisted references (including when no other target resolves on the row).
         assert messages_service.find_in_session(
             conn, session_id="sesopen00001", query="Classified Roadmap", authorization_context=restricted_viewer
+        ) == {"matches": [], "total": 0}
+        assert messages_service.find_in_session(
+            conn, session_id="sesopen00001", query="SecretBotAlias", authorization_context=restricted_viewer
         ) == {"matches": [], "total": 0}
 
     # Real HTTP auth/RBAC middleware checks.
