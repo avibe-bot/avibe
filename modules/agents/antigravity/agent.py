@@ -1420,17 +1420,22 @@ class AntigravityAgent(BaseAgent):
     async def _settle_turn_incomplete(
         self, session: _RuntimeSession, turn: _ActiveTurn, *, stop_reason: str,
     ) -> None:
-        del session
         if turn.settled:
             return
         turn.settled = True
         await self._flush_partial_reply(turn)
+        output = terminal_output_for(turn.request)
         if stop_reason in ("max_tokens", "max_turn_requests"):
             diagnostic = f"Antigravity turn stopped incomplete ({stop_reason})."
             localized = i18n_t("error.antigravityTurnIncomplete", self._language(), reason=stop_reason)
         elif stop_reason == "refusal":
-            diagnostic = "Antigravity refused to complete the turn (refusal)."
+            logger.warning(
+                "Antigravity turn refused: session=%s",
+                session.agent_session_id or session.native_session_id,
+            )
             localized = i18n_t("error.antigravityTurnRefused", self._language())
+            diagnostic = localized
+            output = replace(output, metadata={**output.metadata, "error_kind": "refusal"})
         elif stop_reason:
             diagnostic = f"Antigravity turn ended with unexpected stopReason: {stop_reason}."
             localized = i18n_t("error.antigravityTurnUnexpectedStop", self._language(), reason=stop_reason)
@@ -1439,7 +1444,7 @@ class AntigravityAgent(BaseAgent):
             localized = i18n_t("error.antigravityTurnMissingStopReason", self._language())
         await emit_backend_failure(
             self.controller, turn.request.context, self.name, diagnostic,
-            display_text=f"❌ {localized}", request=turn.request,
+            display_text=f"❌ {localized}", request=turn.request, output=output,
         )
         await self._remove_ack_reaction(turn.request)
 
@@ -1667,12 +1672,70 @@ class AntigravityAgent(BaseAgent):
             if session.agent_session_id:
                 await asyncio.to_thread(clear_pending_fork_handoff, session.agent_session_id)
 
+        refusal_retried = False
         try:
-            response = await self._wait_prompt_chain(turn)
-            turn.prompt_accepted = True
-            await _mark_fork_handoff_delivered()
-            raw_stop_reason = response.get("stopReason")
-            stop_reason = raw_stop_reason.strip() if isinstance(raw_stop_reason, str) else ""
+            while True:
+                response = await self._wait_prompt_chain(turn)
+                turn.prompt_accepted = True
+                await _mark_fork_handoff_delivered()
+                raw_stop_reason = response.get("stopReason")
+                stop_reason = raw_stop_reason.strip() if isinstance(raw_stop_reason, str) else ""
+                if (
+                    stop_reason == "refusal"
+                    and not refusal_retried
+                    and not turn.cancelled
+                    and not session.retired
+                    and not session.intentional_teardown
+                    and session.client.is_alive
+                    and not turn.tool_calls
+                    and not turn.thought_chunks
+                    and not "".join(turn.reply_chunks).strip()
+                    and len(turn.prompt_tasks) == 1
+                ):
+                    retrying = False
+                    async with turn.steer_lock:
+                        if (
+                            not turn.cancelled
+                            and not session.retired
+                            and not session.intentional_teardown
+                            and session.client.is_alive
+                            and not turn.tool_calls
+                            and not turn.thought_chunks
+                            and not "".join(turn.reply_chunks).strip()
+                            and len(turn.prompt_tasks) == 1
+                        ):
+                            refusal_retried = True
+                            retrying = True
+                            logger.warning(
+                                "Antigravity refused a request; sending it once more: session=%s",
+                                session.agent_session_id or session.native_session_id,
+                            )
+                            turn.prompt_task = asyncio.create_task(
+                                session.client.session_prompt(
+                                    session.native_session_id, prompt_blocks, timeout=None
+                                )
+                            )
+                            turn.prompt_tasks.append(turn.prompt_task)
+                            turn.prompt_task.add_done_callback(self._consume_prompt_result)
+                            turn.prompt_changed.set()
+                    if retrying:
+                        continue
+                break
+            if refusal_retried:
+                outcome = (
+                    "stopped"
+                    if turn.cancelled or stop_reason == "cancelled"
+                    else "answered"
+                    if stop_reason == "end_turn"
+                    else "refused again"
+                    if stop_reason == "refusal"
+                    else f"incomplete ({stop_reason or 'missing'})"
+                )
+                logger.info(
+                    "Antigravity refusal retry %s: session=%s",
+                    outcome,
+                    session.agent_session_id or session.native_session_id,
+                )
             if stop_reason == "end_turn" and "".join(turn.reply_chunks).strip():
                 await self._settle_turn_done(session, turn)
             elif turn.cancelled or stop_reason == "cancelled":

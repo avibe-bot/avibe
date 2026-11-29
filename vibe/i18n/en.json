@@ -565,7 +565,7 @@
     "antigravityLaunchFailed": "Antigravity CLI failed to launch: {detail}",
     "antigravityError": "Antigravity error: {detail}",
     "antigravityTurnIncomplete": "Antigravity did not complete this reply ({reason}).",
-    "antigravityTurnRefused": "Antigravity refused this request.",
+    "antigravityTurnRefused": "The model provider blocked this request. Send the message again, or rephrase it.",
     "antigravityTurnUnexpectedStop": "Antigravity ended this reply unexpectedly ({reason}).",
     "antigravityTurnMissingStopReason": "Antigravity did not finish this reply properly.",
     "codexResponseTooLarge": "Codex returned a response larger than {limitMiB} MiB, so this connection cannot continue. Check or update Codex before retrying.",
@@ -1723,7 +1723,7 @@
   },
   "vibeyAgent": {
     "error": {
-      "refusal": "The model declined to answer this request.",
+      "refusal": "The model provider blocked this request. Send the message again, or rephrase it.",
       "safety": "The model stopped this reply for safety reasons.",
       "emptyResponse": "The model returned an empty reply. Try again or rephrase the request.",
       "interrupted": "{backend}'s run was interrupted before it finished.",

@@ -14793,3 +14793,221 @@ def test_a_watchs_heartbeat_is_read_by_its_row_rather_than_every_heartbeat(tmp_p
     (plan,) = [lines for statement, lines in plans if "agent_runs.pid" in statement]
     assert plan and all("(id=?)" in line for line in plan if line.startswith("SEARCH agent_runs")), plan
     assert watch["runtime"]["running"] is True
+
+
+def test_visible_error_result_on_workbench_suppresses_duplicate_harness_notice(
+    tmp_path: Path,
+    _no_background_web_push,
+) -> None:
+    """A visible error result (such as a refused Vibey final row) already showed the user the failure.
+
+    Reproduces the two-error incident where a foreground Workbench session showed the refusal row
+    and the owed-failure-notice drain posted a second Harness notice with 'No error recorded'.
+    """
+    from core.message_output import MessageOutput
+    from modules.im import MessageContext
+
+    controller, dispatcher, _touched = _live_turn_dispatcher()
+    _workbench_session("sesVisible", project="proj-refusal")
+    sqlite = SQLiteBackgroundTaskStore()
+    requests = TaskExecutionStore(tmp_path / "task_requests")
+    requests._sqlite = sqlite
+    try:
+        run = requests.enqueue_agent_run(
+            message="Work done",
+            session_id="sesVisible",
+            agent_name="product",
+            agent_backend="vibey",
+        )
+        assert requests.claim(run.id) is not None
+        refusal_copy = "模型服务商拦截了这次请求。请重新发送消息，或换一种说法。"
+        context = MessageContext(
+            user_id="scheduled",
+            channel_id="sesVisible",
+            platform="avibe",
+            platform_specific={
+                "agent_session_id": "sesVisible",
+                "turn_token": "trn_visible_refusal",
+                "task_trigger_kind": "agent_run",
+                "task_execution_id": run.id,
+                "suppress_delivery": False,
+            },
+        )
+        asyncio.run(
+            dispatcher.emit_agent_message(
+                context,
+                "result",
+                refusal_copy,
+                is_error=True,
+                terminal_error=refusal_copy,
+                output=MessageOutput(completes_turn=True, completes_run=True, run_id=run.id),
+            )
+        )
+
+        stored_run = sqlite.get_run(run.id)
+        assert stored_run["status"] == "failed"
+        assert stored_run["error"] == refusal_copy
+        notice = sqlite.owed_failure_notice(run.id)
+        assert notice["turn_notification_delivered"] is True
+
+        service = _drain_service(tmp_path, controller, sqlite, requests)
+        emissions = _spy_emissions(controller)
+        asyncio.run(service._drain_failure_notices())
+
+        assert emissions == []
+        notice_after = sqlite.owed_failure_notice(run.id)
+        assert notice_after["state"] == "skipped"
+        assert notice_after["skip_reason"] == "delivered_by_turn"
+        rows = _persisted_messages()
+        assert [(row["type"], row["content_text"]) for row in rows] == [("error", refusal_copy)]
+    finally:
+        sqlite.close()
+
+
+def test_suppressed_background_error_result_keeps_fallback_notice_with_readable_reason(
+    tmp_path: Path,
+    _no_background_web_push,
+) -> None:
+    """When a failed error result is suppressed (background session), the fallback notice carries the reason."""
+    from core.message_output import MessageOutput
+    from modules.im import MessageContext
+
+    controller, dispatcher, _touched = _live_turn_dispatcher()
+    _workbench_session("sesHidden", project="proj-refusal-bg", visibility="background")
+    sqlite = SQLiteBackgroundTaskStore()
+    requests = TaskExecutionStore(tmp_path / "task_requests")
+    requests._sqlite = sqlite
+    try:
+        run = requests.enqueue_agent_run(
+            message="Background task",
+            session_id="sesHidden",
+            agent_name="vibey",
+            agent_backend="vibey",
+        )
+        assert requests.claim(run.id) is not None
+        refusal_copy = "The model provider blocked this request. Send the message again, or rephrase it."
+        context = MessageContext(
+            user_id="scheduled",
+            channel_id="sesHidden",
+            platform="avibe",
+            platform_specific={
+                "agent_session_id": "sesHidden",
+                "turn_token": "trn_bg_refusal",
+                "task_trigger_kind": "agent_run",
+                "task_execution_id": run.id,
+                "suppress_delivery": True,
+            },
+        )
+        asyncio.run(
+            dispatcher.emit_agent_message(
+                context,
+                "result",
+                refusal_copy,
+                is_error=True,
+                terminal_error=refusal_copy,
+                output=MessageOutput(completes_turn=True, completes_run=True, run_id=run.id),
+            )
+        )
+
+        notice = sqlite.owed_failure_notice(run.id)
+        assert notice["turn_notification_delivered"] is False
+
+        service = _drain_service(tmp_path, controller, sqlite, requests)
+        service._t = lambda key, **kwargs: f"{key}({','.join(f'{k}={v}' for k, v in kwargs.items())})"
+        emissions = _spy_emissions(controller)
+        asyncio.run(service._drain_failure_notices())
+
+        assert len(emissions) == 1
+        assert refusal_copy in emissions[0]["text"]
+        assert "unknownError" not in emissions[0]["text"]
+    finally:
+        sqlite.close()
+
+
+def test_failed_im_replay_of_suppressed_activity_error_still_owes_fallback_notice(
+    tmp_path: Path,
+) -> None:
+    """A pre-existing local-only suppressed row must never count as outward IM delivery proof."""
+    from core.message_output import MessageOutput
+    from modules.im import MessageContext
+
+    _migrated_state_db()
+    controller, dispatcher, _touched = _live_turn_dispatcher()
+    sqlite = SQLiteBackgroundTaskStore()
+    requests = TaskExecutionStore(tmp_path / "task_requests")
+    requests._sqlite = sqlite
+    try:
+        run = requests.enqueue_agent_run(
+            message="Activity work",
+            agent_name="vibey",
+            agent_backend="vibey",
+        )
+        assert requests.claim(run.id) is not None
+        refusal_copy = "The model provider blocked this request. Send the message again, or rephrase it."
+        output = MessageOutput(
+            completes_turn=True,
+            completes_run=True,
+            run_id=run.id,
+            idempotency_key="activity-err-1",
+            requires_delivery_for_run_settlement=True,
+        )
+        # Step 1: persist a suppressed local-only row with the same native_message_id.
+        suppressed_ctx = MessageContext(
+            user_id="U1",
+            channel_id="C1",
+            platform="slack",
+            platform_specific={
+                "turn_token": "trn_im_replay",
+                "task_trigger_kind": "agent_run",
+                "task_execution_id": run.id,
+                "suppress_delivery": True,
+            },
+        )
+        asyncio.run(
+            dispatcher.emit_agent_message(
+                suppressed_ctx,
+                "result",
+                refusal_copy,
+                is_error=True,
+                terminal_error=refusal_copy,
+                output=MessageOutput(
+                    completes_turn=False,
+                    completes_run=False,
+                    run_id=run.id,
+                    idempotency_key="activity-err-1",
+                ),
+            )
+        )
+        # Step 2: outward IM replay whose send fails (returns None).
+        async def _drop_send(*_args, **_kwargs):
+            return None
+
+        controller.im_client.send_message = _drop_send
+        outward_ctx = MessageContext(
+            user_id="U1",
+            channel_id="C1",
+            platform="slack",
+            platform_specific={
+                "turn_token": "trn_im_replay",
+                "task_trigger_kind": "agent_run",
+                "task_execution_id": run.id,
+                "suppress_delivery": False,
+            },
+        )
+        asyncio.run(
+            dispatcher.emit_agent_message(
+                outward_ctx,
+                "result",
+                refusal_copy,
+                is_error=True,
+                terminal_error=refusal_copy,
+                output=output,
+            )
+        )
+
+        notice = sqlite.owed_failure_notice(run.id)
+        assert notice is not None
+        assert notice["turn_notification_delivered"] is False
+        assert sqlite.get_run(run.id)["error"] == refusal_copy
+    finally:
+        sqlite.close()

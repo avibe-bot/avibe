@@ -2122,13 +2122,16 @@ async def drive_sse_stream(
             if isinstance(candidate, Done):
                 complete_wire()
             # Decided before the artifact's write is awaited: diagnostic storage never counts as provider silence.
+            # A model refusal arrives as HTTP 200 SSE ``Done(stop_reason="refusal")``; keep its request/response
+            # artifact under the same retention and limits as a provider error so the classifier input is inspectable.
             if attempt is not None:
+                refusal_done = isinstance(candidate, Done) and candidate.message.stop_reason == "refusal"
                 await _await_artifact(
                     attempt.succeeded()
-                    if isinstance(candidate, Done)
+                    if isinstance(candidate, Done) and not refusal_done
                     else attempt.failed(
-                        kind=_attempt_failure_kind(candidate, response),
-                        error_kind=candidate.kind,
+                        kind="refusal" if refusal_done else _attempt_failure_kind(candidate, response),
+                        error_kind="refusal" if refusal_done else candidate.kind,
                         status=response.status_code if response is not None else None,
                     ),
                     cancel,

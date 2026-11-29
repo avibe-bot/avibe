@@ -565,7 +565,7 @@
     "antigravityLaunchFailed": "Antigravity CLI 启动失败：{detail}",
     "antigravityError": "Antigravity 错误：{detail}",
     "antigravityTurnIncomplete": "Antigravity 这次回复没有完成（{reason}）。",
-    "antigravityTurnRefused": "Antigravity 拒绝了这次请求。",
+    "antigravityTurnRefused": "模型服务商拦截了这次请求。请重新发送消息，或换一种说法。",
     "antigravityTurnUnexpectedStop": "Antigravity 意外结束了这次回复（{reason}）。",
     "antigravityTurnMissingStopReason": "Antigravity 没有正常结束这次回复。",
     "codexResponseTooLarge": "Codex 返回的响应超过 {limitMiB} MiB，此连接无法继续。请检查或升级 Codex 后重试。",
@@ -1723,7 +1723,7 @@
   },
   "vibeyAgent": {
     "error": {
-      "refusal": "模型拒绝回答这个请求。",
+      "refusal": "模型服务商拦截了这次请求。请重新发送消息，或换一种说法。",
       "safety": "模型出于安全原因停止了这次回复。",
       "emptyResponse": "模型返回了空回复。请重试，或换一种说法。",
       "interrupted": "{backend} 的运行在完成前被中断。",

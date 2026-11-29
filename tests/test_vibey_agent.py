@@ -217,6 +217,7 @@ class _Controller:
         self.session_handler = SimpleNamespace(finalize_scheduled_delivery=lambda *_args: None)
         self.terminals: list[dict] = []
         self.terminal_texts: list[Optional[str]] = []
+        self.terminal_errors: list[Optional[str]] = []
         self.released: list[str] = []
         self.started: list[Optional[str]] = []
         self.native_agents: list[Optional[str]] = []
@@ -276,6 +277,7 @@ class _Controller:
     def _terminal(self, context, *, is_error, settled_by, terminal_evidence) -> None:
         self.terminals.append({"turn": _turn(context), "is_error": is_error, "settled_by": settled_by})
         self.terminal_texts.append(terminal_evidence.get("result_text"))
+        self.terminal_errors.append(terminal_evidence.get("terminal_error"))
 
     async def _resolve(
         self, backend, requested_model, *, process_scope=None, turn_id=None, speed=None
@@ -1667,7 +1669,11 @@ async def test_a_failed_run_shows_localized_copy_and_a_refusal_shows_its_explana
 ) -> None:
     refusal = AssistantMessage((), ORIGIN, "refusal")
     harness = _Harness(
-        engine, tmp_path, "telegram", [[Done(assistant(""))], [Done(assistant(""))], [Done(refusal)]], language=language
+        engine,
+        tmp_path,
+        "telegram",
+        [[Done(assistant(""))], [Done(assistant(""))], [Done(refusal)], [Done(refusal)]],
+        language=language,
     )
     reported: list[str] = []
 
@@ -4226,7 +4232,8 @@ async def test_a_final_is_stored_with_its_outcome_semantics(
         "empty": assistant(""),
         "refusal": AssistantMessage((), ORIGIN, "refusal"),
     }[final]
-    harness = _Harness(engine, tmp_path, "avibe", [[Done(message)], [Done(assistant(""))]])
+    retry_script = [Done(message)] if final == "refusal" else [Done(assistant(""))]
+    harness = _Harness(engine, tmp_path, "avibe", [[Done(message)], retry_script])
 
     await harness.agent.handle_message(harness.request("answer me"))
 
@@ -5581,7 +5588,7 @@ async def test_a_generated_image_reaches_the_user_with_the_turns_reply_even_when
     final = AssistantMessage((TextBlock(text=said),) if said else (), ORIGIN, stop)
     async with httpx.AsyncClient(transport=httpx.MockTransport(gateway)) as client:
         scripts = [[Done(AssistantMessage((call,), ORIGIN, "tool_use"))], [Done(final)]]
-        if status == "failed" and stop == "stop":
+        if (status == "failed" and stop == "stop") or stop == "refusal":
             scripts.append([Done(final)])
         harness = _Harness(
             engine,
@@ -5611,7 +5618,7 @@ async def test_a_generated_image_reaches_the_user_with_the_turns_reply_even_when
         next(tool for tool in request.tools if tool.name == "image_generate") for request in harness.provider.requests
     ]
     assert all(tool == image_tools[0] for tool in image_tools)
-    assert len(image_tools) == (3 if status == "failed" and stop == "stop" else 2)
+    assert len(image_tools) == (3 if (status == "failed" and stop == "stop") or stop == "refusal" else 2)
     first = image_tools[0]
     assert first.input_schema["properties"]["model"]["enum"] == ["gpt-image-2", "gemini-3.1-flash-image"]
     assert harness.controller.terminals[-1]["is_error"] is not replied
@@ -7044,3 +7051,79 @@ async def test_a_turns_failed_model_request_is_kept_with_its_session_and_turn(en
         assert meta["session_id"] == SESSION and meta["turn_id"] == _turn(failing.context)
         assert meta["state"] == "failed" and meta["outcome"]["http_status"] == 400
     assert sorted((store.path(m['id']) / REQUEST_FILE).read_bytes() for m in entries) == sorted(sent[1:])
+
+
+@pytest.mark.parametrize("language", ["en", "zh"])
+async def test_refusal_retry_succeeds_silently_and_second_refusal_shows_plain_copy_once(
+    engine, session, tmp_path, published, caplog, language
+) -> None:
+    from modules.agents.vibey.errors import error_text
+
+    detail = (
+        "category: reasoning_extraction; explanation: This request was blocked. "
+        "https://www.anthropic.com/legal/commercial-terms."
+    )
+    refusal = AssistantMessage((), ORIGIN, "refusal", error_message=detail)
+    # Turn 1: refused once, answered on retry -> user sees only the normal reply, zero errors.
+    # Turn 2: refused twice -> user sees one plain message (no category/URL leaked), log keeps detail.
+    harness = _Harness(
+        engine,
+        tmp_path,
+        "telegram",
+        [[Done(refusal)], [Done(assistant("all good"))], [Done(refusal)], [Done(refusal)]],
+        language=language,
+    )
+
+    with caplog.at_level(logging.WARNING):
+        await harness.agent.handle_message(harness.request("first"))
+        await harness.agent.handle_message(harness.request("second"))
+
+    expected_refusal = error_text("refusal", language)
+    assert "reasoning_extraction" not in expected_refusal
+    assert "https://" not in expected_refusal
+    assert harness.controller.im_client.sent == ["all good", expected_refusal]
+    assert [t["is_error"] for t in harness.controller.terminals] == [False, True]
+    assert harness.controller.terminal_errors == [None, expected_refusal]
+    assert [row["content_text"] for row in harness.rows("error")] == [expected_refusal]
+    assert any("reasoning_extraction" in record.getMessage() for record in caplog.records)
+
+
+async def test_mid_tool_call_refusal_retries_once_and_uses_localized_copy_on_second_refusal(
+    engine, session, tmp_path, published
+) -> None:
+    from modules.agents.vibey.errors import error_text
+
+    detail = "category: reasoning_extraction; explanation: blocked"
+    cut_call = ToolCallBlock("toolu_cut", "bash", {"command": "echo hi"})
+    refused = AssistantMessage((ThinkingBlock("private"), cut_call), ORIGIN, "refusal", error_message=detail)
+    harness = _Harness(
+        engine,
+        tmp_path,
+        "telegram",
+        [[Done(refused)], [Done(refused)]],
+        language="zh",
+    )
+
+    await harness.agent.handle_message(harness.request("check file"))
+
+    expected = error_text("refusal", "zh")
+    assert harness.controller.im_client.sent[-1] == f"❌ {expected}"
+    assert harness.controller.terminals[-1]["is_error"] is True
+    assert harness.controller.terminal_errors[-1] == expected
+
+
+async def test_length_stopped_final_with_text_records_localized_error_not_reply_body(
+    engine, session, tmp_path, published
+) -> None:
+    """A failed final that already carries model text records the concise localized error, never the reply body."""
+    from modules.agents.vibey.errors import error_text
+
+    unfinished_reply = "A very long unfinished draft " * 80
+    truncated = AssistantMessage((TextBlock(text=unfinished_reply),), ORIGIN, "length")
+    harness = _Harness(engine, tmp_path, "telegram", [[Done(truncated)]], language="en")
+
+    await harness.agent.handle_message(harness.request("write a report"))
+
+    assert harness.controller.terminals[-1]["is_error"] is True
+    assert harness.controller.terminal_errors[-1] == error_text("length", "en")
+    assert unfinished_reply not in (harness.controller.terminal_errors[-1] or "")

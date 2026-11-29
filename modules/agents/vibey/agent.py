@@ -1458,14 +1458,27 @@ class VibeyAgent(BaseAgent):
                 )
             if body.strip():
                 # The same result path as the other backends; the row is already the message.
+                output = replace(terminal_output_for(request), persisted_row_id=run.final_row)
+                terminal_error: Optional[str] = None
+                if failed:
+                    error_kind = kind or (final.stop_reason if final.stop_reason in _EXPLAINED_STOPS else None)
+                    if error_kind:
+                        output = replace(output, metadata={**output.metadata, "error_kind": error_kind})
+                    # Record the concise localized reason, never a possibly multi-KB partial/full reply body.
+                    terminal_error = error_text(
+                        error_kind,
+                        self._language(),
+                        reason=reason,
+                    )
                 await self.emit_result_message(
                     context,
                     body,
                     subtype="error" if failed else "success",
                     started_at=request.started_at,
                     request=request,
-                    output=replace(terminal_output_for(request), persisted_row_id=run.final_row),
+                    output=output,
                     citations=citations,
+                    terminal_error=terminal_error,
                 )
             else:
                 # A reply the model chose to keep silent: the Turn's end with no reply of
@@ -2466,12 +2479,13 @@ class VibeyAgent(BaseAgent):
         if kind:
             # The kind, never the diagnostic, so a failed Turn can be diagnosed from its notice row.
             output = replace(output, metadata={**output.metadata, "error_kind": kind})
+        user_copy = refusal or error_text(kind, self._language(), reason=reason)
         await emit_backend_failure(
             self.controller,
             request.context,
             BACKEND,
-            diagnostic or (kind or "error"),
-            display_text=f"❌ {refusal or error_text(kind, self._language(), reason=reason)}",
+            user_copy if kind == "refusal" else (diagnostic or (kind or "error")),
+            display_text=f"❌ {user_copy}",
             request=request,
             output=output,
             cause=cause,
