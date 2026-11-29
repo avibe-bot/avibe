@@ -156,7 +156,7 @@ instance health data. `read` returns:
 | Trigger | Behavior |
 | --- | --- |
 | First connection | Backfill the last 30 days |
-| App in foreground | Immediately sync the last eight days (whole-day replacement automatically corrects deletions and additions) |
+| App in foreground | Immediately sync the last eight days (whole-day replacement corrects additions and partial deletions; a day whose samples are all deleted stays, see A2) |
 | Background | HealthKit wakes the app when new data arrives; steps at most hourly; data unavailable while locked is caught up after unlock |
 | Agent refresh request | Send notification; completes within seconds if app is foreground, otherwise waits for opening |
 | Instance retention | No age limit (previously rolling 30 days; days already removed do not return); revoke deletes immediately, with complete cleanup within 24 hours |
@@ -517,8 +517,8 @@ vibe mobile requests await <request-id> [--timeout S]
 - **Not exposed:** no registration in `vibe data query`, Show, memory, or exports.
 - **Retention:**
   - Health data: no age limit. History belongs to the owner, not one phone:
-    reads merge every device of the same owner (the connected phone's day
-    wins, else the latest received).
+    reads merge every device of the same owner. A day with data beats an
+    empty one; then the connected phone's day wins, else the latest received.
   - Completed requests: seven days.
   - Access records: 90 days.
 - **Ending a device's link keeps its history:** phone `DELETE /health` or

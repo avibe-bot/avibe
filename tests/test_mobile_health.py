@@ -235,10 +235,22 @@ def test_an_empty_day_never_blanks_a_day_with_data(store, clock):
     items = store.read(["steps", "sleep"], "2026-11-16", "2026-11-16", caller="codex")["metrics"]
     assert items["steps"]["items"][0]["value"] == {"count": 987654321}
     assert items["sleep"]["items"][0]["availability"] == "ok"
-    # An empty day may be replaced by data, and data by other data.
+    # An empty day may be replaced by data.
     store.upload(device, upload_payload(seq=3, day="2026-11-17", empty=True))
     store.upload(device, upload_payload(seq=4, day="2026-11-17"))
     assert store.read(["steps"], "2026-11-17", "2026-11-17", caller="codex")["metrics"]["steps"]["items"][0]["value"]
+    # Data replaces data as a whole day, including a partly present one.
+    partial = upload_payload(seq=5, day="2026-11-16")
+    for item in partial["items"]:
+        if item["metric"] == "steps":
+            item["value"] = {"count": 1234}
+        else:
+            item["value"] = {**item["value"], "asleep_minutes": 380.0, "stages": {"core": 280.0}}
+    store.upload(device, partial)
+    days = store.read(["steps", "sleep"], "2026-11-16", "2026-11-16", caller="codex")["metrics"]
+    assert days["steps"]["items"][0]["value"] == {"count": 1234}
+    sleep = days["sleep"]["items"][0]["value"]
+    assert sleep["asleep_minutes"] == 380.0 and sleep["stages"] == {"core": 280.0}
     # Across phones too: the connected phone's empty day does not hide an ended phone's data.
     store.cancel_request(request["id"])
     clock[0] += timedelta(seconds=1)
@@ -246,7 +258,7 @@ def test_an_empty_day_never_blanks_a_day_with_data(store, clock):
     new, _ = pair_device(store, installation="phone-b", legacy_initial=True)
     store.upload(device_for(store, new), upload_payload(day="2026-11-16", empty=True))
     item = store.read(["steps"], "2026-11-16", "2026-11-16", caller="codex")["metrics"]["steps"]["items"][0]
-    assert item["value"] == {"count": 987654321}
+    assert item["value"] == {"count": 1234}
 
 
 def test_owner_change_and_explicit_clear_remove_history_of_ended_links(store, clock):
