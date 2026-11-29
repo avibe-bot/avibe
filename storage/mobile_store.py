@@ -156,6 +156,20 @@ def health_held() -> bool:
         return True
 
 
+def has_health_history() -> bool:
+    """Whether kept Health history exists on disk without creating the store."""
+    try:
+        os.lstat(mobile_store_path())
+    except FileNotFoundError:
+        return False
+    except Exception:
+        return False
+    try:
+        return MobileStore(existing_only=True).has_history()
+    except Exception:
+        return False
+
+
 class MobileStore:
     def __init__(self, path: Path | None = None, *, existing_only: bool = False):
         self.path = path or mobile_store_path()
@@ -907,6 +921,11 @@ class MobileStore:
         conn.execute("INSERT INTO history_owner(id,owner,owner_subject) VALUES(1,?,?) ON CONFLICT(id) DO UPDATE "
                      "SET owner=excluded.owner,owner_subject=excluded.owner_subject", (owner, owner_subject))
         return purged
+
+    def has_history(self) -> bool:
+        """Whether any synced Health days are kept on this instance."""
+        with self.transaction() as conn:
+            return conn.execute("SELECT 1 FROM health_days LIMIT 1").fetchone() is not None
 
     def holds_health(self) -> bool:
         """A linked phone or kept history: what a full revoke would clear."""

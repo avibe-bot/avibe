@@ -8253,7 +8253,9 @@
       "sleep": "睡眠",
       "heartRate": "心率",
       "restingHeartRate": "静息心率",
-      "hrv": "心率变异性"
+      "hrv": "心率变异性",
+      "clearAction": "清空健康数据",
+      "clearedToast": "已清空健康数据"
     },
     "detail": {
       "connection": "连接",
@@ -8312,6 +8314,9 @@
       "healthOffTitle": "关闭健康？",
       "healthOffBody": "同步会停止，已同步的健康数据会保留。要再同步，在 iPhone 上重新连接健康。",
       "healthOffAction": "关闭健康",
+      "healthClearTitle": "清空健康数据？",
+      "healthClearBody": "这台 Avibe 上已同步的所有健康数据都会删除，所有手机上的健康也会断开，要再同步需重新连接，且不能撤销。",
+      "healthClearAction": "清空",
       "removeOthersTitle": "退出其他所有设备？",
       "removeOthersBody": "除了这台设备，其他 {{count}} 台都会退出 {{account}}。",
       "removeOthersAction": "全部退出",

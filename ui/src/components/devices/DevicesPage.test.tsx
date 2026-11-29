@@ -433,6 +433,56 @@ describe('DevicesPage · devices', () => {
     await waitFor(() => expect(revokeUnlinked).toHaveBeenCalledWith('pairing-9'));
   });
 
+  it('clears all Health data from a device detail after one plain confirmation and shows the off state plus toast', async () => {
+    toasts.show.mockClear();
+    const iphoneOff: Device = { ...iphone, functions: [{ kind: 'notifications', on: true, canChange: true }] };
+    let cleared = false;
+    vi.spyOn(devicesApi, 'devices').mockImplementation(async () => (
+      cleared ? snapshot([macbook, iphoneOff], { healthHistory: false }) : snapshot([macbook, iphone], { healthHistory: true })
+    ));
+    const clear = vi.spyOn(devicesApi, 'clearHealth').mockImplementation(async () => { cleared = true; });
+    mount();
+
+    fireEvent.click(await screen.findByText('iPhone'));
+    fireEvent.click(await screen.findByRole('button', { name: '清空健康数据' }));
+    expect(clear).not.toHaveBeenCalled();
+    expect(screen.getByText(said('这台 Avibe 上已同步的所有健康数据都会删除，所有手机上的健康也会断开，要再同步需重新连接，且不能撤销。'))).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: '清空' }));
+    await waitFor(() => expect(clear).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(toasts.show).toHaveBeenCalledExactlyOnceWith('已清空健康数据', 'success'));
+    // Back on the device detail: Health shows off with no history and no Clear action.
+    await waitFor(() => expect(screen.queryByRole('button', { name: '清空健康数据' })).toBeNull());
+    expect(screen.getByText(said('没有连接。要用的话，在 iPhone 的 Avibe App 里连接健康。'))).toBeTruthy();
+  });
+
+  it('offers Clear Health data on the page when history exists with no phone linked, and removes it once cleared', async () => {
+    toasts.show.mockClear();
+    const iphoneOff: Device = { ...iphone, functions: [{ kind: 'notifications', on: true, canChange: true }] };
+    let cleared = false;
+    vi.spyOn(devicesApi, 'devices').mockImplementation(async () => (
+      snapshot([macbook, iphoneOff], { healthHistory: !cleared })
+    ));
+    const clear = vi.spyOn(devicesApi, 'clearHealth').mockImplementation(async () => { cleared = true; });
+    mount();
+
+    fireEvent.click(await screen.findByRole('button', { name: '清空健康数据' }));
+    fireEvent.click(await screen.findByRole('button', { name: '清空' }));
+    await waitFor(() => expect(clear).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(toasts.show).toHaveBeenCalledExactlyOnceWith('已清空健康数据', 'success'));
+    await waitFor(() => expect(screen.queryByRole('button', { name: '清空健康数据' })).toBeNull());
+  });
+
+  it('never offers Clear Health data to a member', async () => {
+    vi.spyOn(devicesApi, 'devices').mockResolvedValue(snapshot([iphone], { healthHistory: true }));
+    mount('/settings/remote-access', 'member');
+
+    await screen.findByText('iPhone');
+    expect(screen.queryByRole('button', { name: '清空健康数据' })).toBeNull();
+    fireEvent.click(screen.getByText('iPhone'));
+    expect(screen.queryByRole('button', { name: '清空健康数据' })).toBeNull();
+  });
+
   it('says an answer that never arrived as unknown and reads again, never as a failure', async () => {
     vi.spyOn(devicesApi, 'devices').mockResolvedValue(snapshot([macbook, chrome]));
     vi.spyOn(devicesApi, 'signOut').mockRejectedValue(new LostAnswer());

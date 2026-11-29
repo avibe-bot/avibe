@@ -10298,8 +10298,65 @@ async def device_list():
         if effective=='ready' and await internal_client.health_identity() is None:
             effective = 'unavailable'
         host['functions'] = [{'kind':'computerUse','fixed':True,'can_change':False,'on':status.enabled,'status':effective}]
-    fields = await asyncio.to_thread(_device_owner_fields) if owner else {}
+    def owner_fields():
+        from storage.mobile_store import has_health_history
+        return {**_device_owner_fields(), 'health_history': has_health_history()}
+
+    fields = await asyncio.to_thread(owner_fields) if owner else {}
     return jsonify({**groups, **fields, 'unlinked_health':unlinked, 'recent_sign_outs':history, 'bulk_action': ('other_sessions' if caller else 'all_remote') if binding else None})
+
+
+@app.post('/api/devices/health/clear', include_in_schema=False)
+async def device_health_clear(starlette_request: FastAPIRequest):
+    async def handler():
+        from core.mobile_health_contract import MobileError
+        from storage import device_functions as gates
+        from storage.db import get_cached_sqlite_engine
+        from storage.device_functions import DeviceError
+        from storage.mobile_store import MobileStore, mobile_store_path
+        from vibe.authorization import current_invocation_authority
+
+        viewer = _device_viewer()
+        if (
+            not viewer
+            or not viewer[2]
+            or current_invocation_authority() is not None
+            or request.headers.get('X-Avibe-Delegated-Caller') is not None
+            or request.headers.get('X-Vibe-Delegated-Change') is not None
+        ):
+            return jsonify({'error': 'device_access_forbidden'}), 403
+        if viewer[3]:
+            instance, _ = _device_owner_scope(viewer)
+            context = _request_authorization_context()
+            if not viewer[0] or not instance or not context or context.instance_id != instance:
+                return jsonify({'error': 'device_access_forbidden'}), 403
+
+        def clear():
+            if viewer[3]:
+                from storage.importer import ensure_sqlite_state
+                ensure_sqlite_state()
+                with get_cached_sqlite_engine().connect() as conn:
+                    conn.exec_driver_sql('BEGIN')
+                    gates.live_caller(conn, viewer, int(time.time()))
+            try:
+                os.lstat(mobile_store_path())
+            except FileNotFoundError:
+                return {'ok': True, 'purged': True}
+            except OSError:
+                raise MobileError('private_storage_unavailable', 503) from None
+            return {'ok': True, **MobileStore(existing_only=True).revoke(caller='devices')}
+
+        try:
+            result = await asyncio.to_thread(clear)
+        except DeviceError as exc:
+            return jsonify({'error': exc.code}), exc.status
+        except MobileError as exc:
+            return jsonify({'error': exc.code}), exc.status
+        response = jsonify(result)
+        response.headers['Cache-Control'] = 'no-store'
+        return response
+
+    return await _dispatch_native_ui_request(starlette_request, handler)
 
 
 @app.route('/api/devices/<device_id>/notifications', methods=['PUT'])

@@ -64,6 +64,7 @@ export type DevicesPageActions = {
   onSignOutDevice?: (id: string) => void;
   onSignOutOthers?: () => void;
   onDisconnectHealth?: (id: string) => void;
+  onClearHealth?: () => void;
   onConfirm?: () => void;
   onCancelConfirm?: () => void;
   onDismissNotice?: () => void;
@@ -101,6 +102,8 @@ export type DevicesPageViewProps = DevicesPageActions & {
    *  every remote device. Null: nothing to sign out in bulk. */
   bulk?: 'other_sessions' | 'all_remote' | null;
   unlinkedHealth?: UnlinkedHealth[];
+  /** The owner only: whether synced Health history is kept on this Avibe. */
+  healthHistory?: boolean;
   /** The address was changed somewhere else, with this computer's device key. */
   unrecognizedChange?: { hostname: string };
   /** 「解除绑定」 as the Devices page says it: running (it continues by itself), or just done, with
@@ -389,8 +392,8 @@ function ActivityRow({ item, wide }: { item: DeviceActivity; wide?: boolean }) {
 }
 
 /** A device's detail: where it is, what it offers, what it did lately, one way out. */
-function DeviceDetail({ device, account, member, actions }: {
-  device: Device; account?: string; member: boolean; actions: DevicesPageActions;
+function DeviceDetail({ device, account, member, healthHistory, actions }: {
+  device: Device; account?: string; member: boolean; healthHistory?: boolean; actions: DevicesPageActions;
 }) {
   const { t, i18n } = useTranslation();
   const Icon = deviceIcon[device.kind];
@@ -408,6 +411,20 @@ function DeviceDetail({ device, account, member, actions }: {
       : account
         ? t(member ? 'devices.detail.signOutMember' : 'devices.detail.signOutOwn', { account })
         : t('devices.detail.signOutPlain');
+  const functions: DeviceFunction[] = (() => {
+    if (member || device.kind !== 'iphone' || device.group !== 'mine' || device.pushOnly
+        || device.functions.some((each) => each.kind === 'health')) {
+      return device.functions;
+    }
+    const offHealth: DeviceFunction = { kind: 'health', on: false, canChange: false, data: [] };
+    const notificationsIndex = device.functions.findIndex((each) => each.kind === 'notifications');
+    if (notificationsIndex === -1) return [offHealth, ...device.functions];
+    return [
+      ...device.functions.slice(0, notificationsIndex + 1),
+      offHealth,
+      ...device.functions.slice(notificationsIndex + 1),
+    ];
+  })();
   return (
     <Dialog open onOpenChange={(open) => { if (!open) actions.onCloseDevice?.(); }}>
       <DialogContent className="max-w-md gap-0 p-0 max-md:p-0" closeLabel={t('common.close')}>
@@ -432,23 +449,38 @@ function DeviceDetail({ device, account, member, actions }: {
             ))}
           </dl>
         )}
-        {device.functions.length > 0 && (
+        {functions.length > 0 && (
           <div className="border-t border-border">
             <div className="px-6 pb-1 pt-3.5 text-[11px] font-semibold text-muted max-md:px-5">{t('devices.detail.functions')}</div>
-            {device.functions.map((each) => {
+            {functions.map((each) => {
               const FunctionIcon = functionIcon[each.kind];
               const name = t(functionKeys[each.kind]);
+              const showClearHealth = each.kind === 'health' && !member && ((each.on && each.canChange) || healthHistory === true);
               return (
-                <div key={each.kind} className="flex items-center gap-3 px-6 py-2.5 max-md:px-5">
-                  <FunctionIcon className="size-4 shrink-0 text-muted" />
-                  <div className="min-w-0 flex-1">
-                    <div className="text-[13px] font-medium text-foreground">{name}</div>
-                    <div className="text-[11px] leading-relaxed text-muted"><KeptTail text={functionDetail(t, i18n.language, device, each)} /></div>
+                <div key={each.kind} className="px-6 py-2.5 max-md:px-5">
+                  <div className="flex items-center gap-3">
+                    <FunctionIcon className="size-4 shrink-0 text-muted" />
+                    <div className="min-w-0 flex-1">
+                      <div className="text-[13px] font-medium text-foreground">{name}</div>
+                      <div className="text-[11px] leading-relaxed text-muted"><KeptTail text={functionDetail(t, i18n.language, device, each)} /></div>
+                    </div>
+                    {functionControl(each) === 'switch' && each.kind !== 'computerUse' ? (
+                      <ToggleSwitch enabled={each.on} onClick={() => actions.onFunctionChange?.(device.id, each.kind, !each.on)} label={name} />
+                    ) : (
+                      <span className="shrink-0 text-right text-[12px] text-muted">{functionState(t, each)}</span>
+                    )}
                   </div>
-                  {functionControl(each) === 'switch' && each.kind !== 'computerUse' ? (
-                    <ToggleSwitch enabled={each.on} onClick={() => actions.onFunctionChange?.(device.id, each.kind, !each.on)} label={name} />
-                  ) : (
-                    <span className="shrink-0 text-right text-[12px] text-muted">{functionState(t, each)}</span>
+                  {showClearHealth && (
+                    <div className="mt-1 pl-7">
+                      <Button
+                        variant="ghost"
+                        size="compact"
+                        className="-ml-2 text-destructive-ink"
+                        onClick={actions.onClearHealth}
+                      >
+                        {t('devices.health.clearAction')}
+                      </Button>
+                    </div>
                   )}
                 </div>
               );
@@ -559,7 +591,9 @@ function AddDevice({ kind, host, account, inline = false, actions }: {
 }
 
 /** Health connections no listed device can be proven to own: one row each, disconnected on its own. */
-function UnlinkedHealthPanel({ items, onDisconnect }: { items: UnlinkedHealth[]; onDisconnect?: (id: string) => void }) {
+function UnlinkedHealthPanel({ items, onDisconnect, onClearHealth }: {
+  items: UnlinkedHealth[]; onDisconnect?: (id: string) => void; onClearHealth?: () => void;
+}) {
   const { t, i18n } = useTranslation();
   return (
     <SettingsPanel title={t('devices.unlinkedHealth.title')} description={<KeptTail text={t('devices.unlinkedHealth.description')} />}>
@@ -578,13 +612,20 @@ function UnlinkedHealthPanel({ items, onDisconnect }: { items: UnlinkedHealth[];
           <Button variant="destructive-soft" size="sm" className="shrink-0" onClick={() => onDisconnect?.(item.id)}>{t('devices.unlinkedHealth.disconnect')}</Button>
         </div>
       ))}
+      {onClearHealth && (
+        <div className="flex justify-end border-t border-border px-5 py-2.5">
+          <Button variant="ghost" size="compact" className="text-destructive-ink" onClick={onClearHealth}>
+            {t('devices.health.clearAction')}
+          </Button>
+        </div>
+      )}
     </SettingsPanel>
   );
 }
 
 export function DevicesPageView({
   reach, devices, list, activity = [], moreActivity, viewer = 'owner', operate = false, optimize, viewerAccount, bulk = null, unlinkedHealth = [],
-  unrecognizedChange, unbind, rebindOffered = true, problem, proxyAccess, detail, confirm, busy, view = 'page', add, ...actions
+  healthHistory, unrecognizedChange, unbind, rebindOffered = true, problem, proxyAccess, detail, confirm, busy, view = 'page', add, ...actions
 }: DevicesPageViewProps) {
   const { t, i18n } = useTranslation();
   // The notice about an address changed elsewhere sends the owner to binding again (and then
@@ -797,7 +838,35 @@ export function DevicesPageView({
         </SettingsPanel>
       )}
 
-      {unlinkedHealth.length > 0 && <UnlinkedHealthPanel items={unlinkedHealth} onDisconnect={actions.onDisconnectHealth} />}
+      {unlinkedHealth.length > 0 && (
+        <UnlinkedHealthPanel
+          items={unlinkedHealth}
+          onDisconnect={actions.onDisconnectHealth}
+          onClearHealth={owner ? actions.onClearHealth : undefined}
+        />
+      )}
+
+      {owner && healthHistory && unlinkedHealth.length === 0 && !devices.some((each) => each.functions.some((fn) => fn.kind === 'health' && fn.on)) && (
+        <SettingsPanel>
+          <div className="flex flex-col gap-2 px-5 py-3 md:flex-row md:items-center md:gap-3.5">
+            <div className="flex min-w-0 flex-1 items-center gap-3.5">
+              <IconTile><HeartPulse size={18} /></IconTile>
+              <div className="min-w-0 flex-1">
+                <div className="text-[13px] font-medium text-foreground">{t('devices.capability.health')}</div>
+                <div className="text-[11px] leading-relaxed text-muted"><KeptTail text={t('devices.capability.healthOff')} /></div>
+              </div>
+            </div>
+            <Button
+              variant="ghost"
+              size="compact"
+              className="shrink-0 self-start text-destructive-ink max-md:ml-[42px] md:self-auto"
+              onClick={actions.onClearHealth}
+            >
+              {t('devices.health.clearAction')}
+            </Button>
+          </div>
+        </SettingsPanel>
+      )}
 
       {owner && latest.length > 0 && (
         <SettingsPanel
@@ -809,9 +878,12 @@ export function DevicesPageView({
       )}
 
       {add && on && !onlyHost && <AddDevice kind={add} host={reach.host} account={account} actions={actions} />}
-      {opened && !confirm && <DeviceDetail device={opened} account={account} member={!owner} actions={actions} />}
+      {opened && !confirm && <DeviceDetail device={opened} account={account} member={!owner} healthHistory={healthHistory} actions={actions} />}
       {(opened && confirm === 'health-off' || unlinkedOpen) && (
         <Confirm title={t('devices.confirm.healthOffTitle')} body={t('devices.confirm.healthOffBody')} action={t('devices.confirm.healthOffAction')} {...confirmProps} />
+      )}
+      {confirm === 'health-clear' && (
+        <Confirm title={t('devices.confirm.healthClearTitle')} body={t('devices.confirm.healthClearBody')} action={t('devices.confirm.healthClearAction')} {...confirmProps} />
       )}
       {confirm === 'turn-off' && (
         <Confirm title={t('devices.confirm.turnOffTitle')} body={turnOffBody} action={t('devices.confirm.turnOffAction')} {...confirmProps} />

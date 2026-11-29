@@ -1,0 +1,168 @@
+"""Devices page full Health clear route and health_history owner flag."""
+
+from __future__ import annotations
+
+import pytest
+
+from storage import device_health_registry as registry, mobile_store
+from storage.mobile_store import MobileStore, mobile_store_path
+from tests.test_device_health_cleanup import code_for, phone
+from tests.test_instance_device_registry import ORIGIN, client, install, listing, login, sign_out  # noqa: F401
+from tests.test_mobile_health import upload_payload
+from tests.ui_server_test_helpers import csrf_headers
+from vibe import authorization, ui_server
+
+LOCAL_ORIGIN = "http://127.0.0.1:5123"
+
+
+def _seed_linked_health_with_history(install):
+    """Link one owner iPhone with synced history and a second queued request/pairing."""
+    install.remote_access.vibe_cloud.instance_secret = "fixture-runtime-credential"
+    install.save()
+    store = MobileStore()
+    cookie, viewer, target = phone(install, "owner-iphone")
+    identity, payload = code_for(store, viewer)
+    paired = registry.pair(store, payload, identity)
+    mid = paired["device_id"]
+    device = store.authenticate(paired["credential"], identity)
+    store.upload(device, upload_payload(names=("steps",)))
+    # Cancel initial setup request so a second pending request + pairing code can coexist.
+    with store.transaction() as conn:
+        setup_id = conn.execute("SELECT id FROM requests WHERE device_id=?", (mid,)).fetchone()[0]
+    store.cancel_request(setup_id)
+    pending_req, _ = store.create_request("health.refresh", identity, names=["steps"])
+    return store, cookie, target, mid, pending_req["id"]
+
+
+def _store_counts(store: MobileStore) -> dict[str, int]:
+    with store.transaction() as conn:
+        return {
+            "active_devices": conn.execute("SELECT count(*) FROM devices WHERE revoked_at IS NULL").fetchone()[0],
+            "health_days": conn.execute("SELECT count(*) FROM health_days").fetchone()[0],
+            "metric_sync": conn.execute("SELECT count(*) FROM metric_sync").fetchone()[0],
+            "open_requests": conn.execute("SELECT count(*) FROM requests WHERE state IN ('queued','claimed')").fetchone()[0],
+            "pairings": conn.execute("SELECT count(*) FROM pairings").fetchone()[0],
+            "devices_revoke_audits": conn.execute(
+                "SELECT count(*) FROM accesses WHERE operation='health.revoke' AND caller='devices'"
+            ).fetchone()[0],
+        }
+
+
+@pytest.mark.parametrize("via", ["remote", "loopback"])
+def test_owner_can_clear_all_health_history_and_pairings(install, monkeypatch, via):
+    store, cookie, target, _mid, _pending_id = _seed_linked_health_with_history(install)
+    published = []
+    monkeypatch.setattr(mobile_store, "publish_mobile_schedule_changed", lambda: published.append(True))
+
+    browser, origin = (client(cookie), ORIGIN) if via == "remote" else (ui_server.app.test_client(), LOCAL_ORIGIN)
+    before = listing(browser, origin)
+    assert before["health_history"] is True
+    row = next(r for r in before["mine"] if r["id"] == target)
+    assert any(f["kind"] == "health" and f["on"] for f in row["functions"])
+
+    response = browser.post("/api/devices/health/clear", base_url=origin, headers=csrf_headers(browser, origin), json={})
+    assert response.status_code == 200, response.get_json()
+    assert response.get_json() == {"ok": True, "purged": True}
+    assert response.headers.get("Cache-Control") == "no-store"
+    assert published == [True]
+
+    counts = _store_counts(store)
+    assert counts["active_devices"] == 0
+    assert counts["health_days"] == 0
+    assert counts["metric_sync"] == 0
+    assert counts["open_requests"] == 0
+    assert counts["pairings"] == 0
+    assert counts["devices_revoke_audits"] == 1
+
+    after = listing(browser, origin)
+    assert after["health_history"] is False
+    row_after = next(r for r in after["mine"] if r["id"] == target)
+    assert not any(f["kind"] == "health" for f in row_after["functions"])
+
+
+def test_member_guest_and_delegated_callers_are_refused(install, monkeypatch):
+    store, cookie, _target, _mid, _pending_id = _seed_linked_health_with_history(install)
+    before_counts = _store_counts(store)
+
+    # Member is refused and does not receive health_history in GET /api/devices.
+    member = client(login(install, "member", "member"))
+    member_list = listing(member)
+    assert "health_history" not in member_list
+    member_resp = member.post("/api/devices/health/clear", base_url=ORIGIN, headers=csrf_headers(member, ORIGIN), json={})
+    assert member_resp.status_code == 403
+
+    # Unauthenticated remote guest is refused.
+    guest = ui_server.app.test_client()
+    guest_resp = guest.post("/api/devices/health/clear", base_url=ORIGIN, headers={"Origin": ORIGIN}, json={})
+    assert guest_resp.status_code == 401
+
+    # Delegated / agent callers are refused even from loopback or owner session.
+    local = ui_server.app.test_client()
+    local_hdrs = csrf_headers(local, LOCAL_ORIGIN)
+    for extra in ({"X-Avibe-Delegated-Caller": "1"}, {"X-Vibe-Delegated-Change": "1"}):
+        denied = local.post("/api/devices/health/clear", base_url=LOCAL_ORIGIN, headers={**local_hdrs, **extra}, json={})
+        assert denied.status_code == 403
+
+    with monkeypatch.context() as m:
+        m.setattr(authorization, "current_invocation_authority", lambda: object())
+        denied = local.post("/api/devices/health/clear", base_url=LOCAL_ORIGIN, headers=local_hdrs, json={})
+        assert denied.status_code == 403
+
+    # Missing Origin and invalid CSRF are refused.
+    owner = client(cookie)
+    owner_hdrs = csrf_headers(owner, ORIGIN)
+    assert owner.post("/api/devices/health/clear", base_url=ORIGIN, headers={ui_server.CSRF_HEADER_NAME: owner_hdrs[ui_server.CSRF_HEADER_NAME]}, json={}).status_code == 403
+    assert owner.post("/api/devices/health/clear", base_url=ORIGIN, headers={**owner_hdrs, ui_server.CSRF_HEADER_NAME: "wrong"}, json={}).status_code == 403
+
+    # A revoked owner browser session is refused even if its cookie was signed.
+    from sqlalchemy import update
+    from storage.db import get_cached_sqlite_engine
+    from storage.models import remote_device_sessions as sessions
+    from vibe import remote_access
+
+    sid = remote_access.parse_session_identity(install, cookie)["browser_session_id"]
+    with get_cached_sqlite_engine().begin() as conn:
+        conn.execute(update(sessions).where(sessions.c.session_id == sid).values(cookie_exp=0))
+    revoked_resp = owner.post("/api/devices/health/clear", base_url=ORIGIN, headers=owner_hdrs, json={})
+    assert revoked_resp.status_code == 403
+    assert revoked_resp.get_json()["error"] == "session_revoked"
+
+    # Nothing was purged by any refused caller.
+    assert _store_counts(store) == before_counts
+
+
+def test_targeted_health_revoke_keeps_history_until_clear(install):
+    store, cookie, target, _mid, _pending_id = _seed_linked_health_with_history(install)
+    owner = client(cookie)
+
+    # Targeted revoke ends this phone's link but keeps synced history.
+    revoke = sign_out(owner, target + "/health/revoke")
+    assert revoke.status_code == 200, revoke.get_json()
+    counts_after_revoke = _store_counts(store)
+    assert counts_after_revoke["active_devices"] == 0
+    assert counts_after_revoke["health_days"] > 0
+
+    # GET /api/devices still tells the owner that Health history exists with no phone linked.
+    mid_list = listing(owner)
+    assert mid_list["health_history"] is True
+    assert mid_list["unlinked_health"] == []
+    row = next(r for r in mid_list["mine"] if r["id"] == target)
+    assert not any(f["kind"] == "health" for f in row["functions"])
+
+    # Clear removes the kept history and flips health_history to False.
+    clear = owner.post("/api/devices/health/clear", base_url=ORIGIN, headers=csrf_headers(owner, ORIGIN), json={})
+    assert clear.status_code == 200, clear.get_json()
+    assert _store_counts(store)["health_days"] == 0
+    assert listing(owner)["health_history"] is False
+
+
+def test_absent_mobile_store_reports_false_and_clear_does_not_create_store(install):
+    owner = client(login(install, "owner", "owner"))
+    assert not mobile_store_path().exists()
+    assert listing(owner)["health_history"] is False
+    assert not mobile_store_path().exists()
+
+    clear = owner.post("/api/devices/health/clear", base_url=ORIGIN, headers=csrf_headers(owner, ORIGIN), json={})
+    assert clear.status_code == 200
+    assert clear.get_json() == {"ok": True, "purged": True}
+    assert not mobile_store_path().exists()
