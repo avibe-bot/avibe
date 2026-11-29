@@ -168,7 +168,6 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
   const [draftModel, setDraftModel] = useState<string | undefined>(undefined);
   const [draftEffort, setDraftEffort] = useState<string | null | undefined>(undefined);
   const [keyboardNavActive, setKeyboardNavActive] = useState(false);
-  const compactListId = useId();
   const pickerSurfaceRef = useRef<HTMLDivElement | null>(null);
   const modelItemRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
   const returnFocusToComposerRef = useRef(false);
@@ -818,9 +817,9 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
       }
 
       if (event.key === 'Enter' && !event.shiftKey) {
-        // Preserve native Enter activation for any Tab-focused button (model
-        // rows, effort chips, Agent row, Fast toggle, Add model, hint actions).
-        if (isButton) return;
+        // Preserve native Enter activation for any Tab-focused button, and only
+        // commit staged selection when keyboard navigation is visibly active.
+        if (isButton || !keyboardNavActive) return;
         event.preventDefault();
         event.stopPropagation();
         commitKeyboardSelection();
@@ -847,7 +846,7 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
 
   // The model list body — search, loading/empty states, rows — is shared; only
   // how a row presents its name differs.
-  const modelListBody = (renderRow: (model: string, index: number) => React.ReactNode) => (
+  const modelListBody = (renderRow: (model: string) => React.ReactNode) => (
     <>
       {showModelSearch ? (
         <div className="sticky top-0 z-10 -mx-1.5 mb-1 bg-panel px-1.5 pb-1 pt-0.5">
@@ -1150,9 +1149,6 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
       applyPatch(patch);
     };
     const displayedEffort = keyboardNavActive ? previewEffort : (currentEffort ?? null);
-    const modelRowId = (index: number) => `${compactListId}-model-${index}`;
-    const highlightedModelIndex = resolvedHighlightedModel ? filteredModels.indexOf(resolvedHighlightedModel) : -1;
-    const activeDescendantId = keyboardNavActive && highlightedModelIndex >= 0 ? modelRowId(highlightedModelIndex) : undefined;
     const srModelLabel = resolvedHighlightedModel ? modelOptionLabel(resolvedHighlightedModel, modelLabels) : null;
     const srEffortLabel = effortOptions.length > 0
       ? (previewEffort ? effortLabel(previewEffort) : defaultEffortLabel)
@@ -1172,8 +1168,8 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
       <div
         ref={pickerSurfaceRef}
         tabIndex={-1}
+        role="region"
         aria-label={t('chat.picker.model')}
-        aria-activedescendant={activeDescendantId}
         data-model-picker-surface=""
         onKeyDown={handleCompactKeyDown}
         className="flex flex-col outline-none"
@@ -1191,14 +1187,13 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
           </button>
         )}
         <RouteColumn title={t('chat.picker.model')} className={clsx('max-h-[40vh]', !agentLocked && 'border-t border-border')}>
-          {modelListBody((model, index) => {
+          {modelListBody((model) => {
             const label = modelOptionLabel(model, modelLabels);
             const active = model === currentModel;
             const highlighted = keyboardNavActive && model === resolvedHighlightedModel;
             return (
               <RouteItem
                 key={model}
-                id={modelRowId(index)}
                 active={active}
                 highlighted={highlighted}
                 disabled={loadingModels}

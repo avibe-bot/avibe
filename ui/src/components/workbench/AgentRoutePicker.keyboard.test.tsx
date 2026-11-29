@@ -560,6 +560,7 @@ describe('AgentRoutePicker keyboard model switching', () => {
     catalogReasoning = Object.fromEntries(
       catalogModels.map((id) => [id, [{ value: 'low', label: 'Low' }, { value: 'high', label: 'High' }]]),
     );
+    const onPatch = vi.fn();
     render(
       <ConversationHarness
         initialRoute={{
@@ -570,32 +571,38 @@ describe('AgentRoutePicker keyboard model switching', () => {
           model: 'model-0',
           reasoning_effort: 'low',
         }}
+        onPatch={onPatch}
       />,
     );
 
     fireEvent.click(pickerTrigger());
     await waitFor(() => expect(pickerSurface()).not.toBeNull());
     const searchInput = screen.getByRole('textbox', { name: 'Search models' }) as HTMLInputElement;
+    searchInput.focus();
     fireEvent.change(searchInput, { target: { value: 'model-7' } });
 
     expect(highlightedModel()).toBeNull();
     expect(screen.queryByText(en.chat.picker.keyboardHintWithEffort)).toBeNull();
+
+    // Pressing Enter in the search field without keyboard highlight does not silently commit an unhighlighted model.
+    fireEvent.keyDown(searchInput, { key: 'Enter' });
+    expect(onPatch).not.toHaveBeenCalled();
+    expect(pickerSurface()).not.toBeNull();
   });
 
-  it('updates aria-activedescendant and polite status announcements for assistive technology', async () => {
+  it('updates polite status announcements and aria-current for assistive technology', async () => {
     render(<ConversationHarness />);
     fireEvent.keyDown(window, { code: 'Slash', key: '/', metaKey: true });
     await waitFor(() => expect(pickerSurface()).not.toBeNull());
     const surface = pickerSurface()!;
 
     const status = within(surface).getByRole('status');
-    expect(surface.getAttribute('aria-activedescendant')).toBeTruthy();
     expect(status.textContent).toContain('Claude Sonnet 4');
     expect(status.textContent).toContain('Low');
 
     fireEvent.keyDown(surface, { key: 'ArrowDown' });
     const opusRow = document.querySelector<HTMLElement>('[data-model="claude-opus-4"]');
-    expect(surface.getAttribute('aria-activedescendant')).toBe(opusRow?.id);
+    expect(opusRow?.getAttribute('aria-current')).toBe('true');
     expect(status.textContent).toContain('Claude Opus 4');
 
     fireEvent.keyDown(surface, { key: 'ArrowRight' });
