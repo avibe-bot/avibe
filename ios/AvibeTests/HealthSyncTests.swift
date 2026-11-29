@@ -814,6 +814,32 @@ final class HealthSyncTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.directory.path))
     }
 
+    // Observable contract: observer wakes that arrive while a query runs are
+    // all answered by one fresh query that starts after them, not one each in
+    // a row. HealthKit fires every observer once at registration (nine types),
+    // and each serial full query delayed the connect's own sync behind them.
+    // Credible regression: every waiting plain sync runs its own query again.
+    @MainActor
+    func testObserverWakesDuringAQueryShareOneFollowUpQuery() async throws {
+        let fixture = try coordinatorFixture(savedIdentity: true)
+        await fixture.coordinator.resume(foreground: false)
+        let observer = try XCTUnwrap(fixture.reader.observer)
+        let before = fixture.reader.days.count
+        fixture.reader.holdQueries = true
+        let first = Task { @MainActor in await observer() }
+        try await eventually { fixture.reader.days.count == before + 1 }
+        let later = (0..<5).map { _ in Task { @MainActor in await observer() } }
+        for _ in 0..<20 { await Task.yield() }
+        fixture.reader.releaseQuery()
+        try await eventually { fixture.reader.days.count == before + 2 }
+        for _ in 0..<20 { await Task.yield() }
+        fixture.reader.holdQueries = false
+        fixture.reader.releaseQuery()
+        await first.value
+        for task in later { await task.value }
+        XCTAssertEqual(fixture.reader.days.count, before + 2, "five waiting wakes need one fresh query")
+    }
+
     @MainActor
     func testFailedLogoutCleanupCannotRestoreEvenForTheSameAccountAfterRelaunch() async throws {
         let fixture = try coordinatorFixture(savedIdentity: true)

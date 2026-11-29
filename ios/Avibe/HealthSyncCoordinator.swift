@@ -96,6 +96,12 @@ final class HealthSyncCoordinator: ObservableObject {
     private var pollID: UUID?
     private var syncTask: Task<[String: String], Error>?
     private var syncID: UUID?
+    /// Syncs started so far, the running one's number, and whether it is a
+    /// plain enqueue-only sync (observer and background wakes) that a later
+    /// plain call can share.
+    private var syncStarts = 0
+    private var syncStart = 0
+    private var syncShared = false
     private var retryTask: Task<Void, Never>?
     // One convergence pass at a time per epoch; requests during a pass coalesce.
     private var convergeTask: Task<Void, Never>?
@@ -909,8 +915,18 @@ final class HealthSyncCoordinator: ObservableObject {
         let token = epoch
         // Every invocation represents work requested after the active query began.
         // Keep it waiting, then query again; an older snapshot cannot satisfy it.
+        // A plain call shares a plain sync that started after it was requested:
+        // that snapshot is newer than the request, so nine observer wakes at
+        // registration cost one follow-up query, not nine in a row.
+        let shares = requestID == nil && !waitForUpload && !backfillOnly
+        let requestedAt = syncStarts
         while let active = syncTask {
             let activeID = syncID
+            if shares, syncShared, syncStart > requestedAt {
+                let states = try await active.value
+                try requireCurrent(token)
+                return states
+            }
             _ = try? await active.value
             try requireCurrent(token)
             if syncID == activeID { syncTask = nil; syncID = nil }
@@ -964,6 +980,9 @@ final class HealthSyncCoordinator: ObservableObject {
             try self.requireCurrent(token)
             return window.metricStates
         }
+        syncStarts += 1
+        syncStart = syncStarts
+        syncShared = shares
         syncID = taskID
         syncTask = task
         defer {

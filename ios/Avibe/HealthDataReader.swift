@@ -558,7 +558,6 @@ final class HealthDataReader: HealthDataReading {
         _ identifier: HKQuantityTypeIdentifier, metric: String, unit: HKUnit, aggregation: HealthDayAggregation
     ) async throws -> [[String: Any]] {
         let type = HKQuantityType(identifier)
-        let start = aggregation.days.first!.start
         let collection: HKStatisticsCollection = try await withCheckedThrowingContinuation { continuation in
             let query = Self.heartStatisticsQuery(identifier, aggregation: aggregation)
             query.initialResultsHandler = { [store] query, collection, error in
@@ -569,16 +568,12 @@ final class HealthDataReader: HealthDataReading {
             }
             store.execute(query)
         }
-        let raw = try await samples(type: type, start: start, end: aggregation.now)
         let queriedAt = Date()
         var statistics: [Date: HealthDayAggregation.HeartStatistics] = [:]
         for day in aggregation.days {
             guard let bucket = collection.statistics(for: day.start),
                   let average = bucket.averageQuantity()?.doubleValue(for: unit) else { continue }
-            let latest = raw.filter {
-                $0.startDate < min(day.end, aggregation.now) && $0.endDate >= day.start
-                    && ($0.endDate > day.start || $0.startDate == day.start)
-            }.map(\.endDate).max()
+            let latest = try await latestSampleEnd(type: type, from: day.start, before: min(day.end, aggregation.now))
             statistics[day.start] = .init(minimum: bucket.minimumQuantity()?.doubleValue(for: unit),
                 average: average, maximum: bucket.maximumQuantity()?.doubleValue(for: unit), latest: latest)
         }
@@ -610,18 +605,42 @@ final class HealthDataReader: HealthDataReading {
             store.execute(query)
         }
         // Statistics.endDate is the bucket boundary, never a sample freshness timestamp.
-        let raw = try await samples(type: type, start: start, end: aggregation.now)
         var result: [Date: HealthDayAggregation.Quantity] = [:]
         for day in aggregation.days {
             guard let sum = collection.statistics(for: day.start)?.sumQuantity() else { continue }
-            let end = min(day.end, aggregation.now)
-            let latest = raw.filter {
-                $0.startDate < end && $0.endDate >= day.start
-                    && ($0.endDate > day.start || $0.startDate == day.start)
-            }.map(\.endDate).max()
+            let latest = try await latestSampleEnd(type: type, from: day.start, before: min(day.end, aggregation.now))
             result[day.start] = .init(value: sum.doubleValue(for: unit), latestSampleEnd: latest)
         }
         return result
+    }
+
+    /// Samples that count toward a day for freshness: they start before its
+    /// end and end after its start, or are an instant exactly at its start.
+    /// A sample ending exactly at midnight belongs to the day before.
+    static func latestSamplePredicate(from start: Date, before end: Date) -> NSPredicate {
+        NSPredicate(
+            format: "%K < %@ AND (%K > %@ OR (%K == %@ AND %K == %@))",
+            HKPredicateKeyPathStartDate, end as NSDate,
+            HKPredicateKeyPathEndDate, start as NSDate,
+            HKPredicateKeyPathEndDate, start as NSDate,
+            HKPredicateKeyPathStartDate, start as NSDate
+        )
+    }
+
+    /// One indexed, limit-1 read per day with data, instead of fetching every
+    /// raw sample in the window (tens of thousands for a Watch wearer) and
+    /// filtering them on the main actor.
+    private func latestSampleEnd(type: HKSampleType, from start: Date, before end: Date) async throws -> Date? {
+        try await withCheckedThrowingContinuation { continuation in
+            let query = HKSampleQuery(
+                sampleType: type, predicate: Self.latestSamplePredicate(from: start, before: end), limit: 1,
+                sortDescriptors: [NSSortDescriptor(key: HKSampleSortIdentifierEndDate, ascending: false)]
+            ) { _, samples, error in
+                if let error { continuation.resume(throwing: error) }
+                else { continuation.resume(returning: samples?.first?.endDate) }
+            }
+            store.execute(query)
+        }
     }
 
     func startObserving(onChange: @escaping () async -> Void) async -> Bool {
