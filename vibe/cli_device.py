@@ -148,9 +148,9 @@ _TIMED_REQUEST_NEXT = {
 
 def _untracked(noun: str, app: str) -> str:
     return (
-        f"Avibe has no {noun} {{request_id}}; check `vibe device {noun} list`. If the one the user means is "
-        f"not there, say plainly that it was set before Avibe could track it, and that they delete it in "
-        f"{app} on their phone."
+        f"Avibe cannot find that {noun}; check `vibe device {noun} list`. If the one the user means is not "
+        f"there, it was most likely set before Avibe could track it: say so plainly, and that they delete it "
+        f"in {app} on their phone."
     )
 
 
@@ -178,7 +178,7 @@ ALARM = Capability(
         title_help="Label shown when it rings",
     ),
     request_next=_TIMED_REQUEST_NEXT,
-    error_next={"request_not_found": _untracked("alarm", "Clock")},
+    error_next={"item_not_found": _untracked("alarm", "Clock")},
 )
 
 REMINDER = Capability(
@@ -207,7 +207,7 @@ REMINDER = Capability(
         title_help="What to do, as the user will read it",
     ),
     request_next=_TIMED_REQUEST_NEXT,
-    error_next={"request_not_found": _untracked("reminder", "Reminders")},
+    error_next={"item_not_found": _untracked("reminder", "Reminders")},
 )
 
 
@@ -375,10 +375,10 @@ REQUEST_NEXT = {
     "expired": "Nobody answered in time. Tell the user; ask again only if they want.",
 }
 
-#: Why a signed-in iPhone is not linked to this instance. Reason names are provisional
-#: until the contract's final head; ``vibe device list`` and errors share these texts.
+#: Why a signed-in iPhone cannot take requests yet (docs/plans/device-channel.md,
+#: "Unlinked instance"): a device ``reason`` in ``vibe device list`` or an error code.
 LINK_NEXT = {
-    "not_linked": (
+    "device_not_linked": (
         "Ask the user to open this instance once in Avibe on {device} (and to update the App if it asks)."
     ),
     "link_exists": (
@@ -391,12 +391,17 @@ LINK_NEXT = {
 REASON_NEXT = {
     **LINK_NEXT,
     "app_update_required": "Tell the user to update the Avibe App on {device}, then ask again.",
+    "update_required": "Tell the user to update the Avibe App on {device}.",
     "permission_denied": "iOS does not allow Avibe this on {device}. The user can allow it in iOS Settings > Avibe.",
 }
 
 ERROR_NEXT = {
     **LINK_NEXT,
     "device_required": "Several devices can do this: {candidates}. Ask the user which one, then add --device ID.",
+    "device_unavailable": (
+        "That device cannot do this. Run `vibe device list` and tell the user what it shows; do not pick "
+        "another device yourself."
+    ),
     "no_device": (
         "No device of the user can do this. To add an iPhone, the user installs the Avibe App and signs in "
         "to this instance."
