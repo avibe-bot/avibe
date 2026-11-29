@@ -713,7 +713,7 @@ type Disclosed = {
   /** The tapped item's top, and the top of the first item below what it opened. */
   tapped: number;
   next: number | null;
-  /** Where what it opened stops showing: its bottom, or the curtain's top above that. */
+  /** Where what it opened stops showing: the furthest visible bottom of its opened nodes, clipped by `clip-path`. */
   shown: number | null;
   /** How opaque what it opened shows (null once it is gone), and what stands for it closed (its copy while
    *  it is open, then itself). */
@@ -735,15 +735,12 @@ type Disclosed = {
   busy: boolean;
   /** How much of a panel's body is drawn: its skeleton and its rows together (null where it has no body). */
   body: number | null;
-  /** What the tapped item draws after what it opened (a Harness row's time): its top, and whether it is drawn
-   *  over the curtain while one is down. */
+  /** What the tapped item draws after what it opened (a Harness row's time): its top. */
   trail: number | null;
-  trailOver: boolean | null;
-  /** While a curtain is down: how far from the top of what it covers the box it slides in lies. It belongs on
-   *  that top, whatever else moves. */
-  curtainAt: number | null;
-  /** How opaque the curtain is drawn while it is down: it hides what is not revealed only if fully. */
-  curtainOpacity: number | null;
+  /** Whether any node this disclosure opened is actively clipped by a `clip-path` animation. */
+  clipping: boolean;
+  /** Count of any legacy opaque curtain elements in the transcript (must always be 0). */
+  curtainCount: number;
   /** How far the conversation is still drawn from where the layout puts it by a glide (px). */
   glide: number;
 };
@@ -834,27 +831,37 @@ async function discloseAndWatch(page: Page, control: string, { summary = null, t
         if (el.hasAttribute('data-transcript-reveal')) opened.push(el as HTMLElement);
         else { next = el; break; }
       }
-      // Its own curtain, laid in the item that holds the last of what it opened (not one a disclosure inside that
-      // laid): the last item it laid out (a group's collapse bar), else the tapped item.
-      const host = opened.length > 0 && opened.at(-1)!.parentElement === column ? opened.at(-1)! : item;
-      const curtain = host.querySelector(':scope > [data-transcript-curtain-clip] > [data-transcript-curtain]');
-      const curtainTop = curtain ? curtain.getBoundingClientRect().top : Infinity;
-      const contentTop = opened.length > 0 ? Math.min(...opened.map((node) => node.getBoundingClientRect().top)) : null;
-      // What it opened that shows, as one span from its top to its bottom (a group's items, with the gaps between
-      // them), cut where the curtain lies over it.
-      const showing = opened.filter((node) => shownOpacity(node) > 0.02).map((node) => node.getBoundingClientRect());
-      const spanTop = showing.length > 0 ? Math.min(...showing.map((box) => box.top)) : null;
-      const spanBottom = showing.length > 0 ? Math.max(...showing.map((box) => box.bottom)) : null;
-      const visible = spanTop === null || curtainTop <= spanTop ? [] : [{ bottom: Math.min(spanBottom!, curtainTop) }];
+      const parseClipInset = (clip: string): { top: number; bottom: number } | null => {
+        const match = /^inset\(([^)]+)\)/.exec(clip);
+        if (!match) return null;
+        const parts = match[1].split(/\s+round\s+/)[0].trim().split(/\s+/).map(parseFloat);
+        if (parts.length === 0 || parts.some((n) => !Number.isFinite(n))) return null;
+        return { top: parts[0], bottom: parts.length >= 3 ? parts[2] : parts[0] };
+      };
+      // What it opened that shows, clipped by each node's own `clip-path: inset(...)` when active.
+      const visible: { bottom: number }[] = [];
+      let clipping = false;
+      for (const node of opened) {
+        const clip = getComputedStyle(node).clipPath;
+        const inset = parseClipInset(clip);
+        if (inset !== null) clipping = true;
+        if (shownOpacity(node) <= 0.02) continue;
+        const box = node.getBoundingClientRect();
+        if (!inset) {
+          visible.push({ bottom: box.bottom });
+          continue;
+        }
+        const clipTop = box.top + inset.top;
+        const bottom = Math.min(box.bottom, box.bottom - inset.bottom);
+        if (bottom > clipTop + 0.01) visible.push({ bottom });
+      }
       const copy = item.querySelector('[data-transcript-summary]');
       const real = summarySelector ? item.querySelector(summarySelector) : null;
       // A summary copy with a frame shows as much as its frame does (what it shares with the content hands over).
       const copyShown = copy ? (copy.querySelector('[data-transcript-summary-frame]') ?? copy) : null;
       const summaryOpacity = copyShown ? shownOpacity(copyShown) : real ? shownOpacity(real) : null;
       const late = copy?.querySelector('[data-transcript-summary-late]');
-      // How opaque what it opened shows, but for what its curtain lies in and covers (a group's collapse bar).
-      const uncovered = opened.filter((node) => !(curtain && node.contains(curtain)));
-      const contentOpacity = opened.length > 0 ? Math.max(0, ...uncovered.map(shownOpacity)) : null;
+      const contentOpacity = opened.length > 0 ? Math.max(0, ...opened.map(shownOpacity)) : null;
       const animated = document.getAnimations().filter((animation) => {
         const target = (animation.effect as KeyframeEffect | null)?.target;
         return animation.playState === 'running' && !!target && transcript.contains(target);
@@ -889,9 +896,8 @@ async function discloseAndWatch(page: Page, control: string, { summary = null, t
           trailEl ??= findTrail();
           return trailEl?.isConnected ? trailEl.getBoundingClientRect().top : null;
         })(),
-        trailOver: trailEl?.isConnected && curtain ? getComputedStyle(trailEl).zIndex === '1' : null,
-        curtainAt: curtain?.parentElement && contentTop !== null ? curtain.parentElement.getBoundingClientRect().top - contentTop : null,
-        curtainOpacity: curtain ? shownOpacity(curtain) : null,
+        clipping,
+        curtainCount: transcript.querySelectorAll('[data-transcript-curtain], [data-transcript-curtain-clip]').length,
         glide: ownOffset(column),
         body: (() => {
           const box = opened[0]?.lastElementChild;
@@ -936,17 +942,14 @@ function expectInPlace(frames: Disclosed[]) {
 }
 /** The rows below go with the edge, whatever else moves: never drawn over what it shows, and never left
  *  further behind it than the layout leaves them when it is open (a few px of play where the edge crosses the
- *  gap between two items it opened); its curtain rests on what it covers; nothing animates layout. */
+ *  gap between two items it opened); no opaque curtain is injected; nothing animates layout. */
 function expectRowsWithEdge(all: Disclosed[]) {
   const frames = drawn(all);
   const gaps = frames.filter(({ next, shown }) => next !== null && shown !== null).map(({ next, shown }) => next! - shown!);
   expect(Math.min(Infinity, ...gaps)).toBeGreaterThanOrEqual(-0.5);
-  const resting = frames.filter(({ next, shown, curtainAt }) => next !== null && shown !== null && curtainAt === null).map(({ next, shown }) => next! - shown!);
+  const resting = frames.filter(({ next, shown, clipping }) => next !== null && shown !== null && !clipping).map(({ next, shown }) => next! - shown!);
   if (resting.length > 0) expect(Math.max(...gaps)).toBeLessThanOrEqual(Math.max(...resting) + 8);
-  // The curtain of the disclosure tapped (from the tap on; one still down before it belongs to what moved before).
-  const off = frames.filter(({ frame, curtainAt }) => frame !== null && curtainAt !== null).map(({ curtainAt }) => Math.abs(curtainAt!));
-  expect(Math.max(0, ...off)).toBeLessThanOrEqual(1);
-  expect(Math.min(1, ...all.filter(({ curtainOpacity }) => curtainOpacity !== null).map(({ curtainOpacity }) => curtainOpacity!))).toBeGreaterThanOrEqual(0.99);
+  expect(Math.max(0, ...all.map(({ curtainCount }) => curtainCount))).toBe(0);
   expect(all.some(({ layout }) => layout)).toBe(false);
 }
 /** No frame is empty or dim where the summary and what it stands for meet: at least 95% is drawn there. */
@@ -1174,7 +1177,7 @@ test('a Harness group closed while it still opens, after a member opened in it, 
     summary: GROUP_CARD,
     before: { control: '[data-transcript-key^="harness-member:"] button[aria-expanded="false"]', index: 0, frames: 2 },
   });
-  expect(closing[0].curtainAt).not.toBeNull();
+  expect(closing[0].clipping).toBe(true);
   // It folds what it holds now, the body that opened in it too: the rows below rise once, and land where the
   // layout puts them, with nothing left to glide after.
   expectInPlace(closing);
@@ -1183,7 +1186,7 @@ test('a Harness group closed while it still opens, after a member opened in it, 
   expectLandsAsItGoes(closing);
 });
 
-test('a second member opened as its group stops opening, while the first one still grows, leaves no curtain once all of it has come to rest', async ({ page }) => {
+test('a second member opened as its group stops opening, while the first one still grows, leaves no clip once all of it has come to rest', async ({ page }) => {
   await open(page, 'delay=0&count=392');
   await transcript(page).evaluate((scroller) => [...scroller.querySelectorAll('[data-harness-group]')].at(-1)!.scrollIntoView({ block: 'start' }));
   await page.waitForTimeout(400);
@@ -1196,16 +1199,14 @@ test('a second member opened as its group stops opening, while the first one sti
     const group = [...column.children].filter((el) => /^harness-(member|collapse):/.test((el as HTMLElement).dataset.transcriptKey ?? '')) as HTMLElement[];
     const [first, second] = group;
     first.querySelector<HTMLElement>('button[aria-expanded="false"]')!.click();
-    // The group's own slide has ended, and what the first body grew under its curtain still moves it: the second
-    // body opens then.
+    // The group's own open fade has ended, and what the first body grew still keeps its collapse bar's
+    // clip running: the second body opens then.
     for (let count = 0; count < 120; count += 1) {
       await frame();
-      // The group's own curtain, in its collapse bar (the bodies have theirs in their own rows).
-      const curtain = group.at(-1)!.querySelector(':scope > [data-transcript-curtain-clip] > [data-transcript-curtain]');
-      if (!curtain) return false;
-      const animations = curtain.getAnimations();
-      const slide = animations.find((animation) => 'transform' in ((animation.effect as KeyframeEffect).getKeyframes()[0] ?? {}));
-      if (slide?.playState === 'finished' && animations.some((animation) => animation.playState === 'running')) {
+      const collapse = group.at(-1)!;
+      const hasClip = collapse.getAnimations().some((animation) => animation.playState === 'running' && 'clipPath' in ((animation.effect as KeyframeEffect).getKeyframes()[0] ?? {}));
+      const ownFadeRunning = group[0].getAnimations().some((animation) => animation.playState === 'running' && 'opacity' in ((animation.effect as KeyframeEffect).getKeyframes()[0] ?? {}));
+      if (!ownFadeRunning && hasClip) {
         second.querySelector<HTMLElement>('button[aria-expanded="false"]')!.click();
         return true;
       }
@@ -1213,9 +1214,11 @@ test('a second member opened as its group stops opening, while the first one sti
     return false;
   });
   expect(replaced).toBe(true);
-  // Once all of it has come to rest, no curtain is left over what it revealed.
+  // Once all of it has come to rest, no clip-path is left on what it revealed.
   await page.waitForTimeout(1500);
-  await expect(transcript(page).locator('[data-transcript-curtain-clip]')).toHaveCount(0);
+  await expect.poll(() => transcript(page).evaluate((scroller) =>
+    [...scroller.querySelectorAll<HTMLElement>('[data-transcript-reveal]')].filter((el) => getComputedStyle(el).clipPath !== 'none').length,
+  )).toBe(0);
 });
 
 test('a body closed while it still opens in a group that still opens turns back from where its collapse bar is drawn', async ({ page }) => {
@@ -1230,8 +1233,7 @@ test('a body closed while it still opens in a group that still opens turns back 
     for (let count = 0; count < 2; count += 1) await frame();
     const group = [...column.children].filter((el) => /^harness-(member|collapse):/.test((el as HTMLElement).dataset.transcriptKey ?? '')) as HTMLElement[];
     const [member] = group;
-    // What the collapse bar shows (not the curtain it holds).
-    const bar = [...group.at(-1)!.children].find((part) => !part.hasAttribute('data-transcript-curtain-clip'))!;
+    const bar = group.at(-1)!.firstElementChild!;
     const onScreen = group.at(-1)!.getBoundingClientRect().bottom < scroller.getBoundingClientRect().bottom;
     const out = [bar.getBoundingClientRect().top];
     member.querySelector<HTMLElement>('button[aria-expanded="false"]')!.click();
@@ -1310,14 +1312,13 @@ test('a Harness row opened while reading up the conversation unfolds its body in
   expectInPlace(closing);
   expect(rowPath(closing).turns).toBe(0);
   expectLandsAsItGoes(closing);
-  // Its time, under the body, moves with the edge both ways, drawn over the curtain: it never hides and then
-  // appears whole, and never jumps when the body goes.
+  // Its time, under the body, moves with the edge both ways, unobstructed by any curtain: it never hides
+  // and then appears whole, and never jumps when the body goes.
   for (const frames of [opening, closing]) {
     const tops = frames.map(({ trail }) => trail).filter((top): top is number => top !== null);
     const steps = tops.slice(1).map((top, index) => Math.abs(top - tops[index]));
     expect(Math.abs(tops.at(-1)! - tops[0])).toBeGreaterThan(20);
     expect(Math.max(...steps)).toBeLessThanOrEqual(Math.max(...frames.map(({ next }, index) => (index > 0 && next !== null && frames[index - 1].next !== null ? Math.abs(next - frames[index - 1].next!) : 0))) + 2);
-    expect(frames.filter(({ trailOver }) => trailOver !== null).every(({ trailOver }) => trailOver)).toBe(true);
   }
   const { writes } = await stop(page);
   expect(writes.filter((write) => write.site?.includes('transcriptMotion'))).toEqual([]);
@@ -1359,7 +1360,7 @@ test('a chip opened while the conversation still glides up reveals from its own 
     for (let frame = 0; frame < 2; frame += 1) await new Promise((resolve) => requestAnimationFrame(resolve));
   });
   const frames = await discloseAndWatch(page, `${CHIP} button[aria-expanded="false"]`);
-  expect(Math.max(...frames.filter(({ curtainAt }) => curtainAt !== null).map(({ glide }) => Math.abs(glide)))).toBeGreaterThan(4);
+  expect(Math.max(...frames.filter(({ clipping }) => clipping).map(({ glide }) => Math.abs(glide)))).toBeGreaterThan(4);
   expectRowsWithEdge(frames);
   // In the conversation (less the glide, which moves everything together), the row under it only goes down.
   expect(rowPath(frames.map((frame) => ({ ...frame, next: frame.next === null ? null : frame.next - frame.glide }))).turns).toBe(0);
@@ -1394,7 +1395,7 @@ test('two disclosures opened a moment apart move the rows they share by both, an
     before: { control: `[data-transcript-key="${pair!.chip}"] button[aria-expanded="false"]`, index: 0, frames: 2 },
     frames: 70,
   });
-  expect(frames.some(({ curtainAt }) => curtainAt !== null)).toBe(true);
+  expect(frames.some(({ clipping }) => clipping)).toBe(true);
   // The row goes down with the chip's edge, and its own body unfolds from its own top while it does; the rows
   // under it go with its edge, down only, and come to rest.
   expect(frames[0].moving).toBe(true);
