@@ -7,6 +7,7 @@ import { Composer } from '../../src/components/workbench/Composer';
 import { HARNESS_GROUP_RAIL, HarnessGroup } from '../../src/components/workbench/HarnessGroup';
 import { SelectionQuoteToolbar } from '../../src/components/workbench/SelectionQuoteToolbar';
 import type { WorkbenchMessage, WorkbenchSession } from '../../src/context/ApiContext';
+import { BotsContext, type BotsState } from '../../src/context/BotsContext';
 import { InstanceAuthorizationContext } from '../../src/context/InstanceAuthorizationContext';
 import { ToastContext } from '../../src/context/ToastContext';
 import { DENIED_INSTANCE_CAPABILITIES } from '../../src/lib/sessionInfo';
@@ -34,6 +35,71 @@ const callbacks = [
   harness('callback-2', 'Progress: both source boundaries implemented; 27 focused tests pass and the browser suite is next.'),
 ];
 const noop = () => {};
+
+const mentionBot = {
+  handle: 'product',
+  display_name: '产品伙伴',
+  avatar: { kind: 'emoji' as const, emoji: '🧭', hue: 165 },
+  role: 'Product partner',
+  agent_name: 'product',
+  session_id: 'ses_product',
+  builtin: false,
+  hide_details: true,
+};
+
+const mentionBotsState: BotsState = {
+  enabled: true,
+  bots: [mentionBot],
+  loaded: true,
+  listed: true,
+  mainBot: null,
+  limit: null,
+  atLimit: false,
+  statusBySession: {},
+  botForSession: (sessionId) => (sessionId === 'ses_product' ? mentionBot : undefined),
+  botForAgent: () => undefined,
+  botForHandle: (handle) => (handle === 'product' ? mentionBot : undefined),
+  displayName: (bot) => bot.display_name || bot.handle,
+  afterWrite: async () => undefined,
+  holdOrder: () => () => undefined,
+  setHideDetails: async () => false,
+  openProfile: () => undefined,
+  profileRequest: null,
+  closeProfile: () => undefined,
+};
+
+const mentionMessage = {
+  ...message,
+  id: 'mentions',
+  text: [
+    '### 本轮进度 #<sesw34zgzgcvp>',
+    '',
+    '纯文字对照行，用来精确比较嵌入芯片前后段落行高是否完全一致。',
+    '',
+    'ACP 的设计图已经派给 Gemini（#<sesacpdesign1>），由 @<bot:product> 与 @<agent:vibey> 联合复核。',
+    '',
+    '- 会话链接：#<seslongtitle1>',
+    '- **重点跟进 #<sesw34zgzgcvp> 与 @<bot:product>（@<agent:vibey>）的回归结果**',
+  ].join('\n'),
+  content: {
+    references: [
+      { kind: 'session', session_id: 'sesw34zgzgcvp', title: '登录跳转修复', openable: true },
+      { kind: 'session', session_id: 'sesacpdesign1', title: 'Any ACP Agent design frames', openable: true },
+      { kind: 'session', session_id: 'seslongtitle1', title: 'Fix Chat disclosure flash and ActivityGroup collapse', openable: true },
+      { kind: 'bot', handle: 'product', display_name: '产品伙伴' },
+      { kind: 'agent', name: 'vibey' },
+    ],
+  },
+} as WorkbenchMessage;
+
+function MentionRows() {
+  const fontSize = Number(new URLSearchParams(location.search).get('fontSize')) || 14;
+  return (
+    <BotsContext.Provider value={mentionBotsState}>
+      <MessageRow message={mentionMessage} session={session} messageFontSize={fontSize} />
+    </BotsContext.Provider>
+  );
+}
 
 // A lone Harness row, then a group both collapsed and expanded, its members on
 // the rail exactly as the Transcript draws them.
@@ -82,6 +148,8 @@ export function Fixture() {
     <div ref={containerRef} className="h-dvh overflow-y-auto bg-background px-4 py-32 text-foreground">
       {params.has('harness') ? (
         <HarnessRows />
+      ) : params.has('mentions') ? (
+        <MentionRows />
       ) : (
         <MessageRow message={failure ? notice : message} session={session} messageFontSize={14} />
       )}

@@ -60,6 +60,97 @@ for (const lang of ['en', 'zh'] as const) {
       }
     });
 
+    test('inline Session, Bot, and Agent chips stay vertically centred without changing paragraph line height', async ({ page }) => {
+      for (const { width, fontSize } of [
+        { width: 768, fontSize: 12 },
+        { width: 768, fontSize: 14 },
+        { width: 768, fontSize: 20 },
+        { width: 390, fontSize: 14 },
+      ]) {
+        await page.setViewportSize({ width, height: 844 });
+        await page.goto(`/e2e/chat-interactions/fixture.html?mentions&fontSize=${fontSize}`);
+        const md = page.locator('[data-message-id="mentions"] .vr-markdown');
+        await expect(md.locator('.vr-mention-chip')).toHaveCount(8);
+
+        const metrics = await md.evaluate((root) => {
+          const paragraphs = [...root.querySelectorAll('p')];
+          const plainHeight = paragraphs[0].getBoundingClientRect().height;
+          const chippedParagraph = paragraphs[1];
+          const computedLineHeight = parseFloat(getComputedStyle(chippedParagraph).lineHeight);
+          const chipRows = [...root.querySelectorAll('.vr-mention-chip')].map((chip) => {
+            const r = chip.getBoundingClientRect();
+            const midY = (r.top + r.bottom) / 2;
+            const block = chip.closest('p, li, h1, h2, h3, h4, h5, h6')!;
+            // Find a non-chip text character sitting on the same visual line as this chip.
+            let lineTextMidY: number | null = null;
+            const walker = document.createTreeWalker(block, NodeFilter.SHOW_TEXT);
+            let node: Text | null;
+            while ((node = walker.nextNode() as Text | null)) {
+              if (!node.textContent?.trim() || node.parentElement?.closest('.vr-mention-chip')) continue;
+              const range = document.createRange();
+              range.selectNodeContents(node);
+              for (const tr of range.getClientRects()) {
+                if (tr.width < 1 || tr.height < 1) continue;
+                const tMid = (tr.top + tr.bottom) / 2;
+                if (Math.abs(tMid - midY) < 12) {
+                  lineTextMidY = tMid;
+                  break;
+                }
+              }
+              if (lineTextMidY !== null) break;
+            }
+            return {
+              text: chip.textContent,
+              height: r.height,
+              deltaMidY: lineTextMidY === null ? null : midY - lineTextMidY,
+            };
+          });
+          // Measure rendered line heights in the chipped paragraph.
+          const lineTops: number[] = [];
+          const walker = document.createTreeWalker(chippedParagraph, NodeFilter.SHOW_TEXT);
+          let node: Text | null;
+          while ((node = walker.nextNode() as Text | null)) {
+            if (!node.textContent?.trim() || node.parentElement?.closest('.vr-mention-chip')) continue;
+            const range = document.createRange();
+            range.selectNodeContents(node);
+            for (const tr of range.getClientRects()) {
+              if (tr.width < 1) continue;
+              if (!lineTops.some((y) => Math.abs(y - tr.top) < 4)) lineTops.push(tr.top);
+            }
+          }
+          lineTops.sort((a, b) => a - b);
+          const lineSteps = lineTops.slice(1).map((y, idx) => y - lineTops[idx]);
+          return {
+            plainHeight,
+            chippedHeight: chippedParagraph.getBoundingClientRect().height,
+            computedLineHeight,
+            lineSteps,
+            chipRows,
+          };
+        });
+
+        // Paragraph height must stay an exact multiple of computed line-height (no line-height jump
+        // from any chip), matching the plain comparison paragraph whenever both span one line.
+        const plainLines = Math.max(1, Math.round(metrics.plainHeight / metrics.computedLineHeight));
+        const expectedLines = Math.max(1, Math.round(metrics.chippedHeight / metrics.computedLineHeight));
+        expect(Math.abs(metrics.chippedHeight - expectedLines * metrics.computedLineHeight)).toBeLessThanOrEqual(1.0);
+        if (expectedLines === plainLines) {
+          expect(Math.abs(metrics.chippedHeight - metrics.plainHeight)).toBeLessThanOrEqual(0.75);
+        }
+        for (const step of metrics.lineSteps) {
+          expect(Math.abs(step - metrics.computedLineHeight)).toBeLessThanOrEqual(1.0);
+        }
+        // On narrow 390px screens a long list-item chip can wrap onto its own line without
+        // sibling text; every chip that shares a line with prose must sit optically centred.
+        const inlineRows = metrics.chipRows.filter((row) => row.deltaMidY !== null);
+        expect(inlineRows.length).toBeGreaterThanOrEqual(width >= 768 ? 8 : 5);
+        for (const row of inlineRows) {
+          expect(Math.abs(row.deltaMidY!)).toBeLessThanOrEqual(1.6);
+        }
+        expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+      }
+    });
+
     test('select all survives the complete native tap and can still be dismissed', async ({ page }, testInfo) => {
       await page.goto('/e2e/chat-interactions/fixture.html');
       await page.locator('strong').evaluate((node) => {
