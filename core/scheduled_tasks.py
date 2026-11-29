@@ -156,6 +156,7 @@ logger = logging.getLogger(__name__)
 
 _MOBILE_PAIRED_JOB = "mobile-health-maintenance"
 _MOBILE_RECOVERY_JOB = "mobile-health-callback-recovery"
+_DEVICE_CHANNEL_WAKE = "device-channel-deadline"
 
 _TaskStoreResult = TypeVar("_TaskStoreResult")
 
@@ -5151,8 +5152,11 @@ class ScheduledTaskService:
 
             loop = asyncio.get_running_loop()
 
+            from core import device_channel_release
+
             def pairing_changed(event, data):
-                if event == DEFINITIONS_UPDATED_EVENT and data == {"definition_type": "mobile-health"}:
+                channel_changed = device_channel_release.SHIPS_V1 and data == {"definition_type": "device-channel"}
+                if event == DEFINITIONS_UPDATED_EVENT and (data == {"definition_type": "mobile-health"} or channel_changed):
                     # Every Health commit that may owe a continuation publishes this hint.
                     loop.call_soon_threadsafe(functools.partial(self._request_mobile_probe, deliver=True))
 
@@ -5201,6 +5205,9 @@ class ScheduledTaskService:
                 mode = await self._run_runtime_sync(mobile_job_mode)
                 if self._mobile_dirty:
                     continue  # A newer commit arrived during the read.
+                from core import device_channel_release
+                if device_channel_release.SHIPS_V1:
+                    await self._reconcile_device_channel()
                 for wanted, job_id, seconds in (
                     # Delivery follows commits; these sweeps only recover what no commit announces
                     # (time-based expiry, a crashed waiter, a lost hint) and run cleanup/eligibility.
@@ -5225,6 +5232,27 @@ class ScheduledTaskService:
                         await self._mobile_maintenance(callbacks_only=True)
         except Exception:
             logger.warning("mobile maintenance code=schedule_reconcile_failed", exc_info=True)
+
+    async def _reconcile_device_channel(self) -> None:
+        from core.handlers.device_schedule_recovery import recover
+
+        try:
+            due, delivered = await self._run_runtime_sync(recover, self.request_store)
+        except Exception:
+            # Do not break legacy Health reconciliation on a channel store/proof outage.
+            logger.warning('device channel recovery unavailable')
+            return  # The existing periodic reconciliation will retry without a new idle job.
+        if delivered:
+            self._wake_runtime_work(RuntimeWorkLane.REQUESTS)
+        if due is None:
+            if self.scheduler.get_job(_DEVICE_CHANNEL_WAKE) is not None:
+                self.scheduler.remove_job(_DEVICE_CHANNEL_WAKE)
+        else:
+            self.scheduler.add_job(self._device_channel_wake, 'date', run_date=datetime.fromtimestamp(due, timezone.utc),
+                                   id=_DEVICE_CHANNEL_WAKE, replace_existing=True, misfire_grace_time=None)
+
+    async def _device_channel_wake(self) -> None:
+        self._request_mobile_probe(deliver=True)
 
     async def _mobile_maintenance(self, callbacks_only: bool = False) -> None:
         from core.handlers.mobile_health import maintenance_pass
@@ -6181,7 +6209,7 @@ class ScheduledTaskService:
             self._job_signatures[task.id] = signature
 
         for job in list(self.scheduler.get_jobs()):
-            if job.id not in desired_job_ids and job.id not in {_MOBILE_PAIRED_JOB, _MOBILE_RECOVERY_JOB}:
+            if job.id not in desired_job_ids and job.id not in {_MOBILE_PAIRED_JOB, _MOBILE_RECOVERY_JOB, _DEVICE_CHANNEL_WAKE}:
                 self.scheduler.remove_job(job.id)
                 self._one_shot_job_identities.pop(job.id, None)
         for task_id in set(self._job_ids) - desired_ids:

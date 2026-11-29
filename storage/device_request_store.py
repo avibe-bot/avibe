@@ -249,6 +249,13 @@ def leased(db, target, rid, token, now, *, schedule_only=False):
     return row
 
 
+def schedule_deadline(db, epoch):
+    """Only unclaimed schedule work has a server-enforced admission deadline."""
+    return db.execute("SELECT MIN(deadline) FROM channel_requests WHERE epoch=? AND state IN (?,?) "
+                      "AND operation IN ('alarm.create','reminder.create','alarm.cancel','reminder.cancel') "
+                      "AND lease_token IS NULL", (epoch, *PENDING)).fetchone()[0]
+
+
 def claim_callback(db, row, now, *, waiter_status):
     """Arbitrate under the private writer. Retry a claimed callback with the same run ID."""
     if row['state'] in PENDING or row['continuation'] not in {'pending', 'claimed'} or not row['session_id']:

@@ -14,6 +14,8 @@ from vibe import ui_server, ui_device_channel_routes as routes
 
 @pytest.fixture
 def flow(enrollment, monkeypatch):
+    from core import inbox_events
+    monkeypatch.setattr(inbox_events, 'is_controller_process', lambda: True)  # local bus only, no controller IPC
     token, challenge = candidate()
     admission = devices.issue_link(enrollment, 'instance', {'challenge': challenge})
     devices.redeem_link({'code': admission['code'], 'credential': token}, None)
@@ -153,6 +155,30 @@ def test_push_discloses_only_to_exact_attested_native_target(flow, monkeypatch, 
     assert alert['payload']['request_id'] == req['id'] and alert['payload']['intent']['title'] == req['title']
     assert req['notified'] and 0 < alert['ttl'] <= 3600
     assert devices.show_request(ctx, req['id'])['request']['notified']
+
+
+def test_restart_expires_unclaimed_request_and_drains_origin_once(flow, monkeypatch):
+    import json
+    from core import scheduled_tasks
+    from core.handlers import device_schedule_recovery as recovery
+    from storage.mobile_store import MobileStore
+
+    ctx, _, _, _ = flow
+    req = create(ctx)
+    calls = []
+    monkeypatch.setattr(scheduled_tasks, 'enqueue_session_callback', lambda store, **kw: calls.append(kw) or object())
+    with MobileStore(existing_only=True).transaction() as private:
+        row = private.execute('SELECT deadline, callback_run FROM channel_requests WHERE id=?', (req['id'],)).fetchone()
+        deadline, run = row['deadline'], row['callback_run']
+    assert recovery.recover(object()) == (deadline, False)
+    with MobileStore(existing_only=True).transaction() as private:
+        private.execute('UPDATE channel_requests SET deadline=0 WHERE id=?', (req['id'],))
+    assert recovery.recover(object()) == (None, True)
+    assert recovery.recover(object()) == (None, False)
+    callback, = calls
+    assert (callback['session_id'], callback['run_id']) == ('source', run)
+    assert json.loads(callback['message']) == {'id': req['id'], 'operation': 'alarm.create', 'state': 'expired',
+                                               'reason': 'deadline_elapsed'}
 
 
 def test_offline_wait_leaves_origin_callback_owed(flow, monkeypatch):

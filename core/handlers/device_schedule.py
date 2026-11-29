@@ -171,7 +171,13 @@ def create_request(ctx, operation, args, *, device=None, wait=0):
     until = _wait_bound(wait)
     with ExitStack() as stack:
         req, waiter = _create_schedule(stack, ctx, operation, args, device, until)
+        _schedule_changed()
         return _finish_wait(ctx, req['id'], waiter, until) if waiter else _after_enqueue(ctx, req)
+
+
+def _schedule_changed():
+    from core.handlers.device_schedule_recovery import changed
+    changed()
 
 
 def _after_enqueue(ctx, request):
@@ -291,6 +297,7 @@ def cancel_request(ctx, request_id):
     with _release(ctx=ctx, existing_queue=True) as (db, private, owner, now, _):
         row, _ = _stored_schedule(private, db, owner, now, request_id)
         response = queue.withdraw(private, _target(row), request_id, ctx.session_id, now)
+    _schedule_changed()
     if 'cleanup_request' in response:
         response['cleanup_request'] = _after_enqueue(ctx, response['cleanup_request'])['request']
     return response
@@ -302,6 +309,7 @@ def cancel_item(ctx, capability, item_id, *, device=None, wait=0):
     until = _wait_bound(wait)
     with ExitStack() as stack:
         req, waiter = _cancel_schedule(stack, ctx, capability, item_id, device, until)
+        _schedule_changed()
         return _finish_wait(ctx, req['id'], waiter, until) if waiter else _after_enqueue(ctx, req)
 
 
@@ -415,4 +423,6 @@ def result(token, data):
         except (TypeError, ValueError, KeyError, RecursionError, MobileError):
             raise MobileError('private_storage_unavailable',503) from None
         receipt,state,reason = wire.schedule_outcome(req,args,data['receipt'])
-        return queue.settle(private,req,receipt=receipt,state=state,reason=reason,now=now)
+        response = queue.settle(private,req,receipt=receipt,state=state,reason=reason,now=now)
+    _schedule_changed()
+    return response
