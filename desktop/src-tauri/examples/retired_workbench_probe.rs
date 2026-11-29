@@ -24,6 +24,16 @@
 //! carried in the ping, so a ping handled late is not mistaken for one sent
 //! late. The last sign's lag is printed for the record.
 //!
+//! Before any of that, the same stand-in is asked for its URL while it has
+//! none. Tauri skips the first navigation of a web view created at
+//! about:blank, so a Runtime document has no URL from its creation until its
+//! first navigation starts, and the shell reads view URLs from worker threads
+//! at any time. wry 0.57.0 unwrapped the nil `WKWebView.URL` and ended the app
+//! on its main thread; with the fix the workspace pins (`desktop/Cargo.toml`,
+//! `[patch.crates-io]`) it is an error, which is what the shell is written
+//! for. A probe that gets past item 1 has shown both: the URL was nil, and
+//! asking for it did not end the process.
+//!
 //! WebKit throttles timers in a hidden page, nearly to nothing within seconds,
 //! so silence alone proves nothing; the weak reference and the stream decide.
 //! A hidden control view that is not retired must keep its WKWebView and its
@@ -198,6 +208,17 @@ fn workbench(app: &AppHandle, label: &str, disposable: bool, directory: Option<P
     receiver.recv_timeout(Duration::from_secs(10)).unwrap()
 }
 
+/// A view that has not been navigated yet has no URL. Asked from a worker
+/// thread, as the shell asks, that is an error and not the end of the app.
+#[cfg(target_os = "macos")]
+fn assert_no_url_before_navigation(view: &Webview) {
+    let url = view.url();
+    assert!(
+        url.is_err(),
+        "a view that was never navigated reported a URL: {url:?}; this case no longer covers the nil URL"
+    );
+}
+
 fn start(view: &Webview, address: SocketAddr, seen: &Shared) {
     let name = view.label().to_owned();
     let started = now();
@@ -358,7 +379,17 @@ fn main() {
         std::thread::spawn(move || {
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let control = workbench(&handle, "control", true, Some(root.join("control")));
+                #[cfg(target_os = "macos")]
+                {
+                    assert_no_url_before_navigation(&control);
+                    println!("item 1: a web view that was never navigated has no URL, and asking for it is an error, not the end of the app");
+                }
                 start(&control, address, &seen);
+                // Once navigated it has one, read the same way.
+                assert_eq!(
+                    control.url().expect("a navigated view has a URL").as_str(),
+                    format!("http://{address}/page/control")
+                );
                 let disposable = workbench(&handle, "disposable", true, Some(root.join("disposable")));
                 start(&disposable, address, &seen);
                 let persistent = workbench(&handle, "persistent", false, None);
