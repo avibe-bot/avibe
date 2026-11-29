@@ -725,7 +725,7 @@ def _replace_find_mentions(text: str, references: list[Mapping[str, Any]]) -> st
     return _FIND_MENTION_RE.sub(_sub, text)
 
 
-def _normalize_find_text(text: str, content: Mapping[str, Any]) -> str:
+def normalize_transcript_text(text: str, content: Mapping[str, Any]) -> str:
     """Lightly normalize stored transcript text: strip result footer, drop Markdown
     markup characters and link URLs, and replace mention tokens with resolved names."""
     out = _strip_find_result_footer(text, content)
@@ -861,7 +861,7 @@ def find_in_session(
                 )
 
             for entry in candidates:
-                normalized = _normalize_find_text(entry["text"], entry["content"])
+                normalized = normalize_transcript_text(entry["text"], entry["content"])
                 count = normalized.lower().count(needle)
                 if count <= 0:
                     continue

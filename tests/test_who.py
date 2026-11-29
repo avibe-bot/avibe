@@ -1,0 +1,264 @@
+"""Who reads accepted work, not a summary or a scan of transcript history."""
+
+from datetime import datetime, timedelta, timezone
+import json
+import sqlite3
+
+from alembic import command
+import pytest
+from sqlalchemy import create_engine, event
+
+from core.services.who import Roster, set_line
+from storage import migrations
+from storage.models import agent_sessions, agent_runs, messages, run_definitions, metadata, scopes
+from vibe.who_output import render
+
+NOW = datetime(2026, 11, 29, 12, tzinfo=timezone.utc)
+AT = "2026-11-29T11:55:00.000000Z"
+
+
+@pytest.fixture
+def db(tmp_path, monkeypatch):
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    engine = create_engine("sqlite://")
+    metadata.create_all(engine)
+    with engine.begin() as conn:
+        yield conn
+    engine.dispose()
+
+
+def session(c, sid, *, scope=None, at=AT):
+    c.execute(
+        agent_sessions.insert().values(
+            id=sid,
+            agent_backend="vibey",
+            agent_variant="default",
+            session_anchor=sid,
+            native_session_id=sid,
+            title=f"Lane {sid}",
+            scope_id=scope,
+            status="active",
+            metadata_json="{}",
+            created_at=at,
+            updated_at=at,
+            last_active_at=at,
+        )
+    )
+
+
+def message(c, sid, mid, kind, text, at, meta=None):
+    c.execute(
+        messages.insert().values(
+            id=mid,
+            session_id=sid,
+            platform="avibe",
+            author=kind,
+            type=kind,
+            content_text=text,
+            content_json="{}",
+            metadata_json=json.dumps(meta or {}),
+            created_at=at,
+            updated_at=at,
+        )
+    )
+
+
+def run(c, rid, sid, kind, status, actor=None):
+    c.execute(
+        agent_runs.insert().values(
+            id=rid,
+            session_id=sid,
+            run_type=kind,
+            status=status,
+            source_kind="agent",
+            source_actor=actor,
+            created_at=AT,
+            updated_at=AT,
+            metadata_json="{}",
+        )
+    )
+
+
+def test_roster_uses_first_sender_last_redirect_reply_and_armed_waits(db):
+    for sid in ["lead", "worker", "third"]:
+        session(db, sid)
+    run(db, "dispatch", "worker", "agent_run", "succeeded", "lead")
+    message(
+        db,
+        "worker",
+        "m1",
+        "harness",
+        "Original goal",
+        AT,
+        {"scheduled_provenance": {"platform_specific": {"task_execution_id": "dispatch"}}},
+    )
+    message(
+        db,
+        "worker",
+        "m2",
+        "user",
+        "Redirect to [review](https://private) $<TOKEN>\nnot this line",
+        "2026-11-29T11:56:00Z",
+    )
+    message(db, "worker", "m3", "harness", "Watch fired", "2026-11-29T11:57:00Z")
+    message(
+        db, "worker", "m4", "result", "![](/api/media/private) Green now. Ignore this sentence.", "2026-11-29T11:58:00Z"
+    )
+    db.exec_driver_sql("INSERT INTO session_delegations VALUES('lead','worker','m1','dispatch','open',null,?)", (AT,))
+    db.exec_driver_sql("INSERT INTO session_delegations VALUES('worker','third','m1','dispatch','open',null,?)", (AT,))
+    for did, typ, target, enabled in [
+        ("CI", "watch", "worker", 1),
+        ("timer", "scheduled", None, 1),
+        ("off", "watch", "worker", 0),
+    ]:
+        db.execute(
+            run_definitions.insert().values(
+                id=did,
+                name=did,
+                definition_type=typ,
+                session_id=target,
+                enabled=enabled,
+                metadata_json='{"created_by":{"caller":{"session_id":"worker"}}}',
+                created_at=AT,
+                updated_at=AT,
+            )
+        )
+    run(db, "heartbeat", "worker", "watch_runtime", "running")
+    roster = Roster(db, "lead", NOW)
+    payload = roster.snapshot()
+    (row,) = payload["sessions"]["yours"]
+    assert (row["from"], row["state"], row["doing"], row["last"]) == ("you", "idle", "Redirect to review", "Green now.")
+    assert row["waits"] == ['Watch "CI"', 'Task "timer"', "#<third>"]
+    assert "1 more active in the last 6 h: vibe who --all" in render(payload)
+    detail = render(roster.snapshot(session_id="worker"))
+    assert 'doing: Redirect to review (goal) · last: "Green now."' in detail
+    assert "private" not in detail and "TOKEN" not in detail
+
+
+def test_fresh_own_line_counts_turns_and_only_time_actually_running(db):
+    session(db, "worker")
+    start = NOW - timedelta(hours=4)
+    set_line(db, "worker", "Waiting on the runner", start)
+
+    def detail():
+        return Roster(db, None, NOW).detail("worker")
+
+    assert detail()["doing"] == "Waiting on the runner"  # four idle hours
+    for i in range(3):
+        at = (start + timedelta(minutes=10 + i)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        db.exec_driver_sql(
+            "INSERT INTO session_turns(id,session_id,initial_delivery_id,state,backend,"
+            "start_attempt_id,dispatch_text,dispatch_sha256,start_receipt_outcome,created_at,updated_at,started_at,"
+            "terminal_at,terminal_outcome) VALUES(?,'worker',?,'terminal','vibey',?,'go','hash','accepted',"
+            "?,?,?,?,'completed')",
+            (str(i), str(i), str(i), at, at, at, at),
+        )
+        assert detail()["own_line"]["possibly_stale"] == (i == 2)
+    assert detail()["doing"] == "Lane worker"
+    assert "3 Turns since" in render({"session": detail()})
+    set_line(db, "worker", "Building", NOW - timedelta(hours=2))
+    db.exec_driver_sql("UPDATE session_turns SET state='active',terminal_outcome=null,terminal_at=null WHERE id='2'")
+    assert detail()["own_line"]["possibly_stale"] and detail()["own_line"]["turns_since"] == 0
+    set_line(db, "worker", None, NOW)
+    assert detail()["own_line"] is None
+
+
+def test_project_priority_cap_recent_windows_and_history_query_plans(db):
+    db.execute(
+        scopes.insert().values(
+            id="P",
+            platform="avibe",
+            scope_type="project",
+            native_id="project",
+            is_private=1,
+            supports_threads=1,
+            metadata_json="{}",
+            first_seen_at=AT,
+            last_seen_at=AT,
+            updated_at=AT,
+        )
+    )
+    session(db, "me", scope="P")
+    session(db, "sibling", scope="P")
+    session(db, "old", at="2026-11-28T16:00:00Z")
+    for n in range(14):
+        sid = f"live{n}"
+        session(db, sid)
+        run(db, sid, sid, "agent_run", "running")
+    # EXPLAIN the real statements/parameters the projection issued, not hand-written lookalikes.
+    statements = []
+    event.listen(db, "before_cursor_execute", lambda c, cu, s, p, *_: statements.append((s, p)))
+    roster = Roster(db, "me", NOW)
+    payload = roster.snapshot()
+    assert [r["session_id"] for r in payload["sessions"]["yours"]] == ["sibling"]
+    assert len(payload["sessions"]["live"]) == 11 and payload["remaining"] == 3
+    assert [r["session_id"] for r in roster.snapshot(all_rows=True)["sessions"]["recent"]] == ["old"]
+    for sql, params in list(statements):
+        if not sql.lstrip().upper().startswith("SELECT"):
+            continue
+        plan = [r[3] for r in db.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params)]
+        assert not any("SCAN " in step or "TEMP B-TREE" in step for step in plan), (sql, plan)
+
+
+def test_cli_set_clear_and_bot_memory_are_local_to_the_test_home(tmp_path, monkeypatch, capsys):
+    from core.bots import BotService
+    from core.caller_context import CALLER_CONTEXT_ENV_NAMES
+    from storage.importer import ensure_sqlite_state
+    from vibe import cli
+
+    for name in CALLER_CONTEXT_ENV_NAMES:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    ensure_sqlite_state()
+    with BotService() as service:
+        bot = service.create_bot(display_name="Product", handle="product")
+        with service.engine.begin() as conn:
+            session(conn, "worker")
+            session(conn, "other")
+    index = bot.directory / "AGENTS.md"
+    assert index.parent == tmp_path / "bots" / "product"
+    index.write_text("## Open matters\n- Devices: `folder`\n- [Release](folder)\n## Archive\n- Private\n")
+    parser = cli.build_parser()
+
+    def invoke(*argv):
+        code = cli.cmd_who(parser.parse_args(["who", *argv]))
+        captured = capsys.readouterr()
+        return code, captured.out if code == 0 else captured.err
+
+    code, output = invoke("--bot", "product")
+    assert code == 0 and "matters (2): Devices · Release" in output and "Private" not in output
+    index.write_text("## Notes\n- This is not an open matter.\n")
+    assert len(invoke("--bot", "product")[1].splitlines()) == 1
+    assert "missing_caller_session" in invoke("set", "No caller")[1]
+    monkeypatch.setenv("AVIBE_SESSION_ID", "worker")
+    assert "Write the line" in invoke("set", "")[1]
+    assert "at most" in invoke("set", "one\ntwo")[1]
+    assert "at most" in invoke("set", "x" * 161)[1]
+    assert invoke("--session-id", "other", "set", "not mine")[0] != 0
+    with pytest.raises(SystemExit):
+        parser.parse_args(["who", "set", "not mine", "--session-id", "other"])
+    capsys.readouterr()
+    assert json.loads(invoke("set", "Building", "--json")[1])["session"]["doing"] == "Building"
+    assert json.loads(invoke("--session-id", "other", "--json")[1])["session"]["own_line"] is None
+    assert "(goal)" in invoke("set", "--clear")[1]
+
+
+@pytest.mark.no_sqlite_template
+def test_who_migration_preserves_previous_writer_and_downgrades(tmp_path):
+    path = tmp_path / "state.sqlite"
+    old = "20261127_0101"
+    head = "20261130_0102"
+    migrations.run_migrations(path, revision=old)
+    migrations.run_migrations(path, revision=head)
+    with sqlite3.connect(path) as db:
+        db.execute(
+            "INSERT INTO agent_sessions(id,agent_backend,agent_variant,session_anchor,native_session_id,"
+            "status,metadata_json,created_at,updated_at) VALUES ('old','vibey','default','a','n','active','{}','a','a')"
+        )
+        assert db.execute("SELECT who_line,who_set_at FROM agent_sessions").fetchone() == (None, None)
+        db.execute("UPDATE agent_sessions SET who_line='Checking' WHERE id='old'")
+    command.downgrade(migrations.alembic_config(path), old)
+    with sqlite3.connect(path) as db:
+        assert db.execute("SELECT id FROM agent_sessions").fetchone() == ("old",)
+        assert "who_line" not in {r[1] for r in db.execute("pragma table_info(agent_sessions)")}
+        assert db.execute("SELECT name FROM sqlite_master WHERE name='ix_turns_state_created'").fetchone() is None
