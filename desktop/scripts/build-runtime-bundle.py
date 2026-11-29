@@ -931,7 +931,6 @@ def sign_payload(target_config: dict[str, Any], payload: Path, identity: str, ke
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target", required=True)
-    parser.add_argument("--show-runtime-manifest", type=Path, help="Verified manifest staged by release packaging")
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
     parser.add_argument("--cache", type=Path, default=DESKTOP_DIR / "target" / "runtime-cache")
     # A signed packaging run exports these after importing its Developer ID.
@@ -978,8 +977,10 @@ def main() -> int:
         if python_root.name != "python":
             raise SystemExit(f"Unexpected Python archive root: {python_root.name}")
         private_python = payload / target_config["python_entrypoint"]
-        expected_manifest = args.show_runtime_manifest
-        if expected_manifest is None:
+        staged_manifest = os.environ.get("AVIBE_DESKTOP_SHOW_MANIFEST")
+        if staged_manifest is not None:
+            expected_manifest = Path(staged_manifest)
+        else:
             # Untagged local builds follow the ordinary local wheel's stable-release policy.
             expected_manifest = work_dir / "show-runtime-manifest.json"
             run([sys.executable, str(REPO_ROOT / "scripts" / "prepare_local_show_runtime_manifest.py"),

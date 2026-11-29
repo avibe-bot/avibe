@@ -257,11 +257,13 @@ jobs:
 
       # Reads AVIBE_CODESIGN_IDENTITY/KEYCHAIN when the identity was imported.
       - name: Build verified private Runtime
-        shell: bash
+        # A manual Stage 2 replay uses this workflow from master but the builder
+        # from the historical tag. Do not pass a new CLI flag to an old builder.
+        env:
+          AVIBE_DESKTOP_SHOW_MANIFEST: ${{ runner.temp }}/show-runtime-manifest.json
         run: >
           python desktop/scripts/build-runtime-bundle.py
           --target "${{ matrix.target }}"
-          --show-runtime-manifest "$RUNNER_TEMP/show-runtime-manifest.json"
 
       - name: Install pinned driver validation dependency
         if: runner.os == 'macOS'

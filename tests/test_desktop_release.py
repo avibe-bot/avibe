@@ -946,14 +946,16 @@ def test_desktop_workflow_builds_with_the_matching_release_manifest(tmp_path, ta
         path = tmp_path / program
         path.parent.mkdir(parents=True)
         path.write_text(f"import json, sys\nfrom pathlib import Path\nPath('args{i}').write_text(json.dumps(sys.argv[1:]))")
-    env = {**os.environ, "RELEASE_TAG": tag, "RUNNER_TEMP": str(tmp_path / "runner temp")}
+    # Exercise both steps without assuming the developer's Python is named 'python'.
+    env = {**os.environ, "RELEASE_TAG": tag, "RUNNER_TEMP": str(tmp_path / "runner temp"), "TEST_PYTHON": sys.executable}
     for command in (prepare["run"], runtime["run"].replace("${{ matrix.target }}", "aarch64-apple-darwin")):
-        subprocess.run(["bash", "-ec", command], cwd=tmp_path, env=env, check=True)
+        subprocess.run(["bash", "-ec", 'python() { "$TEST_PYTHON" "$@"; }; ' + command], cwd=tmp_path, env=env, check=True)
     source = json.loads((tmp_path / "args0").read_text())
     package = json.loads((tmp_path / "args1").read_text())
-    manifest = source[source.index("--output") + 1]
+    manifest = runtime["env"]["AVIBE_DESKTOP_SHOW_MANIFEST"].replace("${{ runner.temp }}", env["RUNNER_TEMP"])
     assert source == (["--release-tag", tag] if tag else []) + ["--output", manifest]
-    assert package[package.index("--show-runtime-manifest") + 1] == manifest
+    # Historical tags replay with their own builder; keep its CLI unchanged.
+    assert package == ["--target", "aarch64-apple-darwin"]
 
 
 def test_workflow_signs_every_macos_layer_before_recording():

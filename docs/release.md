@@ -202,7 +202,8 @@ after publishing the core assets. Desktop takes the digest-verified Show Runtime
 manifest from that same tag and checks its bytes inside the final `runtime.zip`;
 a missing or different manifest fails packaging rather than falling back to an
 older release. Untagged builds use the ordinary local wheel's latest stable
-manifest. Stage 2 attaches the verified signed desktop set to the same release.
+manifest. Replaying a tag that predates this contract still runs its original
+builder with its original pin. Stage 2 attaches the verified signed desktop set to the same release.
 The updater and mirror each treat a partial desktop set as unavailable until
 Stage 2 completes.
 
