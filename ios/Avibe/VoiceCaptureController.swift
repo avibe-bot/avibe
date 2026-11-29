@@ -1366,8 +1366,11 @@ final class VoiceCaptureController {
             // is over, and provably nothing went out, the POST included.
             if failure == .closed { return .superseded }
             guard posted ? generation == sendGeneration : current else { return .superseded }
-            // Made again later, word for word: the instance will not deliver it twice.
-            if posted, failure != .consentRequired, failure != .signIn, take.entry?.resendable(at: environment.now()) == true {
+            // Made again later, word for word: the instance will not deliver
+            // it twice. Only where the answer was lost on the way (the
+            // instance unreachable, or a 5xx such as its `dispatch_pending`);
+            // any other answer is definitive, and a repeat gets it again.
+            if posted, take.entry?.resendable(at: environment.now()) == true, Self.answerLost(failure) {
                 return .kept(.offline, automatic: true)
             }
             if posted, failure != .consentRequired, failure != .signIn { return .unknown }
@@ -1688,6 +1691,16 @@ final class VoiceCaptureController {
     /// trusted: the phone's clock and the instance's may differ, and the
     /// instance counts from when the first POST arrived.
     static let resendMargin: TimeInterval = 60 * 60
+
+    /// The POST's answer did not come back, so a repeat may still deliver
+    /// it: the instance could not be reached, or answered 5xx.
+    static func answerLost(_ failure: VoiceCaptureInstanceClient.Failure) -> Bool {
+        switch failure {
+        case .offline, .directFault: return true
+        case .server(let status, _): return status >= 500
+        default: return false
+        }
+    }
 
     /// When the take was spoken: the end of its recording.
     private func spokenAt(_ take: Take) -> Date {

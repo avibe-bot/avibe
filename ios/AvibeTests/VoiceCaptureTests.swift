@@ -1444,6 +1444,26 @@ final class VoiceCaptureTests: XCTestCase {
         XCTAssertEqual(messages.delivered, ["hello"])
     }
 
+    /// A repeat answered with a definitive 4xx (#4526's `409 dispatch_failed`
+    /// for a retired send) is not kept for more repeats: it may have
+    /// arrived, and repeating gets the same answer.
+    func testADefinitiveAnswerToARepeatEndsTheTake() async {
+        let world = World()
+        let controller = world.controller()
+        await keepATake(world, controller)
+        world.instance.statusResult = .success(.init(available: true, consent: .granted, dedupeWindow: 24 * 3600))
+        world.instance.postError = Failure.offline
+        await controller.sendKept(.byItself)
+        XCTAssertEqual(controller.unsentCount, 1)
+
+        world.instance.postError = Failure.server(409, "dispatch_failed")
+        await controller.retry()
+        XCTAssertEqual(controller.unsentCount, 0)
+        XCTAssertTrue(world.earlier.last?.contains("sendUnknown") == true, "\(world.earlier)")
+        XCTAssertTrue(VoiceCaptureController.answerLost(.server(503, "dispatch_pending")))
+        XCTAssertFalse(VoiceCaptureController.answerLost(.server(409, "dispatch_failed")))
+    }
+
     /// A lost answer kept past the instance's window is not sent again by
     /// Retry: a new POST (its late note recomputed) could be a second message.
     func testALostAnswerPastTheWindowIsNotSentAgainByRetry() async {
