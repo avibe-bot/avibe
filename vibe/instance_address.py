@@ -2001,7 +2001,7 @@ def _health_store() -> Any:
 
 
 def _revoke_health(cutoff: Any) -> None:
-    """End the Health pairings made before ``cutoff`` with the existing revoke; delete their synced days."""
+    """End the Health pairings made before ``cutoff`` with the existing revoke; their synced history stays."""
 
     before = datetime.fromisoformat(cutoff) if isinstance(cutoff, str) and cutoff else None
     store = _health_store()

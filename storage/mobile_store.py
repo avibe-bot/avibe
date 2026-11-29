@@ -381,6 +381,7 @@ class MobileStore:
                     "SELECT id FROM devices WHERE installation_hash=? AND revoked_at IS NULL",
                     (installation,),
                 ).fetchall():
+                    # A replacement pairing continues the owner's history.
                     self._revoke_device(conn, old["id"], now)
             device_id = reserved_device_id or 'mdev_' + secrets.token_hex(16)
             credential = secrets.token_urlsafe(32)
@@ -419,9 +420,12 @@ class MobileStore:
             conn.execute("DELETE FROM pairings WHERE request_id=?", (row["id"],))
 
     @staticmethod
-    def _revoke_device(conn, device_id: str, now: str):
+    def _revoke_device(conn, device_id: str, now: str, *, purge: bool = False):
+        """End one device's link. Health history belongs to the owner, not the
+        phone: it is purged only for an owner change or an explicit clear."""
         conn.execute("UPDATE devices SET revoked_at=?,polling_until=NULL WHERE id=?", (now, device_id))
-        conn.execute("DELETE FROM health_days WHERE device_id=?", (device_id,))
+        if purge:
+            conn.execute("DELETE FROM health_days WHERE device_id=?", (device_id,))
         conn.execute("DELETE FROM metric_sync WHERE device_id=?", (device_id,))
         conn.execute(
             "UPDATE requests SET state='canceled',ended_at=? WHERE (device_id=? OR consent_device_id=?) "
@@ -445,7 +449,7 @@ class MobileStore:
                 self._revoke_device(conn, row["id"], now)
                 refusal = MobileError("device_revoked", 403)
             elif not owner_matches(row, identity):
-                self._revoke_device(conn, row["id"], now)
+                self._revoke_device(conn, row["id"], now, purge=True)
                 refusal = MobileError("instance_not_eligible", 403)
             else:
                 conn.execute("UPDATE devices SET last_seen=? WHERE id=?", (now, row["id"]))
@@ -817,19 +821,29 @@ class MobileStore:
                 return
             devices = conn.execute(f'SELECT id FROM devices WHERE revoked_at IS NULL AND {other}', args).fetchall()
             for row in devices:
-                self._revoke_device(conn, row['id'], now)
+                self._revoke_device(conn, row['id'], now, purge=True)
+            # History kept from ended links must never pass to another owner.
+            # Unproven legacy provenance counts as another owner.
+            # Each branch is an indexed search over devices of another owner, not all history.
+            previous = ('SELECT id FROM devices WHERE owner_subject IS NULL '
+                        'UNION ALL SELECT id FROM devices WHERE owner_subject < ?2 '
+                        'UNION ALL SELECT id FROM devices WHERE owner_subject > ?2 '
+                        'UNION ALL SELECT id FROM devices WHERE owner_subject = ?2 AND instance_id != ?1'
+                        if owner_subject is not None else
+                        'SELECT id FROM devices WHERE owner_subject IS NULL AND (instance_id != ?1 OR owner != ?2)')
+            history = conn.execute(f'DELETE FROM health_days WHERE device_id IN ({previous})', args).rowcount
             # Expired codes grant no authority and remain ordinary cleanup work.
             codes = conn.execute(f'DELETE FROM pairings WHERE expires_at>? AND {other}', (now, *args)).rowcount
             requests = conn.execute(f"UPDATE requests SET state='canceled',ended_at=? WHERE state IN ('queued','claimed')"
                                     f' AND {other}', (now, *args)).rowcount
-            if not (devices or codes or requests):
+            if not (devices or codes or requests or history):
                 return
             self._audit(conn, 'health.revoke', caller='instance-policy')
         publish_mobile_schedule_changed()
 
     def revoke_confirmed_pairing(self, device_id: str, *, instance: str, owner: str, owner_subject=None,
                                  legacy_subject_proven=False) -> None:
-        """Recheck the exact private enrollment in the same transaction that erases it."""
+        """Recheck the exact private enrollment in the same transaction that ends it."""
         with self.transaction() as conn:
             row = conn.execute('SELECT * FROM devices WHERE id=? AND revoked_at IS NULL', (device_id,)).fetchone()
             if row is None:
@@ -845,6 +859,8 @@ class MobileStore:
         publish_mobile_schedule_changed()
 
     def revoke(self, *, device_id: str | None = None, caller="local", session_id=None) -> dict:
+        """Without device_id: disconnect and clear (every device, all history).
+        With device_id: end that device's link; the owner's history stays."""
         now = _now()
         with self.transaction() as conn:
             ids = ([device_id] if device_id else [
@@ -853,17 +869,19 @@ class MobileStore:
             for identifier in ids:
                 self._revoke_device(conn, identifier, now)
             if device_id is None:
+                conn.execute("DELETE FROM health_days")
+                conn.execute("DELETE FROM metric_sync")
                 conn.execute("UPDATE requests SET state='canceled',ended_at=? WHERE state IN ('queued','claimed')",
                              (now,))
                 conn.execute("DELETE FROM pairings")
             # A targeted disconnect must not cancel unused codes on other phones.
             self._audit(conn, "health.revoke", caller=caller, session_id=session_id)
         publish_mobile_schedule_changed()
-        return {"purged": True}
+        return {"purged": device_id is None}
 
     def cleanup(self) -> None:
-        # Health days have no age limit: only revocation (explicit, credential
-        # expiry or owner change) deletes them.
+        # Health days have no age limit. An unused credential is revoked, but its
+        # history stays; only revoke() without a device or an owner change clears it.
         now = _now()
         with self.transaction() as conn:
             self._expire(conn, now)
@@ -933,13 +951,16 @@ class MobileStore:
             manifest = json.loads(device["manifest"]) if device["manifest"] else {}
             result = {}
             for name in names:
-                indexed = {
-                    row["day"]: {**json.loads(row["item"]), "received_at": row["received_at"]}
-                    for row in conn.execute(
-                        "SELECT * FROM health_days WHERE device_id=? AND metric=? AND day>=? AND day<=?",
-                        (device["id"], name, start, end),
-                    )
-                }
+                # History follows the owner across replaced or ended phones; the
+                # connected phone's day wins, else the most recently received.
+                indexed = {}
+                for row in conn.execute(
+                    "SELECT h.* FROM health_days h JOIN devices d ON d.id=h.device_id "
+                    "WHERE d.instance_id=? AND d.owner_subject IS ? AND (d.owner_subject IS NOT NULL OR d.owner=?) "
+                    "AND h.metric=? AND h.day>=? AND h.day<=? ORDER BY h.device_id=?, h.received_at",
+                    (device["instance_id"], device["owner_subject"], device["owner"], name, start, end, device["id"]),
+                ):
+                    indexed[row["day"]] = {**json.loads(row["item"]), "received_at": row["received_at"]}
                 items = [
                     indexed.get(day_value, {
                         "day": day_value, "timezone": manifest.get("timezone"), "availability": "not_synced",

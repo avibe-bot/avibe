@@ -1818,9 +1818,8 @@ The approved intent is persisted before the shared convergence owner sends its
 manifest. A network failure or native reply timeout retains the committed device,
 upload sequence, outbox, and instance history; existing foreground retry or a
 later system wake/resume reconciles the intent. App launch never prompts for
-permission. Only newly confirmed types receive a 30-day backfill. Replacing the
-pairing would destroy retained instance rows that HealthKit can no longer return,
-so expansion preserves the existing pairing.
+permission. Only newly confirmed types receive a 30-day backfill. Expansion preserves the
+existing pairing; the instance keeps the owner's history across pairings either way.
 
 The protected, backup-excluded outbox uses monotonic persisted sequence numbers
 and one background URLSession upload at a time. Payload and execution dependencies

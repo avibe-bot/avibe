@@ -69,6 +69,21 @@ def test_subject_change_with_identical_email_revokes(store):
     assert counts(store)[:2] == (0, 0)
 
 
+def test_owner_change_purges_history_kept_from_ended_links(store):
+    """History kept after sign-out never passes to a different subject, even with no live phone."""
+    identity = subject_identity()
+    paired, _ = new_pair(store, identity)
+    store.upload(store.authenticate(paired['credential'], identity), upload_payload())
+    store.revoke(device_id=paired['device_id'], caller='device_sign_out')
+    assert counts(store)[0] == 2
+    store.retire_other_identities(instance=IDENTITY['id'], owner='changed@example.test', owner_subject=SUBJECT,
+                                  expected_device=None)
+    assert counts(store)[0] == 2  # An email change is not an owner change.
+    store.retire_other_identities(instance=IDENTITY['id'], owner=IDENTITY['owner'], owner_subject='other',
+                                  expected_device=None)
+    assert counts(store)[0] == 0
+
+
 def test_linked_legacy_migration_preserves_all_tables(store, mobile_http):
     _, projection = mobile_http
     paired, request = pair_device(store)
@@ -320,7 +335,8 @@ def test_deferred_signout_owner_proof_preserves_or_revokes_exact_pairing(store, 
     checks.run_once(lambda: config)
     should_revoke = answer == 'same' or (legacy and answer == 'old-cloud')
     assert bool(store.active_device()) is not should_revoke
-    assert counts(store)[:2] == ((0, 0) if should_revoke else (2, 2))
+    # Sign-out ends the link; the owner's history stays.
+    assert counts(store)[:2] == ((2, 0) if should_revoke else (2, 2))
 
 
 def test_native_notification_uses_authorization_subject_not_claim_email(store, mobile_http, monkeypatch):
@@ -480,7 +496,7 @@ def test_verified_status_never_queries_health_value_rows(store, mobile_http, mon
 
     monkeypatch.setattr(MobileStore, 'transaction', traced)
     result = cli_mobile.execute(cli.build_parser().parse_args(['mobile', 'health', 'status']))
-    assert statements and not any('health_days' in sql for sql in statements)
+    assert statements and not any('health_days' in sql and not sql.lstrip().startswith('DELETE') for sql in statements)
     assert result['read_allowed'] and result['metrics']['steps']['synced_at']
 
 

@@ -83,7 +83,8 @@ foreground can present system health authorization; the Mac cannot do it.
   data on the instance.
 - Disable access in iOS Settings › Health › Data Access › Avibe: stops new reads;
   existing instance data stays until revoke.
-- Sign out of the app: clears local sync state and device credentials.
+- Sign out of the app: clears local sync state and device credentials; the
+  instance keeps the synced history.
 
 ## 3. Permissions (four layers)
 
@@ -319,7 +320,7 @@ Authentication:
 | `PUT /health/days` | See A2 → `{accepted_seq, received_at}` | Replace whole days |
 | `POST /requests/claim` | `{wait_seconds:0..25, max:1..10}` → `{requests:[…]}` | Foreground long polling; use 0 on background wake |
 | `POST /requests/{id}/result` | `{claim_token, outcome:"succeeded"\|"failed", result?, error?}` → `{state}` | Idempotent for the same `(id, claim_token)` |
-| `DELETE /health` | → `{purged:true}` | Called when stopping from the phone |
+| `DELETE /health` | → `{purged:false}` | Called when stopping from the phone; ends this device's link, history stays |
 | `DELETE /` | → `{}` | Unregister on sign-out |
 
 **Error codes:**
@@ -497,8 +498,8 @@ vibe mobile requests await <request-id> [--timeout S]
   local commit does not revoke the connection or imply successful sync. The
   existing three-claim lease contract and bounded network attempts stay intact.
 - `last_contact_at` is historical contact, not real-time device availability.
-  App sign-out revokes local access immediately and attempts remote deletion;
-  it does not promise that offline remote history has already been deleted.
+  App sign-out revokes local access immediately and attempts to end the
+  device's link on the instance; synced history stays there.
 - **Returns no health data.**
 - All other `health.*` operations return `unsupported`.
 
@@ -508,14 +509,20 @@ vibe mobile requests await <request-id> [--timeout S]
   schema version and migrations.
 - **Not exposed:** no registration in `vibe data query`, Show, memory, or exports.
 - **Retention:**
-  - Health data: no age limit; removed only by the cleanup triggers below.
+  - Health data: no age limit. History belongs to the owner, not one phone:
+    reads merge every device of the same owner (the connected phone's day
+    wins, else the latest received).
   - Completed requests: seven days.
   - Access records: 90 days.
-- **Cleanup triggers:**
-  - `revoke`.
-  - Phone `DELETE /health` or `DELETE /`.
-  - Instance becomes shared.
-  - Credential unused for 60 days.
+- **Ending a device's link keeps its history:** phone `DELETE /health` or
+  `DELETE /`, Devices page sign-out or Health off, replacement pairing,
+  instance address change, and a credential unused for 60 days.
+- **History is deleted only by:**
+  - `vibe mobile health revoke` (disconnect and clear): every device, all history.
+  - An owner change: a different owner (subject, or email for legacy
+    records), including unproven legacy provenance, loses all history of the
+    previous owner's devices, linked or ended.
+  - Binding reset (unbind / bind as a new computer), which runs the full revoke.
 - **Logs:** IDs, operation, state, error codes only; no values.
 - **Known exposure:** after an agent reads, values enter its conversation
   record and model context.
@@ -663,7 +670,8 @@ answer, or a mismatched instance ID returns HTTP 503
 `instance_eligibility_unavailable` with `Retry-After: 30`; the phone pauses and
 no data is purged. Only a live, confirmed owner change (HTTP 403
 `instance_not_eligible`), an explicit unpair or a user revoke revokes the
-device and purges its data. Instance kind and sharing are not checked.
+device; only the owner change and the full revoke purge its data (see
+appendix C). Instance kind and sharing are not checked.
 The pairing target comes only from the trusted instance currently selected in
 the iOS app; the webpage cannot supply a target.
 
@@ -717,9 +725,8 @@ registry link, upload sequence, outbox, old data and outstanding refresh request
 
 The App persists approved intent before HTTP. A restart retries/reconciles a lost
 manifest reply without presenting a permission sheet. Only added metrics receive
-a 30-day backfill; existing metrics keep their routine eight-day window. This is
-necessary because replacement pairing destroys stored days that HealthKit may
-no longer return after deletion or revocation of read access. Completion still
+a 30-day backfill; existing metrics keep their routine eight-day window. (Since
+2026-11-29 replacement pairing keeps the owner's history too.) Completion still
 requires upload ACK and an accepted status-only result matching the claim.
 
 `read` adds `confirmation_required` per metric; `status` includes

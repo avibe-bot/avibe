@@ -407,27 +407,25 @@ describe('DevicesPage · devices', () => {
     fireEvent.click(await screen.findByText('iPhone'));
     fireEvent.click(await screen.findByRole('button', { name: '退出这台设备' }));
     expect(signOut).not.toHaveBeenCalled();
-    // At the computer running Avibe the data goes only once the owner is confirmed: said so, and
-    // the button promises no deletion.
+    // Signing out ends the device's link; the history it synced stays.
     await screen.findByRole('button', { name: '退出' });
     const asked = screen.getByRole('dialog');
-    expect(asked.textContent).toContain('这台设备同步过来的健康数据，会在确认这个 Avibe 的所有者之后删除；确认不了就不会删，之后可以在这里单独断开健康。');
-    expect(within(asked).queryByRole('button', { name: '退出并删除健康数据' })).toBeNull();
+    expect(asked.textContent).toContain('这台设备会停止同步健康数据，已同步的数据会保留。');
     toasts.show.mockClear();
     fireEvent.click(within(asked).getByRole('button', { name: '退出' }));
     await waitFor(() => expect(signOut).toHaveBeenCalledWith('iphone'));
     await waitFor(() => expect(toasts.show).toHaveBeenCalledExactlyOnceWith('已退出「iPhone」', 'success'));
   });
 
-  it('says from another device that signing out deletes the Health data', async () => {
+  it('says from another device too that signing out keeps the Health data', async () => {
     vi.spyOn(devicesApi, 'devices').mockResolvedValue(snapshot([{ ...macbook, self: undefined }, iphone, { ...chrome, self: true }]));
     vi.spyOn(devicesApi, 'signOut').mockResolvedValue({ signedOut: [], healthCleanupPending: false });
     mount('/settings/remote-access', 'owner', true);
 
     fireEvent.click(await screen.findByText('iPhone'));
     fireEvent.click(await screen.findByRole('button', { name: '退出这台设备' }));
-    await screen.findByRole('button', { name: '退出并删除健康数据' });
-    expect(screen.getByRole('dialog').textContent).toContain('这台设备同步到这个 Avibe 的健康数据会被删除。');
+    await screen.findByRole('button', { name: '退出' });
+    expect(screen.getByRole('dialog').textContent).toContain('这台设备会停止同步健康数据，已同步的数据会保留。');
   });
 
   it('turns Health off only after a confirmation, and disconnects an unproven pairing by its own id', async () => {
@@ -439,7 +437,7 @@ describe('DevicesPage · devices', () => {
     fireEvent.click(await screen.findByText('iPhone'));
     fireEvent.click(await screen.findByRole('switch', { name: '健康' }));
     expect(revoke).not.toHaveBeenCalled();
-    expect(screen.getByText(said('已同步的健康数据会删除。要再用，在 iPhone 上重新连接健康。'))).toBeTruthy();
+    expect(screen.getByText(said('同步会停止，已同步的健康数据会保留。要再同步，在 iPhone 上重新连接健康。'))).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: '关闭健康' }));
     await waitFor(() => expect(revoke).toHaveBeenCalledWith('iphone'));
 

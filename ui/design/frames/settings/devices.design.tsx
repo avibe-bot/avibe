@@ -357,11 +357,11 @@ const designFrames = frames([
     { reach: on, devices: [...all('host'), pushOnly], activity, detail: 'push-ipad' }),
 
   // 5. Confirmations: asked only where something is lost.
-  frame('confirm-sign-out-health', '在运行 Avibe 的电脑上退出 iPhone：健康数据要确认所有者之后才删，照实说，按钮只是「退出」', at(860),
+  frame('confirm-sign-out-health', '在运行 Avibe 的电脑上退出 iPhone：它停止同步健康，已同步的数据保留，先确认', at(860),
     { reach: on, devices: all('host'), activity, detail: 'iphone', confirm: 'remove' }),
-  frame('confirm-sign-out-health-remote', '从别的设备上退出 iPhone：会删除健康数据，所以先确认', at(860),
+  frame('confirm-sign-out-health-remote', '从别的设备上退出 iPhone：它停止同步健康，已同步的数据保留，先确认', at(860),
     { ...remote, devices: all('mini'), activity, detail: 'iphone', confirm: 'remove' }),
-  frame('confirm-health-off', '关闭 iPhone 的健康：会删除已同步的数据，所以先确认', at(860),
+  frame('confirm-health-off', '关闭 iPhone 的健康：同步停止，已同步的数据保留，先确认', at(860),
     { reach: on, devices: all('host'), activity, detail: 'iphone', confirm: 'health-off' }),
   frame('confirm-health-off-phone', '关闭健康 · 375 宽', PHONE, { reach: on, devices: all('host'), activity, detail: 'iphone', confirm: 'health-off' }),
   frame('confirm-turn-off-remote', '远程关闭远程访问：会把自己关在外面，所以先确认', at(860),
@@ -390,7 +390,7 @@ const designFrames = frames([
       { id: 'p1', device: 'iPhone 13 mini', data: ['steps', 'sleep'], lastSeenAt: ago(9 * DAY) },
       { id: 'p2', device: '', data: [], lastSeenAt: undefined },
     ] }),
-  frame('unlinked-health-confirm', '断开一条未对应的健康连接：会删除它同步的数据，所以先确认', at(1100),
+  frame('unlinked-health-confirm', '断开一条未对应的健康连接：同步停止，已同步的数据保留，先确认', at(1100),
     { reach: on, devices: all('host'), activity, confirm: { unlinkedHealth: 'p1' }, unlinkedHealth: [{ id: 'p1', device: 'iPhone 13 mini', data: ['steps', 'sleep'], lastSeenAt: ago(9 * DAY) }] }),
   frame('problem-function', '开关没有改成：要先在那台设备上打开这一项', TALL,
     { reach: on, devices: all('host'), activity, problem: 'functionNeedsDevice' }),
