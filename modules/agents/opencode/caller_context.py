@@ -86,11 +86,18 @@ export const AvibeCallerContextPlugin = async () => ({
   },
   "shell.env": async (input, output) => {
     const sessionID = input && typeof input.sessionID === "string" ? input.sessionID : ""
+    if (!bindingPath) return // An independently launched OpenCode is not managed by Avibe.
+    // Missing, malformed, expired, or superseded authority must not become local.
+    output.env = output.env || {}
+    output.env.AVIBE_CALLER_REMOTE = "1"
+    output.env.AVIBE_CALLER_RESOURCE_CONTEXT = "{}"
     if (!sessionID) return
     const binding = readBindings()[sessionID]
     if (!binding || typeof binding !== "object") return
-    const expiresAt = typeof binding.expires_at === "string" ? Date.parse(binding.expires_at) : 0
-    if (expiresAt && Date.now() > expiresAt) return
+    const expiresAt = Date.parse(binding.expires_at)
+    if (!Number.isFinite(expiresAt) || Date.now() >= expiresAt) return
+    const remote = binding.env?.AVIBE_CALLER_REMOTE
+    if (remote !== "0" && remote !== "1") return
     applyEnv(output, binding.env)
   },
   "experimental.chat.system.transform": async (_input, output) => {
@@ -136,7 +143,50 @@ def ensure_plugin_installed() -> PluginInstallResult:
 
 
 def server_environment() -> dict[str, str]:
-    return {"AVIBE_OPENCODE_CALLER_CONTEXT_PATH": str(binding_path())}
+    return {"AVIBE_OPENCODE_CALLER_CONTEXT_PATH": str(binding_path()),
+            "AVIBE_CALLER_REMOTE": "1", "AVIBE_CALLER_RESOURCE_CONTEXT": "{}"}
+
+
+def reconcile_poll_authority(env: dict[str, str], *, target_session_id: str | None,
+                             logical_turn_id: str, attempt_id: str, native_session_id: str,
+                             native_attempt_observed: bool = False) -> dict[str, str]:
+    """Rebuild only the tool authority, from this native owner's exact durable initial batch."""
+    from core.caller_context import (
+        AVIBE_CALLER_REMOTE_ENV, AVIBE_CALLER_RESOURCE_CONTEXT_ENV, AVIBE_SESSION_ID_ENV,
+        caller_resource_user_context_from_env,
+    )
+    from storage import message_deliveries as deliveries
+    from storage.db import get_cached_sqlite_engine
+
+    refused = {**env, AVIBE_CALLER_REMOTE_ENV: "1", AVIBE_CALLER_RESOURCE_CONTEXT_ENV: "{}"}
+    if not logical_turn_id or not target_session_id or env.get(AVIBE_SESSION_ID_ENV, target_session_id) != target_session_id:
+        return refused
+    try:
+        with get_cached_sqlite_engine().connect() as conn:
+            turn = deliveries.get_turn(conn, logical_turn_id)
+            if (not turn or turn["session_id"] != target_session_id or turn["backend"] != "opencode"
+                    or turn["state"] not in ("starting", "active")
+                    or (attempt_id and turn["start_attempt_id"] != attempt_id)):
+                return refused
+            native = turn.get("native_turn_id")
+            if native and str(native).rpartition(":")[0] != f"opencode:{native_session_id}":
+                return refused
+            if not native and not (attempt_id and native_attempt_observed):
+                return refused
+            admitted = deliveries.turn_authority(conn, turn)
+    except Exception:
+        # A linked-but-unreadable record is not an unlinked legacy poll.
+        return refused
+    saved = caller_resource_user_context_from_env(env)
+    if saved is not None and saved != admitted.snapshot:
+        return refused
+    result = {**env, AVIBE_SESSION_ID_ENV: target_session_id}
+    result.pop(AVIBE_CALLER_RESOURCE_CONTEXT_ENV, None)
+    result.pop(AVIBE_CALLER_REMOTE_ENV, None)
+    if admitted.represented:
+        result[AVIBE_CALLER_REMOTE_ENV] = "1"
+        result[AVIBE_CALLER_RESOURCE_CONTEXT_ENV] = json.dumps(admitted.snapshot, sort_keys=True, separators=(",", ":"))
+    return result
 
 
 def _utc_now() -> datetime:
@@ -270,6 +320,8 @@ def bind_session(
         ):
             return False
         expires_at = now + timedelta(hours=max(1, int(ttl_hours)))
+        # Only a live, explicit local binding can leave the server's anonymous-remote floor.
+        env.setdefault("AVIBE_CALLER_REMOTE", "0")
         entry = {
             "env": env,
             "updated_at": now.isoformat(),

@@ -103,9 +103,9 @@ class DelegationSafetyNet:
                 "source_session_title": title or recipient,
                 "delivery_intent": delivery_intent_for_trigger("callback"),
             }
-            authority = pair["metadata"].get(RESOURCE_USER_CONTEXT_METADATA_KEY)
-            if isinstance(authority, dict):
-                metadata[RESOURCE_USER_CONTEXT_METADATA_KEY] = authority
+            if RESOURCE_USER_CONTEXT_METADATA_KEY in pair["metadata"]:
+                authority = pair["metadata"][RESOURCE_USER_CONTEXT_METADATA_KEY]
+                metadata[RESOURCE_USER_CONTEXT_METADATA_KEY] = authority if isinstance(authority, dict) else {}
             now = datetime.now(timezone.utc).isoformat()
             notice_id = uuid4().hex[:12]
             enqueue_run_in_connection(conn, {

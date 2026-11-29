@@ -1310,8 +1310,10 @@ def request_authorization_snapshot(row: dict[str, Any]) -> dict[str, Any] | None
     requester, _ = _request_json_payloads(row)
     if not isinstance(requester, dict):
         return None
-    snapshot = requester.get(RESOURCE_USER_CONTEXT_METADATA_KEY)
-    return dict(snapshot) if isinstance(snapshot, dict) else None
+    if RESOURCE_USER_CONTEXT_METADATA_KEY not in requester:
+        return None
+    snapshot = requester[RESOURCE_USER_CONTEXT_METADATA_KEY]
+    return dict(snapshot) if isinstance(snapshot, dict) else {}
 
 
 def _public_requester_payload(requester: Any) -> Any:

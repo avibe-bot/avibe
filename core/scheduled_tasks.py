@@ -7121,6 +7121,8 @@ class ScheduledTaskService:
         else:
             owner = failure_owner_session_id(run.get("session_id"), run.get("session_policy"), metadata)
             auth = metadata.get(RESOURCE_USER_CONTEXT_METADATA_KEY)
+            if RESOURCE_USER_CONTEXT_METADATA_KEY in metadata and not isinstance(auth, dict):
+                auth = {}
         if HARNESS_ACCESS_FORBIDDEN_CODE in (run.get("error"), metadata.get("failure_code")):
             owner = None
         if owner and not is_report and kind != "task_escalation" and not is_watch_failure_report(kind, metadata):
@@ -8411,7 +8413,7 @@ class ScheduledTaskService:
                 from storage.resource_access_service import RESOURCE_USER_CONTEXT_METADATA_KEY
 
                 requester_context = vault_service.request_authorization_snapshot(current)
-                if requester_context:
+                if requester_context is not None:
                     callback_metadata[RESOURCE_USER_CONTEXT_METADATA_KEY] = requester_context
                 # The claim recorded this Run id before enqueueing, so a pass that stopped
                 # between enqueue and the ``sent`` mark finds its Run instead of adding one.
@@ -8479,8 +8481,10 @@ class ScheduledTaskService:
             if isinstance(run_metadata, Mapping)
             else None
         )
-        if isinstance(parent_resource_context, Mapping):
-            callback_metadata[RESOURCE_USER_CONTEXT_METADATA_KEY] = dict(parent_resource_context)
+        if isinstance(run_metadata, Mapping) and RESOURCE_USER_CONTEXT_METADATA_KEY in run_metadata:
+            callback_metadata[RESOURCE_USER_CONTEXT_METADATA_KEY] = (
+                dict(parent_resource_context) if isinstance(parent_resource_context, Mapping) else {}
+            )
         failure_only = (
             isinstance(run_metadata, Mapping)
             and run_metadata.get(AGENT_RUN_CALLBACK_MODE_METADATA_KEY) == AGENT_RUN_CALLBACK_FAILURE_ONLY

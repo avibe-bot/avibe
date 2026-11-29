@@ -548,6 +548,15 @@ def caller_context_from_platform_payload(
         is_remote = True
         resource_user_context = harness_resource_context
 
+    # Durable dispatch already resolved this from host-owned records. Metadata
+    # overlays can change routing/display but cannot replace the admitted actor.
+    from core.delivery_authority import DeliveryAuthority
+
+    admitted = getattr(message, "delivery_authority", None)
+    if isinstance(admitted, DeliveryAuthority):
+        is_remote = admitted.represented
+        resource_user_context = admitted.snapshot
+
     return CallerContext(
         session_id=session_id,
         run_id=run_id or None,

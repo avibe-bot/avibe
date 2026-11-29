@@ -25,6 +25,7 @@ from core.backend_failure import emit_backend_failure
 from core.caller_context import (
     AVIBE_CALLER_PLATFORM_ENV,
     AVIBE_CALLER_REMOTE_ENV,
+    AVIBE_CALLER_RESOURCE_CONTEXT_ENV,
     AVIBE_CALLER_USER_ID_ENV,
     AVIBE_SESSION_ID_ENV,
     caller_env_for_platform_payload,
@@ -1847,12 +1848,10 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     message=request.context,
                     fallback_platform=platform,
                 )
-            except Exception:
-                logger.warning(
-                    "Starting OpenCode turn without caller context for session %s",
-                    session_id,
-                    exc_info=True,
-                )
+            except Exception as exc:
+                raise RuntimeError("OpenCode caller binding unavailable before native dispatch") from exc
+            if not binding_bound:
+                raise RuntimeError("OpenCode caller binding refused before native dispatch")
             caller_context_binding_session_id = session_id
             caller_context_binding_token = binding_token
             caller_context_binding_renewal = asyncio.create_task(
@@ -1892,6 +1891,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             processing_indicator = self.controller.processing_indicator.snapshot_request(
                 request
             )
+            processing_indicator["opencode_caller_binding_token"] = binding_token
             if caller_context_env:
                 processing_indicator[_CALLER_CONTEXT_ENV_SNAPSHOT_KEY] = validated_caller_env_snapshot(caller_context_env)
             if project_base:
@@ -2961,13 +2961,17 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     f"(thread={poll_info.base_session_id}, cwd={poll_info.working_path})"
                 )
 
-                restored_binding_token = secrets.token_hex(16)
+                restored_binding_token = str(processing_snapshot.get("opencode_caller_binding_token") or secrets.token_hex(16))
                 restored_binding_path = (
                     _caller_context_path_for_server(server) if server is not None else None
                 )
-                restored_caller_env = validated_caller_env_snapshot(
-                    processing_snapshot.get(_CALLER_CONTEXT_ENV_SNAPSHOT_KEY)
-                )
+                saved_env = processing_snapshot.get(_CALLER_CONTEXT_ENV_SNAPSHOT_KEY)
+                restored_caller_env = validated_caller_env_snapshot(saved_env)
+                if isinstance(saved_env, dict) and (
+                    AVIBE_CALLER_RESOURCE_CONTEXT_ENV in saved_env or AVIBE_CALLER_REMOTE_ENV in saved_env
+                ) and restored_caller_env.get(AVIBE_CALLER_REMOTE_ENV) not in {"1", "true"}:
+                    # A damaged declaration is not an unrepresented legacy poll.
+                    restored_caller_env.update({AVIBE_CALLER_REMOTE_ENV: "1", AVIBE_CALLER_RESOURCE_CONTEXT_ENV: "{}"})
                 restored_context = restored_context_from_poll_info(poll_info)
                 if (
                     poll_platform == "avibe"
@@ -2983,6 +2987,14 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                         str(restored_context.user_id),
                     )
                     restored_caller_env.setdefault(AVIBE_CALLER_REMOTE_ENV, "1")
+                if start_attempt_id or steering_snapshot is not None:
+                    from .caller_context import reconcile_poll_authority
+                    restored_caller_env = await asyncio.to_thread(
+                        reconcile_poll_authority, restored_caller_env,
+                        target_session_id=(steering_snapshot.get("target_session_id") if isinstance(steering_snapshot, dict) else None),
+                        logical_turn_id=logical_turn_id, attempt_id=start_attempt_id,
+                        native_session_id=poll_info.opencode_session_id, native_attempt_observed=start_attempt_found,
+                    )
                 restored_project_base = processing_snapshot.get(
                     _MANAGED_SKILL_PROJECT_BASE_SNAPSHOT_KEY
                 )
@@ -3028,6 +3040,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                                 **restored_managed_skills_env,
                             },
                             binding_token=restored_binding_token,
+                            replace_existing=False,
                             **_binding_path_kwargs(restored_binding_path),
                         )
                     except Exception:
@@ -3043,7 +3056,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                         await asyncio.sleep(0)
                 if not restored_bound:
                     logger.error(
-                        "Restoring OpenCode poll without caller context for session=%s",
+                        "OpenCode poll observation continues without a tool binding for session=%s",
                         poll_info.opencode_session_id,
                     )
 

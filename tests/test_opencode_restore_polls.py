@@ -165,7 +165,8 @@ def _build_agent(active_polls: dict[str, ActivePollInfo], *, language: str = "en
     return agent, status_writes, removed, request_sessions
 
 
-def test_restore_rebinds_persisted_remote_caller_context(monkeypatch) -> None:
+@pytest.mark.parametrize("linked", [False, True])
+def test_restore_rebinds_persisted_remote_caller_context(monkeypatch, linked) -> None:
     poll = _make_poll(platform="avibe", base_session_id="ses_wb", opencode_session_id="oc-1")
     turn_id = "turn-restored"
     poll.processing_indicator = {
@@ -186,6 +187,8 @@ def test_restore_rebinds_persisted_remote_caller_context(monkeypatch) -> None:
             "root": "/old-avibe-home/builtin-skills",
         },
     }
+    if not linked:
+        poll.processing_indicator.pop("opencode_native_steering")
     agent, _, _, _ = _build_agent({"oc-1": poll})
     binding_path = "/old-avibe-home/runtime/opencode_caller_context.json"
     agent._test_server.caller_context_binding_path = lambda: binding_path
@@ -213,7 +216,7 @@ def test_restore_rebinds_persisted_remote_caller_context(monkeypatch) -> None:
     assert bound[0]["session_id"] == "oc-1"
     assert bound[0]["payload"] is None
     assert bound[0]["path"] == binding_path
-    assert bound[0]["extra_env"]["AVIBE_CALLER_RESOURCE_CONTEXT"] == '{"sub":"user-1"}'
+    assert bound[0]["extra_env"]["AVIBE_CALLER_RESOURCE_CONTEXT"] == ('{}' if linked else '{"sub":"user-1"}')
     assert bound[0]["extra_env"]["AVIBE_SKILL_PROJECT_BASE"] == str(Path("/tmp").resolve())
     assert "AVIBE_BUILTIN_SKILLS_SNAPSHOT_ID" not in bound[0]["extra_env"]
     assert bound[0]["extra_env"]["AVIBE_BUILTIN_SKILLS_ROOT"] == (
@@ -443,8 +446,7 @@ def test_restore_delayed_binding_does_not_replace_a_newer_turn(monkeypatch) -> N
 
     assert asyncio.run(run()) == 1
     assert len(attempts) == 4
-    assert "replace_existing" not in attempts[2]
-    assert attempts[3]["replace_existing"] is False
+    assert all(attempt["replace_existing"] is False for attempt in attempts)
 
 
 def test_restore_registration_failure_terminalizes_exact_owner_before_release() -> None:

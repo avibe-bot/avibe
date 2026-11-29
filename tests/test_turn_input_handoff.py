@@ -930,12 +930,16 @@ def test_a_task_from_another_session_tells_its_creator(managers):
     manager._steer = AsyncMock(return_value=steer_result(SteerOutcome.ACCEPTED))
     report = str(asyncio.run(manager.deliver(DeliveryRequest(
         session_id="ses_fsm", priority="p1", content="task output", source="harness", author="harness",
-        message_type="harness", metadata={"resource_user_context": {"user_key": "remote:creator"}},
+        message_type="harness", metadata={"resource_user_context": {"sub": "creator", "vibe_instance_role": "member"}},
     ), context=_context())).delivery_id)
     _run(engine, "run-task", report, run_type="scheduled", source_kind="scheduler", source_actor="task_1",
          metadata_json=json.dumps({"created_by": {"kind": "caller_context", "caller": {"session_id": "ses_creator"}}}))
     _fail_through_manager(manager, turn_id, "auth")
     with engine.begin() as conn:
+        [carried] = store.list_queued(conn, "ses_fsm")
+        row = store.get_delivery(conn, carried["id"])
+        assert json.loads(row["delivery_history_json"])["events"][0]["authority_origin"] == "represented"
+        assert store.execution_authority(conn, row).snapshot["sub"] == "creator"
         successor = _start_next(conn)
     _fail_through_manager(manager, successor, "auth")
     assert _notices_to(engine, "ses_creator") == [
@@ -945,7 +949,7 @@ def test_a_task_from_another_session_tells_its_creator(managers):
         metadata = conn.execute(
             select(agent_runs.c.metadata_json).where(agent_runs.c.source_actor == "run-task:turn-carry-exhausted")
         ).scalar_one()
-    assert json.loads(metadata)["resource_user_context"] == {"user_key": "remote:creator"}
+    assert json.loads(metadata)["resource_user_context"] == {"sub": "creator", "vibe_instance_role": "member"}
 
 
 

@@ -5,6 +5,7 @@ from abc import ABC, abstractmethod
 from typing import Optional, Callable, Dict, Any, List, Tuple, Literal, cast
 from dataclasses import dataclass
 
+from core.delivery_authority import DeliveryAuthority
 from core.delivery_target import MessageKind
 
 from .download_target import open_download_target
@@ -53,6 +54,8 @@ class MessageContext:
     # files never widens the existing ordinary-text contract.
     is_original_human_attachment: Optional[bool] = None
     message_kind: MessageKind = "unknown"
+    # In-process only. Never populated from client-supplied platform metadata.
+    delivery_authority: Optional[DeliveryAuthority] = None
 
 
 @dataclass

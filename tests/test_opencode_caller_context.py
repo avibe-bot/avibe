@@ -250,6 +250,7 @@ def test_bind_session_writes_env_binding(tmp_path: Path, monkeypatch) -> None:
     data = json.loads(bridge.binding_path().read_text(encoding="utf-8"))
     entry = data["sessions"]["oc-session"]
     assert entry["env"] == {
+        "AVIBE_CALLER_REMOTE": "0",
         "AVIBE_SESSION_ID": "ses123",
         "AVIBE_RUN_ID": "run123",
         "AVIBE_CALLER_SOURCE": "agent_run",
@@ -304,6 +305,33 @@ def test_prune_sessions_keeps_unexpired_released_entries() -> None:
         "current": sessions["current"],
         "legacy": sessions["legacy"],
     }
+
+
+def test_managed_shell_hook_requires_a_live_binding_and_uses_only_its_authority(tmp_path):
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node.js is required to execute the OpenCode runtime plugin")
+    bindings = tmp_path / "bindings.json"
+    plugin = tmp_path / "plugin.mjs"
+    plugin.write_text(bridge.PLUGIN_SOURCE)
+    sessions = {name: {"expires_at": "2099-01-01T00:00:00Z", "env": env} for name, env in (
+        ("local", {"AVIBE_CALLER_REMOTE": "0"}),
+        ("member", {"AVIBE_CALLER_REMOTE": "1", "AVIBE_CALLER_RESOURCE_CONTEXT": '{"sub":"member"}'}),
+        ("unmarked", {}), ("expired", {"AVIBE_CALLER_REMOTE": "0"}),
+    )}
+    sessions["expired"]["expires_at"] = "2000-01-01T00:00:00Z"
+    bindings.write_text(json.dumps({"sessions": sessions}))
+    script = f'''import {{AvibeCallerContextPlugin}} from {json.dumps(plugin.as_uri())};
+const plugin = await AvibeCallerContextPlugin();
+const out = [];
+for (const sessionID of ["local", "member", "unmarked", "expired", "missing", ""]) {{
+  const o = {{}}; await plugin["shell.env"]({{sessionID}}, o); out.push(o.env);
+}}
+console.log(JSON.stringify(out));'''
+    envs = json.loads(_run_node_when_ready(node, script, env={"AVIBE_OPENCODE_CALLER_CONTEXT_PATH": str(bindings)}))
+    assert envs[0]["AVIBE_CALLER_REMOTE"] == "0"
+    assert json.loads(envs[1]["AVIBE_CALLER_RESOURCE_CONTEXT"]) == {"sub": "member"}
+    assert all(env == {"AVIBE_CALLER_REMOTE": "1", "AVIBE_CALLER_RESOURCE_CONTEXT": "{}"} for env in envs[2:])
 
 
 def test_plugin_keeps_the_released_expiry_protocol() -> None:
@@ -400,7 +428,7 @@ def test_bind_session_writes_vendored_path_without_caller_context(
     )
     data = json.loads(bridge.binding_path().read_text(encoding="utf-8"))
     entry = data["sessions"]["oc-session"]
-    assert entry["env"] == {"PATH": "/managed/git/bin"}
+    assert entry["env"] == {"PATH": "/managed/git/bin", "AVIBE_CALLER_REMOTE": "0"}
     assert "caller_context" not in entry
 
 

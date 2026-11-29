@@ -2255,14 +2255,15 @@ class SessionTurnManager:
     ) -> str | None:
         """Recheck deferred remote chat authority immediately before execution."""
 
-        if not delivery_store.delivery_has_remote_resource_context(delivery):
+        admitted = delivery_store.execution_authority(conn, delivery)
+        if not admitted.represented:
             return None
 
         from core.services import sessions as workbench_sessions_service
         from core.vibe_agents import ensure_session_agent_access
         from storage import project_access_service, resource_access_service
 
-        metadata = delivery_store.delivery_payload(delivery).get("metadata")
+        metadata = {resource_access_service.RESOURCE_USER_CONTEXT_METADATA_KEY: admitted.snapshot}
         try:
             context = resource_access_service.resource_user_context_from_metadata(metadata)
         except resource_access_service.ResourceAccessError as error:
@@ -2590,6 +2591,7 @@ class SessionTurnManager:
 
         with self._sqlite_engine().connect() as conn:
             payload = delivery_store.execution_delivery_payload(conn, delivery)
+            context.delivery_authority = delivery_store.execution_authority(conn, delivery)
         context.platform = str(payload.get("platform") or context.platform or "avibe")
         native_message_id = str(payload.get("native_message_id") or "").strip()
         context.message_id = (
@@ -2724,6 +2726,8 @@ class SessionTurnManager:
         harness_sources = _batch_harness_sources(first, payloads)
         harness_hints = []
         with self._sqlite_engine().connect() as conn:
+            if any(delivery_store.execution_authority(conn, row) != context.delivery_authority for row in deliveries[1:]):
+                raise ValueError("incompatible initial Delivery authorities")
             specs = resolve_attachment_specs(
                 conn,
                 session_id=str(deliveries[0]["session_id"]),
@@ -5266,8 +5270,10 @@ class SessionTurnManager:
                     continue
                 # The authority the input was admitted with (a scheduled Task's Run
                 # does not keep it), else its Run's own (#4010 review).
-                authority = carried.get("authority") or run_metadata.get(RESOURCE_USER_CONTEXT_METADATA_KEY)
-                authority = authority if isinstance(authority, dict) else None
+                authority = carried.get("authority")
+                if authority is None and RESOURCE_USER_CONTEXT_METADATA_KEY in run_metadata:
+                    candidate = run_metadata[RESOURCE_USER_CONTEXT_METADATA_KEY]
+                    authority = candidate if isinstance(candidate, dict) else {}
                 key = (kind, sender, json.dumps(authority, sort_keys=True))
                 entry = owed.setdefault(key, {"run_ids": [], "inputs": [], "authority": authority})
                 entry["run_ids"].append(run_id)

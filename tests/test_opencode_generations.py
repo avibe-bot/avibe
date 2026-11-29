@@ -2232,7 +2232,8 @@ def test_runtime_gen_026_service_shutdown_stops_its_own_recorded_server_after_a_
     assert opencode_server._OWNED_HERE == {} and opencode_server._CHILDREN_HERE == {}
 
 
-def test_a_turn_keeps_the_opencode_settings_it_was_admitted_with(monkeypatch):
+@pytest.mark.parametrize("bind_ok", [True, False])
+def test_a_turn_keeps_the_opencode_settings_it_was_admitted_with(monkeypatch, bind_ok):
     """An ``agents.opencode`` save lands after a turn's admission snapshot and
     before the turn resolves its model. The turn runs on the generation its
     snapshot names, so it takes its default provider and reasoning effort from
@@ -2326,8 +2327,9 @@ def test_a_turn_keeps_the_opencode_settings_it_was_admitted_with(monkeypatch):
         "modules.agents.opencode.agent.build_system_prompt_injection",
         capture_prompt,
     )
-    monkeypatch.setattr("modules.agents.opencode.agent.bind_caller_context_session", lambda *args, **kwargs: None)
+    monkeypatch.setattr("modules.agents.opencode.agent.bind_caller_context_session", lambda *args, **kwargs: bind_ok)
     agent.controller = SimpleNamespace(
+        emit_agent_message=_async_noop,
         config=SimpleNamespace(platform="slack", reply_enhancements=False, remote_access=None, language="en", opencode=admitted),
         processing_indicator=SimpleNamespace(snapshot_request=lambda request: {}),
         get_opencode_overrides=lambda context: (None, "gpt-5.4", None),
@@ -2367,6 +2369,9 @@ def test_a_turn_keeps_the_opencode_settings_it_was_admitted_with(monkeypatch):
 
     asyncio.run(scenario())
 
+    if not bind_ok:
+        assert not prompts and not prompt_options
+        return
     assert prompts and prompts[0]["model"] == {"providerID": "openai", "modelID": "gpt-5.4"}
     assert prompts[0]["reasoning_effort"] == "high"
     assert "include_computer_use" not in prompt_options
