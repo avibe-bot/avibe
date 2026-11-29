@@ -156,9 +156,9 @@ class _Service:
             # which is not this one; give it, and the acceptance, the same file.
             self.env[_ENGINE_MANIFEST_ENV] = str(Path(self.env[_ENGINE_MANIFEST_ENV]).expanduser().resolve())
         else:
-            # This installed-service case accepts the wheel's engine, not a live
-            # channel selection. Pin its own packaged resource before first start.
-            self.env[_ENGINE_MANIFEST_ENV] = str(self.packaged_engine_manifest())
+            # Keep normal manifest selection and lifecycle; only the channel is
+            # offline. Before starting, cache the archive the installed wheel pins.
+            self.env["VIBE_MODEL_HUB_ENGINE_OFFLINE"] = "1"
         self._socket_dir: str | None = None
         if os.name != "nt":
             # A Unix socket path is capped near 104 bytes; a test home is deeper.
@@ -189,6 +189,18 @@ class _Service:
         if check:
             assert result.returncode == 0, (args, result.returncode, result.stdout[-4000:], result.stderr[-4000:])
         return result
+
+    def seed_packaged_archive(self) -> None:
+        if self.env.get(_ENGINE_MANIFEST_ENV):
+            return  # Explicit candidates keep their own manifest and download path.
+        self.python("-c", (
+            "from vibe.model_hub_runtime.installer import EngineRuntimeManager; "
+            "service = EngineRuntimeManager(); assert service.lifecycle_enabled and service.offline; "
+            "cache = EngineRuntimeManager(offline=False); "
+            "asset = cache._manifest_archive_for_platform(cache.bundled_manifest()); assert asset is not None; "
+            "path = cache._resolve_manifest_archive(asset); assert path is not None; "
+            "assert service._resolve_manifest_archive(asset) == path"
+        ))
 
     def packaged_engine_manifest(self) -> Path:
         """The engine manifest the installed package ships, which the service selects without an override."""
@@ -451,6 +463,7 @@ def test_fresh_install_serves_vibey_and_claude_through_the_hub_and_reaps_an_orph
     home = Path(os.environ["HOME"])
     service = _Service(home, _free_port())
     service.seed_config()
+    service.seed_packaged_archive()
     started: list[dict[str, Any]] = []
     # The Anthropic relay takes the key only as Bearer, which is how the engine
     # sends a custom relay's key, so the Source must also verify with it (#2667).
