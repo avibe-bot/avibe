@@ -299,25 +299,26 @@ def test_an_uncommissioned_channel_lists_no_release_for_the_guard_without_any_re
     assert list((tmp_path / "listed").iterdir()) == []
 
 
-def test_the_guard_is_given_every_listed_release_withdrawn_ones_and_rollback_targets_included(
+def test_guard_lists_live_rollback_target_but_not_its_withdrawn_predecessor(
     tmp_path, monkeypatch, capsys
 ) -> None:
-    """MH-ENGINE-CHANNEL-011: withdrawn releases and rollback targets stay under the guard."""
+    """MH-ENGINE-CHANNEL-011: build 2 only records the historical 3→2 fallback."""
 
     signer = Signer()
     _commissioned(tmp_path, monkeypatch, signer)
     monkeypatch.setattr(producer, "avault_verifier", lambda _path: LocalVerifier())
-    index = envelope_bytes(signer, _current(revoked=[tombstone(V2, V1)]).raw)
+    releases = [release_entry(manifest_bytes(build=i)) for i in (1, 2, 4)]
+    index = envelope_bytes(signer, _current(releases=releases, revoked=[tombstone(V3, V2), tombstone(V2, V1)]).raw)
     monkeypatch.setattr(producer, "fetch_public_index", lambda: index)
 
     assert producer.main(["commissioned"]) == 0
     assert capsys.readouterr().out.strip() == "true"
     assert producer.main(["listed", "--avault", "avault", "--output-dir", str(tmp_path / "listed")]) == 0
 
-    assert json.loads(capsys.readouterr().out)["releases"] == [V1, V2]
+    live = "model-hub-engine-v8.0.63-4"
+    assert json.loads(capsys.readouterr().out)["releases"] == [V1, live]
     assert {path.name: path.read_bytes() for path in (tmp_path / "listed").iterdir()} == {
-        f"{V1}.json": manifest_bytes(build=1),
-        f"{V2}.json": manifest_bytes(build=2),
+        f"{V1}.json": manifest_bytes(build=1), f"{live}.json": manifest_bytes(build=4),
     }
 
 
