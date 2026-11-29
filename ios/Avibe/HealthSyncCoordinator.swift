@@ -1005,7 +1005,11 @@ final class HealthSyncCoordinator: ObservableObject {
             let seq = try store.nextSequence()
             var payload = window.payload(sequence: seq)
             // Read the offer again: a manifest without it may have come back during the query.
-            if recent, self.historyAdvertisement != nil { payload["stream"] = "recent" }
+            if recent, self.historyAdvertisement != nil {
+                payload["stream"] = "recent"
+                // A marked recent upload is this wake's seed; no extra one is asked for.
+                self.seedWake = self.wakeID
+            }
             let id = try store.enqueue(payload) { state, uploadID in
                 if let requestID, var result = state.completed[requestID] {
                     result.states = Dictionary(uniqueKeysWithValues: result.states.keys.map {
