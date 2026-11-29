@@ -641,7 +641,9 @@ jobs:
         # jsonschema) cannot drift from pyproject.
         # Release dependency tests build/rebuild tiny wheel/sdist fixtures;
         # install their build frontends so those acceptance cases cannot skip.
-        run: uv pip install --system -e . --group dev hatchling hatch-vcs tomlkit editables
+        # lxml can publish its sdist before the Linux wheels. Use the newest
+        # compatible wheel rather than compiling against missing XML headers.
+        run: uv pip install --system --only-binary lxml -e . --group dev hatchling hatch-vcs tomlkit editables
 
       # Only the tests run with loopback alone, so no process a test starts can
       # reach past it; installing dependencies above still needs the network.
