@@ -189,7 +189,21 @@ def test_an_unreadable_store_is_never_taken_for_nothing_to_clear(store, monkeypa
     def locked(*_args, **_kwargs):
         raise MobileError("private_storage_unavailable", 503)
 
+    original = mobile_store.MobileStore.holds_health
     monkeypatch.setattr(mobile_store.MobileStore, "holds_health", locked)
+    assert mobile_store.health_held()
+    monkeypatch.setattr(mobile_store.MobileStore, "holds_health", original)
+    store.revoke()
+    assert not mobile_store.health_held()
+    real_lstat = mobile_store.os.lstat
+    target = str(mobile_store.mobile_store_path())
+
+    def denied(path, *args, **kwargs):
+        if str(path) == target:
+            raise PermissionError(13, "denied")
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(mobile_store.os, "lstat", denied)
     assert mobile_store.health_held()
 
 

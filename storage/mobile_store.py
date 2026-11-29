@@ -143,8 +143,12 @@ def health_held() -> bool:
     """What a full revoke would clear: a linked phone or kept history. Only a
     store known to be absent or read as empty is "nothing": never under-warn."""
     try:
-        if not os.path.lexists(mobile_store_path()):
-            return False
+        os.lstat(mobile_store_path())
+    except FileNotFoundError:
+        return False
+    except Exception:
+        return True
+    try:
         return MobileStore(existing_only=True).holds_health()
     except Exception:
         return True

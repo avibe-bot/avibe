@@ -84,7 +84,7 @@ foreground can present system health authorization; the Mac cannot do it.
 - Turn Health off for the iPhone on the Devices page: ends the link; history stays.
 - Disable access in iOS Settings › Health › Data Access › Avibe: stops new reads
   but not the link; the phone's routine eight-day window then uploads those days
-  as empty (whole-day replacement), so older history stays and recent days blank.
+  as empty (whole-day replacement), so older history stays and recent days go blank.
 - Sign out of the app: clears local sync state and device credentials; the
   instance keeps the synced history.
 
