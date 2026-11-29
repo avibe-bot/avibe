@@ -115,8 +115,30 @@ final class HealthSyncCoordinator: ObservableObject {
     /// it unchanged on every retry; a change drops entries stamped with any
     /// other, failing their waiters. nil: no grant (the released channel).
     var currentGrantID: String? {
-        didSet { if currentGrantID != oldValue { dropForeignGrantUploads() } }
+        didSet {
+            grantKnown = true
+            guard currentGrantID != oldValue else { return }
+            dropForeignGrantUploads()
+            // Data the instance refused under the retired grant is read again
+            // only once a new grant is known, never under the refused one.
+            if rereadOnNewGrant, currentGrantID != nil {
+                rereadOnNewGrant = false
+                let token = epoch
+                Task { @MainActor [weak self] in
+                    guard let self, self.epoch == token else { return }
+                    _ = try? await self.synchronize(waitForUpload: false)
+                    if self.epoch == token { self.requestConvergence() }
+                }
+            }
+        }
     }
+    private var rereadOnNewGrant = false
+    /// Whether this process has been told the grant: before that (a relaunch
+    /// before the channel side restores it) nothing queued is judged foreign.
+    private var grantKnown = false
+    /// Asks the device-channel side for a fresh manifest after `409
+    /// grant_retired`, so the current grant (or its absence) is learned.
+    var onGrantRetired: (() -> Void)?
     /// Recent-first and the history walk ship with the rest of #4510 behind
     /// the channel's release switch; while it is off an instance's offer is
     /// ignored and every upload is exactly as released. Fixed at construction,
@@ -1089,7 +1111,7 @@ final class HealthSyncCoordinator: ObservableObject {
         guard let store, !store.state.suspended, let identity else { return }
         try requireAccount()
         if let retryAfter, retryAfter > now() { throw HealthSyncError.http(503, "retry_later", retryAfter.timeIntervalSince(now())) }
-        dropForeignGrantUploads()
+        dropForeignGrantUploads(headsOnly: true)
         // Send one monotonic sequence at a time; background completion advances it.
         // An extended envelope waits for this process's manifest to offer history.
         if let id = store.state.uploads.first, !uploadingIDs.contains(id), id != foregroundUpload,
@@ -1191,13 +1213,12 @@ final class HealthSyncCoordinator: ObservableObject {
                 }
                 self.finishWaiters(id, result: .failure(error))
                 await self.handle(error, expectedEpoch: token)
-                // The entry belonged to a retired grant: read again under the current one.
-                if (error as? HealthSyncError)?.code == "grant_retired", self.epoch == token, self.currentGrantID != nil {
-                    Task { @MainActor [weak self] in
-                        guard let self, self.epoch == token else { return }
-                        _ = try? await self.synchronize(waitForUpload: false)
-                        if self.epoch == token { self.requestConvergence() }
-                    }
+                // The entry belonged to a retired grant: learn the current grant
+                // from a fresh manifest, and read again once it arrives.
+                if (error as? HealthSyncError)?.code == "grant_retired", self.epoch == token {
+                    self.rereadOnNewGrant = true
+                    self.markManifestDue()
+                    self.onGrantRetired?()
                 }
                 // A retired payload is progress; a transient failure only retries.
                 if terminal { if self.epoch == token { self.requestConvergence() } } else { self.scheduleRetry(token) }
@@ -1495,10 +1516,14 @@ final class HealthSyncCoordinator: ObservableObject {
 
     /// Entries stamped with a grant other than the current one (or stamped
     /// while none is current) can never write; drop them before sending.
-    private func dropForeignGrantUploads() {
-        guard let store else { return }
+    /// A grant change checks the whole queue once; a drain checks only the
+    /// heads, since entries are sent in order.
+    private func dropForeignGrantUploads(headsOnly: Bool = false) {
+        guard grantKnown, let store else { return }
         let retired = HealthSyncError.code("grant_retired")
-        for id in store.state.uploads where id != foregroundUpload {
+        // Includes the connect's foreground entry: its late ACK then finds no
+        // queued entry and clears nothing, and its result already reads failed.
+        for id in headsOnly ? Array(store.state.uploads.prefix(1)) : store.state.uploads {
             let grant = entryGrant(store.file(id))
             guard grant != nil || currentGrantID != nil, grant != currentGrantID else { continue }
             // An unstamped legacy entry waits for `reconcileAfterAdoption()`.

@@ -1029,12 +1029,51 @@ final class HealthSyncTests: XCTestCase {
         await observer()
         try await eventually { fixture.uploader.uploads.count == 1 }
         let reads = fixture.reader.days.count
+        var manifestsAsked = 0
+        fixture.coordinator.onGrantRetired = { manifestsAsked += 1 }
         await fixture.uploader.fail(fixture.uploader.uploads[0], HealthSyncError.http(409, "grant_retired", nil))
+        try await eventually { manifestsAsked == 1 }
+        XCTAssertFalse(try HealthDeviceStore(directory: fixture.directory).state.uploads.contains(fixture.uploader.uploads[0].id))
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(fixture.reader.days.count, reads, "never read again under the refused grant")
+        fixture.coordinator.currentGrantID = Self.grantB
         try await eventually { fixture.uploader.uploads.count == 2 }
         XCTAssertGreaterThan(fixture.reader.days.count, reads)
+        XCTAssertEqual(fixture.uploader.payload(fixture.uploader.uploads[1])["grant_id"] as? String, Self.grantB)
         XCTAssertNil(fixture.coordinator.notice, "the link is untouched")
         XCTAssertFalse(try HealthDeviceStore(directory: fixture.directory).state.suspended)
         XCTAssertNotNil(fixture.credentials.identity)
+    }
+
+    // Observable contract: a grant change while the connect's recent upload
+    // is on the foreground connection retires it too; its late ACK clears
+    // nothing and the connect result never reads succeeded. Before this
+    // process learns the grant (a relaunch), nothing queued is judged foreign.
+    @MainActor
+    func testAGrantChangeRetiresTheForegroundUpload() async throws {
+        let fixture = try coordinatorFixture(history: true)
+        fixture.client.historyOffer = Self.offer
+        fixture.coordinator.currentGrantID = Self.grantA
+        fixture.client.holdUploads = true
+        let operation = fixture.connect()
+        try await eventually { fixture.coordinator.consent != nil }
+        fixture.coordinator.answerConsent(true)
+        _ = await operation.value
+        try await eventually { fixture.client.uploadCalls.count == 1 }
+        fixture.coordinator.currentGrantID = Self.grantB
+        fixture.client.releaseUpload()
+        try await eventually { !fixture.client.results.isEmpty }
+        XCTAssertEqual(fixture.client.results.first?["outcome"] as? String, "failed")
+    }
+
+    @MainActor
+    func testBeforeTheGrantIsKnownAStampedOutboxIsKept() async throws {
+        let fixture = try coordinatorFixture(savedIdentity: true)
+        let store = try HealthDeviceStore(directory: fixture.directory)
+        let id = try store.enqueue(["device_seq": 50, "grant_id": Self.grantB, "window": [:], "items": [], "failures": []])
+        try store.update { $0.sequence = 50 }
+        await fixture.coordinator.resume(foreground: false)
+        try await eventually { fixture.uploader.uploads.contains { $0.id == id } }
     }
 
     // Observable contract (device-channel.md, switch §5): after adoption the
@@ -3695,6 +3734,14 @@ final class HealthFakeClient: HealthDeviceRequesting {
     var historyOffer: [String: Any]?
     var uploadCalls: [Call] { calls.filter { $0.path.hasSuffix("/health/days") } }
     var uploadErrors: [Error] = []
+    var holdUploads = false
+    private var uploadContinuation: CheckedContinuation<Void, Never>?
+    func releaseUpload() {
+        holdUploads = false
+        let continuation = uploadContinuation
+        uploadContinuation = nil
+        continuation?.resume()
+    }
     var pairedDeviceID = "device-1"
     var holdResults = false
     var resultErrors: [Error] = []
@@ -3800,6 +3847,7 @@ final class HealthFakeClient: HealthDeviceRequesting {
         }
         if path.hasSuffix("/health/days") {
             if !uploadErrors.isEmpty { throw uploadErrors.removeFirst() }
+            if holdUploads { await withCheckedContinuation { uploadContinuation = $0 } }
             return ["accepted_seq": body?["device_seq"] ?? 0, "received_at": "2026-11-29T00:00:00Z"]
         }
         if path.hasSuffix("/requests/claim") {
