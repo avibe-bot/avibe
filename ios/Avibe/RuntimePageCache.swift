@@ -49,6 +49,9 @@ enum RuntimePageCapture {
         "referrer-policy",
         "strict-transport-security",
         "origin-agent-cluster",
+        // The instance's Workbench mark (#4510): a document captured without
+        // it never gains it from a later fetch.
+        "x-avibe-workbench",
     ]
 
     /// Headers about how the bytes travelled. `fetch` hands the decoded body

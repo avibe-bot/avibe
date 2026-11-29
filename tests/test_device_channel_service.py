@@ -1,0 +1,177 @@
+"""Enrollment exercises the real registry and ingress, replacing only the signed identity and Cloud observer."""
+import base64
+import hashlib
+import secrets
+import time
+from types import SimpleNamespace
+
+import pytest
+
+from core.handlers import devices
+from core.mobile_health_contract import MobileError
+from storage.db import get_cached_sqlite_engine
+from storage.importer import ensure_sqlite_state
+from storage.models import remote_device_sessions
+from vibe import ui_server
+from vibe import ui_device_channel_routes as routes
+
+
+def candidate():
+    raw = secrets.token_urlsafe(32)
+    return raw, base64.urlsafe_b64encode(hashlib.sha256(raw.encode()).digest()).decode().rstrip('=')
+
+
+@pytest.fixture
+def enrollment(monkeypatch):
+    from tests.device_channel_fixture import enable_channel
+    enable_channel(monkeypatch)
+    ensure_sqlite_state()
+    now = int(time.time())
+    with get_cached_sqlite_engine().begin() as db:
+        db.execute(remote_device_sessions.insert().values(session_id='signed', binding='binding', subject='person',
+            email='fixture@example.invalid',login_role='owner',device_id='phone',identity_source='installation',
+            kind='iphone_app',signed_in_at=now,last_active_at=now,cookie_exp=now+900,expires_at=now+900))
+    # Keep all lookups and both transactions; do not invoke real Cloud credentials or networking.
+    config = SimpleNamespace(remote_access=SimpleNamespace(vibe_cloud=SimpleNamespace(instance_id='instance',
+                                runtime_credentials=lambda: ('fixture',)*3)))
+    monkeypatch.setattr(devices, 'V2Config', SimpleNamespace(load=lambda:config))
+    monkeypatch.setattr(devices, 'device_binding', lambda c: 'binding')
+    monkeypatch.setattr(devices, 'pairing_epoch', lambda c: 'epoch')
+    monkeypatch.setattr(devices, 'live_owner', lambda c: {'id':'instance','owner_subject':'person'})
+    return ('binding','person',True,'signed')
+
+
+def test_signed_issue_native_redeem_manifest_and_retire(enrollment, monkeypatch):
+    token, challenge = candidate()
+    client = ui_server.app.test_client()
+    # The signed endpoint never inherits the native origin/CSRF exemption.
+    assert client.post(routes.SIGNED_LINK_PATH,json={'challenge':challenge}).status_code == 403
+    csrf = client.get('/api/csrf-token')
+    headers = {'Origin':'http://127.0.0.1',ui_server.CSRF_HEADER_NAME:csrf.cookies[ui_server.CSRF_COOKIE_NAME]}
+    assert client.post(routes.SIGNED_LINK_PATH, json={'challenge':challenge},headers=headers).status_code == 403
+    # Supply the products of signed-session authentication at the local boundary.
+    monkeypatch.setattr(ui_server, '_device_viewer',lambda: enrollment)
+    context = SimpleNamespace(instance_id='instance')
+    original = ui_server._request_authorization_context
+    monkeypatch.setattr(ui_server, '_request_authorization_context',lambda *a,**kw: original(*a,**kw) if a or kw else context)
+    issue = client.post(routes.SIGNED_LINK_PATH, json={'challenge':challenge},headers=headers)
+    assert issue.status_code == 200, issue.text
+    redeem = client.post(routes.REDEEM_PATH,json={'code':issue.json()['code'],'credential':token})
+    assert redeem.status_code == 200 and redeem.json()['device_id']=='phone'
+    manifest = {'contract':1,'app_version':'1','os_version':'1','timezone':'UTC','capabilities':{'alarm':'authorized'}}
+    auth = {'Authorization':'Bearer '+token}
+    reply = client.put(routes.MANIFEST_PATH,headers=auth,json=manifest)
+    assert reply.status_code == 200 and reply.json()['link_epoch']==redeem.json()['link_epoch']
+    assert 'grant_id' not in reply.json()
+    assert client.delete(routes.LINK_PATH,headers=auth).status_code == 204
+    retired = client.put(routes.MANIFEST_PATH,headers=auth,json=manifest)
+    assert retired.status_code == 403 and retired.json() == {'ok':False,'code':'link_revoked'}
+
+
+def test_ineligible_observation_and_repair_during_get_do_not_issue(enrollment, monkeypatch):
+    _, challenge = candidate()
+    monkeypatch.setattr(devices,'live_owner',lambda c: {'id':'instance','owner_subject':'other'})
+    with pytest.raises(MobileError,match='instance_not_eligible'):
+        devices.issue_link(enrollment,'instance',{'challenge':challenge})
+    epoch = ['first']
+    monkeypatch.setattr(devices,'pairing_epoch',lambda c:epoch[0])
+    def repair(_):
+        epoch[0] = 'next'
+        return {'id':'instance','owner_subject':'person'}
+    monkeypatch.setattr(devices,'live_owner',repair)
+    with pytest.raises(MobileError,match='instance_eligibility_unavailable'):
+        devices.issue_link(enrollment,'instance',{'challenge':challenge})
+
+
+def test_transfer_commits_revocation_even_when_request_is_refused(enrollment, monkeypatch):
+    token, challenge = candidate()
+    code = devices.issue_link(enrollment, 'instance', {'challenge': challenge})['code']
+    devices.redeem_link({'code': code, 'credential': token}, None)
+    replacement, challenge = candidate()
+    pending = devices.issue_link(enrollment, 'instance', {'challenge': challenge, 'mode': 'rotate'})['code']
+    monkeypatch.setattr(devices, 'live_owner', lambda _: {'id': 'instance', 'owner_subject': 'successor'})
+    with pytest.raises(MobileError):
+        devices.issue_link(enrollment, 'instance', {'challenge': candidate()[1]})
+    monkeypatch.setattr(devices, 'live_owner', lambda _: {'id': 'instance', 'owner_subject': 'person'})
+    devices.issue_link(enrollment, 'instance', {'challenge': candidate()[1]})
+    with pytest.raises(MobileError, match='link_revoked'):
+        devices.report_manifest(token, {})
+    with pytest.raises(MobileError, match='device_unauthorized'):
+        devices.redeem_link({'code': pending, 'credential': replacement}, token)
+
+
+def test_older_observation_cannot_authorize_after_newer_transfer(enrollment, monkeypatch):
+    def observe_newer(_):
+        monkeypatch.setattr(devices, 'live_owner', lambda _: {'id': 'instance', 'owner_subject': 'successor'})
+        with pytest.raises(MobileError, match='instance_not_eligible'):
+            devices.issue_link(enrollment, 'instance', {'challenge': candidate()[1]})
+        return {'id': 'instance', 'owner_subject': 'person'}
+
+    monkeypatch.setattr(devices, 'live_owner', observe_newer)
+    with pytest.raises(MobileError, match='instance_eligibility_unavailable'):
+        devices.issue_link(enrollment, 'instance', {'challenge': candidate()[1]})
+
+
+def test_delayed_contrary_observation_commits_retirement_without_replacing_owner(enrollment, monkeypatch):
+    token, challenge = candidate()
+    admission = devices.issue_link(enrollment, 'instance', {'challenge': challenge})['code']
+    devices.redeem_link({'code': admission, 'credential': token}, None)
+    replacement, challenge = candidate()
+    pending = devices.issue_link(enrollment, 'instance', {'challenge': challenge, 'mode': 'rotate'})['code']
+
+    def earlier_get(_):
+        monkeypatch.setattr(devices, 'live_owner', lambda _: {'id': 'instance', 'owner_subject': 'person'})
+        # A newer GET for the recorded owner finishes before this older observation.
+        with devices._live_transaction() as (_, current, _now):
+            assert current.subject == 'person'
+        return {'id': 'instance', 'owner_subject': 'other'}
+
+    monkeypatch.setattr(devices, 'live_owner', earlier_get)
+    with pytest.raises(MobileError, match='instance_eligibility_unavailable'):
+        with devices._live_transaction():
+            pytest.fail('a stale observation authorized a caller')
+    from sqlalchemy import select
+    from storage import device_channel_registry as registry
+    with get_cached_sqlite_engine().connect() as db:
+        assert db.scalar(select(registry.observations.c.subject)) == 'person'
+        with pytest.raises(MobileError, match='link_revoked'):
+            registry.known_device(db, token, int(time.time()))
+        with pytest.raises(MobileError, match='device_unauthorized'):
+            registry.precheck_redeem(db, pending, replacement, token, int(time.time()))
+
+
+def test_pairing_change_invalidates_pending_issuance(enrollment, monkeypatch):
+    token, challenge = candidate()
+    code = devices.issue_link(enrollment, 'instance', {'challenge': challenge})['code']
+    monkeypatch.setattr(devices, 'pairing_epoch', lambda _: 'next')
+    with pytest.raises(MobileError, match='device_unauthorized'):
+        devices.redeem_link({'code': code, 'credential': token}, None)
+
+
+def test_invalid_prior_never_prepares_proof_or_opens_private_store(enrollment, monkeypatch):
+    token, challenge = candidate()
+    code = devices.issue_link(enrollment, 'instance', {'challenge': challenge})['code']
+    data = {'credential': token, 'code': code}
+    with monkeypatch.context() as guard:
+        guard.setattr(devices, 'live_owner', lambda _: pytest.fail('owner lookup'))
+        guard.setattr(devices, '_existing_store', lambda: pytest.fail('private lookup'))
+        with pytest.raises(MobileError, match='device_unauthorized'):
+            devices.redeem_link(data, candidate()[0])
+    devices.redeem_link(data, None)
+    rotated, challenge = candidate()
+    code = devices.issue_link(enrollment, 'instance', {'challenge': challenge, 'mode': 'rotate'})['code']
+    monkeypatch.setattr(devices, 'live_owner', lambda _: pytest.fail('owner lookup'))
+    monkeypatch.setattr(devices, '_existing_store', lambda: pytest.fail('private lookup'))
+    for prior in (None, candidate()[0]):
+        with pytest.raises(MobileError, match='link_exists'):
+            devices.redeem_link({'code': code, 'credential': rotated}, prior)
+
+
+def test_unknown_bootstrap_neither_prepares_proof_nor_opens_private_store(enrollment, monkeypatch):
+    monkeypatch.setattr(devices,'live_owner',lambda c:pytest.fail('unexpected owner call'))
+    monkeypatch.setattr(devices,'_existing_store',lambda:pytest.fail('unexpected private store'))
+    token, _ = candidate()
+    with pytest.raises(MobileError,match='device_unauthorized'):
+        devices.redeem_link({'code':secrets.token_urlsafe(32),'credential':token},None)
+    with pytest.raises(MobileError,match='unknown_credential'):
+        devices.report_manifest(token,{})
