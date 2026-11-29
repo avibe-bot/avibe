@@ -256,9 +256,14 @@ describe('assistant installation presentation', () => {
     unfold();
     expect(screen.getAllByRole('heading', { level: 3 }).map((node) => node.textContent))
       .toEqual(['Vibey', 'Claude Code', 'Codex', 'Antigravity', 'OpenCode']);
-    // Folding back collapses OpenCode cleanly out of the accessibility tree.
+    const morePanel = document.querySelector('.onboarding-more-panel');
+    await waitFor(() => expect(morePanel?.getAttribute('data-open')).toBe('true'));
+    // Settled open panel allows OpenCode's lifecycle popover to escape without clipping.
+    await waitFor(() => expect(morePanel?.getAttribute('data-settled')).toBe('true'));
+    // Folding back collapses OpenCode cleanly out of the accessibility tree and re-enables transition clipping.
     fireEvent.click(screen.getByRole('button', { name: en.onboarding.setup.moreAssistantsHide }));
     expect(screen.getByRole('button', { name: en.onboarding.setup.moreAssistantsShow }).getAttribute('aria-expanded')).toBe('false');
+    expect(morePanel?.getAttribute('data-settled')).toBe('false');
     unfold();
     expect(within(row('Vibey').getByRole('heading', { name: 'Vibey' }).closest('.onboarding-card-identity') as HTMLElement)
       .queryByRole('switch')).toBeNull();
@@ -281,6 +286,11 @@ describe('assistant installation presentation', () => {
     await waitFor(() => expect(row('Claude Code').getByRole('button', { name: en.onboarding.setup.enabled })).toBeTruthy());
     expect(mock.api.detectCli).toHaveBeenCalledWith('/isolated/bin/claude', 'claude');
     expect(row('Codex').getByRole('button', { name: en.onboarding.setup.enabled })).toBeTruthy();
+    // Setup row lifecycle popovers align to the chip's left edge so they open inside the column without clipping.
+    fireEvent.click(row('Codex').getByRole('button', { name: en.onboarding.setup.enabled }));
+    const popover = row('Codex').getByText(en.backendLifecycle.title).closest('div.z-50');
+    expect(popover?.className).toContain('md:left-0');
+    expect(popover?.className).not.toContain('md:right-0');
   });
   it('does not undo a newer disable when an install finishes', async () => {
     const saved = { ...data(), capabilities: { model_hub: { enabled: true } } };

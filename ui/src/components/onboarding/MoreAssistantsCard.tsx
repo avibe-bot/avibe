@@ -43,14 +43,18 @@ export function MoreAssistantsCard({
   const [prevExpanded, setPrevExpanded] = useState(expanded);
   const [closing, setClosing] = useState(false);
   const [visualOpen, setVisualOpen] = useState(expanded);
+  const [settled, setSettled] = useState(expanded);
 
   if (expanded !== prevExpanded) {
     setPrevExpanded(expanded);
     if (expanded) {
+      const immediate = reduced || typeof window.requestAnimationFrame !== 'function';
       setClosing(false);
-      setVisualOpen(reduced || typeof window.requestAnimationFrame !== 'function');
+      setVisualOpen(immediate);
+      setSettled(immediate);
     } else {
       setVisualOpen(false);
+      setSettled(false);
       setClosing(!reduced);
     }
   }
@@ -67,6 +71,12 @@ export function MoreAssistantsCard({
       if (inner) window.cancelAnimationFrame(inner);
     };
   }, [expanded, visualOpen, reduced]);
+
+  useEffect(() => {
+    if (!expanded || !visualOpen || settled) return;
+    const timer = window.setTimeout(() => setSettled(true), 480);
+    return () => window.clearTimeout(timer);
+  }, [expanded, visualOpen, settled]);
 
   useEffect(() => {
     if (expanded || !closing) return;
@@ -118,10 +128,13 @@ export function MoreAssistantsCard({
         id={panelId}
         className="onboarding-more-panel"
         data-open={expanded && (reduced || visualOpen)}
+        data-settled={expanded && settled}
         aria-hidden={!expanded || undefined}
         inert={!expanded || undefined}
         onTransitionEnd={(event) => {
-          if (event.target === event.currentTarget && !expanded) setClosing(false);
+          if (event.target !== event.currentTarget) return;
+          if (expanded) setSettled(true);
+          else setClosing(false);
         }}
       >
         <div className="onboarding-more-panel-inner">
