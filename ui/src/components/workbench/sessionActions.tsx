@@ -16,12 +16,12 @@ import { SESSION_ROW_ACTION_BUTTON_CLASS } from './sessionRowLayout';
 // useSessionActions.tsx; surfaces opt into only the capabilities they can render.
 
 export type SessionActionId =
-  | 'pin' | 'reference' | 'fork' | 'pet' | 'rename' | 'visibility' | 'archive'
+  | 'find' | 'pin' | 'reference' | 'fork' | 'pet' | 'rename' | 'visibility' | 'archive'
   // A Bot's conversation (docs/plans/bots.md D5): its profile and its "Hide details" switch.
   | 'profile' | 'details';
 
 /** Menu grouping — rendered with a hairline divider between groups. */
-export type SessionActionGroup = 'organize' | 'continue' | 'lifecycle';
+export type SessionActionGroup = 'find' | 'organize' | 'continue' | 'lifecycle';
 
 export interface SessionActionDescriptor {
   id: SessionActionId;
@@ -88,7 +88,7 @@ export const SessionActionsTrigger = React.forwardRef<HTMLButtonElement, Session
 );
 SessionActionsTrigger.displayName = 'SessionActionsTrigger';
 
-const GROUP_ORDER: SessionActionGroup[] = ['organize', 'continue', 'lifecycle'];
+const GROUP_ORDER: SessionActionGroup[] = ['find', 'organize', 'continue', 'lifecycle'];
 
 // The menu body. Shared by all trigger sites so the rows, the divider between
 // groups and the danger styling can't drift again.
@@ -222,7 +222,7 @@ export const SessionActionMenu: React.FC<{
 // chat header title, another chat's composer). Radix restores focus to the trigger
 // on close — asynchronously, so it lands AFTER the editor focused itself and the
 // caret (and, on touch, the on-screen keyboard) is lost (Codex).
-const FOCUS_TRANSFER_ACTIONS: readonly SessionActionId[] = ['rename', 'reference'];
+const FOCUS_TRANSFER_ACTIONS: readonly SessionActionId[] = ['find', 'rename', 'reference'];
 
 // One popover body for every surface: same width, padding, close-on-select and
 // close-autofocus policy, so the three trigger sites can't drift on any of them.

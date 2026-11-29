@@ -642,6 +642,236 @@ def search_messages(
     return {"sessions": sessions, "total": total, "session_count": len(sessions)}
 
 
+_FIND_BATCH_SIZE = 256
+_FIND_PROXY_IMG_RE = re.compile(r"!\[[^\[\]\n]*\]\(/api/media/[^()\s]+\)")
+_FIND_MD_IMG_RE = re.compile(r"!\[([^\[\]\n]*)\]\([^()\n]+\)")
+_FIND_MD_LINK_RE = re.compile(r"\[([^\[\]\n]+)\]\([^()\n]+\)")
+_FIND_MD_REF_LINK_RE = re.compile(r"\[([^\[\]\n]+)\]\[[^\[\]\n]*\]")
+_FIND_MD_REF_DEF_RE = re.compile(r"(?m)^ {0,3}\[[^\[\]\n]+\]:[ \t]+\S[^\n]*$")
+_FIND_MD_FENCE_RE = re.compile(r"(?m)^ {0,3}(?:`{3,}|~{3,})[^\n]*$")
+_FIND_MD_PREFIX_RE = re.compile(r"(?m)^ {0,3}(?:> ?|#{1,6}[ \t]+)")
+_FIND_MD_MARKUP_RE = re.compile(r"\*\*|__|~~|`+|\*")
+_FIND_SECRET_REQ_RE = re.compile(r"\$<[A-Za-z_][A-Za-z0-9_]*>")
+_FIND_MENTION_RE = re.compile(r"([@#])<([^<>\n]+)>")
+
+
+def _parse_json_dict(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return raw
+    if not isinstance(raw, str) or not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else {}
+    except (TypeError, ValueError):
+        return {}
+
+
+def _strip_find_result_footer(text: str, content: Mapping[str, Any]) -> str:
+    footer = content.get("result_footer")
+    if isinstance(footer, str) and footer:
+        for sep in ("\n\n", "\n"):
+            suffix = f"{sep}{footer}"
+            if text.endswith(suffix):
+                return text[: -len(suffix)]
+        if text == footer:
+            return ""
+    return text
+
+
+def _replace_find_mentions(text: str, references: list[Mapping[str, Any]]) -> str:
+    if not references or ("@<" not in text and "#<" not in text):
+        return text
+    bot_names: dict[str, str] = {}
+    agent_names: dict[str, str] = {}
+    session_titles: dict[str, str] = {}
+    for ref in references:
+        kind = ref.get("kind")
+        if (
+            kind == "bot"
+            and isinstance(ref.get("handle"), str)
+            and isinstance(ref.get("display_name"), str)
+            and ref["display_name"]
+        ):
+            bot_names[ref["handle"]] = ref["display_name"]
+        elif kind == "agent" and isinstance(ref.get("name"), str):
+            name = ref["name"]
+            agent_names[name] = name
+            agent_names[name.lower()] = name
+        elif (
+            kind == "session"
+            and isinstance(ref.get("session_id"), str)
+            and ref.get("openable") is True
+        ):
+            sid = ref["session_id"]
+            session_titles[sid] = str(ref.get("title") or sid)
+
+    def _sub(match: re.Match[str]) -> str:
+        trigger, raw_inner = match.group(1), match.group(2).strip()
+        if trigger == "#":
+            title = session_titles.get(raw_inner)
+            return f"#{title}" if title else match.group(0)
+        if raw_inner.startswith("bot:"):
+            handle = raw_inner[4:].strip()
+            name = bot_names.get(handle)
+            return f"@{name}" if name else match.group(0)
+        if raw_inner.startswith("agent:"):
+            raw_agent = raw_inner[6:].strip()
+            name = agent_names.get(raw_agent) or agent_names.get(raw_agent.lower())
+            return f"@{name}" if name else match.group(0)
+        name = agent_names.get(raw_inner) or agent_names.get(raw_inner.lower())
+        return f"@{name}" if name else match.group(0)
+
+    return _FIND_MENTION_RE.sub(_sub, text)
+
+
+def _normalize_find_text(text: str, content: Mapping[str, Any]) -> str:
+    """Lightly normalize stored transcript text: strip result footer, drop Markdown
+    markup characters and link URLs, and replace mention tokens with resolved names."""
+    out = _strip_find_result_footer(text, content)
+    raw_refs = content.get("references")
+    refs = [r for r in raw_refs if isinstance(r, Mapping)] if isinstance(raw_refs, list) else []
+    out = _replace_find_mentions(out, refs)
+    out = _FIND_SECRET_REQ_RE.sub("", out)
+    out = _FIND_PROXY_IMG_RE.sub("", out)
+    out = _FIND_MD_IMG_RE.sub(r"\1", out)
+    out = _FIND_MD_LINK_RE.sub(r"\1", out)
+    out = _FIND_MD_REF_LINK_RE.sub(r"\1", out)
+    out = _FIND_MD_REF_DEF_RE.sub("", out)
+    out = _FIND_MD_FENCE_RE.sub("", out)
+    out = _FIND_MD_PREFIX_RE.sub("", out)
+    out = _FIND_MD_MARKUP_RE.sub("", out)
+    return out
+
+
+def _is_searchable_transcript_row(
+    row: Mapping[str, Any],
+    metadata: Mapping[str, Any],
+    *,
+    include_harness: bool,
+) -> bool:
+    msg_type = str(row.get("type") or "")
+    if not include_harness and msg_type in (HARNESS_TYPE, VAULT_TYPE):
+        return False
+    if (
+        msg_type == NOTIFY_TYPE
+        and row.get("author") == HARNESS_TYPE
+        and isinstance(metadata.get("mobile_request"), Mapping)
+    ):
+        return False
+    return True
+
+
+def find_in_session(
+    conn: Connection,
+    *,
+    session_id: str,
+    query: str,
+    types: Optional[Iterable[str]] = None,
+    include_harness: bool = True,
+    authorization_context: AuthorizationContext | None = None,
+) -> dict[str, Any]:
+    """Find case-insensitive substring occurrences within one session's rendered transcript.
+
+    Streams fixed-size batches of ``session_id`` via ``ix_messages_session_transcript_id`` over
+    :data:`TRANSCRIPT_TYPES` (excluding hidden ``assistant`` / ``tool_call`` /
+    ``agent_initiated`` rows), ordered chronologically by
+    ``(coalesce(delivered_at, created_at), id)`` to match :func:`list_session_messages`.
+    """
+    raw_query = query or ""
+    if not raw_query.strip():
+        return {"matches": [], "total": 0}
+
+    type_list = list(types if types is not None else TRANSCRIPT_TYPES)
+    if not type_list:
+        return {"matches": [], "total": 0}
+
+    order_value = transcript_order_value()
+    stmt = (
+        select(
+            messages.c.id,
+            messages.c.author,
+            messages.c.source,
+            messages.c.type,
+            messages.c.content_text,
+            messages.c.content_json,
+            messages.c.metadata_json,
+        )
+        .where(messages.c.session_id == session_id)
+        .where(messages.c.type.in_(type_list))
+        .order_by(order_value.asc(), messages.c.id.asc())
+    )
+
+    needle = raw_query.lower()
+    matched: list[dict[str, Any]] = []
+    total = 0
+
+    result = conn.execute(stmt).mappings()
+    try:
+        while True:
+            batch = result.fetchmany(_FIND_BATCH_SIZE)
+            if not batch:
+                break
+
+            candidates: list[dict[str, Any]] = []
+            mention_candidates: list[dict[str, Any]] = []
+            for row in batch:
+                metadata = _parse_json_dict(row.get("metadata_json"))
+                if not _is_searchable_transcript_row(row, metadata, include_harness=include_harness):
+                    continue
+                content = _parse_json_dict(row.get("content_json"))
+                fallback = content.get("text") if isinstance(content.get("text"), str) else ""
+                text = row.get("content_text") or fallback or ""
+                if not text:
+                    continue
+                # Never trust persisted mention display names or openable flags before live
+                # caller-scoped enrichment: agent/harness rows resolve solely from live DB
+                # state, and user rows strip stored titles/bot display names until re-verified.
+                author = str(row.get("author") or "").strip()
+                had_stored_refs = isinstance(content.get("references"), list)
+                if author in {"agent", "harness"}:
+                    content.pop("references", None)
+                elif had_stored_refs:
+                    content["references"] = [
+                        {k: v for k, v in ref.items() if k not in ("openable", "display_name")}
+                        if isinstance(ref, dict)
+                        else ref
+                        for ref in content["references"]
+                    ]
+                entry = {
+                    "id": row["id"],
+                    "author": row.get("author"),
+                    "source": row.get("source"),
+                    "type": row.get("type"),
+                    "text": text,
+                    "content": content,
+                    "metadata": metadata,
+                }
+                candidates.append(entry)
+                if "@<" in text or "#<" in text or had_stored_refs:
+                    mention_candidates.append(entry)
+
+            if mention_candidates:
+                from core.mention_resolution import enrich_message_rows_in_conn
+
+                enrich_message_rows_in_conn(
+                    conn,
+                    mention_candidates,
+                    authorization_context=authorization_context,
+                )
+
+            for entry in candidates:
+                normalized = _normalize_find_text(entry["text"], entry["content"])
+                count = normalized.lower().count(needle)
+                if count <= 0:
+                    continue
+                matched.append({"message_id": entry["id"], "count": count})
+                total += count
+    finally:
+        result.close()
+
+    return {"matches": matched, "total": total}
+
 def _message_write_metadata(
     metadata: dict[str, Any] | None,
     *,
