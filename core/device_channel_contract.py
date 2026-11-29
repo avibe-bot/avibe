@@ -5,7 +5,6 @@ from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
 from core.mobile_health_contract import METRICS, MobileError, metrics, object_fields, text, timezone_name, validate_result
-from storage.system_schedule_service import _canonical_receipt, SystemScheduleServiceError
 
 SCHEDULE = frozenset({'alarm.create', 'alarm.cancel', 'reminder.create', 'reminder.cancel'})
 HEALTH = frozenset({'health.connect', 'health.refresh'})
@@ -69,6 +68,7 @@ def health_args(operation, args, confirmed):
 
 
 def schedule_outcome(row, item, receipt):
+    from storage.system_schedule_service import _canonical_receipt, SystemScheduleServiceError
     try:
         receipt = _canonical_receipt(receipt).payload
     except SystemScheduleServiceError:

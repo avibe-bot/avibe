@@ -6208,8 +6208,11 @@ class ScheduledTaskService:
                 )
             self._job_signatures[task.id] = signature
 
+        from core import device_channel_release
         for job in list(self.scheduler.get_jobs()):
-            if job.id not in desired_job_ids and job.id not in {_MOBILE_PAIRED_JOB, _MOBILE_RECOVERY_JOB, _DEVICE_CHANNEL_WAKE}:
+            if device_channel_release.SHIPS_V1 and job.id == _DEVICE_CHANNEL_WAKE:
+                continue
+            if job.id not in desired_job_ids and job.id not in {_MOBILE_PAIRED_JOB, _MOBILE_RECOVERY_JOB}:
                 self.scheduler.remove_job(job.id)
                 self._one_shot_job_identities.pop(job.id, None)
         for task_id in set(self._job_ids) - desired_ids:
