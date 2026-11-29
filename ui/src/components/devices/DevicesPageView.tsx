@@ -28,7 +28,7 @@ import { SUPPORT_EMAIL } from '@/lib/support';
 import { claimProblemText, unbindNameKeptText } from './texts';
 import {
   RECENT_ACTIVITY_LIMIT, TESTFLIGHT_INVITE_URL, activityText, functionControl, instanceUrl, lockedOutCount,
-  newestFirst, othersSignedIn, remoteDevices, signOutNeedsConfirm,
+  newestFirst, othersSignedIn, remoteDevices,
 } from './rules';
 import type {
   AddKind, Device, DeviceActivity, DeviceFunction, DevicesConfirm, FunctionKind, OptimizeState, ProxyAccess, Reach,
@@ -634,7 +634,6 @@ export function DevicesPageView({
   const self = devices.find((each) => each.self);
   const host = devices.find((each) => each.kind === 'host');
   const selfName = self && self.kind !== 'host' ? deviceName(t, self) : null;
-  const othersSyncHealth = (bulk === 'all_remote' ? remote : signedIn).some(signOutNeedsConfirm);
   // Until a device besides the computer that runs Avibe is listed, the way to add one is in the list.
   const onlyHost = mine.every((each) => each.kind === 'host');
   const locked = lockedOutCount(devices);
@@ -811,14 +810,6 @@ export function DevicesPageView({
 
       {add && on && !onlyHost && <AddDevice kind={add} host={reach.host} account={account} actions={actions} />}
       {opened && !confirm && <DeviceDetail device={opened} account={account} member={!owner} actions={actions} />}
-      {opened && confirm === 'remove' && (
-        <Confirm
-          title={t('devices.confirm.removeTitle', { name: deviceName(t, opened) })}
-          body={t('devices.confirm.removeBody')}
-          action={t('devices.confirm.removeAction')}
-          {...confirmProps}
-        />
-      )}
       {(opened && confirm === 'health-off' || unlinkedOpen) && (
         <Confirm title={t('devices.confirm.healthOffTitle')} body={t('devices.confirm.healthOffBody')} action={t('devices.confirm.healthOffAction')} {...confirmProps} />
       )}
@@ -832,8 +823,8 @@ export function DevicesPageView({
         <Confirm
           title={t('devices.confirm.removeOthersTitle')}
           body={account
-            ? t(othersSyncHealth ? 'devices.confirm.removeOthersBodyHealth' : 'devices.confirm.removeOthersBody', { count: signedIn.length, account })
-            : t(othersSyncHealth ? 'devices.confirm.removeOthersBodyHealthPlain' : 'devices.confirm.removeOthersBodyPlain', { count: signedIn.length })}
+            ? t('devices.confirm.removeOthersBody', { count: signedIn.length, account })
+            : t('devices.confirm.removeOthersBodyPlain', { count: signedIn.length })}
           action={t('devices.confirm.removeOthersAction')}
           {...confirmProps}
         />
@@ -841,7 +832,7 @@ export function DevicesPageView({
       {confirm === 'remove-all-remote' && (
         <Confirm
           title={t('devices.confirm.removeAllRemoteTitle')}
-          body={t(othersSyncHealth ? 'devices.confirm.removeAllRemoteBodyHealth' : 'devices.confirm.removeAllRemoteBody')}
+          body={t('devices.confirm.removeAllRemoteBody')}
           action={t('devices.confirm.removeOthersAction')}
           {...confirmProps}
         />
