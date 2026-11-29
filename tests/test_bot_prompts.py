@@ -57,19 +57,6 @@ def test_the_roster_lists_each_bot_once_as_a_bot():
     assert "an untyped `@<name>` in older messages is an Agent." in roster
 
 
-@pytest.mark.parametrize("bot", [_MAIN, _CSO], ids=["main", "custom"])
-def test_only_a_worker_is_told_it_can_just_do_what_it_readily_can(bot):
-    # A Bot's own section says it does no work itself beyond one read or command; the roster every Session carries
-    # must not tell it otherwise, while an ordinary Session keeps the sentence.
-    ending = "or when another mind makes the result better"
-    clause = "; what you can readily do yourself, you can often just do."
-    worker = _blocks(enabled_agents=_ROSTER)["harness-agents-prompt"]
-    assert ending + clause in worker
-    roster = _blocks(enabled_agents=_ROSTER, bot=bot)["harness-agents-prompt"]
-    assert ending + "." in roster and "you can often just do" not in roster
-    assert roster.replace(ending + ".", ending + clause) == worker
-
-
 def test_bot_sections_appear_only_for_a_bot_and_the_main_section_only_for_the_main_bot():
     worker = _blocks(enabled_agents=_ROSTER)
     assert not {"bot-identity-prompt", "bot-memory-prompt", "bot-main-prompt", "bot-harness-prompt"} & set(worker)
@@ -181,22 +168,23 @@ def test_bot_prompts_match_their_plan_drafts(source, heading):
 
 
 @pytest.mark.parametrize("bot", [_MAIN, _CSO], ids=["main", "custom"])
-def test_every_bot_keeps_the_boundary_once_with_its_reason(bot):
-    """Owner decisions (bots.md D9): a Bot does not do the work itself (2026-11-09); a fact one command or read
-    settles is checked first-hand and anything longer goes to a Session (2026-11-18); a search or a comparison is
-    not one read (2026-11-19). Reworked 2026-11-30 to give the reason instead of the rule."""
+def test_every_bot_keeps_the_owner_approved_opening_once(bot):
+    """Owner, 2026-11-30 01:12 (「就按这个改」): the Bot's boundary is given by its reason. It replaces "you do no work
+    yourself" (2026-11-09) and the one-read rule (2026-11-18/19), and Bots and workers now read the same roster."""
     blocks = _blocks(enabled_agents=_ROSTER, bot=bot)
     shared = blocks["bot-harness-prompt"]
     bot_text = "".join(text for module, text in blocks.items() if module.startswith("bot-"))
-    for line in (
-        "the work itself happens in Sessions you bring in.",
-        "so work done here costs the most, and while you work everyone who writes to you waits.",
-        "Check a fact yourself when one read or command settles it; anything that takes searching, comparing or"
-        " several steps goes to a Session",
-        "say so when you pass on what someone else said.",
-    ):
-        assert bot_text.count(line) == 1 and line in shared
-    assert "you do no work yourself" not in shared
+    opening = (
+        "You talk with the user, decide with them, and keep your memory. Your conversation is permanent and long:"
+        " every step you take here re-reads all of it, and while you work the user waits. So do here what is quick,"
+        " and for anything longer work with a Session that can give it full attention, in a Project that fits how"
+        " long the matter will last. What the user brings stays yours to see through, whoever does the parts."
+    )
+    assert bot_text.count(opening) == 1 and shared.startswith("## How you work\n" + opening)
+    assert "you do no work yourself" not in bot_text and "is not one read" not in bot_text
+    assert "say so when you pass on a Session's word." in shared
+    worker = _blocks(enabled_agents=_ROSTER)["harness-agents-prompt"]
+    assert blocks["harness-agents-prompt"] == worker
 
 
 @pytest.mark.parametrize("bot", [_MAIN, _CSO], ids=["main", "custom"])
@@ -226,8 +214,8 @@ def test_every_bot_keeps_the_brief_and_user_message_rules_once(bot):
     bot_text = "".join(text for module, text in blocks.items() if module.startswith("bot-"))
     for line in (
         "say the goal, what is decided, what it may decide without you, and what to report.",
-        "When they write while you are working, answer them first; otherwise write only what changes what they will"
-        " do or decide.",
+        "When they write while you work, answer them first; before sending them a message, ask whether it changes what"
+        " they will do or decide.",
     ):
         assert bot_text.count(line) == 1 and line in shared
 
