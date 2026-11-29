@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { test } from 'node:test'
 
+import { bootstrapCardMarkup } from '../../ui/src/desktop/bootstrapDom.ts'
 import { projectBootstrapCard, type BootstrapCatalog } from '../../ui/src/desktop/bootstrapView.ts'
 
 async function loadCatalog(locale: 'en' | 'zh'): Promise<BootstrapCatalog> {
@@ -9,8 +10,13 @@ async function loadCatalog(locale: 'en' | 'zh'): Promise<BootstrapCatalog> {
   return JSON.parse(source).desktopBootstrap as BootstrapCatalog
 }
 
-test('desktop/index.html hides the origin row before the first status event arrives', async () => {
+test('desktop/index.html matches the shared shipped bootstrap markup and starts with origin hidden', async () => {
   const html = await readFile(new URL('../index.html', import.meta.url), 'utf8')
+  const expectedMain = bootstrapCardMarkup('/src-tauri/icons/128x128.png')
+  assert.ok(
+    html.includes(expectedMain),
+    'desktop/index.html <main> must stay identical to bootstrapCardMarkup so design frames render the shipped DOM',
+  )
   assert.match(html, /<p\b[^>]*\bid="origin-row"[^>]*\bhidden\b[^>]*>\s*<code\b[^>]*\bid="origin"[^>]*><\/code>\s*<\/p>/)
 })
 

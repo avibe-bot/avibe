@@ -1,6 +1,7 @@
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 
+import { applyBootstrapCardView, bindBootstrapCard } from '@/desktop/bootstrapDom'
 import {
   projectBootstrapCard,
   selectLocale,
@@ -17,14 +18,8 @@ declare const __DESKTOP_BOOTSTRAP_CATALOGS__: Record<'en' | 'zh', BootstrapCatal
 const STATUS_EVENT = 'bootstrap-status'
 
 const root = document.documentElement
-const messageEl = requireElement('message')
-const originRowEl = requireElement('origin-row')
-const originEl = requireElement('origin')
-const trackEl = requireElement('track')
-const actionsEl = requireElement('actions')
-const hintEl = requireElement('hint')
-const retryEl = requireElement<HTMLButtonElement>('retry')
-const helpEl = requireElement<HTMLButtonElement>('help')
+const card = bindBootstrapCard(document, root)
+const { hintEl, retryEl, helpEl } = card
 const locale = selectLocale(navigator.languages)
 const catalog = __DESKTOP_BOOTSTRAP_CATALOGS__[locale]
 
@@ -38,9 +33,6 @@ let unavailable = false
 let lastStatus: BootstrapStatus | null = null
 
 root.lang = locale
-hintEl.textContent = catalog.slowStart
-retryEl.textContent = catalog.retry
-helpEl.textContent = catalog.installationHelp
 applyView(projectBootstrapCard(null, catalog, { slow: false, unavailable: false }))
 let slowTimer = 0
 startSlowClock()
@@ -55,24 +47,8 @@ function startSlowClock(): void {
   }, SLOW_START_MS)
 }
 
-function requireElement<T extends HTMLElement = HTMLElement>(id: string): T {
-  const element = document.getElementById(id)
-  if (!element) {
-    throw new Error(`bootstrap markup is missing #${id}`)
-  }
-  return element as T
-}
-
 function applyView(view: BootstrapCardView): void {
-  root.dataset.phase = view.phase
-  messageEl.textContent = view.message
-  originEl.textContent = view.origin ?? ''
-  originRowEl.hidden = view.origin === null
-  trackEl.hidden = !view.showTrack
-  retryEl.hidden = !view.showRetry
-  helpEl.hidden = !view.showHelp
-  actionsEl.hidden = !view.showActions
-  hintEl.hidden = !view.showHint
+  applyBootstrapCardView(card, view, catalog)
   document.title = view.documentTitle
 }
 

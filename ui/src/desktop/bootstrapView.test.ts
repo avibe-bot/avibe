@@ -1,7 +1,9 @@
+// @vitest-environment jsdom
 import { describe, expect, it } from 'vitest';
 
 import en from '../i18n/en.json';
 import zh from '../i18n/zh.json';
+import { applyBootstrapCardView, mountBootstrapCard } from './bootstrapDom';
 import {
   localizeNotice,
   projectBootstrapCard,
@@ -155,5 +157,44 @@ describe('selectLocale and localizeNotice', () => {
     expect(localizeNotice({ code: 'ready_timeout', seconds: 45 }, enCatalog)).toBe(
       enCatalog.notices.ready_timeout.replace('{{seconds}}', '45'),
     );
+  });
+});
+
+describe('mountBootstrapCard and applyBootstrapCardView', () => {
+  it('hides the origin row while starting and reveals it only for failures with a validated origin', () => {
+    const host = document.createElement('div');
+    const card = mountBootstrapCard(host, '/logo.png');
+
+    applyBootstrapCardView(
+      card,
+      projectBootstrapCard(status({ phase: 'starting', origin: LOOPBACK_ORIGIN, notice: { code: 'starting' } }), zhCatalog),
+      zhCatalog,
+    );
+    expect(card.phaseTarget.dataset.phase).toBe('starting');
+    expect(card.originRowEl.hidden).toBe(true);
+    expect(card.originEl.textContent).toBe('');
+    expect(card.trackEl.hidden).toBe(false);
+
+    applyBootstrapCardView(
+      card,
+      projectBootstrapCard(
+        status({ phase: 'failed', origin: LOOPBACK_ORIGIN, notice: { code: 'ready_timeout', seconds: 120 }, retryable: true }),
+        zhCatalog,
+      ),
+      zhCatalog,
+    );
+    expect(card.phaseTarget.dataset.phase).toBe('failed');
+    expect(card.originRowEl.hidden).toBe(false);
+    expect(card.originEl.textContent).toBe(LOOPBACK_ORIGIN);
+    expect(card.trackEl.hidden).toBe(true);
+    expect(card.actionsEl.hidden).toBe(false);
+
+    applyBootstrapCardView(
+      card,
+      projectBootstrapCard(status({ phase: 'failed', origin: LOOPBACK_ORIGIN }), zhCatalog, { unavailable: true }),
+      zhCatalog,
+    );
+    expect(card.originRowEl.hidden).toBe(true);
+    expect(card.originEl.textContent).toBe('');
   });
 });

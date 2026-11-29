@@ -1,0 +1,237 @@
+/*
+ * Shipped Desktop App bootstrap card styles (`desktop/index.html` and
+ * `ui/design/frames/desktop/bootstrap.design.tsx`).
+ *
+ * Scoped under `.desktop-bootstrap` so eager stylesheet loading in the design
+ * canvas cannot affect Workbench classes.
+ */
+
+.desktop-bootstrap {
+  --desktop-bootstrap-track: color-mix(in srgb, var(--foreground) 6%, transparent);
+  --desktop-bootstrap-card-shadow: 0 32px 64px -12px rgba(91, 255, 160, 0.078);
+  --desktop-bootstrap-radius: 8px;
+
+  box-sizing: border-box;
+  width: 100%;
+  height: 100%;
+  flex: 1;
+  display: grid;
+  place-items: center;
+  padding: 32px;
+  background: var(--background);
+  color: var(--foreground);
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+  -webkit-user-select: none;
+  user-select: none;
+  cursor: default;
+}
+
+.desktop-bootstrap *,
+.desktop-bootstrap *::before,
+.desktop-bootstrap *::after {
+  box-sizing: border-box;
+}
+
+[data-theme='light'] .desktop-bootstrap {
+  --desktop-bootstrap-track: rgba(8, 8, 18, 0.06);
+  --desktop-bootstrap-card-shadow: 0 24px 48px -12px rgba(8, 8, 18, 0.1);
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme='dark']) .desktop-bootstrap {
+    --desktop-bootstrap-track: rgba(8, 8, 18, 0.06);
+    --desktop-bootstrap-card-shadow: 0 24px 48px -12px rgba(8, 8, 18, 0.1);
+  }
+}
+
+.desktop-bootstrap__card {
+  width: min(420px, 100%);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 16px;
+  padding: 40px 32px 32px;
+  border: 1px solid var(--border);
+  border-radius: var(--desktop-bootstrap-radius);
+  background: var(--card);
+  box-shadow: var(--desktop-bootstrap-card-shadow);
+  text-align: center;
+}
+
+/* The product mark, shown as shipped: the icon carries its own corners and
+ * background, so nothing here restyles it. */
+.desktop-bootstrap__mark {
+  display: block;
+  width: 56px;
+  height: 56px;
+}
+
+/* --- Copy ---------------------------------------------------------------- */
+
+.desktop-bootstrap__title {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 600;
+}
+
+.desktop-bootstrap__message {
+  margin: 0;
+  min-height: 42px;
+  max-width: 32ch;
+  color: var(--muted);
+}
+
+.desktop-bootstrap__hint {
+  margin: -8px 0 0;
+  max-width: 32ch;
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.desktop-bootstrap__hint[hidden] {
+  display: none;
+}
+
+[data-phase='failed'] .desktop-bootstrap__message {
+  color: var(--foreground);
+}
+
+.desktop-bootstrap__origin {
+  margin: 0;
+  min-height: 18px;
+}
+
+.desktop-bootstrap__origin[hidden] {
+  display: none;
+}
+
+.desktop-bootstrap__origin code {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--muted);
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+/* --- Progress ------------------------------------------------------------ */
+
+.desktop-bootstrap__track {
+  width: 100%;
+  height: 3px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--desktop-bootstrap-track);
+}
+
+.desktop-bootstrap__track[hidden] {
+  display: none;
+}
+
+.desktop-bootstrap__bar {
+  display: block;
+  width: 40%;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--primary);
+  animation: desktop-bootstrap-slide 1.6s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+@keyframes desktop-bootstrap-slide {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(250%);
+  }
+}
+
+[data-phase='ready'] .desktop-bootstrap__bar {
+  width: 100%;
+  animation: none;
+  transform: none;
+}
+
+/* --- Actions ------------------------------------------------------------- */
+
+.desktop-bootstrap__actions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  min-height: 38px;
+}
+
+.desktop-bootstrap__actions[hidden] {
+  display: none;
+}
+
+.desktop-bootstrap__retry,
+.desktop-bootstrap__help {
+  appearance: none;
+  margin-top: 4px;
+  padding: 0 20px;
+  height: 38px;
+  border-radius: var(--desktop-bootstrap-radius);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+  transition:
+    filter 120ms ease,
+    transform 120ms ease;
+}
+
+.desktop-bootstrap__retry {
+  border: 0;
+  background: var(--primary);
+  color: var(--primary-foreground);
+}
+
+.desktop-bootstrap__help {
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--foreground);
+}
+
+.desktop-bootstrap__retry:hover,
+.desktop-bootstrap__help:hover {
+  filter: brightness(1.08);
+}
+
+.desktop-bootstrap__retry:active,
+.desktop-bootstrap__help:active {
+  transform: translateY(1px);
+}
+
+.desktop-bootstrap__retry:focus-visible,
+.desktop-bootstrap__help:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+
+.desktop-bootstrap__retry[hidden],
+.desktop-bootstrap__help[hidden] {
+  display: none;
+}
+
+@media (max-width: 420px) {
+  .desktop-bootstrap__actions {
+    width: 100%;
+    flex-direction: column;
+  }
+
+  .desktop-bootstrap__retry,
+  .desktop-bootstrap__help {
+    width: 100%;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .desktop-bootstrap__bar {
+    width: 100%;
+    animation: none;
+    transform: none;
+  }
+}
