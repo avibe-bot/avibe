@@ -5252,22 +5252,21 @@ extension NavigationPolicyTests {
             ("cached, matched", true, true, false, false, true, false),
             ("cached, same bytes behind a redirect", true, true, true, false, false, false),
             ("cached, sign-in needed, live load held", true, false, false, true, false, false),
-            // Another build replaces the cached page live; going back may
-            // restore the cached bytes from the back-forward cache.
-            ("cached, replaced live, then back", true, true, false, false, true, true),
+            // Away to another live page and back: the cached document may
+            // come back from WebKit's back-forward cache, with no response.
+            ("cached, matched, away and back", true, true, false, false, true, true),
         ]
         for row in rows {
             let signedIn = row.signedIn
             let redirects = row.redirects
-            let back = row.back
             let server = try LocalHTTPServer { request in
                 switch request.path {
                 case "/api/session":
                     return .json(signedIn ? #"{"authenticated":true}"# : #"{"remote":true,"authenticated":false}"#)
                 case "/" where redirects:
                     return LocalHTTPResponse(status: 302, headers: [("Location", "/landing")], body: Data())
-                case "/" where back:
-                    return .html("<!doctype html><title>new build</title>")
+                case "/other":
+                    return .html("<!doctype html><title>other</title>")
                 case "/", "/landing":
                     return .html(cached)
                 default:
@@ -5306,16 +5305,21 @@ extension NavigationPolicyTests {
             try await waitUntil { events.contains { $0.stage == .finished } }
             if row.back {
                 let webView = try primaryWebView(of: controller)
-                try await waitUntil { events.contains { $0.stage == .finished && !$0.fromCache } }
+                try await waitUntil { controller.hasLivePrimaryDocument }
+                // A mark only the cached page's own document carries.
+                _ = try await webView.evaluateJavaScript("window.shownFromCache = true; true")
+                var before = events.count
+                _ = try await webView.evaluateJavaScript("location.href = '/other'; true")
+                try await waitUntil { events.dropFirst(before).contains { $0.stage == .finished } }
                 XCTAssertTrue(controller.hasLivePrimaryDocument, row.name)
                 XCTAssertTrue(webView.canGoBack, row.name)
-                let before = events.count
+                before = events.count
                 webView.goBack()
                 try await waitUntil { events.dropFirst(before).contains { $0.stage == .finished } }
-                // Restored from the back-forward cache: the cached bytes,
-                // never matched, are no live document. Loaded again: live.
-                let title = try await webView.evaluateJavaScript("document.title") as? String
-                XCTAssertEqual(controller.hasLivePrimaryDocument, title != "cached", row.name)
+                // Restored as it was (the mark is there): no live document.
+                // Loaded again from the instance: live.
+                let restored = try await webView.evaluateJavaScript("window.shownFromCache === true") as? Bool
+                XCTAssertEqual(controller.hasLivePrimaryDocument, restored != true, row.name)
             } else if row.live {
                 try await waitUntil { controller.hasLivePrimaryDocument }
             } else {
