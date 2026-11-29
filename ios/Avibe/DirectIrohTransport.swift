@@ -376,6 +376,19 @@ final class DirectIrohTransport {
 
     /// Consecutive failures: the index into the retry ladder.
     private var failures = 0
+    /// Dials in a row that connected and whose probe got no `200`, for one
+    /// instance on one network, and the time before which it is not dialled
+    /// again (`DirectIrohTiming.probeHoldAfter`). Kept across everything
+    /// that restarts the ladder.
+    private struct ProbeFailures {
+        let host: String
+        let store: UUID
+        /// The network they were counted on (`DirectIrohNetworkMonitoring.identity`).
+        let network: Data?
+        var count: Int
+        var holdUntil: TimeInterval?
+    }
+    private var probeFailures: ProbeFailures?
     private var pageRetries = 0
     private var isSpacingFailureProbes = false
     /// The highest path generation seen in a tag, and the lowest still
@@ -612,6 +625,14 @@ final class DirectIrohTransport {
             !isInBackground,
             DirectIrohProbe.connectHead(for: selection.host) != nil
         else {
+            return
+        }
+        if session == nil, let wait = probeHoldRemaining() {
+            // The last links to this instance connected and carried
+            // nothing: whatever asked now (a new selection, a return, an
+            // update of the same network, the ladder), the rendezvous is
+            // asked and the instance dialled when the wait is over.
+            scheduleFetch(after: wait)
             return
         }
         let key: DirectIrohLaunchKey
@@ -887,7 +908,59 @@ final class DirectIrohTransport {
         let ladder = timing.retryLadder
         let delay = ladder.isEmpty ? 1 : ladder[min(failures, ladder.count - 1)]
         failures += 1
-        scheduleFetch(after: delay)
+        scheduleFetch(after: max(delay, probeHoldRemaining() ?? 0))
+    }
+
+    // MARK: A link that connects and carries nothing
+
+    /// A dial connected and its probe then ended without the instance's
+    /// `200`. From the `probeHoldAfter`th in a row, for this instance on
+    /// this network, the next dial waits.
+    private func probeFailedAfterConnecting() {
+        guard let selection else {
+            return
+        }
+        let network = network.identity()
+        var counted = ProbeFailures(
+            host: selection.host, store: selection.storeIdentifier, network: network, count: 0, holdUntil: nil
+        )
+        if let known = probeFailures,
+           known.host == counted.host, known.store == counted.store, known.network == network {
+            counted = known
+        }
+        counted.count += 1
+        let waits = timing.probeHoldSeconds
+        if counted.count >= timing.probeHoldAfter, !waits.isEmpty {
+            let wait = waits[min(counted.count - timing.probeHoldAfter, waits.count - 1)]
+            counted.holdUntil = uptime() + wait
+            Self.logger.info(
+                "Direct transport: \(counted.count, privacy: .public) links connected and carried nothing; the next dial waits \(Int(wait), privacy: .public) s"
+            )
+        }
+        probeFailures = counted
+    }
+
+    /// How long the selected instance is not to be dialled yet, if at all.
+    /// The count is the instance's on the network it was made on: asked for
+    /// another instance or on another network, it is dropped.
+    private func probeHoldRemaining() -> TimeInterval? {
+        guard let known = probeFailures else {
+            return nil
+        }
+        guard
+            let selection,
+            known.host == selection.host,
+            known.store == selection.storeIdentifier,
+            known.network == network.identity()
+        else {
+            probeFailures = nil
+            return nil
+        }
+        guard let until = known.holdUntil else {
+            return nil
+        }
+        let remaining = until - uptime()
+        return remaining > 0 ? remaining : nil
     }
 
     private func scheduleFetch(after seconds: TimeInterval) {
@@ -1020,12 +1093,13 @@ final class DirectIrohTransport {
                     }
                 )
             }
+            // The handshake already proves the identity that was dialled;
+            // this is the second line.
+            guard connection.remoteEndpointID == offer.endpointID else {
+                connection.close()
+                throw DirectIrohError.wrongPeer
+            }
             do {
-                // The handshake already proves the identity that was
-                // dialled; this is the second line.
-                guard connection.remoteEndpointID == offer.endpointID else {
-                    throw DirectIrohError.wrongPeer
-                }
                 try await DirectIrohProbe.run(
                     on: connection,
                     host: host,
@@ -1034,7 +1108,7 @@ final class DirectIrohTransport {
                 )
             } catch {
                 connection.close()
-                throw error
+                throw ProbeFailure(underlying: error)
             }
             return .success(Link(endpoint: endpoint, connection: connection))
         } catch {
@@ -1044,7 +1118,24 @@ final class DirectIrohTransport {
             Task {
                 await endpoint.close()
             }
-            return .failure(DialFailure(underlying: error, local: local))
+            let probe = error as? ProbeFailure
+            return .failure(DialFailure(
+                underlying: probe?.underlying ?? error, local: local, carriedNothing: probe?.isVerdict ?? false
+            ))
+        }
+    }
+
+    /// The probe of a connection that had just been made did not end with
+    /// the instance's `200`.
+    private struct ProbeFailure: Error {
+        let underlying: Error
+
+        /// Whether that says something of the link: it does unless the
+        /// probe was not allowed to finish (the answer's lifetime ran out,
+        /// or the dial was given up).
+        var isVerdict: Bool {
+            let own = underlying as? DirectIrohError
+            return own != .stale && own != .cancelled && !(underlying is CancellationError)
         }
     }
 
@@ -1053,6 +1144,8 @@ final class DirectIrohTransport {
     private struct DialFailure: Error {
         let underlying: Error
         let local: DirectAddressFamilies?
+        /// The dial connected, and its probe then got no `200`.
+        let carriedNothing: Bool
     }
 
     /// Records how an attempt ended, for `pathDiagnostics` and the log.
@@ -1083,6 +1176,11 @@ final class DirectIrohTransport {
         guard case .success(let link) = outcome else {
             if case .failure(let failure) = outcome {
                 recordAttempt(offer, local: (failure as? DialFailure)?.local, path: nil)
+                // A dial that did not connect is not one of them, and
+                // ends nothing: only a dial that passes does.
+                if (failure as? DialFailure)?.carriedNothing == true {
+                    probeFailedAfterConnecting()
+                }
             }
             Self.logger.info("Direct transport: no path to the instance")
             dropLease()
@@ -1098,6 +1196,7 @@ final class DirectIrohTransport {
             authority: DirectIrohAuthority(deadline: accepted.deadline, clock: uptime)
         )
         self.session = session
+        probeFailures = nil
         session.lastPath = link.connection.selectedPath
         recordAttempt(offer, local: link.endpoint.localFamilies, path: session.lastPath)
         watchPath(of: session)
