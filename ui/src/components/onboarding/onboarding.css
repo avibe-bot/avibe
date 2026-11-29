@@ -1780,35 +1780,6 @@
   cursor: pointer;
   transition: border-color var(--motion-duration-fast) var(--motion-ease-enter);
 }
-.onboarding-model-choice--compact {
-  width: auto;
-  min-height: 32px;
-  height: 32px;
-  padding: 0 10px;
-  gap: 6px;
-  border-radius: 8px;
-}
-.onboarding-model-choice--compact .onboarding-model-choice-compact-text {
-  display: inline-flex;
-  flex-direction: row;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-}
-.onboarding-model-choice--compact strong {
-  font-size: 12px;
-  line-height: 16px;
-  max-width: 150px;
-}
-.onboarding-model-choice--compact small {
-  font-size: 11px;
-  line-height: 14px;
-  color: var(--muted);
-}
-.onboarding-model-choice--compact .onboarding-model-choice-pending {
-  width: 84px;
-  height: 11px;
-}
 .onboarding-model-choice:hover:not(:disabled) { border-color: var(--ob-active-border); }
 .onboarding-model-choice:disabled { cursor: default; color: var(--muted); }
 /* Switched off, the row is a statement rather than a control, so it steps back to the
@@ -1845,6 +1816,35 @@
   text-overflow: ellipsis;
 }
 .onboarding-model-choice > svg { flex-shrink: 0; color: var(--muted); }
+.onboarding-model-choice.onboarding-model-choice--compact {
+  width: auto;
+  min-height: 32px;
+  height: 32px;
+  padding: 0 10px;
+  gap: 6px;
+  border-radius: 8px;
+}
+.onboarding-model-choice.onboarding-model-choice--compact > .onboarding-model-choice-compact-text {
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.onboarding-model-choice.onboarding-model-choice--compact strong {
+  font-size: 12px;
+  line-height: 16px;
+  max-width: 150px;
+}
+.onboarding-model-choice.onboarding-model-choice--compact small {
+  font-size: 11px;
+  line-height: 14px;
+  color: var(--muted);
+}
+.onboarding-model-choice.onboarding-model-choice--compact .onboarding-model-choice-pending {
+  width: 84px;
+  height: 11px;
+}
 /* A built-in assistant with no model yet offers the first models it could run on, in
    one framed list with the way to the rest under a hairline. Each row is a method row's
    height: the model on the left, who supplies it on the right. */
@@ -1936,12 +1936,18 @@ details.onboarding-assistant-note > summary { cursor: pointer; }
 /* On the card's bottom edge, which is where the reference draws them: the note above
    is what varies in length — one line in Chinese, two in English — and letting that
    decide where the methods start leaves the cards with different floors. */
-.onboarding-assistant-actions {
+.onboarding-assistant-actions:not(.onboarding-row-actions) {
   margin-top: auto;
   display: flex;
   flex-direction: column;
   align-items: stretch;
   gap: var(--ob-method-gap);
+}
+.onboarding-row-actions .onboarding-life-action {
+  height: 32px;
+  min-height: 32px;
+  padding: 0 10px;
+  background: var(--surface);
 }
 .onboarding-method-row {
   width: 100%;
