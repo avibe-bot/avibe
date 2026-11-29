@@ -15,8 +15,9 @@ import logging
 import os
 import re
 from datetime import datetime, timezone
-from typing import Any, Mapping, Optional
+from typing import Any, Awaitable, Callable, Mapping, Optional
 
+from core.agent_core.cancel import CancelToken
 from core.agent_core.messages import ToolCallBlock
 from core.agent_core.tools.args import (
     ToolInputError,
@@ -348,9 +349,21 @@ class BashTool:
         output = JobOutput(self._jobs, job_id)
         # watch=true still lets a command that ends at once report its own result instead of becoming a Watch.
         window: Optional[float] = min(self._window_s, _WATCH_GRACE_S) if watch else self._window_s
+        last_progress = ""
+
+        async def refresh() -> None:
+            nonlocal last_progress
+            if ctx.on_progress is not None and await output.poll_off_loop():
+                tail = output.snapshot().content
+                if tail != last_progress:
+                    last_progress = tail
+                    ctx.on_progress(tail)
+
         handover_error: Optional[Exception] = None
         while True:
-            status = await self._wait_in_foreground(job_id, window, ctx, output)
+            status = await self._wait_in_foreground(
+                job_id, window, ctx.cancel, refresh if ctx.on_progress is not None else None
+            )
 
             if status is not None and status.state == "gone":
                 # Whoever stopped the job recorded why; the job host or its wrapper may have stopped it first.
@@ -389,32 +402,24 @@ class BashTool:
         return None, error
 
     async def _wait_in_foreground(
-        self, job_id: str, window: Optional[float], ctx: ToolContext, output: JobOutput
+        self, job_id: str, window: Optional[float], cancel: CancelToken, refresh: Optional[Callable[[], Awaitable[None]]]
     ) -> Optional[JobStatus]:
         """Keep the completion wait (and its probe backoff) alive across output refreshes."""
-        if ctx.cancel.cancelled:
+        if cancel.cancelled:
             return None
         waiting = asyncio.create_task(self._jobs.wait(job_id, deadline_s=window))
-        cancelled = asyncio.create_task(ctx.cancel.wait())
-        last_progress = ""
-        tick = _PROGRESS_INTERVAL_S if ctx.on_progress is not None else None
+        cancelled = asyncio.create_task(cancel.wait())
+        tick = _PROGRESS_INTERVAL_S if refresh is not None else None
         try:
-            while not ctx.cancel.cancelled:
+            while not waiting.done() and not cancel.cancelled:
                 done, _ = await asyncio.wait({waiting, cancelled}, timeout=tick, return_when=asyncio.FIRST_COMPLETED)
-                if done:
-                    break
-                if ctx.on_progress is not None and await output.poll_off_loop():
-                    tail = output.snapshot().content
-                    if tail != last_progress:
-                        last_progress = tail
-                        ctx.on_progress(tail)
-                if waiting.done():
-                    # If the window ended *during* a slow output refresh, its running status may
-                    # be stale. Probe once at handover rather than detach a command that finished.
-                    if waiting.result().state == "running" and not ctx.cancel.cancelled:
-                        waiting = asyncio.create_task(self._jobs.wait(job_id, deadline_s=0))
-                        await asyncio.wait({waiting, cancelled}, return_when=asyncio.FIRST_COMPLETED)
-                    break
+                if not done and refresh is not None:
+                    await refresh()
+            # A running sample may predate the window's end (probe delivery or output refresh
+            # can be delayed). Check once at handover, never once per progress tick.
+            if not cancel.cancelled and waiting.result().state == "running":
+                waiting = asyncio.create_task(self._jobs.wait(job_id, deadline_s=0))
+                await asyncio.wait({waiting, cancelled}, return_when=asyncio.FIRST_COMPLETED)
         finally:
             for task in (waiting, cancelled):
                 if not task.done():

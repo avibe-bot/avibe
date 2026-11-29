@@ -518,7 +518,8 @@ async def test_watch_true_keeps_the_result_of_a_command_that_already_ended(tmp_p
     assert watches.by_job == {}
 
 
-async def test_handover_rechecks_a_command_that_ended_during_output_refresh(tmp_path, make_ctx, monkeypatch):
+@pytest.mark.parametrize("refreshing_output", [True, False], ids=["slow-refresh", "delayed-wait"])
+async def test_handover_rechecks_a_command_that_ended_after_last_sample(tmp_path, make_ctx, monkeypatch, refreshing_output):
     watches = Watches()
     host = _host(tmp_path, watches)
     refreshing = asyncio.Event()
@@ -526,26 +527,31 @@ async def test_handover_rechecks_a_command_that_ended_during_output_refresh(tmp_
     real_wait, real_poll = host.wait, bash_module.JobOutput.poll_off_loop
     finish = tmp_path / "finish"
 
+    async def finish_command(job_id):
+        finish.touch()
+        await hang_guard.until(lambda: host.status(job_id).state == "exited", "command to exit before handover")
+
     async def wait(job_id, *, deadline_s):
-        # Ensure the refresh spans the host's window, even on a busy machine.
-        await hang_guard.within(refreshing.wait(), "output refresh to start")
+        if refreshing_output:
+            # Ensure the refresh spans the host's window, even on a busy machine.
+            await hang_guard.within(refreshing.wait(), "output refresh to start")
         status = await real_wait(job_id, deadline_s=deadline_s)
         window_ended.set()
+        if not refreshing_output and status.state == "running":
+            await finish_command(job_id)  # Delivery of the running sample was delayed.
         return status
 
     async def poll(output):
         refreshing.set()
         await hang_guard.within(window_ended.wait(), "foreground window to expire")
-        finish.touch()
-        job_id = host.find_job(instance())
-        await hang_guard.until(lambda: host.status(job_id).state == "exited", "command to exit during refresh")
+        await finish_command(host.find_job(instance()))
         return await real_poll(output)
 
     monkeypatch.setattr(host, "wait", wait)
     monkeypatch.setattr(bash_module.JobOutput, "poll_off_loop", poll)
     result = await BashTool(host, foreground_window_s=0.05).execute(
         {"command": "while [ ! -f finish ]; do sleep 0.05; done; echo done", "timeout": 10},
-        make_ctx(on_progress=lambda _: None),
+        make_ctx(on_progress=(lambda _: None) if refreshing_output else None),
     )
 
     assert result_text(result) == "done\n"
@@ -586,6 +592,38 @@ async def test_a_failing_watch_is_tried_again_before_the_command_stays_in_the_fo
     assert result_text(result) == (
         "hi\n\n\n[Watch unavailable (watch store unavailable); the command ran in the foreground.]"
     )
+
+
+async def test_failed_handover_does_not_repeat_unchanged_progress(tmp_path, make_ctx, monkeypatch):
+    host = _host(tmp_path)
+    real_wait, real_poll = host.wait, bash_module.JobOutput.poll_off_loop
+    seen = []
+    redraw, finish = tmp_path / "redraw", tmp_path / "finish"
+
+    async def wait(job_id, *, deadline_s):
+        if deadline_s is None:  # Only redraw after falling back to the foreground.
+            redraw.touch()
+        elif deadline_s > 0:
+            await hang_guard.until(lambda: bool(seen), "initial progress update")
+        return await real_wait(job_id, deadline_s=deadline_s)
+
+    async def poll(output):
+        changed = await real_poll(output)
+        if changed and redraw.exists():
+            finish.touch()
+        return changed
+
+    monkeypatch.setattr(host, "wait", wait)
+    monkeypatch.setattr(bash_module.JobOutput, "poll_off_loop", poll)
+    command = (
+        "printf working; while [ ! -f redraw ]; do sleep 0.05; done; "
+        "printf '\\rworking'; while [ ! -f finish ]; do sleep 0.05; done"
+    )
+    result = await BashTool(host, foreground_window_s=0.05).execute(
+        {"command": command, "timeout": 10}, make_ctx(on_progress=seen.append)
+    )
+    assert not result.is_error
+    assert seen == ["working"]
 
 
 async def test_without_a_watch_the_command_stays_in_the_foreground(tmp_path, make_ctx):
