@@ -1,0 +1,39 @@
+# Temporary, on this PR only: renders the App Store screenshot frames and uploads them.
+# Removed before merge.
+name: appstore-shots
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/appstore-shots.yml"
+      - "ui/design/frames/appstore/**"
+
+permissions:
+  contents: read
+
+jobs:
+  shots:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22.23.4"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - name: Install
+        working-directory: ui
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+      - name: Shoot the App Store frames at 3x, both languages
+        working-directory: ui
+        run: |
+          npm run design:shot -- appstore --scale 3 --lang en --out "$RUNNER_TEMP/shots/en"
+          npm run design:shot -- appstore --scale 3 --lang zh --out "$RUNNER_TEMP/shots/zh"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: appstore-shots
+          path: ${{ runner.temp }}/shots
+          retention-days: 7
