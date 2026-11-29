@@ -53,6 +53,7 @@ def test_asr_status_exposes_the_configured_file_limit(monkeypatch):
         "app_hold_main_at_touch": True,
         "app_hold_start_ms": None,
         "app_hold_prepare_at_touch": True,
+        "client_message_id_hours": 24,
     }
 
     config.audio_asr.max_file_bytes = 160_043
@@ -65,6 +66,7 @@ def test_asr_status_exposes_the_configured_file_limit(monkeypatch):
         "app_hold_main_at_touch": True,
         "app_hold_start_ms": None,
         "app_hold_prepare_at_touch": True,
+        "client_message_id_hours": 24,
     }
 
     # The off switch for the iOS App's own hold recognition: the next read says so,
@@ -80,6 +82,7 @@ def test_asr_status_exposes_the_configured_file_limit(monkeypatch):
         "app_hold_main_at_touch": True,
         "app_hold_start_ms": None,
         "app_hold_prepare_at_touch": True,
+        "client_message_id_hours": 24,
     }
 
     # Where the main Bot's button opens the microphone in the iOS App: the next read
@@ -95,6 +98,7 @@ def test_asr_status_exposes_the_configured_file_limit(monkeypatch):
         "app_hold_main_at_touch": False,
         "app_hold_start_ms": None,
         "app_hold_prepare_at_touch": True,
+        "client_message_id_hours": 24,
     }
 
     # When a hold's microphone may start in the App, and whether it may prepare before:

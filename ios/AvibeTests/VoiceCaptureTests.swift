@@ -22,6 +22,14 @@ final class VoiceCaptureTests: XCTestCase {
         XCTAssertEqual(try status(["available": true, "consent": "declined"]).consent, .declined)
         XCTAssertEqual(try status(["available": true, "consent": NSNull()]).consent, .notAsked)
         XCTAssertFalse(try status(["available": false, "consent": "granted"]).available)
+        // How long a repeat of a send is the same send (#4526): whole hours
+        // 1 to 168; anything else, or nothing, says the instance may deliver
+        // a repeat twice.
+        XCTAssertEqual(try status(["consent": "granted", "client_message_id_hours": 24]).dedupeWindow, 24 * 3600)
+        XCTAssertNil(try status(["consent": "granted"]).dedupeWindow)
+        for bad: Any in [0, 169, true, "24", 1.5] {
+            XCTAssertNil(try status(["consent": "granted", "client_message_id_hours": bad]).dedupeWindow, "\(bad)")
+        }
         // No `consent` field: an Avibe from before the question. Never record.
         XCTAssertThrowsError(try status(["available": true])) {
             XCTAssertEqual($0 as? Failure, .olderAvibe)
@@ -1342,6 +1350,98 @@ final class VoiceCaptureTests: XCTestCase {
         XCTAssertTrue(VoiceCaptureOutbox(directory: after.outboxDirectory).entries().isEmpty)
         // Asked afresh about voice input before anything went.
         XCTAssertGreaterThanOrEqual(after.instance.statusCalls, 2)
+    }
+
+    /// 11-30: the App ended between the POST marker and the POST, and the
+    /// take was dropped as "may have arrived". An instance that takes a
+    /// repeat for the same send (#4526, `client_message_id_hours`) gets the
+    /// same POST again after the relaunch, word for word: exactly one
+    /// message, whether or not the first POST reached it.
+    func testAPostBegunWhenTheAppEndedIsMadeAgainWhereTheInstanceTakesARepeat() async throws {
+        let messages = FakeMessages()
+        for arrived in [false, true] {
+            let before = World()
+            before.instance.dictationID = "ios-action-resend-\(arrived)"
+            before.instance.messages = messages
+            let ended = before.controller()
+            await keepATake(before, ended)
+            before.instance.statusResult = .success(.init(available: true, consent: .granted, dedupeWindow: 24 * 3600))
+            before.instance.holdPost = true
+            let send = Task { await ended.sendKept(.byItself) }
+            await before.instance.untilHolding()
+            let marked = try XCTUnwrap(VoiceCaptureOutbox(directory: before.outboxDirectory).entries().first)
+            XCTAssertTrue(marked.posted)
+            XCTAssertEqual(marked.postedMessage, "hello")
+            XCTAssertEqual(marked.postedPath, "/api/sessions/ses_main")
+            // It reached the instance before the App ended, or not.
+            if arrived { messages.receive(before.instance.dictationID, "hello", to: "/api/sessions/ses_main") }
+
+            // The App ends here; a new run starts.
+            let after = World()
+            after.outboxDirectory = before.outboxDirectory
+            after.instance.dictationID = before.instance.dictationID
+            after.instance.messages = messages
+            after.instance.transcribeResult = .success("not asked again")
+            after.instance.statusResult = .success(.init(available: true, consent: .granted, dedupeWindow: 24 * 3600))
+            let controller = after.controller()
+            await controller.restoreOutbox()
+            XCTAssertEqual(after.madeWith, [before.instance.dictationID], "the same client_message_id")
+            XCTAssertEqual(after.instance.transcribed, 0, "the words as they were posted")
+            XCTAssertEqual(after.instance.posts, 1)
+            XCTAssertEqual(controller.unsentCount, 0)
+            XCTAssertTrue(VoiceCaptureOutbox(directory: after.outboxDirectory).entries().isEmpty)
+            XCTAssertFalse(after.earlier.contains { $0.contains("sendUnknown") }, "\(after.earlier)")
+            send.cancel()
+        }
+        XCTAssertEqual(messages.delivered, ["hello", "hello"], "one message per take")
+    }
+
+    /// The instance's window is counted from the first POST, an hour short:
+    /// past it a repeat could be a second message, so it is not made.
+    func testAPostBegunLongerAgoThanTheInstancesWindowIsNotMadeAgain() async {
+        var clock = Date()
+        let before = World()
+        before.now = { clock }
+        let ended = before.controller()
+        await keepATake(before, ended)
+        before.instance.statusResult = .success(.init(available: true, consent: .granted, dedupeWindow: 2 * 3600))
+        before.instance.holdPost = true
+        let send = Task { await ended.sendKept(.byItself) }
+        await before.instance.untilHolding()
+
+        clock = clock.addingTimeInterval(61 * 60)
+        let after = World()
+        after.now = { clock }
+        after.outboxDirectory = before.outboxDirectory
+        let controller = after.controller()
+        await controller.restoreOutbox()
+        XCTAssertEqual(controller.unsentCount, 0)
+        XCTAssertEqual(after.instance.posts, 0)
+        XCTAssertTrue(after.earlier.last?.contains("sendUnknown") == true, "\(after.earlier)")
+        send.cancel()
+    }
+
+    /// In the same run: a POST whose answer was lost is kept and made again
+    /// where the instance takes a repeat, and the instance has one message.
+    func testALostAnswerIsSentAgainWhereTheInstanceTakesARepeat() async {
+        let messages = FakeMessages()
+        let world = World()
+        world.instance.messages = messages
+        let controller = world.controller()
+        await keepATake(world, controller)
+        world.instance.statusResult = .success(.init(available: true, consent: .granted, dedupeWindow: 24 * 3600))
+        world.instance.postError = Failure.offline
+        await controller.sendKept(.byItself)
+        XCTAssertEqual(controller.unsentCount, 1, "kept, not dropped as may-have-arrived")
+        XCTAssertEqual(VoiceCaptureOutbox(directory: world.outboxDirectory).entries().first?.posted, true)
+
+        world.instance.postError = nil
+        let retry = controller.retryTask
+        await world.wakeRetry()
+        await retry?.value
+        XCTAssertEqual(controller.unsentCount, 0)
+        XCTAssertEqual(world.instance.transcribed, 1)
+        XCTAssertEqual(messages.delivered, ["hello"])
     }
 
     /// A message whose POST was begun when the App ended is never posted
@@ -3369,8 +3469,16 @@ private final class FakeInstance: VoiceCaptureInstance {
         if holdStatus {
             await withCheckedContinuation { held = $0 }
         }
-        return try statusResult.get()
+        let status = try statusResult.get()
+        dedupeWindow = status.dedupeWindow
+        return status
     }
+
+    var dedupeWindow: TimeInterval?
+    /// The instance's messages, where a test follows what reached it across
+    /// runs of the App: a repeat of the same take's same words within its
+    /// window is the one message it already has (#4526).
+    var messages: FakeMessages?
 
     func transcribe(audio: Data, name: String, mime: String) async throws -> String {
         if holdTranscribe {
@@ -3421,6 +3529,8 @@ private final class FakeInstance: VoiceCaptureInstance {
         if holdPost {
             await withCheckedContinuation { held = $0 }
         }
+        // It reached the instance; its answer may still be lost (`postError`).
+        messages?.receive(dictationID, text, to: sessionPath)
         if let postError { throw postError }
         posts += 1
         if postFailures > 0 {
@@ -3436,6 +3546,18 @@ private final class FakeInstance: VoiceCaptureInstance {
     var dictationID = "ios-action-fake"
     /// What each transcription returns, in order (then `transcribeResult`).
     var transcripts: [String] = []
+}
+
+/// What reached a fake instance: one message per take and words (its
+/// `client_message_id` and text), however often they were posted.
+private final class FakeMessages {
+    private var keys: Set<String> = []
+    private(set) var delivered: [String] = []
+
+    func receive(_ dictationID: String, _ text: String, to path: String) {
+        guard keys.insert("\(path)|\(dictationID)|\(text)").inserted else { return }
+        delivered.append(text)
+    }
 }
 
 private final class FakeAudio: VoiceCaptureAudio {
