@@ -987,6 +987,35 @@ final class HealthSyncTests: XCTestCase {
 
     private func isRecent(_ body: [String: Any]) -> Bool { body["stream"] as? String == "recent" }
 
+    // Observable contract: an instance that no longer offers history (a
+    // rollback) never receives an extended envelope: a queued recent file
+    // loses its `stream` key before it is sent, and progress kept for another
+    // confirmed set starts over with the instance's cursor.
+    @MainActor
+    func testWithoutTheOfferQueuedFilesLoseStreamAndAScopeChangeStartsOver() async throws {
+        let fixture = try coordinatorFixture(savedIdentity: true)
+        let store = try HealthDeviceStore(directory: fixture.directory)
+        let id = try store.enqueue(["device_seq": 1, "stream": "recent", "window": [:], "items": [], "failures": []])
+        try store.update {
+            $0.sequence = 1
+            var old = HealthHistoryState(metrics: ["steps"])
+            old.from = "2026-01-01"
+            old.sequence = 5
+            $0.history = old
+        }
+        await fixture.coordinator.resume(foreground: false)
+        try await eventually { fixture.uploader.uploads.count == 1 }
+        XCTAssertEqual(fixture.uploader.uploads[0].id, id)
+        XCTAssertNil(fixture.uploader.payload(fixture.uploader.uploads[0])["stream"])
+
+        fixture.client.historyOffer = Self.offer
+        await fixture.coordinator.resume(foreground: false)
+        try await eventually { (try? HealthDeviceStore(directory: fixture.directory).state.history?.metrics) != ["steps"] }
+        let history = try XCTUnwrap(try HealthDeviceStore(directory: fixture.directory).state.history)
+        XCTAssertNil(history.from)
+        XCTAssertEqual(history.sequence, 0)
+    }
+
     // Observable contract: observer wakes that arrive while a query runs are
     // all answered by one fresh query that starts after them, not one each in
     // a row. HealthKit fires every observer once at registration (nine types),

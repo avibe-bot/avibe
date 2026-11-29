@@ -667,7 +667,7 @@ final class HealthDataReader: HealthDataReading {
     /// Samples that count toward a day for freshness: they start before its
     /// end and end after its start, or are an instant exactly at its start.
     /// A sample ending exactly at midnight belongs to the day before.
-    static func latestSamplePredicate(from start: Date, before end: Date) -> NSPredicate {
+    nonisolated static func latestSamplePredicate(from start: Date, before end: Date) -> NSPredicate {
         NSPredicate(
             format: "%K < %@ AND (%K > %@ OR (%K == %@ AND %K == %@))",
             HKPredicateKeyPathStartDate, end as NSDate,

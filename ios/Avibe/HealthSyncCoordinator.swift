@@ -107,7 +107,6 @@ final class HealthSyncCoordinator: ObservableObject {
     /// are sent or replayed only while it is set; nil before this process's
     /// first manifest reply or when the instance offers no history.
     private(set) var historyAdvertisement: [String: Any]?
-    private var manifestAnswered = false
     /// One history slice is read at a time, only while unlocked and idle.
     private var historyTask: Task<Void, Never>?
     /// A new wake for counting history read failures: each resume.
@@ -995,7 +994,8 @@ final class HealthSyncCoordinator: ObservableObject {
             try self.requireAccount()
             let seq = try store.nextSequence()
             var payload = window.payload(sequence: seq)
-            if recent { payload["stream"] = "recent" }
+            // Read the offer again: a manifest without it may have come back during the query.
+            if recent, self.historyAdvertisement != nil { payload["stream"] = "recent" }
             let id = try store.enqueue(payload) { state, uploadID in
                 if let requestID, var result = state.completed[requestID] {
                     result.states = Dictionary(uniqueKeysWithValues: result.states.keys.map {
@@ -1052,7 +1052,7 @@ final class HealthSyncCoordinator: ObservableObject {
         // Send one monotonic sequence at a time; background completion advances it.
         // An extended envelope waits for this process's manifest to offer history.
         if let id = store.state.uploads.first, !uploadingIDs.contains(id), id != foregroundUpload,
-           historyAdvertisement != nil || manifestAnswered || !Self.isExtended(store.file(id)) {
+           historyAdvertisement != nil || !Self.isExtended(store.file(id)) {
             uploadingIDs.insert(id)
             do { try await uploader.upload(id: id, file: store.file(id), identity: identity) }
             catch { uploadingIDs.remove(id); throw error }
@@ -1471,7 +1471,6 @@ final class HealthSyncCoordinator: ObservableObject {
     /// Without it, nothing extended is sent or replayed: queued recent files
     /// lose their `stream` key and queued history slices are dropped.
     private func applyHistoryAdvertisement(_ response: [String: Any]) throws {
-        manifestAnswered = true
         guard let store else { return }
         let offer = response["health_history"] as? [String: Any]
         let from = offer?["from"] as? String
@@ -1572,8 +1571,10 @@ final class HealthSyncCoordinator: ObservableObject {
             guard let from = HealthHistory.day(fromName, calendar: calendar) else { return }
             let metrics = history.metrics
             do {
-                self.reader.configure(metrics: metrics)
+                // Configure in the same turn as each read: expand() may set the
+                // reader to another set while this task waits.
                 defer { self.reader.configure(metrics: self.confirmedMetrics) }
+                self.reader.configure(metrics: metrics)
                 let oldest = try await self.reader.oldestSampleDay(now: self.now())
                 try self.requireCurrent(token)
                 var limit = HealthHistory.sliceDays
@@ -1584,13 +1585,16 @@ final class HealthSyncCoordinator: ObservableObject {
                         _ = try store.enqueueHistory { HealthHistory.completionPayload(metrics: metrics, sequence: $0) }
                         break
                     }
+                    self.reader.configure(metrics: metrics)
                     let window = try await self.reader.query(days: days, through: through, now: self.now())
                         .selecting(metrics)
                     try self.requireCurrent(token)
                     guard self.store === store, store.state.history?.from == fromName,
-                          store.state.history?.metrics == metrics, store.state.uploads.isEmpty else { return }
-                    let failing = Set(window.failures.compactMap { $0["metric"] as? String })
-                    let codes = Set(window.failures.compactMap { $0["code"] as? String })
+                          store.state.history?.metrics == metrics,
+                          Set(window.metricStates.keys) == Set(metrics) else { return }
+                    let failures = window.failures.filter { metrics.contains($0["metric"] as? String ?? "") }
+                    let failing = Set(failures.compactMap { $0["metric"] as? String })
+                    let codes = Set(failures.compactMap { $0["code"] as? String })
                     if codes.contains("protected_data_unavailable") || codes.contains("capability_unavailable") { return }
                     if !failing.isEmpty {
                         var counted = store.state.history ?? history
