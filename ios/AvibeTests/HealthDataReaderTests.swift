@@ -33,6 +33,22 @@ final class HealthDataReaderTests: XCTestCase {
         XCTAssertGreaterThan(host.view.bounds.height, 0)
     }
 
+    /// Where the data may go next is said on the page itself, before Allow, not only behind
+    /// the details button (Product, 11-30; Guideline 5.1.2(i)): after who can read it, and
+    /// in both languages.
+    func testTheConsentPageSaysWhereTheDataMayGoBeforeAllow() throws {
+        XCTAssertEqual(HealthConsentView.disclosures, ["health.access_summary", "health.ai_services"])
+        for language in ["en", "zh-Hans"] {
+            let path = try XCTUnwrap(Bundle.main.path(forResource: language, ofType: "lproj"), language)
+            let bundle = try XCTUnwrap(Bundle(path: path))
+            for key in HealthConsentView.disclosures {
+                let text = bundle.localizedString(forKey: key, value: nil, table: nil)
+                XCTAssertNotEqual(text, key, "\(language) \(key)")
+                XCTAssertFalse(text.isEmpty, "\(language) \(key)")
+            }
+        }
+    }
+
     @MainActor
     func testHeartStatisticsQueryCombinesSourcesAndUsesTheLocalDSTCalendar() throws {
         let aggregation = try window(days: 2, now: "2026-11-02T12:00:00-08:00", timezone: "America/Los_Angeles")
@@ -408,5 +424,36 @@ final class HealthDataReaderTests: XCTestCase {
             HealthReadError.code(for: NSError(domain: "other", code: HKError.Code.errorDatabaseInaccessible.rawValue)),
             "internal", "an unrelated domain must not look like a locked HealthKit database"
         )
+    }
+
+    // Observable contract: a day's freshness counts samples that start before
+    // its end and end after its start, or an instant exactly at its start; a
+    // span ending exactly at midnight belongs to the day before. The limit-1
+    // HealthKit read uses this predicate instead of filtering every raw sample.
+    // Credible regression: an overlap predicate counts the previous night's
+    // span ending at 00:00, or a sample starting at the next midnight.
+    func testLatestSamplePredicateMatchesTheDayFreshnessRule() {
+        final class Span: NSObject {
+            @objc let startDate: Date
+            @objc let endDate: Date
+            init(_ start: Date, _ end: Date) { startDate = start; endDate = end }
+        }
+        let start = date("2026-11-18T00:00:00+08:00")
+        let end = date("2026-11-19T00:00:00+08:00")
+        let predicate = HealthDataReader.latestSamplePredicate(from: start, before: end)
+        let minute: TimeInterval = 60
+        let cases: [(String, Span, Bool)] = [
+            ("inside", Span(start + 10 * minute, start + 20 * minute), true),
+            ("instant at start", Span(start, start), true),
+            ("span ending at start", Span(start - 10 * minute, start), false),
+            ("span crossing start", Span(start - 10 * minute, start + minute), true),
+            ("instant at end", Span(end, end), false),
+            ("span starting at end", Span(end, end + minute), false),
+            ("span crossing end", Span(end - minute, end + minute), true),
+            ("before", Span(start - 20 * minute, start - 10 * minute), false),
+        ]
+        for (name, span, expected) in cases {
+            XCTAssertEqual(predicate.evaluate(with: span), expected, name)
+        }
     }
 }

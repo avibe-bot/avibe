@@ -405,8 +405,11 @@ class ModelHubRemoteService:
     async def source_filter_status(self) -> dict:
         return await _rpc("source_filter_status", {})
 
-    async def set_source_filter(self, enabled: object) -> dict:
-        return await _rpc("set_source_filter", {"enabled": enabled})
+    async def source_filter_sessions(self, payload: dict) -> dict:
+        return await _rpc("source_filter_sessions", payload)
+
+    async def set_source_filter(self, payload: dict) -> dict:
+        return await _rpc("set_source_filter", payload)
 
     async def set_hosted_tool(self, tool: str, setting: object) -> dict:
         return await _rpc("set_hosted_tool", {"tool": tool, "setting": setting})

@@ -22,7 +22,7 @@ def install(monkeypatch):
     config = _config()
     from vibe import permissions
     from types import SimpleNamespace
-    monkeypatch.setattr(permissions,'get_current_permissions',lambda *_: SimpleNamespace(source='live',
+    monkeypatch.setattr(permissions,'_get_current_permissions',lambda *_: SimpleNamespace(source='live',
         projection={'instance':{'id':config.remote_access.vibe_cloud.instance_id},'access':{'owner':{'email':'owner@test.invalid'}}}))
     # Ingress and route handlers must see the same persisted installation.
     config.save()

@@ -7,6 +7,8 @@
 //! Runtime relays `latest` and `has_update` from that file to browsers
 //! (`vibe/desktop_update_status.py`) without deciding anything itself.
 //!
+//! The check conclusion and a host-started install are orthogonal. Only the
+//! latter carries a live shell owner or a bounded relaunch handoff.
 //! The Runtime ignores unknown fields, so a newer shell never breaks an older
 //! Runtime. This module knows nothing about Tauri.
 
@@ -132,6 +134,38 @@ where
         .collect())
 }
 
+/// An install started by this shell, not an acknowledgement of a remote request.
+/// The Runtime projects only the public phase, target and start time.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct LocalInstall {
+    pub target: String,
+    pub started_at: String,
+    pub shell_pid: u32,
+    pub restarting_at: Option<String>,
+}
+
+impl LocalInstall {
+    pub fn start(target: String, now: SystemTime) -> Self {
+        Self {
+            target,
+            started_at: chrono::DateTime::<chrono::Utc>::from(now).to_rfc3339(),
+            shell_pid: std::process::id(),
+            restarting_at: None,
+        }
+    }
+
+    pub fn handoff(&mut self, now: SystemTime) {
+        self.restarting_at = Some(chrono::DateTime::<chrono::Utc>::from(now).to_rfc3339());
+    }
+}
+
+fn deserialize_local_install<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<LocalInstall>, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).ok())
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct UpdateStatusRecord {
     pub schema_version: u32,
@@ -153,6 +187,12 @@ pub struct UpdateStatusRecord {
     /// means automatic updates.
     #[serde(default)]
     pub remote_install_allowed: bool,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_local_install",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub install: Option<LocalInstall>,
     /// The last remote request, including terminal outcomes.
     #[serde(default, deserialize_with = "deserialize_remote_request")]
     pub remote_request: Option<RemoteRequestStatus>,
@@ -197,6 +237,7 @@ impl UpdateStatusRecord {
             checked_at: rfc3339(checked_at),
             auto_update: None,
             remote_install_allowed: false,
+            install: None,
             remote_request: None,
             host_actions: Vec::new(),
             control_request: None,

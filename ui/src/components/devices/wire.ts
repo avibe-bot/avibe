@@ -112,6 +112,8 @@ export type DevicesSnapshot = {
   unlinkedHealth: UnlinkedHealth[];
   signedOut: SignedOutDevice[];
   bulk: 'other_sessions' | 'all_remote' | null;
+  /** The owner only: whether synced Health history is kept on this Avibe (`health_history`). */
+  healthHistory?: boolean;
   proxyAccess?: ProxyAccess;
   /** 「解除绑定」 as the instance reports it to the owner (`unbind`, for the current binding only). */
   unbind?: UnbindReport;
@@ -160,6 +162,7 @@ export function devicesFromWire(raw: unknown): DevicesSnapshot {
     }),
     signedOut: list(body.recent_sign_outs).map(signedOutFromWire).filter((each): each is SignedOutDevice => each !== null),
     bulk: body.bulk_action === 'other_sessions' || body.bulk_action === 'all_remote' ? body.bulk_action : null,
+    ...(typeof body.health_history === 'boolean' ? { healthHistory: body.health_history } : {}),
     proxyAccess: proxyAccessFromWire(body.unauthenticated_proxy_access),
     unbind: unbindFromWire(body.unbind),
   };

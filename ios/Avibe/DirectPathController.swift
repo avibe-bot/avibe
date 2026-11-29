@@ -1341,6 +1341,20 @@ final class DirectPathController {
         return gate
     }
 
+    /// The route a native foreground request to `url`'s host takes now (the
+    /// device channel, #4510): the one the page's store has for that host,
+    /// so the request meets the path and the failover policy the page's
+    /// requests meet. Read only, like `loadGate`.
+    func nativeRoute(forInstanceURL url: URL) -> DeviceChannelRoute {
+        guard let authority = DirectAuthority(instanceURL: url) else { return .normal }
+        guard loadGate(forInstanceURL: url) == .open else { return .unavailable }
+        let store = websiteDataStore.identifier
+        guard routeOwner.routes(authority.host, store: store), let port = listenerPort else {
+            return .normal
+        }
+        return .listener(port: port, allowsFailover: routeOwner.allowsFailover(authority.host, store: store))
+    }
+
     /// What a load made while the App is in the background (an Action
     /// Button voice take) would meet. In the foreground it is `loadGate`, at
     /// once. In the background `loadGate` cannot say what a load would

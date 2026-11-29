@@ -8009,9 +8009,9 @@ def get_version_info(*, explicit: bool = False) -> dict:
 
     A standalone Runtime also reports ``install``: null when idle, otherwise
     the phase, target version (if known), and UTC start of the install.
-    A desktop-managed Runtime reports the desktop app's last completed check
-    (``vibe/desktop_update_status.py``), with its phase, version, channel and
-    time, and never queries PyPI.
+    A desktop-managed Runtime relays its app's host-started ``install`` and
+    last completed check (``vibe/desktop_update_status.py``), never PyPI's.
+    Browser-requested installs retain their separate native request receipts.
     """
     from vibe import __version__
 

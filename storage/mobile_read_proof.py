@@ -273,6 +273,9 @@ class ReadAdmission:
 
 @_optional
 def local_result(operation):
+    from core.mobile_health_authority import require_health_command_authority
+
+    require_health_command_authority()  # A refusal is not a cache miss.
     record = _slot()
     if _age(record) is None:
         return None

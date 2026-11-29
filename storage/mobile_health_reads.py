@@ -5,6 +5,7 @@ from datetime import datetime, timedelta
 import json
 import math
 
+from core.mobile_health_authority import require_health_command_authority
 from core.mobile_health_contract import MobileError
 
 
@@ -78,6 +79,7 @@ _WINNERS = """
 
 
 def snapshot_metric(conn, device, name, start, end, history):
+    require_health_command_authority()
     params = (device["id"], device["instance_id"], device["owner_subject"], device["owner"], name, start, end)
     rows = {day: (raw, received) for day, raw, received in conn.execute(_WINNERS, params)}
     gaps = {r[0] for r in conn.execute("SELECT day FROM health_history_gaps WHERE device_id=? AND metric=? "
@@ -86,6 +88,7 @@ def snapshot_metric(conn, device, name, start, end, history):
 
 
 def read_metric(snapshot, device, name, first, last, by, history, max_age, now):
+    require_health_command_authority()
     rows, gaps = snapshot
     confirmed = name in json.loads(device["metrics"])
     zone = json.loads(device["manifest"] or "{}").get("timezone")

@@ -416,6 +416,55 @@ def test_voice_telemetry_keeps_why_the_ios_app_did_not_follow_a_hold(caplog):
     assert response.get_json() == {"error": "invalid_field", "field": "holdMiss"}
 
 
+def test_voice_telemetry_keeps_page_hold_threshold_and_click_aggregates(caplog):
+    client = app.test_client()
+    page_fields = {
+        "holdStartThresholdMs": 100,
+        "holdStartSource": "status",
+        "holdTaps": 12,
+        "holdTapsOpen": 3,
+        "holdTapsW50": 11,
+        "holdTapsW80": 7,
+        "holdTapsW100": 3,
+        "holdTapsW120": 1,
+        "holdTapsMedianMs": 84,
+    }
+    with caplog.at_level(logging.INFO, logger="vibe.ui_server"):
+        response = client.post(
+            "/api/asr/telemetry",
+            json=_capture_trace(**page_fields),
+            headers=csrf_headers(client),
+        )
+    assert response.status_code == 200
+    _, metric = _logged_metric(caplog)
+    for key, value in page_fields.items():
+        assert metric[key] == value
+
+    response = client.post(
+        "/api/asr/telemetry",
+        json=_capture_trace(holdStartThresholdMs=50, holdStartSource="default"),
+        headers=csrf_headers(client),
+    )
+    assert response.status_code == 200
+
+    for field, bad in (
+        ("holdStartSource", "cached"),
+        ("holdStartThresholdMs", -1),
+        ("holdStartThresholdMs", True),
+        ("holdTaps", "12"),
+        ("holdTapsOpen", -1),
+        ("holdTapsW100", 1.5),
+        ("holdTapsMedianMs", -5),
+    ):
+        response = client.post(
+            "/api/asr/telemetry",
+            json=_capture_trace(**{field: bad}),
+            headers=csrf_headers(client),
+        )
+        assert response.status_code == 400, (field, bad)
+        assert response.get_json() == {"error": "invalid_field", "field": field}
+
+
 def test_voice_telemetry_rejects_a_malformed_capture_trace():
     client = app.test_client()
     attempt_with_text = _capture_trace()

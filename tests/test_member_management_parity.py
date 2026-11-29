@@ -106,6 +106,7 @@ _RETAINED_OWNER_ROUTES = {
     ("DELETE", "/api/mcp/{name}"),
     # The source filter runs the Owner's local hook scripts on every search and fetch: Owner-only.
     ("GET", "/api/settings/experimental/source-filter"),
+    ("GET", "/api/settings/experimental/source-filter/sessions"),
     ("PUT", "/api/settings/experimental/source-filter"),
     ("GET", "/api/mcp/{name}/oauth/start"),
     ("POST", "/api/mcp/{name}/oauth/complete"),
@@ -163,6 +164,7 @@ _RETAINED_OWNER_ROUTES = {
     ("GET", "/api/mobile/requests/{request_id}"),
     ("POST", "/api/mobile/device/v1/pair"),
     ("POST", "/api/mobile/device/v1/binding-ticket"),
+    ("POST", "/api/devices/health/clear"),
     ("POST", "/api/devices/{device_id}/health/revoke"),
     ("POST", "/api/devices/unlinked-health/{device_id}/revoke"),
     ("PUT", "/api/mobile/device/v1/manifest"),
@@ -230,10 +232,13 @@ def test_complete_registered_api_management_inventory():
     #   1 Antigravity model catalog read (Editor, like Claude/Codex models).
     # Three independent engine channel controls are owner-only, including metadata refresh.
     # Two Owner unbind methods and four direct-loopback-only RB2 confirmation methods.
-    # + 2 Owner-only Settings › Experimental › Source filter methods (local hook scripts).
+    # + 3 Owner-only Settings › Experimental › Source filter methods (settings and Session candidates).
     # + 2 Member Direct picker removal/restore methods (write and the read of what it hides).
     # + 1 Viewer session transcript find method (GET /api/sessions/{session_id}/messages/find).
-    assert len(endpoints) == 400
+    # + 1 Owner-only clear-Health-data method (POST /api/devices/health/clear).
+    assert len(endpoints) == 402
+    assert ("POST", "/api/devices/health/clear") in endpoints
+    assert http_authorization_policy("POST", "/api/devices/health/clear").minimum_role == "owner"
     assert ("GET", "/api/sessions/{session_id}/messages/find") in endpoints
     assert http_authorization_policy("GET", "/api/sessions/ses_1/messages/find").minimum_role == "viewer"
     for method in ("GET", "POST"):
@@ -542,6 +547,39 @@ def test_manager_saves_config_credentials_and_reads_masked_result(management_htt
     switches = response.get_json()["remote_access"]["vibe_cloud"]
     assert ("direct" in switches) is (role == "owner")
     assert ("public_relay_trial" in switches) is (role == "owner")
+
+
+@pytest.mark.parametrize("role", ["owner", "member", "editor", "viewer"])
+@pytest.mark.parametrize("scope", ["selected", "all"])
+def test_generic_config_hides_cocoon_policy_without_resetting_persistence(management_http, role, scope):
+    """The generic config serializer must not bypass the dedicated Owner-only selection API."""
+    from config.v2_config import ModelHubHostedToolConfig, ModelHubSourceFilterPolicy
+
+    config = V2Config.load()
+    policy = ModelHubSourceFilterPolicy(True, scope, ("ses_private_bot",))
+    config.model_hub.hosted_tools["web_search"] = ModelHubHostedToolConfig(source_filter_policy=policy)
+    config.save()
+    request = management_http(role)
+    responses = [request("GET", "/api/config")]
+    if role != "viewer":
+        # An unrelated save uses the unredacted persistence base, not the HTTP
+        # projection; even a submitted Model Hub section is read-only here.
+        payload = {"show_duration": not config.show_duration}
+        if role in {"owner", "member"}:
+            payload["model_hub"] = {"hosted_tools": {"web_search": {"source_filter_policy": None}}}
+        responses.append(request("POST", "/api/config", payload=payload))
+    for response in responses:
+        assert response.status_code == 200, response.get_json()
+        body = response.get_json()
+        setting = body.get("model_hub", {}).get("hosted_tools", {}).get("web_search", {})
+        if role == "owner":
+            assert setting["source_filter_policy"] == policy.to_payload()
+        else:
+            assert "source_filter_policy" not in setting and "source_filter" not in setting
+            assert "ses_private_bot" not in json.dumps(body)
+    saved = V2Config.load().model_hub.hosted_tools["web_search"].to_payload()
+    assert saved["source_filter_policy"] == policy.to_payload()
+    assert saved.get("source_filter", False) is (scope == "all")
 
 
 @pytest.mark.parametrize(('role', 'patch', 'error'), [

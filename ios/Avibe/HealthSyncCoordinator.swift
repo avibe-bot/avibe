@@ -83,11 +83,12 @@ final class HealthSyncCoordinator: ObservableObject {
     /// Cleanups still running (`cleanupTask` stays set once one has run).
     private var cleanupsRunning = 0
 
-    /// A connection, restoration, sync, convergence or cleanup under way
-    /// (not the idle poll or retry timers), for voice capture's check before
-    /// it ends a background process.
+    /// A connection, restoration, sync, history read, the connect's foreground
+    /// upload, convergence or cleanup under way (not the idle poll or retry
+    /// timers), for voice capture's check before it ends a background process.
     var hasWorkInFlight: Bool {
-        connecting != nil || restoring || syncTask != nil || convergeTask != nil || cleanupsRunning > 0
+        connecting != nil || restoring || syncTask != nil || historyTask != nil || foregroundUpload != nil
+            || convergeTask != nil || cleanupsRunning > 0
     }
     private var uploadingIDs: Set<String> = []
     private var backgroundDelivery = false
@@ -96,6 +97,40 @@ final class HealthSyncCoordinator: ObservableObject {
     private var pollID: UUID?
     private var syncTask: Task<[String: String], Error>?
     private var syncID: UUID?
+    /// Syncs started so far, the running one's number, and whether it is a
+    /// plain enqueue-only sync (observer and background wakes) that a later
+    /// plain call can share.
+    private var syncStarts = 0
+    private var syncStart = 0
+    private var syncShared = false
+    /// The instance's `health_history` offer from a manifest reply in this
+    /// process (version 1), read-only outside. Extended envelopes (`stream`)
+    /// are sent or replayed only while it is set; nil before this process's
+    /// first manifest reply or when the instance offers no history.
+    private(set) var historyAdvertisement: [String: Any]?
+    /// Recent-first and the history walk ship with the rest of #4510 behind
+    /// the channel's release switch; while it is off an instance's offer is
+    /// ignored and every upload is exactly as released. Fixed at construction,
+    /// like the bridge's `deviceLinkEnabled`.
+    let historyEnabled: Bool
+    /// One history slice is read at a time, only while unlocked and idle.
+    private var historyTask: Task<Void, Never>?
+    /// A new wake for counting history read failures: each resume, and a
+    /// HealthKit delivery a minute or more after the wake began (the
+    /// registration burst and one delivery's callbacks stay one wake).
+    private var wakeID = UUID().uuidString
+    private var wakeStartedAt = Date.distantPast
+    private func beginWake(ifOlderThan age: TimeInterval = 0) {
+        // A resume always begins one; a clock set back never pins the old wake.
+        let elapsed = now().timeIntervalSince(wakeStartedAt)
+        guard age == 0 || elapsed >= age || elapsed < 0 else { return }
+        wakeID = UUID().uuidString
+        wakeStartedAt = now()
+    }
+    /// The connect's recent upload while the foreground send owns it.
+    private var foregroundUpload: String?
+    /// The wake that last asked for a recent upload to seed the frontier.
+    private var seedWake: String?
     private var retryTask: Task<Void, Never>?
     // One convergence pass at a time per epoch; requests during a pass coalesce.
     private var convergeTask: Task<Void, Never>?
@@ -159,7 +194,9 @@ final class HealthSyncCoordinator: ObservableObject {
          uploader: HealthUploading = HealthBackgroundUploader(),
          directory: URL = URL.applicationSupportDirectory.appendingPathComponent("HealthSync", isDirectory: true),
           connectionTimeout: Duration = .seconds(90),
+         historyEnabled: Bool = DeviceChannelRelease.shipsV1,
          now: @escaping () -> Date = Date.init) {
+        self.historyEnabled = historyEnabled
         self.credentials = credentials
         self.reader = reader ?? HealthDataReader()
         self.client = client
@@ -332,6 +369,9 @@ final class HealthSyncCoordinator: ObservableObject {
         syncTask?.cancel()
         syncTask = nil
         syncID = nil
+        historyTask?.cancel()
+        historyTask = nil
+        foregroundUpload = nil
         retryTask?.cancel()
         retryTask = nil
         for id in Array(uploadWaiters.keys) {
@@ -463,7 +503,7 @@ final class HealthSyncCoordinator: ObservableObject {
                 return response
             }
             Self.logger.info("Health pairing completed; manifest requested")
-            _ = try await setup("PUT", "manifest", manifestBody(background: false))
+            let setupManifest = try await setup("PUT", "manifest", manifestBody(background: false))
             Self.logger.info("Health manifest completed; claim requested")
             let responseClaim = try await setup("POST", "requests/claim", ["request_id": requestID, "wait_seconds": 0, "max": 1])
             guard let claims = responseClaim["requests"] as? [[String: Any]], claims.count == 1,
@@ -487,12 +527,28 @@ final class HealthSyncCoordinator: ObservableObject {
             uploader.reconnect()
             Self.logger.info("Health connection committed")
             let workEpoch = attempt.epoch
+            try? applyHistoryAdvertisement(setupManifest)
             Task { @MainActor [weak self] in
                 guard let self, self.epoch == workEpoch else { return }
-                await self.registerObservers()
+                // With the instance's history offer the recent window goes
+                // first, alone, and the connect result follows its ACK;
+                // observers register after it, so their registration wakes
+                // cannot queue ahead of it. Without the offer: as shipped.
+                let recentFirst = self.historyAdvertisement != nil
+                if !recentFirst {
+                    await self.registerObservers()
+                    guard self.epoch == workEpoch else { return }
+                }
+                do {
+                    if recentFirst {
+                        try await self.startRecentFirstSync(requestID: requestID)
+                        try await self.sendResults()
+                    } else { _ = try await self.synchronize(requestID: requestID, waitForUpload: false) }
+                } catch { await self.handle(error, expectedEpoch: workEpoch) }
                 guard self.epoch == workEpoch else { return }
-                do { _ = try await self.synchronize(requestID: requestID, waitForUpload: false) }
-                catch { await self.handle(error, expectedEpoch: workEpoch) }
+                // A 422/426 on that upload or its result suspends sync and stops
+                // observers; registering them now would undo that.
+                if recentFirst, self.store?.state.suspended != true { await self.registerObservers() }
                 // Polling, the manifest and any unready reservation converge whatever the first sync did.
                 if self.epoch == workEpoch { self.requestConvergence() }
             }
@@ -592,6 +648,7 @@ final class HealthSyncCoordinator: ObservableObject {
         }
         restoring = true
         markManifestDue()
+        beginWake()
         let token = epoch
         defer {
             restoring = false
@@ -641,7 +698,7 @@ final class HealthSyncCoordinator: ObservableObject {
             // queries for freshness.
             if self.foreground {
                 _ = try await synchronize()
-                if !(store?.state.backfillMetrics ?? []).isEmpty {
+                if historyAdvertisement == nil, !(store?.state.backfillMetrics ?? []).isEmpty {
                     _ = try await synchronize(backfillOnly: true)
                 }
             }
@@ -745,6 +802,7 @@ final class HealthSyncCoordinator: ObservableObject {
         reader.configure(metrics: confirmedMetrics)
         let enabled = await reader.startObserving { [weak self] in
             guard let self, self.epoch == token, self.identity != nil else { return }
+            self.beginWake(ifOlderThan: 60)
             do {
                 // Return after durable enqueue, leaving transfers to URLSession.
                 _ = try await self.synchronize(waitForUpload: false)
@@ -810,6 +868,8 @@ final class HealthSyncCoordinator: ObservableObject {
             reader.configure(metrics: next)
             if !added.isEmpty { await registerObservers() }
         }
+        try requireCurrent(token)
+        try applyHistoryAdvertisement(response, seedsFrontier: true)
     }
 
     private func markManifestDue() {
@@ -905,12 +965,23 @@ final class HealthSyncCoordinator: ObservableObject {
         }
     }
 
-    private func synchronize(requestID: String? = nil, waitForUpload: Bool = true, backfillOnly: Bool = false) async throws -> [String: String] {
+    private func synchronize(requestID: String? = nil, waitForUpload: Bool = true, backfillOnly: Bool = false,
+                             reserveForeground: Bool = false) async throws -> [String: String] {
         let token = epoch
         // Every invocation represents work requested after the active query began.
         // Keep it waiting, then query again; an older snapshot cannot satisfy it.
+        // A plain call shares a plain sync that started after it was requested:
+        // that snapshot is newer than the request, so nine observer wakes at
+        // registration cost one follow-up query, not nine in a row.
+        let shares = requestID == nil && !waitForUpload && !backfillOnly && !reserveForeground
+        let requestedAt = syncStarts
         while let active = syncTask {
             let activeID = syncID
+            if shares, syncShared, syncStart > requestedAt {
+                let states = try await active.value
+                try requireCurrent(token)
+                return states
+            }
             _ = try? await active.value
             try requireCurrent(token)
             if syncID == activeID { syncTask = nil; syncID = nil }
@@ -924,14 +995,19 @@ final class HealthSyncCoordinator: ObservableObject {
         let task = Task { @MainActor () throws -> [String: String] in
             try self.requireAccount()
             guard let store = self.store, !store.state.suspended else { throw HealthSyncError.code("not_connected") }
-            let pendingBackfill = store.state.backfillMetrics ?? []
+            // With the instance's history offer the recent lane is always the
+            // last 8 days of the whole confirmed set; the history walk, not a
+            // 30-day first or expansion read, fills everything older.
+            let recent = self.historyAdvertisement != nil
+            let pendingBackfill = recent ? [] : store.state.backfillMetrics ?? []
             let requested = requestID.flatMap { store.state.completed[$0]?.states.keys.map { $0 } }
             let backfill = !pendingBackfill.isEmpty && (backfillOnly || requested.map { Set($0).isSubset(of: Set(pendingBackfill)) } == true)
             let selected = backfill ? pendingBackfill : self.confirmedMetrics
             self.reader.configure(metrics: selected)
             let window: HealthQueryWindow
             do {
-                window = try await self.reader.query(days: backfill || store.state.initialBackfillPending ? 30 : 8, now: self.now()).selecting(selected)
+                let days = !recent && (backfill || store.state.initialBackfillPending) ? 30 : 8
+                window = try await self.reader.query(days: days, now: self.now()).selecting(selected)
             } catch {
                 self.reader.configure(metrics: self.confirmedMetrics)
                 throw error
@@ -940,7 +1016,14 @@ final class HealthSyncCoordinator: ObservableObject {
             try self.requireCurrent(token)
             try self.requireAccount()
             let seq = try store.nextSequence()
-            let id = try store.enqueue(window.payload(sequence: seq)) { state, uploadID in
+            var payload = window.payload(sequence: seq)
+            // Read the offer again: a manifest without it may have come back during the query.
+            if recent, self.historyAdvertisement != nil {
+                payload["stream"] = "recent"
+                // A marked recent upload is this wake's seed; no extra one is asked for.
+                self.seedWake = self.wakeID
+            }
+            let id = try store.enqueue(payload) { state, uploadID in
                 if let requestID, var result = state.completed[requestID] {
                     result.states = Dictionary(uniqueKeysWithValues: result.states.keys.map {
                         ($0, window.metricStates[$0] ?? "internal")
@@ -959,11 +1042,15 @@ final class HealthSyncCoordinator: ObservableObject {
                     self.notice = "health.no_recent_steps"
                 }
             }
-            try await self.drainUploads()
+            // The connect's recent upload is kept for its foreground send.
+            if reserveForeground { self.foregroundUpload = id } else { try await self.drainUploads() }
             if waitForUpload { try await self.waitForUpload(id) }
             try self.requireCurrent(token)
             return window.metricStates
         }
+        syncStarts += 1
+        syncStart = syncStarts
+        syncShared = shares
         syncID = taskID
         syncTask = task
         defer {
@@ -990,11 +1077,27 @@ final class HealthSyncCoordinator: ObservableObject {
         try requireAccount()
         if let retryAfter, retryAfter > now() { throw HealthSyncError.http(503, "retry_later", retryAfter.timeIntervalSince(now())) }
         // Send one monotonic sequence at a time; background completion advances it.
-        if let id = store.state.uploads.first, !uploadingIDs.contains(id) {
+        // An extended envelope waits for this process's manifest to offer history.
+        if let id = store.state.uploads.first, !uploadingIDs.contains(id), id != foregroundUpload,
+           historyAdvertisement != nil || !Self.isExtended(store.file(id)) {
             uploadingIDs.insert(id)
             do { try await uploader.upload(id: id, file: store.file(id), identity: identity) }
             catch { uploadingIDs.remove(id); throw error }
         }
+        // History has its own queue and sequence, so a slice in flight never
+        // holds a refresh back; a new slice is read only once recent work is done.
+        if historyAdvertisement != nil, let id = store.state.history?.uploads.first, !uploadingIDs.contains(id) {
+            uploadingIDs.insert(id)
+            do { try await uploader.upload(id: id, file: store.file(id), identity: identity) }
+            catch { uploadingIDs.remove(id); throw error }
+        }
+        if store.state.uploads.isEmpty { startHistorySlice() }
+    }
+
+    private static func isExtended(_ file: URL) -> Bool {
+        guard let data = try? Data(contentsOf: file),
+              let body = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
+        return body["stream"] != nil
     }
 
     private func uploadCompleted(id: String, result: Result<[String: Any], Error>) {
@@ -1009,8 +1112,12 @@ final class HealthSyncCoordinator: ObservableObject {
             guard FileManager.default.fileExists(atPath: directory.appendingPathComponent("state.json").path) else { return }
             completedStore = try store ?? HealthDeviceStore(directory: directory)
             guard !completedStore.state.cleanupPending,
-                  completedStore.state.committedDeviceID != nil,
-                  completedStore.state.uploads.first == id else { return }
+                  completedStore.state.committedDeviceID != nil else { return }
+            if completedStore.state.history?.uploads.first == id {
+                historyUploadCompleted(id: id, result: result, store: completedStore)
+                return
+            }
+            guard completedStore.state.uploads.first == id else { return }
             uploadingIDs.remove(id)
             let response = try result.get()
             guard let accepted = response["accepted_seq"] as? NSNumber,
@@ -1038,6 +1145,10 @@ final class HealthSyncCoordinator: ObservableObject {
                 for key in $0.completed.keys where $0.completed[key]?.uploadID == id { $0.completed[key]?.uploadID = nil }
             }
             if store == nil { store = completedStore }
+            // A full-scope recent upload with no failures seeds the instance's
+            // frontier; the next manifest reply carries it.
+            if data["stream"] as? String == "recent", completedStore.state.history?.from == nil,
+               (data["failures"] as? [[String: Any]])?.isEmpty == true { markManifestDue() }
             finishWaiters(id, result: .success(()))
         } catch {
             // Only the locally gated continuation may act on device errors.
@@ -1045,7 +1156,9 @@ final class HealthSyncCoordinator: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self, self.epoch == token, (try? self.requireAccount()) != nil else { return }
                 self.uploadingIDs.remove(id)
-                let terminal = Self.isTerminal(error) || (error as? HealthSyncError)?.code == "stale_seq"
+                // A 426 suspends sync until the App is updated; the entry stays queued.
+                let terminal = (Self.isTerminal(error) && Self.httpStatus(error) != 426)
+                    || (error as? HealthSyncError)?.code == "stale_seq"
                 if terminal, let store = self.store, store.state.uploads.first == id {
                     try? store.removeUpload(id) {
                         for key in $0.completed.keys where $0.completed[key]?.uploadID == id {
@@ -1252,6 +1365,9 @@ final class HealthSyncCoordinator: ObservableObject {
         syncTask?.cancel()
         syncTask = nil
         syncID = nil
+        historyTask?.cancel()
+        historyTask = nil
+        foregroundUpload = nil
         for id in Array(uploadWaiters.keys) { finishWaiters(id, result: .failure(HealthSyncError.code("connection_changed"))) }
         cleanupPending = true
         let cleanupStore = store ?? (try? HealthDeviceStore(directory: directory))
@@ -1324,6 +1440,275 @@ final class HealthSyncCoordinator: ObservableObject {
     private static func safeCode(_ error: Error) -> String {
         let code = (error as? HealthSyncError)?.code ?? HealthReadError.code(for: error)
         return ["protected_data_unavailable", "capability_unavailable", "user_declined", "contract_unsupported"].contains(code) ? code : "internal"
+    }
+
+    // MARK: Recent first, then history (health-data.md #4510 §4)
+
+    /// The connect's first upload. With the instance's history offer: the
+    /// recent window alone, sent on the foreground connection when it is next
+    /// in order, returning once its ACK is processed so the caller can submit
+    /// the connect result at once. Without it: the shipped enqueue for the
+    /// background session. Throws HealthSyncError unchanged; checks the epoch
+    /// across every await.
+    func startRecentFirstSync(requestID: String) async throws {
+        let token = epoch
+        guard historyAdvertisement != nil else {
+            // An instance without history gets the shipped background upload.
+            _ = try await synchronize(requestID: requestID, waitForUpload: false)
+            return
+        }
+        defer { foregroundUpload = nil }
+        _ = try await synchronize(requestID: requestID, waitForUpload: false, reserveForeground: true)
+        try requireCurrent(token)
+        guard let store, let id = store.state.completed[requestID]?.uploadID else { return }
+        guard foregroundUpload == id, store.state.uploads.first == id, !uploadingIDs.contains(id), let identity else {
+            foregroundUpload = nil
+            // Something older is queued ahead: keep the order and wait for it.
+            try await drainUploads()
+            try await waitForUpload(id)
+            return
+        }
+        let body = try JSONSerialization.jsonObject(with: Data(contentsOf: store.file(id))) as? [String: Any] ?? [:]
+        uploadingIDs.insert(id)
+        let response: [String: Any]
+        do {
+            response = try await client.request(origin: identity.origin, credential: identity.credential,
+                method: "PUT", path: "/api/mobile/device/v1/health/days", body: body)
+        } catch {
+            uploadingIDs.remove(id)
+            foregroundUpload = nil
+            try requireCurrent(token)
+            let code = (error as? HealthSyncError)?.code
+            if Self.isTerminal(error) || code == "stale_seq" {
+                uploadCompleted(id: id, result: .failure(error))
+                throw error
+            }
+            // A transient failure hands the queued file to the background
+            // session, after the error policy has recorded any Retry-After.
+            await handle(error, expectedEpoch: token)
+            try requireCurrent(token)
+            try await drainUploads()
+            try await waitForUpload(id)
+            return
+        }
+        try requireCurrent(token)
+        guard self.store?.state.uploads.first == id else { return }
+        uploadCompleted(id: id, result: .success(response))
+        guard self.store?.state.uploads.contains(id) == false else { throw HealthSyncError.code("invalid_ack") }
+    }
+
+    /// Reads the instance's `health_history` offer from a manifest reply.
+    /// Without it, nothing extended is sent or replayed: queued recent files
+    /// lose their `stream` key and queued history slices are dropped.
+    private func applyHistoryAdvertisement(_ response: [String: Any], seedsFrontier: Bool = false) throws {
+        guard let store else { return }
+        let offer = historyEnabled ? response["health_history"] as? [String: Any] : nil
+        let from = offer?["from"] as? String
+        guard let offer, (offer["version"] as? NSNumber)?.intValue == 1,
+              let accepted = offer["accepted_seq"] as? NSNumber, CFGetTypeID(accepted) != CFBooleanGetTypeID(),
+              accepted.int64Value >= 0, let complete = offer["complete"] as? Bool,
+              offer["from"] is NSNull || from.flatMap({ HealthHistory.day($0, calendar: HealthHistory.calendar()) }) != nil else {
+            historyAdvertisement = nil
+            if store.state.history?.uploads.isEmpty == false { try store.removeHistoryUploads() }
+            for id in store.state.uploads where Self.isExtended(store.file(id)) {
+                guard var body = try JSONSerialization.jsonObject(with: Data(contentsOf: store.file(id))) as? [String: Any] else { continue }
+                body.removeValue(forKey: "stream")
+                try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
+                    .write(to: store.file(id), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            }
+            return
+        }
+        historyAdvertisement = offer
+        let scope = confirmedMetrics
+        if store.state.history.map({ $0.metrics != scope }) ?? false { try store.removeHistoryUploads() }
+        try store.update {
+            // Any change of scope retires the instance's cursor; start over with it.
+            var history = $0.history.flatMap { $0.metrics == scope ? $0 : nil } ?? HealthHistoryState(metrics: scope)
+            history.from = from
+            history.complete = complete
+            history.acceptedSeq = accepted.int64Value
+            history.sequence = max(history.sequence, accepted.int64Value)
+            $0.history = history
+        }
+        // An unseeded frontier waits for a full recent upload marked `recent`.
+        // In the background nothing else asks for one: observer syncs queued
+        // before this reply went out unmarked, and there is no activation
+        // refresh. Ask once per wake; a foreground resume's refresh does it.
+        guard seedsFrontier, !foreground, from == nil, seedWake != wakeID else { return }
+        seedWake = wakeID
+        let token = epoch
+        Task { @MainActor [weak self] in
+            guard let self, self.epoch == token, self.identity != nil else { return }
+            do {
+                _ = try await self.synchronize(waitForUpload: false)
+                if self.epoch == token { self.requestConvergence() }
+            } catch {
+                guard self.epoch == token else { return }
+                await self.handle(error, expectedEpoch: token)
+                if !Self.isTerminal(error) { self.scheduleRetry(token) }
+            }
+        }
+    }
+
+    private func historyUploadCompleted(id: String, result: Result<[String: Any], Error>, store: HealthDeviceStore) {
+        let token = epoch
+        do {
+            uploadingIDs.remove(id)
+            let response = try result.get()
+            let data = try JSONSerialization.jsonObject(with: Data(contentsOf: store.file(id))) as? [String: Any]
+            guard let accepted = response["accepted_seq"] as? NSNumber, CFGetTypeID(accepted) != CFBooleanGetTypeID(),
+                  let sent = data?["device_seq"] as? NSNumber, accepted == sent,
+                  let progress = response["history"] as? [String: Any],
+                  let from = progress["from"] as? String, HealthHistory.day(from, calendar: HealthHistory.calendar()) != nil,
+                  let complete = progress["complete"] as? Bool else { throw HealthSyncError.code("invalid_ack") }
+            try store.removeHistoryUploads {
+                $0.from = from
+                $0.complete = complete
+                $0.acceptedSeq = max($0.acceptedSeq, accepted.int64Value)
+                $0.failedWakes = [:]
+                $0.failedThrough = nil
+                $0.countedWake = nil
+                $0.countedWakes = [:]
+            }
+            if self.store == nil { self.store = store }
+            if epoch == token { requestConvergence() }
+        } catch {
+            Task { @MainActor [weak self] in
+                guard let self, self.epoch == token, (try? self.requireAccount()) != nil else { return }
+                self.uploadingIDs.remove(id)
+                let code = (error as? HealthSyncError)?.code
+                if Self.httpStatus(error) == 426 {
+                    await self.handle(error, expectedEpoch: token)
+                    return
+                }
+                if Self.isTerminal(error) || code == "invalid_ack" {
+                    // A conflict, a stale sequence or a changed scope: resume
+                    // from the instance's progress, never a guessed window.
+                    // Other refusals (a 422 shape error) also suspend through handle().
+                    try? self.store?.removeHistoryUploads()
+                    self.markManifestDue()
+                    if !["stale_seq", "history_conflict", "unsupported_metric", "invalid_ack"].contains(code ?? "") {
+                        await self.handle(error, expectedEpoch: token)
+                    }
+                    if self.epoch == token { self.requestConvergence() }
+                } else {
+                    await self.handle(error, expectedEpoch: token)
+                    self.scheduleRetry(token)
+                }
+            }
+        }
+    }
+
+    /// Reads and queues the next earlier slice when the instance offers
+    /// history, its frontier is seeded and incomplete, nothing else is queued
+    /// or reading, and protected data is available. A locked store never
+    /// counts toward a metric's failed wakes.
+    private func startHistorySlice() {
+        guard historyTask == nil, syncTask == nil, historyAdvertisement != nil,
+              let store, !store.state.suspended, store.state.uploads.isEmpty,
+              let history = store.state.history, history.uploads.isEmpty, !history.complete,
+              let fromName = history.from, history.metrics == confirmedMetrics,
+              // A metric that failed in this wake is tried again in the next one.
+              history.countedWake != wakeID || history.failedWakes.isEmpty,
+              authorizedIdentity != nil, protectedDataAvailable() else { return }
+        let token = epoch
+        let wake = wakeID
+        historyTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { if self.epoch == token { self.historyTask = nil } }
+            let calendar = HealthHistory.calendar()
+            guard let from = HealthHistory.day(fromName, calendar: calendar) else { return }
+            let metrics = history.metrics
+            let through = HealthHistory.name(calendar.date(byAdding: .day, value: -1, to: from)!, calendar: calendar)
+            /// Counts this wake against each failing metric for the window
+            /// ending on `through`; true once every failing metric reached the
+            /// limit, so the slice may go out with their failures.
+            func reachedLimit(_ failing: Set<String>) throws -> Bool {
+                guard !failing.isEmpty else { return true }
+                var counted = store.state.history ?? history
+                if counted.failedThrough != through {
+                    counted.failedThrough = through
+                    counted.failedWakes = [:]
+                    counted.countedWakes = [:]
+                }
+                for metric in failing where counted.countedWakes[metric] != wake {
+                    counted.countedWakes[metric] = wake
+                    counted.failedWakes[metric, default: 0] += 1
+                }
+                counted.countedWake = wake
+                try store.update { $0.history = counted }
+                return failing.allSatisfy { counted.failedWakes[$0, default: 0] >= HealthHistory.failedWakeLimit }
+            }
+            do {
+                // Configure in the same turn as each read: expand() may set the
+                // reader to another set while this task waits.
+                defer { self.reader.configure(metrics: self.confirmedMetrics) }
+                self.reader.configure(metrics: metrics)
+                let discovery = try await self.reader.oldestSampleDay(now: self.now())
+                try self.requireCurrent(token)
+                // A type whose discovery fails is retried in later wakes like a
+                // failing read; at the limit the walk goes on without it, and
+                // its slice read fails and is sent as a failure the same way.
+                let undiscovered = Set(discovery.failures.keys).intersection(metrics)
+                guard try reachedLimit(undiscovered) else { return }
+                let oldest = discovery.day
+                var limit = HealthHistory.sliceDays
+                while true {
+                    var slice = HealthHistory.next(from: from, oldest: oldest, sent: history.acceptedSeq > 0,
+                                                   limit: limit, calendar: calendar)
+                    // An undiscovered type leaves the lower bound unknown: walk
+                    // what the readable types reach, but never claim complete.
+                    // With nothing readable left below the frontier, wait for
+                    // discovery to recover rather than end the walk.
+                    if !undiscovered.isEmpty {
+                        switch slice {
+                        case .completionOnly: return
+                        case .window(let through, let days, let complete):
+                            if complete, oldest.map({ $0 > through }) ?? true { return }
+                            slice = .window(through: through, days: days, complete: false)
+                        }
+                    }
+                    guard case .window(let through, let days, let complete) = slice else {
+                        _ = try store.enqueueHistory { HealthHistory.completionPayload(metrics: metrics, sequence: $0) }
+                        break
+                    }
+                    self.reader.configure(metrics: metrics)
+                    let window = try await self.reader.query(days: days, through: through, now: self.now())
+                        .selecting(metrics)
+                    try self.requireCurrent(token)
+                    guard self.store === store, store.state.history?.from == fromName,
+                          store.state.history?.metrics == metrics,
+                          Set(window.metricStates.keys) == Set(metrics) else { return }
+                    let failures = window.failures.filter { metrics.contains($0["metric"] as? String ?? "") }
+                    let failing = Set(failures.compactMap { $0["metric"] as? String })
+                    let codes = Set(failures.compactMap { $0["code"] as? String })
+                    if codes.contains("protected_data_unavailable") || codes.contains("capability_unavailable") { return }
+                    guard try reachedLimit(failing) else { return }
+                    let size = try JSONSerialization.data(
+                        withJSONObject: HealthHistory.payload(window, sequence: Int64.max, complete: complete)).count
+                    if size > 250 * 1024, days > 1 {
+                        limit = max(1, days / 2)
+                        continue
+                    }
+                    _ = try store.enqueueHistory { HealthHistory.payload(window, sequence: $0, complete: complete) }
+                    break
+                }
+            } catch {
+                // A local read or write failure leaves the frontier where it
+                // is; the next wake tries again. It never reaches the error
+                // policy, which would treat a local `invalid_payload` as the
+                // instance refusing the upload.
+                return
+            }
+            guard self.epoch == token else { return }
+            self.historyTask = nil
+            do { try await self.drainUploads() }
+            catch {
+                guard self.epoch == token else { return }
+                await self.handle(error, expectedEpoch: token)
+                if !Self.isTerminal(error) { self.scheduleRetry(token) }
+            }
+        }
     }
 
     private static func validID(_ id: String) -> Bool {

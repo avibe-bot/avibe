@@ -7,7 +7,6 @@ from datetime import datetime, timedelta, timezone
 import json
 import logging
 from pathlib import Path
-import re
 import threading
 from typing import Any, Literal, TypedDict
 from uuid import UUID, uuid4
@@ -18,6 +17,7 @@ from vibe.desktop_update_status import (
     DesktopUpdateStatus,
     RemoteDesktopUpdateStatus,
     read_desktop_update_status,
+    valid_target_version,
 )
 
 logger = logging.getLogger(__name__)
@@ -25,11 +25,6 @@ logger = logging.getLogger(__name__)
 UPDATE_REQUEST_SCHEMA_VERSION = 1
 UPDATE_REQUEST_FILE = "desktop-update-request.json"
 UPDATE_REQUEST_TTL = timedelta(minutes=30)
-_TARGET_VERSION = re.compile(
-    r"^[0-9]+(?:\.[0-9]+){2}"
-    r"(?:-[0-9A-Za-z]+(?:[.-][0-9A-Za-z-]+)*)?"
-    r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$"
-)
 _TERMINAL_PHASES = frozenset({"completed", "failed", "declined", "expired"})
 _ACKNOWLEDGED_PHASES = frozenset(
     {
@@ -86,15 +81,6 @@ def _parse_timestamp(value: object) -> datetime | None:
     if parsed.tzinfo is None:
         return None
     return parsed.astimezone(timezone.utc)
-
-
-def valid_target_version(value: object) -> str | None:
-    if not isinstance(value, str):
-        return None
-    target = value.strip()
-    if target != value or len(target) > 96 or not _TARGET_VERSION.fullmatch(target):
-        return None
-    return target
 
 
 def parse_desktop_update_request(payload: object) -> DesktopUpdateRequest | None:
@@ -203,7 +189,7 @@ def create_or_reuse_desktop_update_request(
         # before either request has reached the native shell as well.
         from vibe.desktop_update_control import CONTROL_REQUEST_FILE, control_in_flight
 
-        if control_in_flight(path.with_name(CONTROL_REQUEST_FILE), status, moment):
+        if (status and status.get("install")) or control_in_flight(path.with_name(CONTROL_REQUEST_FILE), status, moment):
             raise DesktopUpdateRequestError("update_in_progress")
         remote = status["remote_request"] if status else None
         existing = read_desktop_update_request(path)

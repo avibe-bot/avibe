@@ -116,6 +116,14 @@ describe('devicesFromWire', () => {
     const snapshot = devicesFromWire({ unlinked_health: [{ pairing_id: 'p1', device_name: 'iPhone 13', data: ['sleep'], last_seen_at: '2026-11-01T00:00:00Z' }, { device_name: 'no id' }] });
     expect(snapshot.unlinkedHealth).toEqual([{ id: 'p1', device: 'iPhone 13', data: ['sleep'], lastSeenAt: '2026-11-01T00:00:00.000Z' }]);
   });
+
+  it('reads health_history only when the instance answers a boolean', () => {
+    expect(devicesFromWire({ health_history: true }).healthHistory).toBe(true);
+    expect(devicesFromWire({ health_history: false }).healthHistory).toBe(false);
+    for (const value of [undefined, null, 'true', 1, 0]) {
+      expect(devicesFromWire({ health_history: value }).healthHistory).toBeUndefined();
+    }
+  });
 });
 
 describe('seven health metrics across Devices consumers', () => {

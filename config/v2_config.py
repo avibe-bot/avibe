@@ -3477,6 +3477,34 @@ def _executor_order_kinds_from_payload(
 
 
 @dataclass(frozen=True)
+class ModelHubSourceFilterPolicy:
+    """Turn-scoped experiment settings; the legacy boolean is only a downgrade shadow."""
+
+    enabled: bool = False
+    scope: str = "selected"
+    session_ids: tuple[str, ...] = ()
+
+    @classmethod
+    def from_payload(cls, payload: object) -> "ModelHubSourceFilterPolicy":
+        if not isinstance(payload, dict) or set(payload) != {"enabled", "scope", "session_ids"}:
+            raise ValueError("source_filter_policy must contain enabled, scope and session_ids")
+        if not isinstance(payload["enabled"], bool) or payload["scope"] not in ("selected", "all"):
+            raise ValueError("invalid source_filter_policy enabled or scope")
+        ids = payload["session_ids"]
+        if not isinstance(ids, list) or len(ids) > 1000 or any(
+            not isinstance(value, str) or not re.fullmatch(r"ses[A-Za-z0-9_-]{1,124}", value) for value in ids
+        ):
+            raise ValueError("invalid source_filter_policy session_ids")
+        return cls(payload["enabled"], payload["scope"], tuple(dict.fromkeys(ids)))
+
+    def to_payload(self) -> dict:
+        return {"enabled": self.enabled, "scope": self.scope, "session_ids": list(self.session_ids)}
+
+    def includes(self, session_id: str | None) -> bool:
+        return bool(self.enabled and session_id and (self.scope == "all" or session_id in self.session_ids))
+
+
+@dataclass(frozen=True)
 class ModelHubHostedToolConfig:
     """One hosted tool's user settings (``vibey-hosted-tools.md`` §3.3).
 
@@ -3499,6 +3527,13 @@ class ModelHubHostedToolConfig:
     # ``web_fetch`` too; it is kept on this entry because a release before it ignores an unknown field here (and
     # drops it on its next save, which turns the experiment off), while an unknown ``model_hub`` key fails the load.
     source_filter: bool = False
+    source_filter_policy: Optional[ModelHubSourceFilterPolicy] = None
+
+    @property
+    def effective_source_filter(self) -> ModelHubSourceFilterPolicy:
+        return self.source_filter_policy or ModelHubSourceFilterPolicy(
+            enabled=self.source_filter, scope="all" if self.source_filter else "selected",
+        )
 
     @classmethod
     def from_payload(
@@ -3514,7 +3549,7 @@ class ModelHubHostedToolConfig:
         elif tool == "web_search":
             known |= {
                 "executor_order", "service_order", "prefer_native", "services", "executor_order_kinds", "executors",
-                "source_filter",
+                "source_filter", "source_filter_policy",
             }
         elif tool in MODEL_HUB_SEARCH_TOOLS:
             known.add("executor_order")
@@ -3534,6 +3569,15 @@ class ModelHubHostedToolConfig:
             # An experiment that rewrites what the model reads stays off when its value is damaged.
             logger.warning("Config 'model_hub.hosted_tools.web_search.source_filter' is not a boolean; it is off")
             source_filter = False
+        policy = None
+        if tool == "web_search" and "source_filter_policy" in payload:
+            try:
+                policy = ModelHubSourceFilterPolicy.from_payload(payload["source_filter_policy"])
+            except ValueError:
+                # Never widen a damaged selected policy via the released all-session boolean.
+                logger.warning("Config 'model_hub.hosted_tools.web_search.source_filter_policy' is damaged; it is off")
+                policy = ModelHubSourceFilterPolicy()
+            source_filter = policy.enabled and policy.scope == "all"
         # Only the fields this tool knows are read; another tool's field was ignored above. A field is decided by its
         # presence: the writer omits an unset one, so a present null is damage and goes through the grammar.
         has_order = "executor_order" in known and "executor_order" in payload
@@ -3546,6 +3590,7 @@ class ModelHubHostedToolConfig:
             service_order=model_hub_service_order(payload["service_order"], tool=tool) if has_service_order else None,
             prefer_native=prefer_native,
             source_filter=source_filter,
+            source_filter_policy=policy,
             services=(
                 _fetch_service_settings_from_payload(payload["services"], sources)
                 if tool == "web_fetch" and "services" in payload else
@@ -3575,8 +3620,12 @@ class ModelHubHostedToolConfig:
             out["default_model"] = self.default_image.to_payload()
         if not self.prefer_native:
             out["prefer_native"] = False
-        if self.source_filter:
+        policy = self.effective_source_filter
+        if policy.enabled and policy.scope == "all":
             out["source_filter"] = True
+        if self.source_filter_policy is not None:
+            # Older releases ignore the policy. Selected scope must NEVER leave a global true shadow.
+            out["source_filter_policy"] = policy.to_payload()
         if self.services:
             out["services"] = {source_id: saved.to_payload() for source_id, saved in self.services.items()}
         if self.executor_order_kinds is not None:

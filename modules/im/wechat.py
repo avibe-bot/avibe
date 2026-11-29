@@ -47,6 +47,10 @@ from modules.im.formatters.wechat_formatter import WeChatFormatter
 logger = logging.getLogger(__name__)
 
 
+class _WeChatPrepareRejected(RuntimeError):
+    """iLink explicitly refused to prepare a text message (not a transport timeout)."""
+
+
 def _raise_if_wechat_api_error(resp: Optional[Dict[str, Any]], action: str) -> None:
     """Treat missing `ret` as success; raise only on explicit API errors."""
 
@@ -611,9 +615,14 @@ class WeChatBot(BaseIMClient):
         user_id = _require_outbound_recipient(context)
         context_token = self._get_context_token(context)
 
-        # Build TEXT item
-        item_list = [{"type": 1, "text_item": {"text": self.format_markdown(text)}}]
-        resp: Optional[Dict[str, Any]] = None
+        formatted = self.format_markdown(text)
+        item_list = [{"type": 1, "text_item": {"text": formatted}}]
+        # An inbound message may replace the cached context while the POST is in flight.
+        observed_at = (
+            self._context_token_observed_at.get(user_id, 0)
+            if context_token and self._context_tokens.get(user_id) == context_token
+            else 0
+        )
 
         try:
             resp = await wechat_api.send_message(
@@ -624,8 +633,17 @@ class WeChatBot(BaseIMClient):
                 item_list,
                 proxy=self._proxy_url,
             )
-            if _is_session_expired_code(_get_wechat_error_code(resp)):
-                self._mark_session_expired(_get_wechat_error_code(resp))
+            code = _get_wechat_error_code(resp)
+            if _is_session_expired_code(code):
+                self._mark_session_expired(code)
+            if str(code) == "-2" and (resp.get("errmsg") or resp.get("msg")) == "prepare failed":
+                now = time.time()
+                age = f"{(now - observed_at) / 3600:.1f}" if 0 < observed_at <= now else "unknown"
+                raise _WeChatPrepareRejected(
+                    f"iLink refused text: code=-2 prepare failed; context_recorded_age_hours={age} "
+                    f"text_bytes={len(formatted.encode('utf-8'))}. A new inbound WeChat message "
+                    "can refresh the reply context."
+                )
             _raise_if_wechat_api_error(resp, "send_message")
         except Exception as exc:
             logger.error("WeChat send_message error: %s", exc)
@@ -1052,6 +1070,9 @@ class WeChatBot(BaseIMClient):
         )
         try:
             return await self.send_message(context, text)
+        except _WeChatPrepareRejected:
+            # send_message already logged the refusal. Don't replay a notification.
+            return None
         except Exception as exc:
             logger.error("send_dm failed for user %s: %s", user_id, exc)
             return None
