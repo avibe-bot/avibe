@@ -17,10 +17,12 @@ import {
   BrowserDeviceDetailDialog,
   BrowserHandoverPill,
   ChromeBrowserWindow,
+  ChromeInstallDialogPage,
   type ChromeTabItem,
   ExtensionLinkCard,
   ExtensionPopup,
   InvoicePageMock,
+  MailOutsidePageMock,
 } from '../../kit/device-browser';
 import { DESIGN_NOW } from '../../shell/clock';
 import { DesktopScreen } from '../../shell/DesktopScreen';
@@ -261,6 +263,11 @@ const chatPageWithPill = (mode?: 'waiting' | 'active') =>
 
 // ----- Chrome tab sets -----
 
+const tabsWebStore: ChromeTabItem[] = [
+  { id: 't1', title: t2('收件箱 · Mail', 'Inbox · Mail'), icon: 'mail' },
+  { id: 't2', title: t2('Avibe - Chrome 应用商店', 'Avibe - Chrome Web Store'), active: true },
+];
+
 const tabsInstall: ChromeTabItem[] = [
   { id: 't1', title: t2('收件箱 · Mail', 'Inbox · Mail'), icon: 'mail' },
   { id: 't2', title: 'Avibe · alex', icon: 'avibe', active: true },
@@ -289,6 +296,23 @@ const tabsActiveGroup: ChromeTabItem[] = [
   },
 ];
 
+const tabsOutsideActive: ChromeTabItem[] = [
+  { id: 't1', title: t2('收件箱 · Mail', 'Inbox · Mail'), icon: 'mail', active: true },
+  { id: 't2', title: t2('个人网银', 'Personal Banking'), icon: 'bank' },
+  {
+    id: 't3',
+    title: t2('账单与发票 · Acme', 'Billing & Invoices · Acme'),
+    icon: 'invoice',
+    inAvibeGroup: true,
+  },
+  {
+    id: 't4',
+    title: t2('发票 #2026-10.pdf', 'Invoice #2026-10.pdf'),
+    icon: 'pdf',
+    inAvibeGroup: true,
+  },
+];
+
 const tabsTakenBack: ChromeTabItem[] = [
   { id: 't1', title: t2('收件箱 · Mail', 'Inbox · Mail'), icon: 'mail' },
   { id: 't2', title: t2('个人网银', 'Personal Banking'), icon: 'bank' },
@@ -298,8 +322,26 @@ const tabsTakenBack: ChromeTabItem[] = [
 
 const designFrames = frames([
   {
+    name: '00-chrome-install-dialog',
+    title: '安装 · Chrome 原生权限弹窗：如实显示“读取和更改您在所有网站上的所有数据”，不做淡化',
+    width: 1280,
+    height: 760,
+    status: 'proposed',
+    themes: ['light', 'dark'],
+    fixtures: mockFixtures,
+    render: () => (
+      <ChromeBrowserWindow
+        url="https://chromewebstore.google.com/detail/avibe"
+        tabs={tabsWebStore}
+        extensionState="idle"
+      >
+        <ChromeInstallDialogPage />
+      </ChromeBrowserWindow>
+    ),
+  },
+  {
     name: '01-install-link',
-    title: '安装与连接 · Avibe 页面认出扩展，问一句「把这个浏览器连到 alex？」',
+    title: '连接 · 已登录的 Avibe 页面认出扩展，点一下交出连接凭证，扩展里无需另行登录',
     width: 1440,
     height: 900,
     status: 'proposed',
@@ -385,9 +427,9 @@ const designFrames = frames([
   },
   {
     name: '05-popup-first-time',
-    title: '扩展弹窗 · 第一次交出：一句平实的话（只说一次）与「交给 Avibe」',
+    title: '扩展弹窗 · 第一次交出：一句平实的话（只说一次）+ 说明 Chrome 顶部提示条与取消按钮',
     width: 800,
-    height: 580,
+    height: 620,
     status: 'proposed',
     themes: ['light', 'dark'],
     fixtures: mockFixtures,
@@ -405,7 +447,7 @@ const designFrames = frames([
   },
   {
     name: '06-tab-group-active',
-    title: '浏览器 · 品牌绿「Avibe」标签页分组、扩展图标标记，无逐站提示横条',
+    title: '浏览器（分组内标签页）· 品牌绿「Avibe」分组、扩展标记，以及 Chrome 不可隐藏的浏览器级调试提示条',
     width: 1280,
     height: 760,
     status: 'proposed',
@@ -416,16 +458,36 @@ const designFrames = frames([
         url="https://billing.acme.com/invoices"
         tabs={tabsActiveGroup}
         extensionState="active"
+        debuggingBar
       >
         <InvoicePageMock highlightRow />
       </ChromeBrowserWindow>
     ),
   },
   {
+    name: '06b-outside-tab-bar',
+    title: '浏览器（分组外标签页）· 切到组外的个人邮箱标签页，Chrome 顶部调试提示条仍然显示，页面本身不受影响',
+    width: 1280,
+    height: 760,
+    status: 'proposed',
+    themes: ['light', 'dark'],
+    fixtures: mockFixtures,
+    render: () => (
+      <ChromeBrowserWindow
+        url="https://mail.example.test/inbox"
+        tabs={tabsOutsideActive}
+        extensionState="active"
+        debuggingBar
+      >
+        <MailOutsidePageMock />
+      </ChromeBrowserWindow>
+    ),
+  },
+  {
     name: '07-popup-active-take-back',
-    title: '扩展弹窗 · 使用中：列出分组内的标签页，点一下「收回」（不再重复首句）',
+    title: '扩展弹窗 · 使用中：列出分组内标签页与「收回」，如实呈现下方 Chrome 调试提示条',
     width: 800,
-    height: 580,
+    height: 620,
     status: 'proposed',
     themes: ['light', 'dark'],
     fixtures: mockFixtures,
@@ -435,6 +497,7 @@ const designFrames = frames([
         tabs={tabsActiveGroup.slice(2)}
         extensionState="active"
         extensionPressed
+        debuggingBar
         popup={<ExtensionPopup mode="active" instanceName="alex" />}
       >
         <InvoicePageMock highlightRow />

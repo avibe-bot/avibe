@@ -90,14 +90,15 @@ function ChromeExtensionIcon({
 
 /**
  * Faithful Chrome browser window mock-up (macOS chrome, tab strip with optional brand-green
- * `Avibe` tab group, address bar, and extension toolbar). Wraps either a real shipped Avibe
- * surface or a mock web page.
+ * `Avibe` tab group, address bar, optional Chrome-native debugger infobar, and extension toolbar).
+ * Wraps either a real shipped Avibe surface or a mock web page.
  */
 export function ChromeBrowserWindow({
   url,
   tabs,
   extensionState = 'idle',
   extensionPressed = false,
+  debuggingBar = false,
   popup,
   children,
 }: {
@@ -105,9 +106,13 @@ export function ChromeBrowserWindow({
   tabs: ChromeTabItem[];
   extensionState?: 'idle' | 'new' | 'active';
   extensionPressed?: boolean;
+  /** Chrome's own browser-wide debugger infobar (`"Avibe" started debugging this browser [Cancel]`),
+   *  shown on every tab while `chrome.debugger` is attached; cannot be restyled or hidden by a store extension. */
+  debuggingBar?: boolean;
   popup?: ReactNode;
   children: ReactNode;
 }) {
+  const d = useDraft();
   const beforeGroup: ChromeTabItem[] = [];
   const inGroup: ChromeTabItem[] = [];
   const afterGroup: ChromeTabItem[] = [];
@@ -195,11 +200,26 @@ export function ChromeBrowserWindow({
         </div>
       </div>
 
+      {/* Chrome's own browser-wide debugger infobar (truthful mock-up of Chrome 158 `ShowGlobally`) */}
+      {debuggingBar && (
+        <div className="relative z-10 flex h-11 shrink-0 items-center justify-center gap-3 border-b border-border bg-surface px-4 text-[13px] text-foreground">
+          <span className="truncate">
+            {d('“Avibe”开始调试此浏览器', '"Avibe" started debugging this browser')}
+          </span>
+          <span className="inline-flex h-7 shrink-0 items-center rounded-full bg-cyan px-3.5 text-[12px] font-medium text-accent-foreground">
+            {d('取消', 'Cancel')}
+          </span>
+          <X className="absolute right-4 size-4 text-muted" />
+        </div>
+      )}
+
       {/* Viewport */}
       <div className="relative min-h-0 flex-1 overflow-hidden">
         {children}
-        {popup && <div className="absolute right-4 top-2.5 z-30">{popup}</div>}
       </div>
+
+      {/* Extension popup anchors directly under the Chrome toolbar icon (above any infobar) */}
+      {popup && <div className="absolute right-4 top-[86px] z-30">{popup}</div>}
     </div>
   );
 }
@@ -229,8 +249,8 @@ export function ExtensionLinkCard({
           <p className="mt-1 text-[12px] leading-relaxed text-muted">
             <KeptTail
               text={d(
-                `已用 ${account} 登录。只有你交出的标签页分组，Agent 才能看到和操作。`,
-                `Signed in as ${account}. Agents can only use tab groups you hand over.`,
+                `直接复用当前页面的 ${account} 登录，点一下即可完成连接，扩展里无需再登录。`,
+                `Uses your current ${account} sign-in on this page. One click links the extension — no separate sign-in.`,
               )}
             />
           </p>
@@ -447,15 +467,25 @@ export function ExtensionPopup({
               </span>
             </div>
 
-            {/* First-time sentence, said once: plain, factual, nothing alarming. */}
-            <p className="rounded-lg bg-field px-3 py-2.5 text-[12px] leading-relaxed text-foreground">
-              <KeptTail
-                text={d(
-                  '交出去的标签页分组里，Agent 能做你能做的事，包括已登录的网站。',
-                  'In the shared tab group, the Agent can do what you can, including signed-in sites.',
-                )}
-              />
-            </p>
+            {/* First-time sentence, said once: plain, factual, nothing alarming, including Chrome's own bar. */}
+            <div className="space-y-1.5 rounded-lg bg-field px-3 py-2.5 text-[12px] leading-relaxed text-foreground">
+              <p>
+                <KeptTail
+                  text={d(
+                    '交出去的标签页分组里，Agent 能做你能做的事，包括已登录的网站。',
+                    'In the shared tab group, the Agent can do what you can, including signed-in sites.',
+                  )}
+                />
+              </p>
+              <p className="text-[11px] text-muted">
+                <KeptTail
+                  text={d(
+                    '交出期间，Chrome 顶部会显示「“Avibe”开始调试此浏览器」提示条，点上面的「取消」会立刻全部收回。',
+                    'While active, Chrome shows “"Avibe" started debugging this browser” across tabs; Cancel there takes everything back.',
+                  )}
+                />
+              </p>
+            </div>
 
             <Button variant="brand" size="sm" className="w-full">
               {d('交给 Avibe', 'Share with Avibe')}
@@ -508,6 +538,12 @@ export function ExtensionPopup({
             <Button variant="secondary" size="sm" className="w-full">
               {d('收回', 'Take back')}
             </Button>
+            <p className="text-center text-[11px] text-muted">
+              {d(
+                '点 Chrome 提示条的「取消」也会立刻全部收回。',
+                "Chrome's Cancel button also takes everything back.",
+              )}
+            </p>
           </>
         )}
 
@@ -651,3 +687,166 @@ export function InvoicePageMock({
     </div>
   );
 }
+
+/**
+ * Faithful mock-up of the Chrome Web Store listing behind Chrome's own native extension install
+ * permission dialog (`Add "Avibe"?` / `要添加“Avibe”吗？`). Shows Chrome's exact warnings for
+ * `debugger` and `tabGroups` with nothing of ours pretending otherwise.
+ */
+export function ChromeInstallDialogPage() {
+  const d = useDraft();
+  const permissions = [
+    d(
+      '读取和更改您在所有网站上的所有数据',
+      'Read and change all your data on all websites',
+    ),
+    d(
+      '访问网页调试程序后端',
+      'Access the page debugger backend',
+    ),
+    d(
+      '查看和管理您的标签页分组',
+      'View and manage your tab groups',
+    ),
+  ];
+
+  return (
+    <div className="relative flex h-full w-full flex-col bg-background text-foreground">
+      {/* Chrome Web Store background (faithful mock-up, dimmed behind Chrome's modal dialog) */}
+      <div className="flex h-14 shrink-0 items-center justify-between border-b border-border bg-surface px-8 opacity-45">
+        <span className="text-[15px] font-medium text-foreground">
+          {d('Chrome 应用商店', 'Chrome Web Store')}
+        </span>
+        <span className="font-mono text-[12px] text-muted">chromewebstore.google.com</span>
+      </div>
+
+      <div className="mx-auto w-full max-w-3xl flex-1 px-8 py-10 opacity-45">
+        <div className="flex items-center justify-between gap-6 rounded-2xl border border-edge bg-surface p-6">
+          <div className="flex items-center gap-4">
+            <div className="grid size-14 shrink-0 place-items-center rounded-2xl bg-field">
+              <img src={logo} alt="Avibe" className="size-9 rounded-lg object-contain" />
+            </div>
+            <div>
+              <div className="text-[20px] font-semibold text-foreground">Avibe</div>
+              <div className="mt-0.5 text-[12px] text-muted">
+                {d('由 avibe.bot 提供', 'Offered by avibe.bot')}
+              </div>
+            </div>
+          </div>
+          <span className="inline-flex h-9 items-center rounded-full bg-cyan px-5 text-[13px] font-medium text-accent-foreground">
+            {d('添加至 Chrome', 'Add to Chrome')}
+          </span>
+        </div>
+        <div className="mt-6 h-44 rounded-2xl border border-edge bg-surface p-6">
+          <div className="text-[14px] font-medium text-foreground">
+            {d('概览', 'Overview')}
+          </div>
+          <p className="mt-2 max-w-xl text-[13px] leading-relaxed text-muted">
+            {d(
+              '让你把选中的标签页分组交给自己的 Avibe Agent 操作。',
+              'Share a tab group with your own Avibe Agent.',
+            )}
+          </p>
+        </div>
+      </div>
+
+      {/* Chrome's native extension install dialog (truthful mock-up; no Avibe copy or restyling) */}
+      <div className="absolute inset-0 z-20 flex items-start justify-center bg-background/55 pt-16 backdrop-blur-[1px]">
+        <div
+          role="dialog"
+          aria-label={d('要添加“Avibe”吗？', 'Add "Avibe"?')}
+          className="w-[448px] rounded-2xl border border-border-strong bg-popover p-6 text-popover-foreground shadow-elevation-3"
+        >
+          <div className="flex items-start justify-between gap-4">
+            <h2 className="text-[16px] font-semibold leading-snug text-foreground">
+              {d('要添加“Avibe”吗？', 'Add "Avibe"?')}
+            </h2>
+            <img src={logo} alt="Avibe" className="size-7 shrink-0 rounded-md object-contain" />
+          </div>
+
+          <p className="mt-4 text-[13px] text-foreground">
+            {d('此扩展程序可以：', 'It can:')}
+          </p>
+          <ul className="mt-2 list-disc space-y-1.5 pl-5 text-[13px] leading-relaxed text-foreground">
+            {permissions.map((line) => (
+              <li key={line}>{line}</li>
+            ))}
+          </ul>
+
+          <div className="mt-6 flex items-center justify-end gap-2">
+            <span className="inline-flex h-8 items-center rounded-full border border-border-strong bg-surface px-4 text-[12px] font-medium text-foreground">
+              {d('添加扩展程序', 'Add extension')}
+            </span>
+            <span className="inline-flex h-8 items-center rounded-full bg-cyan px-4 text-[12px] font-medium text-accent-foreground">
+              {d('取消', 'Cancel')}
+            </span>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * Faithful mock-up of an ordinary personal inbox tab OUTSIDE the `Avibe` tab group, used to show
+ * truthfully that Chrome's browser-wide debugger bar still appears on every tab even though this
+ * tab is not part of the shared group.
+ */
+export function MailOutsidePageMock() {
+  const d = useDraft();
+  const threads = [
+    {
+      from: d('林静', 'Lin Jing'),
+      subject: d('周四产品评审议程', 'Thursday product review agenda'),
+      snippet: d('议程和参考链接已整理好，下午两点会议室见。', 'Agenda and reference links are ready — see you at 2 pm.'),
+      time: '07:45',
+    },
+    {
+      from: d('航班提醒', 'Flight Alerts'),
+      subject: d('登机口变更通知 · CA1832', 'Gate change notice · CA1832'),
+      snippet: d('您的航班登机口已更新为 T3-C18，起飞时间不变。', 'Your gate has been updated to T3-C18. Departure time unchanged.'),
+      time: d('昨天', 'Yesterday'),
+    },
+    {
+      from: d('账单中心', 'Billing'),
+      subject: d('家庭宽带 10 月账单已出', 'October home broadband statement'),
+      snippet: d('本期应缴金额已自动扣款，可在账户中查看明细。', 'Auto-pay completed for this billing cycle.'),
+      time: d('11 月 26 日', 'Nov 26'),
+    },
+  ];
+
+  return (
+    <div className="flex h-full w-full flex-col bg-background text-foreground">
+      <div className="flex h-12 shrink-0 items-center justify-between border-b border-border bg-surface px-8">
+        <div className="flex items-center gap-3">
+          <Mail className="size-4 text-muted" />
+          <span className="text-[14px] font-semibold text-foreground">
+            {d('个人邮箱 · 收件箱', 'Personal Mail · Inbox')}
+          </span>
+        </div>
+        <span className="text-[12px] text-muted">alex@example.test</span>
+      </div>
+
+      <div className="mx-auto w-full max-w-3xl flex-1 px-8 py-8">
+        <div className="overflow-hidden rounded-xl border border-edge bg-surface shadow-elevation-0">
+          {threads.map((item) => (
+            <div
+              key={item.subject}
+              className="flex items-baseline gap-4 border-b border-border px-5 py-3.5 text-[13px] last:border-b-0"
+            >
+              <span className="w-28 shrink-0 truncate font-medium text-foreground">
+                {item.from}
+              </span>
+              <div className="min-w-0 flex-1 truncate">
+                <span className="font-medium text-foreground">{item.subject}</span>
+                <span className="ml-2 text-muted">— {item.snippet}</span>
+              </div>
+              <span className="shrink-0 text-[11px] tabular-nums text-muted">{item.time}</span>
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+
