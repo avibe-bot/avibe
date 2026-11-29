@@ -66,7 +66,9 @@ def render(snapshot):
             tail = f" · … (vibe who --bot {bot['handle']} --all)" if len(bot["matters"]) < bot["matter_count"] else ""
             lines.append(f"  matters ({bot['matter_count']}): {' · '.join(bot['matters'])}{tail}")
         if bot["dispatched"]:
-            lines.append(f"  dispatched, still open ({bot['open_count']}):")
+            lines.append(
+                f"  dispatched, still open ({bot['open_count']}{'+' if bot['open_count_is_lower_bound'] else ''}):"
+            )
             for r in bot["dispatched"]:
                 waits = " · waits: " + " · ".join(r["waits"]) if r["waits"] else ""
                 lines.append(f"    {r['ref']} {r['title']} · {_state(r)}{waits}")

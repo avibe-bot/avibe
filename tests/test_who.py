@@ -52,7 +52,7 @@ def message(c, sid, mid, kind, text, at, meta=None):
             id=mid,
             session_id=sid,
             platform="avibe",
-            author=kind,
+            author="agent" if kind == "result" else "harness" if kind in ("annotation", "agent_initiated") else kind,
             type=kind,
             content_text=text,
             content_json="{}",
@@ -123,6 +123,16 @@ def test_roster_uses_first_sender_last_redirect_reply_and_armed_waits(db):
                 updated_at=AT,
             )
         )
+    run(db, "shell", "worker", "scheduled", "running")
+    db.exec_driver_sql(
+        "UPDATE agent_runs SET metadata_json=? WHERE id='shell'", (json.dumps({"command": {"shell": "true"}}),)
+    )
+    db.exec_driver_sql("UPDATE run_definitions SET session_id='third' WHERE id='timer'")
+    db.exec_driver_sql(
+        "INSERT INTO run_definitions(id,name,definition_type,session_id,enabled,metadata_json,created_at,updated_at) "
+        "VALUES ('other','unrelated','scheduled','worker',1,?,'now','now')",
+        (json.dumps({"created_by": {"caller": {"session_id": "third"}}}),),
+    )
     run(db, "heartbeat", "worker", "watch_runtime", "running")
     roster = Roster(db, "lead", NOW)
     payload = roster.snapshot()
@@ -144,6 +154,15 @@ def test_fresh_own_line_counts_turns_and_only_time_actually_running(db):
         return Roster(db, None, NOW).detail("worker")
 
     assert detail()["doing"] == "Waiting on the runner"  # four idle hours
+    for n in range(3):
+        db.exec_driver_sql(
+            "INSERT INTO session_turns(id,session_id,initial_delivery_id,state,backend,"
+            "start_attempt_id,dispatch_text,dispatch_sha256,start_receipt_outcome,created_at,updated_at,started_at,"
+            "terminal_at,terminal_outcome) VALUES(?,'worker',?,'terminal','vibey',?,'go','hash','not_written',"
+            "?,?,?,?,'not_written')",
+            (f"no{n}", f"d{n}", f"a{n}", AT, AT, AT, AT),
+        )
+    assert detail()["own_line"]["turns_since"] == 0
     for i in range(3):
         at = (start + timedelta(minutes=10 + i)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
         db.exec_driver_sql(
@@ -185,13 +204,14 @@ def test_project_priority_cap_recent_windows_and_history_query_plans(db):
         sid = f"live{n}"
         session(db, sid)
         run(db, sid, sid, "agent_run", "running")
+    db.exec_driver_sql("INSERT INTO session_delegations VALUES('me','live0','m','r','answered',null,'2026-11-01')")
     # EXPLAIN the real statements/parameters the projection issued, not hand-written lookalikes.
     statements = []
     event.listen(db, "before_cursor_execute", lambda c, cu, s, p, *_: statements.append((s, p)))
     roster = Roster(db, "me", NOW)
     payload = roster.snapshot()
-    assert [r["session_id"] for r in payload["sessions"]["yours"]] == ["sibling"]
-    assert len(payload["sessions"]["live"]) == 11 and payload["remaining"] == 3
+    assert [r["session_id"] for r in payload["sessions"]["yours"]] == ["sibling", "live0"]
+    assert len(payload["sessions"]["live"]) == 10 and payload["remaining"] == 3
     assert [r["session_id"] for r in roster.snapshot(all_rows=True)["sessions"]["recent"]] == ["old"]
     for sql, params in list(statements):
         if not sql.lstrip().upper().startswith("SELECT"):
@@ -225,6 +245,17 @@ def test_cli_set_clear_and_bot_memory_are_local_to_the_test_home(tmp_path, monke
         captured = capsys.readouterr()
         return code, captured.out if code == 0 else captured.err
 
+    groups = {"yours", "live", "recent"}
+    assert set(json.loads(invoke("--json")[1])["sessions"]) == groups
+    from datetime import datetime, timezone
+
+    with BotService() as service, service.engine.begin() as conn:
+        for i in range(12):
+            sid = f"busy{i}"
+            session(conn, sid, at=datetime.now(timezone.utc).isoformat())
+            run(conn, sid, sid, "agent_run", "running")
+    capped = json.loads(invoke("--json")[1])["sessions"]
+    assert set(capped) == groups and len(capped["live"]) == 12 and capped["recent"] == []
     code, output = invoke("--bot", "product")
     assert code == 0 and "matters (2): Devices · Release" in output and "Private" not in output
     index.write_text("## Notes\n- This is not an open matter.\n")
@@ -243,11 +274,101 @@ def test_cli_set_clear_and_bot_memory_are_local_to_the_test_home(tmp_path, monke
     assert "(goal)" in invoke("set", "--clear")[1]
 
 
+def test_snippets_follow_acceptance_and_only_show_transcript_labels(db):
+    session(db, "worker")
+    message(db, "worker", "late", "user", "Queued [plan](file:///tmp/a(b)?privateQuery)\nother line", AT)
+    db.exec_driver_sql("UPDATE messages SET delivered_at='2026-11-29T11:59:00Z' WHERE id='late'")
+    message(db, "worker", "steer", "user", "Steer before queue drained", "2026-11-29T11:58:00Z")
+    message(db, "worker", "reply", "result", None, AT)
+    db.exec_driver_sql(
+        "UPDATE messages SET content_json=? WHERE id=?",
+        (
+            json.dumps(
+                {
+                    "text": "The build ![](/api/media/a(b)?privateQuery)is waiting\non signing. It will retry.\n\nfooter",
+                    "result_footer": "footer",
+                }
+            ),
+            "reply",
+        ),
+    )
+    roster = Roster(db, None, NOW)
+    row = roster.snapshot(session_id="worker")
+    assert (row["session"]["doing"], row["session"]["last"]) == ("Queued plan", "The build is waiting on signing.")
+    assert "privateQuery" not in render(row) and "privateQuery" not in json.dumps(row)
+    message(db, "worker", "feedback", "annotation", "Approved direction", "2026-11-29T12:00:00Z")
+    message(db, "worker", "out", "annotation", "Outgoing note", "2026-11-29T12:01:00Z")
+    db.exec_driver_sql("UPDATE messages SET author='agent' WHERE id='out'")
+    assert roster.detail("worker")["doing"] == "Approved direction"
+    db.exec_driver_sql(
+        "UPDATE messages SET content_json=? WHERE id=?",
+        (json.dumps({"text": "Done\n\nfooter", "result_footer": "footer"}), "reply"),
+    )
+    assert roster.detail("worker")["last"] == "Done"
+
+
+def test_queued_dispatch_and_sync_return_are_real_waits(db):
+    from storage.session_delegations import record_accepted_exchange
+
+    for sid in ["lead", "child"]:
+        session(db, sid)
+    run(db, "assign", "child", "agent_run", "queued", "lead")
+    db.exec_driver_sql("UPDATE agent_runs SET message='Fix the queue' WHERE id='assign'")
+
+    def view():
+        return Roster(db, "lead", NOW)
+
+    (row,) = view().snapshot()["sessions"]["yours"]
+    assert (row["doing"], row["from"], row["state"]) == ("Fix the queue", "you", "queued")
+    assert view().detail("lead")["waits"] == ["#<child>"]
+
+    def accept(rid, sid, mid):
+        meta = {
+            "scheduled_provenance": {"platform_specific": {"task_execution_id": rid, "task_trigger_kind": "agent_run"}}
+        }
+        message(db, sid, mid, "harness", "Accepted", AT, meta)
+        record_accepted_exchange(
+            db, message_id=mid, snapshot={"session_id": sid, "source": "harness", "metadata_json": meta}, at=AT
+        )
+
+    accept("assign", "child", "m1")
+    assert view().detail("lead")["waits"] == ["#<child>"]
+    run(db, "ask", "lead", "agent_run", "running", "child")
+    db.exec_driver_sql("UPDATE agent_runs SET callback_session_id='child' WHERE id='ask'")
+    accept("ask", "lead", "m2")
+    assert view().detail("child")["waits"] == ["you"]
+    db.exec_driver_sql("UPDATE agent_runs SET status='succeeded' WHERE id='ask'")
+    assert view().detail("child")["waits"] == []
+
+
+def test_count_sentinel_is_not_an_exact_open_count(db, tmp_path):
+    from types import SimpleNamespace
+
+    session(db, "bot")
+    session(db, "child")
+    db.exec_driver_sql(
+        "INSERT INTO session_delegations VALUES('bot',?,'m','r','open',NULL,?)",
+        [(f"child{i}", AT) for i in range(1002)],
+    )
+    db.exec_driver_sql(
+        "INSERT INTO run_definitions(id,name,definition_type,session_id,enabled,created_at,updated_at,metadata_json) "
+        "VALUES (?,?,'watch','bot',1,?,?,'{}')",
+        [(f"w{i}", f"w{i}", AT, AT) for i in range(1002)],
+    )
+    roster = Roster(db, None, NOW)
+    assert roster.detail("bot")["waits"][-1] == "+997+" and "+998+" in roster.detail("bot")["waits"]
+    bot = SimpleNamespace(
+        handle="bot", session_id="bot", directory=tmp_path, agent=SimpleNamespace(archived_at=None, metadata={})
+    )
+    row = roster.bot(bot, detail=True, all_rows=False)
+    assert row["open_count"] == 1000 and row["open_count_is_lower_bound"]
+
+
 @pytest.mark.no_sqlite_template
 def test_who_migration_preserves_previous_writer_and_downgrades(tmp_path):
     path = tmp_path / "state.sqlite"
-    old = "20261127_0101"
-    head = "20261130_0102"
+    old = "20261129_0102"
+    head = "20261130_0103"
     migrations.run_migrations(path, revision=old)
     migrations.run_migrations(path, revision=head)
     with sqlite3.connect(path) as db:
@@ -255,10 +376,10 @@ def test_who_migration_preserves_previous_writer_and_downgrades(tmp_path):
             "INSERT INTO agent_sessions(id,agent_backend,agent_variant,session_anchor,native_session_id,"
             "status,metadata_json,created_at,updated_at) VALUES ('old','vibey','default','a','n','active','{}','a','a')"
         )
-        assert db.execute("SELECT who_line,who_set_at FROM agent_sessions").fetchone() == (None, None)
-        db.execute("UPDATE agent_sessions SET who_line='Checking' WHERE id='old'")
+        assert not db.execute("SELECT * FROM session_who_lines").fetchall()
+        db.execute("INSERT INTO session_who_lines VALUES('old','Checking','now')")
     command.downgrade(migrations.alembic_config(path), old)
     with sqlite3.connect(path) as db:
         assert db.execute("SELECT id FROM agent_sessions").fetchone() == ("old",)
-        assert "who_line" not in {r[1] for r in db.execute("pragma table_info(agent_sessions)")}
+        assert db.execute("SELECT name FROM sqlite_master WHERE name='session_who_lines'").fetchone() is None
         assert db.execute("SELECT name FROM sqlite_master WHERE name='ix_turns_state_created'").fetchone() is None

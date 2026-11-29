@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections import defaultdict
+import json
 from datetime import datetime, timedelta, timezone
 import os
 import re
@@ -12,6 +12,7 @@ from pathlib import Path
 from sqlalchemy.engine import Connection
 
 from core.bots import bot_display_name, list_bots_in
+from vibe.message_identity import INPUT_TURN_AUTHOR_TYPES
 from storage.messages_service import normalize_transcript_text
 
 ROW_LIMIT = 12
@@ -53,11 +54,22 @@ def _cut(text: str, size: int = 100) -> str:
     return (text[: ends[-1]].rstrip() if ends else "") + "…"
 
 
-def _snippet(text: str | None, *, sentence: bool = False) -> str:
-    clean = normalize_transcript_text(text or "", {}).strip()
+def _snippet(row, *, sentence: bool = False) -> str:
+    if not row:
+        return ""
+    try:
+        content = json.loads(row.get("content_json") or "{}")
+    except (TypeError, ValueError):
+        content = {}
+    content = content if isinstance(content, dict) else {}
+    text = row["content_text"] or content.get("text")
+    # Keep roster references as markers rather than trusting stored display names.
+    clean = normalize_transcript_text(
+        text if isinstance(text, str) else "", {"result_footer": content.get("result_footer")}
+    ).strip()
     if not clean:
         return ""
-    line = _single(clean.splitlines()[0])
+    line = _single(clean if sentence else clean.splitlines()[0])
     if sentence:
         line = re.split(r"(?<=[。！？])|(?<=[.!?])(?=\s)", line, maxsplit=1)[0]
     return _cut(line)
@@ -107,19 +119,30 @@ def set_line(conn: Connection, session_id: str, line: str | None, now: datetime)
                 f"Keep it to one line of at most {LINE_LIMIT} characters; it is what others see about you."
             )
         line = line.strip()
+    if line is None:
+        conn.exec_driver_sql("DELETE FROM session_who_lines WHERE session_id=?", (session_id,))
+        if not conn.exec_driver_sql("SELECT 1 FROM agent_sessions WHERE id=?", (session_id,)).scalar():
+            raise ValueError(f"No Session {session_id}.")
+        return
     result = conn.exec_driver_sql(
-        "UPDATE agent_sessions SET who_line=?, who_set_at=? WHERE id=?",
-        (line, _stamp(now) if line else None, session_id),
+        "INSERT INTO session_who_lines(session_id,line,set_at) SELECT id,?,? "
+        "FROM agent_sessions WHERE id=? ON CONFLICT(session_id) DO UPDATE SET line=excluded.line,set_at=excluded.set_at",
+        (line, _stamp(now), session_id),
     )
     if not result.rowcount:
         raise ValueError(f"No Session {session_id}.")
 
 
 _SESSION = """SELECT s.id, s.status, s.scope_id, substr(s.title,1,200) title, s.created_at,
- s.last_active_at, s.who_line, s.who_set_at, p.display_name project, p.id project_id
- FROM agent_sessions s LEFT JOIN scopes p ON p.id=s.scope_id AND p.platform='avibe' AND p.scope_type='project'
+ s.last_active_at, w.line who_line, w.set_at who_set_at, p.display_name project, p.id project_id
+ FROM agent_sessions s LEFT JOIN session_who_lines w ON w.session_id=s.id
+ LEFT JOIN scopes p ON p.id=s.scope_id AND p.platform='avibe' AND p.scope_type='project'
  WHERE s.id=?"""
-_MSG_FIELDS = """id, created_at, content_text, type,
+_LIVE_STATUSES = ("running", "processing", "queued", "pending")
+_TURN_RUN = """run_type in ('agent_run','scheduled','task_run','watch','hook_send','webhook','task_escalation')
+AND NOT (run_type in ('scheduled','task_run') AND CASE WHEN json_valid(metadata_json)
+ THEN coalesce(json_type(metadata_json,'$.command')='object',0) ELSE 0 END)"""
+_MSG_FIELDS = """id, coalesce(delivered_at,created_at) at, content_text, content_json, type,
  CASE WHEN json_valid(metadata_json) THEN coalesce(json_extract(metadata_json,
  '$.scheduled_provenance.platform_specific.task_execution_id'),json_extract(metadata_json,
  '$.merged_harness_sources[0].task_execution_id')) END run_id"""
@@ -130,7 +153,6 @@ class Roster:
         self.conn, self.caller, self.now = conn, caller, now
         self.bots = {b.session_id: b for b in list_bots_in(conn)}
         self._sessions = {}
-        self._tasks = None
 
     def query(self, sql, *args):
         return self.conn.exec_driver_sql(sql, args).mappings()
@@ -144,19 +166,27 @@ class Roster:
         bot = self.bots.get(sid)
         return f"@<bot:{bot.handle}>" if bot else f"#<{sid}>"
 
-    def message(self, sid, kind, *, first=False):
+    def message(self, sid, kind, *, author, first=False):
+        # Two plain-column seeks implement transcript coalesce(delivered_at,created_at)
+        # order, including legacy rows without an acceptance timestamp.
         order = "ASC" if first else "DESC"
-        return self.query(
-            f"SELECT {_MSG_FIELDS} FROM messages WHERE session_id=? AND type=? "
-            f"ORDER BY created_at {order}, id {order} LIMIT 1",
-            sid,
-            kind,
-        ).first()
+        ends = []
+        for where, column in [("IS NULL", "created_at"), ("IS NOT NULL", "delivered_at")]:
+            row = self.query(
+                f"SELECT {_MSG_FIELDS} FROM messages WHERE session_id=? AND type=? AND author=? "
+                f"AND delivered_at {where} ORDER BY {column} {order}, id {order} LIMIT 1",
+                sid,
+                kind,
+                author,
+            ).first()
+            if row:
+                ends.append(row)
+        return (min if first else max)(ends, key=lambda r: (r["at"], r["id"]), default=None)
 
     def inputs(self, sid):
         first = min(
-            (r for k in ("user", "harness", "agent_initiated") if (r := self.message(sid, k, first=True))),
-            key=lambda r: (r["created_at"], r["id"]),
+            (r for a, k in INPUT_TURN_AUTHOR_TYPES if (r := self.message(sid, k, author=a, first=True))),
+            key=lambda r: (r["at"], r["id"]),
             default=None,
         )
         parent = None
@@ -164,19 +194,37 @@ class Roster:
             parent = self.conn.exec_driver_sql(
                 "SELECT source_actor FROM agent_runs WHERE id=? AND source_kind='agent'", (first["run_id"],)
             ).scalar()
-        choices = [first, self.message(sid, "user")]
+        if not first:
+            # A newly reserved Session has Run provenance before the delivery ledger
+            # has a Message. Do not attribute a subsequent queue entry to its creator.
+            arrivals = [
+                r
+                for status in _LIVE_STATUSES
+                if (
+                    r := self.query(
+                        "SELECT source_actor,source_kind,coalesce(message,prompt) content_text,created_at,id FROM agent_runs "
+                        "WHERE session_id=? AND status=? AND run_type='agent_run' ORDER BY created_at,id LIMIT 1",
+                        sid,
+                        status,
+                    ).first()
+                )
+            ]
+            if arrivals:
+                run = min(arrivals, key=lambda r: (r["created_at"], r["id"]))
+                return run["source_actor"] if run["source_kind"] == "agent" else None, _snippet(run)
+        choices = [first, self.message(sid, "user", author="user"), self.message(sid, "annotation", author="harness")]
         # Dispatch pairs keep the latest accepted assignment per sender. Message ids
         # carry acceptance time; an eventual receipt may update the pair but cannot redirect it.
         choices.append(
             self.query(
-                "SELECT m.id,m.created_at,m.content_text FROM messages m WHERE m.id=("
+                "SELECT m.id,coalesce(m.delivered_at,m.created_at) at,m.content_text,m.content_json FROM messages m WHERE m.id=("
                 "SELECT message_id FROM session_delegations WHERE recipient_session_id=? "
                 "ORDER BY message_id DESC LIMIT 1)",
                 sid,
             ).first()
         )
-        goal = max((r for r in choices if r), key=lambda r: (r["created_at"], r["id"]), default=None)
-        return parent, _snippet(goal["content_text"]) if goal else ""
+        goal = max((r for r in choices if r), key=lambda r: (r["at"], r["id"]), default=None)
+        return parent, _snippet(goal)
 
     def state(self, row):
         sid = row["id"]
@@ -190,7 +238,7 @@ class Roster:
         for status in ("running", "processing", "queued", "pending"):
             run = self.query(
                 "SELECT coalesce(started_at,created_at) at FROM agent_runs WHERE session_id=? "
-                "AND status=? AND run_type != 'watch_runtime' LIMIT 1",
+                f"AND status=? AND {_TURN_RUN} LIMIT 1",
                 sid,
                 status,
             ).first()
@@ -213,14 +261,14 @@ class Roster:
         sid = row["id"]
         fields = "created_at, started_at, terminal_at, state"
         before = self.query(
-            f"SELECT {fields} FROM session_turns WHERE session_id=? AND started_at<=? "
+            f"SELECT {fields} FROM session_turns WHERE session_id=? AND start_receipt_outcome='accepted' AND started_at<=? "
             "ORDER BY started_at DESC,id DESC LIMIT 1",
             sid,
             at,
         ).first()
         after = list(
             self.query(
-                f"SELECT {fields} FROM session_turns WHERE session_id=? AND started_at>? "
+                f"SELECT {fields} FROM session_turns WHERE session_id=? AND start_receipt_outcome='accepted' AND started_at>? "
                 "ORDER BY started_at,id LIMIT ?",
                 sid,
                 at,
@@ -242,33 +290,60 @@ class Roster:
             possibly_stale=len(after) >= 3 or elapsed >= timedelta(hours=2),
         )
 
-    def tasks(self):
-        if self._tasks is None:
-            # Bound by the machine's currently armed scheduled definitions only.
-            # A pure command/create-per-run Task can have no target Session;
-            # its recorded creator owns it until that Session is archived.
-            self._tasks = defaultdict(list)
-            for task in self.query(
-                "SELECT d.id, substr(d.name,1,120) name, coalesce(s.id,d.session_id) owner "
-                "FROM run_definitions d LEFT JOIN agent_sessions s ON s.id= "
-                "CASE WHEN json_valid(d.metadata_json) THEN trim(json_extract(d.metadata_json, "
-                "'$.created_by.caller.session_id')) END AND s.status!='archived' "
-                "WHERE d.definition_type='scheduled' AND d.enabled=1 "
-                "AND d.deleted_at IS NULL AND d.retired_at IS NULL"
-            ):
-                self._tasks[task["owner"]].append(_single(task["name"] or task["id"]))
-        return self._tasks
+    def tasks(self, sid):
+        # A pure command/create-per-run Task need not have a target Session. Search
+        # only armed Tasks and apply Harness's owner/legacy-fallback rule in SQL.
+        from sqlalchemy import func, select
+        from storage.background import scheduled_definition_owned_by_session_expression
+        from storage.models import run_definitions as d
+
+        stmt = (
+            select(d.c.id, func.substr(d.c.name, 1, 120))
+            .where(
+                d.c.definition_type == "scheduled",
+                d.c.enabled == 1,
+                d.c.deleted_at.is_(None),
+                d.c.retired_at.is_(None),
+                scheduled_definition_owned_by_session_expression(sid),
+            )
+            .limit(COUNT_WINDOW + 1)
+        )
+        return [_single(name or did) for did, name in self.conn.execute(stmt)]
 
     def children(self, sid):
-        return [
+        ids = dict.fromkeys(
             r["recipient_session_id"]
             for r in self.query(
-                "SELECT recipient_session_id FROM session_delegations "
-                "WHERE sender_session_id=? AND state='open' LIMIT ?",
+                "SELECT recipient_session_id FROM session_delegations WHERE sender_session_id=? AND state='open' LIMIT ?",
                 sid,
                 COUNT_WINDOW + 1,
             )
-        ]
+        )
+        for status in _LIVE_STATUSES:
+            if len(ids) > COUNT_WINDOW:
+                break
+            # Include a not-yet-accepted dispatch, not an informational send or a reply
+            # to one's own dispatcher. A synchronous reverse request is a real wait,
+            # even after acceptance answered the original delegation (no reverse pair).
+            for r in self.query(
+                "SELECT DISTINCT r.session_id FROM agent_runs r WHERE r.source_kind='agent' "
+                "AND r.source_actor=? AND r.status=? AND r.run_type='agent_run' AND r.session_id!=? "
+                "AND (r.callback_session_id=r.source_actor AND r.callback_status IS NULL OR ("
+                "NOT EXISTS (SELECT 1 FROM message_deliveries d WHERE d.id=r.delivery_id AND d.state='accepted') "
+                "AND NOT EXISTS (SELECT 1 FROM session_delegations p WHERE p.sender_session_id=r.session_id "
+                "AND p.recipient_session_id=r.source_actor) AND NOT EXISTS (SELECT 1 FROM session_delegations p "
+                "WHERE p.sender_session_id=r.source_actor AND p.recipient_session_id=r.session_id AND p.run_id=r.id) "
+                "AND CASE WHEN json_valid(r.metadata_json) THEN coalesce(json_extract(r.metadata_json,'$.no_reply'),0)=0 "
+                "ELSE 1 END)) LIMIT ?",
+                sid,
+                status,
+                sid,
+                COUNT_WINDOW + 1,
+            ):
+                ids[r["session_id"]] = None
+                if len(ids) > COUNT_WINDOW:
+                    break
+        return list(ids)
 
     def detail(self, sid):
         row = self.session(sid)
@@ -277,8 +352,8 @@ class Roster:
         parent, goal = self.inputs(sid)
         state, since = self.state(row)
         own = self.own(row)
-        reply = self.message(sid, "result")
-        last = _snippet(reply["content_text"], sentence=True) if reply else None
+        reply = self.message(sid, "result", author="agent")
+        last = _snippet(reply, sentence=True)
         title = _cut(_single(row["title"] or "") or sid)
         goal = goal or title
         defs = [
@@ -290,14 +365,14 @@ class Roster:
                 COUNT_WINDOW + 1,
             )
         ]
-        defs.extend(("Task", n) for n in self.tasks().get(sid, ()))
+        defs.extend(("Task", n) for n in self.tasks(sid))
         children = self.children(sid)
         waits = [f'{kind} "{_cut(name, 80)}"' for kind, name in defs[:2]]
         if len(defs) > 2:
-            waits.append(f"+{len(defs) - 2}")
+            waits.append(f"+{min(len(defs), COUNT_WINDOW) - 2}{'+' if len(defs) > COUNT_WINDOW else ''}")
         waits.extend("you" if c == self.caller else self.ref(c) for c in children[:3])
         if len(children) > 3:
-            waits.append(f"+{len(children) - 3}")
+            waits.append(f"+{min(len(children), COUNT_WINDOW) - 3}{'+' if len(children) > COUNT_WINDOW else ''}")
         return dict(
             session_id=sid,
             ref=self.ref(sid),
@@ -333,7 +408,8 @@ class Roster:
             ids = self.children(bot.session_id)
             out.update(
                 matters=matters[: ALL_LIMIT if all_rows else 4],
-                open_count=len(ids),
+                open_count=min(len(ids), COUNT_WINDOW),
+                open_count_is_lower_bound=len(ids) > COUNT_WINDOW,
                 dispatched=[self.detail(i) for i in ids[: ALL_LIMIT if all_rows else ROW_LIMIT] if self.session(i)],
             )
         return out
@@ -373,7 +449,7 @@ class Roster:
                 r["session_id"]
                 for r in self.query(
                     "SELECT DISTINCT session_id FROM agent_runs WHERE status=? "
-                    "AND session_id IS NOT NULL AND run_type != 'watch_runtime' LIMIT ?",
+                    f"AND session_id IS NOT NULL AND {_TURN_RUN} LIMIT ?",
                     state,
                     ALL_LIMIT + len(self.bots) + 1,
                 )
@@ -402,13 +478,25 @@ class Roster:
                     ALL_LIMIT + 1,
                 )
             )
+            # Receipt time is not child activity. Probe the accepted pair by both
+            # primary keys for candidates already known to be live or recent.
+            for candidate in live.union(recent):
+                if (
+                    candidate not in yours
+                    and self.query(
+                        "SELECT 1 FROM session_delegations WHERE sender_session_id=? AND recipient_session_id=?",
+                        self.caller,
+                        candidate,
+                    ).first()
+                ):
+                    yours.add(candidate)
             parent, _ = self.inputs(self.caller)
             if parent and (parent in recent or parent in live):
                 yours.add(parent)
         excluded = set(self.bots)
         if not all_rows:
             excluded.add(self.caller)
-        sections = {}
+        sections = {"yours": [], "live": [], "recent": []}
         seen = set(excluded)
         for group, ids in [("yours", yours), ("live", live), ("recent", recent if all_rows else [])]:
             candidates = [self.session(i) for i in set(ids) - seen]

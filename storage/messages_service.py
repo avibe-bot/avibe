@@ -733,7 +733,10 @@ def normalize_transcript_text(text: str, content: Mapping[str, Any]) -> str:
     refs = [r for r in raw_refs if isinstance(r, Mapping)] if isinstance(raw_refs, list) else []
     out = _replace_find_mentions(out, refs)
     out = _FIND_SECRET_REQ_RE.sub("", out)
+    from core.reply_enhancer import markdown_display_labels
+
     out = _FIND_PROXY_IMG_RE.sub("", out)
+    out = markdown_display_labels(out)
     out = _FIND_MD_IMG_RE.sub(r"\1", out)
     out = _FIND_MD_LINK_RE.sub(r"\1", out)
     out = _FIND_MD_REF_LINK_RE.sub(r"\1", out)
