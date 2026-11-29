@@ -246,7 +246,9 @@ def validate_late(out: Path, cases_path: Path) -> None:
             "requests", "origin", "proxy", "session", "first", "streams", "signIn", "held",
             "visibility", "href", "title", "text", "handovers",
             # A request in flight when the port closes (gateInflight*).
-            "own", "ownAt", "ms", "get", "get2", "post")
+            "own", "ownAt", "ms", "get", "get2", "post",
+            # What the page showed: alert elements and toasts added since the reset.
+            "alerts", "toasts", "alertText", "gapMs")
     report = {}
     for case in cases:
         rows = [e for e in events if e.get("event") == "client" and e.get("case") == case["id"]]

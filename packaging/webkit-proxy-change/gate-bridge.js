@@ -11,7 +11,28 @@
     status: {preferred: 'direct', sequence: 1, closure: 0, path: 'ipv4'},
     handover: {closed: 0, kept: 0},
   };
+  // Alert elements and toasts the page adds: counted as they appear, since a
+  // toast is gone again in a few seconds.
+  const shown = {alerts: 0, toasts: 0, text: []};
+  const ALERT = '[role="alert"]';
+  const TOAST = '[role="status"][aria-atomic="true"]';
+  const count = node => {
+    if (!(node instanceof Element)) return;
+    for (const [selector, key] of [[ALERT, 'alerts'], [TOAST, 'toasts']]) {
+      const found = [...(node.matches(selector) ? [node] : []), ...node.querySelectorAll(selector)];
+      shown[key] += found.length;
+      for (const el of found) if (shown.text.length < 6) shown.text.push((el.textContent ?? '').replace(/\s+/g, ' ').slice(0, 80));
+    }
+  };
+  new MutationObserver(records => {
+    for (const record of records) for (const node of record.addedNodes) count(node);
+  }).observe(document, {childList: true, subtree: true});
   window.__gate = {
+    // From here on: what the page shows for what happens next.
+    resetAlerts() {
+      shown.alerts = 0; shown.toasts = 0; shown.text = [];
+      return {ok: true, alerts: 0, toasts: 0};
+    },
     hold(on) {
       state.hold = Boolean(on);
       let released = 0;
@@ -24,6 +45,7 @@
         ok: true, visibility: document.visibilityState, href: location.pathname + location.search,
         status: count('direct.status'), handovers: count('direct.handover'), count: pending.length,
         title: document.title, text: (document.body?.innerText ?? '').replace(/\s+/g, ' ').slice(0, 200),
+        alerts: shown.alerts, toasts: shown.toasts, alertText: shown.text.join(' | '),
         signIn: Boolean(document.getElementById('gate-sign-in')),
       };
     },

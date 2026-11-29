@@ -221,6 +221,13 @@ private final class Browser: NSObject, WKNavigationDelegate {
         return proxy
     }
 
+    /// Writes the route and returns at once: nothing is recorded, so nothing
+    /// is awaited between the write and what the caller does next.
+    func writeRoute(_ mode: String, allowFailover: Bool) {
+        store.proxyConfigurations = [Self.proxy(for: fixture.host, mode: mode, allowFailover: allowFailover,
+                                                excluded: fixture.excluded ?? [])]
+    }
+
     func route(_ mode: String, allowFailover: Bool = false) async {
         if mode == "empty" {
             store.proxyConfigurations = []
@@ -733,7 +740,7 @@ final class WebKitProxyChangeTests: XCTestCase {
             if failure != nil { await browser.record("listener-open", reopened) }
             if let failure { throw failure }
         case "gateInflight", "gateInflightPage", "gateInflightNoFailover", "gateInflightPageNoFailover",
-             "gateInflightNoFailover502":
+             "gateInflightNoFailover502", "gateInflightNoFailoverBlocked", "gateInflightNoFailoverTight":
             // What becomes of a request that is in flight when the App cuts
             // its connections and closes its port at the background (field,
             // 2026-11-29: after a return the page was on a connection of
@@ -752,7 +759,8 @@ final class WebKitProxyChangeTests: XCTestCase {
             // in the background (`…NoFailover…`), put back at the return.
             let noFailover = fixture.action.contains("NoFailover")
             let testReads = fixture.action == "gateInflight" || fixture.action == "gateInflightNoFailover"
-                || fixture.action == "gateInflightNoFailover502"
+                || fixture.action == "gateInflightNoFailover502" || fixture.action == "gateInflightNoFailoverBlocked"
+                || fixture.action == "gateInflightNoFailoverTight"
             if testReads {
                 // Three reads the test starts from the page and the instance
                 // answers after 8 s: two GETs and a POST.
@@ -778,12 +786,39 @@ final class WebKitProxyChangeTests: XCTestCase {
             _ = try await browser.observe("bridge", expression: "window.__gate.hold(true)")
             let hidden = await browser.setVisible(false)
             await browser.record("hidden", hidden)
+            _ = try? await browser.observe("alerts-reset", expression: "window.__gate.resetAlerts()")
             let mark = (try await control("/gate-mark"))["count"] as? Int ?? 0
-            if noFailover {
-                // Written before anything is cut, as the App would.
-                await browser.route("direct", allowFailover: false)
+            let closed: [String: Any]
+            if fixture.action == "gateInflightNoFailoverBlocked" || fixture.action == "gateInflightNoFailoverTight" {
+                // How much time the write needs before the cut, and whether
+                // it needs the main thread. The cut is asked for from
+                // another thread. `Blocked`: the route is written, the cut
+                // is asked for at once, and the main thread then does
+                // nothing for 300 ms (as an App that waits there would).
+                // `Tight`: the cut is asked for first and the route written
+                // right behind it, so the two race within a few ms.
+                let host = fixture.host
+                let cut = Task.detached { try await control("/proxy-listener?state=closed&host=\(host)") }
+                let started = ProcessInfo.processInfo.systemUptime
+                if fixture.action == "gateInflightNoFailoverTight" {
+                    // Let the request leave first.
+                    Thread.sleep(forTimeInterval: 0.002)
+                }
+                browser.writeRoute("direct", allowFailover: false)
+                let written = ProcessInfo.processInfo.systemUptime
+                if fixture.action == "gateInflightNoFailoverBlocked" {
+                    Thread.sleep(forTimeInterval: 0.3)
+                }
+                closed = try await cut.value
+                await browser.record("route-written", ["ok": true, "gapMs": Int((written - started) * 1000),
+                                                       "mode": fixture.action.hasSuffix("Blocked") ? "blocked" : "tight"])
+            } else {
+                if noFailover {
+                    // Written before anything is cut, as the App would.
+                    await browser.route("direct", allowFailover: false)
+                }
+                closed = try await control("/proxy-listener?state=closed&host=\(fixture.host)")
             }
-            let closed = try await control("/proxy-listener?state=closed&host=\(fixture.host)")
             await browser.record("listener-closed", closed)
             var failure: Error?
             do {
