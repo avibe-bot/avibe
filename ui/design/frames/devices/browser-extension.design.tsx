@@ -486,7 +486,7 @@ const designFrames = frames([
   {
     name: '07-popup-active-take-back',
     title: '扩展弹窗 · 使用中：列出分组内标签页与「收回」，如实呈现下方 Chrome 调试提示条',
-    width: 800,
+    width: 1120,
     height: 620,
     status: 'proposed',
     themes: ['light', 'dark'],
@@ -494,7 +494,7 @@ const designFrames = frames([
     render: () => (
       <ChromeBrowserWindow
         url="https://billing.acme.com/invoices"
-        tabs={tabsActiveGroup.slice(2)}
+        tabs={tabsActiveGroup}
         extensionState="active"
         extensionPressed
         debuggingBar
