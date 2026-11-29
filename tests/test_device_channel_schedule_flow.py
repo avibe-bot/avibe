@@ -95,6 +95,27 @@ def test_result_does_not_infer_absence_from_missing_queue(flow):
         assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='channel_requests'").fetchone()
 
 
+def test_push_discloses_only_to_exact_attested_native_target(flow, monkeypatch):
+    from core import web_push
+    from storage import device_push_registry as pushes, web_push_service
+
+    ctx, _, _, _ = flow
+    with get_cached_sqlite_engine().begin() as db:
+        for marker, logical in [('a', 'phone'), ('b', 'other')]:
+            endpoint = 'https://avibe.bot/api/push/apns/' + marker * 43
+            sub = web_push_service.upsert_subscription(db, user_key='remote:person', device_id=marker,
+                payload={'endpoint': endpoint, 'keys': {'p256dh': 'fixture', 'auth': 'fixture'}})
+            pushes.attest(db, sub, 'signed', 'binding', 'person', logical, 'fixture@example.invalid', 'owner')
+    deliveries = []
+    monkeypatch.setattr(web_push, 'send_web_push', lambda **kw: deliveries.append(kw))
+    req = create(ctx)
+    alert, = deliveries
+    assert alert['subscription']['endpoint'].endswith('a' * 43)
+    assert alert['payload']['request_id'] == req['id'] and alert['payload']['intent']['title'] == req['title']
+    assert req['notified'] and 0 < alert['ttl'] <= 3600
+    assert devices.show_request(ctx, req['id'])['request']['notified']
+
+
 def test_offline_wait_leaves_origin_callback_owed(flow, monkeypatch):
     from storage.mobile_store import MobileStore
 

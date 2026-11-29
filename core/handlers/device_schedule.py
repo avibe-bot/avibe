@@ -171,7 +171,58 @@ def create_request(ctx, operation, args, *, device=None, wait=0):
     until = _wait_bound(wait)
     with ExitStack() as stack:
         req, waiter = _create_schedule(stack, ctx, operation, args, device, until)
-        return _finish_wait(ctx, req['id'], waiter, until) if waiter else {'request': req}
+        return _finish_wait(ctx, req['id'], waiter, until) if waiter else _after_enqueue(ctx, req)
+
+
+def _after_enqueue(ctx, request):
+    if request['state'] not in queue.PENDING or request['notified']:
+        return {'request': request}
+    from core.web_push import send_web_push, serialize_notification_payload
+    from storage.device_push_registry import exact_native_target
+
+    # Pass only an ID from enqueue. Re-read all disclosure facts, including
+    # the exact target subscription and the title, under a fresh release.
+    with _release(ctx=ctx, existing_queue=True) as (db, private, owner, now, _):
+        row, req = _stored_schedule(private, db, owner, now, request['id'])
+        if (req['state'] not in queue.PENDING or req['lease_token'] or req['alert_reserved']
+                or req['deadline'] <= now or (row['poll_id'] and (row['poll_until'] or 0) > now)
+                or not _deliverable(db, owner, row, req)):
+            return {'request': queue.public(req)}
+        sub = exact_native_target(db, owner.binding, owner.subject, row['device_id'])
+        if sub is None:
+            return {'request': queue.public(req)}
+        payload = dict(kind='device.request', operation=req['operation'], request_id=req['id'],
+                       device_id=row['device_id'], link_epoch=row['epoch'], instance_id=owner.instance,
+                       expires_at=queue._instant(req['deadline']), tag='device:' + req['id'],
+                       title='Avibe', body='Open Avibe to review this request.')
+        if req['operation'].endswith('.create'):
+            args = json.loads(req['args'])
+            payload['intent'] = dict(kind=req['operation'].split('.')[0], title=args['title'], fire_at=args['fire_at'],
+                                     time_zone=args['time_zone'], session_id=req['session_id'], instance_id=owner.instance,
+                                     link_epoch=row['epoch'])
+        try:
+            serialize_notification_payload(payload)
+        except ValueError:
+            return {'request': queue.public(req)}
+        private.execute('DELETE FROM channel_pushes WHERE at<=?', (now - 3600,))
+        if private.execute('SELECT count(*) FROM channel_pushes WHERE device_id=?', (row['device_id'],)).fetchone()[0] >= 12:
+            return {'request': queue.public(req)}
+        private.execute('INSERT INTO channel_pushes(device_id,at) VALUES(?,?)', (row['device_id'], now))
+        private.execute('UPDATE channel_requests SET alert_reserved=1 WHERE id=?', (req['id'],))
+        deadline = req['deadline']
+    ttl = int(deadline - time.time())
+    if ttl > 0:
+        try:
+            send_web_push(subscription=sub, payload=payload, ttl=ttl)
+        except Exception:
+            # Unknown delivery is not acceptance; never duplicate an attempted alert.
+            pass
+        else:
+            with _release(ctx=ctx, existing_queue=True) as (db, private, owner, now, _):
+                _, req = _stored_schedule(private, db, owner, now, request['id'])
+                private.execute('UPDATE channel_requests SET notified=1 WHERE id=?', (req['id'],))
+                return {'request': {**queue.public(req), 'notified': True}}
+    return show_request(ctx, request['id'])
 
 
 def _create_schedule(stack, ctx, operation, args, device, until):
@@ -228,7 +279,10 @@ def show_request(ctx, request_id):
 def cancel_request(ctx, request_id):
     with _release(ctx=ctx, existing_queue=True) as (db, private, owner, now, _):
         row, _ = _stored_schedule(private, db, owner, now, request_id)
-        return queue.withdraw(private, _target(row), request_id, ctx.session_id, now)
+        response = queue.withdraw(private, _target(row), request_id, ctx.session_id, now)
+    if 'cleanup_request' in response:
+        response['cleanup_request'] = _after_enqueue(ctx, response['cleanup_request'])['request']
+    return response
 
 
 def cancel_item(ctx, capability, item_id, *, device=None, wait=0):
@@ -237,7 +291,7 @@ def cancel_item(ctx, capability, item_id, *, device=None, wait=0):
     until = _wait_bound(wait)
     with ExitStack() as stack:
         req, waiter = _cancel_schedule(stack, ctx, capability, item_id, device, until)
-        return _finish_wait(ctx, req['id'], waiter, until) if waiter else {'request': req}
+        return _finish_wait(ctx, req['id'], waiter, until) if waiter else _after_enqueue(ctx, req)
 
 
 def _cancel_schedule(stack, ctx, capability, item_id, device, until):
