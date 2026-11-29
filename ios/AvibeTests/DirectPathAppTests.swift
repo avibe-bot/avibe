@@ -6021,11 +6021,14 @@ final class DirectPathAppTests: XCTestCase {
             app.runtimeWebsiteDataStore.proxyConfigurations.map(\.allowFailover)
         }
         try await eventually(timeout: WebKitReadiness.launchedTransportOperation) { failover() == [true] }
-        let willSend = try XCTUnwrap(DirectAppRequests.willSend)
+        let begin = try XCTUnwrap(DirectAppRequests.begin)
+        func willSend(_ store: UUID?) {
+            begin(store)?()
+        }
 
         enterBackground()
         XCTAssertEqual(failover(), [false])
-        willSend(UUID())
+        XCTAssertNil(begin(UUID()))
         XCTAssertEqual(failover(), [false])
         willSend(app.websiteDataStore.identifier)
         XCTAssertEqual(failover(), [true])

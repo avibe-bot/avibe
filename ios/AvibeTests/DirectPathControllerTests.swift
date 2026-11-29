@@ -507,7 +507,7 @@ final class DirectPathControllerTests: XCTestCase {
         // asks: then the same wait follows that write, before its request.
         XCTAssertEqual(harness.currentRoutes.map(\.allowFailover), [false])
         let asked = clock.now
-        harness.controller.noteAppRequest()
+        harness.controller.beginAppRequest()()
         XCTAssertEqual(harness.currentRoutes.map(\.allowFailover), [true])
         XCTAssertGreaterThanOrEqual(asked.duration(to: clock.now), .milliseconds(300))
         // The next stay starts without it again.
@@ -543,17 +543,23 @@ final class DirectPathControllerTests: XCTestCase {
         try await harness.select("instance-1")
         XCTAssertEqual(harness.currentRoutes.map(\.allowFailover), [true])
 
-        // In the foreground it changes nothing.
+        // In the foreground it changes nothing, and one that has ended
+        // before the App leaves keeps nothing.
         let writes = try ProxyConfigurationWrites.count()
-        controller.noteAppRequest()
+        controller.beginAppRequest()()
         XCTAssertEqual(try ProxyConfigurationWrites.count(), writes)
 
         harness.enterBackground()
         XCTAssertEqual(harness.currentRoutes.map(\.allowFailover), [false])
-        controller.noteAppRequest()
+        let ended = controller.beginAppRequest()
         XCTAssertEqual(harness.currentRoutes.map(\.allowFailover), [true])
         XCTAssertEqual(try ProxyConfigurationWrites.count(), writes + 2)
-        controller.noteAppRequest()
+        // It ends, and another begins: nothing is written again, and the
+        // route keeps fail-over for the rest of the stay.
+        ended()
+        ended()
+        controller.beginAppRequest()()
+        XCTAssertEqual(harness.currentRoutes.map(\.allowFailover), [true])
         XCTAssertEqual(try ProxyConfigurationWrites.count(), writes + 2)
 
         // The return finds it there already; the next stay takes it again.
@@ -568,6 +574,54 @@ final class DirectPathControllerTests: XCTestCase {
         controller.noteVoiceLoad(forInstanceURL: url)
         XCTAssertEqual(harness.currentRoutes.map(\.allowFailover), [true])
         XCTAssertFalse(controller.directOnlyNeedsRelaunch(forInstanceURL: url))
+    }
+
+    /// A request of the App's own that began in front and is still under
+    /// way when the App leaves keeps fail-over for that stay: its GET would
+    /// otherwise fail where WebKit's repeat used to carry it (a take's read
+    /// of the draft, then its message). Once it has ended, the next stay is
+    /// without fail-over again; and an end that arrives after the account
+    /// changed counts for nothing.
+    @MainActor
+    func testAnAppRequestUnderWayWhenTheAppLeavesKeepsFailoverForThatStay() async throws {
+        let harness = try Harness(
+            timing: DirectPathTiming(listenerWaitSeconds: 30, rebindSeconds: 10, backgroundRouteSettleSeconds: 0),
+            test: self
+        )
+        let controller = harness.controller
+        try await harness.signIn()
+        try await harness.select("instance-1")
+        let writes = try ProxyConfigurationWrites.count()
+
+        let first = controller.beginAppRequest()
+        let second = controller.beginAppRequest()
+        first()
+        harness.enterBackground()
+        XCTAssertEqual(harness.currentRoutes.map(\.allowFailover), [true])
+        XCTAssertEqual(try ProxyConfigurationWrites.count(), writes)
+        // It ends in the background: the stay keeps what it had.
+        second()
+        XCTAssertEqual(harness.currentRoutes.map(\.allowFailover), [true])
+        harness.enterForeground()
+        try await eventually { controller.listenerState == .ready }
+
+        // Nothing under way now: the next stay is without fail-over.
+        harness.enterBackground()
+        XCTAssertEqual(harness.currentRoutes.map(\.allowFailover), [false])
+        harness.enterForeground()
+        try await eventually { controller.listenerState == .ready }
+
+        // An end from before an account change is not counted against the
+        // requests of the account that follows.
+        let stale = controller.beginAppRequest()
+        controller.accountWillChange()
+        let current = controller.beginAppRequest()
+        stale()
+        // The store's route outlives the account change.
+        XCTAssertEqual(harness.currentRoutes.map(\.allowFailover), [true])
+        harness.enterBackground()
+        XCTAssertEqual(harness.currentRoutes.map(\.allowFailover), [true])
+        current()
     }
 
     /// 「仅直连和中继」 is as it was: its route has no fail-over in front
@@ -588,7 +642,7 @@ final class DirectPathControllerTests: XCTestCase {
         let writes = try ProxyConfigurationWrites.count()
 
         harness.enterBackground()
-        controller.noteAppRequest()
+        controller.beginAppRequest()()
         XCTAssertEqual(harness.currentRoutes.map(\.allowFailover), [false])
         harness.enterForeground()
         try await eventually { controller.listenerState == .ready }

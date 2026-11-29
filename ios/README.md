@@ -565,7 +565,7 @@ the main Bot acts on the user's computer.
   (`allowFailover`), a safety net rather than a guarantee, so a failure
   there stays retryable and is never `direct_fault`. In the background the
   route has fail-over only once the App's own request has asked for it
-  (`DirectAppRequests.willSend`, which this client calls before each
+  (`DirectAppRequests.begin`, which this client calls before each
   request; the direct path's section below). Each request that does not reach the instance is kept as
   which request, where it gave up (`loadp <domain> <code>`, `load …`,
   `webcontent`, `nodoc`, `js …`, `fetch0 <error> <ms>/<deadline>`,
@@ -846,8 +846,9 @@ conforms to. Without a conforming controller the App offers neither:
   again at the return, whatever becomes of the listener. A request the App
   itself makes in the background (a voice take, the Lock Screen card's
   registration, the account's requests to avibe.bot) tells the direct path
-  first (`DirectAppRequests.willSend` → `noteAppRequest`), and the routes
-  get fail-over back for the rest of that stay. A return after such a
+  first (`DirectAppRequests.begin` → `beginAppRequest`), and the routes
+  get fail-over back for the rest of that stay; one that began in front
+  and is still under way when the App leaves keeps fail-over for that stay. A return after such a
   request behaves as before this rule: the connection that request left
   takes the page.
 - **What does not work under it.** A request the App makes for the instance

@@ -481,7 +481,8 @@ final class MobileAuthTransportIntegrationTests: XCTestCase {
     }
 
     /// Each operation tells the direct path first, before its document is
-    /// asked for or its request leaves (`DirectAppRequests`): in the
+    /// asked for or its request leaves, and again once it has its answer
+    /// (`DirectAppRequests`): in the
     /// background the account store's routes have no fail-over until it
     /// does, and avibe.bot is sent to an instance's route when it is that
     /// instance's parent domain.
@@ -512,18 +513,24 @@ final class MobileAuthTransportIntegrationTests: XCTestCase {
         }
         // How many requests the control plane had seen each time it was told.
         var seenWhenTold: [Int] = []
-        let previous = DirectAppRequests.willSend
-        DirectAppRequests.willSend = { _ in seenWhenTold.append(state.requests().count) }
-        defer { DirectAppRequests.willSend = previous }
+        var ended = 0
+        let previous = DirectAppRequests.begin
+        DirectAppRequests.begin = { _ in
+            seenWhenTold.append(state.requests().count)
+            return { ended += 1 }
+        }
+        defer { DirectAppRequests.begin = previous }
 
         let request = PushManagementRequest(method: "GET", path: "/api/push/test", headers: [:], body: nil)
         _ = try await transport.pushManagementRequest(request)
         XCTAssertEqual(seenWhenTold, [0])
+        XCTAssertEqual(ended, 1)
         let afterFirst = state.requests().count
         XCTAssertGreaterThan(afterFirst, 0)
         _ = try await transport.pushManagementRequest(request)
         XCTAssertEqual(seenWhenTold.count, 2)
         XCTAssertGreaterThanOrEqual(seenWhenTold[1], afterFirst)
+        XCTAssertEqual(ended, 2)
     }
 
     func testHangingSessionReadTimesOut() async throws {

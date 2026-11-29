@@ -1051,9 +1051,10 @@ final class VoiceCaptureTests: XCTestCase {
     }
 
     /// Each request of the App's own client tells the direct path first,
-    /// with its store, before its gate is asked or anything is loaded: in
-    /// the background the store's routes have no fail-over until it does
-    /// (`DirectAppRequests`).
+    /// with its store, before its gate is asked or anything is loaded, and
+    /// again when it has ended, however it ended: in the background the
+    /// store's routes have no fail-over until it does, and a request still
+    /// under way when the App leaves keeps it (`DirectAppRequests`).
     func testEachRequestTellsTheDirectPathBeforeAnythingElse() async throws {
         let store = UUID()
         let target = VoiceCaptureTarget(
@@ -1062,9 +1063,12 @@ final class VoiceCaptureTests: XCTestCase {
             storeIdentifier: store
         )
         var order: [String] = []
-        let previous = DirectAppRequests.willSend
-        DirectAppRequests.willSend = { order.append("told \($0 == store)") }
-        defer { DirectAppRequests.willSend = previous }
+        let previous = DirectAppRequests.begin
+        DirectAppRequests.begin = {
+            order.append("told \($0 == store)")
+            return { order.append("ended") }
+        }
+        defer { DirectAppRequests.begin = previous }
         // A gate at fault ends the request before any document is made.
         // Not in front: there the gate is read once (in front a fault is
         // waited on, by the real clock).
@@ -1080,7 +1084,7 @@ final class VoiceCaptureTests: XCTestCase {
                 XCTAssertEqual(error as? Failure, .directFault)
             }
         }
-        XCTAssertEqual(order, ["told true", "gate", "told true", "gate"])
+        XCTAssertEqual(order, ["told true", "gate", "ended", "told true", "gate", "ended"])
     }
 
     /// Avibe already in front at the press: a start that fails there is
