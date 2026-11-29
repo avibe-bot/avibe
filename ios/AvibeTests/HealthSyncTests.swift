@@ -1073,6 +1073,23 @@ final class HealthSyncTests: XCTestCase {
             && fixture.uploader.payload($0)["grant_id"] as? String == Self.grantB } }
     }
 
+    // Observable contract: a refusal names the refused entry's own stamp. An
+    // unstamped legacy upload refused while grant A is current does not block
+    // A: the data is read again under A at once.
+    @MainActor
+    func testARefusedLegacyUploadReadsAgainUnderTheCurrentGrant() async throws {
+        let fixture = try coordinatorFixture(savedIdentity: true)
+        let store = try HealthDeviceStore(directory: fixture.directory)
+        _ = try store.enqueue(["device_seq": 7, "window": [:], "items": [], "failures": []])
+        try store.update { $0.sequence = 7 }
+        fixture.coordinator.currentGrantID = Self.grantA
+        await fixture.coordinator.resume(foreground: false)
+        try await eventually { fixture.uploader.uploads.count == 1 }
+        await fixture.uploader.fail(fixture.uploader.uploads[0], HealthSyncError.http(409, "grant_retired", nil))
+        try await eventually { fixture.uploader.uploads.count == 2 }
+        XCTAssertEqual(fixture.uploader.payload(fixture.uploader.uploads[1])["grant_id"] as? String, Self.grantA)
+    }
+
     // Observable contract: a grant change while the connect's recent upload
     // is on the foreground connection retires it too; its late ACK clears
     // nothing and the connect result never reads succeeded. Before this

@@ -118,7 +118,7 @@ final class HealthSyncCoordinator: ObservableObject {
         didSet {
             grantKnown = true
             guard currentGrantID != oldValue else { return }
-            if currentGrantID != retiredGrant { retiredGrant = nil }
+            if !grantIsRetired { retiredGrant = nil }
             dropForeignGrantUploads()
             // Data the instance refused under the retired grant is read again
             // only once a new grant is known, never under the refused one.
@@ -134,15 +134,33 @@ final class HealthSyncCoordinator: ObservableObject {
         }
     }
     private var rereadOnNewGrant = false
-    /// The grant the instance refused with `409 grant_retired`: nothing is
-    /// read, stamped or sent under it again.
-    private var retiredGrant: String?
+    /// The stamp the instance refused with `409 grant_retired` (`.some(nil)`
+    /// for an unstamped upload): while it is the current grant, nothing is
+    /// read, stamped or sent.
+    private var retiredGrant: String??
 
-    private func noteGrantRetired() {
-        retiredGrant = currentGrantID
-        rereadOnNewGrant = true
+    private var grantIsRetired: Bool {
+        if case .some(let retired) = retiredGrant { return retired == currentGrantID }
+        return false
+    }
+
+    /// The refusal names the entry's own stamp. If a different, known grant
+    /// is already current, the data is read again under it at once; otherwise
+    /// that stamp is blocked until another grant arrives.
+    private func noteGrantRetired(stamp: String?) {
         markManifestDue()
         onGrantRetired?()
+        if stamp != currentGrantID, currentGrantID != nil {
+            let token = epoch
+            Task { @MainActor [weak self] in
+                guard let self, self.epoch == token else { return }
+                _ = try? await self.synchronize(waitForUpload: false)
+                if self.epoch == token { self.requestConvergence() }
+            }
+            return
+        }
+        retiredGrant = .some(stamp)
+        rereadOnNewGrant = true
     }
     /// Whether this process has been told the grant: before that (a relaunch
     /// before the channel side restores it) nothing queued is judged foreign.
@@ -1042,7 +1060,7 @@ final class HealthSyncCoordinator: ObservableObject {
             // 30-day first or expansion read, fills everything older.
             let recent = self.historyAdvertisement != nil
             let grant = self.currentGrantID
-            if let grant, grant == self.retiredGrant { throw HealthSyncError.code("grant_retired") }
+            if self.grantIsRetired { throw HealthSyncError.code("grant_retired") }
             let pendingBackfill = recent ? [] : store.state.backfillMetrics ?? []
             let requested = requestID.flatMap { store.state.completed[$0]?.states.keys.map { $0 } }
             let backfill = !pendingBackfill.isEmpty && (backfillOnly || requested.map { Set($0).isSubset(of: Set(pendingBackfill)) } == true)
@@ -1211,6 +1229,7 @@ final class HealthSyncCoordinator: ObservableObject {
                 // A 426 suspends sync until the App is updated; the entry stays queued.
                 let terminal = (Self.isTerminal(error) && Self.httpStatus(error) != 426)
                     || (error as? HealthSyncError)?.code == "stale_seq"
+                let stamp = self.store.flatMap { self.entryGrant($0.file(id)) }
                 if terminal, let store = self.store, store.state.uploads.first == id {
                     try? store.removeUpload(id) {
                         for key in $0.completed.keys where $0.completed[key]?.uploadID == id {
@@ -1228,7 +1247,7 @@ final class HealthSyncCoordinator: ObservableObject {
                 // The entry belonged to a retired grant: learn the current grant
                 // from a fresh manifest, and read again once it arrives.
                 if (error as? HealthSyncError)?.code == "grant_retired", self.epoch == token {
-                    self.noteGrantRetired()
+                    self.noteGrantRetired(stamp: stamp)
                 }
                 // A retired payload is progress; a transient failure only retries.
                 if terminal { if self.epoch == token { self.requestConvergence() } } else { self.scheduleRetry(token) }
@@ -1714,13 +1733,14 @@ final class HealthSyncCoordinator: ObservableObject {
                     await self.handle(error, expectedEpoch: token)
                     return
                 }
+                let stamp = self.store.flatMap { self.entryGrant($0.file(id)) }
                 if Self.isTerminal(error) || code == "invalid_ack" {
                     // A conflict, a stale sequence or a changed scope: resume
                     // from the instance's progress, never a guessed window.
                     // Other refusals (a 422 shape error) also suspend through handle().
                     try? self.store?.removeHistoryUploads()
                     self.markManifestDue()
-                    if code == "grant_retired" { self.noteGrantRetired() }
+                    if code == "grant_retired" { self.noteGrantRetired(stamp: stamp) }
                     if !["stale_seq", "history_conflict", "unsupported_metric", "invalid_ack", "grant_retired"].contains(code ?? "") {
                         await self.handle(error, expectedEpoch: token)
                     }
@@ -1742,7 +1762,7 @@ final class HealthSyncCoordinator: ObservableObject {
               let store, !store.state.suspended, store.state.uploads.isEmpty,
               let history = store.state.history, history.uploads.isEmpty, !history.complete,
               let fromName = history.from, history.metrics == confirmedMetrics,
-              currentGrantID == nil || currentGrantID != retiredGrant,
+              !grantIsRetired,
               // A metric that failed in this wake is tried again in the next one.
               history.countedWake != wakeID || history.failedWakes.isEmpty,
               authorizedIdentity != nil, protectedDataAvailable() else { return }
