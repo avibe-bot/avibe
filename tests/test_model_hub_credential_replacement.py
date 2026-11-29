@@ -112,7 +112,20 @@ def test_cancelled_replacement_keeps_old_credential_and_settles_the_new_one(
             discovering.set()
             await asyncio.Event().wait()
 
-        adapter.discover_models = discover_until_cancelled
+        # Hub OAuth owns settlement after engine success. A cancelled caller
+        # cannot cancel that owner; exercise its rollback by cancelling the
+        # actual pre-persist commit, not by waiting for an inventory lookup.
+        commit_task = []
+        if operation == "reauth":
+            async def blocked_commit(previous, config):
+                replacement.append(config.sources[0].credential_ref)
+                commit_task.append(asyncio.current_task())
+                discovering.set()
+                await asyncio.Event().wait()
+
+            service._commit_synced = blocked_commit
+        else:
+            adapter.discover_models = discover_until_cancelled
         revoke = adapter.revoke_credential
 
         async def revoke_credential(credential_ref):
@@ -131,8 +144,8 @@ def test_cancelled_replacement_keeps_old_credential_and_settles_the_new_one(
         service.revocations.add = add
 
         task = asyncio.create_task(replace())
-        await discovering.wait()
-        task.cancel()
+        await asyncio.wait_for(discovering.wait(), 2)
+        (commit_task[0] if operation == "reauth" else task).cancel()
         if cleanup == "unsettled":
             with pytest.raises(ModelHubError) as exc_info:
                 await task
