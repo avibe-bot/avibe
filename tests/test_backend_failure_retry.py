@@ -1205,6 +1205,24 @@ def test_failure_retry_web_controller_round_trip(isolated_state, tmp_path, monke
     assert accepted["type"] == ("agent_initiated" if resume else "user")
 
 
+@pytest.mark.parametrize("matches", [True, False])
+def test_fresh_hidden_retry_preserves_the_clickers_authority(isolated_state, tmp_path, matches):
+    from core.backend_failure_retry import reserve_retry
+    from core.input_admission import InputEnvelope, InputProvenance, InputSender
+    from tests.deferred_authority_helpers import claimed_child_snapshot
+
+    sid, notice, _, _ = _retry_notice(tmp_path, backend="vibey")
+    claims = {"sub": "clicker", "vibe_instance_role": "editor"}
+    engine = create_sqlite_engine()
+    with engine.begin() as conn:
+        row = reserve_retry(conn, session_id=sid, notice_id=notice["id"], envelope=InputEnvelope(
+            scope_id=None, session_id=sid, kind="user", sender=InputSender("user", "remote:clicker" if matches else "remote:other"),
+            provenance=InputProvenance(source="failure_retry"), metadata={"resource_user_context": claims},
+        ))
+        assert message_deliveries.is_vibey_resume_payload(message_deliveries.delivery_payload(row))
+    assert claimed_child_snapshot(engine, row["id"], backend="vibey") == (claims if matches else {})
+
+
 @pytest.mark.parametrize("change", ["newer_turn", "backend_after_unwritten_start"])
 def test_failure_retry_queue_drain_rechecks_the_boundary(managers, change):
     """MESSAGE-DELIVERY-028: revalidate a real retry after its queue wait.

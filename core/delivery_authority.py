@@ -1,8 +1,9 @@
-"""The principal of an admitted input, distinct from its transcript and routing author."""
+"""Authority of an admitted input, independent of its transcript or routing author."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from enum import StrEnum
 import json
 from typing import Any, Mapping
 
@@ -10,81 +11,135 @@ from typing import Any, Mapping
 RESOURCE_KEY = "resource_user_context"
 _SCHEMA = "authority_schema"
 _ORIGIN = "authority_origin"
+_ABSENT = object()
+
+
+class Origin(StrEnum):
+    LOCAL = "local"
+    REPRESENTED = "represented"
+    REFUSED = "refused"
 
 
 @dataclass(frozen=True)
 class DeliveryAuthority:
-    # None is the local compatibility path. An empty mapping is anonymous remote.
-    snapshot: dict[str, Any] | None
+    origin: Origin
+    # Canonical JSON gives value equality (including bool vs int) and prevents a
+    # downstream metadata writer from mutating another consumer's decision.
+    _claims: str | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.origin, Origin) or (self.origin is Origin.REPRESENTED) != (self._claims is not None):
+            raise ValueError("invalid authority result")
+
+    @staticmethod
+    def from_claims(value: object = _ABSENT) -> DeliveryAuthority:
+        if value is _ABSENT:
+            return LOCAL
+        if not isinstance(value, dict) or not isinstance(value.get("sub"), str) or not value["sub"].strip():
+            return REFUSED
+        return DeliveryAuthority(Origin.REPRESENTED, json.dumps(value, sort_keys=True, separators=(",", ":")))
+
+    @staticmethod
+    def from_metadata(metadata: object) -> DeliveryAuthority:
+        if not isinstance(metadata, dict):
+            return REFUSED
+        return DeliveryAuthority.from_claims(metadata.get(RESOURCE_KEY, _ABSENT))
 
     @property
     def represented(self) -> bool:
-        return self.snapshot is not None
+        """Both refused and known remote callers must pass remote access gates."""
+        return self.origin is not Origin.LOCAL
+
+    @property
+    def snapshot(self) -> dict[str, Any] | None:
+        if self.origin is Origin.REPRESENTED:
+            return json.loads(self._claims)
+        return {} if self.origin is Origin.REFUSED else None
+
+    def write_metadata(self, target: dict[str, Any]) -> None:
+        target.pop(RESOURCE_KEY, None)
+        if self.represented:
+            target[RESOURCE_KEY] = self.snapshot
+
+    def agree(self, other: DeliveryAuthority) -> DeliveryAuthority:
+        """No copy or reconciliation grants authority either observation refused."""
+        return self if self == other else REFUSED
 
     def receipt(self) -> dict[str, Any]:
-        return {_SCHEMA: 1, _ORIGIN: "represented" if self.represented else "local"}
+        return {_SCHEMA: 1, _ORIGIN: self.origin.value}
 
     def checked_against(self, events: object) -> DeliveryAuthority:
-        if not isinstance(events, list) or any(not isinstance(e, dict) for e in events):
-            return DeliveryAuthority({})
+        if not isinstance(events, list) or not events or any(not isinstance(e, dict) for e in events):
+            return REFUSED
         marked = [e for e in events if _SCHEMA in e or _ORIGIN in e]
         if not marked:  # Released v1 histories have no origin receipt.
             return self
-        if (
-            len(marked) != 1
-            or marked[0] is not events[0]
-            or type(marked[0].get(_SCHEMA)) is not int
-            or marked[0][_SCHEMA] != 1
-            or marked[0].get(_ORIGIN) != self.receipt()[_ORIGIN]
-        ):
-            return DeliveryAuthority({})
+        if (len(marked) != 1 or marked[0] is not events[0] or type(marked[0].get(_SCHEMA)) is not int
+                or marked[0][_SCHEMA] != 1 or marked[0].get(_ORIGIN) != self.origin.value):
+            return REFUSED
         return self
 
 
+LOCAL = DeliveryAuthority(Origin.LOCAL)
+REFUSED = DeliveryAuthority(Origin.REFUSED)
+
+
 def scheduler_input(record: Mapping[str, Any]) -> bool:
-    """A scheduler's captured spec is host data. Show and retry are also Harness authors."""
+    """Only scheduler captures have an authoritative nested definition snapshot."""
     return (
-        record.get("source") == "harness"
-        and record.get("author") == "harness"
+        record.get("source") == "harness" and record.get("author") == "harness"
         and record.get("type") in ("harness", "assistant")
         and record.get("author_name") not in ("show_intent", "show_annotation")
         and not str(record.get("native_message_id") or "").startswith("show:")
     )
 
 
-def record_authority(record: Mapping[str, Any]) -> DeliveryAuthority:
-    """Read an immutable Message or unaccepted Message candidate, never request payload metadata."""
+def stored_object(raw: object) -> dict[str, Any] | None:
+    """Decode without converting a present unreadable value into an empty object."""
     try:
-        metadata = json.loads(record.get("metadata_json") or "{}")
-    except (TypeError, ValueError):
-        return DeliveryAuthority({})
-    if not isinstance(metadata, dict) or not record.get("platform"):
-        return DeliveryAuthority({})
+        value = json.loads(raw)
+    except (TypeError, ValueError, RecursionError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def metadata_object(metadata: object) -> dict[str, Any]:
+    """Keep a present malformed envelope at the anonymous floor when copying it."""
+    return metadata if isinstance(metadata, dict) else {RESOURCE_KEY: REFUSED.snapshot}
+
+
+def authority_metadata(raw: object) -> dict[str, Any]:
+    """Project a required stored metadata object without erasing a decoding refusal."""
+    return metadata_object(stored_object(raw))
+
+
+def record_authority(record: Mapping[str, Any]) -> DeliveryAuthority:
+    """Read an immutable Message or unaccepted Message candidate, never a routing overlay."""
+    metadata = stored_object(record.get("metadata_json"))
+    if metadata is None or not record.get("platform"):
+        return REFUSED
     harness = record.get("author") == "harness" and record.get("source") == "harness"
     synthetic = harness and record.get("type") in ("harness", "assistant", "annotation")
     if not synthetic and record.get("platform") != "avibe":
-        return DeliveryAuthority(None)  # IM sender IDs/metadata are not Workbench credentials.
+        return LOCAL  # Ordinary IM sender IDs and metadata are not Workbench credentials.
     author = record.get("author_id")
     if not author and not synthetic and "message_kind" not in record:
         author = metadata.get("_memory_user_id")  # Released before explicit author IDs.
-    remote_author = not synthetic and isinstance(author, str) and author.startswith("remote:")
-    sources = [metadata]
+    top = metadata.get(RESOURCE_KEY, _ABSENT)
+    actor = DeliveryAuthority.from_claims(top)
     if scheduler_input(record):
-        provenance = metadata.get("scheduled_provenance")
-        spec = provenance.get("platform_specific") if isinstance(provenance, dict) else None
-        nested = spec.get("message_metadata") if isinstance(spec, dict) else None
-        if isinstance(nested, dict):
-            sources.append(nested)
-    claims = [source[RESOURCE_KEY] for source in sources if RESOURCE_KEY in source]
-    if not claims:
-        return DeliveryAuthority({} if remote_author else None)
-    snapshot = claims[0]
-    if (
-        not isinstance(snapshot, dict)
-        or not isinstance(snapshot.get("sub"), str)
-        or not snapshot["sub"].strip()
-        or any(json.dumps(other, sort_keys=True) != json.dumps(snapshot, sort_keys=True) for other in claims[1:])
-        or (not synthetic and author != f"remote:{snapshot['sub']}")
-    ):
-        return DeliveryAuthority({})
-    return DeliveryAuthority(snapshot)
+        nested = metadata
+        for key in ("scheduled_provenance", "platform_specific", "message_metadata"):
+            if key not in nested:
+                break
+            nested = nested[key]
+            if not isinstance(nested, dict):
+                return REFUSED
+        else:
+            if RESOURCE_KEY in nested:
+                captured = DeliveryAuthority.from_metadata(nested)
+                actor = captured if top is _ABSENT else actor.agree(captured)
+    if not synthetic and (actor.represented or isinstance(author, str) and author.startswith("remote:")):
+        if actor.origin is not Origin.REPRESENTED or author != f"remote:{actor.snapshot['sub']}":
+            return REFUSED
+    return actor

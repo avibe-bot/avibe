@@ -955,6 +955,33 @@ class OpenCodeServerClient:
     ) -> Optional[Dict[str, Any]]:
         """Return the installed OpenCode runtime status for one native session."""
 
+        statuses = await self._read_session_statuses(directory)
+        status = statuses.get(session_id) if isinstance(statuses, dict) else None
+        return status if isinstance(status, dict) else None
+
+    async def active_session_statuses(self, directory: str) -> dict[str, dict[str, Any]]:
+        """A validated 200 status map, or an exception; never turn unreadable into absent.
+
+        OpenCode v1.2.15 packages/opencode/src/session/status.ts (get/list/set)
+        deletes an idle Session; src/server/routes/session.ts returns that map.
+        An identifier disappearing after it was busy can confirm a stop. A failed
+        read or an unrecognizable map cannot, even if that identifier is absent.
+        """
+        statuses = await self._read_session_statuses(directory)
+        if not isinstance(statuses, dict):
+            raise ValueError("invalid OpenCode session status map")
+        for key, value in statuses.items():
+            if not isinstance(key, str) or not key or not isinstance(value, dict):
+                raise ValueError("invalid OpenCode session status entry")
+            kind = value.get("type")
+            if kind in ("busy", "idle"):
+                continue
+            if (kind != "retry" or not isinstance(value.get("message"), str)
+                    or any(type(value.get(field)) not in (int, float) for field in ("attempt", "next"))):
+                raise ValueError("unrecognized OpenCode session status entry")
+        return statuses
+
+    async def _read_session_statuses(self, directory: str) -> Any:
         async with self._request_scope():
             session = await self._get_http_session()
             async with session.get(
@@ -964,9 +991,7 @@ class OpenCodeServerClient:
                 if resp.status != 200:
                     error_text = await resp.text()
                     raise RuntimeError(f"Failed to get session status: {resp.status} {error_text}")
-                statuses = await resp.json()
-                status = statuses.get(session_id) if isinstance(statuses, dict) else None
-                return status if isinstance(status, dict) else None
+                return await resp.json()
 
     async def get_message(self, session_id: str, message_id: str, directory: str) -> Dict[str, Any]:
         async with self._request_scope():

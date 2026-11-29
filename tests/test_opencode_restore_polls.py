@@ -227,6 +227,24 @@ def test_restore_rebinds_persisted_remote_caller_context(monkeypatch, linked) ->
     assert unbound == [("oc-1", bound[0]["binding_token"], binding_path)]
 
 
+@pytest.mark.parametrize("container", [None, [], "", False])
+def test_poll_readback_preserves_a_damaged_caller_envelope(monkeypatch, container):
+    poll = _make_poll(platform="avibe", base_session_id="ses_wb", opencode_session_id="native")
+    wire = {**poll.to_dict(), "processing_indicator": container}
+    restored = ActivePollInfo.from_dict(ActivePollInfo.from_dict(wire).to_dict())
+    agent, _, _, _ = _build_agent({"native": restored})
+    publications = []
+    monkeypatch.setattr("modules.agents.opencode.agent.bind_caller_context_session",
+                        lambda *args, **kwargs: publications.append(kwargs["extra_env"]) or True)
+    monkeypatch.setattr("modules.agents.opencode.agent.unbind_caller_context_session", lambda *args, **kwargs: True)
+    async def restore():
+        await agent.restore_active_polls()
+        await asyncio.gather(*agent._active_requests.values())
+    asyncio.run(restore())
+    assert publications and all(env.get("AVIBE_CALLER_REMOTE") == "1" and
+                                env.get("AVIBE_CALLER_RESOURCE_CONTEXT") == "{}" for env in publications)
+
+
 def test_restore_rebinds_an_explicitly_disabled_builtin_catalog(monkeypatch) -> None:
     poll = _make_poll(platform="avibe", base_session_id="ses_wb", opencode_session_id="oc-1")
     poll.processing_indicator = {

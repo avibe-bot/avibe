@@ -318,13 +318,15 @@ def test_managed_shell_hook_requires_a_live_binding_and_uses_only_its_authority(
         ("local", {"AVIBE_CALLER_REMOTE": "0"}),
         ("member", {"AVIBE_CALLER_REMOTE": "1", "AVIBE_CALLER_RESOURCE_CONTEXT": '{"sub":"member"}'}),
         ("unmarked", {}), ("expired", {"AVIBE_CALLER_REMOTE": "0"}),
+        ("contradiction", {"AVIBE_CALLER_REMOTE": "0", "AVIBE_CALLER_RESOURCE_CONTEXT": '{"sub":"member"}'}),
+        ("broken-claims", {"AVIBE_CALLER_REMOTE": "1", "AVIBE_CALLER_RESOURCE_CONTEXT": "[]"}),
     )}
     sessions["expired"]["expires_at"] = "2000-01-01T00:00:00Z"
     bindings.write_text(json.dumps({"sessions": sessions}))
     script = f'''import {{AvibeCallerContextPlugin}} from {json.dumps(plugin.as_uri())};
 const plugin = await AvibeCallerContextPlugin();
 const out = [];
-for (const sessionID of ["local", "member", "unmarked", "expired", "missing", ""]) {{
+for (const sessionID of ["local", "member", "unmarked", "expired", "missing", "", "contradiction", "broken-claims"]) {{
   const o = {{}}; await plugin["shell.env"]({{sessionID}}, o); out.push(o.env);
 }}
 console.log(JSON.stringify(out));'''
@@ -332,6 +334,26 @@ console.log(JSON.stringify(out));'''
     assert envs[0]["AVIBE_CALLER_REMOTE"] == "0"
     assert json.loads(envs[1]["AVIBE_CALLER_RESOURCE_CONTEXT"]) == {"sub": "member"}
     assert all(env == {"AVIBE_CALLER_REMOTE": "1", "AVIBE_CALLER_RESOURCE_CONTEXT": "{}"} for env in envs[2:])
+
+
+@pytest.mark.parametrize("damage", ["anonymous", "contradiction", "bad_lease", "missing_flag"])
+def test_conditional_publication_never_restores_an_unusable_grant(tmp_path, damage):
+    path = tmp_path / "bindings.json"
+    kwargs = dict(base_env={}, working_dir=tmp_path, binding_token="turn", path=path)
+    assert bridge.bind_session("native", None, extra_env={"AVIBE_CALLER_REMOTE": "0"}, **kwargs)
+    data = json.loads(path.read_text())
+    entry = data["sessions"]["native"]
+    if damage == "bad_lease":
+        entry["expires_at"] = "2099-02-30T00:00:00Z"
+    else:
+        entry["env"] = {"anonymous": {"AVIBE_CALLER_REMOTE": "1", "AVIBE_CALLER_RESOURCE_CONTEXT": "{}"},
+                        "contradiction": {"AVIBE_CALLER_REMOTE": "0", "AVIBE_CALLER_RESOURCE_CONTEXT": "{}"},
+                        "missing_flag": {}}[damage]
+    path.write_text(json.dumps(data))
+    if damage == "bad_lease":
+        assert not bridge.refresh_session("native", binding_token="turn", path=path)
+    assert bridge.bind_session("native", None, extra_env={"AVIBE_CALLER_REMOTE": "0"}, replace_existing=False, **kwargs)
+    assert bridge.env_authority(json.loads(path.read_text())["sessions"]["native"]["env"]) == bridge.REFUSED
 
 
 def test_plugin_keeps_the_released_expiry_protocol() -> None:

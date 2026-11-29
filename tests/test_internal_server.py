@@ -199,19 +199,19 @@ def _seed_remote_worker(*, backend: str = "claude") -> None:
         store.close()
 
 
-def _authorized_remote_message_metadata() -> dict:
+def _authorized_remote_message_metadata(*, subject="remote-user", role="editor", issued_at=None) -> dict:
     return resource_access_service.metadata_with_resource_user_context(
         {},
         AuthorizationContext(
-            subject="remote-user",
-            email="remote-user@example.com",
-            instance_role="editor",
+            subject=subject,
+            email=f"{subject}@example.com",
+            instance_role=role,
             instance_access_source="organization_group",
             organization_id="org-1",
             organization_member_id="member-remote-user",
             organization_role="member",
             group_ids=frozenset({"group-engineering"}),
-            claims_issued_at=int(time.time()),
+            claims_issued_at=int(time.time()) if issued_at is None else issued_at,
             is_remote=True,
         ),
     )
@@ -297,6 +297,10 @@ def _create_active_test_turn(
     backend: str = "claude",
 ):
     engine, session = _create_test_session(tmp_path, native_id=native_id, backend=backend)
+    return _activate_test_session(engine, session, backend)
+
+
+def _activate_test_session(engine, session, backend):
     with engine.begin() as conn:
         delivery = _reserve_submission(
             conn,
@@ -1688,6 +1692,7 @@ def test_dispatch_async_starts_authorized_remote_reservation(
             scope_id=session["scope_id"],
             session_id=session["id"],
             text="remote reserved input",
+            author_id="remote:remote-user",
             metadata=_authorized_remote_message_metadata(),
         )
 
@@ -2871,6 +2876,7 @@ def test_async_dispatch_flushes_one_compatible_queue_segment_on_turn_end(monkeyp
         )
     session_id = session["id"]
 
+    queued_actor = _authorized_remote_message_metadata(subject="user-a", role="owner")
     seen_texts: list[str] = []
 
     async def handler(ctx, text):
@@ -2888,7 +2894,7 @@ def test_async_dispatch_flushes_one_compatible_queue_segment_on_turn_end(monkeyp
                     source="user",
                     text="q1",
                     author_id="remote:user-a",
-                    metadata={"_web_push_user_key": "remote:user-a"},
+                    metadata={**queued_actor, "_web_push_user_key": "remote:user-a"},
                 )
                 message_deliveries.enqueue_queued(
                     conn,
@@ -2899,6 +2905,7 @@ def test_async_dispatch_flushes_one_compatible_queue_segment_on_turn_end(monkeyp
                     source="user",
                     text="q2",
                     author_id="remote:user-a",
+                    metadata=queued_actor,
                 )
         controller.mark_turn_complete(ctx)  # release each turn immediately
         return None
@@ -7453,7 +7460,7 @@ def test_flush_runs_authorized_remote_fifo_head(
             session_id=session["id"],
             text="remote queued input",
             metadata=_authorized_remote_message_metadata(),
-            author_id="remote-user",
+            author_id="remote:remote-user",
             message_kind="original",
         )
         local = message_deliveries.enqueue_queued(
@@ -7497,6 +7504,7 @@ def test_claimed_authorized_remote_turn_reaches_native_dispatch(
             scope_id=session["scope_id"],
             session_id=session["id"],
             text="claimed remote input",
+            author_id="remote:remote-user",
             metadata=_authorized_remote_message_metadata(),
         )
         row = message_deliveries.get_delivery(conn, queued["id"])

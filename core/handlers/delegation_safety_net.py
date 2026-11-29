@@ -13,7 +13,7 @@ from core.runtime_work import RuntimeWorkItem, RuntimeWorkLane
 from storage.agent_session_rows import reserve_write_lock
 from storage.background import enqueue_run_in_connection, run_update_event_transaction
 from storage.models import agent_sessions, session_delegations
-from storage.resource_access_service import RESOURCE_USER_CONTEXT_METADATA_KEY
+from core.delivery_authority import DeliveryAuthority
 from storage.session_delegations import IDLE_NOTICE_ACTOR_PREFIX, candidate_query, dispatched_turn_reply, eligible_pair
 
 if TYPE_CHECKING:
@@ -103,9 +103,7 @@ class DelegationSafetyNet:
                 "source_session_title": title or recipient,
                 "delivery_intent": delivery_intent_for_trigger("callback"),
             }
-            if RESOURCE_USER_CONTEXT_METADATA_KEY in pair["metadata"]:
-                authority = pair["metadata"][RESOURCE_USER_CONTEXT_METADATA_KEY]
-                metadata[RESOURCE_USER_CONTEXT_METADATA_KEY] = authority if isinstance(authority, dict) else {}
+            DeliveryAuthority.from_metadata(pair["metadata"]).write_metadata(metadata)
             now = datetime.now(timezone.utc).isoformat()
             notice_id = uuid4().hex[:12]
             enqueue_run_in_connection(conn, {

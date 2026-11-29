@@ -582,6 +582,8 @@
     "opencodeEmptyResponse": "OpenCode finished without a model reply. Provider: {provider}; model: {model}; reasoning: {variant}. OpenCode did not expose a provider error for this run.",
     "opencodeProviderRuntimeError": "OpenCode provider request failed. Provider: {provider}; model: {model}; reasoning: {variant}. Detail: {detail}",
     "opencodeBackendError": "OpenCode error: {error}",
+    "opencodeAuthorityStopped": "This turn was stopped because Avibe could not confirm whose permissions it was running with. Send your message again to continue.",
+    "opencodeAuthorityUnfenced": "Avibe could not confirm whose permissions this turn was running with, or that it has stopped. Until it ends, it may still act with its earlier permissions. Check what it did before you continue.",
     "opencodePollTransportFailure": "OpenCode was unreachable after {count} consecutive polling failures; the native turn was aborted and recorded as failed."
   },
   "success": {

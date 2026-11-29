@@ -1531,6 +1531,24 @@ def test_session_handler_reuses_cached_claude_client_when_system_prompt_is_uncha
     assert "## Project Context and History" in prompt
     assert "U123" not in prompt and "U456" not in prompt
 
+    # Same Session, prompt and subject. Keep the actual handler/client cache alive
+    # while only the admitted role changes. Equal authority must still reuse it.
+    from core.delivery_authority import DeliveryAuthority
+    import json
+
+    context = second_context
+    context.platform_specific["agent_session_id"] = "sesk8m4q2p7x"
+    previous = first_client
+    for role in ("owner", "editor", "owner"):
+        claims = {"sub": "creator", "vibe_instance_role": role}
+        context.delivery_authority = DeliveryAuthority.from_claims(claims)
+        current = _run_session(handler, context)
+        assert current is not previous and previous.disconnects == 1
+        assert current.options.env["AVIBE_CALLER_REMOTE"] == "1"
+        assert json.loads(current.options.env["AVIBE_CALLER_RESOURCE_CONTEXT"]) == claims
+        assert _run_session(handler, context) is current and current.disconnects == 0
+        previous = current
+
 
 def test_session_handler_recreates_cached_claude_client_when_skill_bindings_change(
     monkeypatch,

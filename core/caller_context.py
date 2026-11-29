@@ -595,6 +595,12 @@ def caller_env_for_platform_payload(
         fallback_platform=fallback_platform,
     )
     if context is None:
+        # A missing route disables callbacks; it cannot erase the admitted actor.
+        from core.delivery_authority import DeliveryAuthority
+
+        actor = getattr(message, "delivery_authority", None)
+        if isinstance(actor, DeliveryAuthority) and actor.represented:
+            return {AVIBE_CALLER_REMOTE_ENV: "1", AVIBE_CALLER_RESOURCE_CONTEXT_ENV: "{}"}
         return {}
     if session_stable_only:
         context = context.session_stable()

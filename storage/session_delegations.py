@@ -215,7 +215,11 @@ def eligible_pair(
     ).where(agent_runs.c.id == pair["run_id"])).mappings().first()
     if run is None:
         return None
-    metadata = _object(run["metadata_json"])
+    from core.delivery_authority import stored_object
+
+    metadata = stored_object(run["metadata_json"])
+    if metadata is None:
+        return {**dict(pair), "unavailable": True}
     if metadata.get("no_reply") is True:
         # An older same-epoch binary can open this pair during rollback.
         # Retire it even when pending work would otherwise defer the receipt.

@@ -74,8 +74,12 @@ class ActivePollInfo:
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "ActivePollInfo":
-        processing_indicator = data.get("processing_indicator") or {}
-        if not processing_indicator:
+        processing_indicator = data.get("processing_indicator", {})
+        if not isinstance(processing_indicator, dict):
+            # Keep the damaged caller envelope distinguishable from an unlinked
+            # released poll, including after a read/write round trip.
+            processing_indicator = {"opencode_caller_context_env": None}
+        elif not processing_indicator:
             processing_indicator = {
                 "platform": data.get("platform", ""),
                 "user_id": data.get("user_id", ""),

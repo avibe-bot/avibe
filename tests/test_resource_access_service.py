@@ -801,6 +801,7 @@ def test_migrate_legacy_deferred_contexts_binds_definitions_and_queued_deliverie
                 scope_id=None,
                 session_id="session-1",
                 text="queued",
+                author_id=f"remote:{legacy_context['sub']}",
                 metadata=legacy_metadata,
                 now="2026-08-20T00:00:00Z",
             )
@@ -2745,7 +2746,8 @@ def member_repair_provenance(monkeypatch, tmp_path, sqlite_schema_db_factory):
             id="session", agent_backend="codex", agent_variant="default", session_anchor="session",
             native_session_id="native", status="active", metadata_json="{}", created_at=old, updated_at=old,
         ))
-        delivery = enqueue_queued(conn, scope_id=None, session_id="session", text="你好", metadata=metadata, now=old)
+        delivery = enqueue_queued(conn, scope_id=None, session_id="session", text="你好", metadata=metadata,
+                                  author_id=f"remote:{context['sub']}", now=old)
     try:
         yield SimpleNamespace(store=store, db=db, old=old, cutoff=cutoff, later=later,
                               context=context, metadata=metadata, delivery_id=delivery["id"])

@@ -21,7 +21,8 @@ from typing import Any, AsyncIterator, Dict, Optional
 import aiohttp
 
 from core.inbox_events import publish_runtime_activity
-from core.backend_failure import emit_backend_failure
+from core.backend_failure import emit_backend_failure, emit_replayed_backend_failure
+from core.delivery_authority import REFUSED
 from core.caller_context import (
     AVIBE_CALLER_PLATFORM_ENV,
     AVIBE_CALLER_REMOTE_ENV,
@@ -86,6 +87,10 @@ from modules.agents.catalog import display_name_for_backend
 from vibe.i18n import t as i18n_t
 
 from .caller_context import (
+    apply_authority,
+    env_authority,
+    owns_active_native_turn,
+    stale_binding_token,
     bind_session as bind_caller_context_session,
     refresh_session as refresh_caller_context_session,
     unbind_session as unbind_caller_context_session,
@@ -2157,11 +2162,12 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             resource_failure = resource_failure or self._resource_failure_for_server(server)
             logger.error(f"OpenCode request failed: {error_text}", exc_info=True)
             await self.record_model_hub_native_failure(request.context, error_text)
-            try:
-                abort_server = poll_server or server
-                await abort_server.abort_session(session_id, request.working_path)
-            except Exception as abort_err:
-                logger.warning(f"Failed to abort OpenCode session after error: {abort_err}")
+            if native_start_phase != "before_write":
+                try:
+                    abort_server = poll_server or server
+                    await abort_server.abort_session(session_id, request.working_path)
+                except Exception as abort_err:
+                    logger.warning(f"Failed to abort OpenCode session after error: {abort_err}")
 
             await self._remove_ack_reaction(request)
             if session_id and native_start_phase != "may_have_written":
@@ -2806,6 +2812,8 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 )
                 continue
             self._polls_awaiting_restore.discard(session_id)
+            recorded_generation = _poll_generation_id(poll_info)
+            original_indicator = poll_info.processing_indicator
             processing_snapshot = (
                 poll_info.processing_indicator
                 if isinstance(poll_info.processing_indicator, dict)
@@ -2967,11 +2975,13 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 )
                 saved_env = processing_snapshot.get(_CALLER_CONTEXT_ENV_SNAPSHOT_KEY)
                 restored_caller_env = validated_caller_env_snapshot(saved_env)
-                if isinstance(saved_env, dict) and (
-                    AVIBE_CALLER_RESOURCE_CONTEXT_ENV in saved_env or AVIBE_CALLER_REMOTE_ENV in saved_env
-                ) and restored_caller_env.get(AVIBE_CALLER_REMOTE_ENV) not in {"1", "true"}:
-                    # A damaged declaration is not an unrepresented legacy poll.
-                    restored_caller_env.update({AVIBE_CALLER_REMOTE_ENV: "1", AVIBE_CALLER_RESOURCE_CONTEXT_ENV: "{}"})
+                if original_indicator is not None and not isinstance(original_indicator, dict):
+                    apply_authority(restored_caller_env, REFUSED)
+                elif _CALLER_CONTEXT_ENV_SNAPSHOT_KEY in processing_snapshot:
+                    actor = env_authority(saved_env, implicit_local=True)
+                    # Validate raw evidence before the projection drops bad fields.
+                    if actor.represented or (isinstance(saved_env, dict) and AVIBE_CALLER_REMOTE_ENV in saved_env):
+                        apply_authority(restored_caller_env, actor, explicit_local=True)
                 restored_context = restored_context_from_poll_info(poll_info)
                 if (
                     poll_platform == "avibe"
@@ -2986,8 +2996,10 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                         AVIBE_CALLER_USER_ID_ENV,
                         str(restored_context.user_id),
                     )
+                    if restored_caller_env.get(AVIBE_CALLER_REMOTE_ENV) == "0":
+                        apply_authority(restored_caller_env, REFUSED)
                     restored_caller_env.setdefault(AVIBE_CALLER_REMOTE_ENV, "1")
-                if start_attempt_id or steering_snapshot is not None:
+                if "delivery_start_attempt_id" in processing_snapshot or _STEERING_SNAPSHOT_KEY in processing_snapshot:
                     from .caller_context import reconcile_poll_authority
                     restored_caller_env = await asyncio.to_thread(
                         reconcile_poll_authority, restored_caller_env,
@@ -3055,10 +3067,14 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     if attempt < 2:
                         await asyncio.sleep(0)
                 if not restored_bound:
-                    logger.error(
-                        "OpenCode poll observation continues without a tool binding for session=%s",
-                        poll_info.opencode_session_id,
+                    stop_restoring = await self._handle_failed_authority_publication(
+                        poll_info, server, desired=restored_caller_env, path=restored_binding_path,
+                        token=processing_snapshot.get("opencode_caller_binding_token"),
+                        generation=recorded_generation, link=steering_snapshot, attempt=start_attempt_id,
                     )
+                    if stop_restoring:
+                        await self._release_binding(binding)
+                        continue
 
                 restoration_ready = asyncio.get_running_loop().create_future()
                 restoration_published = asyncio.Event()
@@ -3132,6 +3148,69 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             logger.info(f"Removed {len(stale_poll_ids)} stale active poll(s)")
 
         return restored_count
+
+    async def _handle_failed_authority_publication(
+        self, poll, server, *, desired, path, token, generation, link, attempt,
+    ) -> bool:
+        """No extra dependency on ordinary shell calls. True skips this stale/ended poll."""
+        native, base, directory = poll.opencode_session_id, poll.base_session_id, poll.working_path
+        logical = link.get("logical_turn_id") if isinstance(link, dict) else None
+        target = link.get("target_session_id") if isinstance(link, dict) else None
+        stopped = False
+        superseded = False
+        try:
+            stale = await asyncio.to_thread(stale_binding_token, native, desired, path=path)
+            if stale is None:
+                return False  # Missing, expired, already restricted, or equal: observation may continue.
+            async with self._session_manager.get_session_lock(base):
+                current = self.sessions.get_all_active_polls().get(native)
+                task = self._active_requests.get(base)
+                marker = current.processing_indicator if current is not None else None
+                # A different live token is not ours to renew, observe to completion, or retire.
+                superseded = (current is None or (task is not None and not task.done())
+                              or bool(stale and token and token != stale)
+                              or isinstance(marker, dict) and (marker.get("opencode_caller_binding_token") != token
+                                                               or marker.get(_STEERING_SNAPSHOT_KEY) != link))
+                # A native abort names a Session, not a Turn. Establish ownership
+                # while holding the same lock that admits its next native start.
+                proven = (not superseded and isinstance(token, str) and token and token == stale and generation
+                          and server is not None and generation == server.generation_id == _poll_generation_id(current)
+                          and current.base_session_id == base and current.working_path == directory
+                          and isinstance(marker, dict) and marker.get("delivery_start_attempt_id") == attempt
+                          and not _poll_runs_in(current, await asyncio.to_thread(other_runtimes_live_records))
+                          and await asyncio.to_thread(owns_active_native_turn, target, logical, attempt, native))
+                if proven:
+                    before = await asyncio.wait_for(server.active_session_statuses(directory), 2)
+                    if before.get(native, {}).get("type") == "busy":
+                        latest = await asyncio.to_thread(stale_binding_token, native, desired, path=path)
+                        if latest is None:
+                            return False
+                        superseded = bool(latest and latest != token)
+                        if latest == token and await asyncio.wait_for(server.abort_session(native, directory), 5):
+                            # Neither Python task cancellation nor HTTP acceptance is a native idle receipt.
+                            for delay in (0, .1, .25, .5):
+                                await asyncio.sleep(delay)
+                                after = await asyncio.wait_for(server.active_session_statuses(directory), 2)
+                                if native not in after:
+                                    stopped = True
+                                    break
+                if stopped:
+                    self.controller.session_turns.fail_restored_backend_turn(
+                        logical, backend="opencode", reason="caller_authority_unavailable_native_stop_confirmed",
+                    )
+                    await self._retire_active_poll(server, native)
+                    await asyncio.to_thread(unbind_caller_context_session, native, binding_token=token, **_binding_path_kwargs(path))
+        except Exception:
+            logger.exception("Unable to establish the OpenCode restore fence for native Session %s", native)
+        text = str(i18n_t("error.opencodeAuthorityStopped" if stopped else "error.opencodeAuthorityUnfenced",
+                          self.controller.config.language))
+        logger.error("%s Native Session=%s", text, native)
+        await emit_replayed_backend_failure(
+            self.controller, restored_context_from_poll_info(poll), "opencode", text, display_text=text,
+            failure_id=f"opencode-authority:{logical or native}:{'stopped' if stopped else 'unconfirmed'}",
+            turn_id=logical if stopped else None,
+        )
+        return stopped or superseded
 
     async def _run_restored_poll_loop_with_tracking(
         self,

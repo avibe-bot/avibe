@@ -3853,7 +3853,5 @@ def test_opencode_prompt_disables_question_tool_for_all_platforms(monkeypatch, c
 
     asyncio.run(_run())
 
-    assert calls
-    assert calls[0]["tools"] == {"question": False, "skill": False}
-    assert prompt_skill_cwds == ["/tmp/work", None]
-    assert binding_failures == []
+    assert calls == []  # No new native work was started without a published binding.
+    assert len(binding_failures) == 1 and "caller binding unavailable" in binding_failures[0]

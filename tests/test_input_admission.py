@@ -177,6 +177,8 @@ def test_each_source_is_admitted_with_its_released_priority_and_records_the_deci
         {
             "at": row["submitted_at"],
             "kind": "admission",
+            "authority_schema": 1,
+            "authority_origin": "local",
             "priority": priority,
             "state": "reserved",
             "policy": {"id": "default", "reason": reason},
@@ -202,6 +204,8 @@ def test_a_source_owned_admission_event_carries_the_decision(engine) -> None:
     assert event == {
         "at": row["submitted_at"],
         **binding,
+        "authority_schema": 1,
+        "authority_origin": "local",
         "policy": {"id": "default", "reason": "source:failure_retry"},
     }
 

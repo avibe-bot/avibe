@@ -1777,6 +1777,8 @@ class VibeyAgent(BaseAgent):
             resource_user_context_from_metadata,
         )
 
+        from core.delivery_authority import REFUSED, stored_object
+
         call = call_instance(meta)
         if call is None:
             return {"unverifiable_remote": True}
@@ -1789,9 +1791,13 @@ class VibeyAgent(BaseAgent):
                     messages.c.context_seq == call.response_seq,
                 )
             ).first()
-            admitted = self._job_input_authority(
-                conn, session_id, call.response_seq, turn_id=_json_object(owner.metadata_json).get("turn_id")
-            ) if owner else None
+            provenance = stored_object(owner.metadata_json) if owner else None
+            admitted = REFUSED
+            if provenance is not None:
+                if "turn_id" not in provenance:
+                    admitted = self._job_input_authority(conn, session_id, call.response_seq)
+                elif isinstance(provenance["turn_id"], str) and provenance["turn_id"].strip():
+                    admitted = self._job_input_authority(conn, session_id, call.response_seq, turn_id=provenance["turn_id"])
         if owner is None or admitted is None:
             return {"unverifiable_remote": True}
         route: dict[str, Any] = {"agent_name": owner.author_name} if owner.author_name else {}

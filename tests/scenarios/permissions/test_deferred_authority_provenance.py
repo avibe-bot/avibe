@@ -310,7 +310,8 @@ def test_permissions_024_outward_request_views_hide_the_recorded_authority(vault
     assert vs.request_authorization_snapshot(_row_for(vault, request["id"])) == _expected_snapshot(context)
 
 
-def test_permissions_024_auto_resume_runs_under_the_requesting_caller(monkeypatch, tmp_path):
+@pytest.mark.parametrize("damaged", [None, "", "null", "[]", "not-json"])
+def test_permissions_024_auto_resume_runs_under_the_requesting_caller(monkeypatch, tmp_path, damaged):
     """PERMISSIONS-024: the callback turn carries the original snapshot, not the daemon's own."""
     from types import SimpleNamespace
 
@@ -338,6 +339,8 @@ def test_permissions_024_auto_resume_runs_under_the_requesting_caller(monkeypatc
             request_id=request["id"],
             cache_ready=True,
         )
+        if damaged is not None:
+            conn.execute(vault_requests.update().where(vault_requests.c.id == request["id"]).values(requester=damaged))
         row = _request_row(conn, request["id"])
 
     target = SimpleNamespace(
@@ -358,7 +361,7 @@ def test_permissions_024_auto_resume_runs_under_the_requesting_caller(monkeypatc
 
     assert service._process_vault_callback_sync(row) == "sent"
     [callback] = request_store.list_pending()
-    assert callback.metadata[RESOURCE_USER_CONTEXT_METADATA_KEY] == _expected_snapshot(context)
+    assert callback.metadata[RESOURCE_USER_CONTEXT_METADATA_KEY] == ({} if damaged is not None else _expected_snapshot(context))
     assert callback.metadata["vault_request_type"] == "access"
 
 
@@ -578,6 +581,11 @@ def test_permissions_027_a_dispatching_show_event_records_its_author(show_sessio
         assert stored[RESOURCE_USER_CONTEXT_METADATA_KEY] == _expected_snapshot(context)
     # Every audience of the event reads the projection, not the row.
     assert RESOURCE_USER_CONTEXT_METADATA_KEY not in event["delivery"]["metadata"]
+    from tests.deferred_authority_helpers import claimed_child_snapshot
+
+    assert claimed_child_snapshot(create_sqlite_engine(), event["delivery_id"]) == (
+        _expected_snapshot(context) if context else None
+    )
 
 
 def test_permissions_027_a_non_dispatching_event_hides_the_author_from_the_transcript(show_session):

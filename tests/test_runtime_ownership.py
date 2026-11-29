@@ -446,7 +446,8 @@ def _delivery(conn, delivery_id: str, session_id: str, state: str = "queued") ->
         session_id=session_id,
         priority="p3",
         state=state,
-        snapshot={"content_json": json.dumps({"text": delivery_id})},
+        snapshot=delivery_store.message_snapshot(scope_id=None, session_id=session_id, platform="avibe",
+                                                 author="user", source="user", text=delivery_id),
         dispatch_text=delivery_id,
         turn_id=None,
     )

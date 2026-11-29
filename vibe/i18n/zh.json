@@ -582,6 +582,8 @@
     "opencodeEmptyResponse": "OpenCode 已结束，但没有产出模型回复。Provider：{provider}；模型：{model}；推理强度：{variant}。这次运行里 OpenCode 没有暴露服务商错误。",
     "opencodeProviderRuntimeError": "OpenCode 服务商请求失败。Provider：{provider}；模型：{model}；推理强度：{variant}。详情：{detail}",
     "opencodeBackendError": "OpenCode 错误：{error}",
+    "opencodeAuthorityStopped": "这一轮已停止，因为 Avibe 无法确认它的权限。重新发送消息即可继续。",
+    "opencodeAuthorityUnfenced": "Avibe 无法确认这一轮的权限，也无法确认它已经停止，它可能还在按之前的权限操作。继续之前，请先看看它做了什么。",
     "opencodePollTransportFailure": "OpenCode 连续 {count} 次轮询失败，运行时不可达；原生 Turn 已中止并记为失败。"
   },
   "success": {

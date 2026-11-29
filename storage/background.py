@@ -57,6 +57,7 @@ from storage.models import (
     scopes,
 )
 from storage.pagination import PageRequest, PageResult, page_result_from_limit_plus_one
+from core.delivery_authority import DeliveryAuthority, RESOURCE_KEY, authority_metadata, metadata_object, stored_object
 from core.watch_protocol import NO_EVENT_EXIT_CODE
 from storage.sqlite_semantics import sqlite_cast_integer
 from storage.session_reclaim import (
@@ -419,15 +420,10 @@ def snapshot_task_failure_owner(
     metadata: dict[str, Any], session_id: Any, session_policy: Any, run_id: str,
 ) -> dict[str, Any]:
     """Bind a deferred handoff to this fire, independently of its execution Session."""
-    from storage.resource_access_service import RESOURCE_USER_CONTEXT_METADATA_KEY
-
     owner = failure_owner_session_id(session_id, session_policy, metadata)
-    auth = metadata.get(RESOURCE_USER_CONTEXT_METADATA_KEY)
-    if RESOURCE_USER_CONTEXT_METADATA_KEY in metadata and not isinstance(auth, dict):
-        owner = None  # Malformed provenance is not a local grant.
-    # The id distinguishes runtime provenance from free-form definition metadata
-    # copied verbatim to a legacy Run. Null authority explicitly records local.
-    return {"run_id": run_id, "session_id": owner, RESOURCE_USER_CONTEXT_METADATA_KEY: auth if owner else None}
+    actor = DeliveryAuthority.from_metadata(metadata)
+    # Released fire snapshots explicitly encode a local actor as JSON null.
+    return {"run_id": run_id, "session_id": owner, RESOURCE_KEY: actor.snapshot, **actor.receipt()}
 
 
 def task_resume_block(metadata: Any, session_id: Any) -> Optional[dict[str, str]]:
@@ -2337,7 +2333,7 @@ def rearm_notices_for_escalations_canceled_with_session(
         )
         if parent is None:
             continue
-        metadata = _json_loads(parent["metadata_json"], {})
+        metadata = stored_object(parent["metadata_json"])
         if not isinstance(metadata, dict):
             continue
         if normalize_run_status(parent["status"]) in {"running", "queued"}:
@@ -2403,12 +2399,7 @@ def _callback_parent_owns_failure_notice(
 def _decoded_failure_notice_metadata(raw: Any) -> Optional[dict[str, Any]]:
     """Return the writable metadata object used by every notice owner decision."""
 
-    if isinstance(raw, (bytes, bytearray)):
-        raw = bytes(raw).decode("utf-8", "replace")
-    if raw is None or (isinstance(raw, str) and not raw.strip()):
-        return {}
-    decoded = _json_loads(raw if isinstance(raw, str) else None, None)
-    return decoded if isinstance(decoded, dict) else None
+    return stored_object(raw)
 
 
 def _run_can_own_failure_notice(
@@ -2470,8 +2461,8 @@ def _merge_owed_failure_notice(
     valid JSON that is not an object — REPLACED the column with just the notice.
     Whatever those bytes were is not this feature's to destroy.
 
-    So an unreadable blob is READ-ONLY here: empty or NULL is a fresh ``{}`` base as
-    before, and anything non-empty that will not decode to an object skips the
+    So an unreadable blob is READ-ONLY here: anything that will not decode to
+    an object (including empty text) skips the
     metadata write ENTIRELY while the caller's terminal status/error/completed_at
     transition still commits. The same answer the three precedents on this path
     already give — the binding stamp refuses malformed rows through ``json_valid``,
@@ -3069,9 +3060,7 @@ def attach_agent_run_delivery_in_connection(
     ).mappings().first()
     if row is None:
         return False
-    metadata = _json_loads(row["metadata_json"], {})
-    if not isinstance(metadata, dict):
-        metadata = {}
+    metadata = authority_metadata(row["metadata_json"])
     if bool(row["cancel_requested"]):
         return False
     existing_session_id = str(row["session_id"] or "").strip()
@@ -3850,10 +3839,10 @@ class SQLiteBackgroundTaskStore:
                     )
                     values.update(dict.fromkeys(clear_columns, None))
                     if current["definition_type"] == "watch":
-                        metadata = _json_loads(current["metadata_json"], {})
+                        metadata = authority_metadata(current["metadata_json"])
                         values["metadata_json"] = _json_dumps(
                             watch_metadata_after_resume(
-                                metadata if isinstance(metadata, dict) else {},
+                                metadata,
                                 resumed_at=values["updated_at"],
                             )
                         )
@@ -4652,9 +4641,7 @@ class SQLiteBackgroundTaskStore:
                 current_name = str(definition["agent_name"] or "").strip() or None
                 identity = _resolve_agent_identity_by_name(conn, current_name)
                 message = definition["message"] or definition["prompt"]
-                metadata = _json_loads(definition["metadata_json"], {})
-                if not isinstance(metadata, dict):
-                    metadata = {}
+                metadata = authority_metadata(definition["metadata_json"])
                 if (
                     drop_definition_resource_context
                     and values.get("run_type") == "scheduled"
@@ -4770,9 +4757,7 @@ class SQLiteBackgroundTaskStore:
                 }
                 if schedule_missed:
                     # An earlier manual execution is not the result of this fire.
-                    definition_metadata = _json_loads(definition["metadata_json"], {})
-                    if not isinstance(definition_metadata, dict):
-                        definition_metadata = {}
+                    definition_metadata = authority_metadata(definition["metadata_json"])
                     definition_metadata.pop(COMMAND_TIMED_OUT_METADATA_KEY, None)
                     definition_metadata.pop(TASK_LAST_RESULT_STATUS_METADATA_KEY, None)
                     retirement_values.update(
@@ -5885,9 +5870,7 @@ class SQLiteBackgroundTaskStore:
             ).mappings().first()
             if not row:
                 return False
-            metadata = _json_loads(row["metadata_json"], {})
-            if not isinstance(metadata, dict):
-                metadata = {}
+            metadata = authority_metadata(row["metadata_json"])
             if value is None:
                 if key not in metadata:
                     return False
@@ -9487,7 +9470,7 @@ class SQLiteBackgroundTaskStore:
             # definition edit uses: hardcoding None here would silently clear a
             # recorded exit code on the next unrelated write.
             "last_exit_code": payload.get("last_exit_code"),
-            "metadata_json": _json_dumps(payload.get("metadata") or {}),
+            "metadata_json": _json_dumps(metadata_object(payload.get("metadata", {}))),
         }
 
     def _watch_values(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -9532,14 +9515,13 @@ class SQLiteBackgroundTaskStore:
             "last_run_id": None,
             "last_error": payload.get("last_error"),
             "last_exit_code": payload.get("last_exit_code"),
-            "metadata_json": _json_dumps(payload.get("metadata") or {}),
+            "metadata_json": _json_dumps(metadata_object(payload.get("metadata", {}))),
         }
 
     def _run_values(self, payload: dict[str, Any]) -> dict[str, Any]:
         created_at = payload.get("created_at") or payload.get("updated_at")
         message = payload.get("message") or payload.get("prompt")
-        raw_metadata = payload.get("metadata")
-        metadata = raw_metadata if isinstance(raw_metadata, dict) else {}
+        metadata = metadata_object(payload.get("metadata", {}))
         prompt = payload.get("prompt") or message
         stored_message = None if message == prompt else message
         return {
@@ -9589,12 +9571,12 @@ class SQLiteBackgroundTaskStore:
             "started_at": payload.get("started_at"),
             "completed_at": payload.get("completed_at"),
             "updated_at": payload.get("updated_at") or created_at,
-            "metadata_json": _json_dumps(raw_metadata or {}),
+            "metadata_json": _json_dumps(metadata),
         }
 
     @staticmethod
     def _scheduled_task_from_row(row: Any) -> dict[str, Any]:
-        metadata = _json_loads(row["metadata_json"], {})
+        metadata = authority_metadata(row["metadata_json"])
         return {
             "id": row["id"],
             "name": row["name"],
@@ -9632,7 +9614,7 @@ class SQLiteBackgroundTaskStore:
 
     @staticmethod
     def _watch_from_row(row: Any) -> dict[str, Any]:
-        metadata = _json_loads(row["metadata_json"], {})
+        metadata = authority_metadata(row["metadata_json"])
         job_target = watch_job_target(metadata)
         return {
             "id": row["id"],
@@ -9680,7 +9662,7 @@ class SQLiteBackgroundTaskStore:
 
     @staticmethod
     def _run_from_row(row: Any) -> dict[str, Any]:
-        metadata = _json_loads(row["metadata_json"], {})
+        metadata = authority_metadata(row["metadata_json"])
         last_activity_at = (
             metadata.get(RUN_LAST_ACTIVITY_METADATA_KEY)
             if isinstance(metadata, dict)

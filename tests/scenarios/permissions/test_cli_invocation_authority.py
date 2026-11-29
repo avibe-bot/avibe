@@ -127,48 +127,69 @@ def _caller_env(
     ).to_env()
 
 
-def _admitted_task_context(tmp_path, role, *, target=None):
+def _admitted_task_context(tmp_path, role, *, target=None, watch=False):
     """Save a definition, queue its firing, then discard the submitting context."""
     import asyncio
 
     from core import internal_server
-    from core.scheduled_tasks import ScheduledTaskService, ScheduledTaskStore, parse_session_key
+    from core.scheduled_tasks import ScheduledTaskService, resolve_session_id_target
+    from core.watches import ManagedWatchService
     from storage import message_deliveries as deliveries
-    from tests.test_internal_server import _build_controller_double, _create_active_test_turn
+    from tests.test_internal_server import _build_controller_double, _create_active_test_turn, _seed_remote_worker
 
     engine, session, _ = target or _create_active_test_turn(tmp_path, native_id="saved-task")
     session_id = session["id"]
-    key = f"avibe::channel::{session_id}"
+    key = resolve_session_id_target(session_id).session_key.to_key()
     authority = (
         AuthorizationContext(instance_role=role, subject="creator", instance_kind="organization",
                              instance_id=_INSTANCE_ID, organization_id="org-1", organization_role="member",
                              instance_access_source="email", email="creator@example.com", organization_member_id="creator-member", is_remote=True)
         if role else None
     )
-    task = ScheduledTaskStore().add_task(
-        session_key=key, session_id=session_id, prompt="record a receipt", schedule_type="cron",
-        cron="0 * * * *", timezone_name="UTC", user_context=authority,
-    )
+    _seed_remote_worker()
     controller = _build_controller_double()
+    controller.agent_service = None  # No live native backend/generation in this fixture.
+    controller.runtime_activation = None
+    controller.platform_settings_managers = {}
+    controller.im_clients = {"avibe": object(), "slack": object()}
     internal_server.create_app(controller)
-    scheduler = ScheduledTaskService(SimpleNamespace(platform_settings_managers={}, im_clients={"avibe": object()}))
-    saved = scheduler.store.get_task(task.id)
-    async def enqueue():
-        run = scheduler.request_store.enqueue_task_run(saved.id, task=saved, source_kind="scheduler")
-        assert scheduler.request_store.claim(run.id) is not None
-        context = await scheduler._build_context(
-            parse_session_key(key), execution_id=run.id, task_id=saved.id,
-            session_id=session_id, metadata=saved.metadata,
-        )
-        await controller.session_turn_gate.submit_scheduled(session_id, context, saved.prompt, delivery_intent="queue")
-    asyncio.run(enqueue())
-    with engine.connect() as conn:
-        [queued] = [entry for entry in deliveries.list_queued(conn, session_id) if entry["author_id"] == task.id]
+    scheduler = ScheduledTaskService(controller)
+    if watch:
+        watcher = ManagedWatchService(controller, request_store=scheduler.request_store)
+        task = watcher.store.add_watch(name="actor", session_key=key, session_id=session_id, agent_name="worker",
+            command=["unused"], shell_command=None, prefix="receipt", cwd=str(tmp_path), mode="once", timeout_seconds=10,
+            lifetime_timeout_seconds=0, retry_exit_codes=[], retry_delay_seconds=1, post_to=None, deliver_key=None,
+            user_context=authority)
+        saved = watcher.store.get_watch(task.id)
+        run_id = "watch-receipt"
+        assert watcher._commit_cycle_result(saved, exit_code=0, error=None, event_detected=True,
+            prompt="record a receipt", request_id=run_id)
+    else:
+        task = scheduler.store.add_task(session_key=key, session_id=session_id, agent_name="worker",
+            prompt="record a receipt", schedule_type="cron", cron="0 * * * *", timezone_name="UTC", user_context=authority)
+        saved = scheduler.store.get_task(task.id)
+        run_id = scheduler.request_store.enqueue_task_run(saved.id, task=saved, source_kind="scheduler").id
+    claimed = scheduler.request_store.claim(run_id)
+    assert claimed is not None
+    asyncio.run(scheduler._execute_claimed_request(claimed))
+    with engine.begin() as conn:
+        queued_inputs = [entry for entry in deliveries.list_queued(conn, session_id) if entry["author_id"] == task.id]
+        result = scheduler.request_store.get_run(run_id)
+        assert queued_inputs, (result.get("status"), result.get("error"), result.get("delivery_id"))
+        [queued] = queued_inputs
+        row = deliveries.get_delivery(conn, queued["id"])
+        previous = deliveries.active_turn(conn, session_id)
+        if previous:
+            deliveries.terminalize_turn(conn, previous["id"], outcome="completed", settled_by="test", evidence_kind="test_terminal")
+        turn_id = deliveries.new_turn_id()
+        deliveries.claim_start_batch(conn, turn_id=turn_id, session_id=session_id,
+                                     backend=session["agent_backend"], deliveries=[row], dispatch_text=row["dispatch_text"])
+        turn = deliveries.get_turn(conn, turn_id)
         row = deliveries.get_delivery(conn, queued["id"])
     assert queued["author_id"] == task.id
     assert queued["metadata"].get(RESOURCE_USER_CONTEXT_METADATA_KEY) == saved.metadata.get(RESOURCE_USER_CONTEXT_METADATA_KEY)
     fresh = internal_server._build_session_context(session_id)
-    controller.session_turns._prepare_turn_dispatch(fresh, {"id": "turn", "start_attempt_id": "attempt"}, [row])
+    controller.session_turns._prepare_turn_dispatch(fresh, turn, [row])
     return fresh
 
 
@@ -193,27 +214,54 @@ def _backend_envs(context, directory):
 
 @pytest.mark.parametrize("role", ["member", "editor", "owner", None])
 def test_permissions_026_saved_task_child_keeps_admitted_authority(tmp_path, role, invoke, monkeypatch, capsys):
+    """PERMISSIONS-026: each backend's rebuilt child reaches the real command floor."""
     from core.caller_context import env_declares_remote_caller
 
     context = _admitted_task_context(tmp_path, role)
+    called = []
+    monkeypatch.setattr(cli, "_dispatch_parsed_command", lambda *args: called.append(True) or sys.exit(0))
     for env in _backend_envs(context, tmp_path):
         assert env_declares_remote_caller(env) is (role is not None), "rebuilt child lost its admitted origin"
         authority = cli._cli_invocation_authority(env)
         assert (authority.instance_role if authority else None) == role
-    called = []
-    monkeypatch.setattr(cli, "_dispatch_parsed_command", lambda *args: called.append(True) or sys.exit(0))
-    assert invoke(["version"], caller=env) == 0
-    assert "avibe" in capsys.readouterr().out
-    for argv, allowed in ((["autostart", "status"], role in ("owner", None)),
-                          (["runtime", "status"], role != "editor")):
-        called.clear()
-        assert invoke(argv, caller=env) == (0 if allowed else 1)
-        assert called == ([True] if allowed else [])
-        if not allowed:
-            assert _refusal(capsys)["code"] == "instance_access_forbidden"
+        assert invoke(["version"], caller=env) == 0
+        assert "avibe" in capsys.readouterr().out
+        for argv, allowed in ((["autostart", "status"], role in ("owner", None)),
+                              (["runtime", "status"], role != "editor")):
+            called.clear()
+            assert invoke(argv, caller=env) == (0 if allowed else 1)
+            assert called == ([True] if allowed else [])
+            if not allowed:
+                assert _refusal(capsys)["code"] == "instance_access_forbidden"
+
+
+@pytest.mark.parametrize("role", ["owner", None])
+def test_permissions_026_watch_follow_up_keeps_its_authority(tmp_path, role):
+    """PERMISSIONS-026: a persisted Watch event starts its child with the Watch's actor."""
+    ctx = _admitted_task_context(tmp_path, role, watch=True)
+    for env in _backend_envs(ctx, tmp_path):
+        authority = cli._cli_invocation_authority(env)
+        assert (authority.instance_role if authority else None) == role
+
+
+def test_permissions_026_im_task_child_keeps_its_creator_not_the_im_address(tmp_path):
+    """PERMISSIONS-026: a real Slack-targeted Task preserves its remote creator."""
+    from storage.db import create_sqlite_engine
+    from tests.test_internal_server import _activate_test_session, _seed_slack_dm_session
+
+    engine = create_sqlite_engine()
+    with engine.begin() as conn:
+        session = _seed_slack_dm_session(conn, tmp_path, dm_chat_id="D-channel")
+    target = _activate_test_session(engine, session, "claude")
+    ctx = _admitted_task_context(tmp_path, "member", target=target)
+    assert ctx.platform == "slack"
+    for env in _backend_envs(ctx, tmp_path):
+        authority = cli._cli_invocation_authority(env)
+        assert authority.subject == "creator" and authority.instance_role == "member"
 
 
 def test_permissions_026_same_session_role_changes_replace_child_authority(tmp_path):
+    """PERMISSIONS-026: a later admitted input never inherits the previous turn's actor."""
     from tests.test_internal_server import _create_active_test_turn
     target = _create_active_test_turn(tmp_path, native_id="shared")
     for role in ("owner", "editor", None, "member", "owner"):

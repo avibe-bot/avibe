@@ -7093,7 +7093,9 @@ class ScheduledTaskService:
         return await self._emit_notice_to_targets(run, notice, evidence, body, self._failure_notice_targets(run))
 
     async def _emit_definition_failure(self, run, notice, evidence: DeliveryEvidence) -> bool:
-        metadata = run.get("metadata") or {}
+        from core.delivery_authority import LOCAL, DeliveryAuthority, metadata_object
+
+        metadata = metadata_object(run.get("metadata", {}))
         kind = str(run.get("run_type") or run.get("request_type") or "")
         is_report = run.get("source_kind") == "harness_failure_report"
         if is_report:
@@ -7102,27 +7104,27 @@ class ScheduledTaskService:
             original = await self._store_step(self.request_store.get_run, run.get("parent_run_id"))
             if original:
                 run = original
-                metadata = run.get("metadata") or {}
+                metadata = metadata_object(run.get("metadata", {}))
                 kind = str(run.get("run_type") or run.get("request_type") or "")
         definition_id = run.get("task_id") or run.get("definition_id")
         name, _ = await self._store_step(self._definition_display_fields, definition_id)
         from storage.resource_access_service import HARNESS_ACCESS_FORBIDDEN_CODE, RESOURCE_USER_CONTEXT_METADATA_KEY
 
+        actor = DeliveryAuthority.from_metadata(metadata)
         if kind in {"scheduled", "task_run"}:
-            # No current definition can prove the authority of an earlier fire. A
-            # legacy Run without this snapshot therefore only owes a plain notice.
+            # Only this fire's owner snapshot can start its report. Its released
+            # format explicitly encoded a local actor as null (not a missing key).
             snapshot = metadata.get(TASK_FAILURE_OWNER_KEY)
-            owner = auth = None
+            owner = None
             if (isinstance(snapshot, dict) and snapshot.get("run_id") == run["id"]
-                    and RESOURCE_USER_CONTEXT_METADATA_KEY in snapshot):
-                auth = snapshot[RESOURCE_USER_CONTEXT_METADATA_KEY]
-                if (auth is None or isinstance(auth, dict)) and isinstance(snapshot.get("session_id"), str):
-                    owner = snapshot["session_id"]
+                    and RESOURCE_USER_CONTEXT_METADATA_KEY in snapshot and isinstance(snapshot.get("session_id"), str)):
+                claims = snapshot[RESOURCE_USER_CONTEXT_METADATA_KEY]
+                captured = LOCAL if claims is None else DeliveryAuthority.from_claims(claims)
+                captured = captured.checked_against([snapshot])
+                actor = actor.agree(captured) if RESOURCE_USER_CONTEXT_METADATA_KEY in metadata else captured
+                owner = snapshot["session_id"]
         else:
             owner = failure_owner_session_id(run.get("session_id"), run.get("session_policy"), metadata)
-            auth = metadata.get(RESOURCE_USER_CONTEXT_METADATA_KEY)
-            if RESOURCE_USER_CONTEXT_METADATA_KEY in metadata and not isinstance(auth, dict):
-                auth = {}
         if HARNESS_ACCESS_FORBIDDEN_CODE in (run.get("error"), metadata.get("failure_code")):
             owner = None
         if owner and not is_report and kind != "task_escalation" and not is_watch_failure_report(kind, metadata):
@@ -7136,12 +7138,14 @@ class ScheduledTaskService:
                 except UnresolvableSessionTarget:
                     target = None
                 if target:
+                    report_metadata = {}
+                    actor.write_metadata(report_metadata)
                     accepted = await self._store_step(
                         self.request_store.enqueue_agent_run,
                         session_id=owner, session_key=target.session_key.to_key(), session_policy="existing",
                         agent_name=target.agent_name, agent_id=target.agent_id,
                         source_kind="harness_failure_report", parent_run_id=str(run["id"]), run_id=report_id,
-                        metadata={RESOURCE_USER_CONTEXT_METADATA_KEY: auth} if auth is not None else {},
+                        metadata=report_metadata,
                         delivery_intent=AGENT_RUN_DELIVERY_QUEUE,
                         message=(f"Handle this {'Watch' if kind.startswith('watch') else 'Task'} failure. "
                                  "Involve the user only if you need their decision or permission.\n\n"
@@ -8410,11 +8414,7 @@ class ScheduledTaskService:
                 # recorded when the request row was created — the same rule
                 # a Run's callback follows. Re-deriving it inside the
                 # daemon would resume a remote caller's session as local.
-                from storage.resource_access_service import RESOURCE_USER_CONTEXT_METADATA_KEY
-
-                requester_context = vault_service.request_authorization_snapshot(current)
-                if requester_context is not None:
-                    callback_metadata[RESOURCE_USER_CONTEXT_METADATA_KEY] = requester_context
+                vault_service.request_authority(current).write_metadata(callback_metadata)
                 # The claim recorded this Run id before enqueueing, so a pass that stopped
                 # between enqueue and the ``sent`` mark finds its Run instead of adding one.
                 enqueue_session_callback(
@@ -8457,7 +8457,7 @@ class ScheduledTaskService:
         status = _normalize_requested_run_status(run.get("status")) or str(
             run.get("status") or ""
         )
-        run_metadata = run.get("metadata")
+        run_metadata = run.get("metadata", {})
         terminal_turn_id = (
             str(run_metadata.get("turn_id") or "").strip()
             if isinstance(run_metadata, dict)
@@ -8474,17 +8474,9 @@ class ScheduledTaskService:
         # check re-applies against the current instance binding, Project and
         # Agent — durable automation is deliberately not cut off by the recorded
         # refresh window.
-        from storage.resource_access_service import RESOURCE_USER_CONTEXT_METADATA_KEY
+        from core.delivery_authority import DeliveryAuthority
 
-        parent_resource_context = (
-            run_metadata.get(RESOURCE_USER_CONTEXT_METADATA_KEY)
-            if isinstance(run_metadata, Mapping)
-            else None
-        )
-        if isinstance(run_metadata, Mapping) and RESOURCE_USER_CONTEXT_METADATA_KEY in run_metadata:
-            callback_metadata[RESOURCE_USER_CONTEXT_METADATA_KEY] = (
-                dict(parent_resource_context) if isinstance(parent_resource_context, Mapping) else {}
-            )
+        DeliveryAuthority.from_metadata(run_metadata).write_metadata(callback_metadata)
         failure_only = (
             isinstance(run_metadata, Mapping)
             and run_metadata.get(AGENT_RUN_CALLBACK_MODE_METADATA_KEY) == AGENT_RUN_CALLBACK_FAILURE_ONLY

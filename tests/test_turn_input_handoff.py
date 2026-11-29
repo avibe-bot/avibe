@@ -886,7 +886,8 @@ def test_a_retry_that_reuses_a_carried_input_releases_the_parked_ones(managers):
 
 
 
-def test_notices_split_by_authority_and_skip_internal_notices(managers):
+@pytest.mark.parametrize("run_snapshot,expected", [({"sub": "u1"}, {"sub": "u1"}), ({"user_key": "remote:u1"}, {})])
+def test_notices_split_by_authority_and_skip_internal_notices(managers, run_snapshot, expected):
     """Two reports from one Session with different authority get separate notices,
     each with its own Run's authority; an internal notice is named to nobody."""
     from tests.test_session_delivery_fsm import _seed_session
@@ -898,7 +899,7 @@ def test_notices_split_by_authority_and_skip_internal_notices(managers):
     internal = _merge(manager, "Not handled yet: ...")
     _run(engine, "run-local", local, callback_session_id="ses_sender")
     _run(engine, "run-remote", remote, callback_session_id="ses_sender",
-         metadata_json=json.dumps({"resource_user_context": {"user_key": "remote:u1"}}))
+         metadata_json=json.dumps({"resource_user_context": run_snapshot}))
     _run(engine, "run-internal", internal, source_kind="callback", source_actor="x:turn-carry-parked",
          metadata_json=json.dumps({"source_session_id": "ses_sender"}))
     _fail_through_manager(manager, turn_id, "auth")
@@ -914,12 +915,13 @@ def test_notices_split_by_authority_and_skip_internal_notices(managers):
     by_input = {
         prompt.rsplit(": ", 1)[-1]: json.loads(metadata).get("resource_user_context") for prompt, metadata in notices
     }
-    assert by_input == {local: None, remote: {"user_key": "remote:u1"}}
+    assert by_input == {local: None, remote: expected}
     exhausted = [json.loads(m) for m in owner if json.loads(m).get("event") == "turn_carry_exhausted"]
     assert exhausted and internal not in exhausted[0]["input_ids"]
 
 
-def test_a_task_from_another_session_tells_its_creator(managers):
+@pytest.mark.parametrize("receipt_conflict", [False, True])
+def test_a_task_from_another_session_tells_its_creator(managers, receipt_conflict):
     from tests.test_session_delivery_fsm import _seed_session
 
     manager, _, engine, _, _ = managers
@@ -934,12 +936,22 @@ def test_a_task_from_another_session_tells_its_creator(managers):
     ), context=_context())).delivery_id)
     _run(engine, "run-task", report, run_type="scheduled", source_kind="scheduler", source_actor="task_1",
          metadata_json=json.dumps({"created_by": {"kind": "caller_context", "caller": {"session_id": "ses_creator"}}}))
+    if receipt_conflict:
+        from storage.models import message_deliveries
+        with engine.begin() as conn:
+            original = store.get_delivery(conn, report)
+            history = json.loads(original["delivery_history_json"])
+            history["events"][0]["authority_origin"] = "local"
+            conn.execute(message_deliveries.update().where(message_deliveries.c.id == report).values(
+                delivery_history_json=json.dumps(history)))
     _fail_through_manager(manager, turn_id, "auth")
     with engine.begin() as conn:
         [carried] = store.list_queued(conn, "ses_fsm")
         row = store.get_delivery(conn, carried["id"])
-        assert json.loads(row["delivery_history_json"])["events"][0]["authority_origin"] == "represented"
-        assert store.execution_authority(conn, row).snapshot["sub"] == "creator"
+        expected = {} if receipt_conflict else {"sub": "creator", "vibe_instance_role": "member"}
+        assert json.loads(row["delivery_history_json"])["events"][0]["authority_origin"] == (
+            "refused" if receipt_conflict else "represented")
+        assert store.execution_authority(conn, row).snapshot == expected
         successor = _start_next(conn)
     _fail_through_manager(manager, successor, "auth")
     assert _notices_to(engine, "ses_creator") == [
@@ -949,7 +961,7 @@ def test_a_task_from_another_session_tells_its_creator(managers):
         metadata = conn.execute(
             select(agent_runs.c.metadata_json).where(agent_runs.c.source_actor == "run-task:turn-carry-exhausted")
         ).scalar_one()
-    assert json.loads(metadata)["resource_user_context"] == {"sub": "creator", "vibe_instance_role": "member"}
+    assert json.loads(metadata)["resource_user_context"] == expected
 
 
 

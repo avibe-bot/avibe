@@ -16,12 +16,14 @@ from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import tempfile
 from typing import Any, Mapping
 
 from config import paths
 from core.caller_context import caller_context_from_platform_payload
+from core.delivery_authority import LOCAL, REFUSED, DeliveryAuthority, stored_object
 
 PLUGIN_FILENAME = "avibe-caller-context.js"
 BINDINGS_FILENAME = "opencode_caller_context.json"
@@ -40,7 +42,8 @@ function readBindings() {
   if (!bindingPath) return {}
   try {
     const parsed = JSON.parse(readFileSync(bindingPath, "utf8"))
-    return parsed && typeof parsed === "object" && parsed.sessions && typeof parsed.sessions === "object"
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) && parsed.sessions &&
+      typeof parsed.sessions === "object" && !Array.isArray(parsed.sessions)
       ? parsed.sessions
       : {}
   } catch {
@@ -92,12 +95,29 @@ export const AvibeCallerContextPlugin = async () => ({
     output.env.AVIBE_CALLER_REMOTE = "1"
     output.env.AVIBE_CALLER_RESOURCE_CONTEXT = "{}"
     if (!sessionID) return
-    const binding = readBindings()[sessionID]
-    if (!binding || typeof binding !== "object") return
-    const expiresAt = Date.parse(binding.expires_at)
-    if (!Number.isFinite(expiresAt) || Date.now() >= expiresAt) return
-    const remote = binding.env?.AVIBE_CALLER_REMOTE
-    if (remote !== "0" && remote !== "1") return
+    const sessions = readBindings()
+    if (!Object.hasOwn(sessions, sessionID)) return
+    const binding = sessions[sessionID]
+    if (!binding || Array.isArray(binding) || typeof binding !== "object") return
+    const stamp = binding.expires_at
+    // The released writer uses UTC ISO 8601 with optional fractional seconds.
+    if (typeof stamp !== "string" || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?(?:Z|\+00:00)$/.test(stamp)) return
+    const expiresAt = Date.parse(stamp)
+    if (!Number.isFinite(expiresAt) || new Date(expiresAt).toISOString().slice(0, 19) !== stamp.slice(0, 19) ||
+        Date.now() >= expiresAt) return
+    if (!Object.hasOwn(binding, "env") || !binding.env || Array.isArray(binding.env) ||
+        typeof binding.env !== "object" || !Object.values(binding.env).every(v => typeof v === "string")) return
+    const { AVIBE_CALLER_REMOTE: flag, AVIBE_CALLER_RESOURCE_CONTEXT: raw } = binding.env
+    if (flag === "0") {
+      if (Object.hasOwn(binding.env, "AVIBE_CALLER_RESOURCE_CONTEXT")) return
+      delete output.env.AVIBE_CALLER_RESOURCE_CONTEXT
+    } else if (flag === "1") {
+      try {
+        const claims = JSON.parse(raw)
+        if (!claims || Array.isArray(claims) || typeof claims !== "object" ||
+            typeof claims.sub !== "string" || !claims.sub.trim()) return
+      } catch { return }
+    } else return
     applyEnv(output, binding.env)
   },
   "experimental.chat.system.transform": async (_input, output) => {
@@ -147,13 +167,34 @@ def server_environment() -> dict[str, str]:
             "AVIBE_CALLER_REMOTE": "1", "AVIBE_CALLER_RESOURCE_CONTEXT": "{}"}
 
 
+def env_authority(env: object, *, implicit_local: bool = False) -> DeliveryAuthority:
+    """Read the declaration and claims together, before filtering any bad fields."""
+    if not isinstance(env, Mapping) or not all(isinstance(v, str) for v in env.values()):
+        return REFUSED
+    remote = env.get("AVIBE_CALLER_REMOTE")
+    if remote == "0" or (implicit_local and "AVIBE_CALLER_REMOTE" not in env):
+        return REFUSED if "AVIBE_CALLER_RESOURCE_CONTEXT" in env else LOCAL
+    if remote == "1":
+        return DeliveryAuthority.from_claims(stored_object(env.get("AVIBE_CALLER_RESOURCE_CONTEXT")))
+    return REFUSED
+
+
+def apply_authority(env: dict[str, str], actor: DeliveryAuthority, *, explicit_local: bool = False) -> None:
+    env.pop("AVIBE_CALLER_REMOTE", None)
+    env.pop("AVIBE_CALLER_RESOURCE_CONTEXT", None)
+    if actor.represented:
+        env["AVIBE_CALLER_REMOTE"] = "1"
+        env["AVIBE_CALLER_RESOURCE_CONTEXT"] = json.dumps(actor.snapshot, sort_keys=True, separators=(",", ":"))
+    elif explicit_local:
+        env["AVIBE_CALLER_REMOTE"] = "0"
+
+
 def reconcile_poll_authority(env: dict[str, str], *, target_session_id: str | None,
                              logical_turn_id: str, attempt_id: str, native_session_id: str,
                              native_attempt_observed: bool = False) -> dict[str, str]:
     """Rebuild only the tool authority, from this native owner's exact durable initial batch."""
     from core.caller_context import (
         AVIBE_CALLER_REMOTE_ENV, AVIBE_CALLER_RESOURCE_CONTEXT_ENV, AVIBE_SESSION_ID_ENV,
-        caller_resource_user_context_from_env,
     )
     from storage import message_deliveries as deliveries
     from storage.db import get_cached_sqlite_engine
@@ -177,15 +218,10 @@ def reconcile_poll_authority(env: dict[str, str], *, target_session_id: str | No
     except Exception:
         # A linked-but-unreadable record is not an unlinked legacy poll.
         return refused
-    saved = caller_resource_user_context_from_env(env)
-    if saved is not None and saved != admitted.snapshot:
-        return refused
+    if AVIBE_CALLER_REMOTE_ENV in env or AVIBE_CALLER_RESOURCE_CONTEXT_ENV in env:
+        admitted = admitted.agree(env_authority(env))
     result = {**env, AVIBE_SESSION_ID_ENV: target_session_id}
-    result.pop(AVIBE_CALLER_RESOURCE_CONTEXT_ENV, None)
-    result.pop(AVIBE_CALLER_REMOTE_ENV, None)
-    if admitted.represented:
-        result[AVIBE_CALLER_REMOTE_ENV] = "1"
-        result[AVIBE_CALLER_RESOURCE_CONTEXT_ENV] = json.dumps(admitted.snapshot, sort_keys=True, separators=(",", ":"))
+    apply_authority(result, admitted)
     return result
 
 
@@ -196,32 +232,65 @@ def _utc_now() -> datetime:
 def _load_bindings(path: Path) -> dict[str, Any]:
     try:
         loaded = json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
+    except FileNotFoundError:
         return {"version": 1, "sessions": {}}
-    if not isinstance(loaded, dict):
-        return {"version": 1, "sessions": {}}
-    sessions = loaded.get("sessions")
-    if not isinstance(sessions, dict):
-        sessions = {}
-    loaded["version"] = 1
-    loaded["sessions"] = sessions
+    if not isinstance(loaded, dict) or not isinstance(loaded.get("sessions"), dict):
+        # Never rewrite a damaged shared registry as if no other turn existed.
+        raise ValueError("invalid OpenCode binding registry")
     return loaded
 
 
+def stale_binding_token(session_id: str, desired: Mapping[str, str], *, path: str | Path | None) -> str | None:
+    """Read the authority the native hook can still use. None means no excess grant.
+
+    An empty token means the grant is live but cannot be attributed to a turn;
+    the caller must not issue a Session-wide abort on this evidence.
+    """
+    entry = _load_bindings(Path(path) if path else binding_path())["sessions"].get(session_id)
+    if not isinstance(entry, dict):
+        return None
+    expires = _binding_expiry(entry)
+    if expires is None or expires <= _utc_now():
+        return None
+    current = env_authority(entry.get("env"))
+    expected = env_authority(desired, implicit_local=True)
+    if current == REFUSED or expected == LOCAL or current == expected:
+        return None
+    token = entry.get("binding_token")
+    return token if isinstance(token, str) else ""
+
+
+def owns_active_native_turn(target: str, logical: str, attempt: str, native: str) -> bool:
+    """Prove the current owner, not merely that this Session once ran the Turn."""
+    from storage import message_deliveries as deliveries
+    from storage.db import get_cached_sqlite_engine
+
+    if not all((target, logical, attempt, native)):
+        return False
+    with get_cached_sqlite_engine().connect() as conn:
+        turn = deliveries.active_turn(conn, target)
+        return bool(turn and turn["id"] == logical and turn["backend"] == "opencode"
+                    and turn["state"] == "active" and turn["start_attempt_id"] == attempt
+                    and str(turn.get("native_turn_id") or "").rpartition(":")[0] == f"opencode:{native}")
+
+
+def _binding_expiry(entry: dict[str, Any]) -> datetime | None:
+    # Exactly the UTC wire format accepted by shell.env. A refresh must never
+    # repair an invalid lease into an effective grant.
+    stamp = entry.get("expires_at")
+    if not isinstance(stamp, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?(?:Z|\+00:00)", stamp):
+        return None
+    try:
+        return datetime.fromisoformat(stamp)
+    except ValueError:
+        return None
+
+
 def _prune_sessions(sessions: dict[str, Any], now: datetime) -> dict[str, Any]:
-    pruned: dict[str, Any] = {}
-    for key, value in sessions.items():
-        if not isinstance(value, dict):
-            continue
-        expires_at = value.get("expires_at")
-        if isinstance(expires_at, str):
-            try:
-                if datetime.fromisoformat(expires_at) <= now:
-                    continue
-            except ValueError:
-                continue
-        pruned[str(key)] = value
-    return pruned
+    # Only collect entries known to have expired; leave opaque or legacy
+    # entries belonging to other native Sessions untouched.
+    return {key: entry for key, entry in sessions.items()
+            if not isinstance(entry, dict) or (expiry := _binding_expiry(entry)) is None or expiry > now}
 
 
 def _write_bindings(path: Path, data: dict[str, Any]) -> None:
@@ -283,12 +352,21 @@ def bind_session(
         fallback_platform=fallback_platform,
     )
     env = caller.to_env() if caller is not None else {}
+    actor = env_authority(env, implicit_local=True)
+    typed = getattr(message, "delivery_authority", None)
+    if isinstance(typed, DeliveryAuthority):
+        actor = typed.agree(actor)
     if extra_env:
         env.update(
             (str(key), str(value))
             for key, value in extra_env.items()
             if str(key) and (str(value) or str(key) == "AVIBE_BUILTIN_SKILLS_ROOT")
         )
+        supplied = env_authority(extra_env, implicit_local=True)
+        if caller is None and not isinstance(typed, DeliveryAuthority):
+            actor = supplied  # The restored env is the only producer on this path.
+        elif any(key in extra_env for key in ("AVIBE_CALLER_REMOTE", "AVIBE_CALLER_RESOURCE_CONTEXT")):
+            actor = actor.agree(supplied)
     prepend_managed_tools_to_path(
         env,
         base_env=base_env,
@@ -304,7 +382,9 @@ def bind_session(
             data = _load_bindings(path)
             existing_sessions = data.get("sessions", {})
             sessions = _prune_sessions(existing_sessions, now)
-            sessions.pop(session_id, None)
+            existing = sessions.get(session_id)
+            if replace_existing or (isinstance(existing, dict) and existing.get("binding_token") == token):
+                sessions.pop(session_id, None)
             if sessions != existing_sessions:
                 data["sessions"] = sessions
                 _write_bindings(path, data)
@@ -313,15 +393,17 @@ def bind_session(
         data = _load_bindings(path)
         sessions = _prune_sessions(data.get("sessions", {}), now)
         existing = sessions.get(session_id)
-        if (
-            not replace_existing
-            and isinstance(existing, dict)
-            and existing.get("binding_token") != token
-        ):
-            return False
+        if not replace_existing and session_id in sessions:
+            if not isinstance(existing, dict) or existing.get("binding_token") != token:
+                return False
+            # Conditional publication is not admission. A damaged lease or
+            # missing declaration cannot be rehabilitated from a second copy.
+            prior = env_authority(existing.get("env")) if _binding_expiry(existing) else REFUSED
+            if prior.represented:
+                actor = prior if actor == LOCAL else prior.agree(actor)
         expires_at = now + timedelta(hours=max(1, int(ttl_hours)))
         # Only a live, explicit local binding can leave the server's anonymous-remote floor.
-        env.setdefault("AVIBE_CALLER_REMOTE", "0")
+        apply_authority(env, actor, explicit_local=True)
         entry = {
             "env": env,
             "updated_at": now.isoformat(),
@@ -388,6 +470,8 @@ def refresh_session(
             if sessions != data.get("sessions", {}):
                 data["sessions"] = sessions
                 _write_bindings(path, data)
+            return False
+        if _binding_expiry(entry) is None:
             return False
         entry["updated_at"] = now.isoformat()
         entry["expires_at"] = (now + timedelta(hours=max(1, int(ttl_hours)))).isoformat()

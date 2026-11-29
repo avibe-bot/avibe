@@ -5207,7 +5207,7 @@ class SessionTurnManager:
         never a cause of another notice, nor new work that releases parked inputs.
         """
         from storage.background import definition_owner_session_id
-        from storage.resource_access_service import RESOURCE_USER_CONTEXT_METADATA_KEY
+        from core.delivery_authority import REFUSED, RESOURCE_KEY, DeliveryAuthority, stored_object
 
         runs_by_kind = {
             "parked": dict(settled.get("parked_runs") or {}),
@@ -5243,19 +5243,15 @@ class SessionTurnManager:
             )
         # One notice per kind, sender and authority: a notice never carries more
         # authority, or names more inputs, than each Run it answers (#4010 review).
-        owed: dict[tuple[str, str, str], dict[str, Any]] = {}
+        owed: dict[tuple[str, str, DeliveryAuthority], dict[str, Any]] = {}
         for kind, runs in runs_by_kind.items():
             for run_id, carried in runs.items():
                 input_id = carried["input"]
                 run = rows.get(run_id)
                 if run is None or delivery_store.is_carry_notice_run(run["source_actor"]):
                     continue
-                try:
-                    run_metadata = json.loads(run["metadata_json"] or "{}")
-                except (TypeError, ValueError):
-                    run_metadata = {}
-                if not isinstance(run_metadata, dict):
-                    run_metadata = {}
+                decoded = stored_object(run["metadata_json"])
+                run_metadata = decoded if decoded is not None else {}
                 # Who waits on it: the failure-callback target, else the Session that
                 # sent it: an Agent Run's actor, a callback's source Session, or the
                 # Session that created the Task or Watch.
@@ -5270,11 +5266,15 @@ class SessionTurnManager:
                     continue
                 # The authority the input was admitted with (a scheduled Task's Run
                 # does not keep it), else its Run's own (#4010 review).
-                authority = carried.get("authority")
-                if authority is None and RESOURCE_USER_CONTEXT_METADATA_KEY in run_metadata:
-                    candidate = run_metadata[RESOURCE_USER_CONTEXT_METADATA_KEY]
-                    authority = candidate if isinstance(candidate, dict) else {}
-                key = (kind, sender, json.dumps(authority, sort_keys=True))
+                authority = carried["authority"]
+                if decoded is None:
+                    authority = REFUSED
+                elif RESOURCE_KEY in run_metadata:
+                    run_actor = DeliveryAuthority.from_metadata(run_metadata)
+                    # A legacy local input can be restricted by its represented
+                    # Run. A refused input can never borrow a Run's grant.
+                    authority = authority.agree(run_actor) if authority.represented else run_actor
+                key = (kind, sender, authority)
                 entry = owed.setdefault(key, {"run_ids": [], "inputs": [], "authority": authority})
                 entry["run_ids"].append(run_id)
                 entry["inputs"].append(input_id)
@@ -5295,8 +5295,7 @@ class SessionTurnManager:
                 else delivery_store.TURN_CARRY_EXHAUSTED_NOTICE.format(inputs=inputs)
             )
             metadata: dict[str, Any] = {"source_session_id": session_id, "turn_carry_run_ids": entry["run_ids"]}
-            if entry["authority"] is not None:
-                metadata[RESOURCE_USER_CONTEXT_METADATA_KEY] = entry["authority"]
+            entry["authority"].write_metadata(metadata)
             first = entry["run_ids"][0]
             enqueue_run_in_connection(conn, {
                 "id": uuid.uuid4().hex[:12], "run_type": "agent_run", "status": "queued",

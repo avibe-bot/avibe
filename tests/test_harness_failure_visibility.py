@@ -1651,7 +1651,7 @@ def test_a_terminal_writer_never_rewrites_unparseable_metadata(tmp_path: Path, s
     settles failed but never owes a notice, which was already true at the read side.
     """
 
-    blobs = ("{broken", "[1]", '"5"', "not json at all")
+    blobs = ("{broken", "[1]", '"5"', "not json at all", "", "  ")
     for blob in blobs:
         for writer in ("record_run_output", "settle_run_terminal", "settle_deferred_run", "coalesced"):
             # ``[1]`` and ``"5"`` — valid JSON that is not an object — are only

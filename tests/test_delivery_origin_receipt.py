@@ -51,6 +51,15 @@ def test_released_authority_requires_evidence_from_the_admitted_operation(
     assert record_authority(record).snapshot == expected
 
 
+@pytest.mark.parametrize("top", [{}, {KEY: MEMBER}])
+@pytest.mark.parametrize("broken", [None, {"platform_specific": []}, {"platform_specific": {"message_metadata": ""}}])
+def test_released_scheduler_does_not_ignore_a_damaged_container(top, broken):
+    record = {"platform": "slack", "author": "harness", "source": "harness", "type": "harness"}
+    assert record_authority({**record, "metadata_json": json.dumps(top)}).snapshot == top.get(KEY)
+    assert record_authority({**record, "metadata_json": json.dumps({**top, "scheduled_provenance": broken})}).snapshot == {}
+    assert record_authority({**record, "metadata_json": ""}).snapshot == {}
+
+
 @pytest.mark.parametrize("represented", [False, True])
 def test_origin_survives_released_history_append_and_materialization(tmp_path, represented, monkeypatch):
     engine = create_sqlite_engine(tmp_path / "receipt.sqlite")
