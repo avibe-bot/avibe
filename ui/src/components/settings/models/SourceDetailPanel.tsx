@@ -851,8 +851,11 @@ export const SourceDetailPanel: React.FC<{
   const lastFetched = source.last_discovered_at
     ? formatRelativeTime(source.last_discovered_at, t)
     : t('settings.models.sourceDetail.metadata.neverFetched');
-  const testable = !keylessBuiltin && source.kind === 'api_key' && source.protocol !== 'search' && source.supply_channel === 'hub';
-  // An account has no test request of its own: its pause is lifted by asking the vendor for its quota.
+  const testable = !keylessBuiltin
+    && (source.kind === 'api_key' || source.kind === 'subscription')
+    && source.protocol !== 'search'
+    && source.supply_channel === 'hub';
+  // A subscription paused for quota or rate can also be resumed by asking the vendor for its quota.
   const quotaPaused = source.kind === 'subscription' && source.supply_channel === 'hub' && source.state.status === 'cooldown'
     && (source.state.detail_key === QUOTA_EXHAUSTED || source.state.detail_key === RATE_LIMITED);
   const refreshQuota = async () => {

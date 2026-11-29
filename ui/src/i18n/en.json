@@ -2775,6 +2775,7 @@
         "testNow": "Test now",
         "title": "Test {{source}}",
         "hint": "Sends one short request, which can incur a small charge.",
+        "subscriptionHint": "Sends one short request, which uses a small amount of your subscription quota.",
         "cooldownHint": "A successful test makes this provider available again right away.",
         "stillUnavailable": "The provider is still marked unavailable.",
         "model": "Test model",

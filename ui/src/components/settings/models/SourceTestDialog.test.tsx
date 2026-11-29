@@ -256,4 +256,19 @@ describe('SourceTestDialog', () => {
     expect(screen.getByRole('button', { name: 'Run test' }).hasAttribute('disabled')).toBe(true);
     expect(screen.getAllByRole('button', { name: 'Close' }).length).toBeGreaterThan(0);
   });
+
+  it.each((['en', 'zh'] as const).flatMap((lng) => [
+    { lng, kind: 'api_key' as const, shown: 'settings.models.sourceTest.hint', hidden: 'settings.models.sourceTest.subscriptionHint' },
+    { lng, kind: 'subscription' as const, shown: 'settings.models.sourceTest.subscriptionHint', hidden: 'settings.models.sourceTest.hint' },
+  ]))('shows the $kind cost hint in $lng', ({ lng, kind, shown, hidden }) => {
+    const locale = i18n.cloneInstance({ lng });
+    const target: Source = kind === 'subscription'
+      ? { ...source, kind: 'subscription', vendor: 'openai', display_name: 'ChatGPT Pro', billing: 'monthly', base_url: null }
+      : source;
+    render(<I18nextProvider i18n={locale}>
+      <SourceTestDialog source={target} onClose={vi.fn()} trackMutation={track} />
+    </I18nextProvider>);
+    expect(screen.getByText(locale.t(shown as never))).toBeTruthy();
+    expect(screen.queryByText(locale.t(hidden as never))).toBeNull();
+  });
 });
