@@ -96,6 +96,46 @@ def test_history_codec_never_rewrites_an_unrecognized_version(version):
     assert {**result, "events": result["events"][:-1]} == prior
 
 
+def test_restart_checks_all_accepted_members_in_order_including_single_steer(tmp_path):
+    from storage.models import messages
+
+    engine = create_sqlite_engine(tmp_path / "merged.sqlite")
+    schema.create_all(engine)
+    session = "ses_authority"
+    with engine.begin() as conn:
+        _seed_session(conn)
+        def submit(key):
+            return store.insert_delivery(conn, delivery_id=key, session_id=session, priority="p3", state="queued",
+                snapshot=store.message_snapshot(scope_id=None, session_id=session, platform="avibe", author="harness",
+                    source="harness", message_type="harness", text=key, metadata={KEY: MEMBER}), dispatch_text=key)
+        inputs = [submit(key) for key in ("a", "b", "c")]
+        store.claim_start_batch(conn, turn_id="turn", session_id=session, backend="vibey", deliveries=inputs,
+                                dispatch_text="a b c")
+        turn = store.get_turn(conn, "turn")
+        assert store.bind_native_start(conn, "turn", expected_version=turn["version"], runtime_key="run",
+                                       runtime_turn_id="native", native_turn_id="vibey:native:1")
+        assert len(store.materialize_start_acceptance(conn, turn_id="turn", evidence={"kind": "native_start"})) == 3
+        steer = submit("d")
+        assert store.open_steer_attempt(conn, "d", expected_version=steer["version"], turn_id="turn",
+                                        attempt_id="steer", expected_native_turn_id="vibey:native:1")
+        assert store.materialize_acceptance(conn, delivery_id="d", expected_attempt_id="steer", turn_id="turn",
+                                            evidence={"kind": "steer"})
+    with engine.begin() as conn:
+        turn = store.get_turn(conn, "turn")
+        assert store.turn_authority(conn, turn).snapshot == MEMBER
+        assert store.execution_authority(conn, store.get_delivery(conn, "d")).snapshot == MEMBER
+        second = store.get_delivery(conn, "b")
+        assert store.execution_authority(conn, second).snapshot == MEMBER
+        message = store.message_for_delivery(conn, second)
+        metadata = json.loads(message["metadata_json"])
+        for changed in (["a", "b"], ["a", "c", "b"], ["a", "b", "d"]):
+            conn.execute(messages.update().where(messages.c.id == "a").values(
+                metadata_json=json.dumps({**metadata, "merged_delivery_ids": changed})))
+            assert store.turn_authority(conn, turn).snapshot == {}
+            assert store.execution_authority(conn, second).snapshot == {}
+    engine.dispose()
+
+
 @pytest.mark.parametrize("represented", [False, True])
 def test_origin_survives_released_history_append_and_materialization(tmp_path, represented):
     engine = create_sqlite_engine(tmp_path / "receipt.sqlite")

@@ -4834,8 +4834,11 @@ class SessionTurnManager:
         with self._sqlite_engine().connect() as conn:
             turn = delivery_store.get_turn(conn, turn_id)
             deliveries = delivery_store.initial_deliveries_for_turn(conn, turn_id) if turn is not None else []
-        if turn is None or turn["state"] != "active" or not deliveries:
-            return False
+            if turn is None or turn["state"] != "active" or not deliveries:
+                return False
+            admitted = delivery_store.turn_authority(conn, turn, deliveries)
+            if self._remote_delivery_execution_denial(conn, deliveries[0], admitted) is not None:
+                return False
         session_id = str(turn["session_id"])
         projected = self.in_flight.get(session_id)
         if projected is not None and not projected.task.done():
@@ -4844,7 +4847,7 @@ class SessionTurnManager:
         lifecycle_snapshot = self.snapshot_session_lifecycle(
             self._lifecycle_anchor_for_delivery(deliveries[0], session_id)
         )
-        source, _text = self._prepare_turn_dispatch(resolved, turn, deliveries)
+        source, _text = self._prepare_turn_dispatch(resolved, turn, deliveries, admitted=admitted)
         resolved.files = []
         resolved.platform_specific.update(
             {

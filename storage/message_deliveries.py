@@ -693,6 +693,38 @@ def _record_decision(row: Mapping[str, Any], record: Mapping[str, Any]) -> Deliv
     return actor
 
 
+def _accepted_input(conn: Connection, turn: Mapping[str, Any], row: Mapping[str, Any]):
+    """Match a materialized Message to its entire ordered Delivery batch."""
+    role = row.get("turn_role")
+    if (not turn or role not in {"initial", "steer"} or row.get("state") != "accepted"
+            or row.get("turn_id") != turn["id"] or row.get("session_id") != turn["session_id"]):
+        return None
+    record = message_for_delivery(conn, row)
+    if not record or record["session_id"] != turn["session_id"]:
+        return None
+    message_id = record["id"]
+    if role == "initial" and message_id != turn["initial_delivery_id"]:
+        return None
+    members = authority_metadata(record.get("metadata_json")).get("merged_delivery_ids", [message_id])
+    if not isinstance(members, list) or not members or members[0] != message_id or row["id"] not in members:
+        return None
+    # Indexed by Message, not Session: unrelated Turns never enter the check.
+    siblings = conn.execute(select(
+        message_deliveries.c.id, message_deliveries.c.turn_position, message_deliveries.c.turn_role,
+        message_deliveries.c.session_id, message_deliveries.c.turn_id, message_deliveries.c.state,
+    ).where(message_deliveries.c.message_id == message_id)
+      .order_by(message_deliveries.c.turn_position, message_deliveries.c.id)).all()
+    if [item.id for item in siblings] != members:
+        return None
+    start = siblings[0].turn_position
+    if type(start) is not int or (role == "initial" and start != 0) or any(
+        item.turn_position != start + index or item.turn_id != turn["id"] or item.session_id != turn["session_id"]
+        or item.state != "accepted" or item.turn_role != role for index, item in enumerate(siblings)
+    ):
+        return None
+    return record, members
+
+
 def execution_authority(conn: Connection, row: dict[str, Any]) -> DeliveryAuthority:
     """Resolve an exact Delivery, before native acceptance or after materialization."""
     if not row.get("message_id"):
@@ -703,24 +735,10 @@ def execution_authority(conn: Connection, row: dict[str, Any]) -> DeliveryAuthor
         except (TypeError, ValueError, RuntimeError):
             return REFUSED
     else:
-        if row.get("state") != "accepted" or not row.get("turn_id"):
+        accepted = _accepted_input(conn, get_turn(conn, row.get("turn_id")), row)
+        if accepted is None:
             return REFUSED
-        record = message_for_delivery(conn, row)
-        if not record:
-            return REFUSED
-        # Initial and steered FIFO batches may share a Message. It names its
-        # constituent Deliveries and the first Delivery owns its primary key.
-        members = authority_metadata(record.get("metadata_json")).get("merged_delivery_ids", [record["id"]])
-        if not isinstance(members, list) or not members or members[0] != record["id"] or row["id"] not in members:
-            return REFUSED
-        leader = get_delivery(conn, record["id"])
-        if (not leader or leader.get("message_id") != record["id"] or leader.get("turn_id") != row["turn_id"]
-                or leader.get("turn_role") != row.get("turn_role") or leader.get("session_id") != row.get("session_id")):
-            return REFUSED
-        if row.get("turn_role") == "initial":
-            turn = get_turn(conn, row["turn_id"])
-            if not turn or turn["session_id"] != row["session_id"] or turn["initial_delivery_id"] != record["id"]:
-                return REFUSED
+        record, _ = accepted
     return _record_decision(row, record)
 
 
@@ -789,8 +807,14 @@ def turn_authority(
         if (row["session_id"] != turn["session_id"] or row.get("turn_id") != turn["id"]
                 or row.get("turn_role") != "initial" or row.get("turn_position") != position):
             return REFUSED
-    admitted = execution_authority(conn, rows[0])
-    return admitted if all(execution_authority(conn, row) == admitted for row in rows[1:]) else REFUSED
+    if any(row.get("message_id") or row.get("state") == "accepted" for row in rows):
+        accepted = _accepted_input(conn, turn, rows[0])
+        if accepted is None or accepted[1] != [row["id"] for row in rows]:
+            return REFUSED
+        actors = [_record_decision(row, accepted[0]) for row in rows]
+    else:
+        actors = [execution_authority(conn, row) for row in rows]
+    return actors[0] if all(actor == actors[0] for actor in actors) else REFUSED
 
 
 def delivery_has_remote_resource_context(row: dict[str, Any]) -> bool:
