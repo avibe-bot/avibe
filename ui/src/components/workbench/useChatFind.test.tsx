@@ -388,4 +388,117 @@ describe('useChatFind', () => {
       historicalWindow: true,
     });
   });
+
+  it('still restores scroll position and focus when closed while an around_id load is pending', async () => {
+    const m1 = makeMsg('m1', 'release one');
+    mocks.api.findSessionMessages.mockResolvedValue({
+      matches: [
+        { message_id: 'm_old', count: 1 },
+        { message_id: 'm1', count: 1 },
+      ],
+      total: 2,
+    });
+    // Keep around_id unresolved while user presses Esc / close.
+    mocks.api.listSessionMessages.mockReturnValue(new Promise(() => {}));
+
+    const onReloadLatest = vi.fn().mockResolvedValue(true);
+    const focusTarget = document.createElement('textarea');
+    document.body.appendChild(focusTarget);
+    focusTarget.focus();
+
+    const scrollEl = document.createElement('div');
+    Object.defineProperty(scrollEl, 'scrollHeight', { value: 1200, configurable: true });
+    scrollEl.scrollTop = 320;
+    const transcriptScrollRef = { current: scrollEl };
+    const followingTailRef = { current: false };
+
+    const { result } = renderHook(() =>
+      useChatFind({
+        sessionId: 'ses_a',
+        messages: [m1],
+        storedMessages: [m1],
+        olderCursor: 'm_old',
+        showHarnessMessages: true,
+        showPageActive: false,
+        historicalWindow: false,
+        followingTailRef,
+        transcriptScrollRef,
+        onLoadAroundWindow: vi.fn(),
+        onReloadLatest,
+      }),
+    );
+
+    act(() => result.current.openFind());
+    act(() => result.current.setQuery('release'));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(150);
+    });
+    act(() => result.current.step(-1));
+    expect(result.current.loadingOlder).toBe(true);
+
+    // Move focus to Find input (blur composer) and close while loadingOlder is still true.
+    focusTarget.blur();
+    scrollEl.scrollTop = 0;
+    act(() => result.current.closeFind());
+    await act(async () => {
+      await vi.runAllTimersAsync();
+    });
+
+    expect(onReloadLatest).toHaveBeenCalledTimes(1);
+    expect(document.activeElement).toBe(focusTarget);
+    expect(scrollEl.scrollTop).toBe(1200);
+    focusTarget.remove();
+  });
+
+  it('cancels pending around_id navigation and closes Find when composer submits', async () => {
+    const m1 = makeMsg('m1', 'release one');
+    const olderMsg = makeMsg('m_old', 'older release');
+    let resolveOlder!: (v: unknown) => void;
+    mocks.api.findSessionMessages.mockResolvedValue({
+      matches: [
+        { message_id: 'm_old', count: 1 },
+        { message_id: 'm1', count: 1 },
+      ],
+      total: 2,
+    });
+    mocks.api.listSessionMessages.mockImplementationOnce(
+      () => new Promise((r) => { resolveOlder = r; }),
+    );
+
+    const onLoadAroundWindow = vi.fn();
+    const { result } = renderHook(() =>
+      useChatFind({
+        sessionId: 'ses_a',
+        messages: [m1],
+        storedMessages: [m1],
+        olderCursor: 'm_old',
+        showHarnessMessages: true,
+        showPageActive: false,
+        historicalWindow: false,
+        followingTailRef: { current: true },
+        transcriptScrollRef: { current: null },
+        onLoadAroundWindow,
+        onReloadLatest: vi.fn().mockResolvedValue(true),
+      }),
+    );
+
+    act(() => result.current.openFind());
+    act(() => result.current.setQuery('release'));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(150);
+    });
+    act(() => result.current.step(-1));
+    expect(result.current.loadingOlder).toBe(true);
+
+    // User sends a message from the composer while around_id is still in flight.
+    act(() => result.current.clearSavedReadingPosition());
+    expect(result.current.open).toBe(false);
+
+    // Late around_id response MUST be dropped instead of overwriting the live conversation.
+    await act(async () => {
+      resolveOlder({ messages: [olderMsg], next_before_id: null, next_after_id: 'm1' });
+      await Promise.resolve();
+    });
+    expect(onLoadAroundWindow).not.toHaveBeenCalled();
+  });
 });

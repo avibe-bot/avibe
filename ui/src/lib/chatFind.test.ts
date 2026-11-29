@@ -69,6 +69,11 @@ describe('visibleTranscriptText & rendered Markdown parity', () => {
     const fence = makeMsg('m4', '```typescript_info\nconst x = "**stars**";\n```');
     expect(buildLocalFindMatches([fence], 'typescript_info', true)).toEqual([]);
     expect(buildLocalFindMatches([fence], '**', true)).toEqual([{ message_id: 'm4', count: 2 }]);
+
+    // Raw HTML blocks and inline HTML render as escaped literal text in ReactMarkdown.
+    const rawHtml = makeMsg('m5', '<div>release needle</div>\n\nbefore <span>raw</span> after');
+    expect(buildLocalFindMatches([rawHtml], 'release needle', true)).toEqual([{ message_id: 'm5', count: 1 }]);
+    expect(buildLocalFindMatches([rawHtml], '<span>raw</span>', true)).toEqual([{ message_id: 'm5', count: 1 }]);
   });
 
   it('includes visible labels of non-proxy images and excludes proxy media images', () => {

@@ -258,7 +258,11 @@ function collectBlockSlots(
 ): void {
   if (!Array.isArray(node.children)) return;
   for (const child of node.children) {
-    if (child.type === 'text' && typeof child.value === 'string' && child.value.length > 0) {
+    if (
+      (child.type === 'text' || child.type === 'raw') &&
+      typeof child.value === 'string' &&
+      child.value.length > 0
+    ) {
       const start = cursor.offset;
       const end = start + child.value.length;
       slots.push({ kind: 'text', parent: node, node: child, text: child.value, start, end });
@@ -310,8 +314,23 @@ function visitHastBlocks(
       }
     }
     if (!Array.isArray(node.children)) return;
-    for (const child of node.children) {
-      if (child.type === 'element') visit(child);
+    // Direct `raw` HTML blocks under `root` render as literal escaped text in ReactMarkdown
+    // (called without skipHtml); walk them as standalone leaf blocks so counts and highlights match.
+    for (const child of [...node.children]) {
+      if (child.type === 'element') {
+        visit(child);
+      } else if (
+        node.type === 'root' &&
+        child.type === 'raw' &&
+        typeof child.value === 'string' &&
+        child.value.length > 0
+      ) {
+        onBlock(
+          node,
+          [{ kind: 'text', parent: node, node: child, text: child.value, start: 0, end: child.value.length }],
+          child.value,
+        );
+      }
     }
   };
   visit(tree);
@@ -410,7 +429,9 @@ function createMarkdownProcessor(softBreaks: boolean, annotateCitations: boolean
     .use(remarkCjkFriendly);
   if (softBreaks) proc.use(remarkBreaks);
   if (annotateCitations) proc.use(remarkCitationSpans);
-  return proc.use(remarkRehype);
+  // Mirror ReactMarkdown's default (skipHtml: false), which passes allowDangerousHtml to
+  // remark-rehype and then renders `raw` HAST nodes safely as literal escaped text.
+  return proc.use(remarkRehype, { allowDangerousHtml: true });
 }
 
 function getMarkdownProcessor(softBreaks: boolean, annotateCitations: boolean) {

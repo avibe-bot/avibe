@@ -14,6 +14,7 @@ import hashlib
 import json
 import logging
 import re
+import secrets
 import threading
 import time
 import uuid
@@ -661,9 +662,10 @@ _SECRET_REQUEST_RE = re.compile(r"\$<([A-Za-z_][A-Za-z0-9_]*)>")
 _MARKDOWN_CODE_SPAN_RE = re.compile(r"```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]*`")
 _INDENTED_CODE_LINE_RE = re.compile(r"^(?: {4}|\t)")
 _TASK_LIST_PREFIX_RE = re.compile(r"^\[[ xX]\][ \t]+")
-_FOOTNOTE_DEF_RE = re.compile(r"^ {0,3}\[\^([^\]\s]+)\]:[ \t]*(.*)$")
+_FOOTNOTE_DEF_RE = re.compile(r"^ {0,3}(?:> ?)*\[\^([^\]\s]+)\]:[ \t]*(.*)$")
 _FOOTNOTE_REF_RE = re.compile(r"(?<!\\)\[\^([^\]\s]+)\]")
 _NON_AGENT_KEY_RE = re.compile(r"[^a-z0-9_-]+")
+_INLINE_CODE_SPAN_RE = re.compile(r"(?<!`)(`+)(?!`)(?:(?!\r?\n\r?\n)[\s\S])*?(?<!`)\1(?!`)")
 
 
 def _is_cjk_char(ch: str) -> bool:
@@ -676,9 +678,19 @@ def _is_cjk_char(ch: str) -> bool:
     )
 
 
+def _is_cjk_punct(ch: str) -> bool:
+    code = ord(ch)
+    return (
+        0x3000 <= code <= 0x303F
+        or 0xFF00 <= code <= 0xFFEF
+        or ch in "“”‘’—…"
+    )
+
+
 class _CjkFriendlyStateInline(StateInline):
     """Align ``markdown-it`` ``*`` delimiter flanking with ``remark-cjk-friendly`` inside the
-    real inline tokenizer (so fences, inline code, escapes, and whitespace stay exact)."""
+    real inline tokenizer (so mixed CJK/Latin flanks, fences, inline code, escapes, and
+    whitespace all match the shipped remark parser)."""
 
     def scanDelims(self, start: int, canSplitWord: bool) -> Scanned:
         res = super().scanDelims(start, canSplitWord)
@@ -687,17 +699,22 @@ class _CjkFriendlyStateInline(StateInline):
         last_ch = self.src[start - 1] if start > 0 else " "
         next_pos = start + res.length
         next_ch = self.src[next_pos] if next_pos < self.posMax else " "
-        if not (_is_cjk_char(last_ch) or _is_cjk_char(next_ch)):
+        if not (_is_cjk_char(last_ch) or _is_cjk_char(next_ch) or _is_cjk_punct(last_ch) or _is_cjk_punct(next_ch)):
             return res
         last_ws = isWhiteSpace(ord(last_ch))
         next_ws = isWhiteSpace(ord(next_ch))
         last_punct = isMdAsciiPunct(ord(last_ch)) or isPunctChar(last_ch)
         next_punct = isMdAsciiPunct(ord(next_ch)) or isPunctChar(next_ch)
+        # In remark-cjk-friendly, CJK/ideographic punctuation does not block left/right flanking
+        # (even when the outside character is Latin, e.g. `中文**「重要」**B`), while whitespace
+        # still disqualifies invalid delimiters (`** 「空格」 **`).
+        next_blocks_left = next_punct and not _is_cjk_punct(next_ch)
+        last_blocks_right = last_punct and not _is_cjk_punct(last_ch)
         left_flanking = not (
-            next_ws or (next_punct and not (last_ws or last_punct or _is_cjk_char(last_ch)))
+            next_ws or (next_blocks_left and not (last_ws or last_punct or _is_cjk_char(last_ch)))
         )
         right_flanking = not (
-            last_ws or (last_punct and not (next_ws or next_punct or _is_cjk_char(next_ch)))
+            last_ws or (last_blocks_right and not (next_ws or next_punct or _is_cjk_char(next_ch)))
         )
         return Scanned(left_flanking, right_flanking, res.length)
 
@@ -713,12 +730,12 @@ class _CjkFriendlyParserInline(ParserInline):
 
 def _build_find_markdown() -> MarkdownIt:
     # CommonMark + GFM tables + single/double-tilde strikethrough + CJK-friendly `*` flanking.
-    # html=True parses raw HTML as html_inline/html_block so we omit it (mirroring ReactMarkdown
-    # without rehype-raw). validateLink=True tokenizes `[Open](file:///...)` as a link label
-    # without ever navigating or executing any URL.
+    # html=False keeps raw HTML blocks/inline tags as literal escaped text, matching
+    # ReactMarkdown (called without skipHtml). validateLink=True tokenizes `[Open](file:///...)`
+    # as a link label without ever navigating or executing any URL.
     md = MarkdownIt(
         "commonmark",
-        {"html": True, "strikethrough_single_tilde": True},
+        {"html": False, "strikethrough_single_tilde": True},
     ).enable(["table", "strikethrough"])
     cjk_inline = _CjkFriendlyParserInline()
     cjk_inline.ruler = md.inline.ruler
@@ -737,12 +754,14 @@ _FIND_PROJECTION_CACHE_MAX_ENTRY_BYTES = 64 * 1024
 
 
 class _ScanResistantProjectionCache:
-    """Bounded, byte-budgeted, scan-resistant 2-segment cache keyed on compact SHA-256 digests.
+    """Bounded, byte-budgeted, scan-resistant 2-segment cache with ghost admission.
 
-    New entries enter ``probation``; repeated hits promote to ``protected``. When over entry or
-    byte budget, ``probation`` evicts MRU (``last=True``) so oldest-first scans slightly above
-    capacity retain ~99.9% hit rate instead of thrashing to 0%, while ``protected`` ages out
-    stale sessions via LRU (``last=False``). Oversized entries bypass caching entirely.
+    - ``protected`` is capped (80% of entries/bytes, or ``max_entries - 1`` when small) so
+      one warmed session can never monopolize the whole cache and starve a new active session.
+    - Cold misses enter ``probation``; evicted probation keys are remembered in a bounded
+      ``ghost`` set. A second visit to a ghost key promotes straight into ``protected`` (aging
+      out ``protected``'s LRU), while a one-pass scan slightly above capacity evicts probation
+      MRU so earlier rows stay warm. Oversized entries bypass caching entirely.
     """
 
     def __init__(
@@ -754,17 +773,48 @@ class _ScanResistantProjectionCache:
     ) -> None:
         self._lock = threading.Lock()
         self._max_entries = max_entries
+        self._max_protected = (
+            max(1, min(max_entries - 1, int(max_entries * 0.8))) if max_entries >= 2 else max_entries
+        )
         self._max_bytes = max_bytes
+        self._max_protected_bytes = int(max_bytes * 0.8) if max_entries >= 2 else max_bytes
         self._max_entry_bytes = max_entry_bytes
+        self._max_ghost = max(16, max_entries * 2)
         self._protected: "OrderedDict[tuple[Any, ...], tuple[tuple[str, ...], int]]" = OrderedDict()
         self._probation: "OrderedDict[tuple[Any, ...], tuple[tuple[str, ...], int]]" = OrderedDict()
-        self._total_bytes = 0
+        self._ghost: "OrderedDict[tuple[Any, ...], None]" = OrderedDict()
+        self._protected_bytes = 0
+        self._probation_bytes = 0
 
     def clear(self) -> None:
         with self._lock:
             self._protected.clear()
             self._probation.clear()
-            self._total_bytes = 0
+            self._ghost.clear()
+            self._protected_bytes = 0
+            self._probation_bytes = 0
+
+    def _record_ghost_locked(self, key: tuple[Any, ...]) -> None:
+        self._ghost[key] = None
+        self._ghost.move_to_end(key)
+        while len(self._ghost) > self._max_ghost:
+            self._ghost.popitem(last=False)
+
+    def _admit_protected_locked(self, key: tuple[Any, ...], blocks: tuple[str, ...], size: int) -> None:
+        self._protected[key] = (blocks, size)
+        self._protected.move_to_end(key)
+        self._protected_bytes += size
+        while (
+            len(self._protected) > self._max_protected
+            or self._protected_bytes > self._max_protected_bytes
+        ):
+            demoted_key, (demoted_blocks, demoted_size) = self._protected.popitem(last=False)
+            self._protected_bytes -= demoted_size
+            # Demote protected LRU into probation so a warmed working set fills all slots.
+            self._probation[demoted_key] = (demoted_blocks, demoted_size)
+            self._probation.move_to_end(demoted_key, last=False)
+            self._probation_bytes += demoted_size
+        self._evict_locked()
 
     def get(self, key: tuple[Any, ...]) -> tuple[str, ...] | None:
         with self._lock:
@@ -774,8 +824,10 @@ class _ScanResistantProjectionCache:
                 return hit[0]
             hit = self._probation.pop(key, None)
             if hit is not None:
-                self._protected[key] = hit
-                return hit[0]
+                blocks, size = hit
+                self._probation_bytes -= size
+                self._admit_protected_locked(key, blocks, size)
+                return blocks
             return None
 
     def put(self, key: tuple[Any, ...], blocks: tuple[str, ...]) -> None:
@@ -787,29 +839,46 @@ class _ScanResistantProjectionCache:
                 _, old_size = self._protected[key]
                 self._protected[key] = (blocks, size)
                 self._protected.move_to_end(key)
-                self._total_bytes += size - old_size
+                self._protected_bytes += size - old_size
                 self._evict_locked()
                 return
             if key in self._probation:
                 _, old_size = self._probation.pop(key)
-                self._total_bytes -= old_size
-            # Make room before inserting so the newly inserted item is not immediately evicted.
-            self._evict_locked(reserve_entries=1, reserve_bytes=size)
+                self._probation_bytes -= old_size
+            if key in self._ghost:
+                self._ghost.pop(key, None)
+                # Returning key was seen recently: promote into protected, aging out stale protected LRU.
+                self._evict_locked(reserve_entries=1, reserve_bytes=size, prefer_protected=True)
+                self._admit_protected_locked(key, blocks, size)
+                self._evict_locked()
+                return
+            self._evict_locked(reserve_entries=1, reserve_bytes=size, prefer_protected=False)
             self._probation[key] = (blocks, size)
-            self._total_bytes += size
+            self._probation_bytes += size
 
-    def _evict_locked(self, *, reserve_entries: int = 0, reserve_bytes: int = 0) -> None:
+    def _evict_locked(
+        self,
+        *,
+        reserve_entries: int = 0,
+        reserve_bytes: int = 0,
+        prefer_protected: bool = False,
+    ) -> None:
         while (
             len(self._protected) + len(self._probation) + reserve_entries > self._max_entries
-            or self._total_bytes + reserve_bytes > self._max_bytes
+            or self._protected_bytes + self._probation_bytes + reserve_bytes > self._max_bytes
         ):
-            if self._probation:
-                # MRU eviction from probation prevents sequential-scan thrash above capacity.
-                _, (_, evicted_size) = self._probation.popitem(last=True)
-                self._total_bytes -= evicted_size
+            if prefer_protected and self._protected:
+                evicted_key, (_, evicted_size) = self._protected.popitem(last=False)
+                self._protected_bytes -= evicted_size
+                self._record_ghost_locked(evicted_key)
+            elif self._probation:
+                evicted_key, (_, evicted_size) = self._probation.popitem(last=True)
+                self._probation_bytes -= evicted_size
+                self._record_ghost_locked(evicted_key)
             elif self._protected:
-                _, (_, evicted_size) = self._protected.popitem(last=False)
-                self._total_bytes -= evicted_size
+                evicted_key, (_, evicted_size) = self._protected.popitem(last=False)
+                self._protected_bytes -= evicted_size
+                self._record_ghost_locked(evicted_key)
             else:
                 break
 
@@ -927,7 +996,10 @@ def _bind_citations_for_find(
     if not usable:
         return None
 
-    provenance = [e for e in usable if e.get("spans") is not None or e.get("body_sha256") is not None]
+    # Mirror JS `row.spans !== undefined || row.body_sha256 !== undefined`: explicit
+    # `spans: null` or `body_sha256: null` claims provenance and must fail validation, not
+    # fall back to legacy pair matching.
+    provenance = [e for e in usable if "spans" in e or "body_sha256" in e]
     if not provenance:
         return [], {(str(e["url"]), str(e["label"])) for e in usable}
     if len(provenance) != len(usable):
@@ -1112,12 +1184,33 @@ def _rewrite_mentions_for_find(
             out.append(raw_line[last:])
             pos += len(raw_line)
 
+    def _escape_markers_outside_inline_code(label: str) -> str:
+        parts_lbl: list[str] = []
+        pos_lbl = 0
+        for cm in _INLINE_CODE_SPAN_RE.finditer(label):
+            parts_lbl.append(
+                _BRACKETED_MENTION_RE.sub(
+                    lambda m: f"{m.group('trigger')}\\<{m.group('inner')}>",
+                    label[pos_lbl : cm.start()],
+                )
+            )
+            parts_lbl.append(cm.group(0))
+            pos_lbl = cm.end()
+        parts_lbl.append(
+            _BRACKETED_MENTION_RE.sub(
+                lambda m: f"{m.group('trigger')}\\<{m.group('inner')}>",
+                label[pos_lbl:],
+            )
+        )
+        return "".join(parts_lbl)
+
     cursor = 0
     for match in _SKIP_SEGMENT_RE.finditer(text):
         _rewrite_prose(cursor, match.start())
         md_label = match.group("md_label")
         md_dest = match.group("md_dest")
-        if agent_mentions and md_dest:
+        is_image = match.start() > 0 and text[match.start() - 1] == "!"
+        if agent_mentions and md_dest and not is_image:
             marker_dest = _MARKER_LINK_DEST_RE.match(md_dest)
             if marker_dest:
                 trigger = marker_dest.group("trigger")
@@ -1128,13 +1221,10 @@ def _rewrite_mentions_for_find(
                     edits.append((u16_of[match.start()], u16_of[match.end()], _utf16_len(repl)))
                     cursor = match.end()
                     continue
-            # Ordinary Markdown link in an agent reply: escape `<...>` markers inside the label so
-            # CommonMark does not drop `<ses...>` as raw inline HTML (mirrors linkifyMentions).
+            # Ordinary Markdown link in an agent reply: escape `<...>` markers outside inline code
+            # in the label so CommonMark does not drop `<ses...>` as raw inline HTML.
             if md_label and ("@<" in md_label or "#<" in md_label):
-                escaped_label = _BRACKETED_MENTION_RE.sub(
-                    lambda m: f"{m.group('trigger')}\\<{m.group('inner')}>",
-                    md_label,
-                )
+                escaped_label = _escape_markers_outside_inline_code(md_label)
                 repl = escaped_label + md_dest
                 out.append(repl)
                 if repl != match.group(0):
@@ -1147,10 +1237,14 @@ def _rewrite_mentions_for_find(
     return "".join(out), edits
 
 
-def _mark_bound_citation_links(text: str, bound_spans: list[tuple[int, int]]) -> str:
-    """Replace each validated bound citation link's destination with ``avibe-citation:bound``
-    without deleting surrounding Markdown syntax (e.g. ``*[Source](url)*`` stays emphasized
-    with empty link content rather than leaving stray ``**``)."""
+def _mark_bound_citation_links(
+    text: str,
+    bound_spans: list[tuple[int, int]],
+    sentinel_url: str,
+) -> str:
+    """Replace each validated bound citation link's destination with an unforgeable per-call
+    sentinel URL without deleting surrounding Markdown syntax (e.g. ``*[Source](url)*`` stays
+    emphasized with empty link content rather than leaving stray ``**``)."""
     if not bound_spans:
         return text
     u16_map = _utf16_unit_to_py_index(text)
@@ -1164,19 +1258,19 @@ def _mark_bound_citation_links(text: str, bound_spans: list[tuple[int, int]]) ->
         if p_start < cursor or p_end <= p_start:
             continue
         span_text = text[p_start:p_end]
-        # Bound citations are written as ordinary `[label](url)` Markdown links.
         split_idx = span_text.rfind("](")
         if span_text.startswith("[") and span_text.endswith(")") and split_idx > 0:
             out.append(text[cursor:p_start])
-            out.append(f"{span_text[: split_idx + 1]}(avibe-citation:bound)")
+            out.append(f"{span_text[: split_idx + 1]}({sentinel_url})")
             cursor = p_end
     out.append(text[cursor:])
     return "".join(out)
 
 
 def _extract_gfm_footnotes(text: str) -> tuple[str, list[str]]:
-    """Extract GFM footnote definitions outside fenced code blocks using case-insensitive
-    first-definition-wins normalization and emit 1-based reference ordinals in prose."""
+    """Extract GFM footnote definitions (including blockquote-scoped definitions) outside fenced
+    code blocks using case-insensitive first-definition-wins normalization, resolving recursive
+    note-to-note references with cycle guards and emitting 1-based reference ordinals."""
     if "[^" not in text:
         return text, []
 
@@ -1187,6 +1281,7 @@ def _extract_gfm_footnotes(text: str) -> tuple[str, list[str]]:
     in_fence_char: str | None = None
     in_fence_len = 0
     active_fn: str | None = None
+    active_bq_prefix = ""
 
     for line in lines:
         stripped = line.lstrip(" ")
@@ -1214,8 +1309,9 @@ def _extract_gfm_footnotes(text: str) -> tuple[str, list[str]]:
         fn_match = _FOOTNOTE_DEF_RE.match(line)
         if fn_match:
             norm_id = fn_match.group(1).strip().lower()
+            prefix_end = line.find("[^")
+            active_bq_prefix = line[:prefix_end] if ">" in line[:prefix_end] else ""
             if norm_id in defs:
-                # First definition wins; subsequent duplicate definitions are ignored.
                 active_fn = None
                 ignored_duplicate_fn = True
             else:
@@ -1223,11 +1319,13 @@ def _extract_gfm_footnotes(text: str) -> tuple[str, list[str]]:
                 ignored_duplicate_fn = False
                 defs[norm_id] = [fn_match.group(2)]
             continue
-        if (active_fn is not None or ignored_duplicate_fn) and (line.startswith("    ") or line.startswith("\t")):
+        cont_line = line[len(active_bq_prefix) :] if active_bq_prefix and line.startswith(active_bq_prefix) else line
+        if (active_fn is not None or ignored_duplicate_fn) and (cont_line.startswith("    ") or cont_line.startswith("\t")):
             if active_fn is not None:
-                defs[active_fn].append(line[4:] if line.startswith("    ") else line[1:])
+                defs[active_fn].append(cont_line[4:] if cont_line.startswith("    ") else cont_line[1:])
             continue
         active_fn = None
+        active_bq_prefix = ""
         ignored_duplicate_fn = False
         body_lines.append(line)
 
@@ -1237,7 +1335,7 @@ def _extract_gfm_footnotes(text: str) -> tuple[str, list[str]]:
     referenced_order: list[str] = []
     ordinals: dict[str, int] = {}
 
-    def _replace_refs_in_prose(body_text: str) -> str:
+    def _replace_refs_in_prose(prose_text: str) -> str:
         from core.mention_resolution import _SKIP_SEGMENT_RE
 
         def _sub_segment(seg: str) -> str:
@@ -1257,16 +1355,24 @@ def _extract_gfm_footnotes(text: str) -> tuple[str, list[str]]:
 
         parts: list[str] = []
         cursor = 0
-        for m in _SKIP_SEGMENT_RE.finditer(body_text):
-            parts.append(_sub_segment(body_text[cursor : m.start()]))
+        for m in _SKIP_SEGMENT_RE.finditer(prose_text):
+            parts.append(_sub_segment(prose_text[cursor : m.start()]))
             parts.append(m.group(0))
             cursor = m.end()
-        parts.append(_sub_segment(body_text[cursor:]))
+        parts.append(_sub_segment(prose_text[cursor:]))
         return "".join(parts)
 
     cleaned_body = _replace_refs_in_prose("\n".join(body_lines))
-    footnote_bodies = ["\n".join(defs[fn_id]).strip() for fn_id in referenced_order]
-    return cleaned_body, [b for b in footnote_bodies if b]
+    # Worklist resolves note-to-note references against the same definition/ordinal map (cycle-safe).
+    footnote_bodies: list[str] = []
+    idx = 0
+    while idx < len(referenced_order):
+        fn_id = referenced_order[idx]
+        idx += 1
+        resolved_note = _replace_refs_in_prose("\n".join(defs[fn_id]).strip())
+        if resolved_note:
+            footnote_bodies.append(resolved_note)
+    return cleaned_body, footnote_bodies
 
 
 def _prepare_markdown_for_find(
@@ -1277,7 +1383,7 @@ def _prepare_markdown_for_find(
     is_agent_authored: bool,
     is_harness: bool,
     content: Mapping[str, Any],
-) -> tuple[str, set[tuple[str, str]]]:
+) -> tuple[str, set[tuple[str, str]], str | None]:
     """Mirror ``Markdown.tsx`` pre-parse rewrites (citations, secret cards, mention chips)."""
     bound_spans: list[tuple[int, int]] = []
     legacy_citation_pairs: set[tuple[str, str]] = set()
@@ -1301,16 +1407,19 @@ def _prepare_markdown_for_find(
         )
         bound_spans = _remap_citation_spans(bound_spans, mention_edits)
 
+    citation_sentinel: str | None = None
     if bound_spans:
-        text = _mark_bound_citation_links(text, bound_spans)
+        citation_sentinel = f"avibe-citation-internal:{secrets.token_hex(12)}"
+        text = _mark_bound_citation_links(text, bound_spans, citation_sentinel)
 
-    return text, legacy_citation_pairs
+    return text, legacy_citation_pairs, citation_sentinel
 
 
 def _render_inline_tokens(
     tokens: Optional[Iterable[Any]],
     *,
     citation_pairs: set[tuple[str, str]] | None = None,
+    citation_sentinel: str | None = None,
     strip_task_checkbox: bool = False,
 ) -> str:
     """Project an inline token stream into the exact visible text drawn by Markdown."""
@@ -1325,7 +1434,8 @@ def _render_inline_tokens(
         t = tok.type
         if t == "link_open":
             href = str(tok.attrGet("href") or "")
-            if skip_link_depth > 0 or href.startswith(("avibe-mention:", "avibe-secret:", "avibe-citation:")):
+            is_internal_citation = citation_sentinel is not None and href == citation_sentinel
+            if skip_link_depth > 0 or is_internal_citation or href.startswith(("avibe-mention:", "avibe-secret:")):
                 skip_link_depth += 1
                 idx += 1
                 continue
@@ -1379,36 +1489,48 @@ def _markdown_visible_blocks(
     text: str,
     *,
     citation_pairs: set[tuple[str, str]] | None = None,
+    citation_sentinel: str | None = None,
+    _extract_footnotes: bool = True,
 ) -> list[str]:
     """Project Markdown source into rendered leaf text blocks matching ``rehypeFindHighlights``."""
-    main_body, footnote_bodies = _extract_gfm_footnotes(text)
+    main_body, footnote_bodies = _extract_gfm_footnotes(text) if _extract_footnotes else (text, [])
     blocks: list[str] = []
-    expect_task_checkbox = False
+    # Track whether the very first direct child block of a `list_item_open` is a `paragraph_open`
+    # so `- # [x] Heading` keeps `[x] Heading` while `- [x] Task` strips the checkbox marker.
+    expect_task_para = False
+    in_task_para = False
 
     for tok in _FIND_MARKDOWN.parse(main_body):
         if tok.type == "list_item_open":
-            expect_task_checkbox = True
-        elif tok.type == "list_item_close":
-            expect_task_checkbox = False
+            expect_task_para = True
+            in_task_para = False
+        elif tok.type == "paragraph_open" and expect_task_para:
+            expect_task_para = False
+            in_task_para = True
         elif tok.type == "inline":
-            # Only strip a task checkbox when the raw Markdown syntax itself starts with `[x] `
-            # (never when the item starts with inline code `` `[x]` `` or escaped `\[x]`).
-            strip_checkbox = bool(expect_task_checkbox and _TASK_LIST_PREFIX_RE.match(tok.content or ""))
-            expect_task_checkbox = False
+            strip_checkbox = bool(in_task_para and _TASK_LIST_PREFIX_RE.match(tok.content or ""))
+            in_task_para = False
+            expect_task_para = False
             rendered = _render_inline_tokens(
                 tok.children,
                 citation_pairs=citation_pairs,
+                citation_sentinel=citation_sentinel,
                 strip_task_checkbox=strip_checkbox,
             )
             if rendered:
                 blocks.append(rendered)
         elif tok.type in ("fence", "code_block"):
-            expect_task_checkbox = False
+            expect_task_para = False
+            in_task_para = False
             if tok.content:
                 blocks.append(tok.content)
+        else:
+            expect_task_para = False
+            if tok.type in ("paragraph_close", "list_item_close"):
+                in_task_para = False
 
     for fn_body in footnote_bodies:
-        blocks.extend(_markdown_visible_blocks(fn_body))
+        blocks.extend(_markdown_visible_blocks(fn_body, _extract_footnotes=False))
     return blocks
 
 
@@ -1522,7 +1644,7 @@ def _compute_visible_transcript_blocks(
         spec_for(str(row.get("type") or ""))["render"] != "status"
         and row.get("author") == "agent"
     )
-    prepared, legacy_citation_pairs = _prepare_markdown_for_find(
+    prepared, legacy_citation_pairs, citation_sentinel = _prepare_markdown_for_find(
         raw_text,
         body,
         footer_edits,
@@ -1530,7 +1652,13 @@ def _compute_visible_transcript_blocks(
         is_harness=row_kind == "harness",
         content=content,
     )
-    return tuple(_markdown_visible_blocks(prepared, citation_pairs=legacy_citation_pairs))
+    return tuple(
+        _markdown_visible_blocks(
+            prepared,
+            citation_pairs=legacy_citation_pairs,
+            citation_sentinel=citation_sentinel,
+        )
+    )
 
 
 def _visible_transcript_blocks(

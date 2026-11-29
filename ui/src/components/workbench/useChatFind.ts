@@ -173,6 +173,9 @@ export function useChatFind({
   const previousFocusRef = useRef<HTMLElement | null>(null);
   const jumpedWindowRef = useRef(false);
   const aroundSeqRef = useRef(0);
+  // Separate generation counter for close-time restores so the around_id effect's cleanup
+  // (when closing Find clears aroundKey) cannot cancel the restore's scroll/focus callbacks.
+  const restoreSeqRef = useRef(0);
   const messagesRef = useRef(messages);
   const storedMessagesRef = useRef(storedMessages ?? messages);
   const olderCursorRef = useRef(olderCursor);
@@ -191,6 +194,7 @@ export function useChatFind({
 
   useEffect(() => {
     aroundSeqRef.current += 1;
+    restoreSeqRef.current += 1;
     preFindPositionRef.current = null;
     previousFocusRef.current = null;
     jumpedWindowRef.current = false;
@@ -198,18 +202,22 @@ export function useChatFind({
 
   const restoreSavedPosition = useCallback(
     (saved: PreFindReadingPosition, jumped: boolean, afterRestore?: () => void) => {
-      const restoreSeq = ++aroundSeqRef.current;
+      const restoreSeq = ++restoreSeqRef.current;
       if (jumped) {
         if (!saved.historicalWindow) {
           // Latest window (whether pinned to tail or scrolled up): always reload the live tail
           // so replies delivered while in a historical Find window are never lost, then scroll
           // back to the saved reading anchor (or bottom if the anchor moved out of the window).
           void onReloadLatest().then((applied) => {
-            if (!applied || aroundSeqRef.current !== restoreSeq) return;
+            if (restoreSeqRef.current !== restoreSeq) return;
             requestAnimationFrame(() => {
-              if (aroundSeqRef.current !== restoreSeq) return;
+              if (restoreSeqRef.current !== restoreSeq) return;
+              if (!applied) {
+                afterRestore?.();
+                return;
+              }
               requestAnimationFrame(() => {
-                if (aroundSeqRef.current !== restoreSeq) return;
+                if (restoreSeqRef.current !== restoreSeq) return;
                 restoreReadingScroll(transcriptScrollRef.current, saved, followingTailRef, false, true);
                 afterRestore?.();
               });
@@ -220,9 +228,9 @@ export function useChatFind({
         if (saved.historicalSnapshot && saved.historicalSnapshot.messages.length > 0) {
           onLoadAroundWindow(saved.historicalSnapshot);
           requestAnimationFrame(() => {
-            if (aroundSeqRef.current !== restoreSeq) return;
+            if (restoreSeqRef.current !== restoreSeq) return;
             requestAnimationFrame(() => {
-              if (aroundSeqRef.current !== restoreSeq) return;
+              if (restoreSeqRef.current !== restoreSeq) return;
               restoreReadingScroll(transcriptScrollRef.current, saved, followingTailRef, true);
               afterRestore?.();
             });
@@ -232,7 +240,7 @@ export function useChatFind({
       }
 
       requestAnimationFrame(() => {
-        if (aroundSeqRef.current !== restoreSeq) return;
+        if (restoreSeqRef.current !== restoreSeq) return;
         restoreReadingScroll(transcriptScrollRef.current, saved, followingTailRef, historicalWindow);
         afterRestore?.();
       });
@@ -302,8 +310,16 @@ export function useChatFind({
   const loadingOlder = Boolean(aroundKey && settledAroundKey !== aroundKey);
 
   const clearSavedReadingPosition = useCallback(() => {
+    // Composer submission takes ownership of the live tail: retire any in-flight Find
+    // navigation or close-time restore so an older around_id load cannot overwrite it.
+    aroundSeqRef.current += 1;
+    restoreSeqRef.current += 1;
     preFindPositionRef.current = null;
+    previousFocusRef.current = null;
     jumpedWindowRef.current = false;
+    setFindSession(null);
+    setServerState(null);
+    setSettledAroundKey(null);
   }, []);
 
   const closeFind = useCallback(() => {
@@ -341,6 +357,7 @@ export function useChatFind({
     if (!open) {
       // Invalidate any in-flight close-time restore before opening a new Find cycle.
       aroundSeqRef.current += 1;
+      restoreSeqRef.current += 1;
       const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
       previousFocusRef.current =
         activeEl instanceof HTMLElement && activeEl !== document.body ? activeEl : null;

@@ -652,18 +652,38 @@ def test_find_handles_unhashable_health_card_gfm_cjk_citations_and_warm_cache(is
             conn, scope_id, "ses_gfm", "agent",
             (
                 "## Results for user@example.com\n\n"
-                "中文**「強調」**结束 and invalid ** 「空格」 ** end\n\n"
+                "中文**「強調」**结束 and 中文**「重要」**B and invalid ** 「空格」 ** end\n\n"
+                "<div>html_block_needle</div>\n\n"
+                "- # [x] Heading task\n"
                 "- [x] Ready task\n"
                 "- `[x]` code task\n"
                 "- \\[x] escaped task\n"
                 "- [ ] Open task\n\n"
                 "Drop ~single_strike~ and keep \\~esc_tilde\\~, open [OpenReport](file:///tmp/hidden_path.md), "
-                "and verify Claim[^FN1].\n\n"
-                "[^fn1]: visible footnote body\n"
+                "keep [spoofed_cite](avibe-citation:example), and verify Claim[^FN1].\n\n"
+                "> [^fn1]: visible footnote body [^fn2]\n"
+                "[^fn2]: chained second footnote\n"
                 "[^FN1]: ignored duplicate body"
             ),
             "2026-11-29T10:01:00Z",
             msg_id="m_dialect",
+        )
+        # Explicit spans: null claims invalid provenance -> rejected as a unit (not legacy fallback!)
+        _insert_msg(
+            conn, scope_id, "ses_gfm", "agent",
+            "NullSpans [nullspans.example](https://nullspans.example/1)",
+            "2026-11-29T10:03:45Z",
+            content={
+                "citations": [
+                    {
+                        "index": 1,
+                        "url": "https://nullspans.example/1",
+                        "label": "nullspans.example",
+                        "spans": None,
+                    }
+                ]
+            },
+            msg_id="m_null_spans_cite",
         )
         # Unclosed fenced code block must NOT have `~hello~` rewritten to `~~hello~~`
         _insert_msg(
@@ -781,15 +801,25 @@ def test_find_handles_unhashable_health_card_gfm_cjk_citations_and_warm_cache(is
             "matches": [{"message_id": "m_dialect", "count": 1}],
             "total": 1,
         }
+        # Mixed CJK/Latin flanking `中文**「重要」**B` projects without stars
+        assert messages_service.find_in_session(conn, session_id="ses_gfm", query="中文「重要」B") == {
+            "matches": [{"message_id": "m_dialect", "count": 1}],
+            "total": 1,
+        }
+        # Raw HTML block renders as literal escaped text in ReactMarkdown (no skipHtml)
+        assert messages_service.find_in_session(conn, session_id="ses_gfm", query="html_block_needle") == {
+            "matches": [{"message_id": "m_dialect", "count": 1}],
+            "total": 1,
+        }
         # Invalid whitespace-padded `** 「空格」 **` keeps literal `**`; `*[EmphSource](url)*` has NO `**`
         assert messages_service.find_in_session(conn, session_id="ses_gfm", query="**") == {
             "matches": [{"message_id": "m_dialect", "count": 2}],
             "total": 2,
         }
-        # Real `- [x] Ready task` strips `[x]`, while `` `[x]` `` and `\[x]` stay searchable (2 hits)
+        # Real `- [x] Ready task` strips `[x]`, while `- # [x] Heading`, `` `[x]` ``, and `\[x]` stay searchable (3 hits)
         assert messages_service.find_in_session(conn, session_id="ses_gfm", query="[x]") == {
-            "matches": [{"message_id": "m_dialect", "count": 2}],
-            "total": 2,
+            "matches": [{"message_id": "m_dialect", "count": 3}],
+            "total": 3,
         }
         assert messages_service.find_in_session(conn, session_id="ses_gfm", query="Ready task") == {
             "matches": [{"message_id": "m_dialect", "count": 1}],
@@ -807,11 +837,15 @@ def test_find_handles_unhashable_health_card_gfm_cjk_citations_and_warm_cache(is
             "matches": [{"message_id": "m_dialect", "count": 1}],
             "total": 1,
         }
+        assert messages_service.find_in_session(conn, session_id="ses_gfm", query="spoofed_cite") == {
+            "matches": [{"message_id": "m_dialect", "count": 1}],
+            "total": 1,
+        }
         assert messages_service.find_in_session(conn, session_id="ses_gfm", query="hidden_path.md") == {
             "matches": [],
             "total": 0,
         }
-        # Case-insensitive first-definition-wins footnote with rendered ordinal `Claim1.`
+        # Case-insensitive first-def-wins blockquote footnote + recursive note-to-note reference (`2`)
         assert messages_service.find_in_session(conn, session_id="ses_gfm", query="Claim1.") == {
             "matches": [{"message_id": "m_dialect", "count": 1}],
             "total": 1,
@@ -820,7 +854,11 @@ def test_find_handles_unhashable_health_card_gfm_cjk_citations_and_warm_cache(is
             "matches": [],
             "total": 0,
         }
-        assert messages_service.find_in_session(conn, session_id="ses_gfm", query="visible footnote body") == {
+        assert messages_service.find_in_session(conn, session_id="ses_gfm", query="visible footnote body 2") == {
+            "matches": [{"message_id": "m_dialect", "count": 1}],
+            "total": 1,
+        }
+        assert messages_service.find_in_session(conn, session_id="ses_gfm", query="chained second footnote") == {
             "matches": [{"message_id": "m_dialect", "count": 1}],
             "total": 1,
         }
@@ -828,7 +866,7 @@ def test_find_handles_unhashable_health_card_gfm_cjk_citations_and_warm_cache(is
             "matches": [],
             "total": 0,
         }
-        # Citations: bound single-link, emphasized cited link, stale digest, and mixed sidecar
+        # Citations: bound single-link, emphasized cited link, stale digest, mixed sidecar, and spans: null
         assert messages_service.find_in_session(conn, session_id="ses_gfm", query="cited.example") == {
             "matches": [{"message_id": "m_bound_cite", "count": 1}],
             "total": 1,
@@ -845,31 +883,49 @@ def test_find_handles_unhashable_health_card_gfm_cjk_citations_and_warm_cache(is
             "matches": [{"message_id": "m_mixed_cite", "count": 1}],
             "total": 1,
         }
+        assert messages_service.find_in_session(conn, session_id="ses_gfm", query="nullspans.example") == {
+            "matches": [{"message_id": "m_null_spans_cite", "count": 1}],
+            "total": 1,
+        }
         assert messages_service.find_in_session(conn, session_id="ses_gfm", query="ος") == {
             "matches": [{"message_id": "m_sigma", "count": 1}],
             "total": 1,
         }
         assert parse_calls == warm_before
 
-    # Scan-resistant cache check just above capacity: 3 static rows through a 2-slot cache
-    # must retain cached rows instead of thrashing to 0 hits on the second pass.
+    # Scan-resistant cache check: (a) 3 static rows through a 2-slot cache retain hits, and
+    # (b) warming session B (d,e,f) after warming session A (a,b,c) in a 3-slot cache ages out A!
     tiny_cache = messages_service._ScanResistantProjectionCache(max_entries=2, max_bytes=1024 * 1024)
     monkeypatch.setattr(messages_service, "_FIND_PROJECTION_CACHE", tiny_cache)
     with engine.begin() as conn:
         scope_id = _seed_scope(conn, native_id="proj_scan")
-        _seed_session(conn, scope_id, "ses_scan")
+        _seed_session(conn, scope_id, "ses_scan_a")
+        _seed_session(conn, scope_id, "ses_scan_b")
         for idx in range(3):
-            _insert_msg(conn, scope_id, "ses_scan", "agent", f"## Row {idx} scan_hit", f"2026-11-29T11:00:0{idx}Z", msg_id=f"ms_{idx}")
+            _insert_msg(conn, scope_id, "ses_scan_a", "agent", f"## Row A{idx} scan_hit", f"2026-11-29T11:00:0{idx}Z", msg_id=f"msa_{idx}")
+            _insert_msg(conn, scope_id, "ses_scan_b", "agent", f"## Row B{idx} scan_hit", f"2026-11-29T11:01:0{idx}Z", msg_id=f"msb_{idx}")
 
     parse_calls = 0
     with engine.connect() as conn:
-        assert messages_service.find_in_session(conn, session_id="ses_scan", query="scan_hit")["total"] == 3
+        assert messages_service.find_in_session(conn, session_id="ses_scan_a", query="scan_hit")["total"] == 3
         first_pass = parse_calls
         assert first_pass == 3
-        assert messages_service.find_in_session(conn, session_id="ses_scan", query="scan_hit")["total"] == 3
-        second_pass = parse_calls - first_pass
-        # At least 1 row stayed cached across the 3-row scan of a 2-slot cache (pure LRU would be 3).
-        assert second_pass < 3
+        assert messages_service.find_in_session(conn, session_id="ses_scan_a", query="scan_hit")["total"] == 3
+        assert parse_calls - first_pass < 3
+
+    three_slot = messages_service._ScanResistantProjectionCache(max_entries=3, max_bytes=1024 * 1024)
+    monkeypatch.setattr(messages_service, "_FIND_PROJECTION_CACHE", three_slot)
+    parse_calls = 0
+    with engine.connect() as conn:
+        # Warm session A twice
+        messages_service.find_in_session(conn, session_id="ses_scan_a", query="scan_hit")
+        messages_service.find_in_session(conn, session_id="ses_scan_a", query="scan_hit")
+        # Scan session B three times: pass 3 MUST hit all 3 rows of B (0 parses!)
+        messages_service.find_in_session(conn, session_id="ses_scan_b", query="scan_hit")
+        messages_service.find_in_session(conn, session_id="ses_scan_b", query="scan_hit")
+        before_third_b = parse_calls
+        assert messages_service.find_in_session(conn, session_id="ses_scan_b", query="scan_hit")["total"] == 3
+        assert parse_calls == before_third_b
 
 
 def test_find_live_mention_enrichment_is_caller_scoped_and_bot_is_denied_over_http(isolated_state, monkeypatch):
@@ -951,10 +1007,15 @@ def test_find_live_mention_enrichment_is_caller_scoped_and_bot_is_denied_over_ht
             },
         )
         # Agent reply: bare #sessecret001, mixed-case @<agent:Vibey>, marker-dest link,
-        # AND an ordinary link whose label contains `#<sesabc>` (must stay `see #<sesabc>`!).
+        # image with marker destination (must keep alt `diagram_alt`), ordinary link with
+        # `#<sesabc>`, and inline code `#<sescode>` inside link label (no backslash added!).
         _insert_msg(
             conn, scope_open, "sesopen00001", "agent",
-            "See #sessecret001, @<agent:Vibey>, [jump](#<sessecret001>), and [see #<sesabc>](https://example.com)",
+            (
+                "See #sessecret001, @<agent:Vibey>, [jump](#<sessecret001>), "
+                "![diagram_alt](#<sessecret001>), "
+                "[see #<sesabc>](https://example.com), and [code `#<sescode>`](https://example.com)"
+            ),
             "2026-11-29T10:00:00Z",
             msg_id="m_live_mention",
         )
@@ -993,6 +1054,15 @@ def test_find_live_mention_enrichment_is_caller_scoped_and_bot_is_denied_over_ht
         assert messages_service.find_in_session(
             conn, session_id="sesopen00001", query="see #<sesabc>", authorization_context=None
         ) == {"matches": [{"message_id": "m_live_mention", "count": 1}], "total": 1}
+        assert messages_service.find_in_session(
+            conn, session_id="sesopen00001", query="code #<sescode>", authorization_context=None
+        ) == {"matches": [{"message_id": "m_live_mention", "count": 1}], "total": 1}
+        assert messages_service.find_in_session(
+            conn, session_id="sesopen00001", query="diagram_alt", authorization_context=None
+        ) == {"matches": [{"message_id": "m_live_mention", "count": 1}], "total": 1}
+        assert messages_service.find_in_session(
+            conn, session_id="sesopen00001", query="avibe-mention", authorization_context=None
+        ) == {"matches": [], "total": 0}
         assert messages_service.find_in_session(
             conn, session_id="sesopen00001", query="KeepLabel", authorization_context=None
         ) == {"matches": [{"message_id": "m_user_marker_link", "count": 1}], "total": 1}
