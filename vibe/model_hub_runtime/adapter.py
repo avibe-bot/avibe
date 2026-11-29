@@ -3816,6 +3816,14 @@ class CLIProxyEngineAdapter:
             credential_ref, source_id=source_id, vendor=vendor, auth_provider=endpoint[2],
         )
 
+    async def subscription_renewal_mark(
+        self, source_id: str, vendor: str, credential_ref: str, identity: str, *, confirm: bool = False,
+    ) -> bool:
+        return await run_owned_in_thread(
+            self.state_store.subscription_renewal_mark, credential_ref, source_id=source_id, vendor=vendor,
+            grant_identity=identity, confirm=confirm,
+        )
+
     async def subscription_sign_in_required(
         self, bindings: Mapping[str, tuple[str, str]],
     ) -> dict[str, SignInRequired]:

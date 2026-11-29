@@ -1140,6 +1140,27 @@ class EngineStateStore:
         )
         return _oauth_account_label(bound[1]) if bound else None
 
+    def subscription_renewal_mark(
+        self, credential_ref: str, *, source_id: str, vendor: str, grant_identity: str, confirm: bool,
+    ) -> bool:
+        """Read or confirm terminal renewal on Avibe's private grant record, never CPA's watched file.
+
+        Older versions ignore the optional key. A same-ref reauthorization changes the
+        Source identity, so an old confirmation is inert even before any new engine read.
+        """
+        with self._lock:
+            record = self._read_replacement_credential_document(credential_ref)
+            if not record or (record.get("kind"), record.get("source_id"), record.get("vendor")) != (
+                "oauth", source_id, vendor,
+            ):
+                return False
+            if record.get("renewal_failed_identity") == grant_identity:
+                return True
+            if not confirm:
+                return False
+            self._secure_write_json(self._credential_path(credential_ref), {**record, "renewal_failed_identity": grant_identity})
+            return True
+
     def bound_oauth_filename(
         self, credential_ref: str, *, source_id: str, vendor: str, auth_provider: str,
     ) -> str | None:

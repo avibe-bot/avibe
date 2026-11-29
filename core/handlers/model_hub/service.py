@@ -812,6 +812,11 @@ class UnavailableEngineAdapter:
     ) -> dict[str, Any]:
         return {"statement": "no_card"}
 
+    async def subscription_renewal_mark(
+        self, source_id: str, vendor: str, credential_ref: str, identity: str, *, confirm: bool = False,
+    ) -> bool:
+        return False
+
     async def subscription_sign_in_required(self, bindings: Mapping[str, tuple[str, str]]) -> dict[str, SignInRequired]:
         return {}
 
@@ -3361,7 +3366,7 @@ class ModelHubService:
         listed = next((item for item in previous.sources if item.id == source.id), None)
         if not (
             listed is not None
-            and (listed.state.status == "cooldown" or self._subscription_requires_sign_in(listed))
+            and (listed.state.status == "cooldown" or await self._confirmed_subscription_expiry(listed))
             and source_identity(listed) == source_identity(source)
         ):
             # A listing cannot retire a cooldown or prove that an expired subscription
@@ -4356,11 +4361,18 @@ class ModelHubService:
             raise ModelHubError("flow_not_found", status=404)
         return completed, None
 
-    @staticmethod
-    def _subscription_requires_sign_in(source: ModelHubSourceConfig) -> bool:
-        return (
-            source.kind == "subscription" and source.supply_channel == "hub"
-            and source.state.status == "needs_action" and source.state.detail_key == "models.source.needs_action.oauth_expired"
+    async def _confirmed_subscription_expiry(self, source: ModelHubSourceConfig, *, confirm: bool = False) -> bool:
+        if source.kind != "subscription" or source.supply_channel != "hub" or not source.credential_ref:
+            return False
+        if not confirm and (
+            source.state.status != "needs_action" or source.state.detail_key != "models.source.needs_action.oauth_expired"
+        ):
+            return False
+        # The same UI detail was shipped for inference rejections. Only a v8
+        # confirmation for this identity changes its existing recovery rules.
+        mark = getattr(self.adapter, "subscription_renewal_mark", None)
+        return callable(mark) and await mark(
+            source.id, source.vendor, source.credential_ref, identity_digest(source), confirm=confirm,
         )
 
     async def read_sources(self) -> list[dict]:
@@ -4389,7 +4401,11 @@ class ModelHubService:
             for source_id, report in reports.items():
                 config = self.store.load()
                 current = next((s for s in config.sources if s.id == source_id), None)
-                if current is not None and identities.get(source_id) == source_identity(current):
+                if (
+                    current is not None and identities.get(source_id) == source_identity(current)
+                    and await self._confirmed_subscription_expiry(current, confirm=True)
+                ):
+                    self._latest_source_attempt_generation[source_id] = self._mint_settlement_generation()
                     await self._write_source_blocker_locked(
                         config, current, backend="system", model_id=None, reason="credential_expired",
                         detail_key="models.source.needs_action.oauth_expired", renewal=report,
@@ -5790,7 +5806,7 @@ class ModelHubService:
                     confirmed_interruptions=confirmed_interruptions,
                 )
             except ModelHubError as exc:
-                if exc.code != "discovery_failed" or self._subscription_requires_sign_in(source):
+                if exc.code != "discovery_failed" or await self._confirmed_subscription_expiry(source):
                     raise
                 source.state = ModelHubSourceStateConfig(
                     status="error",
@@ -11020,7 +11036,7 @@ class ModelHubService:
                 return event_reason, False
             if not self._settlement_current(current, generation):
                 return event_reason, False
-            if not source_settlement_allowed(current.state.status, event_reason):
+            if not source_settlement_allowed(current.state.status, event_reason) or await self._confirmed_subscription_expiry(current):
                 return event_reason, False
             if settlement_rule.status == "cooldown":
                 retry_at = None

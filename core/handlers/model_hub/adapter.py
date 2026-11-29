@@ -881,6 +881,12 @@ class EngineAdapter(Protocol):
         """
         ...
 
+    async def subscription_renewal_mark(
+        self, source_id: str, vendor: str, credential_ref: str, identity: str, *, confirm: bool = False,
+    ) -> bool:
+        """Check, or persist, v8 provenance on this grant's Avibe-owned metadata."""
+        ...
+
     async def subscription_sign_in_required(
         self, bindings: Mapping[str, tuple[str, str]],
     ) -> dict[str, SignInRequired]:
