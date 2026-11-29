@@ -1221,6 +1221,9 @@ final class HealthSyncCoordinator: ObservableObject {
                (data["failures"] as? [[String: Any]])?.isEmpty == true { markManifestDue() }
             finishWaiters(id, result: .success(()))
         } catch {
+            // The refused entry's own stamp, read now: a grant change before the
+            // continuation runs may already have dropped its file.
+            let stamp = entryGrant(directory.appendingPathComponent(id + ".json"))
             // Only the locally gated continuation may act on device errors.
             // Inaccessible storage retains its outbox and cannot prove ACK.
             Task { @MainActor [weak self] in
@@ -1229,7 +1232,6 @@ final class HealthSyncCoordinator: ObservableObject {
                 // A 426 suspends sync until the App is updated; the entry stays queued.
                 let terminal = (Self.isTerminal(error) && Self.httpStatus(error) != 426)
                     || (error as? HealthSyncError)?.code == "stale_seq"
-                let stamp = self.store.flatMap { self.entryGrant($0.file(id)) }
                 if terminal, let store = self.store, store.state.uploads.first == id {
                     try? store.removeUpload(id) {
                         for key in $0.completed.keys where $0.completed[key]?.uploadID == id {
@@ -1725,6 +1727,7 @@ final class HealthSyncCoordinator: ObservableObject {
             if self.store == nil { self.store = store }
             if epoch == token { requestConvergence() }
         } catch {
+            let stamp = entryGrant(store.file(id))
             Task { @MainActor [weak self] in
                 guard let self, self.epoch == token, (try? self.requireAccount()) != nil else { return }
                 self.uploadingIDs.remove(id)
@@ -1733,7 +1736,6 @@ final class HealthSyncCoordinator: ObservableObject {
                     await self.handle(error, expectedEpoch: token)
                     return
                 }
-                let stamp = self.store.flatMap { self.entryGrant($0.file(id)) }
                 if Self.isTerminal(error) || code == "invalid_ack" {
                     // A conflict, a stale sequence or a changed scope: resume
                     // from the instance's progress, never a guessed window.
