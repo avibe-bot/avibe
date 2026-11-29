@@ -195,6 +195,22 @@
         }
       }
     },
+    "health.data_amount_hint" : {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Next, iOS asks how much to share. Choose All Recorded Data to include your history."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ZH_PENDING_APPLE_OPTION_NAME"
+          }
+        }
+      }
+    },
     "health.explanation" : {
       "localizations": {
         "en": {

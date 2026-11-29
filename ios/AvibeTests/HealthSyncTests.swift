@@ -991,6 +991,23 @@ final class HealthSyncTests: XCTestCase {
 
     private func isRecent(_ body: [String: Any]) -> Bool { body["stream"] as? String == "recent" }
 
+    // Observable contract (Product, 11-29): with history, iOS 27+ shows the
+    // line about the system sheet's "how much data" choice and the released
+    // first sentence; older iOS keeps the "earlier records" clause and no
+    // line; with the release switch off, neither changes.
+    @MainActor
+    func testHistoryConsentWordingFollowsTheSystemSheet() {
+        let released = String(localized: "health.explanation")
+        XCTAssertEqual(HealthConsentView.explanation(history: true, asksHowMuchData: true), released)
+        XCTAssertEqual(HealthConsentView.explanation(history: true, asksHowMuchData: false),
+                       String(localized: "health.explanation.history"))
+        XCTAssertEqual(HealthConsentView.explanation(history: false, asksHowMuchData: false), released)
+        XCTAssertEqual(HealthConsentView.dataAmountHint(history: true, asksHowMuchData: true),
+                       String(localized: "health.data_amount_hint"))
+        XCTAssertNil(HealthConsentView.dataAmountHint(history: true, asksHowMuchData: false))
+        XCTAssertNil(HealthConsentView.dataAmountHint(history: false, asksHowMuchData: true))
+    }
+
     // Observable contract: until #4510 ships whole (the channel's release
     // switch), an instance that offers history gets exactly the released
     // behaviour: the 30-day first read on the background session, no
