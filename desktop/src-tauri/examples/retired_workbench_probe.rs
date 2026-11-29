@@ -29,10 +29,17 @@
 //! about:blank, so a Runtime document has no URL from its creation until its
 //! first navigation starts, and the shell reads view URLs from worker threads
 //! at any time. wry 0.57.0 unwrapped the nil `WKWebView.URL` and ended the app
-//! on its main thread; with the fix the workspace pins (`desktop/Cargo.toml`,
-//! `[patch.crates-io]`) it is an error, which is what the shell is written
-//! for. A probe that gets past item 1 has shown both: the URL was nil, and
-//! asking for it did not end the process.
+//! on its main thread; from wry 0.57.2 it is an error, which is what the shell
+//! is written for. A probe that gets past item 1 has shown both: the URL was
+//! nil, and asking for it did not end the process.
+//!
+//! After the retirements, item 3 asks who holds the keyboard in a window that
+//! was built without focus and brought forward later, as the shell builds its
+//! app windows (hidden, then shown) and the Mini window (shown, then summoned
+//! by a shortcut). Up to wry 0.57.0 every new web view was made its window's
+//! first responder, whatever it was built with; from 0.57.1 one built without
+//! focus is not. Keys go to the first responder, so the web view must be it
+//! once the window is in front, or typing does nothing until a click.
 //!
 //! WebKit throttles timers in a hidden page, nearly to nothing within seconds,
 //! so silence alone proves nothing; the weak reference and the stream decide.
@@ -47,6 +54,8 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tauri::{webview::WebviewBuilder, AppHandle, LogicalPosition, Manager, Webview, WebviewUrl};
+#[cfg(target_os = "macos")]
+use tauri::{WebviewWindow, WebviewWindowBuilder};
 
 /// No sign of a retired page later than this after `retire` returned.
 const BOUND: f64 = 5000.0;
@@ -219,6 +228,63 @@ fn assert_no_url_before_navigation(view: &Webview) {
     );
 }
 
+/// A window with its own web view, built without focus as the shell builds
+/// its app windows (`visible` false) and the Mini window (`visible` true).
+#[cfg(target_os = "macos")]
+fn unfocused_window(app: &AppHandle, label: &str, visible: bool) -> WebviewWindow {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let handle = app.clone();
+    let label = label.to_owned();
+    app.run_on_main_thread(move || {
+        let window = WebviewWindowBuilder::new(&handle, &label, WebviewUrl::External("about:blank".parse().unwrap()))
+            .inner_size(400., 300.)
+            .visible(visible)
+            .focused(false)
+            .build()
+            .unwrap();
+        sender.send(window).unwrap();
+    })
+    .unwrap();
+    receiver.recv_timeout(Duration::from_secs(10)).unwrap()
+}
+
+/// Brings the window forward the way the shell does, then reads who holds
+/// the keyboard in it. The window is in front once it is on screen; what it
+/// did on the way is done a moment later.
+#[cfg(target_os = "macos")]
+fn assert_keyboard_in_page(window: &WebviewWindow, what: &str) {
+    window.unminimize().unwrap();
+    window.show().unwrap();
+    window.set_focus().unwrap();
+    wait_for("the window to be on screen", Duration::from_secs(10), || {
+        native::keyboard(window).on_screen
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    let keyboard = native::keyboard(window);
+    println!(
+        "{what}: brought forward, key window {}, first responder {}",
+        keyboard.key_window, keyboard.holder
+    );
+    if !keyboard.in_page {
+        // For the record, before failing: whether asking the web view itself
+        // to take the keyboard, as `Webview::set_focus` does, gives it to it.
+        let page: &Webview = window.as_ref();
+        page.set_focus().unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        let asked = native::keyboard(window);
+        println!(
+            "{what}: after Webview::set_focus, first responder {} (the web view: {})",
+            asked.holder, asked.in_page
+        );
+    }
+    assert!(
+        keyboard.in_page,
+        "{what}: the web view does not hold the keyboard after the window was brought forward; \
+         its first responder is {}",
+        keyboard.holder
+    );
+}
+
 fn start(view: &Webview, address: SocketAddr, seen: &Shared) {
     let name = view.label().to_owned();
     let started = now();
@@ -310,8 +376,8 @@ mod native {
     use std::{cell::RefCell, collections::HashMap};
 
     use objc2::rc::{Retained, Weak};
-    use objc2_app_kit::NSView;
-    use tauri::{AppHandle, Webview};
+    use objc2_app_kit::{NSView, NSWindow};
+    use tauri::{AppHandle, Webview, WebviewWindow};
 
     thread_local! {
         /// Main-thread only: weak references to each tracked WKWebView.
@@ -331,6 +397,45 @@ mod native {
         })
         .unwrap();
         receiver.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+    }
+
+    /// Who holds the keyboard in a window, read on the main thread.
+    pub struct Keyboard {
+        pub on_screen: bool,
+        pub key_window: bool,
+        /// The first responder is the WKWebView or a view inside it.
+        pub in_page: bool,
+        /// The first responder's class, for the record.
+        pub holder: String,
+    }
+
+    pub fn keyboard(window: &WebviewWindow) -> Keyboard {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        window
+            .with_webview(move |platform| {
+                // SAFETY: Tauri hands out the live WKWebView and its NSWindow
+                // on the main thread.
+                let page = unsafe { Retained::retain(platform.inner().cast::<NSView>()) }.unwrap();
+                let window = unsafe { Retained::retain(platform.ns_window().cast::<NSWindow>()) }.unwrap();
+                let responder = window.firstResponder();
+                let holder = responder
+                    .as_ref()
+                    .map(|responder| responder.class().name().to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "none".to_owned());
+                let in_page = responder
+                    .and_then(|responder| responder.downcast::<NSView>().ok())
+                    .is_some_and(|view| view.isDescendantOf(&page));
+                sender
+                    .send(Keyboard {
+                        on_screen: window.isVisible(),
+                        key_window: window.isKeyWindow(),
+                        in_page,
+                        holder,
+                    })
+                    .unwrap();
+            })
+            .unwrap();
+        receiver.recv_timeout(std::time::Duration::from_secs(10)).unwrap()
     }
 
     /// Whether the tracked WKWebView has been deallocated.
@@ -429,6 +534,15 @@ fn main() {
                 );
                 let control_returned = retire(&handle, &control);
                 assert_stopped(&handle, "control", &seen, control_returned);
+
+                #[cfg(target_os = "macos")]
+                {
+                    let app_window = unfocused_window(&handle, "app-window", false);
+                    assert_keyboard_in_page(&app_window, "a window built hidden and without focus");
+                    let summoned = unfocused_window(&handle, "summoned", true);
+                    assert_keyboard_in_page(&summoned, "a window built on screen and without focus");
+                    println!("item 3: a window built without focus gives its web view the keyboard once it is brought forward");
+                }
 
                 println!("retired workbench probe passed");
             }));
