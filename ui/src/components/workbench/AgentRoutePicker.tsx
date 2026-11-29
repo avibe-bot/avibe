@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { useCallback, useContext, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useNavigate } from 'react-router-dom';
 import { Check, ChevronDown, ChevronLeft, ChevronRight, Loader2, Plus, Search, Sparkles, TriangleAlert } from 'lucide-react';
@@ -8,9 +8,10 @@ import { useApi } from '../../context/ApiContext';
 import type { SessionSpeed, VibeAgentBrief } from '../../context/ApiContext';
 import { useInstanceAuthorization } from '../../context/InstanceAuthorizationContext';
 import { useBots } from '../../context/BotsContext';
+import { ToastContext } from '../../context/ToastContext';
 import { isSelectableAgent, liveBotAgentNames } from '../../lib/bots';
-import type { EffortMenu } from '../settings/models/types';
-import { loadBackendModelsWithRefresh, modelOptionLabel, supersedesHubAnswer } from '../../lib/backendModels';
+import type { EffortMenu, ModelCandidate } from '../settings/models/types';
+import { hubCatalogModels, loadBackendModelsWithRefresh, modelOptionLabel, supersedesHubAnswer } from '../../lib/backendModels';
 import { useAddModelDialog } from '../../lib/useAddModelDialog';
 import { isEffortSupported, refusedSavedEffort, resolveEffortOptions } from '../../lib/effortOptions';
 import { useSourceNames } from '../../lib/useSourceNames';
@@ -27,6 +28,7 @@ import { Button } from '../ui/button';
 import { Input } from '../ui/input';
 import { BackendAvatar } from '../visual';
 import { getBackendUiMeta } from '@/lib/agentBackends';
+import { NewModelsLine, NewModelsOpened } from './VibeyNewModelsHint';
 
 // The route fields the picker reads. A subset of WorkbenchSession (chat) and of
 // WorkbenchSessionCreate (the create flow), so both can pass their object directly.
@@ -128,6 +130,7 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
   const { t } = useTranslation();
   const api = useApi();
   const authorization = useInstanceAuthorization();
+  const toast = useContext(ToastContext);
   const navigate = useNavigate();
   const [open, setOpen] = useState(false);
   const compact = presentation === 'compact';
@@ -152,6 +155,16 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
   const [loadingModels, setLoadingModels] = useState(false);
   // Free-text filter for the model column — long backends (OpenCode) list dozens.
   const [modelQuery, setModelQuery] = useState('');
+  // Vibey-only quiet hint for newly listed first-party provider models (ui/design: models/new-models-hint/one).
+  const [hintCandidates, setHintCandidates] = useState<ModelCandidate[]>([]);
+  const [hintExpanded, setHintExpanded] = useState(false);
+  const [addingHintId, setAddingHintId] = useState<string | null>(null);
+  const hintViewedForOpenRef = useRef(false);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
 
   const hasExplicitRoute = Boolean(value.agent_name || value.agent_backend);
   const routeIsDefault = isDefaultRoute ?? !hasExplicitRoute;
@@ -448,6 +461,117 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
         addModel.open?.();
       }
     : null;
+
+  const openRef = useRef(open);
+  const backendRef = useRef(backend);
+  const backendReasoningRef = useRef(backendReasoning);
+  const pickModelRef = useRef(pickModel);
+  useEffect(() => {
+    openRef.current = open;
+    backendRef.current = backend;
+    backendReasoningRef.current = backendReasoning;
+    pickModelRef.current = pickModel;
+  });
+
+  const canHintVibey = open && surfaceActive && backend === 'vibey' && authorization.capabilities.can_manage_instance;
+  useEffect(() => {
+    if (!canHintVibey) return;
+    let cancelled = false;
+    void import('../settings/models/vibeyModelHint')
+      .then(({ loadVibeyNewModelHints }) => loadVibeyNewModelHints())
+      .then((rows) => {
+        if (cancelled) return;
+        setHintCandidates(rows);
+        if (rows.length < 2) setHintExpanded(false);
+      })
+      .catch(() => {
+        if (!cancelled) setHintCandidates([]);
+      });
+    return () => {
+      cancelled = true;
+      hintViewedForOpenRef.current = false;
+      setHintCandidates([]);
+      setHintExpanded(false);
+    };
+  }, [canHintVibey]);
+
+  const visibleHintCandidates = useMemo(
+    () => hintCandidates.filter((candidate) => !models.includes(candidate.id)),
+    [hintCandidates, models],
+  );
+  const showNewModelsHint =
+    backend === 'vibey' &&
+    Boolean(openAddModelExit) &&
+    !loadingModels &&
+    trimmedQuery === '' &&
+    visibleHintCandidates.length > 0;
+  // Record one view per actual visible menu opening; the third opening stays
+  // visible until closed, and the next read suppresses it on the server.
+  const hintVisibleInMenu = open && surfaceActive && (!compact || !agentPage) && showNewModelsHint;
+  useEffect(() => {
+    if (!hintVisibleInMenu || hintViewedForOpenRef.current) return;
+    hintViewedForOpenRef.current = true;
+    const ids = visibleHintCandidates.map((candidate) => candidate.id);
+    void api.updateHomePreferences?.({ vibey_hint_viewed: ids })?.catch(() => undefined);
+  }, [api, hintVisibleInMenu, visibleHintCandidates]);
+
+  const dismissNewModelsHint = () => {
+    if (addingHintId !== null) return;
+    const ids = visibleHintCandidates.map((candidate) => candidate.id);
+    setHintCandidates([]);
+    setHintExpanded(false);
+    if (ids.length > 0) {
+      void api.updateHomePreferences?.({ vibey_hint_dismissed: ids })?.catch(() => undefined);
+    }
+  };
+
+  const addHintedModel = (candidate: ModelCandidate) => {
+    if (addingHintId !== null) return;
+    setAddingHintId(candidate.id);
+    void (async () => {
+      try {
+        const { addVibeyHintedModel, loadVibeyNewModelHints, SUPPLIERS_CHANGED_REASON } = await import(
+          '../settings/models/vibeyModelHint'
+        );
+        const result = await addVibeyHintedModel(candidate);
+        if (!mountedRef.current) return;
+        if (!result.ok) {
+          toast?.showToast(t(result.reason) as string, 'error');
+          if (result.reason === SUPPLIERS_CHANGED_REASON && openRef.current && backendRef.current === 'vibey') {
+            const refreshed = await loadVibeyNewModelHints().catch(() => null);
+            if (refreshed && mountedRef.current && openRef.current && backendRef.current === 'vibey') {
+              setHintCandidates(refreshed);
+              if (refreshed.length < 2) setHintExpanded(false);
+            }
+          }
+          return;
+        }
+        const catalog = hubCatalogModels(result.agent, 'vibey');
+        loadedModelBackendsRef.current.delete('vibey');
+        if (catalog) {
+          setModelsByBackend((prev) => ({ ...prev, vibey: catalog.models }));
+          setModelLabelsByBackend((prev) => ({ ...prev, vibey: catalog.modelLabels ?? {} }));
+          setReasoningByBackend((prev) => ({ ...prev, vibey: catalog.reasoningOptions ?? {} }));
+          setEffortMenusByBackend((prev) => ({ ...prev, vibey: catalog.effortMenus ?? {} }));
+          rememberModelLabels('vibey', catalog.modelLabels ?? {});
+          rememberFastModels('vibey', {
+            offered: catalog.fastModels ?? [],
+            unconfirmed: catalog.fastUnconfirmed ?? [],
+          });
+        }
+        setHintCandidates((prev) => {
+          const next = prev.filter((item) => item.id !== candidate.id);
+          if (next.length < 2) setHintExpanded(false);
+          return next;
+        });
+        if (backendRef.current === 'vibey') {
+          pickModelRef.current(candidate.id, catalog?.reasoningOptions ?? backendReasoningRef.current);
+        }
+      } finally {
+        if (mountedRef.current) setAddingHintId(null);
+      }
+    })();
+  };
   const effortLabel = (effort: string) => t(`chat.picker.effortOptions.${effort}`, { defaultValue: effort });
   // No effort on the route is not "nothing": dispatch falls back to the Agent's own
   // effort, and only without one to the model's. The Default option says which, and
@@ -489,10 +613,31 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
       ) : (
         filteredModels.map(renderRow)
       )}
+      {showNewModelsHint && (
+        <NewModelsOpened
+          models={visibleHintCandidates}
+          open={hintExpanded}
+          addingId={addingHintId}
+          onToggle={() => setHintExpanded((prev) => !prev)}
+          onAdd={addHintedModel}
+          onDismiss={dismissNewModelsHint}
+          renderModelName={(label) => <ModelName label={label} />}
+        />
+      )}
       {/* Pinned like the search above it: a long model list must not scroll
           the way to add one out of sight. */}
       {openAddModelExit && (
         <div className="sticky -bottom-1.5 z-10 -mx-1.5 -mb-1.5 border-t border-border bg-panel px-1.5 pb-1.5">
+          {showNewModelsHint && (
+            <NewModelsLine
+              models={visibleHintCandidates}
+              open={hintExpanded}
+              addingId={addingHintId}
+              onToggle={() => setHintExpanded((prev) => !prev)}
+              onAdd={addHintedModel}
+              onDismiss={dismissNewModelsHint}
+            />
+          )}
           <PickerExitButton label={t('chat.picker.addModel')} onClick={openAddModelExit} />
         </div>
       )}

@@ -230,6 +230,20 @@ describe('backend model catalog contract', () => {
     expect(read).toEqual(groups);
   });
 
+  it('preserves Vibey new_model_ids when the server sends them and omits them otherwise', async () => {
+    const groups = {
+      builtin: [],
+      providers: [CANDIDATE],
+      in_list: [],
+      new_model_ids: [CANDIDATE.id],
+    };
+    stubFetch(200, { ok: true, contract_version: CONTRACT_VERSION, candidates: groups });
+
+    const read = await modelsApi.getAgentModelCandidates('vibey');
+
+    expect(read.new_model_ids).toEqual([CANDIDATE.id]);
+  });
+
   it('keeps every models.dev field the ranking is stated in', async () => {
     const fetchMock = stubFetch(200, { ok: true, contract_version: CONTRACT_VERSION, matches: [MATCH] });
 

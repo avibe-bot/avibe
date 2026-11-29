@@ -180,6 +180,7 @@ export const BackendModelPickerDialog: React.FC<{
   const allGroups = candidates ? pickerGroups(candidates, listedIds) : EMPTY_PICKER_GROUPS;
   const supplied = (candidate: ModelCandidate) => !suppliedOnly || candidate.suppliers.length > 0;
   const groups: PickerGroups = {
+    fresh: allGroups.fresh.filter(supplied),
     builtin: allGroups.builtin.filter(supplied),
     providers: allGroups.providers.filter(supplied),
     listed: allGroups.listed,
@@ -187,6 +188,7 @@ export const BackendModelPickerDialog: React.FC<{
   const needle = query.trim().toLowerCase();
   const filtering = needle !== '';
   const shown: PickerGroups = {
+    fresh: groups.fresh.filter((candidate) => matchesQuery(candidate, needle)),
     builtin: groups.builtin.filter((candidate) => matchesQuery(candidate, needle)),
     providers: groups.providers.filter((candidate) => matchesQuery(candidate, needle)),
     // With no query the list shows only what can be added, so the already-added
@@ -216,7 +218,7 @@ export const BackendModelPickerDialog: React.FC<{
       controller.abort();
     };
   }, [open, readState, searchText]);
-  const offeredIds = new Set([...groups.builtin, ...groups.providers, ...groups.listed].map((candidate) => candidate.id));
+  const offeredIds = new Set([...groups.fresh, ...groups.builtin, ...groups.providers, ...groups.listed].map((candidate) => candidate.id));
   const catalogPicks = !suppliedOnly && filtering && catalog.query === searchText
     ? catalog.matches
       .map((match) => catalogPick(match, backend))
@@ -226,7 +228,7 @@ export const BackendModelPickerDialog: React.FC<{
       .slice(0, CATALOG_ROWS)
     : [];
   const catalogSettled = suppliedOnly || !filtering || catalog.query === searchText;
-  const addableShown = shown.builtin.length + shown.providers.length + catalogPicks.length;
+  const addableShown = shown.fresh.length + shown.builtin.length + shown.providers.length + catalogPicks.length;
   const nothingShown = addableShown === 0 && shown.listed.length === 0;
   /** What was typed, as an ID — offered once nothing that can be added matched and
    *  the catalog has answered, and never for an ID the list or a group already holds. */
@@ -251,7 +253,7 @@ export const BackendModelPickerDialog: React.FC<{
    *  offered rather than the order they were clicked. The count comes from the
    *  same list the confirmation sends, so a seeded id the current read no longer
    *  offers cannot be counted in a label that would then add fewer. */
-  const groupPicks = [...groups.builtin, ...groups.providers].flatMap((candidate) => {
+  const groupPicks = [...groups.fresh, ...groups.builtin, ...groups.providers].flatMap((candidate) => {
     const pick = chosen.get(candidate.id);
     return pick ? [pick] : [];
   });
@@ -279,9 +281,15 @@ export const BackendModelPickerDialog: React.FC<{
     </button>
   );
 
-  const group = (key: 'builtin' | 'providers' | 'listed', label: string, rows: ModelCandidate[]) => (
+  const group = (key: 'fresh' | 'builtin' | 'providers' | 'listed', label: string, rows: ModelCandidate[]) => (
     rows.length === 0 ? null : (
-      <div key={key} role="group" aria-label={label} className="model-hub-picker-group">
+      <div
+        key={key}
+        role="group"
+        aria-label={label}
+        className="model-hub-picker-group"
+        {...(key === 'fresh' ? { 'data-new-models': '' } : {})}
+      >
         <div className="model-hub-picker-group-head">
           <span>{label}</span>
           <span>{rows.length}</span>
@@ -475,6 +483,8 @@ export const BackendModelPickerDialog: React.FC<{
               </div>
             ) : (
               <div className="model-hub-picker-list">
+                {/* ui/design: models/new-models-hint/settings-add */}
+                {group('fresh', t('settings.models.gateway.picker.groupNew') as string, shown.fresh)}
                 {group('builtin', t('settings.models.gateway.picker.groupBuiltin', { backend: getBackendUiMeta(backend).label }) as string, shown.builtin)}
                 {providerGroups(t('settings.models.gateway.picker.groupProviders') as string, shown.providers)}
                 {catalogPicks.length > 0 && (

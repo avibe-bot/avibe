@@ -24,6 +24,7 @@ const read = (groups: Partial<BackendModelCandidates> = {}): BackendModelCandida
   builtin: groups.builtin ?? [],
   providers: groups.providers ?? [],
   in_list: groups.in_list ?? [],
+  ...(groups.new_model_ids !== undefined ? { new_model_ids: groups.new_model_ids } : {}),
 });
 
 const answers = (groups: Partial<BackendModelCandidates> = {}) =>
@@ -513,5 +514,49 @@ describe('BackendModelPickerDialog', () => {
     // And neither one takes the picks with it.
     expect(onCancel).toHaveBeenCalledTimes(exits.length);
     expect(onAdd).not.toHaveBeenCalled();
+  });
+
+  it('lists Vibey new_model_ids first under New models with supplier chips and omits them from provider folds', async () => {
+    const user = userEvent.setup();
+    answers({
+      providers: [
+        candidate('claude-opus-5-5', {
+          display_name: 'Claude Opus 5.5',
+          suppliers: [supplier('src_claude', 'Claude API', 'claude-opus-5-5')],
+        }),
+        candidate('gpt-6.1-terra', {
+          display_name: 'GPT-6.1 Terra',
+          suppliers: [supplier('src_gpt', 'ChatGPT Pro', 'gpt-6.1-terra')],
+        }),
+        candidate('gpt-5.5', {
+          display_name: 'GPT-5.5',
+          suppliers: [supplier('src_gpt', 'ChatGPT Pro', 'gpt-5.5')],
+        }),
+        candidate('claude-sonnet-5', {
+          display_name: 'Claude Sonnet 5',
+          suppliers: [supplier('src_claude', 'Claude API', 'claude-sonnet-5')],
+        }),
+      ],
+      new_model_ids: ['claude-opus-5-5', 'gpt-6.1-terra', 'ghost-model'],
+    });
+    const { onAdd } = renderPicker({ backend: 'vibey' });
+
+    const newGroup = await screen.findByRole('group', { name: 'New models' });
+    expect(newGroup.hasAttribute('data-new-models')).toBe(true);
+    expect(within(newGroup).getAllByRole('checkbox').map((row) => row.textContent)).toEqual([
+      'Claude Opus 5.5claude-opus-5-5Claude API',
+      'GPT-6.1 Terragpt-6.1-terraChatGPT Pro',
+    ]);
+    // Provider folds hold only the remaining models — no duplicate offers.
+    expect(group('ChatGPT Pro').getAllByRole('checkbox').map((row) => row.textContent)).toEqual(['GPT-5.5gpt-5.5']);
+    expect(group('Claude API').getAllByRole('checkbox').map((row) => row.textContent)).toEqual(['Claude Sonnet 5claude-sonnet-5']);
+
+    // Picking from New models carries the displayed expected_suppliers into onAdd.
+    await user.click(within(newGroup).getByRole('checkbox', { name: /Claude Opus 5\.5/ }));
+    await user.click(screen.getByRole('button', { name: 'Add 1 model' }));
+    expect(onAdd).toHaveBeenCalledWith([{
+      candidate: expect.objectContaining({ id: 'claude-opus-5-5' }),
+      expected_suppliers: [{ source_id: 'src_claude', model_id: 'claude-opus-5-5' }],
+    }]);
   });
 });

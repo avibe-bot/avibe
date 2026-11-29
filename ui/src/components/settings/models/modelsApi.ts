@@ -708,16 +708,22 @@ export const modelsApi: ModelsApi = {
   putAgentModels: (backend, body) => call<{ agent?: AgentSupply } & AgentSupply>(`/api/models/agents/${backend}/models`, jsonInit('PUT', body)).then((r) => (r.agent ?? r) as AgentSupply),
   getAgentModelCandidates: (backend) => call<{ candidates?: Record<string, unknown> }>(
     `/api/models/agents/${backend}/models/candidates`,
-  ).then((r) => ({
-    builtin: modelCandidates(r.candidates?.builtin, 'builtin'),
-    providers: modelCandidates(r.candidates?.providers, 'provider'),
-    // An in-list row's origin is whatever it was created as, so this group has
-    // no creation path of its own to fall back to. `manual` is the floor a row
-    // with no stated origin already carries (`blankBackendModel`), and nothing
-    // reads it here: these rows are disabled, and only a pickable candidate is
-    // ever poured into a draft.
-    in_list: modelCandidates(r.candidates?.in_list, 'manual'),
-  })),
+  ).then((r) => {
+    const newModelIds = Array.isArray(r.candidates?.new_model_ids)
+      ? r.candidates.new_model_ids.filter((id): id is string => typeof id === 'string' && id.length > 0)
+      : undefined;
+    return {
+      builtin: modelCandidates(r.candidates?.builtin, 'builtin'),
+      providers: modelCandidates(r.candidates?.providers, 'provider'),
+      // An in-list row's origin is whatever it was created as, so this group has
+      // no creation path of its own to fall back to. `manual` is the floor a row
+      // with no stated origin already carries (`blankBackendModel`), and nothing
+      // reads it here: these rows are disabled, and only a pickable candidate is
+      // ever poured into a draft.
+      in_list: modelCandidates(r.candidates?.in_list, 'manual'),
+      ...(newModelIds !== undefined ? { new_model_ids: newModelIds } : {}),
+    };
+  }),
   // The server treats this as a non-blocking, deduplicated gate rather than a
   // fetch command. Sending it on each debounced query lets the next keystroke
   // see a copy that arrived after the dialog's first search.
