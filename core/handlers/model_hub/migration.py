@@ -141,7 +141,7 @@ class MigrationHost(Protocol):
 
     async def _save_config(self, config: ModelHubConfig) -> ModelHubConfig: ...
 
-    async def _seed_vibey(self, config: ModelHubConfig, *, fetch_catalog: bool = True) -> bool: ...
+    def _seed_vibey(self, config: ModelHubConfig, *, fetch_catalog: bool = True) -> bool: ...
 
     async def _announce_vibey_seed(self) -> None: ...
 
@@ -1866,7 +1866,7 @@ async def _prepare_takeover(
         if updated.vibey_supply_pending:
             # Once every Source of the batch is in place, reused identities too.
             # Optional catalog enrichment must not add a network wait to migration.
-            await host._seed_vibey(updated, fetch_catalog=False)
+            host._seed_vibey(updated, fetch_catalog=False)
         backends = sorted({item.backend for item in [*(consented or selected), *retained_keys]})
         native_before = _native_auth_snapshot(host, tuple(backends))
         # Copy-only keeps the Avibe-saved native key; Hub launches shadow it.
