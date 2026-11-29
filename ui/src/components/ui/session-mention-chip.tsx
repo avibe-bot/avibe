@@ -4,7 +4,7 @@ import { Link, useInRouterContext } from 'react-router-dom';
 
 import { useLiveSessionTitle } from '../../lib/liveSessionTitles';
 import { cn } from '../../lib/utils';
-import { badgeVariants, inlineBadgeTriggerClassName } from './badge-variants';
+import { badgeVariants, inlineBadgeTriggerClassName, inlineMentionChipClassName } from './badge-variants';
 
 export type SessionMentionChipProps = {
   sessionId: string;
@@ -22,8 +22,8 @@ export type SessionMentionChipProps = {
 
 /** A `#<session-id>` mention as a chip showing the Session's current title and
  *  opening that Session on click/tap. Long titles truncate with an ellipsis
- *  inside the chip; `leading-none` and optical baseline alignment keep the
- *  surrounding prose line height unchanged. */
+ *  inside the chip; shared inline mention metrics keep the chip optically
+ *  centred without expanding the surrounding prose line height. */
 export const SessionMentionChip: React.FC<SessionMentionChipProps> = ({
   sessionId,
   title,
@@ -62,7 +62,7 @@ export const SessionMentionChip: React.FC<SessionMentionChipProps> = ({
 
   const chipClassName = cn(
     badgeVariants({ variant: 'info' }),
-    'vr-mention-chip max-w-[min(16rem,100%)] py-[2px] align-[-0.18em] font-medium leading-none',
+    inlineMentionChipClassName,
     interactive && inlineBadgeTriggerClassName,
     interactive && 'hover:bg-cyan/20 focus-visible:ring-2 focus-visible:ring-ring',
     className,
