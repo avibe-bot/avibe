@@ -21833,6 +21833,12 @@ def _dispatch_installer_activation(argv: list[str]) -> int:
     return 0
 
 
+def _device_leaf_paths():
+    from vibe.cli_device import leaf_paths
+
+    return leaf_paths(VibeArgumentParser)
+
+
 #: The role floor each public command namespace runs under, keyed by the parser
 #: leaf path the user actually typed (aliases are their own keys). It is a
 #: NAMESPACE floor, not a second policy engine: the resource answer — which
@@ -21843,12 +21849,6 @@ def _dispatch_installer_activation(argv: list[str]) -> int:
 #: later fails closed until it is classified; ``test_cli_command_admission``
 #: walks the parser so that classification cannot be forgotten silently.
 _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
-    ("mobile", "health", "status"): None,
-    ("mobile", "health", "read"): None,
-    ("mobile", "health", "connect"): None,
-    ("mobile", "health", "revoke"): None,
-    ("mobile", "requests", "show"): None,
-    ("mobile", "requests", "await"): None,
     # Public facts, unchanged: a version and an update check answer the same
     # thing to anyone, and status is not gated merely because doctor is.
     ("version",): None,
@@ -22024,6 +22024,10 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("mcp-add",): "owner",
     ("mcp-discover",): "owner",
 }
+# Every `vibe device` leaf runs at the Editor floor (docs/plans/device-channel.md,
+# "Service consumed by the CLI"): only the owner's devices are listed, and starting an
+# Agent turn already needs Editor, so no Session that can call it is turned away.
+_CLI_COMMAND_FLOORS.update(dict.fromkeys(_device_leaf_paths(), "editor"))
 
 #: Argv-level entry points the supervisor, the installer and the launch-at-login
 #: LaunchAgent use. They are not parser leaves, and they are Owner work: an

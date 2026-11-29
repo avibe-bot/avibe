@@ -148,9 +148,9 @@ _TIMED_REQUEST_NEXT = {
 
 def _untracked(noun: str, app: str) -> str:
     return (
-        f"Avibe cannot find that {noun}; check `vibe device {noun} list`. If the one the user means is not "
-        f"there, it was most likely set before Avibe could track it: say so plainly, and that they delete it "
-        f"in {app} on their phone."
+        f"Avibe has no record of that {noun}. Check `vibe device {noun} list`; if the one the user means is "
+        f"not there, it was most likely set before Avibe could track it: say so plainly, and that they delete "
+        f"it in {app} on their phone."
     )
 
 
@@ -555,6 +555,25 @@ def add_device_parser(subparsers) -> None:
             help="Withdraw it before it ends; a set alarm or reminder is removed with its own cancel",
         )
     )
+
+
+def leaf_paths(parser_class) -> list[tuple[str, ...]]:
+    """Every ``vibe device`` command path, for the CLI's role-floor table."""
+
+    root = parser_class(add_help=False)
+    add_device_parser(root.add_subparsers())
+    paths = []
+
+    def walk(parser, path):
+        actions = [action for action in parser._actions if isinstance(action, argparse._SubParsersAction)]
+        if not actions:
+            paths.append(path)
+        for action in actions:
+            for name, child in action.choices.items():
+                walk(child, (*path, name))
+
+    walk(root, ())
+    return paths
 
 
 # --- removed commands -------------------------------------------------------------

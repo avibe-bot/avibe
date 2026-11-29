@@ -61,3 +61,25 @@ def test_devices_skill_commands_parse_and_stay_thin():
         assert parser.parse_args(shlex.split(command)[1:]).command == "device"
     for capability in re.findall(r"`vibe device (\w+) --help`", text):
         assert capability in {"alarm", "reminder", "health"}
+
+
+def test_every_device_command_runs_at_the_editor_floor():
+    """Starting an Agent turn needs Editor, so the Skill's first step can never be refused.
+
+    A leaf missing from the floor table is admitted as Owner only, which would
+    turn away the Editor Sessions the contract lets list and cancel items.
+    """
+    paths = [path for path, _parser in _leaves(cli.build_parser()) if path[:1] == ("device",)]
+    assert ("device", "list") in paths and ("device", "health", "read") in paths
+    assert {cli._CLI_COMMAND_FLOORS.get(path) for path in paths} == {"editor"}
+
+
+def _leaves(parser, path=()):
+    import argparse
+
+    children = [action for action in parser._actions if isinstance(action, argparse._SubParsersAction)]
+    if not children:
+        yield path, parser
+    for action in children:
+        for name, child in action.choices.items():
+            yield from _leaves(child, (*path, name))
