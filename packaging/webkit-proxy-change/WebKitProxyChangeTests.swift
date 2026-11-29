@@ -63,6 +63,7 @@ private final class Browser: NSObject, WKNavigationDelegate {
     private var javascriptDeadline: Task<Void, Never>?
     private(set) var contentTerminations = 0
     var warmedConnection: String?
+    private var otherView: WKWebView?
 
     init(fixture: ProbeCase, anchor: SecCertificate, initialRoute: String? = nil, userScript: String? = nil) {
         self.fixture = fixture
@@ -112,6 +113,25 @@ private final class Browser: NSObject, WKNavigationDelegate {
             }
             webView.load(URLRequest(url: URL(string: "https://\(fixture.host)\(path)")!))
         }
+    }
+
+    /// Another WebView on the same store loads a path of the host once and
+    /// is kept: the App's own hidden client (a voice take, the Lock Screen
+    /// card's registration) is such a view. Nothing waits for it; the
+    /// stand-in instance says whether and how its request arrived.
+    func otherViewLoad(_ path: String) {
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = store
+        let other = WKWebView(frame: .zero, configuration: configuration)
+        other.navigationDelegate = self
+        otherView = other
+        other.load(URLRequest(url: URL(string: "https://\(fixture.host)\(path)")!))
+    }
+
+    /// The other view is released, as the App releases its client.
+    func otherViewRelease() {
+        otherView?.navigationDelegate = nil
+        otherView = nil
     }
 
     /// Hides or shows the WebView's window, as the App leaving and coming
@@ -820,6 +840,69 @@ final class WebKitProxyChangeTests: XCTestCase {
             // Opened, unslowed and with fail-over again whatever happened above.
             await browser.route("direct", allowFailover: true)
             _ = try? await control("/gate-slow?host=\(fixture.host)&ms=0")
+            let reopened = try await control("/proxy-listener?state=open&host=\(fixture.host)")
+            if failure != nil { await browser.record("listener-open", reopened) }
+            if let failure { throw failure }
+        case "gateOtherView", "gateOtherViewNoFailover", "gateOtherViewIdle":
+            // A request the App itself makes in the background (the Lock
+            // Screen card's registration, a voice take) comes from another
+            // WebView of the same store, and with the port closed it goes
+            // by WebKit's own path. Does the connection it leaves in the
+            // store's pool take the page's requests after the return?
+            // `…NoFailover`: with the candidate fix (no fail-over from the
+            // cut on) and fail-over opened again just for that request.
+            // `…Idle`: the return comes 40 s after that request, not 3 s.
+            await browser.route("direct", allowFailover: fixture.allowFailover ?? true)
+            try await browser.open(fixture.path ?? "/")
+            try await gateSettle(browser, "loaded")
+            let loaded = try await control("/gate-summary?host=\(fixture.host)&since=0")
+            await browser.record("before-background", loaded)
+            guard (loaded["requests"] as? Int ?? 0) > 0, loaded["origin"] as? Int == 0
+            else { throw ProbeError("the page did not load through the port: \(loaded)") }
+            _ = try await browser.observe("bridge", expression: "window.__gate.hold(true)")
+            let hidden = await browser.setVisible(false)
+            await browser.record("hidden", hidden)
+            let mark = (try await control("/gate-mark"))["count"] as? Int ?? 0
+            if fixture.action == "gateOtherViewNoFailover" {
+                await browser.route("direct", allowFailover: false)
+            }
+            let closed = try await control("/proxy-listener?state=closed&host=\(fixture.host)")
+            await browser.record("listener-closed", closed)
+            var failure: Error?
+            do {
+                guard closed["ok"] as? Bool == true else { throw ProbeError("the port was not closed: \(closed)") }
+                try await Task.sleep(for: .seconds(2))
+                if fixture.action == "gateOtherViewNoFailover" {
+                    // Opened again for the App's own request, and only then.
+                    await browser.route("direct", allowFailover: true)
+                }
+                browser.otherViewLoad("/api/csrf-token")
+                try await Task.sleep(for: .seconds(3))
+                let own = try await control("/gate-summary?host=\(fixture.host)&since=\(mark)")
+                await browser.record("other-view-asked", own)
+                browser.otherViewRelease()
+                if fixture.action == "gateOtherViewIdle" {
+                    try await Task.sleep(for: .seconds(40))
+                }
+                // The return.
+                let back = (try await control("/gate-mark"))["count"] as? Int ?? 0
+                let shown = await browser.setVisible(true)
+                await browser.record("shown", shown)
+                try await Task.sleep(for: .milliseconds(400))
+                let opened = try await control("/proxy-listener?state=open&host=\(fixture.host)")
+                await browser.record("listener-open", opened)
+                guard opened["ok"] as? Bool == true else { throw ProbeError("the port was not opened again: \(opened)") }
+                _ = try await browser.observe("bridge-answers", expression: "window.__gate.hold(false)")
+                try await Task.sleep(for: .seconds(8))
+                let after = try await control("/gate-summary?host=\(fixture.host)&since=\(back)")
+                await browser.record("after-return", after)
+                try await Task.sleep(for: .seconds(14))
+                let late = try await control("/gate-summary?host=\(fixture.host)&since=\(back)")
+                await browser.record("after-22s", late)
+                _ = try? await browser.observe("page-after", expression: "window.__gate.snapshot()")
+            } catch { failure = error }
+            browser.otherViewRelease()
+            await browser.route("direct", allowFailover: true)
             let reopened = try await control("/proxy-listener?state=open&host=\(fixture.host)")
             if failure != nil { await browser.record("listener-open", reopened) }
             if let failure { throw failure }
