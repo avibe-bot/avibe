@@ -1205,11 +1205,10 @@ async def test_antigravity_auth_subprocesses_reject_invalid_private_desktop_exec
     )
     monkeypatch.setattr(service, "_get_cli_binary", lambda _backend: str(bad_private_agy))
     flow = SimpleNamespace(antigravity_opener_shim_dir=None)
-    irreversible_called = False
     with pytest.raises(desktop_backends.DesktopBackendError):
         await service._start_antigravity_login_process(
             auth_method="oauth-personal",
             owner_flow=flow,  # type: ignore[arg-type]
-            on_irreversible_start=lambda: (irreversible_called := True),  # type: ignore[func-returns-value]
+            on_irreversible_start=lambda: pytest.fail("invalid binary reached credential cutover"),
         )
-    assert not irreversible_called and flow.antigravity_opener_shim_dir is None and not marker.exists()
+    assert flow.antigravity_opener_shim_dir is None and not marker.exists()
