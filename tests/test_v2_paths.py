@@ -1,3 +1,5 @@
+import json
+
 import pytest
 
 from config import paths
@@ -33,9 +35,10 @@ def test_valid_request_reads_do_not_bootstrap_but_writes_initialize_each_home(tm
         monkeypatch.setenv('AVIBE_HOME', str(home))
         path = paths.get_config_path()
         path.parent.mkdir(parents=True)
-        path.write_text('{}', encoding='utf-8')
-        assert isinstance(load_config(), V2Config)
+        path.write_text(json.dumps(V2Config.default()._persisted_payload()), encoding='utf-8')
+        assert not load_config().load_warnings
         assert set(home.iterdir()) == {path.parent}
+        assert set(path.parent.iterdir()) == {path}
         V2Config.default().save()
         assert paths.get_state_backups_dir().is_dir()
 

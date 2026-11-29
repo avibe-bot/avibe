@@ -811,6 +811,25 @@ async def test_disabled_disk_observer_skips_unchanged_reads_and_retries_replacem
         assert owner.status().enabled is False
 
 
+async def test_disk_observer_rechecks_relay_eligibility_without_config_rewrite(reports, monkeypatch):
+    from vibe import connection_settings as cs
+
+    config = _config()
+    config.save()
+    marker = cs._relay_enrollment_path()
+    marker.write_text('unreadable marker', encoding='utf-8')
+    monkeypatch.setattr(module, 'CONFIG_POLL_INTERVAL_SECONDS', 0.01)
+    async with _owner(config, reports, config_loader=None) as (owner, *_):
+        assert owner._signature[-1] is False
+        marker.unlink()
+        await _wait(lambda: owner._signature[-1] is True)
+        await _permission(owner, config, public_traversal_allowed=True)
+        assert owner._public_traversal_allowed
+        marker.write_text('unreadable again', encoding='utf-8')
+        await _wait(lambda: owner._signature[-1] is False)
+        assert not owner._public_traversal_allowed and owner._permission_allowed is None
+
+
 async def test_cli_disk_only_optout_remains_observable_during_stalled_binary_hash(reports, monkeypatch):
     from vibe import cli, runtime
 

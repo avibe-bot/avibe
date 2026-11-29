@@ -540,15 +540,18 @@ class DirectAccessLifecycle:
         return self.suspend_for_pairing_change(timeout_seconds) is not False
 
     def _load_config(
-        self, generation: int, previous: _ConfigStamp | None,
+        self, generation: int, previous: tuple[_ConfigStamp | None, V2Config] | None,
     ) -> tuple[int, _ConfigStamp | None, V2Config | None]:
         if self._config_loader is not None:
             # An injected source need not represent the local file (or own its object).
             return generation, None, copy.deepcopy(self._config_loader())
         path = paths.get_config_path()
         stamp = _config_stamp(path)
-        if stamp == previous:
-            return generation, stamp, None
+        if previous is not None and stamp == previous[0]:
+            # Relay eligibility also depends on a separate host-enrollment
+            # record. While enabled, reobserve it using the last parsed bytes.
+            cached = previous[1]
+            return generation, stamp, cached if cached.remote_access.vibe_cloud.direct else None
         config = V2Config.load(path)
         # Don't publish bytes from a read racing a replacement, or remember a
         # stamp for bytes we haven't read. A failed stat/read is retried too.
@@ -557,14 +560,14 @@ class DirectAccessLifecycle:
         return generation, stamp, config
 
     async def _watch_config(self) -> None:
-        accepted_generation, stamp = -1, None
+        accepted_generation, snapshot = -1, None
         while not self._shutdown:
             try:
                 # Config observation must not wait for binary hashing: CLI
                 # opt-out is a disk-only write, without the Web notification.
                 if self._config_read_task is None:
                     self._config_read_task = asyncio.create_task(asyncio.to_thread(
-                        self._load_config, self._generation, stamp if accepted_generation == self._generation else None,
+                        self._load_config, self._generation, snapshot if accepted_generation == self._generation else None,
                     ), name="direct-config-observation")
                     self._config_read_task.add_done_callback(
                         lambda done: done.exception() if not done.cancelled() else None,
@@ -572,7 +575,7 @@ class DirectAccessLifecycle:
                 generation, observed, config = await asyncio.shield(self._config_read_task)
                 if generation == self._generation and not self._shutdown and config is not None:
                     self._observe_config(config)
-                    accepted_generation, stamp = self._generation, observed
+                    accepted_generation, snapshot = self._generation, (observed, config)
             except asyncio.CancelledError:
                 raise
             except Exception:
