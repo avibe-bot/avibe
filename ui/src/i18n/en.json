@@ -817,6 +817,10 @@
         "title": "Chat voice input",
         "description": "Start dictation in the chat composer, then finish it with the same shortcut."
       },
+      "switchModel": {
+        "title": "Switch conversation model",
+        "description": "Open the model picker in a conversation to choose a model and reasoning effort."
+      },
       "showPageAnnotation": {
         "title": "Show Page annotation mode",
         "description": "Enter annotation mode on the Show Page in front."
@@ -6023,7 +6027,12 @@
       "newModelsAvailable_other": "{{count}} new models you can add",
       "noModels": "No models found",
       "searchModels": "Search models",
+      "clearFilter": "Clear model filter",
       "noModelMatch": "No matching models",
+      "switchShortcutHint": "Switch model ({{shortcut}})",
+      "switchShortcutHintWithModel": "{{model}} · Switch model ({{shortcut}})",
+      "keyboardHintWithEffort": "↑↓ Model · ←→ Effort · Enter Apply · Esc Cancel",
+      "keyboardHint": "↑↓ Model · Enter Apply · Esc Cancel",
       "effortOptions": {
         "none": "Off",
         "minimal": "Minimal",

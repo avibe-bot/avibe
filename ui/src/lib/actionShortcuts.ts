@@ -5,7 +5,13 @@ import type { TFunction } from 'i18next';
 
 import { isApplePlatform } from './platform';
 
-export type ActionShortcutId = 'voiceInput' | 'showPageAnnotation';
+export type ActionShortcutId = 'voiceInput' | 'showPageAnnotation' | 'switchModel';
+
+export const ACTION_SHORTCUT_IDS: readonly ActionShortcutId[] = [
+  'voiceInput',
+  'switchModel',
+  'showPageAnnotation',
+];
 
 export type ActionShortcut = {
   code: string;
@@ -28,7 +34,15 @@ type WritableStorage = Pick<Storage, 'setItem'>;
 export const ACTION_SHORTCUTS_STORAGE_KEY = 'avibe.action-shortcuts.v1';
 export const ACTION_SHORTCUTS_CHANGED_EVENT = 'avibe:action-shortcuts-changed';
 
-export const DEFAULT_ACTION_SHORTCUTS: Readonly<ActionShortcuts> = {
+export const defaultSwitchModelShortcut = (apple = isApplePlatform()): ActionShortcut => ({
+  code: 'Slash',
+  altKey: false,
+  ctrlKey: !apple,
+  metaKey: apple,
+  shiftKey: false,
+});
+
+export const DEFAULT_ACTION_SHORTCUTS: Readonly<Pick<ActionShortcuts, 'voiceInput' | 'showPageAnnotation'>> = {
   voiceInput: {
     code: 'KeyZ',
     altKey: true,
@@ -64,9 +78,10 @@ const cloneShortcut = (shortcut: ActionShortcut): ActionShortcut => ({
   shiftKey: shortcut.shiftKey,
 });
 
-export const defaultActionShortcuts = (): ActionShortcuts => ({
+export const defaultActionShortcuts = (apple = isApplePlatform()): ActionShortcuts => ({
   voiceInput: cloneShortcut(DEFAULT_ACTION_SHORTCUTS.voiceInput),
   showPageAnnotation: cloneShortcut(DEFAULT_ACTION_SHORTCUTS.showPageAnnotation),
+  switchModel: defaultSwitchModelShortcut(apple),
 });
 
 export function actionShortcutsEqual(left: ActionShortcut, right: ActionShortcut): boolean {
@@ -99,16 +114,21 @@ function normalizeActionShortcuts(value: unknown): ActionShortcuts {
   const defaults = defaultActionShortcuts();
   if (!value || typeof value !== 'object' || Array.isArray(value)) return defaults;
   const candidate = value as Partial<Record<ActionShortcutId, unknown>>;
-  const voiceInput = isActionShortcut(candidate.voiceInput)
-    && !isReservedActionShortcut('voiceInput', candidate.voiceInput)
-    ? cloneShortcut(candidate.voiceInput)
-    : defaults.voiceInput;
-  const showPageAnnotation = isActionShortcut(candidate.showPageAnnotation)
-    && !isReservedActionShortcut('showPageAnnotation', candidate.showPageAnnotation)
-    ? cloneShortcut(candidate.showPageAnnotation)
-    : defaults.showPageAnnotation;
-  if (actionShortcutsEqual(voiceInput, showPageAnnotation)) return defaults;
-  return { voiceInput, showPageAnnotation };
+  const result: ActionShortcuts = { ...defaults };
+  for (const id of ACTION_SHORTCUT_IDS) {
+    const entry = candidate[id];
+    if (isActionShortcut(entry) && !isReservedActionShortcut(id, entry)) {
+      result[id] = cloneShortcut(entry);
+    }
+  }
+  for (let i = 0; i < ACTION_SHORTCUT_IDS.length; i += 1) {
+    for (let j = i + 1; j < ACTION_SHORTCUT_IDS.length; j += 1) {
+      if (actionShortcutsEqual(result[ACTION_SHORTCUT_IDS[i]], result[ACTION_SHORTCUT_IDS[j]])) {
+        return defaults;
+      }
+    }
+  }
+  return result;
 }
 
 export function readActionShortcuts(storage?: ReadableStorage): ActionShortcuts {
@@ -189,7 +209,7 @@ export function isReservedActionShortcut(
 ): boolean {
   // Both Chat composer implementations submit every non-Shift Enter.
   return (
-    id === 'voiceInput'
+    (id === 'voiceInput' || id === 'switchModel')
     && !shortcut.shiftKey
     && (shortcut.code === 'Enter' || shortcut.code === 'NumpadEnter')
   );

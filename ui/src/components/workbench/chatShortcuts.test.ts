@@ -5,6 +5,7 @@ import {
   inForegroundSurface,
   isArchiveSessionChord,
   isArchiveSessionKeydown,
+  isConversationShortcutBlocked,
 } from './chatShortcuts';
 
 const chord = (over: Partial<Record<'altKey' | 'ctrlKey' | 'defaultPrevented' | 'metaKey' | 'shiftKey', boolean>> & { code?: string }) => ({
@@ -108,5 +109,11 @@ describe('archiveSessionShortcutLabel', () => {
   it('spells the modifiers out elsewhere', () => {
     vi.stubGlobal('navigator', { platform: 'Linux x86_64', userAgent: 'Mozilla/5.0 (X11; Linux x86_64)' });
     expect(archiveSessionShortcutLabel()).toBe('Ctrl+Shift+D');
+  });
+});
+
+describe('isConversationShortcutBlocked', () => {
+  it('returns false outside a browser document', () => {
+    expect(isConversationShortcutBlocked(null)).toBe(false);
   });
 });

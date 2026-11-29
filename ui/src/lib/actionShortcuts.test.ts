@@ -38,12 +38,33 @@ const chord = (overrides: Partial<KeyboardEvent> = {}) => ({
 
 describe('action shortcuts', () => {
   it('ships the requested defaults with platform-specific modifier names', () => {
-    const defaults = defaultActionShortcuts();
+    const macDefaults = defaultActionShortcuts(true);
+    const linuxDefaults = defaultActionShortcuts(false);
 
-    expect(defaults.voiceInput).toMatchObject({ code: 'KeyZ', altKey: true });
-    expect(defaults.showPageAnnotation).toMatchObject({ code: 'KeyX', altKey: true });
-    expect(formatActionShortcut(defaults.voiceInput, enT, true)).toBe('Option+Z');
-    expect(formatActionShortcut(defaults.showPageAnnotation, enT, false)).toBe('Alt+X');
+    expect(macDefaults.voiceInput).toMatchObject({ code: 'KeyZ', altKey: true });
+    expect(macDefaults.showPageAnnotation).toMatchObject({ code: 'KeyX', altKey: true });
+    expect(macDefaults.switchModel).toEqual({
+      code: 'Slash',
+      altKey: false,
+      ctrlKey: false,
+      metaKey: true,
+      shiftKey: false,
+    });
+    expect(linuxDefaults.switchModel).toEqual({
+      code: 'Slash',
+      altKey: false,
+      ctrlKey: true,
+      metaKey: false,
+      shiftKey: false,
+    });
+    expect(formatActionShortcut(macDefaults.voiceInput, enT, true)).toBe('Option+Z');
+    expect(formatActionShortcut(linuxDefaults.showPageAnnotation, enT, false)).toBe('Alt+X');
+    expect(formatActionShortcut(macDefaults.switchModel, enT, true)).toBe('Command+/');
+    expect(formatActionShortcut(linuxDefaults.switchModel, enT, false)).toBe('Ctrl+/');
+    expect(actionShortcutMatches(chord({ code: 'Slash', key: '/', metaKey: true }), macDefaults.switchModel)).toBe(true);
+    expect(actionShortcutMatches(chord({ code: 'Slash', key: '/', ctrlKey: true }), macDefaults.switchModel)).toBe(false);
+    expect(actionShortcutMatches(chord({ code: 'Slash', key: '/', ctrlKey: true }), linuxDefaults.switchModel)).toBe(true);
+    expect(actionShortcutMatches(chord({ code: 'Slash', key: '/', ctrlKey: true, shiftKey: true }), linuxDefaults.switchModel)).toBe(false);
   });
 
   it('captures only modified non-modifier keys and matches the exact physical chord', () => {
@@ -101,6 +122,8 @@ describe('action shortcuts', () => {
     const windowClose = shortcutFromKeyboardEvent(chord({ code: 'KeyW', altKey: true }))!;
     const dockLaunch = shortcutFromKeyboardEvent(chord({ code: 'Digit1', altKey: true }))!;
     expect(isReservedActionShortcut('voiceInput', enter)).toBe(true);
+    expect(isReservedActionShortcut('switchModel', enter)).toBe(true);
+    expect(isReservedActionShortcut('switchModel', shortcutFromKeyboardEvent(chord({ code: 'Enter', key: 'Enter', ctrlKey: true, shiftKey: true }))!)).toBe(false);
     expect(isReservedActionShortcut('showPageAnnotation', enter)).toBe(false);
     expect(isReservedActionShortcut('showPageAnnotation', windowClose)).toBe(false);
     expect(isReservedActionShortcut('showPageAnnotation', dockLaunch)).toBe(false);
@@ -124,6 +147,25 @@ describe('action shortcuts', () => {
       getItem: () => JSON.stringify({
         voiceInput: custom.showPageAnnotation,
         showPageAnnotation: custom.showPageAnnotation,
+      }),
+    })).toEqual(defaultActionShortcuts());
+    // Existing v1 storage without switchModel keeps saved shortcuts and adds the platform default.
+    expect(readActionShortcuts({
+      getItem: () => JSON.stringify({
+        voiceInput: custom.voiceInput,
+        showPageAnnotation: custom.showPageAnnotation,
+      }),
+    })).toEqual({
+      voiceInput: custom.voiceInput,
+      showPageAnnotation: custom.showPageAnnotation,
+      switchModel: defaultActionShortcuts().switchModel,
+    });
+    // Collisions with switchModel fall back cleanly to defaults.
+    expect(readActionShortcuts({
+      getItem: () => JSON.stringify({
+        voiceInput: custom.voiceInput,
+        showPageAnnotation: custom.showPageAnnotation,
+        switchModel: custom.voiceInput,
       }),
     })).toEqual(defaultActionShortcuts());
   });

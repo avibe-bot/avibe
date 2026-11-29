@@ -3991,6 +3991,8 @@ export const ChatPage: React.FC = () => {
               patchSaving={patchSaving}
               working={working}
               lockAgent={botConversation}
+              shortcutEnabled={voiceShortcutCanStart}
+              onReturnFocus={() => composerRef.current?.focusInput()}
             />
           )}
         />}
@@ -4703,12 +4705,17 @@ interface ChatRoutePickerProps {
    *  and moves only the model, effort, and speed (docs/plans/bots.md D5); the
    *  server refuses any other route. */
   lockAgent?: boolean;
+  /** True while this chat surface is visible and writable, so the switch-model
+   *  shortcut can open the picker. */
+  shortcutEnabled?: boolean;
+  /** Return keyboard focus to the chat composer after closing the picker via keyboard. */
+  onReturnFocus?: () => void;
 }
 
 // The live session's agent/model/effort picker, hosted by the composer's action
 // row: the route is "who answers the next message", so it sits beside Send.
 // Read-only sessions never mount it — their header names the frozen route.
-const ChatRoutePicker: React.FC<ChatRoutePickerProps> = ({ session, agents, defaultAgentName, onPatch, patchSaving, working, lockAgent = false }) => {
+const ChatRoutePicker: React.FC<ChatRoutePickerProps> = ({ session, agents, defaultAgentName, onPatch, patchSaving, working, lockAgent = false, shortcutEnabled = false, onReturnFocus }) => {
   const { t } = useTranslation();
   const api = useApi();
   const defaultAgent = defaultAgentName ? agents.find((agent) => agent.name === defaultAgentName) : null;
@@ -4789,6 +4796,8 @@ const ChatRoutePicker: React.FC<ChatRoutePickerProps> = ({ session, agents, defa
         // The latest choice is where the next new Session starts.
         void api.setFastModeDefault(speed === 'fast').catch(() => undefined);
       }}
+      shortcutEnabled={shortcutEnabled}
+      onReturnFocus={onReturnFocus}
     />
   );
 };
