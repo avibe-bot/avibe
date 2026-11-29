@@ -9,6 +9,28 @@ use iroh::{RelayMode, SecretKey, TransportAddr};
 use serde_json::{json, Value};
 use std::time::Duration;
 
+#[test]
+fn a_selection_gap_can_recover_once_before_its_original_deadline_but_a_refusal_is_final() {
+    use super::transport::{FaultCode, Reselection};
+    let at = Duration::from_millis;
+    let none = Err(FaultCode::PathUnselected);
+    let mut gap = Reselection::default();
+    assert_eq!(gap.observe(at(0), Ok(Lan(Ipv4))), Ok(Some(Lan(Ipv4))));
+    assert_eq!(gap.observe(at(10), none), Ok(None));
+    assert_eq!(gap.observe(at(2999), none), Ok(None));
+    assert_eq!(gap.observe(at(3009), Ok(Relay)), Ok(Some(Relay)));
+    assert_eq!(gap.observe(at(3100), none), Ok(None));
+    assert_eq!(gap.observe(at(6000), none), Ok(None));
+    assert!(gap.expired(at(6100)));
+    assert_eq!(gap.observe(at(6100), Ok(Relay)), Err(FaultCode::PathUnselected));
+    let mut waiting = Reselection::default();
+    assert_eq!(waiting.observe(at(1), none), Ok(None));
+    assert_eq!(
+        waiting.observe(at(2), Err(FaultCode::PathRefusedRelay)),
+        Err(FaultCode::PathRefusedRelay)
+    );
+}
+
 fn parse(addresses: Value, relay: Value) -> Option<Offer> {
     parse_relay_json(addresses, &relay.to_string())
 }
