@@ -158,6 +158,48 @@ private final class Browser: NSObject, WKNavigationDelegate {
                 "copied": copied.count, "attributes": attributes]
     }
 
+    /// The App launched in the background for a take has no page: the
+    /// session cookie must be readable from the account's persistent store
+    /// with no WebView on it. A persistent store nothing was ever loaded in
+    /// gets a session cookie through the cookie store, and it is read back
+    /// the same way, waited for 5 s at most; what was read seeds a private
+    /// store, whose view the caller then loads. Says whether the read
+    /// answered, in how many ms, and what it found; never a value.
+    /// Not covered: a cookie an earlier process wrote to disk.
+    func seedPrivateStoreFromAColdStore() async -> [String: Any] {
+        let cold = WKWebsiteDataStore(forIdentifier: UUID())
+        var properties: [HTTPCookiePropertyKey: Any] = [
+            .name: "__Host-vibe_remote_session", .value: "gate-cold", .domain: fixture.host, .path: "/",
+            .secure: "TRUE",
+        ]
+        properties[HTTPCookiePropertyKey("HttpOnly")] = "TRUE"
+        guard let cookie = HTTPCookie(properties: properties) else { return ["ok": false, "error": "no cookie made"] }
+        await cold.httpCookieStore.setCookie(cookie)
+        let started = ProcessInfo.processInfo.systemUptime
+        let read: [HTTPCookie]? = await withCheckedContinuation { continuation in
+            var answered = false
+            cold.httpCookieStore.getAllCookies { cookies in
+                guard !answered else { return }
+                answered = true
+                continuation.resume(returning: cookies)
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 5) {
+                guard !answered else { return }
+                answered = true
+                continuation.resume(returning: nil)
+            }
+        }
+        let elapsed = Int((ProcessInfo.processInfo.systemUptime - started) * 1000)
+        guard let read else { return ["ok": false, "error": "the cookie store did not answer in 5 s", "ms": elapsed] }
+        let own = read.filter { $0.name == "__Host-vibe_remote_session" && $0.domain == fixture.host }
+        let target = WKWebsiteDataStore.nonPersistent()
+        for cookie in own { await target.httpCookieStore.setCookie(cookie) }
+        otherStore = target
+        let attributes = own.first.map { "httpOnly=\($0.isHTTPOnly) secure=\($0.isSecure) path=\($0.path)" } ?? "none"
+        return ["ok": own.count == 1, "pageCookies": read.count, "matched": own.count, "ms": elapsed,
+                "attributes": attributes]
+    }
+
     /// The private store is released, as the App releases it with its client.
     func privateStoreRelease() { otherStore = nil }
 
@@ -1066,6 +1108,16 @@ final class WebKitProxyChangeTests: XCTestCase {
                     try await Task.sleep(for: .seconds(12))
                     let inFront = try await control("/gate-summary?host=\(fixture.host)&since=\(front)")
                     await browser.record("front-asked", inFront)
+                    if !busy {
+                        // And from a persistent store with no WebView on it.
+                        let coldMark = (try await control("/gate-mark"))["count"] as? Int ?? 0
+                        let cold = await browser.seedPrivateStoreFromAColdStore()
+                        await browser.record("cold-store-seeded", cold)
+                        browser.otherViewLoad("/api/csrf-token?id=cold", privateStore: true)
+                        try await Task.sleep(for: .seconds(4))
+                        let coldAsked = try await control("/gate-summary?host=\(fixture.host)&since=\(coldMark)")
+                        await browser.record("cold-asked", coldAsked)
+                    }
                 }
                 _ = try? await browser.observe("page-after", expression: "window.__gate.snapshot()")
             } catch { failure = error }
