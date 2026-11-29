@@ -1,0 +1,39 @@
+name: Design shot (one-off)
+
+on:
+  push:
+    branches:
+      - test/engine-channel-frames-3210
+
+permissions:
+  contents: read
+
+jobs:
+  capture-engine-channel-3210:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - name: Install UI dependencies and Chromium
+        working-directory: ui
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+      - name: Typecheck and capture 3.2.10 engine channel frames (zh/en, light, desktop/phone)
+        working-directory: ui
+        run: |
+          mkdir -p /tmp/engine-channel-3210-export
+          npm run typecheck:design
+          npm run design:shot -- --theme light --lang zh --out /tmp/engine-channel-3210-export/shots-zh --manifest /tmp/engine-channel-3210-export/frames-zh.json settings/engine-channel-3210 | tee /tmp/engine-channel-3210-export/shot-zh.jsonl
+          npm run design:shot -- --theme light --lang en --out /tmp/engine-channel-3210-export/shots-en --manifest /tmp/engine-channel-3210-export/frames-en.json settings/engine-channel-3210 | tee /tmp/engine-channel-3210-export/shot-en.jsonl
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: engine-channel-3210-frames
+          path: /tmp/engine-channel-3210-export
+          retention-days: 7
