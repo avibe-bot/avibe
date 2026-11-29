@@ -415,8 +415,9 @@ def failure_owner_session_id(session_id: Any, session_policy: Any, metadata: Any
 TASK_FAILURE_OWNER_KEY = "task_failure_owner"
 
 
-def snapshot_task_failure_owner(metadata: dict[str, Any], session_id: Any, session_policy: Any,
-                                run_id: str) -> dict[str, Any]:
+def snapshot_task_failure_owner(
+    metadata: dict[str, Any], session_id: Any, session_policy: Any, run_id: str,
+) -> dict[str, Any]:
     """Bind a deferred handoff to this fire, independently of its execution Session."""
     from storage.resource_access_service import RESOURCE_USER_CONTEXT_METADATA_KEY
 
@@ -2239,26 +2240,33 @@ def _owed_failure_notice_for_transition(
     }
 
 
+def _report_still_needs_handoff(session_id: str) -> Any:
+    """Shared teardown predicate: neither user cancellation nor a native write is refusal."""
+    from storage.delivery_states import RUN_CANCEL_RETIRE_STATES
+
+    return and_(
+        agent_runs.c.session_id == session_id,
+        agent_runs.c.status.in_(TEARDOWN_CONDEMNED_RUN_STATUSES),
+        func.coalesce(agent_runs.c.cancel_requested, 0) == 0,
+        or_(agent_runs.c.delivery_id.is_(None), exists().where(
+            message_deliveries.c.id == agent_runs.c.delivery_id,
+            message_deliveries.c.session_id == session_id,
+            message_deliveries.c.state.in_(RUN_CANCEL_RETIRE_STATES),
+        )),
+    )
+
+
 def fail_unadmitted_reports_for_session_teardown(conn: Any, session_id: str, *, now: str) -> None:
     """A removed owner cannot accept these reports. Leave one notice on the report
     itself before teardown blanket-cancels the Session's remaining work. Neither an
     explicit cancellation nor a potentially accepted native submission is a refusal.
     Both teardown callers already hold the SQLite writer.
     """
-    from storage.delivery_states import RUN_CANCEL_RETIRE_STATES
-
     rows = conn.execute(
         select(agent_runs.c.id, agent_runs.c.run_type, agent_runs.c.source_kind,
                agent_runs.c.parent_run_id, agent_runs.c.metadata_json)
-        .where(agent_runs.c.session_id == session_id,
-               agent_runs.c.status.in_(TEARDOWN_CONDEMNED_RUN_STATUSES),
-               func.coalesce(agent_runs.c.cancel_requested, 0) == 0,
-               or_(agent_runs.c.run_type == "watch", agent_runs.c.source_kind == "harness_failure_report"),
-               or_(agent_runs.c.delivery_id.is_(None), exists().where(
-                   message_deliveries.c.id == agent_runs.c.delivery_id,
-                   message_deliveries.c.session_id == session_id,
-                   message_deliveries.c.state.in_(RUN_CANCEL_RETIRE_STATES),
-               )))
+        .where(_report_still_needs_handoff(session_id),
+               or_(agent_runs.c.run_type == "watch", agent_runs.c.source_kind == "harness_failure_report"))
     ).mappings().all()
     failed = []
     for row in rows:
@@ -2291,15 +2299,8 @@ def rearm_notices_for_escalations_canceled_with_session(
     the silent direction, which is the one direction the design refuses. The accepted
     crash window biases towards BOTH reports; this must not bias towards neither.
 
-    The notice ladder is the right fallback precisely because it does not need the
-    session: a notice is delivered to the scope, not into a conversation.
-
-    Escalations teardown has merely condemned count too, not only the ones it
-    terminalizes on the spot (``TEARDOWN_CONDEMNED_RUN_STATUSES``). A turn already
-    under way is the worse case, since it can have reported nothing yet while looking
-    like it will. Re-arming one that did manage to report costs a duplicate, which is
-    the bias the design already accepts; the alternative costs silence, which it does
-    not.
+    A report already accepted by its owner needs no fallback. A scheduler claim,
+    on the other hand, can still be awaiting native admission when teardown starts.
 
     MUST be called inside the SAME transaction as the cancel it compensates for. Two
     commits are not one decision: a teardown that committed the cancel and then failed
@@ -2316,13 +2317,7 @@ def rearm_notices_for_escalations_canceled_with_session(
     doomed = (
         conn.execute(
             select(agent_runs.c.id, agent_runs.c.parent_run_id)
-            .where(agent_runs.c.session_id == normalized)
-            .where(agent_runs.c.run_type == "task_escalation")
-            # Not just the queued ones. An escalation the executor had already claimed
-            # is condemned by this same teardown, only terminalized later and
-            # elsewhere -- and it is the worse case, because a turn killed mid-flight
-            # can have reported nothing while still looking like it was under way.
-            .where(agent_runs.c.status.in_(TEARDOWN_CONDEMNED_RUN_STATUSES))
+            .where(_report_still_needs_handoff(normalized), agent_runs.c.run_type == "task_escalation")
         )
         .all()
     )
@@ -5922,27 +5917,6 @@ class SQLiteBackgroundTaskStore:
 
         return self.merge_running_run_metadata(
             run_id, COMMAND_WORKER_METADATA_KEY, identity
-        )
-
-    def record_command_snapshot(
-        self,
-        run_id: str,
-        snapshot: Optional[dict[str, Any]],
-    ) -> bool:
-        """Re-stamp what this run is ABOUT TO RUN, over what its enqueue predicted.
-
-        The enqueue writes the snapshot from the definition row as it stood then, but
-        the executor re-reads the definition after claiming the run -- so an edit
-        committed in the enqueue-to-claim window left the run naming command A while
-        command B ran, and the notice, the escalation prompt and the Workbench run
-        detail all repeated that wrong answer with the authority of a snapshot.
-
-        Called from the execution path with the exact definition instance being
-        executed, which is the only object that can settle the question.
-        """
-
-        return self.merge_running_run_metadata(
-            run_id, COMMAND_SNAPSHOT_METADATA_KEY, snapshot
         )
 
     def list_running_command_workers(self) -> list[dict[str, Any]]:

@@ -87,6 +87,84 @@ def test_archive_does_not_invent_a_fallback_for_declined_or_possibly_accepted_wo
     assert db.owed_failure_notice(report.id) is None
 
 
+@pytest.mark.parametrize(("report_state", "parent_settled", "teardown"), [
+    ("accepted", True, "archive"), ("accepted", False, "delete"),
+    ("cancel_requested", True, "delete"), ("cancel_requested", False, "archive"),
+    ("unadmitted", False, "archive"),
+])
+def test_command_escalation_teardown_rearms_only_a_report_the_owner_never_received(
+    tmp_path: Path, report_state: str, parent_settled: bool, teardown: str,
+) -> None:
+    """SCT-005: a Run can still be running after native acceptance or intentional cancellation.
+
+    Losing the recipient in that window must not resurrect the parent's notice,
+    even if its command outcome commits after the teardown. An unadmitted child
+    provides the control: it really does need the late-settlement marker.
+    """
+    from storage import message_deliveries as deliveries
+    from tests.test_harness_failure_visibility import _workbench_session
+
+    requests = TaskExecutionStore()
+    db = requests.sqlite_backend
+    owner = "sesCommandCreator"
+    _workbench_session(owner, project="proj-command-owner")
+    service = _execution_service(tmp_path, _live_turn_dispatcher()[0], db, requests)
+    # The command runs without a Session; only its report belongs to the creator.
+    parent = requests.enqueue_hook_send(
+        run_type="scheduled", session_key="", prompt="nightly job", source_kind="scheduler",
+        metadata={"on_failure": "agent", "created_by": {"caller": {"session_id": owner}}},
+    )
+    claimed_parent = requests.claim(parent.id)
+    child = requests.enqueue_hook_send(
+        run_type="task_escalation", session_policy="existing", session_id=owner, session_key="",
+        prompt="handle command failure", source_kind="scheduler", parent_run_id=parent.id,
+    )
+    assert requests.claim(child.id)
+
+    def settle_parent():
+        requests.complete(claimed_parent, ok=False, error="command exited 7", escalation_run_id=child.id)
+        assert requests.get_run(parent.id)["status"] == "failed"
+
+    if parent_settled:
+        settle_parent()
+        assert db.owed_failure_notice(parent.id) is None
+    if report_state == "accepted":
+        with db.engine.begin() as conn:
+            scope = conn.scalar(select(agent_sessions.c.scope_id).where(agent_sessions.c.id == owner))
+            delivery = enqueue_queued(conn, scope_id=scope, session_id=owner, text=child.prompt)
+            assert attach_agent_run_delivery_in_connection(conn, child.id, session_id=owner, delivery_id=delivery["id"])
+            turn = deliveries.claim_start_batch(conn, turn_id="trnEscalation", session_id=owner,
+                                                backend="codex", deliveries=[delivery], dispatch_text=child.prompt)["turn"]
+            assert deliveries.bind_native_start(conn, turn["id"], expected_version=turn["version"],
+                                                runtime_key="rt", runtime_turn_id="rt-turn", native_turn_id="native")
+            [accepted] = deliveries.materialize_start_acceptance(conn, turn_id=turn["id"], evidence={"kind": "native_start"})
+            assert accepted["state"] == "accepted"
+    elif report_state == "cancel_requested":
+        assert db.cancel_run(child.id)
+        assert requests.get_run(child.id)["cancel_requested"]
+    assert requests.get_run(child.id)["status"] == "running"
+
+    with db.engine.begin() as conn:
+        if teardown == "archive":
+            archive_session(conn, owner)
+        else:
+            assert _delete_agent_session_rows(conn, select(agent_sessions.c.id).where(agent_sessions.c.id == owner),
+                                              reclaim_mode=RECLAIM_PAUSE, reclaim_reason="new_session") == 1
+    owes_notice = report_state == "unadmitted"
+    if not parent_settled:
+        marker = requests.get_run(parent.id)["metadata"].get("unavailable_escalation_run_id")
+        assert marker == (child.id if owes_notice else None)
+        settle_parent()
+    assert bool(db.owed_failure_notice(parent.id)) == owes_notice
+    if owes_notice:
+        db.update_owed_failure_notice(parent.id, next_attempt_at=None)
+    asyncio.run(service._drain_failure_notices())
+    asyncio.run(service._drain_failure_notices())
+    notices = [m for m in _persisted_messages() if m["session_id"] == WORKSPACE_NOTICE_SESSION_ID]
+    assert len(notices) == int(owes_notice)
+    assert not requests.list_pending()
+
+
 @pytest.mark.parametrize("kind", ["watch", "task_escalation"])
 @pytest.mark.parametrize("delivery_owned", [False, True])
 def test_legacy_report_is_durably_bound_to_creator_at_claim_not_only_in_memory(tmp_path: Path, kind: str, delivery_owned: bool):
