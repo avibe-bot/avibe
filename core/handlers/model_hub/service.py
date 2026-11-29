@@ -35,6 +35,7 @@ from config.v2_config import (
     is_model_hub_model_id,
     model_hub_fixed_menu_ids,
     ModelHubHostedToolConfig,
+    ModelHubSourceFilterPolicy,
     ModelHubMenuConfig,
     ModelHubModelConfig,
     ModelHubRouteConfig,
@@ -7849,24 +7850,64 @@ class ModelHubService:
         """One hook runner/status owner for hosted calls and Vibey's local tool results."""
         return self._source_filter_hooks
 
+    @staticmethod
+    def _source_filter_entries(session_ids: tuple[str, ...]) -> list[dict]:
+        from core.services.sessions import source_filter_session_entries
+
+        if not session_ids:
+            return []
+        with get_cached_sqlite_engine().connect() as conn:
+            return source_filter_session_entries(conn, session_ids)
+
     def source_filter_status(self) -> dict:
-        """Settings › Experimental › Source filter: the switch, the hook folder and each script's state."""
+        """Owner settings, including retained selections and their current eligibility."""
+        setting = hosted_tool_setting(self.store.load(), "web_search")
+        policy = setting.effective_source_filter
+        entries = self._source_filter_entries(policy.session_ids)
+        return {
+            **policy.to_payload(), "selected_sessions": entries, "selected_count": len(entries),
+            "eligible_count": sum(entry["selectable"] for entry in entries),
+            **self._source_filter_hooks.status(),
+        }
 
-        config = self.store.load()
-        return {"enabled": hosted_tool_setting(config, "web_search").source_filter, **self._source_filter_hooks.status()}
+    def source_filter_sessions(self, payload: dict) -> dict:
+        from core.services.sessions import list_source_filter_sessions
 
-    async def set_source_filter(self, enabled: object) -> dict:
-        """Turn the experiment on or off; it applies from the next turn."""
+        if not isinstance(payload, dict) or set(payload) - {"q", "include_background", "page", "limit"}:
+            raise ModelHubError("invalid_parameter", status=400)
+        q = payload.get("q", "")
+        background = payload.get("include_background", False)
+        page, limit = payload.get("page", 1), payload.get("limit", 50)
+        if (
+            not isinstance(q, str) or len(q) > 200 or not isinstance(background, bool)
+            or type(page) is not int or not 1 <= page <= 1_000_000
+            or type(limit) is not int or not 1 <= limit <= 100
+        ):
+            raise ModelHubError("invalid_parameter", status=400)
+        with get_cached_sqlite_engine().connect() as conn:
+            return list_source_filter_sessions(conn, q=q, include_background=background, page=page, limit=limit)
 
-        if not isinstance(enabled, bool):
+    async def set_source_filter(self, payload: object) -> dict:
+        """Merge only supplied fields. Off retains scope/list; the next Turn freezes the result."""
+        if not isinstance(payload, dict) or not payload or set(payload) - {"enabled", "scope", "session_ids"}:
             raise ModelHubError("invalid_parameter", status=400)
         async with self._mutation_lock:
-            # The config grows with use: read it off the controller loop.
             previous = await asyncio.to_thread(self.store.load)
             setting = hosted_tool_setting(previous, "web_search")
-            if setting.source_filter != enabled:
+            current = setting.effective_source_filter
+            try:
+                policy = ModelHubSourceFilterPolicy.from_payload({**current.to_payload(), **payload})
+            except ValueError:
+                raise ModelHubError("invalid_parameter", status=400) from None
+            added = tuple(session_id for session_id in policy.session_ids if session_id not in current.session_ids)
+            entries = await asyncio.to_thread(self._source_filter_entries, added)
+            if any(not entry["selectable"] for entry in entries):
+                raise ModelHubError("invalid_parameter", status=400)
+            if policy != current or setting.source_filter_policy is None:
                 config = await asyncio.to_thread(self._clone_config, previous)
-                config.hosted_tools["web_search"] = replace(setting, source_filter=enabled)
+                config.hosted_tools["web_search"] = replace(
+                    setting, source_filter=policy.enabled and policy.scope == "all", source_filter_policy=policy,
+                )
                 await self._commit_synced(previous, config)
         return await asyncio.to_thread(self.source_filter_status)
 
@@ -8354,10 +8395,18 @@ class ModelHubService:
         decision = classify_outcome(replace(outcome, stream_started=False))
         return decision.action in {"fallback", "refresh"}
 
-    def freeze_turn_hosted_tools(self, config: ModelHubConfig) -> TurnHostedTools:
-        """What a Vibey turn's first resolution freezes: its tools, executor orders and image models (§3.4)."""
+    def freeze_turn_hosted_tools(self, config: ModelHubConfig, *, session_id: str | None = None) -> TurnHostedTools:
+        """First-resolution snapshot; a Session lookup is needed only when the policy includes it."""
+        from core.services.sessions import source_filter_session_eligible
 
-        return freeze_turn_tools(config, evidence=self.hosted_evidence(), spec_for=hosted_tool_spec)
+        active = False
+        policy = hosted_tool_setting(config, "web_search").effective_source_filter
+        if policy.includes(session_id):
+            with get_cached_sqlite_engine().connect() as conn:
+                active = source_filter_session_eligible(conn, session_id)
+        return freeze_turn_tools(
+            config, evidence=self.hosted_evidence(), spec_for=hosted_tool_spec, source_filter=active,
+        )
 
     def hosted_tools_for_hop(
         self, source: ModelHubSourceConfig, model_id: str, turn: TurnHostedTools,

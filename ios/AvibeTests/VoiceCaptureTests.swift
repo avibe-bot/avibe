@@ -1318,6 +1318,79 @@ final class VoiceCaptureTests: XCTestCase {
         XCTAssertEqual(controller.unsentCount, 0)
     }
 
+    /// What was said is never lost: a take sent straight from the stop is on
+    /// disk before its first send. The App ending while it is on its way
+    /// (here, during its transcription) leaves it for the next run, which
+    /// sends it once.
+    func testATakeOnItsFirstSendSurvivesTheAppEnding() async {
+        let before = World()
+        before.instance.dictationID = "ios-action-first-send"
+        before.instance.holdTranscribe = true
+        let ended = before.controller()
+        _ = await ended.toggle()
+        before.audio?.duration = 3
+        let stop = Task { await ended.toggle() }
+        await before.instance.untilHolding()
+        let entry = VoiceCaptureOutbox(directory: before.outboxDirectory).entries().first
+        XCTAssertEqual(entry?.dictationID, "ios-action-first-send")
+        XCTAssertEqual(entry?.posted, false)
+
+        // The App ends here; a new run starts.
+        let after = World()
+        after.outboxDirectory = before.outboxDirectory
+        let controller = after.controller()
+        await controller.restoreOutbox()
+        XCTAssertEqual(after.madeWith, ["ios-action-first-send"])
+        XCTAssertEqual(after.instance.sent, ["hello"])
+        XCTAssertEqual(controller.unsentCount, 0)
+        XCTAssertTrue(VoiceCaptureOutbox(directory: after.outboxDirectory).entries().isEmpty)
+        stop.cancel()
+    }
+
+    /// With the outbox full, a take on its first send takes no kept take's
+    /// place: it stays in memory and is sent, and every kept take stays.
+    func testATakeOnItsFirstSendNeverDisplacesAKeptTake() async {
+        let world = World()
+        let outbox = VoiceCaptureOutbox(directory: world.outboxDirectory)
+        let controller = world.controller()
+        // Kept for the user (not turned into text): nothing retries them, so
+        // the next take is sent straight from its stop.
+        world.instance.transcribeResult = .failure(Failure.server(500, nil))
+        for _ in 0..<VoiceCaptureOutbox.maximumEntries {
+            _ = await controller.toggle()
+            world.audio?.duration = 3
+            _ = await controller.toggle()
+        }
+        let kept = Set(outbox.entries().map(\.id))
+        XCTAssertEqual(kept.count, VoiceCaptureOutbox.maximumEntries)
+
+        world.instance.transcribeResult = .success("hello")
+        world.instance.holdTranscribe = true
+        let stop = Task {
+            _ = await controller.toggle()
+            world.audio?.duration = 3
+            _ = await controller.toggle()
+        }
+        await world.instance.untilHolding()
+        XCTAssertEqual(Set(outbox.entries().map(\.id)), kept, "no kept take gave way")
+        world.instance.holdTranscribe = false
+        world.instance.release()
+        await stop.value
+        XCTAssertEqual(world.instance.sent, ["hello"])
+        XCTAssertEqual(Set(outbox.entries().map(\.id)), kept)
+    }
+
+    /// A take that went leaves nothing on disk: the next run sends nothing.
+    func testASentTakeLeavesNothingForTheNextRun() async {
+        let world = World()
+        let controller = world.controller()
+        _ = await controller.toggle()
+        world.audio?.duration = 3
+        _ = await controller.toggle()
+        XCTAssertEqual(world.instance.sent, ["hello"])
+        XCTAssertTrue(VoiceCaptureOutbox(directory: world.outboxDirectory).entries().isEmpty)
+    }
+
     /// The order survives the App being ended: a new run finds the takes,
     /// with their transcription ids, and sends them oldest first.
     func testUnsentTakesSurviveARelaunchInOrder() async {

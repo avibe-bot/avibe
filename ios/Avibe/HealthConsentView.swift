@@ -20,6 +20,11 @@ struct HealthConsentView: View {
         return ListFormatter.localizedString(byJoining: labels)
     }
 
+    /// What the page says before Allow, each its own section, in order: who can read the
+    /// data, and where it may go next (Product, 11-30; Guideline 5.1.2(i): on the page
+    /// itself, not only behind the details button).
+    static let disclosures = ["health.access_summary", "health.ai_services"]
+
     var body: some View {
         NavigationStack {
             Form {
@@ -39,8 +44,11 @@ struct HealthConsentView: View {
                 Section {
                     Text(String.localizedStringWithFormat(String(localized: "health.summary"), request.target.name))
                 }
-                Section {
-                    Text(String(localized: "health.access_summary"))
+                ForEach(Self.disclosures, id: \.self) { key in
+                    Section {
+                        Text(String(localized: String.LocalizationValue(key)))
+                            .accessibilityIdentifier(key)
+                    }
                 }
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
