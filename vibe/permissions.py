@@ -241,7 +241,7 @@ def _require_nonnegative_integer(value: Any) -> None:
         _invalid_response()
 
 
-def _is_backend_unavailable_status(status: int) -> bool:
+def is_backend_unavailable_status(status: int) -> bool:
     return status >= 500 or status in _CACHE_FALLBACK_HTTP_STATUSES
 
 
@@ -1088,11 +1088,11 @@ def _backend_request(
     try:
         parsed = response.json()
     except ValueError as exc:
-        if _is_backend_unavailable_status(response.status_code):
+        if is_backend_unavailable_status(response.status_code):
             raise PermissionsUnavailableError("permissions_backend_unavailable") from exc
         raise PermissionsInvalidResponseError("permissions_backend_invalid_response") from exc
     if not isinstance(parsed, dict):
-        if _is_backend_unavailable_status(response.status_code):
+        if is_backend_unavailable_status(response.status_code):
             raise PermissionsUnavailableError("permissions_backend_unavailable")
         raise PermissionsInvalidResponseError("permissions_backend_invalid_response")
     if not response.ok:
@@ -1129,7 +1129,7 @@ def get_current_permissions(config: V2Config | None = None) -> PermissionsProjec
             return cached
         raise
     except PermissionsBackendError as exc:
-        if _is_backend_unavailable_status(exc.status):
+        if is_backend_unavailable_status(exc.status):
             cached = _read_pairing_bound_cache(instance_id, pairing_guard)
             if cached is not None:
                 return cached

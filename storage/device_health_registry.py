@@ -84,6 +84,10 @@ def queue_disconnect(conn, binding, subject, device, *, sids, remove_pairing, co
         # A full unpair (1) is never lowered to codes-only (2).
         intent = case((links.c.cleanup_pending == 1, 1), else_=2) if codes_only else 1
         conn.execute(links.update().where(*scope).values(cleanup_pending=intent, ticket_hash=None))
+        if not codes_only:
+            from storage.mobile_read_proof import invalidate_device_locked
+            for mid in targets:
+                invalidate_device_locked(mid)
     return targets
 
 

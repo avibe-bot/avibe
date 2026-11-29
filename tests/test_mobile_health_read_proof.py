@@ -1,0 +1,208 @@
+"""Only the service sweep can open the bounded offline read window."""
+from time import time
+from types import SimpleNamespace
+
+import pytest
+
+from config.v2_config import V2Config
+from core.handlers import mobile_health
+from core.mobile_health_contract import MobileError
+from storage import device_health_owner_checks, device_health_registry, mobile_read_proof
+from storage.db import get_cached_sqlite_engine
+from tests.test_mobile_health import clock, mobile_http, store, upload_payload  # noqa: F401
+from tests.test_mobile_health_owner_subject import SUBJECT, counts, link_device, new_pair, subject_identity
+from vibe import cli, cli_mobile, permissions, runtime
+from vibe.account_session_revoke import pairing_epoch
+from vibe.binding_admission import reset_intent_path
+from vibe.remote_access import device_binding
+
+
+def sweep():
+    mobile_health.maintenance_pass(None, check_eligibility=True)
+
+
+def run(*args):
+    return cli_mobile.execute(cli.build_parser().parse_args(['mobile', 'health', *args]))
+
+
+@pytest.fixture
+def paired_service(store, mobile_http, monkeypatch):
+    _, projection = mobile_http
+    projection['access']['owner']['user_id'] = SUBJECT
+    paired, _ = new_pair(store, subject_identity())
+    store.upload(store.authenticate(paired['credential'], subject_identity()), upload_payload())
+    link_device(paired['device_id'])
+    ticks = [1000.0]
+    monkeypatch.setattr(mobile_read_proof, 'suspend_elapsed', lambda: ticks[0])
+    runtime.acquire_service_instance_lock()  # autouse fixture supplies an isolated instance home
+    try:
+        yield ticks, projection, paired['device_id']
+    finally:
+        runtime.release_service_instance_lock()
+
+
+def offline(monkeypatch):
+    calls = []
+
+    def cached(cfg):
+        calls.append(cfg)
+        return SimpleNamespace(source='cache')
+
+    monkeypatch.setattr(permissions, 'get_current_permissions', cached)
+    return calls
+
+
+def test_cold_cli_reads_service_proof_without_network(store, paired_service, monkeypatch, record_property):
+    """The CLI has neither the service's process state nor pytest's in-process mocks."""
+    import json
+    import subprocess
+    import sys
+    from time import perf_counter
+    from vibe.connection_settings import suspend_elapsed
+
+    monkeypatch.setattr(mobile_read_proof, 'suspend_elapsed', suspend_elapsed)
+    sweep()
+    program = """import sys
+from unittest.mock import patch
+from vibe.cli import main
+with patch('socket.socket.connect', side_effect=AssertionError('unexpected network connection')):
+    main()
+"""
+    for op in ('status', 'read'):
+        start = perf_counter()
+        result = subprocess.run([sys.executable, '-c', program, 'mobile', 'health', op],
+                                capture_output=True, check=True, text=True, timeout=10)
+        record_property(f'cold_{op}_seconds', round(perf_counter() - start, 3))
+        payload = json.loads(result.stdout)
+        assert payload['ok'] and (payload['read_allowed'] if op == 'status' else payload['metrics'])
+
+
+def test_only_service_sweep_admits_local_status_and_audited_read(store, paired_service, monkeypatch):
+    ticks, _, mid = paired_service
+    run('status')  # ordinary live checks never mint
+    with monkeypatch.context() as m:
+        calls = offline(m)
+        assert not run('status')['read_allowed'] and len(calls) == 1
+    sweep()
+    calls = offline(monkeypatch)
+    sweep()  # an outage neither revokes nor extends existing proof
+    assert len(calls) == 1
+    ticks[0] += 179.999
+    assert run('status')['device']['id'] == mid
+    result = run('read', '--metric', 'steps', '--from', '2026-11-18', '--to', '2026-11-18')
+    assert result['metrics']['steps']['items'][0]['value'] is not None
+    with store.transaction() as db:
+        assert db.execute("SELECT device_id FROM accesses WHERE operation='health.read'").fetchall()[0][0] == mid
+    assert len(calls) == 1
+    with pytest.raises(MobileError, match='instance_eligibility_unavailable'):
+        run('read', '--refresh', '--no-callback')
+    assert len(calls) == 2
+    ticks[0] = 1180
+    assert not run('status')['read_allowed'] and len(calls) == 3
+
+
+@pytest.mark.parametrize('change', ['epoch', 'binding', 'reset', 'stopped', 'revoke', 'replace', 'full-intent',
+                                    'owner-check', 'codes-only', 'unrelated', 'legacy-request', 'legacy-code'])
+def test_fenced_snapshot_or_live_fallback(store, paired_service, monkeypatch, change):
+    _, _, mid = paired_service
+    cfg = V2Config.load()
+    sweep()
+    with monkeypatch.context() as m:
+        assert run('status')['read_allowed']
+        calls = offline(m)
+        assert run('status')['read_allowed'] and not calls
+    if change in ('epoch', 'binding'):
+        setattr(cfg.remote_access.vibe_cloud, 'instance_secret' if change == 'epoch' else 'session_secret', 'changed')
+        cfg.save()
+    elif change == 'reset':
+        reset_intent_path().write_text('{}')
+    elif change == 'stopped':
+        runtime.release_service_instance_lock()
+    elif change in ('revoke', 'replace'):
+        store.revoke(device_id=mid)
+        if change == 'replace':
+            new_pair(store, subject_identity())
+    elif change.startswith('legacy'):
+        with store.transaction() as db:
+            if change == 'legacy-request':
+                db.execute("UPDATE requests SET owner_subject=NULL,device_id=NULL,consent_device_id=NULL,state='queued'")
+            else:
+                db.execute("INSERT INTO pairings(code_hash,request_id,instance_id,owner,expires_at) "
+                           "VALUES('unproven','none','inst_123','legacy','2099')")
+    else:
+        with get_cached_sqlite_engine().begin() as reg:
+            binding = device_binding(cfg)
+            if change == 'owner-check':
+                device_health_owner_checks.queue(reg, binding=binding, epoch=pairing_epoch(cfg), subject=SUBJECT,
+                                                 device='synthetic-phone', email='', now=int(time()))
+            else:
+                targets = device_health_registry.queue_disconnect(
+                    reg, binding, SUBJECT, 'other' if change == 'unrelated' else 'synthetic-phone',
+                    sids=[], remove_pairing=True, codes_only=change == 'codes-only')
+                assert targets == ([] if change == 'unrelated' else [mid])
+        sweep()  # cannot mint over a pending intent
+    calls = offline(monkeypatch)
+    allowed = change in ('unrelated', 'codes-only')
+    assert run('status')['read_allowed'] is allowed
+    # The reset marker refuses before network; every other ineligible case tries live.
+    assert len(calls) == (0 if allowed or change == 'reset' else 1)
+
+
+def test_request_time_counts_even_for_a_slow_successful_sweep(paired_service, monkeypatch):
+    ticks, projection, _ = paired_service
+    def slow(_):
+        ticks[0] += 180
+        return SimpleNamespace(source='live', projection=projection)
+    monkeypatch.setattr(permissions, 'get_current_permissions', slow)
+    sweep()
+    calls = offline(monkeypatch)
+    assert not run('status')['read_allowed'] and len(calls) == 1
+
+
+def test_deferred_verifier_on_another_link_can_invalidate_current_proof(store, paired_service, monkeypatch):
+    _, projection, mid = paired_service
+    sweep()
+    link_device('ended', subject='former')
+    cfg = V2Config.load()
+    with get_cached_sqlite_engine().begin() as reg:
+        device_health_owner_checks.queue(reg, binding=device_binding(cfg), epoch=pairing_epoch(cfg), subject='former',
+                                         device='synthetic-phone', email='', now=int(time()))
+    with monkeypatch.context() as m:
+        calls = offline(m)
+        assert run('status')['read_allowed'] and not calls  # Queue targets the ended link, not this phone.
+    projection['access']['owner']['user_id'] = 'different'
+    assert device_health_owner_checks.run_once(lambda: cfg)
+    calls = offline(monkeypatch)
+    assert not run('status')['read_allowed'] and len(calls) == 1
+    assert store.active_device()['id'] == mid and counts(store)[0] == 2
+
+
+@pytest.mark.parametrize('bad', ['transfer', '401', '403', 'malformed', 'missing-subject'])
+def test_negative_observation_vetoes_even_a_late_success(store, paired_service, monkeypatch, bad):
+    _, projection, mid = paired_service
+    sweep()
+    live = SimpleNamespace(source='live', projection=projection)
+    def delayed(cfg):
+        # A second process's Health observation while the old sweep waits for its GET.
+        def negative(_):
+            if bad in ('401', '403'):
+                raise permissions.PermissionsBackendError(int(bad))
+            if bad == 'malformed':
+                raise permissions.PermissionsInvalidResponseError('invalid')
+            owner = {'user_id': 'other'} if bad == 'transfer' else {'email': 'old@test.invalid'}
+            return SimpleNamespace(source='live', projection={**projection, 'access': {'owner': owner}})
+        with monkeypatch.context() as m:
+            m.setattr(permissions, 'get_current_permissions', negative)
+            if bad == 'transfer':
+                mobile_health.current_identity(store, retire=False)
+            elif bad == 'missing-subject':
+                mobile_health.live_owner()  # standalone status preflight
+            else:
+                with pytest.raises(MobileError):
+                    mobile_health.live_owner()
+        return live
+    monkeypatch.setattr(permissions, 'get_current_permissions', delayed)
+    sweep()
+    calls = offline(monkeypatch)
+    assert not run('status')['read_allowed'] and len(calls) == 1
+    assert store.active_device()['id'] == mid and counts(store)[0] == 2

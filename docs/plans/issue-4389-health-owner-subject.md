@@ -100,6 +100,43 @@ server DELETE fails. Unproven ownership still blocks that DELETE, so iPhone-only
 disconnect does not replace the instance-side recovery. This change does not
 relax device revocation authority or modify iOS cleanup behavior.
 
+## Bounded proof for local reads (#4510)
+
+On a personal instance, plain `health status` and `health read` may use the
+paired service's most recent successful live check. Only its minute sweep can
+issue proof. Age is measured from **before** the GET, on a suspend-inclusive
+clock of the same boot: `0 <= age < 180 seconds`. This allows one missed sweep
+plus jitter. An outage never extends that window. `read --refresh`, upload,
+connect and all other live checks stay live; explicit revoke still works offline.
+
+The private Health directory holds one owner-only, value-free record. The CLI
+checks the issuing process's start token **and** ownership of the instance's
+service lock: a restart, rollback, reboot or unverifiable generation is a miss.
+Old versions ignore the record. As for the private schema, switch all runtime
+writers together; a mix of independently installed verifiers is not supported.
+The new service must sweep before the new reader can use proof again. This
+uses existing local process identity and locks rather than introducing an IPC
+operation that would still require a durable cross-process invalidation fence.
+
+The config, registry and private-store fences cover the instance and pairing
+epoch, device binding, reset intent, exact active enrollment, immutable owner
+subject, history owner and any unresolved legacy candidates. Queuing a full
+disconnect or deferred owner check invalidates that device's proof immediately;
+code-only cleanup and unrelated devices do not. Health live verifiers, including
+status preflight and non-retiring/deferred checks, invalidate contrary proof
+without deleting data. A sweep reserves its slot before I/O, so an older
+answer cannot publish over a committed invalidation. A fast-path read checks
+proof after cleanup and lock acquisition and audits the result in the same
+private transaction. On a miss the ordinary live path (including the status
+preflight and `legacy_owner_unproven` recovery) is unchanged.
+
+The accepted exposure is time, not volume: a transfer known only to Cloud may
+leave metadata and retained Health values readable through the CLI for less
+than three minutes. Queries can cover earlier phones and span all retained
+history. This grants no sync, refresh or remote access. Same-user arbitrary
+shell code can already read/change private SQLite and can also forge this
+metadata; neither the service lock nor the proof authenticates a human caller.
+
 ## Validation
 
 `tests/test_mobile_health_owner_subject.py` covers email changes/null email,

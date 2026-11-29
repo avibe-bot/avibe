@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from datetime import date, datetime, timedelta, timezone
 import hashlib
 import json
@@ -953,9 +953,20 @@ class MobileStore:
         if expired:
             publish_mobile_schedule_changed()
 
-    def status(self) -> dict:
-        self.cleanup()
-        with self.transaction() as conn:
+    @staticmethod
+    def read_owner_settled(conn, subject):
+        now = _now()
+        return (conn.execute('SELECT 1 FROM history_owner WHERE id=1 AND owner_subject=?', (subject,)).fetchone()
+                and not conn.execute('SELECT 1 FROM devices WHERE owner_subject IS NULL AND revoked_at IS NULL '
+                                     'UNION ALL SELECT 1 FROM requests WHERE owner_subject IS NULL '
+                                     "AND state IN ('queued','claimed') AND expires_at>? "
+                                     'UNION ALL SELECT 1 FROM pairings WHERE owner_subject IS NULL AND expires_at>? '
+                                     'LIMIT 1', (now, now)).fetchone())
+
+    def status(self, *, conn=None) -> dict:
+        if conn is None:
+            self.cleanup()
+        with self.transaction() if conn is None else nullcontext(conn) as conn:
             device = self.active_device(conn)
             if device is None:
                 return {"connected": False, "metrics": {}}
@@ -974,10 +985,10 @@ class MobileStore:
                 "live": bool(device["polling_until"] and device["polling_until"] > _now()),
             }
 
-    def calendar_today(self) -> date:
+    def calendar_today(self, *, conn=None) -> date:
         """Relative CLI windows use the phone's local daily calendar."""
         from zoneinfo import ZoneInfo
-        with self.transaction() as conn:
+        with self.transaction() if conn is None else nullcontext(conn) as conn:
             device = self.active_device(conn)
             manifest = json.loads(device["manifest"]) if device and device["manifest"] else {}
             zone = manifest.get("timezone")
@@ -991,15 +1002,16 @@ class MobileStore:
         return now.astimezone(ZoneInfo(zone) if zone else None).date()
 
     def read(self, names: list[str], start: str, end: str, *, caller: str, session_id=None,
-             max_age: float | None = None) -> dict:
+             max_age: float | None = None, conn=None) -> dict:
         from core.mobile_health_contract import day
         metrics(names)
         first, last = day(start), day(end)
         if not 0 <= (last - first).days < 30:
             raise MobileError("invalid_period")
-        self.cleanup()
+        if conn is None:
+            self.cleanup()
         now = _now()
-        with self.transaction() as conn:
+        with self.transaction() if conn is None else nullcontext(conn) as conn:
             device = self.active_device(conn)
             if not device:
                 raise MobileError("not_connected", 409)

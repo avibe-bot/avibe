@@ -23,12 +23,15 @@ def queue(conn, *, binding, epoch, subject, device, email, now):
         stmt = insert(checks).values(mobile_id=mid, **values)
         conn.execute(stmt.on_conflict_do_update(index_elements=['mobile_id'], set_=values))
         conn.execute(links.update().where(links.c.mobile_id == mid).values(ticket_hash=None))
+        from storage.mobile_read_proof import invalidate_device_locked
+        invalidate_device_locked(mid)
 
 
 def run_once(load_config):
     from config.v2_config import config_file_lock
     from storage.mobile_store import MobileStore
-    from vibe import permissions
+    from core.handlers.mobile_health import live_owner
+    from core.mobile_health_contract import MobileError
     from vibe.account_session_revoke import pairing_epoch
     from vibe.remote_access import device_binding
 
@@ -53,19 +56,10 @@ def run_once(load_config):
     if epoch == row['epoch'] and device_binding(cfg) == row['binding']:
         # Do not hold a config, registry or private-store lock across external I/O.
         try:
-            response = permissions.get_current_permissions(cfg)
-        except permissions.PermissionsError:
+            identity = live_owner(cfg)
+        except MobileError:
             return False
-        if response.source != 'live':
-            return False
-        cloud = cfg.remote_access.vibe_cloud
-        if response.projection['instance']['id'] == cloud.instance_id:
-            record = response.projection['access']['owner']
-            owner_subject = record.get('user_id')
-            if 'user_id' in record and (not isinstance(owner_subject, str) or not owner_subject.strip()
-                                       or owner_subject != owner_subject.strip()):
-                return False
-            owner = (record.get('email') or '').casefold()
+        owner, owner_subject = identity['owner'], identity['owner_subject']
     with config_file_lock():
         current = load_config()
         if current is None:
@@ -95,7 +89,7 @@ def run_once(load_config):
                 sessions.c.subject == row['subject'], sessions.c.device_id == row['device_id'],
                 sessions.c.expires_at > now, sessions.c.cookie_exp > now).limit(1))
             if link and not restored:
-                store.revoke_confirmed_pairing(link, instance=cloud.instance_id, owner=owner, owner_subject=owner_subject,
+                store.revoke_confirmed_pairing(link, instance=identity['id'], owner=owner, owner_subject=owner_subject,
                                                legacy_subject_proven=owner_subject == row["subject"])
             conn.execute(checks.delete().where(exact))
     return True
