@@ -48,6 +48,9 @@ def test_cli_schedule_through_native_receipt(flow):
     assert response.status_code==200, response.text
     claim, = response.json()['requests']
     assert claim['args']['title']=='Wake up'
+    progress = {'id': claim['id'], 'lease_token': claim['lease_token'], 'phase': 'waiting_for_user'}
+    for _ in range(2):
+        assert post(routes.PROGRESS_PATH, progress).json() == {'state': 'waiting_for_user'}
     receipt = dict(contract=1,requestId=claim['id'],operationId=claim['item_id'],kind='alarm',state='scheduled',
                    systemIdentifier='fixture-os-id',fireAt=claim['args']['fire_at'],timeZone='UTC',authorization='authorized',error=None)
     payload = {key:claim[key] for key in ('id','item_id','generation','lease_token','operation')}
@@ -59,6 +62,7 @@ def test_cli_schedule_through_native_receipt(flow):
     for _ in range(2):
         res = post(routes.RESULT_PATH,payload)
         assert res.status_code == 200 and res.json()=={'state':'done'},res.text
+    assert post(routes.PROGRESS_PATH, progress).json() == {'state': 'done'}
     different = {**payload, 'receipt':{**receipt,'systemIdentifier':'another-fixture-os-id'}}
     conflict = post(routes.RESULT_PATH, different)
     assert (conflict.status_code, conflict.json()) == (409, {'ok':False,'code':'receipt_conflict'})

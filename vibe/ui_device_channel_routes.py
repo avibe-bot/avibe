@@ -26,9 +26,10 @@ SIGNED_LINK_PATH = '/api/devices/self/link'
 REDEEM_PATH = PREFIX + '/redeem'
 MANIFEST_PATH = PREFIX + '/manifest'
 CLAIM_PATH = PREFIX + '/requests/claim'
+PROGRESS_PATH = PREFIX + '/requests/progress'
 RESULT_PATH = PREFIX + '/requests/result'
 CHANNEL_NATIVE_ROUTES = frozenset({('DELETE', LINK_PATH), ('POST', REDEEM_PATH), ('PUT', MANIFEST_PATH),
-                                   ('POST', CLAIM_PATH), ('POST', RESULT_PATH)})
+                                   ('POST', CLAIM_PATH), ('POST', PROGRESS_PATH), ('POST', RESULT_PATH)})
 NO_STORE = {"Cache-Control": "no-store"}
 
 
@@ -130,11 +131,12 @@ def register_device_channel_routes(app):
                     token = credential(request)
                     data = await body(request)
                     result = await asyncio.to_thread(devices.report_manifest, token, data)
-                elif path in {CLAIM_PATH, RESULT_PATH}:
+                elif path in {CLAIM_PATH, PROGRESS_PATH, RESULT_PATH}:
                     from core.handlers import device_schedule
                     token = credential(request)
                     data = await body(request)
-                    operation = device_schedule.claim_once if path == CLAIM_PATH else device_schedule.result
+                    operation = {CLAIM_PATH: device_schedule.claim_once, PROGRESS_PATH: device_schedule.progress,
+                                 RESULT_PATH: device_schedule.result}[path]
                     result = await asyncio.to_thread(operation, token, data)
                 elif path == LINK_PATH:
                     token = credential(request)

@@ -206,6 +206,21 @@ def _deliverable(db, owner, row, request):
     return True
 
 
+def progress(token, data):
+    object_fields(data, {'id', 'lease_token', 'phase'})
+    text(data['id'])
+    if data['phase'] != 'waiting_for_user':
+        raise MobileError('invalid_payload')
+    with _release(token=token, existing_queue=True) as (db, private, owner, now, row):
+        req = queue.leased(private, _target(row), data['id'], data['lease_token'], now)
+        if not _deliverable(db, owner, row, req):
+            raise MobileError('request_not_found', 404)
+        if req['state'] == 'waiting_for_device':
+            private.execute("UPDATE channel_requests SET state='waiting_for_user' WHERE id=?", (req['id'],))
+            return {'state': 'waiting_for_user'}
+        return {'state': req['state']}
+
+
 def result(token, data):
     object_fields(data, {'id','lease_token','operation','item_id','generation','receipt'})
     text(data['id']); integer(data['generation'],1,2**31-1)
