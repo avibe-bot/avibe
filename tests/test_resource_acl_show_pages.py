@@ -1101,11 +1101,41 @@ def test_remote_owner_dock_order_persists(monkeypatch, tmp_path) -> None:
     assert owner_dock["order"] == submitted
 
 
-def test_remote_non_owner_cannot_see_or_drop_owner_models_dock_tile(monkeypatch, tmp_path) -> None:
+def test_remote_member_can_manage_models_dock_tile(monkeypatch, tmp_path) -> None:
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     _save_config(tmp_path)
     owner = _organization_context("owner-1", instance_role="owner")
-    member = _organization_context("member-1", instance_role="editor")
+    member = _organization_context("member-1", instance_role="member")
+
+    member_res = api.get_dock(user_context=member)
+    assert member_res["builtins"] == list(BUILTIN_DOCK_IDS)
+    assert "models" in member_res["builtins"]
+    assert member_res["dock"]["order"] == ["files", "terminal", "editor", "library"]
+
+    updated = api.set_dock_order(
+        ["files", "models", "terminal", "editor", "library"],
+        known=list(BUILTIN_DOCK_IDS),
+        user_context=member,
+    )
+    assert updated["dock"]["order"] == ["files", "models", "terminal", "editor", "library"]
+    assert updated["builtins"] == list(BUILTIN_DOCK_IDS)
+
+    owner_dock = api.get_dock(user_context=owner)["dock"]
+    assert owner_dock["order"] == ["files", "models", "terminal", "editor", "library"]
+
+    undocked = api.set_dock_order(
+        ["files", "terminal", "editor", "library"],
+        known=list(BUILTIN_DOCK_IDS),
+        user_context=member,
+    )
+    assert undocked["dock"]["order"] == ["files", "terminal", "editor", "library"]
+
+
+def test_remote_editor_cannot_see_or_drop_models_dock_tile(monkeypatch, tmp_path) -> None:
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    _save_config(tmp_path)
+    owner = _organization_context("owner-1", instance_role="owner")
+    editor = _organization_context("editor-1", instance_role="editor")
 
     api.set_dock_order(
         ["files", "models", "terminal", "editor", "library"],
@@ -1113,21 +1143,22 @@ def test_remote_non_owner_cannot_see_or_drop_owner_models_dock_tile(monkeypatch,
         user_context=owner,
     )
 
-    member_dock = api.get_dock(user_context=member)["dock"]
-    assert member_dock["order"] == ["files", "terminal", "editor", "library"]
+    editor_res = api.get_dock(user_context=editor)
+    assert editor_res["dock"]["order"] == ["files", "terminal", "editor", "library"]
+    assert editor_res["builtins"] == ["files", "terminal", "editor", "library"]
 
     with pytest.raises(DockError) as excinfo:
         api.set_dock_order(
             ["files", "models"],
             known=["files", "terminal", "editor", "library"],
-            user_context=member,
+            user_context=editor,
         )
     assert excinfo.value.code == "invalid_order"
 
     updated = api.set_dock_order(
         ["terminal", "files", "editor", "library"],
         known=["files", "terminal", "editor", "library"],
-        user_context=member,
+        user_context=editor,
     )["dock"]
     assert updated["order"] == ["terminal", "files", "editor", "library"]
 

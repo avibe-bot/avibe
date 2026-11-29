@@ -126,4 +126,45 @@ describe('DockProvider Model Hub gating and pinning', () => {
     );
     expect(screen.getByTestId('order').textContent).toBe('files,library');
   });
+
+  it('recovers authoritative server builtins after a transient /api/config failure and stale_order rejection', async () => {
+    const user = userEvent.setup();
+    // Simulate transient /api/config failure settling capability to false and
+    // an initial offline getDock failure.
+    modelHubEnabled = false;
+    apiMock.getDock
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce({
+        ok: true,
+        dock: { order: ['files', 'terminal', 'editor', 'library'], pins: [] },
+        builtins: ['files', 'terminal', 'editor', 'library', 'models'],
+      });
+    apiMock.setDockOrder
+      .mockResolvedValueOnce({ ok: false, error: 'stale_order' })
+      .mockImplementationOnce(async (order: string[]) => ({
+        ok: true,
+        dock: { order, pins: [] },
+        builtins: ['files', 'terminal', 'editor', 'library', 'models'],
+      }));
+
+    render(
+      <DockProvider>
+        <Probe />
+      </DockProvider>,
+    );
+
+    // First write fails stale_order with the 4-builtin fallback, triggering getDock recovery.
+    await user.click(screen.getByRole('button', { name: 'dock-models' }));
+    await waitFor(() => expect(apiMock.getDock).toHaveBeenCalledTimes(2));
+
+    // Next write uses the recovered 5-builtin baseline and succeeds without page reload.
+    await user.click(screen.getByRole('button', { name: 'dock-models' }));
+    await waitFor(() =>
+      expect(apiMock.setDockOrder).toHaveBeenLastCalledWith(
+        ['files', 'terminal', 'editor', 'library', 'models'],
+        ['files', 'terminal', 'editor', 'library', 'models'],
+      ),
+    );
+    expect(screen.getByTestId('order').textContent).toBe('files,terminal,editor,library,models');
+  });
 });

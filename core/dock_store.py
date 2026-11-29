@@ -61,8 +61,9 @@ BUILTIN_DOCK_IDS: tuple[str, ...] = ("files", "terminal", "editor", "library", "
 # from the App Library.
 DEFAULT_DOCK_IDS: tuple[str, ...] = ("files", "terminal", "editor", "library")
 
-# Built-in apps restricted to the Instance Owner when Model Hub is enabled.
-OWNER_ONLY_BUILTIN_DOCK_IDS: frozenset[str] = frozenset({"models"})
+# Built-in apps restricted to instance managers (`can_manage_instance`) when
+# Model Hub is enabled — aligned with `/api/models/*` and `/apps/models`.
+MANAGE_INSTANCE_BUILTIN_DOCK_IDS: frozenset[str] = frozenset({"models"})
 
 # Namespace prefix for a pinned Show Page dock id.
 SHOW_PREFIX = "show:"
@@ -194,9 +195,14 @@ def _resource_context(user_context: Any):
 def _visible_builtin_ids(user_context: Any) -> tuple[str, ...]:
     from config.v2_config import is_model_hub_enabled
 
-    if user_context.is_instance_owner and is_model_hub_enabled():
+    if user_context.can_manage_instance and is_model_hub_enabled():
         return BUILTIN_DOCK_IDS
-    return tuple(item for item in BUILTIN_DOCK_IDS if item not in OWNER_ONLY_BUILTIN_DOCK_IDS)
+    return tuple(item for item in BUILTIN_DOCK_IDS if item not in MANAGE_INSTANCE_BUILTIN_DOCK_IDS)
+
+
+def visible_builtin_ids(*, user_context: Any = None) -> tuple[str, ...]:
+    """Return the built-in app ids visible to ``user_context`` under current capabilities."""
+    return _visible_builtin_ids(_resource_context(user_context))
 
 
 def _filter_dock_for_access(

@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useApi } from './ApiContext';
 import { DockContext, type DockValue } from './DockContext';
 import {
+  BUILTIN_DOCK_IDS,
   dockIdToSession,
   reconcileDock,
   seedDefaultDock,
@@ -16,10 +17,24 @@ import { useLatestRef } from '@/lib/useLatestRef';
 // knows (see dockDoc.ts for the shape and the reconcile rules), and exposes optimistic
 // install (pin) / uninstall (unpin) / dock / undock / reorder actions that roll back if
 // the server rejects the write.
-// Every-built-in-docked default so the Dock renders its resident tiles
+// Default-docked built-ins so the Dock renders its resident tiles
 // immediately (no flicker) before the server document loads. Matches the
 // server's fresh-instance seed; reconcileDock takes over once the GET resolves.
 const DEFAULT_DOC: DockDoc = seedDefaultDock();
+const KNOWN_BUILTIN_SET = new Set(BUILTIN_DOCK_IDS);
+
+function normalizeServerBuiltins(raw: unknown): string[] | null {
+  if (!Array.isArray(raw)) return null;
+  const result: string[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (typeof item === 'string' && !seen.has(item)) {
+      seen.add(item);
+      result.push(item);
+    }
+  }
+  return result;
+}
 
 const DISABLED_DOCK_VALUE: DockValue = {
   order: DEFAULT_DOC.order,
@@ -50,13 +65,24 @@ const EnabledDockProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const api = useApi();
   const visibleBuiltinIds = useVisibleBuiltinAppIds();
   const visibleBuiltinIdsRef = useLatestRef(visibleBuiltinIds);
-  const visibleBuiltinSet = useMemo(() => new Set(visibleBuiltinIds), [visibleBuiltinIds]);
+  // Authoritative built-in id list reported by /api/dock*. Using the server's
+  // own baseline keeps optimistic-concurrency `known` aligned even when the
+  // initial /api/config read fails transiently or capability flags change
+  // between reloads. Falls back to `visibleBuiltinIds` when talking to an older
+  // server that omits `builtins`.
+  const [serverBuiltins, setServerBuiltins] = useState<string[] | null>(null);
+  const serverBuiltinsRef = useLatestRef(serverBuiltins);
+  const effectiveBuiltinIds = useMemo(
+    () => (serverBuiltins ? serverBuiltins.filter((id) => KNOWN_BUILTIN_SET.has(id)) : visibleBuiltinIds),
+    [serverBuiltins, visibleBuiltinIds],
+  );
+  const effectiveBuiltinSet = useMemo(() => new Set(effectiveBuiltinIds), [effectiveBuiltinIds]);
   const [doc, setDoc] = useState<DockDoc>(DEFAULT_DOC);
   // Latest committed doc for the async actions' rollback (avoids stale closures).
   const docRef = useLatestRef(doc);
   const visibleOrder = useMemo(
-    () => doc.order.filter((id) => dockIdToSession(id) !== null || visibleBuiltinSet.has(id)),
-    [doc.order, visibleBuiltinSet],
+    () => doc.order.filter((id) => dockIdToSession(id) !== null || effectiveBuiltinSet.has(id)),
+    [doc.order, effectiveBuiltinSet],
   );
   const visibleOrderRef = useLatestRef(visibleOrder);
   // Dock writes are serialized. Each mutation shows its optimistic doc at once
@@ -71,14 +97,28 @@ const EnabledDockProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const queueRef = useRef<Promise<unknown>>(Promise.resolve());
 
   const apply = useCallback((next: DockDoc) => setDoc(reconcileDock(next)), []);
+  const adoptServerBuiltins = useCallback(
+    (raw: unknown) => {
+      const parsed = normalizeServerBuiltins(raw);
+      if (parsed) {
+        serverBuiltinsRef.current = parsed;
+        setServerBuiltins(parsed);
+      }
+    },
+    [serverBuiltinsRef],
+  );
 
   const runMutation = useCallback(
-    (optimistic: DockDoc, request: () => Promise<{ ok?: boolean; dock?: DockDoc } | undefined>): Promise<void> => {
+    (
+      optimistic: DockDoc,
+      request: () => Promise<{ ok?: boolean; dock?: DockDoc; builtins?: string[] } | undefined>,
+    ): Promise<void> => {
       const seq = (mutationSeqRef.current += 1);
       apply(optimistic);
       const task = async () => {
         try {
           const res = await request();
+          if (res?.builtins) adoptServerBuiltins(res.builtins);
           if (mutationSeqRef.current !== seq) return; // superseded → the newer mutation is authoritative
           if (res?.dock && res.ok !== false) {
             setDoc(reconcileDock(res.dock)); // success → adopt the server doc
@@ -89,13 +129,14 @@ const EnabledDockProvider: React.FC<{ children: React.ReactNode }> = ({ children
           if (mutationSeqRef.current !== seq) return; // superseded
           // network error → fall through to re-sync
         }
-        // The latest mutation failed. Re-sync the authoritative doc from the
-        // server rather than rolling back to a captured `prev`: an earlier
-        // superseded failure may have been baked into this optimistic state, so a
-        // `prev` rollback could re-introduce a phantom tile (Codex). Still
-        // seq-guarded so a newer mutation still wins.
+        // The latest mutation failed. Re-sync the authoritative doc (and server
+        // built-in baseline) from the server rather than rolling back to a
+        // captured `prev`: an earlier superseded failure may have been baked
+        // into this optimistic state, so a `prev` rollback could re-introduce a
+        // phantom tile (Codex). Still seq-guarded so a newer mutation still wins.
         try {
           const fresh = await api.getDock();
+          if (fresh?.builtins) adoptServerBuiltins(fresh.builtins);
           if (mutationSeqRef.current === seq && fresh?.dock) setDoc(reconcileDock(fresh.dock));
         } catch {
           // Offline: best-effort; the next successful load or mutation reconciles.
@@ -106,26 +147,34 @@ const EnabledDockProvider: React.FC<{ children: React.ReactNode }> = ({ children
       queueRef.current = next;
       return next;
     },
-    [api, apply],
+    [adoptServerBuiltins, api, apply],
   );
 
   useEffect(() => {
     let cancelled = false;
     const loadSeq = mutationSeqRef.current;
-    api
+    // Queue the initial GET ahead of mutations so a write fired during startup
+    // reads the server's authoritative `builtins` before sending PUT /order.
+    const initialLoad = api
       .getDock()
       .then((res) => {
+        if (cancelled) return;
+        if (res?.builtins) adoptServerBuiltins(res.builtins);
         // Drop the initial snapshot if a mutation started before it resolved, so a
         // slow GET can't clobber a just-pinned page (Codex).
-        if (cancelled || mutationSeqRef.current !== loadSeq) return;
+        if (mutationSeqRef.current !== loadSeq) return;
         if (res?.dock) setDoc(reconcileDock(res.dock));
       })
       // A failed load (offline / auth) leaves the builtins-only default in place.
       .catch(() => undefined);
+    queueRef.current = queueRef.current.then(
+      () => initialLoad,
+      () => initialLoad,
+    );
     return () => {
       cancelled = true;
     };
-  }, [api]);
+  }, [adoptServerBuiltins, api]);
 
   const pin = useCallback(
     (sessionId: string): Promise<void> => {
@@ -139,7 +188,7 @@ const EnabledDockProvider: React.FC<{ children: React.ReactNode }> = ({ children
         () => api.pinDockShowPage(sessionId),
       );
     },
-    [api, runMutation],
+    [api, docRef, runMutation],
   );
 
   const unpin = useCallback(
@@ -151,19 +200,19 @@ const EnabledDockProvider: React.FC<{ children: React.ReactNode }> = ({ children
         },
         () => api.unpinDockShowPage(sessionId),
       ),
-    [api, runMutation],
+    [api, docRef, runMutation],
   );
 
   const setOrder = useCallback(
-    (order: string[]): Promise<void> => {
-      // Send the client's baseline id set (visible built-ins ∪ installed pins) so the
-      // server can reject a STALE reorder: because omission now means "undock", a
-      // tab that hasn't seen a pin another tab just installed would otherwise
-      // silently undock it. On rejection runMutation re-syncs from the server.
-      const known = [...visibleBuiltinIdsRef.current, ...docRef.current.pins.map((p) => showDockId(p.session_id))];
-      return runMutation({ order, pins: docRef.current.pins }, () => api.setDockOrder(order, known));
-    },
-    [api, docRef, runMutation, visibleBuiltinIdsRef],
+    (order: string[]): Promise<void> =>
+      runMutation({ order, pins: docRef.current.pins }, () => {
+        // Compute `known` when the queued request actually executes so any
+        // preceding initial load or re-sync has already populated `serverBuiltins`.
+        const baselineBuiltins = serverBuiltinsRef.current ?? visibleBuiltinIdsRef.current;
+        const known = [...baselineBuiltins, ...docRef.current.pins.map((p) => showDockId(p.session_id))];
+        return api.setDockOrder(order, known);
+      }),
+    [api, docRef, runMutation, serverBuiltinsRef, visibleBuiltinIdsRef],
   );
 
   // Dock / undock a KNOWN tile (built-in or installed page) by editing the order

@@ -2108,9 +2108,13 @@ def upload_show_page_icon(
 
 def get_dock(*, user_context: Any = None) -> dict:
     """The workbench Dock document — resident-tile order + pinned Show Pages."""
-    from core.dock_store import load_dock
+    from core.dock_store import load_dock, visible_builtin_ids
 
-    return {"ok": True, "dock": load_dock(user_context=user_context)}
+    return {
+        "ok": True,
+        "dock": load_dock(user_context=user_context),
+        "builtins": list(visible_builtin_ids(user_context=user_context)),
+    }
 
 
 def pin_dock_show_page(session_id: str, *, user_context: Any = None) -> dict:
@@ -2119,16 +2123,24 @@ def pin_dock_show_page(session_id: str, *, user_context: Any = None) -> dict:
     Raises ``ShowPageError`` (malformed id → 400) or ``DockError`` (no Show Page
     → 404), which the route layer maps to a 4xx response.
     """
-    from core.dock_store import pin_show_page
+    from core.dock_store import pin_show_page, visible_builtin_ids
 
-    return {"ok": True, "dock": pin_show_page(session_id, user_context=user_context)}
+    return {
+        "ok": True,
+        "dock": pin_show_page(session_id, user_context=user_context),
+        "builtins": list(visible_builtin_ids(user_context=user_context)),
+    }
 
 
 def unpin_dock_show_page(session_id: str, *, user_context: Any = None) -> dict:
     """Unpin a Show Page from the Dock (idempotent; leaves the page untouched)."""
-    from core.dock_store import unpin_show_page
+    from core.dock_store import unpin_show_page, visible_builtin_ids
 
-    return {"ok": True, "dock": unpin_show_page(session_id, user_context=user_context)}
+    return {
+        "ok": True,
+        "dock": unpin_show_page(session_id, user_context=user_context),
+        "builtins": list(visible_builtin_ids(user_context=user_context)),
+    }
 
 
 def set_dock_order(
@@ -2141,9 +2153,13 @@ def set_dock_order(
     client's optimistic-concurrency baseline id set; when it no longer matches the
     server's, the write is rejected as stale so a stale tab can't silently undock a
     newer pin. Raises ``DockError`` for an invalid/stale order, mapped to a 400."""
-    from core.dock_store import set_dock_order as _set_dock_order
+    from core.dock_store import set_dock_order as _set_dock_order, visible_builtin_ids
 
-    return {"ok": True, "dock": _set_dock_order(order, known=known, user_context=user_context)}
+    return {
+        "ok": True,
+        "dock": _set_dock_order(order, known=known, user_context=user_context),
+        "builtins": list(visible_builtin_ids(user_context=user_context)),
+    }
 
 
 def get_workbench_prefs() -> dict:

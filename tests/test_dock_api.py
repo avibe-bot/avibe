@@ -490,8 +490,9 @@ def test_models_builtin_hidden_when_model_hub_disabled_and_preserved_on_reorder(
     # Disable Model Hub: models is hidden from GET and rejected from PUT, while
     # reordering visible tiles preserves models in the persisted order.
     monkeypatch.setenv("VIBE_MODEL_HUB_ENABLED", "0")
-    disabled_dock = api.get_dock()["dock"]
-    assert disabled_dock["order"] == ["files", "terminal", "editor", "library"]
+    disabled_res = api.get_dock()
+    assert disabled_res["dock"]["order"] == ["files", "terminal", "editor", "library"]
+    assert disabled_res["builtins"] == list(DEFAULT_DOCK_IDS)
 
     with pytest.raises(DockError) as excinfo:
         api.set_dock_order(["files", "models"], known=list(DEFAULT_DOCK_IDS))
@@ -500,12 +501,15 @@ def test_models_builtin_hidden_when_model_hub_disabled_and_preserved_on_reorder(
     reordered = api.set_dock_order(
         ["terminal", "files", "editor", "library"],
         known=list(DEFAULT_DOCK_IDS),
-    )["dock"]
-    assert reordered["order"] == ["terminal", "files", "editor", "library"]
+    )
+    assert reordered["dock"]["order"] == ["terminal", "files", "editor", "library"]
+    assert reordered["builtins"] == list(DEFAULT_DOCK_IDS)
 
     # Re-enabling Model Hub restores models in its preserved slot.
     monkeypatch.setenv("VIBE_MODEL_HUB_ENABLED", "1")
-    assert api.get_dock()["dock"]["order"] == ["terminal", "models", "files", "editor", "library"]
+    restored = api.get_dock()
+    assert restored["dock"]["order"] == ["terminal", "models", "files", "editor", "library"]
+    assert restored["builtins"] == list(BUILTIN_DOCK_IDS)
 
 
 def test_dock_route_blocked_for_remote_without_session(monkeypatch, tmp_path):

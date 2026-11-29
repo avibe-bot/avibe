@@ -13,8 +13,10 @@ const authState = {
 };
 let modelHubEnabled: boolean | null = true;
 let isDesktop = false;
+let nativeAppWindow = false;
 
 const loadSurfaceCopySpy = vi.fn(() => Promise.resolve());
+const requestNativeWindowCloseSpy = vi.fn(() => true);
 const settingsModelsPageSpy = vi.fn((props: { windowed?: boolean; onBeforeNavigate?: () => void }) => (
   <div data-testid="settings-models-page" data-windowed={String(Boolean(props.windowed))}>
     SettingsModelsPage
@@ -33,6 +35,12 @@ vi.mock('@/components/settings/models/useModelHubCapability', () => ({
 vi.mock('@/lib/useIsDesktop', () => ({
   useIsDesktop: () => isDesktop,
 }));
+vi.mock('@/lib/desktopShell', () => ({
+  isNativeAppWindow: () => nativeAppWindow,
+}));
+vi.mock('./appLaunchProtocol', () => ({
+  requestNativeWindowClose: () => requestNativeWindowCloseSpy(),
+}));
 vi.mock('@/i18n/surfaceCopy', () => ({
   withCopy: <T,>(surface: string, load: () => Promise<T>) =>
     Promise.all([load(), loadSurfaceCopySpy(surface)]).then(([mod]) => mod),
@@ -49,6 +57,7 @@ beforeEach(() => {
   authState.capabilities = { can_manage_instance: true };
   modelHubEnabled = true;
   isDesktop = false;
+  nativeAppWindow = false;
   vi.clearAllMocks();
 });
 
@@ -134,6 +143,26 @@ describe('ModelHubApp', () => {
     );
 
     expect(screen.queryByTestId('settings-models-page')).toBeNull();
+    expect(settingsModelsPageSpy).not.toHaveBeenCalled();
+  });
+
+  it('closes a native desktop app window when denied instead of navigating to the workbench', async () => {
+    nativeAppWindow = true;
+    modelHubEnabled = false;
+
+    render(
+      <MemoryRouter initialEntries={['/apps/models?standalone=1']}>
+        <StandaloneAppTabContext.Provider value>
+          <Routes>
+            <Route path="/" element={<div data-testid="home">Home</div>} />
+            <Route path="/apps/models" element={<ModelHubApp windowed windowId="avibe-app-models" />} />
+          </Routes>
+        </StandaloneAppTabContext.Provider>
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => expect(requestNativeWindowCloseSpy).toHaveBeenCalledTimes(1));
+    expect(screen.queryByTestId('home')).toBeNull();
     expect(settingsModelsPageSpy).not.toHaveBeenCalled();
   });
 });
