@@ -422,13 +422,55 @@ describe('Session whitelist picker dialog contract', () => {
 
     // Newer query resolves first while Alpha is still pending.
     fireEvent.change(searchInput, { target: { value: 'Beta' } });
-    await within(dialog).findByText('Fresh Beta Match');
-
-    // Now the stale Alpha response arrives late and must be ignored.
+    // Immediately during the 200ms debounce window, Alpha is already invalidated: resolving it now
+    // must NOT render Stale Alpha Match under the Beta query.
     await act(async () => {
       resolveAlpha(jsonResponse({ ok: true, sessions: [staleEntry], next_page: null }));
     });
-    expect(within(dialog).getByText('Fresh Beta Match')).toBeTruthy();
     expect(within(dialog).queryByText('Stale Alpha Match')).toBeNull();
+    expect(within(dialog).queryByText('Initial list item')).toBeNull();
+
+    // Once Beta finishes after debounce, only Beta's results appear.
+    await within(dialog).findByText('Fresh Beta Match');
+    expect(within(dialog).queryByText('Stale Alpha Match')).toBeNull();
+  });
+
+  it('clears previous search candidates immediately when the query changes during debounce', async () => {
+    const initialEntry = makeEntry({ id: 'ses_init', title: 'Initial list item' });
+    const alphaEntry = makeEntry({ id: 'ses_alpha', title: 'Alpha Only Match' });
+    let resolveBeta!: (res: Response) => void;
+
+    apiFetch.mockImplementation((path: string, init?: RequestInit) => {
+      if (path === '/api/settings/experimental/source-filter' && !init?.method) {
+        return Promise.resolve(jsonResponse(makeStatus({ enabled: true, scope: 'selected' })));
+      }
+      if (path.startsWith('/api/settings/experimental/source-filter/sessions?')) {
+        const url = new URL(path, 'http://fixture');
+        const q = url.searchParams.get('q') ?? '';
+        if (q === '') return Promise.resolve(jsonResponse({ ok: true, sessions: [initialEntry], next_page: null }));
+        if (q === 'Alpha') return Promise.resolve(jsonResponse({ ok: true, sessions: [alphaEntry], next_page: null }));
+        if (q === 'Beta') return new Promise<Response>((resolve) => { resolveBeta = resolve; });
+      }
+      return Promise.reject(new Error(`Unexpected request: ${path}`));
+    });
+
+    await renderPage('en', true);
+    fireEvent.click(await screen.findByRole('button', { name: 'Choose sessions' }));
+    const dialog = await screen.findByRole('dialog');
+    await within(dialog).findByText('Initial list item');
+
+    const searchInput = within(dialog).getByRole('searchbox', { name: 'Search sessions' });
+    fireEvent.change(searchInput, { target: { value: 'Alpha' } });
+    await within(dialog).findByText('Alpha Only Match');
+
+    // Changing query to Beta must hide Alpha immediately before Beta resolves.
+    fireEvent.change(searchInput, { target: { value: 'Beta' } });
+    expect(within(dialog).queryByText('Alpha Only Match')).toBeNull();
+
+    await waitFor(() => expect(resolveBeta).toBeTypeOf('function'));
+    await act(async () => {
+      resolveBeta(jsonResponse({ ok: true, sessions: [], next_page: null }));
+    });
+    await within(dialog).findByText('No sessions match “Beta”');
   });
 });

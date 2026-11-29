@@ -27,7 +27,6 @@ import { SearchField } from '../SettingsPrimitives';
 import {
   sourceFilterApi,
   type SourceFilterSessionEntry,
-  type SourceFilterSessionsPage,
 } from './sourceFilterApi';
 import {
   buildPickerSections,
@@ -39,6 +38,23 @@ import { SessionMetaLine, SourceFilterSessionBadges } from './SourceFilterScopeP
 
 const SEARCH_DEBOUNCE_MS = 200;
 const PAGE_LIMIT = 50;
+const EMPTY_SESSIONS: SourceFilterSessionEntry[] = [];
+
+type CandidateResults = {
+  filterKey: string | null;
+  sessions: SourceFilterSessionEntry[];
+  nextPage: number | null;
+  error: boolean;
+};
+
+const EMPTY_RESULTS: CandidateResults = {
+  filterKey: null,
+  sessions: EMPTY_SESSIONS,
+  nextPage: null,
+  error: false,
+};
+
+const filterKeyOf = (q: string, includeBg: boolean): string => `${q.trim()}\0${includeBg ? '1' : '0'}`;
 
 const PickerSessionRow: React.FC<{
   entry: SourceFilterSessionEntry;
@@ -91,14 +107,6 @@ export type SessionWhitelistPickerDialogProps = {
   saveError?: string | null;
   onCancel: () => void;
   onSave: (sessionIds: string[]) => Promise<void> | void;
-  /** Override for tests; defaults to `sourceFilterApi.listSessions`. */
-  fetchSessions?: (params: {
-    q?: string;
-    includeBackground?: boolean;
-    page?: number;
-    limit?: number;
-    signal?: AbortSignal;
-  }) => Promise<SourceFilterSessionsPage>;
 };
 
 export const SessionWhitelistPickerDialog: React.FC<SessionWhitelistPickerDialogProps> = ({
@@ -108,17 +116,14 @@ export const SessionWhitelistPickerDialog: React.FC<SessionWhitelistPickerDialog
   saveError = null,
   onCancel,
   onSave,
-  fetchSessions = sourceFilterApi.listSessions,
 }) => {
   const { t } = useTranslation();
   const [query, setQuery] = useState('');
   const [includeBackground, setIncludeBackground] = useState(false);
   const [draft, setDraft] = useState<Map<string, SourceFilterSessionEntry>>(() => new Map());
-  const [candidates, setCandidates] = useState<SourceFilterSessionEntry[]>([]);
-  const [nextPage, setNextPage] = useState<number | null>(null);
+  const [results, setResults] = useState<CandidateResults>(EMPTY_RESULTS);
   const [loading, setLoading] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
-  const [loadError, setLoadError] = useState(false);
 
   const requestCounter = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
@@ -133,9 +138,7 @@ export const SessionWhitelistPickerDialog: React.FC<SessionWhitelistPickerDialog
       setDraft(new Map(initialSelectedRef.current.map((entry) => [entry.id, entry])));
       setQuery('');
       setIncludeBackground(false);
-      setCandidates([]);
-      setNextPage(null);
-      setLoadError(false);
+      setResults(EMPTY_RESULTS);
     }
     if (!open && wasOpen.current) {
       requestCounter.current += 1;
@@ -143,11 +146,9 @@ export const SessionWhitelistPickerDialog: React.FC<SessionWhitelistPickerDialog
       abortRef.current = null;
       setQuery('');
       setIncludeBackground(false);
-      setCandidates([]);
-      setNextPage(null);
+      setResults(EMPTY_RESULTS);
       setLoading(false);
       setLoadingMore(false);
-      setLoadError(false);
     }
     wasOpen.current = open;
   }, [open]);
@@ -157,6 +158,7 @@ export const SessionWhitelistPickerDialog: React.FC<SessionWhitelistPickerDialog
     const controller = new AbortController();
     abortRef.current = controller;
     const reqId = ++requestCounter.current;
+    const key = filterKeyOf(q, includeBg);
 
     if (append) {
       setLoadingMore(true);
@@ -164,10 +166,9 @@ export const SessionWhitelistPickerDialog: React.FC<SessionWhitelistPickerDialog
       setLoading(true);
       setLoadingMore(false);
     }
-    setLoadError(false);
 
     try {
-      const result = await fetchSessions({
+      const result = await sourceFilterApi.listSessions({
         q,
         includeBackground: includeBg,
         page,
@@ -175,21 +176,38 @@ export const SessionWhitelistPickerDialog: React.FC<SessionWhitelistPickerDialog
         signal: controller.signal,
       });
       if (reqId !== requestCounter.current || controller.signal.aborted) return;
-      setCandidates((prev) => (append ? mergeUniqueSessionEntries(prev, result.sessions) : result.sessions));
-      setNextPage(result.next_page);
+      setResults((prev) => ({
+        filterKey: key,
+        sessions: append && prev.filterKey === key
+          ? mergeUniqueSessionEntries(prev.sessions, result.sessions)
+          : result.sessions,
+        nextPage: result.next_page,
+        error: false,
+      }));
     } catch {
       if (reqId !== requestCounter.current || controller.signal.aborted) return;
-      setLoadError(true);
+      setResults((prev) => ({
+        filterKey: key,
+        sessions: append && prev.filterKey === key ? prev.sessions : EMPTY_SESSIONS,
+        nextPage: append && prev.filterKey === key ? prev.nextPage : null,
+        error: true,
+      }));
     } finally {
       if (reqId === requestCounter.current) {
         setLoading(false);
         setLoadingMore(false);
       }
     }
-  }, [fetchSessions]);
+  }, []);
 
   useEffect(() => {
     if (!open) return undefined;
+    // Immediately invalidate any in-flight request when filters change so an older response
+    // resolving during the debounce window can never populate the new query.
+    requestCounter.current += 1;
+    abortRef.current?.abort();
+    abortRef.current = null;
+
     const delay = query.trim().length > 0 ? SEARCH_DEBOUNCE_MS : 0;
     const timer = window.setTimeout(() => {
       void loadPage(1, false, query, includeBackground);
@@ -219,6 +237,13 @@ export const SessionWhitelistPickerDialog: React.FC<SessionWhitelistPickerDialog
   const clearAll = useCallback(() => {
     setDraft(new Map());
   }, []);
+
+  const currentFilterKey = filterKeyOf(query, includeBackground);
+  const resultsAreFresh = results.filterKey === currentFilterKey;
+  const candidates = resultsAreFresh ? results.sessions : EMPTY_SESSIONS;
+  const nextPage = resultsAreFresh ? results.nextPage : null;
+  const loadError = resultsAreFresh && results.error;
+  const isLoading = loading || !resultsAreFresh;
 
   const sections = useMemo(
     () => buildPickerSections(candidates, draft, query),
@@ -266,7 +291,10 @@ export const SessionWhitelistPickerDialog: React.FC<SessionWhitelistPickerDialog
               maxLength={200}
               placeholder={t('settings.experimental.sourceFilter.picker.searchPlaceholder')}
               aria-label={t('settings.experimental.sourceFilter.picker.searchLabel')}
-              className={clsx(searching && 'pr-9')}
+              className={clsx(
+                '[&::-webkit-search-cancel-button]:hidden [&::-webkit-search-decoration]:hidden',
+                searching && 'pr-9',
+              )}
             />
             {searching && (
               <button
@@ -302,7 +330,7 @@ export const SessionWhitelistPickerDialog: React.FC<SessionWhitelistPickerDialog
                 {t('settings.experimental.sourceFilter.picker.retry')}
               </Button>
             </div>
-          ) : loading && candidates.length === 0 && sections.pinnedSelected.length === 0 ? (
+          ) : isLoading && candidates.length === 0 && sections.pinnedSelected.length === 0 ? (
             <div className="flex items-center justify-center gap-2 py-12 text-[13px] text-muted">
               <Loader2 className="size-4 animate-spin" aria-hidden />
               <span>{t('common.loading')}</span>
@@ -370,7 +398,7 @@ export const SessionWhitelistPickerDialog: React.FC<SessionWhitelistPickerDialog
                         ? t('settings.experimental.sourceFilter.picker.matchingGroup', { count: sections.supportedRows.length })
                         : t('settings.experimental.sourceFilter.picker.recentGroup')}
                     </span>
-                    {loading && <Loader2 className="size-3.5 animate-spin text-muted" aria-hidden />}
+                    {isLoading && <Loader2 className="size-3.5 animate-spin text-muted" aria-hidden />}
                   </div>
                   <div className="flex flex-col gap-1">
                     {sections.supportedRows.map((entry) => (
@@ -385,7 +413,12 @@ export const SessionWhitelistPickerDialog: React.FC<SessionWhitelistPickerDialog
                     ))}
                   </div>
                 </section>
-              ) : !searching && !loading && sections.pinnedSelected.length === 0 ? (
+              ) : !searching && isLoading ? (
+                <div className="flex items-center justify-center gap-2 py-6 text-[12px] text-muted">
+                  <Loader2 className="size-3.5 animate-spin" aria-hidden />
+                  <span>{t('common.loading')}</span>
+                </div>
+              ) : !searching && !isLoading && sections.pinnedSelected.length === 0 ? (
                 <div className="px-4 py-10 text-center text-[13px] text-muted">
                   {t('settings.experimental.sourceFilter.picker.emptyRecent')}
                 </div>
@@ -421,7 +454,7 @@ export const SessionWhitelistPickerDialog: React.FC<SessionWhitelistPickerDialog
                     type="button"
                     variant="outline"
                     size="sm"
-                    disabled={loadingMore || loading}
+                    disabled={loadingMore || isLoading}
                     onClick={() => void loadPage(nextPage, true, query, includeBackground)}
                   >
                     {loadingMore && <Loader2 className="size-3.5 animate-spin" aria-hidden />}
