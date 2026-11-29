@@ -7,7 +7,7 @@
  */
 
 .desktop-bootstrap {
-  --desktop-bootstrap-track: color-mix(in srgb, var(--foreground) 6%, transparent);
+  --desktop-bootstrap-track: rgba(255, 255, 255, 0.06);
   --desktop-bootstrap-card-shadow: 0 32px 64px -12px rgba(91, 255, 160, 0.078);
   --desktop-bootstrap-radius: 8px;
 

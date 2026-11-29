@@ -2,10 +2,10 @@
 // Starting/probing states hide the local loopback address; failure states that carry a validated
 // loopback origin keep it below the message for diagnosis (and to anchor copy such as
 // `runtime_ownership_lost`).
+import { BootstrapCardView } from '@/desktop/BootstrapCardView';
 import type { BootstrapStatus } from '@/desktop/bootstrapView';
 
 import { frames, type FrameSpec } from '../../frame';
-import { BootstrapWindow } from './bootstrap-fixtures';
 
 const LOOPBACK_ORIGIN = 'http://127.0.0.1:5123';
 
@@ -20,7 +20,7 @@ const frame = (
   width: 880,
   height: 600,
   status: 'shipped',
-  render: () => <BootstrapWindow status={status} slow={slow} />,
+  render: () => <BootstrapCardView status={status} slow={slow} />,
 });
 
 const designFrames = frames([
