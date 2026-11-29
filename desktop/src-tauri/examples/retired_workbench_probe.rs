@@ -39,7 +39,15 @@
 //! by a shortcut). Up to wry 0.57.0 every new web view was made its window's
 //! first responder, whatever it was built with; from 0.57.1 one built without
 //! focus is not. Keys go to the first responder, so the web view must be it
-//! once the window is in front, or typing does nothing until a click.
+//! once the window is in front, or typing does nothing until a click. The
+//! shell gives it the keyboard itself, once, as it builds such a window
+//! (`macos_first_responder::give_to_page`), and this probe calls the same
+//! function at the same moment. A window that does not get that step is read
+//! too, for the record: on wry 0.57.4 its keyboard is held by a view that is
+//! no longer in the window. And a window in which another view already holds
+//! the keyboard, as the App Lock cover does in a window built while the app is
+//! locked, must keep it there: the stand-in is a plain view that accepts the
+//! keyboard, not the lock's own cover.
 //!
 //! WebKit throttles timers in a hidden page, nearly to nothing within seconds,
 //! so silence alone proves nothing; the weak reference and the stream decide.
@@ -252,7 +260,7 @@ fn unfocused_window(app: &AppHandle, label: &str, visible: bool) -> WebviewWindo
 /// the keyboard in it. The window is in front once it is on screen; what it
 /// did on the way is done a moment later.
 #[cfg(target_os = "macos")]
-fn assert_keyboard_in_page(window: &WebviewWindow, what: &str) {
+fn brought_forward(window: &WebviewWindow, what: &str) -> native::Keyboard {
     window.unminimize().unwrap();
     window.show().unwrap();
     window.set_focus().unwrap();
@@ -262,27 +270,10 @@ fn assert_keyboard_in_page(window: &WebviewWindow, what: &str) {
     std::thread::sleep(Duration::from_millis(500));
     let keyboard = native::keyboard(window);
     println!(
-        "{what}: brought forward, key window {}, first responder {}",
-        keyboard.key_window, keyboard.holder
+        "{what}: brought forward, key window {}, first responder {} (the web view: {}, the stand-in cover: {})",
+        keyboard.key_window, keyboard.holder, keyboard.in_page, keyboard.in_cover
     );
-    if !keyboard.in_page {
-        // For the record, before failing: whether asking the web view itself
-        // to take the keyboard, as `Webview::set_focus` does, gives it to it.
-        let page: &Webview = window.as_ref();
-        page.set_focus().unwrap();
-        std::thread::sleep(Duration::from_millis(500));
-        let asked = native::keyboard(window);
-        println!(
-            "{what}: after Webview::set_focus, first responder {} (the web view: {})",
-            asked.holder, asked.in_page
-        );
-    }
-    assert!(
-        keyboard.in_page,
-        "{what}: the web view does not hold the keyboard after the window was brought forward; \
-         its first responder is {}",
-        keyboard.holder
-    );
+    keyboard
 }
 
 fn start(view: &Webview, address: SocketAddr, seen: &Shared) {
@@ -376,8 +367,43 @@ mod native {
     use std::{cell::RefCell, collections::HashMap};
 
     use objc2::rc::{Retained, Weak};
+    use objc2::{define_class, msg_send, MainThreadMarker, MainThreadOnly};
     use objc2_app_kit::{NSView, NSWindow};
     use tauri::{AppHandle, Webview, WebviewWindow};
+
+    define_class!(
+        /// Stands in for the App Lock cover: a view put into a window's
+        /// content that takes the keyboard on purpose.
+        #[unsafe(super(NSView))]
+        #[thread_kind = MainThreadOnly]
+        #[name = "AvibeProbeCover"]
+        struct Cover;
+        impl Cover {
+            #[unsafe(method(acceptsFirstResponder))]
+            fn accepts_first_responder(&self) -> bool {
+                true
+            }
+        }
+    );
+
+    /// Puts a stand-in cover into the window's content and gives it the
+    /// keyboard, as the lock does when a window's content is set while the
+    /// app is locked. Returns whether the window gave it the keyboard.
+    pub fn cover(window: &WebviewWindow) -> bool {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        window
+            .with_webview(move |platform| {
+                let mtm = MainThreadMarker::new().unwrap();
+                // SAFETY: Tauri hands out the live NSWindow on the main thread.
+                let window = unsafe { Retained::retain(platform.ns_window().cast::<NSWindow>()) }.unwrap();
+                let content = window.contentView().unwrap();
+                let cover: Retained<Cover> = unsafe { msg_send![Cover::alloc(mtm), initWithFrame: content.bounds()] };
+                content.addSubview(&cover);
+                sender.send(window.makeFirstResponder(Some(&cover))).unwrap();
+            })
+            .unwrap();
+        receiver.recv_timeout(std::time::Duration::from_secs(10)).unwrap()
+    }
 
     thread_local! {
         /// Main-thread only: weak references to each tracked WKWebView.
@@ -405,6 +431,8 @@ mod native {
         pub key_window: bool,
         /// The first responder is the WKWebView or a view inside it.
         pub in_page: bool,
+        /// The first responder is the stand-in cover.
+        pub in_cover: bool,
         /// The first responder's class, for the record.
         pub holder: String,
     }
@@ -422,14 +450,15 @@ mod native {
                     .as_ref()
                     .map(|responder| responder.class().name().to_string_lossy().into_owned())
                     .unwrap_or_else(|| "none".to_owned());
-                let in_page = responder
-                    .and_then(|responder| responder.downcast::<NSView>().ok())
-                    .is_some_and(|view| view.isDescendantOf(&page));
+                let view = responder.and_then(|responder| responder.downcast::<NSView>().ok());
+                let in_page = view.as_ref().is_some_and(|view| view.isDescendantOf(&page));
+                let in_cover = view.is_some_and(|view| view.downcast::<Cover>().is_ok());
                 sender
                     .send(Keyboard {
                         on_screen: window.isVisible(),
                         key_window: window.isKeyWindow(),
                         in_page,
+                        in_cover,
                         holder,
                     })
                     .unwrap();
@@ -537,11 +566,40 @@ fn main() {
 
                 #[cfg(target_os = "macos")]
                 {
+                    use avibe_desktop_lib::macos_first_responder::give_to_page;
+                    // For the record, a window without the shell's step.
+                    let plain = unfocused_window(&handle, "plain", false);
+                    brought_forward(&plain, "a window built hidden and without focus, without the shell's step");
+                    // The shell's two kinds of window, with its step.
                     let app_window = unfocused_window(&handle, "app-window", false);
-                    assert_keyboard_in_page(&app_window, "a window built hidden and without focus");
+                    give_to_page(&app_window);
+                    let hidden = brought_forward(&app_window, "a window built hidden and without focus").in_page;
                     let summoned = unfocused_window(&handle, "summoned", true);
-                    assert_keyboard_in_page(&summoned, "a window built on screen and without focus");
-                    println!("item 3: a window built without focus gives its web view the keyboard once it is brought forward");
+                    give_to_page(&summoned);
+                    let on_screen = brought_forward(&summoned, "a window built on screen and without focus").in_page;
+                    assert!(
+                        hidden && on_screen,
+                        "a window built without focus does not give its web view the keyboard once it is \
+                         brought forward (built hidden: {hidden}, built on screen: {on_screen}); typing in it \
+                         would do nothing until a click"
+                    );
+                    // A view in the window that already holds the keyboard keeps it.
+                    let covered = unfocused_window(&handle, "covered", false);
+                    assert!(native::cover(&covered), "the stand-in cover did not get the keyboard");
+                    give_to_page(&covered);
+                    let before = native::keyboard(&covered);
+                    assert!(
+                        before.in_cover,
+                        "the shell's step took the keyboard from a view that held it: first responder {}",
+                        before.holder
+                    );
+                    let after = brought_forward(&covered, "a window whose stand-in cover holds the keyboard");
+                    assert!(
+                        after.in_cover,
+                        "bringing the window forward took the keyboard from the stand-in cover: first responder {}",
+                        after.holder
+                    );
+                    println!("item 3: a window built without focus gives its web view the keyboard once it is brought forward, and leaves it with a view that already holds it");
                 }
 
                 println!("retired workbench probe passed");
