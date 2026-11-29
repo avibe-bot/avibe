@@ -789,6 +789,8 @@ async def test_v8_renewal_evidence_is_bound_and_closed(tmp_path, monkeypatch):
     src = "src_fixture123"
     name = "claude-account.json"
     ref = store.bind_oauth_credential(src, "anthropic", name)
+    owned_file = {"type": "claude", "prefix": store.credential_metadata(ref)["prefix"]}
+    store.write_oauth_auth_file(name, owned_file)
     client = EngineClient(EngineConnection("http://127.0.0.1:1", "fixture-management", "fixture-gateway"))
     supervisor = SimpleNamespace(state_store=store, client_if_running=lambda: client)
     adapter = CLIProxyEngineAdapter(supervisor=supervisor, state_store=store)
@@ -822,6 +824,17 @@ async def test_v8_renewal_evidence_is_bound_and_closed(tmp_path, monkeypatch):
     row["name"] = "superseded.json"
     assert await read() == {}
     row["name"], row["provider"] = name, "codex"
+    assert await read() == {}
+    row["provider"] = "claude"
+    assert await adapter.subscription_sign_in_required({"src_other123": ("anthropic", ref)}) == {}
+
+    # Same filename, same provider, but another Source's grant. Even a swap
+    # during the inventory request is not authority to mark the original owner.
+    def swap_during_read(*args, **kwargs):
+        store.write_oauth_auth_file(name, {**owned_file, "prefix": "avibe-foreign"})
+        return response(*args, **kwargs)
+    monkeypatch.setattr(client, "_request_json", swap_during_read)
+    assert await read() == {}
     assert await read() == {}
 
 

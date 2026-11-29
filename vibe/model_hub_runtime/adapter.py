@@ -3837,17 +3837,13 @@ class CLIProxyEngineAdapter:
         # cannot distinguish a replaced grant (or even two Sources of one provider).
         names = {}
         for source_id, (vendor, ref) in bindings.items():
-            try:
-                meta = self.state_store.credential_metadata(ref)
-            except (EngineStateError, OSError, ValueError):
-                continue
             endpoint = _OAUTH_ENDPOINTS.get(vendor)
-            if (
-                endpoint and meta.get("kind") == "oauth" and meta.get("vendor") == vendor
-                and meta.get("source_id") in (None, source_id) and meta.get("activation_state") in (None, "active")
-                and isinstance(meta.get("auth_name"), str) and meta["auth_name"]
-            ):
-                names.setdefault((endpoint[2], meta["auth_name"]), []).append(source_id)
+            if endpoint:
+                name = self.state_store.bound_oauth_filename(
+                    ref, source_id=source_id, vendor=vendor, auth_provider=endpoint[2],
+                )
+                if name:
+                    names.setdefault((endpoint[2], name), []).append(source_id)
         if not names:
             return {}
         files = client.credential_inventory_v8().get("files")
@@ -3864,6 +3860,12 @@ class CLIProxyEngineAdapter:
         for key, rows in matched.items():
             if len(rows) != 1 or len(names[key]) != 1 or rows[0].get("requires_sign_in") is not True:
                 continue
+            source_id = names[key][0]
+            vendor, ref = bindings[source_id]
+            provider, name = key
+            # A watcher can replace the file while the management GET is outstanding.
+            if self.state_store.bound_oauth_filename(ref, source_id=source_id, vendor=vendor, auth_provider=provider) != name:
+                continue
             row = rows[0]
             error, event = row.get("refresh_error"), row.get("renewal_event")
             code = error.get("code") if isinstance(error, dict) else None
@@ -3872,7 +3874,7 @@ class CLIProxyEngineAdapter:
                 at = datetime.fromisoformat(timestamp.replace("Z", "+00:00")) if isinstance(timestamp, str) else None
             except ValueError:
                 at = None
-            failures[names[key][0]] = SignInRequired(
+            failures[source_id] = SignInRequired(
                 provider_code=code if code in get_args(RenewalProviderCode) else None,
                 occurred_at=at if at is not None and at.tzinfo is not None else None,
             )

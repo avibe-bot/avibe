@@ -3361,12 +3361,11 @@ class ModelHubService:
         listed = next((item for item in previous.sources if item.id == source.id), None)
         if not (
             listed is not None
-            and listed.state.status == "cooldown"
+            and (listed.state.status == "cooldown" or self._subscription_requires_sign_in(listed))
             and source_identity(listed) == source_identity(source)
         ):
-            # A listing proves the credential and endpoint, so it retires an
-            # error. It is not inference evidence: any pause of an unchanged
-            # Source (quota, rate, upstream) stays, as its live deadline does.
+            # A listing cannot retire a cooldown or prove that an expired subscription
+            # renewed: the engine can list its local models without contacting the provider.
             source.state = ModelHubSourceStateConfig(status="standby")
         removed_hops, interrupted = self._guard_inventory_mutation(
             previous,
@@ -4356,6 +4355,13 @@ class ModelHubService:
         if completed is None:
             raise ModelHubError("flow_not_found", status=404)
         return completed, None
+
+    @staticmethod
+    def _subscription_requires_sign_in(source: ModelHubSourceConfig) -> bool:
+        return (
+            source.kind == "subscription" and source.supply_channel == "hub"
+            and source.state.status == "needs_action" and source.state.detail_key == "models.source.needs_action.oauth_expired"
+        )
 
     async def read_sources(self) -> list[dict]:
         await self._reconcile_subscription_sign_in()
@@ -5784,7 +5790,7 @@ class ModelHubService:
                     confirmed_interruptions=confirmed_interruptions,
                 )
             except ModelHubError as exc:
-                if exc.code != "discovery_failed":
+                if exc.code != "discovery_failed" or self._subscription_requires_sign_in(source):
                     raise
                 source.state = ModelHubSourceStateConfig(
                     status="error",

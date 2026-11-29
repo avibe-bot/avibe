@@ -1135,14 +1135,23 @@ class EngineStateStore:
         self, credential_ref: str, *, source_id: str, vendor: str, auth_provider: str,
     ) -> str | None:
         """Project optional identity without changing custody or repairing files."""
-        payload = self._bound_oauth_payload(
+        bound = self._bound_oauth_file(
             credential_ref, source_id=source_id, vendor=vendor, auth_provider=auth_provider,
         )
-        return _oauth_account_label(payload) if payload is not None else None
+        return _oauth_account_label(bound[1]) if bound else None
 
-    def _bound_oauth_payload(
+    def bound_oauth_filename(
         self, credential_ref: str, *, source_id: str, vendor: str, auth_provider: str,
-    ) -> dict[str, Any] | None:
+    ) -> str | None:
+        """Expose only the filename, after proving the live file still has this Source's grant prefix."""
+        bound = self._bound_oauth_file(
+            credential_ref, source_id=source_id, vendor=vendor, auth_provider=auth_provider,
+        )
+        return bound[0] if bound else None
+
+    def _bound_oauth_file(
+        self, credential_ref: str, *, source_id: str, vendor: str, auth_provider: str,
+    ) -> tuple[str, dict[str, Any]] | None:
         """Read a Source's active grant as the engine holds it, or None; never repairs."""
         try:
             with self._lock:
@@ -1167,7 +1176,7 @@ class EngineStateStore:
                 if not isinstance(payload, dict):
                     return None
                 self._assert_oauth_payload_identity(metadata, auth_name, payload, auth_provider=auth_provider)
-                return payload
+                return auth_name, payload
         except (EngineStateError, OSError, ValueError, TypeError):
             # Grant metadata is optional. A missing/unsafe grant stays under
             # its existing auth recovery policy; reading must not repair it.

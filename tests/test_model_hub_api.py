@@ -8243,6 +8243,18 @@ async def test_sources_read_persists_engine_sign_in_required_and_reauth_clears_i
     report[source.id] = SignInRequired(provider_code="invalid_grant", occurred_at=failure_at)
     assert (await state())["detail_key"] == "models.source.needs_action.oauth_expired"
     assert (await state())["status"] == "needs_action"
+    # Listing CPA's local models, successfully or not, is not a sign-in. Inspect the
+    # stored state directly so another Sources read cannot hide a temporary unblock.
+    await service.refresh_source(source.id)
+    assert store.load().sources[0].state.detail_key == "models.source.needs_action.oauth_expired"
+    listing = adapter.discover_models
+    async def failed_listing(*args, **kwargs):
+        raise ModelHubError("discovery_failed", status=502)
+    adapter.discover_models = failed_listing
+    with pytest.raises(ModelHubError, match="discovery_failed"):
+        await service.refresh_source(source.id)
+    adapter.discover_models = listing
+    assert store.load().sources[0].state.detail_key == "models.source.needs_action.oauth_expired"
     [event] = service.events.list()
     assert (event["reason"], event["provider_code"], event["ts"]) == ("credential_expired", "invalid_grant", failure_at.isoformat())
     unsupported = True  # Losing v8 support on restart cannot undo the durable transition.
