@@ -54,8 +54,6 @@ mod computer_use_process;
 #[cfg(target_os = "macos")]
 mod macos_deep_link;
 #[cfg(target_os = "macos")]
-pub mod macos_first_responder;
-#[cfg(target_os = "macos")]
 mod macos_new_context;
 #[cfg(target_os = "macos")]
 mod macos_services;
