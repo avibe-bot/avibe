@@ -745,7 +745,7 @@
     "tests/test_subagent_router.py": 0.45,
     "tests/test_system_schedule_api.py": 5.19,
     "tests/test_system_schedule_service.py": 4.85,
-    "tests/test_system_schedule_skill.py": 0.5,
+    "tests/test_devices_skill.py": 0.5,
     "tests/test_telegram_attachment_download.py": 0.85,
     "tests/test_telegram_bot.py": 12.28,
     "tests/test_telegram_formatter.py": 0.4,

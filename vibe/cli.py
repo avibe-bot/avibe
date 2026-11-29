@@ -21941,9 +21941,6 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("runs", "list"): "editor",
     ("runs", "show"): "editor",
     ("runs", "cancel"): "editor",
-    ("schedule", "create"): "editor",
-    ("schedule", "status"): "editor",
-    ("schedule", "cancel"): "editor",
     ("harness", "status"): "editor",
     ("task", "add"): "editor",
     ("task", "update"): "editor",
@@ -22176,12 +22173,6 @@ def main():
         except Exception:
             status = 1  # even missing handles or an authority-resolution error has no diagnostic body
         sys.exit(status)
-    if argv[:1] == ["mobile"]:
-        # The whole namespace concerns Health. A refused account gets the same
-        # answer even for malformed leaf arguments; admitted callers keep argparse.
-        from vibe.cli_mobile import dispatch_health_cli
-
-        sys.exit(dispatch_health_cli(argv))
     cache_running_vibe_path()
     from vibe.cli_device import removed_command_error
 
@@ -22260,14 +22251,8 @@ def _dispatch_parsed_command(parser: argparse.ArgumentParser, args) -> None:
         sys.exit(_cmd_restart_with_delay(args.delay_seconds))
     if args.command == "status":
         sys.exit(cmd_status())
-    if args.command == "schedule":
-        sys.exit(_control_command(f"schedule.{args.schedule_command}", args))
     if args.command == "skill":
         sys.exit(cmd_skill(args))
-    if args.command == "mobile":
-        from vibe.cli_mobile import cmd_mobile
-
-        sys.exit(cmd_mobile(args))
     if args.command == "computer":
         try:
             sys.exit(cmd_computer(args))
