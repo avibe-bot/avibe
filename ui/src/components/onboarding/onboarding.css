@@ -1476,6 +1476,7 @@
   align-items: center;
   gap: calc(var(--spacing) * 2);
   min-width: 0;
+  min-height: calc(var(--spacing) * 6);
 }
 .onboarding-row-meta .onboarding-card-name {
   font-size: var(--text-sm);
@@ -1795,7 +1796,7 @@
   justify-content: space-between;
   gap: calc(var(--spacing) * 3);
   width: 100%;
-  min-height: calc(var(--ob-method-h) + calc(var(--spacing) * 3));
+  min-height: calc(var(--ob-method-h) + calc(var(--spacing) * 3.5));
   padding: calc(var(--spacing) * 1.75) calc(var(--spacing) * 3);
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-md);
