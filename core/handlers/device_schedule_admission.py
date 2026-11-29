@@ -18,6 +18,7 @@ class Admission:
     """A per-transaction decision, never a reusable owner proof."""
     def __init__(self):
         self.idle_until = None
+        self.bearer_until = None
         self.first_deadline = None
         self.push_deadline = None
         self.ttl = None
@@ -39,13 +40,15 @@ class Admission:
     def decide(self, *, wall, monotonic, proof, started, attachment=None):
         # Both clock reads are HERE, after any writer/attachment contention, not
         # carried over from the scan. A sticky lease has no first_deadline.
-        now = wall()
         if attachment is not None and attachment.is_set():
             raise MobileError('poll_detached', 409)
-        if not 0 <= proof.age_seconds + monotonic() - started < 180:
+        if not proof.admits(wall=wall, elapsed=monotonic):
             raise MobileError('instance_eligibility_unavailable', 503)
-        if self.idle_until is not None and now >= self.idle_until:
+        now = wall()
+        if self.bearer_until is not None and now >= self.bearer_until:
             raise MobileError('link_revoked', 403)
+        if self.idle_until is not None and now >= self.idle_until:
+            raise MobileError('instance_eligibility_unavailable', 503)
         if self.first_deadline is not None and now >= self.first_deadline:
             raise LeaseDeadline
         if self.push_deadline is not None:
@@ -55,12 +58,11 @@ class Admission:
         return now
 
 
-def selected_links(rows, idle):
+def selected_link(row, idle):
     serving = _current.get()
     if serving is not None:
-        for row in rows:
-            serving.target(row['last_seen'] + idle)
-    return rows
+        serving.target(row['last_seen'] + idle)
+    return row
 
 
 class AcceptedReceipt:

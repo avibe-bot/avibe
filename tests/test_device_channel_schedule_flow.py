@@ -25,6 +25,8 @@ def flow(enrollment, monkeypatch):
     proof = SimpleNamespace(instance_id='instance', binding='binding', pairing_epoch='epoch', owner_subject='person', age_seconds=1)
     def validate(config, db):
         assert db.connection.driver_connection.in_transaction
+        origin = device_schedule.suspend_elapsed()
+        proof.admits = lambda *, wall, elapsed: 0 <= proof.age_seconds + elapsed() - origin < 180
         return proof
     provider = SimpleNamespace(prepare_schedule_proof=lambda: True, validate_schedule_proof_locked=validate)
     monkeypatch.setattr(device_schedule, 'mobile_read_proof', provider)

@@ -349,6 +349,26 @@ class OwnerProof:
     age_seconds: float
 
 
+@dataclass(frozen=True)
+class ScheduleOwnerProof(OwnerProof):
+    witness_device: str
+    witness_epoch: str
+    witness_idle_until: float
+    verified: float
+    service_pid: int
+    service_generation: str
+
+    def admits(self, *, wall, elapsed):
+        # Check generation before sampling the final clocks; neither observation
+        # renews the provider's original verification or the witness's activity.
+        try:
+            return (_generation(self.service_pid) == self.service_generation
+                    and wall() < self.witness_idle_until
+                    and 0 <= elapsed() - self.verified < MAX_AGE)
+        except (OSError, ValueError, OverflowError, AttributeError):
+            return False
+
+
 def _validated_locked(record, scope, registry, db):
     if not _well_formed(record) or not scope or scope != record['scope'] or reset_in_progress():
         return None
@@ -379,10 +399,12 @@ def validate_schedule_proof_locked(config, registry_conn, *, health_conn=None) -
             record = _slot()
             if not scope or scope != _scope(config) or scope != record.get('scope') or not _well_formed(record):
                 return None
-            if not links.base_admits(registry_conn, record) or _slot() != record:
+            cutoff = links.witness_idle_cutoff(registry_conn, record)
+            if cutoff is None or _slot() != record:
                 return None
             age = _age(record)
-            return None if age is None else OwnerProof(scope[0], scope[2], scope[1], record['subject'], age)
+            return None if age is None else ScheduleOwnerProof(scope[0], scope[2], scope[1], record['subject'], age,
+                *record['witness'], cutoff, record['verified'], record['pid'], record['generation'])
         except DBAPIError:
             return None  # The caller owns the transaction and its rollback.
     if health_conn is None or not health_conn.in_transaction:

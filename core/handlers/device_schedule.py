@@ -14,7 +14,7 @@ from sqlalchemy import select
 
 from config.v2_config import V2Config, config_file_lock
 from core import device_channel_contract as wire
-from core.handlers.device_schedule_admission import Admission, AcceptedReceipt, LeaseDeadline, selected_links
+from core.handlers.device_schedule_admission import Admission, AcceptedReceipt, LeaseDeadline, selected_link
 from core.mobile_health_contract import MobileError, integer, object_fields, text
 from storage import device_channel_registry as links, device_request_store as queue, workbench_sessions_service as sessions
 from storage import mobile_read_proof
@@ -58,9 +58,13 @@ def _session(db, sid, authority, *, edit=False):
 
 
 def _rows(db, owner, now):
-    return selected_links(db.execute(select(links.links).where(links.scoped(links.links, owner), links.links.c.pairing_epoch == owner.pairing_epoch,
+    return db.execute(select(links.links).where(links.scoped(links.links, owner), links.links.c.pairing_epoch == owner.pairing_epoch,
         links.links.c.credential_hash.is_not(None), links.links.c.revoked_at.is_(None),
-        links.links.c.last_seen > now-links.IDLE).order_by(links.links.c.device_id)).mappings().all(), links.IDLE)
+        links.links.c.last_seen > now-links.IDLE).order_by(links.links.c.device_id)).mappings().all()
+
+
+def _used(row):
+    return selected_link(row, links.IDLE)
 
 
 _QUEUE_KEY = 'device_channel_queue_incarnation_v1'
@@ -121,7 +125,7 @@ def _release(*, ctx=None, token=None, existing_queue=False, registry_write=False
         if token is not None:
             row = links.known_device(db, token, now)
             links.require_owner(row, owner)
-            admission.target(row['last_seen'] + links.IDLE)
+            admission.bearer_until = row['last_seen'] + links.IDLE
         else:
             if auth.is_remote and (auth.subject, auth.instance_id) != (owner.subject, owner.instance):
                 raise MobileError('instance_access_forbidden', 403)
@@ -368,7 +372,7 @@ def _create_schedule(stack, ctx, operation, args, device, until, receipt):
                 continue
             manifest = json.loads(row['manifest']) if row['manifest'] else {}
             if cap in manifest.get('capabilities', {}) and _on(db, row):
-                eligible.append((row, manifest['timezone']))
+                eligible.append((_used(row), manifest['timezone']))
         if not eligible:
             if device and not any(r['device_id'] == device for r in _rows(db, owner, now)):
                 from core.handlers.device_discovery import refuse_unlinked
@@ -391,7 +395,7 @@ def list_items(ctx, capability, *, device=None):
         items = []
         for row in _rows(db, owner, now):
             if device is None or row['device_id'] == device:
-                items.extend(queue.items(private, _target(row), capability, now))
+                items.extend(queue.items(private, _target(_used(row)), capability, now))
         return {'items':items}
 
 
@@ -403,7 +407,7 @@ def _stored_schedule(private, db, owner, now, request_id):
             if (request['epoch'], request['device_id'], request['instance_id'], request['subject']) == (
                     row['epoch'], row['device_id'], owner.instance, owner.subject):
                 queue.expire(private, row['epoch'], now, schedule_only=True)
-                return row, queue.lookup(private, row['epoch'], request_id)
+                return _used(row), queue.lookup(private, row['epoch'], request_id)
     raise MobileError('request_not_found', 404)
 
 
@@ -437,7 +441,7 @@ def cancel_item(ctx, capability, item_id, *, device=None, wait=0):
 def _cancel_command(receipt, ctx, capability, item_id, device, until):
     with ExitStack() as stack:
         req, waiter = _cancel_schedule(stack, ctx, capability, item_id, device, until, receipt)
-        return receipt.observed(_follow_up(ctx, req, waiter, until))
+        return {'request': AcceptedReceipt.facts(receipt.observed(_follow_up(ctx, req, waiter, until))['request'])}
 
 
 def _cancel_schedule(stack, ctx, capability, item_id, device, until, receipt):
@@ -450,7 +454,7 @@ def _cancel_schedule(stack, ctx, capability, item_id, device, until, receipt):
                     continue
                 if (item['epoch'], item['device_id'], item['instance_id'], item['subject']) == (
                         row['epoch'], row['device_id'], owner.instance, owner.subject):
-                    req, _ = queue.cancel_item(private, _target(row), capability, item_id, ctx.session_id, now)
+                    req, _ = queue.cancel_item(private, _target(_used(row)), capability, item_id, ctx.session_id, now)
                     public = queue.public(req)
                     receipt.stage({'request':public})
                     return public, _reserve_wait(stack, private, row, req, ctx, until)

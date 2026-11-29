@@ -16,7 +16,7 @@ import time
 
 from config.v2_config import V2Config, config_file_lock
 from storage import mobile_read_proof as proof
-from storage.device_channel_registry import IDLE, active_link_locked
+from storage.device_channel_registry import IDLE, active_link_locked, active_link_idle_cutoff_locked
 
 
 _WITNESS = '''SELECT subject,device_id,epoch FROM device_channel_links
@@ -81,6 +81,13 @@ def well_formed(record):
 
 def _text(value):
     return isinstance(value, str) and bool(value) and value == value.strip()
+
+
+def witness_idle_cutoff(reg, record):
+    instance, pairing, binding = record['scope']
+    device, epoch = record['witness']
+    return active_link_idle_cutoff_locked(reg, instance_id=instance, binding=binding,
+        pairing_epoch=pairing, owner_subject=record['subject'], device_id=device, epoch=epoch, now=time.time())
 
 
 def base_admits(reg, record):

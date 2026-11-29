@@ -78,14 +78,18 @@ def scoped(table, owner: Owner, device=None):
     return and_(*terms)
 
 
-def active_link_locked(conn, *, instance_id, binding, owner_subject, pairing_epoch, now, device_id=None, epoch=None) -> bool:
+def active_link_locked(conn, **scope) -> bool:
+    return active_link_idle_cutoff_locked(conn, **scope) is not None
+
+
+def active_link_idle_cutoff_locked(conn, *, instance_id, binding, owner_subject, pairing_epoch, now, device_id=None, epoch=None):
     """Indexed proof eligibility under the caller's existing registry transaction; never mint a proof here."""
     if not (instance_id and binding and owner_subject and pairing_epoch):
-        return False
+        return None
     # Both raw read-only CLI snapshots and SQLAlchemy serving transactions use
     # this predicate on the caller's connection. Never open a second snapshot.
     execute = getattr(conn, 'exec_driver_sql', None) or conn.execute
-    sql = ('SELECT 1 FROM device_channel_links WHERE binding=? AND instance_id=? AND subject=? AND pairing_epoch=? '
+    sql = ('SELECT last_seen FROM device_channel_links WHERE binding=? AND instance_id=? AND subject=? AND pairing_epoch=? '
            'AND revoked_at IS NULL AND credential_hash IS NOT NULL AND last_seen>? '
            'AND NOT EXISTS (SELECT 1 FROM state_meta WHERE key=?)')
     args = [binding, instance_id, owner_subject, pairing_epoch, now - IDLE, 'remote_access.retired_registry.v1:' + binding]
@@ -95,7 +99,8 @@ def active_link_locked(conn, *, instance_id, binding, owner_subject, pairing_epo
     if epoch is not None:
         sql += ' AND epoch=?'
         args.append(epoch)
-    return execute(sql + ' LIMIT 1', tuple(args)).fetchone() is not None
+    row = execute(sql + ' LIMIT 1', tuple(args)).fetchone()
+    return None if row is None else row[0] + IDLE
 
 
 def known_code(conn, raw, now, kind='link'):
