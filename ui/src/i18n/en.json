@@ -1989,6 +1989,8 @@
           "model": "{{model}} weekly limit",
           "modelSession": "{{model}} 5-hour limit",
           "monthly": "Monthly limit",
+          "primary": "Primary limit",
+          "secondary": "Secondary limit",
           "span": {
             "hours": "{{hours}}-hour",
             "days": "{{days}}-day"

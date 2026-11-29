@@ -359,6 +359,37 @@ describe('QuotaTab', () => {
     for (const label of labels) expect(screen.getByText(label)).toBeTruthy();
   });
 
+  it('localises ChatGPT fallback primary_window and secondary_window labels when duration is missing', async () => {
+    const fallbackWindows = [
+      window({ id: 'primary_window', kind: 'other', label: 'primary_window', used_pct: 40, window_seconds: null, resets_at: null }),
+      window({ id: 'secondary_window', kind: 'other', label: 'secondary_window', used_pct: 15, window_seconds: null, resets_at: null }),
+    ];
+    draw(readyRegion(summary([codex({ windows: fallbackWindows })])));
+
+    const card = screen.getByRole('article', { name: 'ChatGPT Pro' });
+    expect(within(card).getByText('主要额度')).toBeTruthy();
+    expect(within(card).getByText('次要额度')).toBeTruthy();
+    expect(within(card).getByRole('meter', { name: '主要额度 已用 40%' })).toBeTruthy();
+    expect(within(card).getByRole('meter', { name: '次要额度 已用 15%' })).toBeTruthy();
+    expect(card.querySelector('[data-quota-window="primary_window"] small')).toBeNull();
+    expect(card.querySelector('[data-quota-window="secondary_window"] small')).toBeNull();
+    expect(screen.queryByText(/primary_window|secondary_window/)).toBeNull();
+
+    await i18n.changeLanguage('en');
+    try {
+      cleanup();
+      draw(readyRegion(summary([codex({ windows: fallbackWindows })])));
+      const enCard = screen.getByRole('article', { name: 'ChatGPT Pro' });
+      expect(within(enCard).getByText('Primary limit')).toBeTruthy();
+      expect(within(enCard).getByText('Secondary limit')).toBeTruthy();
+      expect(within(enCard).getByRole('meter', { name: 'Primary limit: 40% used' })).toBeTruthy();
+      expect(within(enCard).getByRole('meter', { name: 'Secondary limit: 15% used' })).toBeTruthy();
+      expect(screen.queryByText(/primary_window|secondary_window/)).toBeNull();
+    } finally {
+      await i18n.changeLanguage('zh');
+    }
+  });
+
   it('renders the English copy through the same keys', async () => {
     await i18n.changeLanguage('en');
     try {
