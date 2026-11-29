@@ -2,7 +2,7 @@ import type { BackendConnectionState, VibeAgentBrief, VibeAgentFull, CliStatus }
 import type { CollectionReadAuthority } from '../settings/models/collectionReadAuthority';
 import { runtimeIsRunning } from '../settings/models/runtimeLifecycle';
 import { isModelHubBackend, type AgentSupply, type RuntimeDependency, type SupplyStatus } from '../settings/models/types';
-import { BUILTIN_BACKENDS, getBackendUiMeta, isBuiltinBackend, type AgentBackendId } from '@/lib/agentBackends';
+import { BUILTIN_BACKENDS, NATIVE_SETUP_BACKENDS, getBackendUiMeta, isBuiltinBackend, type AgentBackendId } from '@/lib/agentBackends';
 import { isSelectableAgent } from '@/lib/bots';
 import { ASSISTANT_ORDER, type AssistantId } from './collaborationTimeline';
 import { readSetupTargets } from './setupTargets';
@@ -35,7 +35,7 @@ export type EntryCandidate = {
  * `implicit_default_rank` — making the built-in assistant the default is its own
  * decision, so setup only falls back to it when no CLI assistant can run (D3).
  */
-const ENTRY_ORDER: readonly AgentBackendId[] = [...ASSISTANT_ORDER, ...BUILTIN_BACKENDS];
+const ENTRY_ORDER: readonly AgentBackendId[] = [...NATIVE_SETUP_BACKENDS, ...BUILTIN_BACKENDS];
 
 export type EntryEvidence = {
   /** False when the Agent listing itself failed. An empty list and an unread list are

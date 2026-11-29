@@ -506,8 +506,8 @@ function StandardBackendConnectionForm({ backend, provider, initialMethod = 'oau
     {!loading && hubOwnedAuth && <HubOwnedAuthNotice onNavigate={compact ? onCancel : undefined} />}
     {!loading && !hubOwnedAuth && <>
     {backend === 'claude' ? <>
-      <p className="connection-notice">{t('onboarding.connection.claudeManagedAuth')}</p>
-      {native && 'oauth_store_state' in native && native.oauth_store_state && <p className="connection-notice">{t(`onboarding.connection.nativeStore.${native.oauth_store_state}`)}</p>}
+      {!compact && <p className="connection-notice">{t('onboarding.connection.claudeManagedAuth')}</p>}
+      {!compact && native && 'oauth_store_state' in native && native.oauth_store_state && <p className="connection-notice">{t(`onboarding.connection.nativeStore.${native.oauth_store_state}`)}</p>}
       {inventoryError && <p className="connection-notice">{inventoryError}</p>}
     </> : uncertain && <p className="connection-notice">{t('onboarding.connection.uncertain')}</p>}
     {native && 'file_store_active' in native && method === 'api_key' && !native.file_store_active && !uncertain && <p className="connection-notice">{t('settings.backends.codexCredentialsStoreKeyringWarn', { store: native.credentials_store })}</p>}
@@ -552,6 +552,14 @@ function StandardBackendConnectionForm({ backend, provider, initialMethod = 'oau
         {!urlValid && <p className="connection-error">{t('onboarding.connection.invalidUrl')}</p>}
       </div>
     </>}
+    {compact && backend === 'claude' && (
+      <div className="connection-footnote">
+        <p>{t('onboarding.connection.claudeManagedAuth')}</p>
+        {native && 'oauth_store_state' in native && native.oauth_store_state && (
+          <p>{t(`onboarding.connection.nativeStore.${native.oauth_store_state}`)}</p>
+        )}
+      </div>
+    )}
     </>}
     </div>
     {(compact || (!hubOwnedAuth && method === 'api_key')) && <div className="connection-actions">

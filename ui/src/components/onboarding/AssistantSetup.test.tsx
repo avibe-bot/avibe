@@ -248,14 +248,18 @@ describe('assistant installation presentation', () => {
       ? new Promise((resolve) => { finishClaude = resolve; })
       : Promise.resolve({ ok: true, path: '/isolated/bin/codex' }));
     render(wrap(<AgentDetection data={data()} onNext={vi.fn()} />));
-    // Vibey first, and the CLI assistants folded behind it until asked for.
+    // Vibey featured on top, primary assistants (Claude Code, Codex, Antigravity)
+    // directly visible in order, and OpenCode folded under "More assistants".
     expect(screen.getAllByRole('heading', { level: 3 }).map((node) => node.textContent))
-      .toEqual(['Vibey', en.onboarding.setup.moreAssistants]);
+      .toEqual(['Vibey', 'Claude Code', 'Codex', 'Antigravity']);
+    expect(screen.queryByLabelText('OpenCode')).toBeNull();
     unfold();
-    // The cards are the whole section: the design keeps each assistant's name at the top
-    // of its own card and gives the section no heading of its own. The built-in one
-    // stands first, with no switch: it is always on.
-    expect(screen.getAllByRole('heading', { level: 3 }).map((node) => node.textContent)).toEqual(['Vibey', 'Claude Code', 'Codex', 'OpenCode', 'Antigravity']);
+    expect(screen.getAllByRole('heading', { level: 3 }).map((node) => node.textContent))
+      .toEqual(['Vibey', 'Claude Code', 'Codex', 'Antigravity', 'OpenCode']);
+    // Folding back collapses OpenCode cleanly out of the accessibility tree.
+    fireEvent.click(screen.getByRole('button', { name: en.onboarding.setup.moreAssistantsHide }));
+    expect(screen.getByRole('button', { name: en.onboarding.setup.moreAssistantsShow }).getAttribute('aria-expanded')).toBe('false');
+    unfold();
     expect(within(row('Vibey').getByRole('heading', { name: 'Vibey' }).closest('.onboarding-card-identity') as HTMLElement)
       .queryByRole('switch')).toBeNull();
     // "Connection state replaces roles with enable switches": the switch belongs to the
@@ -468,8 +472,9 @@ describe('assistant installation presentation', () => {
   it('retains a detection error separately from missing installation', async () => {
     mock.api.detectCli.mockRejectedValue(new Error('Probe failed'));
     render(wrap(<AgentDetection data={{ ...data(), __onboardingDetected: false }} onNext={vi.fn()} />));
-    // Folded, each failed assistant still says so; the error itself is on its card.
-    await waitFor(() => expect(screen.getAllByText(en.onboarding.setup.moreAssistantsAttention)).toHaveLength(4));
+    // Primary assistants report their errors inline; folded OpenCode shows an attention badge until unfolded.
+    await waitFor(() => expect(screen.getAllByRole('alert')).toHaveLength(3));
+    expect(screen.getAllByText(en.onboarding.setup.moreAssistantsAttention)).toHaveLength(1);
     unfold();
     await waitFor(() => expect(screen.getAllByRole('alert')).toHaveLength(4));
     expect(row('Claude Code').queryByRole('button', { name: 'Install' })).toBeNull();
@@ -1188,7 +1193,7 @@ describe('Hub route refresh', () => {
     expect(await screen.findByRole('dialog')).toBeTruthy();
   });
 
-  it('shows a disabled builtin assistant its stored route without opening the editor', async () => {
+  it('keeps off rows calm and reveals the stored Hub route immediately when switched on', async () => {
     const saved = { ...data(), capabilities: { model_hub: { enabled: true } } };
     saved.agents.opencode.status = 'ok';
     saved.agents.opencode.enabled = false;
@@ -1220,17 +1225,15 @@ describe('Hub route refresh', () => {
     ] }) };
     render(wrap(<AgentDetection data={saved} onNext={vi.fn()} flowState={INITIAL_SETUP_FLOW_STATE}
       setFlowState={vi.fn()} onNavigate={vi.fn()} agentReads={reads} />));
-    const choice = await row('OpenCode').findByRole('button', { name: en.onboarding.setup.defaultModelNamed.replace('{{name}}', 'OpenCode') });
-    await waitFor(() => expect(row('OpenCode').getByText('GPT-5.6-Sol')).toBeTruthy());
-    expect(choice.textContent).toContain('1 backup');
-    expect(choice).toHaveProperty('disabled', true);
-    fireEvent.click(choice);
-    expect(screen.queryByRole('dialog')).toBeNull();
-    expect(mock.api.listVibeAgents).toHaveBeenCalledWith({ cache: false, includeDisabled: true });
+    await waitFor(() => expect(mock.api.listVibeAgents).toHaveBeenCalledWith({ cache: false, includeDisabled: true }));
+    expect(row('OpenCode').queryByRole('button', { name: en.onboarding.setup.defaultModelNamed.replace('{{name}}', 'OpenCode') })).toBeNull();
     fireEvent.click(row('OpenCode').getByRole('switch', { name: 'Enable OpenCode' }));
-    await waitFor(() => expect(row('OpenCode').getByRole('button', {
+    const choice = await row('OpenCode').findByRole('button', {
       name: en.onboarding.setup.defaultModelNamed.replace('{{name}}', 'OpenCode'),
-    })).toHaveProperty('disabled', false));
+    });
+    await waitFor(() => expect(choice).toHaveProperty('disabled', false));
+    expect(row('OpenCode').getByText('GPT-5.6-Sol')).toBeTruthy();
+    expect(choice.textContent).toContain('1 backup');
   });
 
   it('keeps an explicitly Direct assistant out of Hub routing', async () => {
