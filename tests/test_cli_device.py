@@ -252,3 +252,21 @@ def test_health_refusal_comes_first_and_carries_only_products_sentence(monkeypat
     service = FakeService(cancel_request=Refusal(cli_device.HEALTH_REFUSED))
     _code, body, _ = run(monkeypatch, capsys, "vibe device request cancel dreq_1", service)
     assert body["error"].startswith("Health commands are not available") and service.gate_calls == 0
+
+
+def test_a_refused_account_gets_the_health_refusal_before_parsing(monkeypatch, capsys):
+    """Even a malformed Health command answers only Product's sentence to a refused account."""
+
+    from core import mobile_health_authority as authority
+
+    def refuse():
+        raise authority.MobileError(authority.HEALTH_AUTHORITY_REQUIRED, 403)
+
+    monkeypatch.setattr(authority, "resolve_health_command_context", refuse)
+    monkeypatch.setattr("sys.argv", ["vibe", "device", "health", "read", "--period", "nonsense"])
+    with pytest.raises(SystemExit) as exit_info:
+        cli.main()
+    body = json.loads(capsys.readouterr().err)
+    assert exit_info.value.code == 1
+    assert (body["code"], body["error"], body["next"]) == (
+        authority.HEALTH_AUTHORITY_REQUIRED, authority.HEALTH_AUTHORITY_MESSAGE, authority.HEALTH_AUTHORITY_NEXT)

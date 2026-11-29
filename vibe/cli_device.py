@@ -723,6 +723,25 @@ def _health_gate():
     return require_health_command_authority
 
 
+def dispatch_health_cli(argv: list[str]) -> int:
+    """``vibe device health ...``: the Health gate runs before parsing, so a refused account gets the
+    same answer even for malformed arguments (as ``vibe mobile`` did on master)."""
+
+    from core.mobile_health_authority import admitted_health_command, resolve_health_command_context
+    from vibe.cli import _json_text, build_parser, cache_running_vibe_path
+
+    try:
+        with admitted_health_command(resolve_health_command_context()):
+            cache_running_vibe_path()
+            return cmd_device(build_parser().parse_args(argv))
+    except Exception as error:  # noqa: BLE001 - only the gate's refusal is answered here
+        if getattr(error, "code", None) != HEALTH_REFUSED:
+            raise
+        payload = error_payload(HEALTH_REFUSED, ERROR_NEXT[HEALTH_REFUSED], error=ERROR_SENTENCE[HEALTH_REFUSED])
+        print(_json_text(payload, stream=sys.stderr), file=sys.stderr)
+        return 1
+
+
 def cmd_device(args) -> int:
     from vibe.cli import _json_text
 

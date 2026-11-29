@@ -22183,6 +22183,10 @@ def main():
     if removed is not None:
         print(json.dumps(removed), file=sys.stderr)
         sys.exit(2)
+    if argv[:2] == ["device", "health"]:
+        from vibe.cli_device import dispatch_health_cli
+
+        sys.exit(dispatch_health_cli(argv))
     cache_running_vibe_path()
     if not (argv and argv[0] in (*_INTERNAL_ACTIVATION_COMMANDS, "mcp", "mcp-add", "mcp-discover")):
         parser = build_parser()
