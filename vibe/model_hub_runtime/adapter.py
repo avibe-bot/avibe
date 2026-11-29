@@ -1797,9 +1797,7 @@ class CLIProxyEngineAdapter:
 
         def snapshot():
             raw = self.lifecycle.status()
-            participation = self.lifecycle.channel.opt_out_reason()
-            if participation == "manifest_override":
-                participation = "opted_out"
+            participation = self.lifecycle.channel.dependency_participation()
             return {**raw, **project(raw, default=self.lifecycle.channel.bundled_release_tag(),
                     automatic=self._routine_adoption(), participation=participation, live=True,
                     operation=self._engine_job)}
