@@ -11,7 +11,7 @@ async function loadCatalog(locale: 'en' | 'zh'): Promise<BootstrapCatalog> {
 }
 
 test('desktop/index.html matches the shared shipped bootstrap markup and starts with origin hidden', async () => {
-  const html = await readFile(new URL('../index.html', import.meta.url), 'utf8')
+  const html = (await readFile(new URL('../index.html', import.meta.url), 'utf8')).replaceAll('\r\n', '\n')
   const expectedMain = bootstrapCardMarkup('/src-tauri/icons/128x128.png')
   assert.ok(
     html.includes(expectedMain),
