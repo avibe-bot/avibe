@@ -1,0 +1,961 @@
+import XCTest
+
+@testable import Avibe
+
+/// The device channel's request loop (#4510): who claims, how, and what a
+/// claim, a refusal or a receipt does.
+@MainActor
+final class DeviceRequestsTests: XCTestCase {
+    private let one = "https://instance-one.example"
+    private let two = "https://instance-two.example"
+    private let bearerOne = "bearer-one-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    private let bearerTwo = "bearer-two-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+
+    private var defaults: UserDefaults!
+    private var store: MemoryDeviceLinkStore!
+    private var channel: FakeDeviceChannel!
+    private var results: DeviceResultMemoryStore!
+    private var links: DeviceLinkCoordinator!
+    private var active = true
+    private var open: String? = "instance-1"
+    private var presentable = true
+    private var account: String? = "account-1"
+    private var clock = Date(timeIntervalSince1970: 1_000_000)
+
+    override func setUp() async throws {
+        let suite = "DeviceRequestsTests.\(UUID().uuidString)"
+        defaults = UserDefaults(suiteName: suite)
+        addTeardownBlock { UserDefaults().removePersistentDomain(forName: suite) }
+        store = MemoryDeviceLinkStore()
+        store.records = [record("instance-1", one, bearerOne), record("instance-2", two, bearerTwo)]
+        channel = FakeDeviceChannel()
+        channel.latency = .milliseconds(5)
+        channel.respond = { request in Self.ordinary(request) }
+        results = DeviceResultMemoryStore()
+        links = DeviceLinkCoordinator(
+            store: store, defaults: defaults, client: channel, shellVersion: "2.0 (100)",
+            route: { _ in .normal }, manifestBody: { [:] }, adoption: { _, _ in .none }
+        )
+        links.authenticated(accountID: "account-1", instanceIDs: ["instance-1", "instance-2"])
+        confirmLinks()
+        active = true
+        open = "instance-1"
+        presentable = true
+        account = "account-1"
+    }
+
+    /// As after each link's manifest was answered since this launch.
+    private func confirmLinks() {
+        for instance in ["instance-1", "instance-2"] {
+            if let link = links.confirmationUse(accountID: "account-1", instanceID: instance) {
+                links.confirm(link, epoch: link.linkEpoch)
+            }
+        }
+    }
+
+    private func record(_ instance: String, _ origin: String, _ bearer: String) -> DeviceLinkRecord {
+        DeviceLinkRecord(
+            accountID: "account-1", instanceID: instance, origin: origin, installationID: "installation",
+            current: DeviceLinkCredential(bearer: bearer, deviceID: "dev_1", linkEpoch: 3, shellVersion: "2.0 (100)"),
+            candidate: nil
+        )
+    }
+
+    /// The instance's ordinary answers: no work, a settled result, the
+    /// manifest of the link asked over.
+    nonisolated static func ordinary(_ request: FakeDeviceChannel.Request) -> DeviceChannelResponse {
+        switch request.path {
+        case .result: return DeviceChannelResponse(status: 200, body: ["state": "done"], retryAfter: nil)
+        case .manifest:
+            return DeviceChannelResponse(status: 200, body: [
+                "device_channel": 1, "device_id": "dev_1", "link_epoch": 3, "accepted_at": "2026-11-29T10:00:00Z",
+            ], retryAfter: nil)
+        default: return DeviceChannelResponse(status: 200, body: ["requests": []], retryAfter: nil)
+        }
+    }
+
+    private func makeLoop(handler: RecordingHandler?? = nil) -> DeviceRequestLoop {
+        let handler: RecordingHandler? = handler ?? RecordingHandler()
+        let loop = DeviceRequestLoop(
+            links: links, client: channel, route: { _ in .normal }, results: results,
+            accountID: { [weak self] in self?.account },
+            openInstanceID: { [weak self] in self?.open },
+            isActive: { [weak self] in self?.active ?? false },
+            presentable: { [weak self] id in (self?.presentable ?? false) && self?.open == id },
+            manifestBody: {
+                DeviceChannelManifest.body(
+                    appVersion: "2.0 (100)", osVersion: "iOS 26.1", timeZone: "Asia/Shanghai",
+                    capabilities: ["alarm": "authorized", "reminder": "denied", "health": "available"]
+                )
+            },
+            now: { [weak self] in self?.clock ?? Date() },
+            // Waits are checked against the test's clock in short steps.
+            sleep: { _ in try await Task.sleep(for: .milliseconds(10)) }
+        )
+        if let handler { loop.register(handler) }
+        return loop
+    }
+
+    private func claimBody(
+        id: String = "dreq_0123456789abcdef0123456789abcdef", operation: String = "alarm.create",
+        instance: String = "instance-1", lease: String = "lease-1", item: String?? = .none
+    ) -> [String: Any] {
+        var body: [String: Any] = [
+            "id": id, "operation": operation, "instance_id": instance, "device_id": "dev_1",
+            "link_epoch": 3, "session_id": "ses123", "generation": 1, "lease_token": lease,
+            "deadline_at": "2026-11-30T10:00:00Z", "lease_expires_at": "2026-11-30T08:00:00Z",
+            "args": ["title": "Stretch", "fire_at": "2026-11-30T09:00:00Z", "time_zone": "Asia/Shanghai"],
+        ]
+        // By default a create's item is its request ID; Health has none.
+        switch item {
+        case .none: body["item_id"] = operation.hasPrefix("health.") ? NSNull() : id
+        case .some(nil): body["item_id"] = NSNull()
+        case .some(.some(let value)): body["item_id"] = value
+        }
+        return body
+    }
+
+    private func use(_ instance: String = "instance-1") throws -> DeviceLinkUse {
+        try XCTUnwrap(links.use(accountID: "account-1", instanceID: instance))
+    }
+
+    private func eventually(_ condition: @MainActor () -> Bool, file: StaticString = #filePath, line: UInt = #line) async throws {
+        for _ in 0..<300 where !condition() { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(condition(), file: file, line: line)
+    }
+
+    /// Fences the poll and starts a fresh one (it may be in a backoff wait).
+    private func restartPoll(_ loop: DeviceRequestLoop) {
+        active = false
+        loop.refresh()
+        active = true
+        loop.refresh()
+    }
+
+    // MARK: Claims
+
+    func testAClaimIsTakenOnlyForTheLinkItCameOver() throws {
+        let link = try use()
+        let claim = try XCTUnwrap(DeviceRequestClaim.parse(claimBody(), link: link))
+        XCTAssertEqual(claim.operation, .alarmCreate)
+        XCTAssertEqual(claim.itemID, claim.id)
+        XCTAssertEqual(claim.args["title"] as? String, "Stretch")
+        XCTAssertEqual(claim.deadlineAt, ISO8601DateFormatter().date(from: "2026-11-30T10:00:00Z"))
+        XCTAssertEqual(claim.leaseExpiresAt, ISO8601DateFormatter().date(from: "2026-11-30T08:00:00Z"))
+        // No bare `expires_at`: both named fields are required.
+        var bare = claimBody()
+        bare["deadline_at"] = nil
+        bare["expires_at"] = "2026-11-30T10:00:00Z"
+        XCTAssertNil(DeviceRequestClaim.parse(bare, link: link))
+        // Nor beside them, nor any other extra key.
+        var mixed = claimBody()
+        mixed["expires_at"] = "2026-11-30T10:00:00Z"
+        XCTAssertNil(DeviceRequestClaim.parse(mixed, link: link))
+        var extra = claimBody()
+        extra["title"] = "Stretch"
+        XCTAssertNil(DeviceRequestClaim.parse(extra, link: link))
+        // A field left out is not a null one.
+        var noSession = claimBody()
+        noSession["session_id"] = nil
+        XCTAssertNil(DeviceRequestClaim.parse(noSession, link: link))
+        var nullSession = claimBody()
+        nullSession["session_id"] = NSNull()
+        XCTAssertNotNil(DeviceRequestClaim.parse(nullSession, link: link))
+        var healthNoItem = claimBody(operation: "health.refresh")
+        healthNoItem["item_id"] = nil
+        XCTAssertNil(DeviceRequestClaim.parse(healthNoItem, link: link))
+        for (key, value) in [
+            ("instance_id", "instance-2" as Any), ("device_id", "dev_2"), ("link_epoch", 4),
+            ("operation", "alarm.snooze"), ("lease_token", ""), ("deadline_at", "tomorrow"), ("lease_expires_at", "soon"), ("id", "../x"),
+            ("generation", -1), ("args", "x"), ("generation", 1.5), ("link_epoch", 3.0), ("generation", true),
+            // A new create's request ID is its item ID.
+            ("item_id", "op-other"),
+        ] {
+            var body = claimBody()
+            body[key] = value
+            XCTAssertNil(DeviceRequestClaim.parse(body, link: link), key)
+        }
+        // A schedule names its item; Health names none.
+        XCTAssertNil(DeviceRequestClaim.parse(claimBody(item: .some(nil)), link: link))
+        // A migrated create keeps its attempt ID and the Agent's operation
+        // ID, in the predecessor's grammar (a colon, a space inside).
+        let migrated = try XCTUnwrap(DeviceRequestClaim.parse(
+            claimBody(id: "ssr_AbCdEfGhIjKlMnOpQrStUv-_", item: "wake: up"), link: link
+        ))
+        XCTAssertEqual(migrated.itemID, "wake: up")
+        // Only the known request formats: not an arbitrary attempt name, not
+        // a Health ID for a schedule.
+        XCTAssertNil(DeviceRequestClaim.parse(claimBody(id: "other_attempt", item: "wake"), link: link))
+        XCTAssertNil(DeviceRequestClaim.parse(claimBody(id: "mreq_0123456789abcdef0123456789abcdef", item: "wake"), link: link))
+        XCTAssertNotNil(DeviceRequestClaim.parse(
+            claimBody(id: "mreq_0123456789abcdef0123456789abcdef", operation: "health.refresh"), link: link
+        ))
+        // 200 code points, counted as the predecessor counts them.
+        XCTAssertNotNil(DeviceRequestClaim.parse(claimBody(operation: "alarm.cancel", item: String(repeating: "e\u{301}", count: 100)), link: link))
+        XCTAssertNil(DeviceRequestClaim.parse(claimBody(id: "ssr_AbCdEfGhIjKlMnOpQrStUv-_", item: " padded"), link: link))
+        XCTAssertNil(DeviceRequestClaim.parse(claimBody(id: "ssr_AbCdEfGhIjKlMnOpQrStUv-_", item: "tab\u{0009}in"), link: link))
+        // A removal has its own request ID and the item's original one.
+        XCTAssertNotNil(DeviceRequestClaim.parse(claimBody(operation: "alarm.cancel", item: "op-1"), link: link))
+        XCTAssertNotNil(DeviceRequestClaim.parse(claimBody(operation: "health.refresh"), link: link))
+        XCTAssertNil(DeviceRequestClaim.parse(claimBody(operation: "health.refresh", item: "op-1"), link: link))
+    }
+
+    func testOnlyTheOpenInstanceHoldsAPollAndOnlyWithAHandler() async throws {
+        let none = makeLoop(handler: .some(nil))
+        none.refresh()
+        XCTAssertFalse(none.isPolling)
+
+        let loop = makeLoop()
+        loop.refresh()
+        try await eventually { !self.channel.requests.isEmpty }
+        let request = try XCTUnwrap(channel.requests.first)
+        XCTAssertEqual(request.path, .claim)
+        XCTAssertEqual(request.origin, one)
+        XCTAssertEqual(request.bearer, bearerOne)
+        XCTAssertEqual(request.body?["wait_seconds"] as? Int, 25)
+        XCTAssertEqual(request.body?["allow_create"] as? Bool, true)
+        XCTAssertNil(request.body?["request_id"])
+        XCTAssertTrue(channel.requests.allSatisfy { $0.origin == one })
+        loop.refresh()
+        XCTAssertEqual(loop.polledInstanceID, "instance-1")
+    }
+
+    func testAPollIsFencedOnSwitchAndBackgroundAndItsLateClaimsAreNotActedOn() async throws {
+        let handler = RecordingHandler()
+        let loop = makeLoop(handler: handler)
+        let held = channel.pause { $0.path == .claim && $0.origin == self.one }
+        loop.refresh()
+        try await eventually { self.channel.requests.contains { $0.origin == self.one } }
+        // Switched to instance-2 while instance-1's poll waits.
+        open = "instance-2"
+        loop.refresh()
+        XCTAssertEqual(loop.polledInstanceID, "instance-2")
+        channel.respond = { request in
+            request.origin == self.one
+                ? DeviceChannelResponse(status: 200, body: ["requests": [self.claimBody()]], retryAfter: nil)
+                : DeviceChannelResponse(status: 200, body: ["requests": []], retryAfter: nil)
+        }
+        await held.deliver()
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertTrue(handler.claims.isEmpty, "a fenced poll acts on nothing it got")
+        XCTAssertEqual(loop.polledInstanceID, "instance-2", "its end does not clear the replacement")
+
+        active = false
+        loop.refresh()
+        XCTAssertFalse(loop.isPolling)
+    }
+
+    func testAClaimGoesToItsHandlerOnceWhileItRuns() async throws {
+        let handler = RecordingHandler()
+        handler.holds = true
+        let loop = makeLoop(handler: handler)
+        channel.respond = { request in
+            DeviceChannelResponse(status: 200, body: ["requests": [self.claimBody()]], retryAfter: nil)
+        }
+        loop.refresh()
+        try await eventually { handler.claims.count == 1 }
+        try await eventually { self.channel.requests.count >= 3 }
+        XCTAssertEqual(handler.claims.count, 1, "the same lease is not handed out twice")
+        // While it runs, its lease is excluded from the next claims.
+        XCTAssertEqual(channel.requests.last?.body?["exclude"] as? [String], ["lease-1"])
+        channel.respond = { _ in DeviceChannelResponse(status: 200, body: ["requests": []], retryAfter: nil) }
+        handler.release()
+        try await eventually { handler.finished == 1 }
+        // Handed back without a receipt: held back a while, then offered.
+        try await eventually { self.channel.requests.last?.body?["exclude"] as? [String] == ["lease-1"] }
+        clock = clock.addingTimeInterval(DeviceRequestLoop.heldBackSeconds + 1)
+        try await eventually { self.channel.requests.last?.body?["exclude"] as? [String] == [] }
+    }
+
+    func testALeaseHandedBackIsNotAskedForAgainAtOnce() async throws {
+        let handler = RecordingHandler()
+        let loop = makeLoop(handler: handler)
+        var served = 0
+        channel.respond = { request in
+            served += 1
+            // The first claim gets the request; later ones get it back
+            // unless it is excluded; one malformed request rides along.
+            let excluded = request.body?["exclude"] as? [String] ?? []
+            var bad = self.claimBody(lease: "lease-bad")
+            bad["operation"] = "alarm.snooze"
+            let next: [[String: Any]] = !excluded.contains("lease-1") ? [self.claimBody()]
+                : !excluded.contains("lease-bad") ? [bad] : []
+            return DeviceChannelResponse(status: 200, body: ["requests": next], retryAfter: nil)
+        }
+        loop.refresh()
+        try await eventually { self.channel.requests.count >= 4 }
+        XCTAssertEqual(handler.claims.count, 1, "handed back once, not again at once")
+        let exclude = channel.requests.last?.body?["exclude"] as? [String] ?? []
+        XCTAssertEqual(Set(exclude), ["lease-1", "lease-bad"])
+        // Offered again once the hold-back passes.
+        clock = clock.addingTimeInterval(DeviceRequestLoop.heldBackSeconds + 1)
+        try await eventually { handler.claims.count == 2 }
+        _ = served
+    }
+
+    func testAnAbsurdRetryAfterIsBounded() async throws {
+        let loop = makeLoop()
+        channel.respond = { _ in DeviceChannelResponse(status: 429, body: nil, retryAfter: 1e300) }
+        loop.refresh()
+        try await eventually { !self.channel.requests.isEmpty }
+        try await Task.sleep(for: .milliseconds(50))
+        // No trap; and the hold ends within the bound.
+        let before = channel.requests.count
+        channel.respond = { _ in DeviceChannelResponse(status: 200, body: ["requests": []], retryAfter: nil) }
+        clock = clock.addingTimeInterval(DeviceRequestLoop.maxWait + 1)
+        try await eventually { self.channel.requests.count > before }
+    }
+
+    /// A lapse while receipts are going out keeps every one not yet sent.
+    func testALapseDuringAFlushKeepsTheRest() async throws {
+        let loop = makeLoop()
+        let first = try XCTUnwrap(DeviceRequestClaim.parse(claimBody(lease: "lease-a"), link: try use()))
+        let second = try XCTUnwrap(DeviceRequestClaim.parse(
+            claimBody(id: "dreq_ffffffffffffffffffffffffffffffff", lease: "lease-b"), link: try use()
+        ))
+        channel.respond = { _ in throw URLError(.notConnectedToInternet) }
+        _ = await DeviceRequestReporterProbe.settle(loop, first, ["state": "scheduled"])
+        _ = await DeviceRequestReporterProbe.settle(loop, second, ["state": "scheduled"])
+        XCTAssertEqual(try results.load().count, 2)
+        clock = clock.addingTimeInterval(120)
+        channel.respond = { _ in DeviceChannelResponse(status: 200, body: ["state": "done"], retryAfter: nil) }
+        let sentBefore = channel.requests.filter { $0.path == .result }.count
+        let held = channel.pause { $0.path == .result }
+        async let flushed: Void = loop.flushResults()
+        // The first receipt is on its way when the lapse comes.
+        try await eventually { self.channel.requests.filter { $0.path == .result }.count == sentBefore + 1 }
+        links.suspend()
+        await held.deliver()
+        await flushed
+        XCTAssertEqual(try results.load().count, 1, "the one not yet sent is kept")
+    }
+
+    func testAKeptReceiptsLeaseIsNotClaimedAgain() async throws {
+        let handler = RecordingHandler()
+        let loop = makeLoop(handler: handler)
+        let claim = try XCTUnwrap(DeviceRequestClaim.parse(claimBody(), link: try use()))
+        channel.respond = { _ in DeviceChannelResponse(status: 503, body: nil, retryAfter: 600) }
+        _ = await DeviceRequestReporterProbe.settle(loop, claim, ["state": "scheduled"])
+        channel.respond = { request in
+            // The receipt keeps failing; instance-1 hands its lease back
+            // unless it is excluded.
+            if request.path == .result { return DeviceChannelResponse(status: 500, body: nil, retryAfter: nil) }
+            let excluded = request.body?["exclude"] as? [String] ?? []
+            let mine = request.origin == self.one && !excluded.contains("lease-1")
+            return DeviceChannelResponse(status: 200, body: ["requests": mine ? [self.claimBody()] : []], retryAfter: nil)
+        }
+        open = "instance-2"
+        loop.refresh()
+        try await eventually { self.channel.requests.contains { $0.path == .claim } }
+        // Instance-1's receipt waits: instance-2 is never told its lease.
+        XCTAssertTrue(channel.requests.filter { $0.path == .claim }.allSatisfy {
+            ($0.body?["exclude"] as? [String])?.contains("lease-1") == false
+        })
+        // Instance-1's own claims exclude it (once its Retry-After passed).
+        let before = channel.requests.count
+        clock = clock.addingTimeInterval(601)
+        open = "instance-1"
+        loop.refresh()
+        try await eventually { self.channel.requests.dropFirst(before).contains { $0.path == .claim && $0.origin == self.one } }
+        XCTAssertTrue(channel.requests.dropFirst(before).filter { $0.path == .claim && $0.origin == one }.allSatisfy {
+            ($0.body?["exclude"] as? [String])?.contains("lease-1") == true
+        })
+        XCTAssertTrue(handler.claims.isEmpty)
+    }
+
+    func testAReceiptThatFailedGoesOutWithTheNextClaim() async throws {
+        let loop = makeLoop()
+        let claim = try XCTUnwrap(DeviceRequestClaim.parse(claimBody(), link: try use()))
+        channel.respond = { _ in DeviceChannelResponse(status: 503, body: nil, retryAfter: 2) }
+        _ = await DeviceRequestReporterProbe.settle(loop, claim, ["state": "scheduled"])
+        XCTAssertEqual(try results.load().count, 1)
+        channel.respond = { request in
+            DeviceChannelResponse(status: 200, body: request.path == .claim ? ["requests": []] : ["state": "done"], retryAfter: nil)
+        }
+        clock = clock.addingTimeInterval(3)
+        loop.refresh()
+        try await eventually { (try? self.results.load())?.isEmpty == true }
+    }
+
+    /// A claim nothing here carries out is held back no longer than its lease.
+    func testAnUnhandledClaimIsHeldBackNoLongerThanItsLease() async throws {
+        let loop = makeLoop(handler: RecordingHandler(operations: [.healthConnect]))
+        var served: [String: Any] = claimBody()
+        served["lease_expires_at"] = ISO8601DateFormatter().string(from: clock.addingTimeInterval(5))
+        channel.respond = { request in
+            guard request.path == .claim else { return Self.ordinary(request) }
+            return DeviceChannelResponse(status: 200, body: ["requests": [served]], retryAfter: nil)
+        }
+        loop.refresh()
+        try await eventually { self.channel.requests.filter { $0.path == .claim }.count >= 2 }
+        XCTAssertEqual(channel.requests.last?.body?["exclude"] as? [String], ["lease-1"])
+        // Past the lease, though the hold-back's 30 s have not run.
+        served = [:]
+        clock = clock.addingTimeInterval(6)
+        let count = channel.requests.count
+        try await eventually { self.channel.requests.count > count + 1 }
+        XCTAssertEqual(channel.requests.last?.body?["exclude"] as? [String], [])
+    }
+
+    func testOtherLinksCatchUpOnceWithoutLeasingNewWork() async throws {
+        let loop = makeLoop()
+        await loop.activated()
+        let catchUp = try XCTUnwrap(channel.requests.first { $0.path == .claim && $0.origin == two })
+        XCTAssertEqual(catchUp.body?["wait_seconds"] as? Int, 0)
+        XCTAssertEqual(catchUp.body?["allow_create"] as? Bool, false)
+        XCTAssertEqual(channel.requests.filter { $0.path == .claim && $0.origin == two }.count, 1)
+        XCTAssertEqual(Set(channel.requests.filter { $0.path == .manifest }.map(\.origin)), [one, two])
+    }
+
+    func testAnExactClaimTakesOnlyTheRequestItNames() async throws {
+        let handler = RecordingHandler()
+        let loop = makeLoop(handler: handler)
+        open = "instance-2"
+        channel.respond = { request in
+            // The instance answers exactly the request named.
+            let named = request.body?["request_id"] as? String ?? ""
+            return DeviceChannelResponse(status: 200, body: ["requests": [
+                self.claimBody(id: named, instance: "instance-2", lease: "a"),
+            ]], retryAfter: nil)
+        }
+        let taken = await loop.claimExact(requestID: "dreq_0123456789abcdef0123456789abcdef", instanceID: "instance-2")
+        XCTAssertTrue(taken)
+        let request = try XCTUnwrap(channel.requests.first)
+        XCTAssertEqual(request.body?["request_id"] as? String, "dreq_0123456789abcdef0123456789abcdef")
+        XCTAssertEqual(request.body?["wait_seconds"] as? Int, 0)
+        try await eventually { !handler.claims.isEmpty }
+        XCTAssertEqual(handler.claims.map(\.id), ["dreq_0123456789abcdef0123456789abcdef"])
+    }
+
+    // MARK: Refusals
+
+    func testARefusedLinkIsDroppedAndAnOutdatedAppStops() async throws {
+        let loop = makeLoop()
+        // A bare refusal, or ineligible, keeps the link, unused for a while.
+        for (status, body) in [(403, nil), (401, nil), (401, ["ok": false, "code": "ineligible"])] as [(Int, [String: Any]?)] {
+            let before = channel.requests.count
+            channel.respond = { _ in DeviceChannelResponse(status: status, body: body, retryAfter: nil) }
+            clock = clock.addingTimeInterval(120)
+            restartPoll(loop)
+            try await eventually { self.channel.requests.count > before }
+            try await Task.sleep(for: .milliseconds(50))
+            XCTAssertNotNil(links.use(accountID: "account-1", instanceID: "instance-1"), "\(status) \(String(describing: body))")
+        }
+        channel.respond = { _ in
+            DeviceChannelResponse(status: 401, body: ["ok": false, "code": "unknown_credential"], retryAfter: nil)
+        }
+        clock = clock.addingTimeInterval(120)
+        restartPoll(loop)
+        try await eventually { self.links.use(accountID: "account-1", instanceID: "instance-1") == nil }
+        XCTAssertFalse(loop.isPolling)
+        XCTAssertNil(store.records.first { $0.instanceID == "instance-1" }?.current)
+        XCTAssertTrue(store.revokes.isEmpty, "nothing left to withdraw")
+
+        open = "instance-2"
+        channel.respond = { _ in DeviceChannelResponse(status: 426, body: nil, retryAfter: nil) }
+        loop.refresh()
+        try await eventually { loop.isStopped("instance-2") }
+        XCTAssertFalse(loop.isPolling)
+        let count = channel.requests.count
+        loop.refresh()
+        XCTAssertEqual(channel.requests.count, count, "no claim until the App changes")
+        await loop.activated()
+        XCTAssertFalse(
+            channel.requests.dropFirst(count).contains { $0.path == .claim && $0.origin == two },
+            "a return to the front does not retry it either"
+        )
+        XCTAssertNotNil(store.records.first { $0.instanceID == "instance-2" }?.current, "426 keeps the link")
+    }
+
+    func testTransientFailuresWaitBeforeTheNextClaim() async throws {
+        let loop = makeLoop()
+        channel.respond = { _ in DeviceChannelResponse(status: 429, body: nil, retryAfter: 120) }
+        loop.refresh()
+        try await eventually { !self.channel.requests.isEmpty }
+        // Past a first backoff step, far short of Retry-After.
+        clock = clock.addingTimeInterval(5)
+        try await Task.sleep(for: .milliseconds(1_500))
+        XCTAssertEqual(channel.requests.count, 1, "Retry-After is honored")
+    }
+
+    // MARK: Receipts
+
+    func testAReceiptIsKeptUntilItsInstanceHasIt() async throws {
+        let handler = RecordingHandler()
+        let loop = makeLoop(handler: handler)
+        let claim = try XCTUnwrap(DeviceRequestClaim.parse(claimBody(), link: try use()))
+        channel.respond = { _ in DeviceChannelResponse(status: 503, body: nil, retryAfter: 1) }
+        let kept = await DeviceRequestReporterProbe.settle(loop, claim, ["state": "scheduled"])
+        XCTAssertTrue(kept)
+        XCTAssertEqual(try results.load().count, 1)
+        let sent = try XCTUnwrap(channel.requests.last)
+        XCTAssertEqual(sent.path, .result)
+        XCTAssertEqual(sent.body?["id"] as? String, claim.id)
+        XCTAssertEqual(sent.body?["operation"] as? String, "alarm.create")
+        XCTAssertEqual(sent.body?["item_id"] as? String, claim.id)
+        XCTAssertEqual(sent.body?["generation"] as? Int, 1)
+        XCTAssertEqual(sent.body?["lease_token"] as? String, "lease-1")
+        XCTAssertEqual((sent.body?["receipt"] as? [String: Any])?["state"] as? String, "scheduled")
+
+        clock = clock.addingTimeInterval(5)
+        channel.respond = { _ in DeviceChannelResponse(status: 200, body: ["state": "done"], retryAfter: nil) }
+        await loop.flushResults()
+        XCTAssertTrue(try results.load().isEmpty)
+    }
+
+    func testAReceiptThatCanNeverBeTakenOrWhoseLinkEndedIsDropped() async throws {
+        let loop = makeLoop()
+        let claim = try XCTUnwrap(DeviceRequestClaim.parse(claimBody(), link: try use()))
+        // Uncertain answers keep it: a bodyless 202, a 200 that is no
+        // result, an untyped 404/409 (not necessarily the instance's).
+        for (status, body) in [
+            (202, nil), (200, ["html": true]), (404, nil), (409, nil), (200, ["state": "waiting_for_device"]),
+            (409, ["ok": false, "code": "temporary"]), (404, ["ok": false, "code": "receipt_conflict"]),
+        ] as [(Int, [String: Any]?)] {
+            channel.respond = { _ in DeviceChannelResponse(status: status, body: body, retryAfter: nil) }
+            _ = await DeviceRequestReporterProbe.settle(loop, claim, ["state": "scheduled"])
+            XCTAssertEqual(try results.load().count, 1, "\(status)")
+            clock = clock.addingTimeInterval(120)
+        }
+        // The instance's own word: settled, or refused for good.
+        for (status, body) in [
+            (200, ["state": "done"]), (404, ["ok": false, "code": "request_not_found"]),
+            (409, ["ok": false, "code": "receipt_conflict"]),
+        ] as [(Int, [String: Any])] {
+            channel.respond = { _ in DeviceChannelResponse(status: status, body: body, retryAfter: nil) }
+            _ = await DeviceRequestReporterProbe.settle(loop, claim, ["state": "scheduled"])
+            XCTAssertTrue(try results.load().isEmpty, "\(status)")
+            clock = clock.addingTimeInterval(120)
+        }
+        // Kept while the link waits through a lapse...
+        channel.respond = { _ in throw URLError(.notConnectedToInternet) }
+        _ = await DeviceRequestReporterProbe.settle(loop, claim, ["state": "scheduled"])
+        links.suspend()
+        await loop.flushResults()
+        XCTAssertEqual(try results.load().count, 1)
+        // ...kept while the links cannot be read at all...
+        links.authenticated(accountID: "account-1", instanceIDs: ["instance-1", "instance-2"])
+        confirmLinks()
+        store.locked = true
+        await loop.flushResults()
+        store.locked = false
+        XCTAssertEqual(try results.load().count, 1, "an unreadable store ends no link")
+        // ...dropped when the binding was enrolled anew (another epoch)...
+        let reenrolled = store.records.map { record -> DeviceLinkRecord in
+            var record = record
+            if record.instanceID == "instance-1", let current = record.current {
+                record.current = DeviceLinkCredential(
+                    bearer: current.bearer, deviceID: current.deviceID, linkEpoch: 4, shellVersion: current.shellVersion
+                )
+            }
+            return record
+        }
+        let previous = store.records
+        store.records = reenrolled
+        links.authenticated(accountID: "account-1", instanceIDs: ["instance-1", "instance-2"])
+        confirmLinks()
+        await loop.flushResults()
+        XCTAssertTrue(try results.load().isEmpty, "a receipt of epoch 3 never goes over epoch 4")
+        store.records = previous
+        _ = await DeviceRequestReporterProbe.settle(loop, claim, ["state": "scheduled"])
+        XCTAssertEqual(try results.load().count, 1)
+        // ...and dropped once the link is ended: nothing old resumes.
+        links.signedOut()
+        links.authenticated(accountID: "account-1", instanceIDs: ["instance-1", "instance-2"])
+        await loop.flushResults()
+        XCTAssertTrue(try results.load().isEmpty)
+    }
+
+    // MARK: Authority (security review of PR 2)
+
+    func testNoClaimOrReceiptUsesALinkItsInstanceHasNotConfirmed() async throws {
+        let fresh = DeviceLinkCoordinator(
+            store: store, defaults: defaults, client: channel, shellVersion: "2.0 (100)",
+            route: { _ in .normal }, manifestBody: { [:] }, adoption: { _, _ in .none }
+        )
+        links = fresh
+        links.authenticated(accountID: "account-1", instanceIDs: ["instance-1", "instance-2"])
+        XCTAssertNil(links.use(accountID: "account-1", instanceID: "instance-1"), "kept, not yet confirmed")
+        XCTAssertNotNil(links.confirmationUse(accountID: "account-1", instanceID: "instance-1"))
+        let loop = makeLoop()
+        await loop.activated()
+        // The manifest goes first and confirms; claims follow.
+        try await eventually { self.channel.requests.contains { $0.path == .claim } }
+        let paths = channel.requests.map(\.path)
+        XCTAssertEqual(paths.first, .manifest)
+        XCTAssertLessThan(
+            try XCTUnwrap(paths.firstIndex(of: .manifest)), try XCTUnwrap(paths.firstIndex(of: .claim))
+        )
+        XCTAssertNotNil(links.use(accountID: "account-1", instanceID: "instance-1"))
+    }
+
+    func testAConfirmedListHoldsEvenWhenTheKeychainCouldNotBeRead() async throws {
+        store.locked = true
+        links.authenticated(accountID: "account-1", instanceIDs: [])
+        store.locked = false
+        XCTAssertNil(links.use(accountID: "account-1", instanceID: "instance-1"), "a removed instance's bearer is not handed out")
+        XCTAssertNil(links.confirmationUse(accountID: "account-1", instanceID: "instance-1"))
+    }
+
+    func testAClaimIsHandedOverOnlyIfItsAuthorityStillHolds() async throws {
+        let handler = RecordingHandler()
+        let loop = makeLoop(handler: handler)
+        let held = channel.pause { $0.path == .claim }
+        channel.respond = { request in
+            let named = request.body?["request_id"] as? String ?? ""
+            return DeviceChannelResponse(status: 200, body: ["requests": [self.claimBody(id: named)]], retryAfter: nil)
+        }
+        async let taken = loop.claimExact(requestID: "dreq_0123456789abcdef0123456789abcdef", instanceID: "instance-1")
+        try await eventually { !self.channel.requests.isEmpty }
+        links.suspend()
+        await held.deliver()
+        let result = await taken
+        XCTAssertFalse(result)
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertTrue(handler.claims.isEmpty)
+    }
+
+    func testOnlyOneClaimPerAnswerIsActedOn() async throws {
+        let handler = RecordingHandler()
+        let loop = makeLoop(handler: handler)
+        channel.respond = { request in
+            guard request.path == .claim else { return Self.ordinary(request) }
+            return DeviceChannelResponse(status: 200, body: ["requests": [
+                self.claimBody(lease: "a"), self.claimBody(id: "dreq_ffffffffffffffffffffffffffffffff", lease: "b"),
+            ]], retryAfter: nil)
+        }
+        loop.refresh()
+        try await eventually { !self.channel.requests.isEmpty }
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertTrue(handler.claims.isEmpty)
+    }
+
+    func testALeaseWithAKeptReceiptIsNeverHandedOverAgain() async throws {
+        let handler = RecordingHandler()
+        let loop = makeLoop(handler: handler)
+        let claim = try XCTUnwrap(DeviceRequestClaim.parse(claimBody(), link: try use()))
+        channel.respond = { _ in DeviceChannelResponse(status: 503, body: nil, retryAfter: 1) }
+        _ = await DeviceRequestReporterProbe.settle(loop, claim, ["state": "scheduled"])
+        // An instance that hands it back anyway (beyond the exclude cap, say).
+        clock = clock.addingTimeInterval(5)
+        channel.respond = { request in
+            guard request.path == .claim else { return DeviceChannelResponse(status: 503, body: nil, retryAfter: 600) }
+            return DeviceChannelResponse(status: 200, body: ["requests": [self.claimBody()]], retryAfter: nil)
+        }
+        loop.refresh()
+        try await eventually { self.channel.requests.contains { $0.path == .claim } }
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertTrue(handler.claims.isEmpty)
+    }
+
+    func testAReceiptIsKeptWhileItsLinkIsBeingRecovered() async throws {
+        let loop = makeLoop()
+        let claim = try XCTUnwrap(DeviceRequestClaim.parse(claimBody(), link: try use()))
+        channel.respond = { _ in throw URLError(.notConnectedToInternet) }
+        _ = await DeviceRequestReporterProbe.settle(loop, claim, ["state": "scheduled"])
+        // An update's rotation lost its answer, and the old bearer is then
+        // refused: the candidate may still be this epoch's link.
+        let old = try use()
+        store.records = store.records.map { record in
+            var record = record
+            if record.instanceID == "instance-1" {
+                record.candidate = DeviceLinkCandidate(
+                    bearer: "candidate", attempt: "x", sent: true, issuedAt: clock, code: String(repeating: "C", count: 43)
+                )
+            }
+            return record
+        }
+        links.linkRefused(old)
+        await loop.flushResults()
+        XCTAssertEqual(try results.load().count, 1)
+    }
+
+    /// An accepted receipt still being worked on is sent again later, its
+    /// own timing, without holding back the instance's poll.
+    func testAPendingResultIsRetriedWithoutHoldingBackThePoll() async throws {
+        let loop = makeLoop()
+        let claim = try XCTUnwrap(DeviceRequestClaim.parse(claimBody(), link: try use()))
+        channel.respond = { request in
+            request.path == .result
+                ? DeviceChannelResponse(status: 200, body: ["state": "waiting_for_device"], retryAfter: nil)
+                : Self.ordinary(request)
+        }
+        _ = await DeviceRequestReporterProbe.settle(loop, claim, ["state": "scheduled"])
+        XCTAssertEqual(try results.load().count, 1, "kept until a terminal answer")
+        let results = channel.requests.filter { $0.path == .result }.count
+        await loop.flushResults()
+        XCTAssertEqual(channel.requests.filter { $0.path == .result }.count, results, "not resent before its time")
+        // The poll is not held back by it.
+        loop.refresh()
+        try await eventually { self.channel.requests.contains { $0.path == .claim } }
+        clock = clock.addingTimeInterval(2)
+        channel.respond = { request in Self.ordinary(request) }
+        await loop.flushResults()
+        XCTAssertTrue(try self.results.load().isEmpty)
+        XCTAssertEqual(loop.pendingResultRetries, 0)
+
+        // A pending receipt whose link then ends leaves no retry behind.
+        channel.respond = { request in
+            request.path == .result
+                ? DeviceChannelResponse(status: 200, body: ["state": "waiting_for_device"], retryAfter: nil)
+                : Self.ordinary(request)
+        }
+        _ = await DeviceRequestReporterProbe.settle(loop, claim, ["state": "scheduled"])
+        XCTAssertEqual(loop.pendingResultRetries, 1)
+        links.signedOut()
+        links.authenticated(accountID: "account-1", instanceIDs: ["instance-1", "instance-2"])
+        await loop.flushResults()
+        XCTAssertTrue(try self.results.load().isEmpty)
+        XCTAssertEqual(loop.pendingResultRetries, 0)
+    }
+
+    func testAnUnreadableReceiptStoreNeitherClaimsNorSpins() async throws {
+        let loop = DeviceRequestLoop(
+            links: links, client: channel, route: { _ in .normal }, results: DeviceResultUnavailableStore(),
+            accountID: { "account-1" }, openInstanceID: { "instance-1" }, isActive: { true },
+            presentable: { _ in true }, manifestBody: { [:] },
+            now: { [weak self] in self?.clock ?? Date() },
+            sleep: { _ in try await Task.sleep(for: .milliseconds(10)) }
+        )
+        loop.register(RecordingHandler())
+        loop.refresh()
+        // The main actor stays free: this test's own waits keep running.
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertFalse(channel.requests.contains { $0.path == .claim })
+        XCTAssertTrue(loop.isPolling)
+    }
+
+    func testAColdLaunchConfirmsTheLinkOnceTheAccountIsConfirmed() async throws {
+        let fresh = DeviceLinkCoordinator(
+            store: store, defaults: defaults, client: channel, shellVersion: "2.0 (100)",
+            route: { _ in .normal }, manifestBody: { [:] }, adoption: { _, _ in .none }
+        )
+        links = fresh
+        let loop = makeLoop()
+        // Activated before avibe.bot answered: nothing can go out.
+        await loop.activated()
+        XCTAssertTrue(channel.requests.isEmpty)
+        // The answer arrives: the open instance's poll confirms, then claims.
+        links.authenticated(accountID: "account-1", instanceIDs: ["instance-1", "instance-2"])
+        loop.refresh()
+        try await eventually { self.channel.requests.contains { $0.path == .claim } }
+        XCTAssertEqual(channel.requests.first?.path, .manifest)
+    }
+
+    func testAConfirmationThatFailsOnceIsTriedAgainByThePoll() async throws {
+        let fresh = DeviceLinkCoordinator(
+            store: store, defaults: defaults, client: channel, shellVersion: "2.0 (100)",
+            route: { _ in .normal }, manifestBody: { [:] }, adoption: { _, _ in .none }
+        )
+        links = fresh
+        links.authenticated(accountID: "account-1", instanceIDs: ["instance-1", "instance-2"])
+        var failOnce = true
+        channel.respond = { request in
+            if request.path == .manifest, failOnce {
+                failOnce = false
+                return DeviceChannelResponse(status: 503, body: nil, retryAfter: 1)
+            }
+            return Self.ordinary(request)
+        }
+        let loop = makeLoop()
+        loop.refresh()
+        try await eventually { self.channel.requests.contains { $0.path == .manifest } }
+        clock = clock.addingTimeInterval(2)
+        try await eventually { self.channel.requests.contains { $0.path == .claim } }
+    }
+
+    func testAReceiptOfASignedOutLinkIsRetiredAfterItsWithdrawal() async throws {
+        let loop = makeLoop()
+        let claim = try XCTUnwrap(DeviceRequestClaim.parse(claimBody(), link: try use()))
+        channel.respond = { _ in throw URLError(.notConnectedToInternet) }
+        _ = await DeviceRequestReporterProbe.settle(loop, claim, ["state": "scheduled"])
+        channel.respond = { _ in DeviceChannelResponse(status: 204, body: nil, retryAfter: nil) }
+        links.signedOut()
+        await links.withdrawPending()
+        XCTAssertFalse(links.hasPendingWithdrawal)
+        // The same account back before any new link.
+        links.authenticated(accountID: "account-1", instanceIDs: ["instance-1", "instance-2"])
+        await loop.flushResults()
+        XCTAssertTrue(try results.load().isEmpty, "its epoch is known to be over")
+    }
+
+    func testADroppedInstanceStaysDetachedThroughALockedKeychainAndARelisting() async throws {
+        store.locked = true
+        links.authenticated(accountID: "account-1", instanceIDs: ["instance-2"])
+        store.locked = false
+        // Listed again before the links could be read: still detached.
+        links.authenticated(accountID: "account-1", instanceIDs: ["instance-1", "instance-2"])
+        XCTAssertNil(links.use(accountID: "account-1", instanceID: "instance-1"))
+        XCTAssertNil(links.confirmationUse(accountID: "account-1", instanceID: "instance-1"))
+        XCTAssertNil(store.records.first { $0.instanceID == "instance-1" }, "retired at the first read")
+    }
+
+    func testANoStoreSettlesNothing() async throws {
+        results = nil
+        let loop = DeviceRequestLoop(
+            links: links, client: channel, route: { _ in .normal }, results: DeviceResultUnavailableStore(),
+            accountID: { "account-1" }, openInstanceID: { "instance-1" }, isActive: { true },
+            presentable: { _ in true }, manifestBody: { [:] }
+        )
+        loop.register(RecordingHandler())
+        let claim = try XCTUnwrap(DeviceRequestClaim.parse(claimBody(), link: try use()))
+        let kept = await loop.reporter.settle(claim, receipt: ["state": "scheduled"])
+        XCTAssertFalse(kept, "a receipt that is not on disk is not reported kept")
+        results = DeviceResultMemoryStore()
+    }
+
+    func testAnExactClaimWaitsForTheRetryFloorAndAnOlderSuccessKeepsANewerFloor() async throws {
+        let loop = makeLoop()
+        let claim = try XCTUnwrap(DeviceRequestClaim.parse(claimBody(), link: try use()))
+        channel.respond = { _ in DeviceChannelResponse(status: 429, body: nil, retryAfter: 600) }
+        _ = await DeviceRequestReporterProbe.settle(loop, claim, ["state": "scheduled"])
+        let count = channel.requests.count
+        let taken = await loop.claimExact(requestID: "dreq_0123456789abcdef0123456789abcdef", instanceID: "instance-1")
+        XCTAssertFalse(taken)
+        XCTAssertEqual(channel.requests.count, count, "nothing goes out before the floor")
+
+        // An older poll's success arrives after a newer 429: the floor stays.
+        clock = clock.addingTimeInterval(601)
+        let held = channel.pause { $0.path == .claim }
+        channel.respond = { request in Self.ordinary(request) }
+        loop.refresh()
+        try await eventually { self.channel.requests.count > count }
+        channel.respond = { _ in DeviceChannelResponse(status: 429, body: nil, retryAfter: 900) }
+        await loop.flushResults()
+        channel.respond = { request in Self.ordinary(request) }
+        await held.deliver()
+        let before = channel.requests.count
+        _ = await loop.claimExact(requestID: "dreq_0123456789abcdef0123456789abcdef", instanceID: "instance-1")
+        XCTAssertEqual(channel.requests.count, before, "the newer floor holds")
+    }
+
+    func testAStopStaysWithItsCredential() async throws {
+        let loop = makeLoop()
+        channel.respond = { _ in DeviceChannelResponse(status: 426, body: nil, retryAfter: nil) }
+        loop.refresh()
+        try await eventually { loop.isStopped("instance-1") }
+        // An ordinary reopen confirms the same link: still stopped.
+        channel.respond = { request in Self.ordinary(request) }
+        await loop.linked(instanceID: "instance-1")
+        XCTAssertTrue(loop.isStopped("instance-1"))
+        // A new link (another credential) claims again.
+        store.records = store.records.map { record in
+            var record = record
+            if record.instanceID == "instance-1" {
+                record.current = DeviceLinkCredential(bearer: "renewed-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", deviceID: "dev_1", linkEpoch: 3, shellVersion: "2.0 (100)")
+            }
+            return record
+        }
+        await loop.linked(instanceID: "instance-1")
+        XCTAssertFalse(loop.isStopped("instance-1"))
+    }
+
+    func testAManifestReplyCountsOnlyForItsOwnLinkAndOrder() async throws {
+        let loop = makeLoop()
+        // Another epoch's answer is not this link's.
+        channel.respond = { request in
+            guard request.path == .manifest else { return Self.ordinary(request) }
+            return DeviceChannelResponse(status: 200, body: [
+                "device_channel": 1, "device_id": "dev_1", "link_epoch": 23, "grant_id": "0123456789abcdef0123456789abcdef",
+            ], retryAfter: nil)
+        }
+        await loop.manifestChanged()
+        XCTAssertNil(loop.health(accountID: "account-1", instanceID: "instance-1"))
+        // Two manifests out of order: the older reply does not overwrite.
+        var grant = "22222222222222222222222222222222"
+        let held = channel.pause { $0.path == .manifest && $0.origin == self.one }
+        channel.respond = { request in
+            guard request.path == .manifest else { return Self.ordinary(request) }
+            return DeviceChannelResponse(status: 200, body: [
+                "device_channel": 1, "device_id": "dev_1", "link_epoch": 3, "grant_id": grant,
+            ], retryAfter: nil)
+        }
+        let before = channel.requests.count
+        async let first: Void = loop.manifestChanged()
+        try await eventually { self.channel.requests.count > before }
+        // A newer manifest for instance-1 goes out and is answered first.
+        await loop.manifestChanged()
+        XCTAssertEqual(loop.health(accountID: "account-1", instanceID: "instance-1")?.grantID, grant)
+        grant = "11111111111111111111111111111111"
+        await held.deliver()
+        await first
+        XCTAssertEqual(
+            loop.health(accountID: "account-1", instanceID: "instance-1")?.grantID, "22222222222222222222222222222222",
+            "the older answer arrives late and changes nothing"
+        )
+        // The projection goes with its link: none once the link ends.
+        links.signedOut()
+        XCTAssertNil(loop.health(accountID: "account-1", instanceID: "instance-1"))
+    }
+
+    // MARK: Manifest
+
+    func testTheManifestOffersOnlyWhatAHandlerCarriesOut() async throws {
+        let loop = makeLoop(handler: RecordingHandler(operations: [.healthConnect, .healthRefresh]))
+        XCTAssertEqual(loop.currentManifest()["capabilities"] as? [String: String], ["health": "available"])
+        loop.register(RecordingHandler(operations: [.alarmCreate, .alarmCancel]))
+        XCTAssertEqual(
+            loop.currentManifest()["capabilities"] as? [String: String], ["alarm": "authorized", "health": "available"]
+        )
+        loop.register(RecordingHandler(operations: [.reminderCreate, .reminderCancel]))
+        XCTAssertEqual(
+            loop.currentManifest()["capabilities"] as? [String: String],
+            ["alarm": "authorized", "reminder": "denied", "health": "available"]
+        )
+    }
+
+    func testTheManifestReplyGivesHealthItsGrantAndFrontier() async throws {
+        let loop = makeLoop()
+        var told: [String] = []
+        loop.onManifest = { told.append($0) }
+        channel.respond = { request in
+            guard request.path == .manifest else {
+                return DeviceChannelResponse(status: 200, body: ["requests": []], retryAfter: nil)
+            }
+            let grant = request.origin == self.one ? "0123456789abcdef0123456789abcdef" : "NOT-HEX"
+            return DeviceChannelResponse(status: 200, body: [
+                "device_channel": 1, "device_id": "dev_1", "link_epoch": 3, "accepted_at": "2026-11-29T10:00:00Z",
+                "grant_id": grant, "history": ["oldest": "2025-01-01"],
+            ], retryAfter: nil)
+        }
+        await loop.activated()
+        XCTAssertEqual(loop.health(accountID: "account-1", instanceID: "instance-1")?.grantID, "0123456789abcdef0123456789abcdef")
+        XCTAssertNil(loop.health(accountID: "account-1", instanceID: "instance-2")?.grantID, "only a 128-bit lowercase hex id")
+        XCTAssertEqual(loop.health(accountID: "account-1", instanceID: "instance-1")?.history?["oldest"] as? String, "2025-01-01")
+        XCTAssertEqual(Set(told), ["instance-1", "instance-2"])
+    }
+}
+
+/// Settles through the loop's reporter, as a handler does.
+@MainActor
+enum DeviceRequestReporterProbe {
+    static func settle(_ loop: DeviceRequestLoop, _ claim: DeviceRequestClaim, _ receipt: [String: Any]) async -> Bool {
+        await loop.reporter.settle(claim, receipt: receipt)
+    }
+}
+
+@MainActor
+final class RecordingHandler: DeviceRequestHandling {
+    let operations: Set<DeviceRequestOperation>
+    private(set) var claims: [DeviceRequestClaim] = []
+    var holds = false
+    private var waiting: [CheckedContinuation<Void, Never>] = []
+
+    init(operations: Set<DeviceRequestOperation> = Set(DeviceRequestOperation.allCases)) {
+        self.operations = operations
+    }
+
+    private(set) var finished = 0
+
+    func handle(_ claim: DeviceRequestClaim, reporter: DeviceRequestReporter) async {
+        claims.append(claim)
+        if holds { await withCheckedContinuation { waiting.append($0) } }
+        finished += 1
+    }
+
+    func release() {
+        holds = false
+        waiting.forEach { $0.resume() }
+        waiting.removeAll()
+    }
+}
