@@ -37,10 +37,15 @@ const L = <T,>(lang: Lang, zh: T, en: T) => (lang === 'en' ? en : zh);
 
 // Store shots name no model (Product, 11-30): every Agent runs its backend's default, so the
 // composer's trigger shows the real no-model state, 「模型」/"Model", and no effort.
+const unset = { model: null, reasoning_effort: null };
 const noModel = (api: Record<string, unknown>): Record<string, unknown> => Object.fromEntries(Object.entries(api).map(([key, value]) => {
-  if (!value || typeof value !== 'object' || !('agents' in value) || !Array.isArray((value as { agents: unknown }).agents)) return [key, value];
-  const v = value as { agents: Record<string, unknown>[] };
-  return [key, { ...v, agents: v.agents.map((agent) => ({ ...agent, model: null, reasoning_effort: null })) }];
+  if (!value || typeof value !== 'object') return [key, value];
+  const v = { ...(value as Record<string, unknown>) };
+  // A Session's own route (GET /api/sessions/<id>, and the bootstrap's session).
+  if ('model' in v) Object.assign(v, unset);
+  if (v.session && typeof v.session === 'object') v.session = { ...(v.session as object), ...unset };
+  if (Array.isArray(v.agents)) v.agents = (v.agents as Record<string, unknown>[]).map((agent) => ({ ...agent, ...unset }));
+  return [key, v];
 }));
 
 // The team in each language. Neutral partner work only (Product, 11-30): a launch checklist, a PR
