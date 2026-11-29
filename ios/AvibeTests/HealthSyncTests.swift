@@ -1045,6 +1045,34 @@ final class HealthSyncTests: XCTestCase {
         XCTAssertNotNil(fixture.credentials.identity)
     }
 
+    // Observable contract: a history slice refused with `grant_retired` is not
+    // sliced again under that grant; the walk resumes once a new grant arrives.
+    @MainActor
+    func testARetiredGrantStopsTheHistoryWalkUntilANewGrant() async throws {
+        let fixture = try coordinatorFixture(savedIdentity: true, history: true)
+        fixture.coordinator.protectedDataAvailable = { true }
+        fixture.client.historyOffer = ["version": 1, "from": "2026-11-11", "complete": false, "accepted_seq": 0]
+        fixture.reader.oldest = try localDay("2026-01-01")
+        fixture.coordinator.currentGrantID = Self.grantA
+        var asked = 0
+        fixture.coordinator.onGrantRetired = { asked += 1 }
+        await fixture.coordinator.resume(foreground: false)
+        try await eventually { fixture.uploader.uploads.count == 1 }
+        await fixture.uploader.fail(fixture.uploader.uploads[0], HealthSyncError.http(409, "grant_retired", nil))
+        try await eventually { asked == 1 }
+        try await Task.sleep(for: .milliseconds(150))
+        XCTAssertEqual(fixture.uploader.uploads.count, 1, "no slice again under the refused grant")
+        XCTAssertEqual(fixture.reader.slices.count, 1)
+        fixture.coordinator.currentGrantID = Self.grantB
+        // The refused data is read again under the new grant (a recent upload);
+        // once it is acknowledged the walk resumes, stamped with the new grant.
+        try await eventually { fixture.uploader.uploads.count == 2 }
+        XCTAssertEqual(fixture.uploader.payload(fixture.uploader.uploads[1])["grant_id"] as? String, Self.grantB)
+        await fixture.uploader.acknowledge(fixture.uploader.uploads[1])
+        try await eventually { fixture.uploader.uploads.contains { fixture.uploader.payload($0)["stream"] as? String == "history"
+            && fixture.uploader.payload($0)["grant_id"] as? String == Self.grantB } }
+    }
+
     // Observable contract: a grant change while the connect's recent upload
     // is on the foreground connection retires it too; its late ACK clears
     // nothing and the connect result never reads succeeded. Before this
@@ -3848,7 +3876,9 @@ final class HealthFakeClient: HealthDeviceRequesting {
         if path.hasSuffix("/health/days") {
             if !uploadErrors.isEmpty { throw uploadErrors.removeFirst() }
             if holdUploads { await withCheckedContinuation { uploadContinuation = $0 } }
-            return ["accepted_seq": body?["device_seq"] ?? 0, "received_at": "2026-11-29T00:00:00Z"]
+            var ack: [String: Any] = ["accepted_seq": body?["device_seq"] ?? 0, "received_at": "2026-11-29T00:00:00Z"]
+            if let grant = body?["grant_id"] { ack["grant_id"] = grant }
+            return ack
         }
         if path.hasSuffix("/requests/claim") {
             if !claimErrors.isEmpty { throw claimErrors.removeFirst() }
