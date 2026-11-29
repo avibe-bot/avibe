@@ -156,18 +156,32 @@ def health_held() -> bool:
         return True
 
 
-def has_health_history() -> bool:
-    """Whether kept Health history exists on disk without creating the store."""
+def existing_mobile_store_path() -> Path | None:
+    """Distinguish an absent private store from an unsafe or inaccessible one, without creating it."""
+    path = mobile_store_path()
     try:
-        os.lstat(mobile_store_path())
+        if not stat.S_ISDIR(path.parent.lstat().st_mode):
+            raise MobileError('private_storage_unavailable', 503)
+        info = path.lstat()
     except FileNotFoundError:
-        return False
-    except Exception:
-        return False
+        return None
+    except OSError:
+        raise MobileError('private_storage_unavailable', 503) from None
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise MobileError('private_storage_unavailable', 503)
+    return path
+
+
+def has_health_history() -> bool | None:
+    """A missing store is empty; an unreadable store is unknown. Never initialize or migrate it."""
     try:
-        return MobileStore(existing_only=True).has_history()
-    except Exception:
-        return False
+        path = existing_mobile_store_path()
+        if path is None:
+            return False
+        with closing(sqlite3.connect(f'{path.as_uri()}?mode=ro', uri=True, timeout=0)) as conn:
+            return conn.execute('SELECT 1 FROM health_days LIMIT 1').fetchone() is not None
+    except (MobileError, sqlite3.Error, OSError):
+        return None
 
 
 class MobileStore:
@@ -922,11 +936,6 @@ class MobileStore:
                      "SET owner=excluded.owner,owner_subject=excluded.owner_subject", (owner, owner_subject))
         return purged
 
-    def has_history(self) -> bool:
-        """Whether any synced Health days are kept on this instance."""
-        with self.transaction() as conn:
-            return conn.execute("SELECT 1 FROM health_days LIMIT 1").fetchone() is not None
-
     def holds_health(self) -> bool:
         """A linked phone or kept history: what a full revoke would clear."""
         with self.transaction() as conn:
@@ -953,7 +962,7 @@ class MobileStore:
             self._audit(conn, 'health.revoke', caller='device_sign_out')
         publish_mobile_schedule_changed()
 
-    def revoke(self, *, device_id: str | None = None, caller="local", session_id=None) -> dict:
+    def revoke(self, *, device_id: str | None = None, caller="local", session_id=None, notify=True) -> dict:
         """Without device_id: disconnect and clear (every device, all history).
         With device_id: end that device's link; the owner's history stays."""
         now = _now()
@@ -971,7 +980,8 @@ class MobileStore:
                 conn.execute("DELETE FROM pairings")
             # A targeted disconnect must not cancel unused codes on other phones.
             self._audit(conn, "health.revoke", caller=caller, session_id=session_id)
-        publish_mobile_schedule_changed()
+        if notify:
+            publish_mobile_schedule_changed()
         return {"purged": device_id is None}
 
     def cleanup(self) -> None:

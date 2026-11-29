@@ -69,34 +69,38 @@ def current_identity(store: MobileStore, *, retire=True, service_sweep=False) ->
         if (reset_in_progress() or current.remote_access.vibe_cloud.runtime_credentials() is None
                 or pairing_epoch(current) != pairing_epoch(config) or device_binding(current) != device_binding(config)):
             raise owner_unavailable("cloud_unavailable")
-        kwargs = dict(instance=identity["id"], owner=identity["owner"], owner_subject=identity["owner_subject"],
-                      expected_device=observed["id"] if observed else None, retire=retire)
         if identity["owner_subject"] is not None:
             from storage.db import get_cached_sqlite_engine
             from storage.importer import ensure_sqlite_state
-            from storage.models import device_health_links
-            from sqlalchemy import select
             ensure_sqlite_state()
             with get_cached_sqlite_engine().begin() as conn:
                 conn.exec_driver_sql("BEGIN IMMEDIATE")
-                def proof_for(column, value):
-                    # The private transaction asks only for exact live migration candidates.
-                    return conn.execute(select(device_health_links).where(
-                        device_health_links.c.binding == device_binding(current),
-                        device_health_links.c[column] == value)).mappings().first()
-                try:
-                    store.retire_other_identities(**kwargs, proof_for=proof_for)
-                except MobileError as error:
-                    if (error.details or {}).get('reason') == 'legacy_owner_unproven':
-                        from storage.mobile_read_proof import invalidate_device_locked
-                        if observed:
-                            invalidate_device_locked(observed['id'])
-                    raise
+                reconcile_live_owner(store, identity, observed, retire, conn, device_binding(current))
         else:
-            store.retire_other_identities(**kwargs)
+            reconcile_live_owner(store, identity, observed, retire, None, None)
         if reservation:
             mobile_read_proof.publish(store, reservation, identity)
     return identity
+
+
+def reconcile_live_owner(store, identity, observed, retire, conn, binding):
+    """Apply an already verified identity under the caller's config and registry fences."""
+    from sqlalchemy import select
+    from storage.models import device_health_links
+
+    def proof_for(column, value):
+        return conn.execute(select(device_health_links).where(
+            device_health_links.c.binding == binding, device_health_links.c[column] == value)).mappings().first()
+
+    try:
+        store.retire_other_identities(instance=identity['id'], owner=identity['owner'], owner_subject=identity['owner_subject'],
+                                     expected_device=observed['id'] if observed else None, retire=retire,
+                                     proof_for=proof_for if identity['owner_subject'] is not None else None)
+    except MobileError as exc:
+        if observed and (exc.details or {}).get('reason') == 'legacy_owner_unproven':
+            from storage.mobile_read_proof import invalidate_device_locked
+            invalidate_device_locked(observed['id'])
+        raise
 
 
 def context_is_owner(context, identity):

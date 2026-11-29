@@ -6,7 +6,7 @@ import pytest
 
 from storage import device_health_registry as registry, mobile_store
 from storage.mobile_store import MobileStore, mobile_store_path
-from tests.test_device_health_cleanup import code_for, phone
+from tests.test_device_health_cleanup import code_for, pair_health_install, phone
 from tests.test_instance_device_registry import ORIGIN, client, install, listing, login, sign_out  # noqa: F401
 from tests.test_mobile_health import upload_payload
 from tests.ui_server_test_helpers import csrf_headers
@@ -15,10 +15,13 @@ from vibe import authorization, ui_server
 LOCAL_ORIGIN = "http://127.0.0.1:5123"
 
 
+@pytest.fixture(autouse=True)
+def ready_binding(install):
+    pair_health_install(install)
+
+
 def _seed_linked_health_with_history(install):
     """Link one owner iPhone with synced history and a second queued request/pairing."""
-    install.remote_access.vibe_cloud.instance_secret = "fixture-runtime-credential"
-    install.save()
     store = MobileStore()
     cookie, viewer, target = phone(install, "owner-iphone")
     identity, payload = code_for(store, viewer)
@@ -100,11 +103,13 @@ def test_member_guest_and_delegated_callers_are_refused(install, monkeypatch):
     local = ui_server.app.test_client()
     local_hdrs = csrf_headers(local, LOCAL_ORIGIN)
     for extra in ({"X-Avibe-Delegated-Caller": "1"}, {"X-Vibe-Delegated-Change": "1"}):
+        assert 'health_history' not in local.get('/api/devices', base_url=LOCAL_ORIGIN, headers=extra).get_json()
         denied = local.post("/api/devices/health/clear", base_url=LOCAL_ORIGIN, headers={**local_hdrs, **extra}, json={})
         assert denied.status_code == 403
 
     with monkeypatch.context() as m:
         m.setattr(authorization, "current_invocation_authority", lambda: object())
+        assert 'health_history' not in listing(local, LOCAL_ORIGIN)
         denied = local.post("/api/devices/health/clear", base_url=LOCAL_ORIGIN, headers=local_hdrs, json={})
         assert denied.status_code == 403
 
@@ -173,7 +178,7 @@ def test_maintenance_admin_with_owner_role_cannot_see_or_clear_health_history(in
         device_headers={"User-Agent": "Mozilla/5.0 (Macintosh) Chrome/131.0 Safari/537.36"},
     )
     admin = client(admin_cookie)
-    assert listing(admin)["health_history"] is False
+    assert 'health_history' not in listing(admin)
     denied = admin.post("/api/devices/health/clear", base_url=ORIGIN, headers=csrf_headers(admin, ORIGIN), json={})
     assert denied.status_code == 403
     assert denied.get_json()["error"] == "device_access_forbidden"
@@ -194,7 +199,7 @@ def test_absent_mobile_store_reports_false_and_clear_does_not_create_store(insta
     assert not mobile_store_path().exists()
 
 
-def test_clear_refuses_missing_authorization_context_via_shared_authority(install, monkeypatch):
+def test_clear_refuses_missing_authorization_context_before_health_admission(install, monkeypatch):
     store, _cookie, _target, _mid, _pending_id = _seed_linked_health_with_history(install)
     before_counts = _store_counts(store)
     local = ui_server.app.test_client()
@@ -202,12 +207,11 @@ def test_clear_refuses_missing_authorization_context_via_shared_authority(instal
     monkeypatch.setattr(ui_server, "_request_authorization_context", lambda: None)
     denied = local.post("/api/devices/health/clear", base_url=LOCAL_ORIGIN, headers=hdrs, json={})
     assert denied.status_code == 403
-    assert denied.get_json()["error"] == "health_owner_session_required"
+    assert denied.get_json()['error'] == 'device_access_forbidden'
     assert _store_counts(store) == before_counts
 
 
-@pytest.mark.parametrize("via", ["loopback", "remote"])
-def test_owner_can_clear_when_cloud_is_unreachable(install, monkeypatch, via):
+def test_loopback_owner_can_clear_when_cloud_is_unreachable(install, monkeypatch):
     from vibe import permissions
 
     store, cookie, _target, _mid, _pending_id = _seed_linked_health_with_history(install)
@@ -217,7 +221,7 @@ def test_owner_can_clear_when_cloud_is_unreachable(install, monkeypatch, via):
         lambda *_: (_ for _ in ()).throw(permissions.PermissionsError("offline")),
     )
 
-    browser, origin = (client(cookie), ORIGIN) if via == "remote" else (ui_server.app.test_client(), LOCAL_ORIGIN)
+    browser, origin = ui_server.app.test_client(), LOCAL_ORIGIN
     assert listing(browser, origin)["health_history"] is True
     response = browser.post("/api/devices/health/clear", base_url=origin, headers=csrf_headers(browser, origin), json={})
     assert response.status_code == 200, response.get_json()
@@ -240,11 +244,209 @@ def test_maintenance_admin_is_still_refused_when_cloud_is_unreachable(install, m
     )
     claims = {**_session_claims(install, role="owner"), "vibe_instance_access_source": "email"}
     admin = client(remote_access.make_session_cookie(install, "admin@test.invalid", "admin", session_claims=claims))
-    assert listing(admin)["health_history"] is False
+    assert 'health_history' not in listing(admin)
     denied = admin.post("/api/devices/health/clear", base_url=ORIGIN, headers=csrf_headers(admin, ORIGIN), json={})
     assert denied.status_code == 403
     assert denied.get_json()["error"] == "device_access_forbidden"
     assert _store_counts(store) == before_counts
+
+
+@pytest.mark.parametrize('proof', ['offline', 'cached', 'wrong-instance', 'former-owner'])
+def test_remote_history_and_clear_require_current_live_owner_before_private_io(install, monkeypatch, proof):
+    from types import SimpleNamespace
+    from core import mobile_health_authority
+    from storage import device_catalog
+    from vibe import permissions
+
+    install.remote_access.vibe_cloud.instance_secret = 'fixture-runtime-credential'
+    install.save()
+    c = client(login(install, 'owner', 'owner'))
+    headers = csrf_headers(c, ORIGIN)
+
+    def cloud(config):
+        if proof == 'offline':
+            raise permissions.PermissionsError('offline')
+        return SimpleNamespace(source='cache' if proof == 'cached' else 'live', projection={
+            'instance': {'id': 'new-instance' if proof == 'wrong-instance' else config.remote_access.vibe_cloud.instance_id},
+            'access': {'owner': {'user_id': 'new-owner' if proof == 'former-owner' else 'owner', 'email': 'owner@test.invalid'}},
+        })
+
+    def forbidden(*args, **kwargs):
+        pytest.fail('unproven caller reached Health admission or private storage')
+
+    responses = []
+    for seeded in (False, True):
+        if seeded:
+            store, *_ = _seed_linked_health_with_history(install)
+            before = _store_counts(store)
+        with monkeypatch.context() as m:
+            m.setattr(permissions, 'get_current_permissions', cloud)
+            m.setattr(mobile_health_authority, 'require_health_authority', forbidden)
+            m.setattr(mobile_store, 'mobile_store_path', forbidden)
+            m.setattr(device_catalog, 'mobile_store_path', forbidden)
+            data = listing(c)
+            assert 'mine' in data and 'health_history' not in data and not data['unlinked_health']
+            denied = c.post('/api/devices/health/clear', base_url=ORIGIN, headers=headers, json={})
+            assert denied.status_code == 403 and denied.get_json() == {'error': 'device_access_forbidden'}
+            responses.append(denied.content)
+        if seeded:
+            assert _store_counts(store) == before
+    assert responses[0] == responses[1]
+
+
+def test_new_live_owner_can_clear_history_retained_from_previous_owner(install, monkeypatch):
+    from types import SimpleNamespace
+    from vibe import permissions
+
+    store, *_ = _seed_linked_health_with_history(install)
+    c = client(login(install, 'successor', 'owner'))
+    monkeypatch.setattr(permissions, '_get_current_permissions', lambda cfg: SimpleNamespace(source='live', projection={
+        'instance': {'id': cfg.remote_access.vibe_cloud.instance_id}, 'access': {'owner': {'user_id': 'successor'}},
+    }))
+    assert listing(c)['health_history'] is True
+    result = c.post('/api/devices/health/clear', base_url=ORIGIN, headers=csrf_headers(c, ORIGIN), json={})
+    assert result.status_code == 200 and _store_counts(store)['health_days'] == 0
+
+
+def test_former_owner_refusal_is_independent_of_owner_read_hint(install, monkeypatch):
+    from types import SimpleNamespace
+    from core.handlers import mobile_health
+    from storage import mobile_read_proof
+    from vibe import permissions, runtime
+
+    store, cookie, *_ = _seed_linked_health_with_history(install)
+    owner = 'next-owner'
+    lookups = []
+
+    def cloud(config):
+        lookups.append(owner)
+        return SimpleNamespace(source='live', projection={'instance': {'id': config.remote_access.vibe_cloud.instance_id},
+                               'access': {'owner': {'user_id': owner, 'email': 'owner@test.invalid'}}})
+
+    monkeypatch.setattr(permissions, '_get_current_permissions', cloud)
+    c = client(cookie)
+    headers = csrf_headers(c, ORIGIN)
+
+    def refusal():
+        lookups.clear()
+        response = c.post('/api/devices/health/clear', base_url=ORIGIN, headers=headers, json={})
+        assert response.status_code == 403 and response.get_json() == {'error': 'device_access_forbidden'}
+        assert lookups == ['next-owner']
+        return response.content
+
+    path = mobile_store_path().with_name('owner-read-proof.v1')
+    assert not path.exists()
+    without = refusal()
+    runtime.acquire_service_instance_lock()  # Fixture home only; never start a service.
+    try:
+        owner = 'owner'
+        mobile_health.current_identity(store)  # Promote the real linked legacy phone before the service sweep.
+        mobile_health.current_identity(store, service_sweep=True)
+        assert mobile_read_proof._age(mobile_read_proof._slot()) is not None
+        before = _store_counts(store)
+        owner = 'next-owner'
+        assert refusal() == without
+        assert path.exists() and mobile_read_proof._slot() == {}  # The observation still revokes the old hint.
+        assert refusal() == without
+        assert _store_counts(store) == before
+    finally:
+        runtime.release_service_instance_lock()
+
+
+@pytest.mark.parametrize('transition', ['logout', 're-pair'])
+def test_session_or_pairing_changed_after_live_proof_cannot_clear(install, monkeypatch, transition):
+    from core.handlers import mobile_health
+    from storage import device_registry
+    from storage.db import get_cached_sqlite_engine
+    from vibe import remote_access
+    import time
+
+    store, cookie, *_ = _seed_linked_health_with_history(install)
+    before = _store_counts(store)
+    c = client(cookie)
+    headers = csrf_headers(c, ORIGIN)
+    sid = remote_access.parse_session_identity(install, cookie)['browser_session_id']
+    verify = mobile_health.live_owner
+
+    def verify_then_change(config):
+        identity = verify(config)
+        if transition == 'logout':
+            with get_cached_sqlite_engine().begin() as conn:
+                conn.exec_driver_sql('BEGIN IMMEDIATE')
+                device_registry.revoke_sid(conn, sid, int(time.time()) + 300, int(time.time()))
+        else:
+            install.remote_access.vibe_cloud.instance_secret = 'new-test-issuer-pairing'
+            install.save()
+        return identity
+
+    monkeypatch.setattr(mobile_health, 'live_owner', verify_then_change)
+    denied = c.post('/api/devices/health/clear', base_url=ORIGIN, headers=headers, json={})
+    assert denied.status_code == 403
+    assert denied.get_json()['error'] == ('session_revoked' if transition == 'logout' else 'device_access_forbidden')
+    assert _store_counts(store) == before
+
+
+def test_remote_clear_excludes_a_signout_writer_through_revoke_but_not_notification(install, monkeypatch):
+    import sqlite3
+    from contextlib import closing
+    from config.paths import get_sqlite_state_path
+
+    store, cookie, *_ = _seed_linked_health_with_history(install)
+    c = client(cookie)
+    original = MobileStore.revoke
+    ordering = []
+
+    def begin_signout():
+        with closing(sqlite3.connect(get_sqlite_state_path(), timeout=0)) as conn:
+            conn.execute('BEGIN IMMEDIATE')  # Same writer reservation as revoke_sid / sign_out.
+
+    def revoke(store, **kwargs):
+        with pytest.raises(sqlite3.OperationalError, match='locked'):
+            begin_signout()
+        ordering.append('guarded revoke')
+        return original(store, **kwargs)
+
+    def notify():
+        begin_signout()
+        ordering.append('unlocked notification')
+
+    monkeypatch.setattr(MobileStore, 'revoke', revoke)
+    monkeypatch.setattr(mobile_store, 'publish_mobile_schedule_changed', notify)
+    response = c.post('/api/devices/health/clear', base_url=ORIGIN, headers=csrf_headers(c, ORIGIN), json={})
+    assert response.status_code == 200
+    assert ordering == ['guarded revoke', 'unlocked notification']
+    assert not _store_counts(store)['health_days']
+
+
+def test_history_probe_does_not_need_a_writer_or_initialize_the_private_store(install):
+    import sqlite3
+    from contextlib import closing
+
+    path = mobile_store_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # A released table with a reserved rollback-journal writer is still readable, without migrations.
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute('CREATE TABLE health_days (day TEXT)')
+        conn.execute("INSERT INTO health_days VALUES ('2026-01-01')")
+        conn.commit()
+        conn.execute('BEGIN IMMEDIATE')
+        assert mobile_store.has_health_history() is True
+        assert conn.execute('SELECT name FROM sqlite_master').fetchall() == [('health_days',)]
+        conn.rollback()
+        conn.execute('BEGIN EXCLUSIVE')
+        assert mobile_store.has_health_history() is None
+
+
+def test_unreadable_store_preserves_device_list_with_unknown_history_and_cannot_clear(install):
+    path = mobile_store_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b'not a sqlite database')
+    c = ui_server.app.test_client()
+    data = listing(c, LOCAL_ORIGIN)
+    assert data['mine'][0]['id'] == 'host' and data['health_history'] is None
+    response = c.post('/api/devices/health/clear', base_url=LOCAL_ORIGIN, headers=csrf_headers(c, LOCAL_ORIGIN), json={})
+    assert response.status_code == 503 and response.get_json() == {'error': 'private_storage_unavailable'}
+    assert path.read_bytes() == b'not a sqlite database'
 
 
 @pytest.mark.parametrize("caller_kind", ["member", "guest", "maintenance_admin", "delegated_header", "bad_csrf"])
@@ -286,5 +488,5 @@ def test_refusal_responses_are_identical_with_and_without_health_data(install, c
     with_data = invoke()
     assert _store_counts(store) == before_counts
 
-    assert (with_data.status_code, with_data.get_json()) == (without_data.status_code, without_data.get_json())
+    assert (with_data.status_code, with_data.content) == (without_data.status_code, without_data.content)
     assert with_data.status_code in (401, 403)
