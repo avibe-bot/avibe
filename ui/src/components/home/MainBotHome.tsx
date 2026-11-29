@@ -159,6 +159,8 @@ export function MainBotHome() {
               triggerClassName="max-w-[min(60vw,360px)]"
               speed={session.speed ?? null}
               onSpeedChange={(speed) => route.change({ speed })}
+              shortcutEnabled={surfaceActive && !noModel && !sending}
+              onReturnFocus={() => composerRef.current?.focusInput()}
             />
           )}
         />

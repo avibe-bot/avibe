@@ -1,10 +1,12 @@
 import type { TFunction } from 'i18next';
 
 import {
+  ACTION_SHORTCUT_IDS,
   actionShortcutMatches,
   actionShortcutKeyLabel,
   shortcutFromKeyboardEvent,
   type ActionShortcut,
+  type ActionShortcuts,
 } from './actionShortcuts';
 import type { DesktopPetSettings } from './desktopShell';
 
@@ -74,10 +76,9 @@ export const formatDesktopPetShortcut = (
 export const desktopPetShortcutConflictsWithActions = (
   shortcut: string,
   settings: Pick<DesktopPetSettings, 'voice_shortcut' | 'toggle_shortcut'>,
-  actions: { voiceInput: ActionShortcut; showPageAnnotation: ActionShortcut },
+  actions: ActionShortcuts,
 ): boolean => (
   desktopPetShortcutsEqual(shortcut, settings.voice_shortcut)
   || desktopPetShortcutsEqual(shortcut, settings.toggle_shortcut)
-  || desktopPetShortcutMatchesAction(shortcut, actions.voiceInput)
-  || desktopPetShortcutMatchesAction(shortcut, actions.showPageAnnotation)
+  || ACTION_SHORTCUT_IDS.some((id) => desktopPetShortcutMatchesAction(shortcut, actions[id]))
 );

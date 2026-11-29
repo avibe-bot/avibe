@@ -4,6 +4,7 @@ import { useTranslation } from 'react-i18next';
 import clsx from 'clsx';
 
 import {
+  ACTION_SHORTCUT_IDS,
   actionShortcutsEqual,
   defaultActionShortcuts,
   isAltGraphShortcutEvent,
@@ -29,7 +30,7 @@ import { Select } from '@/components/ui/select';
 import { SettingsPageShell } from './SettingsPageShell';
 import { SettingsPanel, SettingsRow } from './SettingsPrimitives';
 
-const SHORTCUT_IDS: readonly ActionShortcutId[] = ['voiceInput', 'showPageAnnotation'];
+const SHORTCUT_IDS: readonly ActionShortcutId[] = ACTION_SHORTCUT_IDS;
 type DesktopShortcutId = 'desktopVoice' | 'desktopToggle';
 type CaptureId = ActionShortcutId | DesktopShortcutId;
 
@@ -42,6 +43,7 @@ export const SettingsShortcutsPage: React.FC = () => {
   const [persistError, setPersistError] = useState<string | null>(null);
   const shortcutLabels: Record<ActionShortcutId, string> = {
     voiceInput: useActionShortcutLabel(shortcuts.voiceInput),
+    switchModel: useActionShortcutLabel(shortcuts.switchModel),
     showPageAnnotation: useActionShortcutLabel(shortcuts.showPageAnnotation),
   };
 
@@ -80,14 +82,11 @@ export const SettingsShortcutsPage: React.FC = () => {
         return;
       }
       const actionShortcuts = readActionShortcuts();
-      if (
-        desktopPetShortcutMatchesAction(next, actionShortcuts.voiceInput)
-        || desktopPetShortcutMatchesAction(next, actionShortcuts.showPageAnnotation)
-      ) {
-        const conflict = desktopPetShortcutMatchesAction(next, actionShortcuts.voiceInput)
-          ? 'voiceInput'
-          : 'showPageAnnotation';
-        setError({ id, message: t('settings.shortcuts.conflict', { action: actionLabel(conflict) }) });
+      const actionConflict = SHORTCUT_IDS.find(
+        (candidate) => desktopPetShortcutMatchesAction(next, actionShortcuts[candidate]),
+      );
+      if (actionConflict) {
+        setError({ id, message: t('settings.shortcuts.conflict', { action: actionLabel(actionConflict) }) });
         return;
       }
       const target = id === 'desktopVoice' ? 'voice' : 'toggle';
@@ -298,6 +297,11 @@ export const SettingsShortcutsPage: React.FC = () => {
           title={actionLabel('voiceInput')}
           description={t('settings.shortcuts.voiceInput.description')}
           control={shortcutControl('voiceInput')}
+        />
+        <SettingsRow
+          title={actionLabel('switchModel')}
+          description={t('settings.shortcuts.switchModel.description')}
+          control={shortcutControl('switchModel')}
         />
         <SettingsRow
           title={actionLabel('showPageAnnotation')}

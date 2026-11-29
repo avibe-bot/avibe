@@ -587,6 +587,8 @@ export interface ComposerHandle {
   /** Handle the Chat page's configured voice chord. Starting may be gated by
    *  the page, while an active recording can always be completed. */
   handleVoiceShortcut: (event: KeyboardEvent, allowStart: boolean) => boolean;
+  /** Return keyboard focus to the composer input (plain textarea or rich editor). */
+  focusInput: () => void;
 }
 
 /** A press on one of the box's controls is that control's, never a hold. */
@@ -2184,6 +2186,10 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       return true;
     },
     handleVoiceShortcut,
+    focusInput: () => {
+      if (disabledRef.current) return;
+      focusInput();
+    },
   }));
 
   useLayoutEffect(() => {

@@ -817,6 +817,10 @@
         "title": "Chat 聊天框语音输入",
         "description": "在聊天框开始语音输入，再按同一快捷键完成。"
       },
+      "switchModel": {
+        "title": "切换对话模型",
+        "description": "在对话中打开模型选择器，快速切换模型和思考强度。"
+      },
       "showPageAnnotation": {
         "title": "Show Page 标注模式",
         "description": "进入当前 Show Page 的标注模式。"
@@ -6033,7 +6037,16 @@
       "newModelsAvailable_other": "有 {{count}} 个新模型可以添加",
       "noModels": "未找到模型",
       "searchModels": "搜索模型",
+      "clearFilter": "清除模型筛选",
       "noModelMatch": "无匹配模型",
+      "switchShortcutHint": "切换模型（{{shortcut}}）",
+      "switchShortcutHintWithModel": "{{model}} · 切换模型（{{shortcut}}）",
+      "keyboardHintWithEffort": "↑↓ 模型 · ←→ 强度 · Enter 确认 · Esc 取消",
+      "keyboardHint": "↑↓ 模型 · Enter 确认 · Esc 取消",
+      "srSelection": "{{model}}，{{effort}}",
+      "srFilterCount_one": "筛选 {{query}}，{{count}} 个模型",
+      "srFilterCount_other": "筛选 {{query}}，{{count}} 个模型",
+      "srFilterWithSelection": "{{filter}}，{{selection}}",
       "effortOptions": {
         "none": "关闭",
         "minimal": "极简",
