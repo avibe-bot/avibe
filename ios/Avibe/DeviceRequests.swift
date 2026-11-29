@@ -807,6 +807,9 @@ final class DeviceRequestLoop {
     /// An answer for exactly this credential, device and epoch, the newest
     /// for its instance, confirms the link and gives Health its projection.
     private func refreshManifest(_ link: DeviceLinkUse) async {
+        // A link taken before an await may have been replaced meanwhile: it
+        // touches neither the order nor the newer link's debt.
+        guard links.isCurrentForConfirmation(link) else { return }
         manifestOrder += 1
         let order = manifestOrder
         manifestLatest[link.instanceID] = order

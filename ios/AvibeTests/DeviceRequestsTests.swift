@@ -844,6 +844,47 @@ final class DeviceRequestsTests: XCTestCase {
         XCTAssertEqual(loop.failureCount(of: "instance-1"), 0, "the older reply restores nothing")
     }
 
+    /// A manifest sweep that took its links before a re-link does not
+    /// overwrite the new link's debt: its failed manifest is sent again
+    /// before it claims.
+    func testAStaleSweepLeavesANewLinksManifestDebt() async throws {
+        let one = try use().bearer
+        let newBearer = "bearer-new-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        var failNew = true
+        channel.respond = { request in
+            guard request.path == .manifest, request.bearer == newBearer else { return Self.ordinary(request) }
+            if failNew {
+                failNew = false
+                return DeviceChannelResponse(status: 503, body: nil, retryAfter: 1)
+            }
+            return DeviceChannelResponse(status: 200, body: [
+                "device_channel": 1, "device_id": "dev_1", "link_epoch": 5,
+            ], retryAfter: nil)
+        }
+        let loop = makeLoop()
+        let held = channel.pause { $0.path == .manifest && $0.bearer == one }
+        let sweep = Task { @MainActor in await loop.manifestChanged() }
+        try await eventually { self.channel.requests.contains { $0.path == .manifest && $0.bearer == one } }
+
+        // instance-2 is linked anew meanwhile (a redeem confirms it) and its
+        // first manifest fails.
+        var relinked = record("instance-2", two, newBearer)
+        relinked.current = DeviceLinkCredential(bearer: newBearer, deviceID: "dev_1", linkEpoch: 5, shellVersion: "2.0 (100)")
+        store.records = [store.records[0], relinked]
+        let fresh = try XCTUnwrap(links.confirmationUse(accountID: "account-1", instanceID: "instance-2"))
+        XCTAssertEqual(fresh.linkEpoch, 5)
+        links.confirm(fresh, epoch: 5)
+        open = "instance-2"
+        await loop.linked(instanceID: "instance-2")
+
+        await held.deliver()
+        await sweep.value
+        clock = clock.addingTimeInterval(2)
+        try await eventually { self.channel.requests.contains { $0.path == .claim && $0.bearer == newBearer } }
+        let newPaths = channel.requests.filter { $0.bearer == newBearer }.map(\.path)
+        XCTAssertEqual(Array(newPaths.prefix(2)), [.manifest, .manifest], "\(newPaths)")
+    }
+
     /// While the open instance's manifest keeps failing, another instance's
     /// receipt still goes out when it is due.
     func testAnotherInstancesReceiptIsNotHeldBackByAFailingManifest() async throws {
