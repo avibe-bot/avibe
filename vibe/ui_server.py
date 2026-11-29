@@ -96,6 +96,7 @@ from vibe import declared_proxy, ui_network_access
 from vibe.network_position import BindingState, binding_state, position_snapshot
 from vibe.setup_network_stream import serve_setup_connection
 from vibe.http_request_diagnostics import RequestCounterMiddleware, RequestCounters
+from core import device_channel_release
 from vibe.ui_mobile_routes import register_mobile_routes
 from vibe.ui_connection_routes import register_connection_routes
 from vibe.i18n import get_supported_languages, t
@@ -192,6 +193,9 @@ class _UIApp(CompatApp):
     """Backstop for middleware denials and framework errors that bypass after_request."""
 
     async def __call__(self, scope, receive, send):
+        if device_channel_release.SHIPS_V1:
+            from vibe.ui_device_channel_routes import guard_workbench_document
+            send = guard_workbench_document(scope, send)
         if scope["type"] != "http" or not scope["path"].startswith("/api/"):
             return await super().__call__(scope, receive, send)
 
@@ -204,6 +208,9 @@ class _UIApp(CompatApp):
 
 
 app = _UIApp(title="avibe UI", docs_url=None, redoc_url=None, openapi_url=None)
+if device_channel_release.SHIPS_V1:
+    from vibe.ui_device_channel_routes import register_device_channel_routes
+    register_device_channel_routes(app)
 register_mobile_routes(app)
 register_connection_routes(app)
 
@@ -2585,8 +2592,14 @@ def enforce_remote_access_cookie():
     docker_probe_request = _is_trusted_docker_loopback_probe()
     from vibe.ui_mobile_routes import canonical_device_route, is_device_route
 
-    if is_device_route(request.method, request.path):
-        if not canonical_device_route(request._request):
+    channel_route = False
+    if device_channel_release.SHIPS_V1:
+        from vibe.ui_device_channel_routes import CHANNEL_NATIVE_ROUTES
+        channel_route = (request.method, request.path) in CHANNEL_NATIVE_ROUTES
+    if channel_route or is_device_route(request.method, request.path):
+        canonical = (request._request.scope.get('raw_path') == request.path.encode('ascii')
+                     and not request._request.scope.get('query_string')) if channel_route else canonical_device_route(request._request)
+        if not canonical:
             return jsonify({"ok": False, "code": "device_unauthorized"}), 401
         # Keep the existing origin-host fence, then delegate authentication to
         # the device handler. This route never receives browser Owner authority.
@@ -10424,7 +10437,9 @@ def device_sign_out(device_id=None):
     try:
         context = _request_authorization_context()
         delegate = bool(binding and owner and (not caller or context.instance_access_source == 'owner'))
+        retired_channel_devices = set() if device_channel_release.SHIPS_V1 else None
         ids, count, results, deferred = device_registry.sign_out(binding, subject, owner=owner, caller=caller, device_id=device_id,
+                                      retired_channel_devices=retired_channel_devices,
                                       now=int(time.time()), lifetime=remote_access.SESSION_ABSOLUTE_TTL_SECONDS,
                                       delegate=delegate, host_epoch=host_epoch, receipt_scope=issuer_scope,
                                       # Only the real owner's action (or this computer): never a
@@ -10432,7 +10447,7 @@ def device_sign_out(device_id=None):
                                       by_owner=delegate)
     except PermissionError:
         return jsonify({'error': 'session_revoked'}), 403
-    if device_id is not None and not (ids or results):
+    if device_id is not None and not (ids or results or (retired_channel_devices and device_id in retired_channel_devices)):
         return jsonify({'error': 'device_not_found'}), 404
     for sid in ids:
         remote_access.publish_browser_session_revoked(sid)
@@ -21977,6 +21992,16 @@ def _ui_static_file_response(resolved_path: Path, *, content_type: str, cache_co
     return Response(content=compressed, headers=headers)
 
 
+def _mark_workbench_document(response: Response) -> Response:
+    # Stamp the actual index response, not merely its request. If middleware
+    # substitutes another document before send, it cannot inherit admission.
+    if request.method == 'GET':
+        stamp = secrets.token_hex(16)
+        request._request.scope['avibe.workbench_document']['stamp'] = stamp
+        response.headers['X-Avibe-Workbench'] = stamp
+    return response
+
+
 @app.route("/", defaults={"path": ""}, methods=["GET", "HEAD"])
 @app.route("/<path:path>", methods=["GET", "HEAD"])
 def serve_static(path):
@@ -22014,11 +22039,14 @@ def serve_static(path):
             ui_asset_archive.record_served_build(ui_dist)
         else:
             cache_control = "public, max-age=3600"
-        return _ui_static_file_response(
+        response = _ui_static_file_response(
             resolved_path,
             content_type=mime_type or "application/octet-stream",
             cache_control=cache_control,
         )
+        if device_channel_release.SHIPS_V1 and path in {'', 'index.html'} and resolved_path == ui_dist.resolve() / 'index.html':
+            return _mark_workbench_document(response)
+        return response
 
     # SPA fallback: serve index.html for routes without file extension
     if "." not in path:
@@ -22033,11 +22061,11 @@ def serve_static(path):
                     (request.args.get("msg") or "")[:80],
                 )
             ui_asset_archive.record_served_build(ui_dist)
-            return _ui_static_file_response(
-                index_path,
-                content_type="text/html",
-                cache_control="no-store, private",
-            )
+            response = _ui_static_file_response(index_path, content_type='text/html', cache_control='no-store, private')
+            if (device_channel_release.SHIPS_V1 and not _is_show_page_response_path('/' + path) and path != 'assets' and not path.startswith('assets/')
+                    and index_path.resolve() == ui_dist.resolve() / 'index.html'):
+                return _mark_workbench_document(response)
+            return response
 
     return jsonify({"error": "not_found"}), 404
 

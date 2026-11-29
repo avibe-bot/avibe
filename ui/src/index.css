@@ -1483,6 +1483,25 @@ pre,
 .vr-markdown a.vr-citation:focus-visible {
   color: var(--foreground);
 }
+/* Inline mention chips (Session, Bot, Agent) inside Markdown prose.
+   `vertical-align: middle` aligns the chip's margin box to the parent's
+   x-height midpoint (`0.5ex`), avoiding `inline-flex` + `overflow: hidden`
+   baseline synthesis and avatar-vs-text baseline drift. Mixed CJK and
+   titlecase/parenthesised Latin glyphs centre near half the cap height
+   (`0.5cap`); trimming `cap - ex` (resolved in the chip's own 11px font units,
+   ~1px optical lift) from the top margin raises the border box toward that
+   optical centre and pulls the bottom edge clear of the line-box descent so
+   paragraph line height does not jump across 12-20px chat fonts. Scoped to
+   `.vr-markdown` so flex-row headers (e.g. Harness bubble headers) keep their
+   own `items-center` alignment without any margin offset. */
+.vr-markdown .vr-mention-chip {
+  vertical-align: middle;
+}
+@supports (height: 1cap) {
+  .vr-markdown .vr-mention-chip {
+    margin-top: calc(1ex - 1cap);
+  }
+}
 .vr-markdown a.vr-mention-chip,
 .vr-markdown a.vr-mention-chip:hover,
 .vr-markdown a.vr-mention-chip:focus-visible {
