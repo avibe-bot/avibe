@@ -260,6 +260,45 @@ final class DirectIrohTransportTests: XCTestCase {
         XCTAssertEqual(harness.rendezvous.requests.count, asked + 1)
     }
 
+    /// An answer that was asked for while the third such dial was still
+    /// under way arrives after the wait began: it is not dialled either.
+    func testAnAnswerAskedForBeforeTheWaitBeganIsNotDialled() async throws {
+        let harness = Harness()
+        for wait in [0.25, 1] {
+            harness.engine.prepare().connection.resolve(
+                harness.makeConnection(answers: [DirectIrohFakeConnection.refused])
+            )
+            harness.rendezvous.answer(DirectIrohFixtures.ready(client: harness.engine.key.endpointID))
+            if wait == 0.25 {
+                harness.select()
+            } else {
+                XCTAssertTrue(harness.scheduler.fire(0.25))
+            }
+            try await eventually("the link is closed") { harness.scheduler.pending == [wait] }
+        }
+        // The third dial does not end yet, and its answer's refresh comes
+        // due meanwhile: the rendezvous is asked, and does not answer yet.
+        let third = harness.engine.prepare()
+        harness.rendezvous.answer(DirectIrohFixtures.ready(client: harness.engine.key.endpointID))
+        XCTAssertTrue(harness.scheduler.fire(1))
+        try await eventually("the instance is dialled") { third.dials.count == 1 }
+        XCTAssertTrue(harness.scheduler.fire(240))
+        try await eventually("the rendezvous is asked meanwhile") {
+            harness.rendezvous.requests.count == 4 && harness.rendezvous.held.count == 1
+        }
+        // The dial connects and carries nothing: the wait begins.
+        third.connection.resolve(harness.makeConnection(answers: [DirectIrohFakeConnection.refused]))
+        try await eventually("the third is closed, and the next waits a minute") {
+            harness.log.count(of: "connection.close") == 3 && harness.scheduler.pending == [60]
+        }
+        // Now the answer asked for before arrives.
+        harness.rendezvous.held[0].resolve(DirectIrohFixtures.ready(client: harness.engine.key.endpointID))
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertEqual(harness.log.count(of: "bind"), 3)
+        XCTAssertEqual(harness.scheduler.pending, [60])
+        XCTAssertEqual(harness.rendezvous.requests.count, 4)
+    }
+
     /// Another network ends the wait at once: another interface, or other
     /// addresses. So does a dial that passes; and a dial that never
     /// connected is not one of the three.

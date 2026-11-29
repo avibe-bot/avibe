@@ -792,6 +792,13 @@ final class DirectIrohTransport {
             guard endSessionReportingLoss(.lost(.superseded)) else {
                 return
             }
+            if let wait = probeHoldRemaining() {
+                // This answer was asked for before the wait began (a dial
+                // was still under way then): it is not dialled either. The
+                // rendezvous is asked again when the wait is over.
+                scheduleFetch(after: wait)
+                return
+            }
             startDial(under: accepted, key: key, host: selection.host)
             scheduleFetch(after: refresh)
         }
