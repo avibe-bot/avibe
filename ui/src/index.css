@@ -1488,9 +1488,10 @@ pre,
    x-height midpoint (`0.5ex`), avoiding `inline-flex` + `overflow: hidden`
    baseline synthesis and avatar-vs-text baseline drift. Mixed CJK and
    titlecase/parenthesised Latin glyphs centre near half the cap height
-   (`0.5cap`); trimming `cap - ex` from the top margin raises the border box
-   by `(cap - ex) / 2` to that optical centre and pulls the bottom edge clear
-   of the line-box descent so paragraph line height does not jump. Scoped to
+   (`0.5cap`); trimming `cap - ex` (resolved in the chip's own 11px font units,
+   ~1px optical lift) from the top margin raises the border box toward that
+   optical centre and pulls the bottom edge clear of the line-box descent so
+   paragraph line height does not jump across 12-20px chat fonts. Scoped to
    `.vr-markdown` so flex-row headers (e.g. Harness bubble headers) keep their
    own `items-center` alignment without any margin offset. */
 .vr-markdown .vr-mention-chip {

@@ -74,7 +74,7 @@ const mentionMessage = {
   text: [
     '### 本轮进度 #<sesw34zgzgcvp>',
     '',
-    '纯文字对照行，用来精确比较嵌入芯片前后段落行高是否完全一致。',
+    'ACP 的设计图已经派给 Gemini（#Any ACP Agent design frames），由 @产品伙伴 与 @vibey 联合复核。',
     '',
     'ACP 的设计图已经派给 Gemini（#<sesacpdesign1>），由 @<bot:product> 与 @<agent:vibey> 联合复核。',
     '',

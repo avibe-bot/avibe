@@ -74,9 +74,39 @@ for (const lang of ['en', 'zh'] as const) {
 
         const metrics = await md.evaluate((root) => {
           const paragraphs = [...root.querySelectorAll('p')];
-          const plainHeight = paragraphs[0].getBoundingClientRect().height;
+          const plainParagraph = paragraphs[0];
           const chippedParagraph = paragraphs[1];
-          const computedLineHeight = parseFloat(getComputedStyle(chippedParagraph).lineHeight);
+          const collectLineMetrics = (el: Element) => {
+            const textTops: number[] = [];
+            const lineBands: number[] = [];
+            const addBand = (midY: number) => {
+              if (!lineBands.some((y) => Math.abs(y - midY) < 6)) lineBands.push(midY);
+            };
+            const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+            let node: Text | null;
+            while ((node = walker.nextNode() as Text | null)) {
+              if (!node.textContent?.trim() || node.parentElement?.closest('.vr-mention-chip')) continue;
+              const range = document.createRange();
+              range.selectNodeContents(node);
+              for (const tr of range.getClientRects()) {
+                if (tr.width < 1 || tr.height < 1) continue;
+                if (!textTops.some((y) => Math.abs(y - tr.top) < 4)) textTops.push(tr.top);
+                addBand((tr.top + tr.bottom) / 2);
+              }
+            }
+            for (const chip of el.querySelectorAll('.vr-mention-chip')) {
+              const r = chip.getBoundingClientRect();
+              if (r.height > 0) addBand((r.top + r.bottom) / 2);
+            }
+            textTops.sort((a, b) => a - b);
+            lineBands.sort((a, b) => a - b);
+            // Adjacent text-line steps are only single-line steps when no solo-chip
+            // line sits between two text lines.
+            const steps = textTops.length === lineBands.length
+              ? textTops.slice(1).map((y, idx) => y - textTops[idx])
+              : [];
+            return { lineCount: Math.max(1, lineBands.length), steps };
+          };
           const chipRows = [...root.querySelectorAll('.vr-mention-chip')].map((chip) => {
             const r = chip.getBoundingClientRect();
             const midY = (r.top + r.bottom) / 2;
@@ -105,40 +135,28 @@ for (const lang of ['en', 'zh'] as const) {
               deltaMidY: lineTextMidY === null ? null : midY - lineTextMidY,
             };
           });
-          // Measure rendered line heights in the chipped paragraph.
-          const lineTops: number[] = [];
-          const walker = document.createTreeWalker(chippedParagraph, NodeFilter.SHOW_TEXT);
-          let node: Text | null;
-          while ((node = walker.nextNode() as Text | null)) {
-            if (!node.textContent?.trim() || node.parentElement?.closest('.vr-mention-chip')) continue;
-            const range = document.createRange();
-            range.selectNodeContents(node);
-            for (const tr of range.getClientRects()) {
-              if (tr.width < 1) continue;
-              if (!lineTops.some((y) => Math.abs(y - tr.top) < 4)) lineTops.push(tr.top);
-            }
-          }
-          lineTops.sort((a, b) => a - b);
-          const lineSteps = lineTops.slice(1).map((y, idx) => y - lineTops[idx]);
+          const plain = collectLineMetrics(plainParagraph);
+          const chipped = collectLineMetrics(chippedParagraph);
           return {
-            plainHeight,
+            plainHeight: plainParagraph.getBoundingClientRect().height,
+            plainLineCount: plain.lineCount,
+            plainSteps: plain.steps,
             chippedHeight: chippedParagraph.getBoundingClientRect().height,
-            computedLineHeight,
-            lineSteps,
+            chippedLineCount: chipped.lineCount,
+            chippedSteps: chipped.steps,
             chipRows,
           };
         });
 
-        // Paragraph height must stay an exact multiple of computed line-height (no line-height jump
-        // from any chip), matching the plain comparison paragraph whenever both span one line.
-        const plainLines = Math.max(1, Math.round(metrics.plainHeight / metrics.computedLineHeight));
-        const expectedLines = Math.max(1, Math.round(metrics.chippedHeight / metrics.computedLineHeight));
-        expect(Math.abs(metrics.chippedHeight - expectedLines * metrics.computedLineHeight)).toBeLessThanOrEqual(1.0);
-        if (expectedLines === plainLines) {
-          expect(Math.abs(metrics.chippedHeight - metrics.plainHeight)).toBeLessThanOrEqual(0.75);
-        }
-        for (const step of metrics.lineSteps) {
-          expect(Math.abs(step - metrics.computedLineHeight)).toBeLessThanOrEqual(1.0);
+        // Compare the chipped paragraph against the identical plain-text control
+        // paragraph (same CJK/Latin script mix and fallback fonts) rather than the
+        // primary font's CSS line-height strut, so the test isolates chip impact.
+        const plainPerLine = metrics.plainHeight / metrics.plainLineCount;
+        const chippedPerLine = metrics.chippedHeight / metrics.chippedLineCount;
+        expect(Math.abs(chippedPerLine - plainPerLine)).toBeLessThanOrEqual(0.75);
+        const baselineStep = metrics.plainSteps[0] ?? plainPerLine;
+        for (const step of metrics.chippedSteps) {
+          expect(Math.abs(step - baselineStep)).toBeLessThanOrEqual(0.75);
         }
         // On narrow 390px screens a long list-item chip can wrap onto its own line without
         // sibling text; every chip that shares a line with prose must sit optically centred.
