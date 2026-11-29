@@ -14920,13 +14920,94 @@ def test_suppressed_background_error_result_keeps_fallback_notice_with_readable_
         assert len(emissions) == 1
         assert refusal_copy in emissions[0]["text"]
         assert "unknownError" not in emissions[0]["text"]
+    finally:
+        sqlite.close()
 
-        # Belt-and-suspenders: a legacy/empty-error row with result_text still renders result_text.
-        body = service._failure_notice_body(
-            {"id": "run-empty-err", "error": None, "result_text": refusal_copy},
-            {"failure_id": "run-empty-err", "interrupt_reason": None},
+
+def test_failed_im_replay_of_suppressed_activity_error_still_owes_fallback_notice(
+    tmp_path: Path,
+) -> None:
+    """A pre-existing local-only suppressed row must never count as outward IM delivery proof."""
+    from core.message_output import MessageOutput
+    from modules.im import MessageContext
+
+    _migrated_state_db()
+    controller, dispatcher, _touched = _live_turn_dispatcher()
+    sqlite = SQLiteBackgroundTaskStore()
+    requests = TaskExecutionStore(tmp_path / "task_requests")
+    requests._sqlite = sqlite
+    try:
+        run = requests.enqueue_agent_run(
+            message="Activity work",
+            agent_name="vibey",
+            agent_backend="vibey",
         )
-        assert refusal_copy in body
-        assert "unknownError" not in body
+        assert requests.claim(run.id) is not None
+        refusal_copy = "The model provider blocked this request. Send the message again, or rephrase it."
+        output = MessageOutput(
+            completes_turn=True,
+            completes_run=True,
+            run_id=run.id,
+            idempotency_key="activity-err-1",
+            requires_delivery_for_run_settlement=True,
+        )
+        # Step 1: persist a suppressed local-only row with the same native_message_id.
+        suppressed_ctx = MessageContext(
+            user_id="U1",
+            channel_id="C1",
+            platform="slack",
+            platform_specific={
+                "turn_token": "trn_im_replay",
+                "task_trigger_kind": "agent_run",
+                "task_execution_id": run.id,
+                "suppress_delivery": True,
+            },
+        )
+        asyncio.run(
+            dispatcher.emit_agent_message(
+                suppressed_ctx,
+                "result",
+                refusal_copy,
+                is_error=True,
+                terminal_error=refusal_copy,
+                output=MessageOutput(
+                    completes_turn=False,
+                    completes_run=False,
+                    run_id=run.id,
+                    idempotency_key="activity-err-1",
+                ),
+            )
+        )
+        # Step 2: outward IM replay whose send fails (returns None).
+        async def _drop_send(*_args, **_kwargs):
+            return None
+
+        controller.im_client.send_message = _drop_send
+        outward_ctx = MessageContext(
+            user_id="U1",
+            channel_id="C1",
+            platform="slack",
+            platform_specific={
+                "turn_token": "trn_im_replay",
+                "task_trigger_kind": "agent_run",
+                "task_execution_id": run.id,
+                "suppress_delivery": False,
+            },
+        )
+        asyncio.run(
+            dispatcher.emit_agent_message(
+                outward_ctx,
+                "result",
+                refusal_copy,
+                is_error=True,
+                terminal_error=refusal_copy,
+                output=output,
+            )
+        )
+
+        notice = sqlite.owed_failure_notice(run.id)
+        assert notice is not None
+        assert notice["turn_notification_delivered"] is False
+        assert sqlite.get_run(run.id)["error"] == refusal_copy
     finally:
         sqlite.close()

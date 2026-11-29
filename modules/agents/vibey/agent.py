@@ -1459,10 +1459,18 @@ class VibeyAgent(BaseAgent):
             if body.strip():
                 # The same result path as the other backends; the row is already the message.
                 output = replace(terminal_output_for(request), persisted_row_id=run.final_row)
+                terminal_error: Optional[str] = None
                 if failed:
                     error_kind = kind or (final.stop_reason if final.stop_reason in _EXPLAINED_STOPS else None)
                     if error_kind:
                         output = replace(output, metadata={**output.metadata, "error_kind": error_kind})
+                    # Record the concise localized reason, never a possibly multi-KB partial/full reply body.
+                    terminal_error = error_text(
+                        error_kind or "empty_response",
+                        self._language(),
+                        reason=reason,
+                        detail=diagnostic,
+                    )
                 await self.emit_result_message(
                     context,
                     body,
@@ -1471,7 +1479,7 @@ class VibeyAgent(BaseAgent):
                     request=request,
                     output=output,
                     citations=citations,
-                    terminal_error=body if failed else None,
+                    terminal_error=terminal_error,
                 )
             else:
                 # A reply the model chose to keep silent: the Turn's end with no reply of

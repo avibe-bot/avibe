@@ -1724,7 +1724,9 @@ class ConsolidatedMessageDispatcher:
 
         persisted_row: dict[str, Any] | None = None
         if isinstance(persisted_output, dict):
-            persisted_row = persisted_output
+            row_metadata = persisted_output.get("metadata")
+            if not (isinstance(row_metadata, Mapping) and row_metadata.get("delivery_suppressed") is True):
+                persisted_row = persisted_output
         elif persisted_output:
             persisted_row = {"id": str(primary_message_id or "accepted")}
         delivered_id = (
@@ -4023,21 +4025,13 @@ class ConsolidatedMessageDispatcher:
                     if target_context.platform == "avibe"
                     else primary_message_id is not None
                 ):
-                    delivered_output_semantics = self._output_with_delivered_visible_error(
-                        context,
-                        output_semantics,
-                        is_error=is_error,
-                        canonical_type=canonical_type,
-                        persisted_output=persisted_output,
-                        primary_message_id=primary_message_id,
-                    )
                     await self._record_agent_run_terminal_result(
                         context,
                         written_result_text,
                         primary_message_id,
                         is_error=is_error,
                         terminal_error=terminal_error,
-                        output_semantics=delivered_output_semantics,
+                        output_semantics=output_semantics,
                     )
 
                 if settlement_waits_for_persistence:
@@ -4079,12 +4073,20 @@ class ConsolidatedMessageDispatcher:
                         )
                     if workbench_run_waits_for_persistence and not durable_output_exists:
                         raise RuntimeError("Workbench run output was not durably persisted")
+                    # For non-avibe (IM) targets, only a successful send (primary_message_id)
+                    # or a row written by this outward delivery counts as delivery proof; an
+                    # earlier local-only suppressed row must never silence the Harness fallback.
+                    delivered_row = (
+                        persisted_output
+                        if target_context.platform != "avibe"
+                        else (persisted_output or accepted_message)
+                    )
                     settlement_output_semantics = self._output_with_delivered_visible_error(
                         context,
                         settlement_output_semantics,
                         is_error=is_error,
                         canonical_type=canonical_type,
-                        persisted_output=accepted_message,
+                        persisted_output=delivered_row,
                         primary_message_id=primary_message_id,
                     )
                     try:

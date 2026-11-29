@@ -1269,6 +1269,7 @@ class Agent:
                 await self._settle_attempts(first)
                 if refusal_retry:
                     refusal_retried = True
+                    retries, started, retry_error = 0, time.monotonic(), None
                     logger.warning(
                         "Model refused a request; sending it once more: session=%s detail=%s",
                         self.session_id,

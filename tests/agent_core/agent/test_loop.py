@@ -2423,3 +2423,22 @@ async def test_conversation_refusal_retries_at_most_once_and_does_not_retry_afte
     events2 = await collect(make_agent(provider2))
     assert len(provider2.requests) == 1
     assert events2[-1].reason == "completed"
+
+
+async def test_refusal_retry_after_transient_error_resets_stale_retry_error(monkeypatch):
+    """A refusal arriving after a transient retry resets retry_error instead of expiring into the old error."""
+    import core.agent_core.agent.loop as loop_module
+
+    ticks = iter([0.0, 0.0, 0.0, 0.0, 200.0, 200.0, 200.0, 200.0, 200.0])
+    monkeypatch.setattr(loop_module.time, "monotonic", lambda: next(ticks, 200.0))
+    refusal = replace(assistant("", stop_reason="refusal"), error_message="category: reasoning_extraction")
+    provider = ScriptedProvider(
+        [[ProviderError("server", "upstream 500", True)], [Done(refusal)], [Done(assistant("recovered"))]]
+    )
+    agent = make_agent(provider, retry=RetryPolicy(max_retries=1, initial_delay_s=0, max_elapsed_s=120.0))
+
+    events = await collect(agent)
+
+    assert len(provider.requests) == 3
+    assert events[-1].reason == "completed"
+    assert not [event for event in events if isinstance(event, AgentError)]

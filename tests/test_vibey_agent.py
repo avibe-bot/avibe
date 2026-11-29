@@ -7135,3 +7135,20 @@ async def test_mid_tool_call_refusal_retries_once_and_uses_localized_copy_on_sec
     assert harness.controller.im_client.sent[-1] == f"❌ {expected}"
     assert harness.controller.terminals[-1]["is_error"] is True
     assert harness.controller.terminal_errors[-1] == expected
+
+
+async def test_length_stopped_final_with_text_records_localized_error_not_reply_body(
+    engine, session, tmp_path, published
+) -> None:
+    """A failed final that already carries model text records the concise localized error, never the reply body."""
+    from modules.agents.vibey.errors import error_text
+
+    unfinished_reply = "A very long unfinished draft " * 80
+    truncated = AssistantMessage((TextBlock(text=unfinished_reply),), ORIGIN, "length")
+    harness = _Harness(engine, tmp_path, "telegram", [[Done(truncated)]], language="en")
+
+    await harness.agent.handle_message(harness.request("write a report"))
+
+    assert harness.controller.terminals[-1]["is_error"] is True
+    assert harness.controller.terminal_errors[-1] == error_text("length", "en")
+    assert unfinished_reply not in (harness.controller.terminal_errors[-1] or "")
