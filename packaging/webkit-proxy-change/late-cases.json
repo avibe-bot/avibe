@@ -1,6 +1,6 @@
 [
   {"id":"gate-home-private-h2","origin":"h2","proxy":"h2","action":"gatePrivateStore","allowFailover":true},
-  {"id":"gate-chat-private-h2","origin":"h2","proxy":"h2","action":"gatePrivateStoreBusy","allowFailover":true,"path":"/chat/gate-session"},
+  {"id":"gate-home-chatprivate-h2","origin":"h2","proxy":"h2","action":"gatePrivateStoreBusy","allowFailover":true,"path":"/chat/gate-session"},
   {"id":"gate-home-parent-h2","origin":"h2","proxy":"h2","action":"gateParentHost","allowFailover":true},
   {"id":"gate-home-otherviewnofail-h2","origin":"h2","proxy":"h2","action":"gateOtherViewNoFailover","allowFailover":true}
 ]

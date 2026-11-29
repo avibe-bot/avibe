@@ -1048,6 +1048,10 @@ final class WebKitProxyChangeTests: XCTestCase {
                 try await Task.sleep(for: .milliseconds(900))
                 let flying = try await control("/gate-summary?host=\(fixture.host)&since=\(before)")
                 await browser.record("in-flight", flying)
+                // The cell is about a page that is asking when the App
+                // leaves: one that asked nothing measures something else.
+                guard (flying["requests"] as? Int ?? 0) > 0
+                else { throw ProbeError("no request of the page was in flight: \(flying)") }
             }
             _ = try await browser.observe("bridge", expression: "window.__gate.hold(true)")
             let hidden = await browser.setVisible(false)
