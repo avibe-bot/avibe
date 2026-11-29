@@ -1309,7 +1309,7 @@ scenarios:
     kind: concurrency
     layer: scenario
     backend: desktop
-    reason: Native coordinator and isolated WebView receipt/cleanup consumers exist; these are owning-layer tests, not execution by the canonical Python harness or installed acceptance.
+    reason: Native coordinator and isolated WebView receipt/cleanup consumers exist; these are owning-layer tests, not execution by the canonical Python harness or installed acceptance. A restart that restored the account and did not open the remembered instance (it ended first, or the opening failed) keeps that instance for the next start; only a return to this computer, a sign-out, another account, or the account's list no longer having it forgets it (desktop/runtime-host tests/instance_coordinator.rs, which the citation checker does not collect).
     supporting_tests:
       - desktop/src-tauri/tests/instance_chain/test_account_feedback.py::test_plain_admitted_signout_returns_native_receipt
       - desktop/src-tauri/tests/instance_chain/test_account_feedback.py::test_receipt_cleanup_failure_is_visible_and_only_explicit_current_action_retries

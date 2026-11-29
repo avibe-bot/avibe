@@ -1232,7 +1232,10 @@ def test_terminal_selection_failure_converges_without_success_or_recency(account
         record_path.rmdir()
         record_path.write_bytes(original_record)
     else:
-        assert json.loads(record_path.read_text())["last_committed"]["kind"] == "local"
+        # A switch that failed lands on this computer and forgets nothing: the
+        # instance that was open before it is still what the next launch opens.
+        remembered = "remote" if failure == "retire_failure" else "local"
+        assert json.loads(record_path.read_text())["last_committed"]["kind"] == remembered
     assert f["state"]()["state"]["connection"]["committed"]["kind"] == "local"
     deadline = time.monotonic() + 5
     while not f["js"]("return Boolean(document.querySelector('[role=alert]')?.textContent.trim());"):

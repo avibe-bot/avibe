@@ -173,6 +173,9 @@ struct View {
     instance_cookies: Mutex<Option<Vec<cookie::Cookie<'static>>>>,
     cookie_reads: std::sync::atomic::AtomicUsize,
     invalidation: Mutex<Option<(oneshot::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
+    /// The instance's view cannot be shown, after the one before it was
+    /// already retired: the opening fails past the point of going back.
+    open_failure: AtomicBool,
 }
 #[async_trait]
 impl ClientView for View {
@@ -200,6 +203,9 @@ impl ClientView for View {
             release.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
         }
     }
+    fn terminal_commit(&self, _: &Epoch) -> bool {
+        self.open_failure.load(Ordering::SeqCst)
+    }
     async fn commit(
         &self,
         epoch: Epoch,
@@ -207,6 +213,9 @@ impl ClientView for View {
         _: Vec<cookie::Cookie<'static>>,
     ) -> Result<(), ClientError> {
         epoch.check()?;
+        if self.open_failure.load(Ordering::SeqCst) {
+            return Err(ClientError::new("window_unavailable"));
+        }
         self.committed.lock().unwrap().push(target);
         Ok(())
     }
@@ -3251,4 +3260,285 @@ async fn terminal_home_owner_survives_local_lifecycle_but_not_a_new_escape() {
         assert!(terminal.check().is_err());
         assert!(f.client.presentation_owner_epoch(owner).is_err());
     }
+}
+
+/// A relaunch of the same Desktop: a new coordinator over the record, the
+/// credentials and the network the last one left.
+fn relaunched(f: &Fixture) -> Arc<Coordinator> {
+    Arc::new(Coordinator::new(
+        ClientState::new("小明的 Mac".into(), "0.1.0".into(), json!({})),
+        f.store.load("unused").unwrap(),
+        f.store.clone(),
+        f.http.clone(),
+        f.private.clone(),
+        Arc::new(NoPasskeys),
+        f.view.clone(),
+    ))
+}
+/// The instance the next launch opens, as the record on disk has it.
+fn remembered(f: &Fixture) -> Option<String> {
+    match f.store.load("unused").unwrap().last_committed {
+        ClientTarget::Remote { instance_id, .. } => Some(instance_id),
+        ClientTarget::Local { .. } => None,
+    }
+}
+/// A Desktop signed in to `account-a` with instance `one` open, as a quit
+/// leaves it for the next launch.
+async fn quit_on_instance_one(session: &Value) -> Fixture {
+    let f = fixture(vec![]);
+    sign_in(&f, session.clone()).await;
+    f.http
+        .replies
+        .lock()
+        .unwrap()
+        .extend(selection(session, "one", Reply::Ready(ready("account-a", "one"))));
+    let reply = select(&f, "one").await;
+    assert!(reply.ok, "{:?}", reply.error);
+    assert_eq!(remembered(&f).as_deref(), Some("one"));
+    f
+}
+/// One launch: its account read, then whatever opening the instance asks.
+async fn launch(
+    f: &Fixture,
+    account: Reply,
+    opening: Vec<(&'static str, Reply)>,
+) -> (Arc<Coordinator>, Result<(), ClientError>) {
+    f.http
+        .replies
+        .lock()
+        .unwrap()
+        .push_back(("/api/mobile/session", account));
+    f.http.replies.lock().unwrap().extend(opening);
+    let client = relaunched(f);
+    let result = client.restore_account().await;
+    (client, result)
+}
+fn on_instance(client: &Coordinator, id: &str) -> bool {
+    matches!(&client.state().connection.committed, ClientTarget::Remote { instance_id, .. } if instance_id == id)
+}
+
+/// AUTH-SETUP-176. A launch restores the account first and opens the
+/// remembered instance after it. The Desktop can end in between (it is quit again, or dies): the
+/// instance is then still the one the next launch opens. It used to be
+/// replaced by this computer as soon as the account was restored, so one
+/// launch that was cut short left every later one on this computer.
+#[tokio::test]
+async fn a_launch_cut_short_before_its_instance_opens_still_remembers_it() {
+    let session = catalog("account-a", &["one"]);
+    let f = quit_on_instance_one(&session).await;
+
+    // The account is restored and the opening has started: its first read
+    // of the account's list is on its way.
+    let (_never, held) = oneshot::channel();
+    let entered = Arc::new(Notify::new());
+    f.http.replies.lock().unwrap().extend([
+        ("/api/mobile/session", ok(session.clone())),
+        ("/api/mobile/session", Reply::Held(held, entered.clone())),
+    ]);
+    let cut_short = relaunched(&f);
+    let launching = {
+        let client = cut_short.clone();
+        tokio::spawn(async move { client.restore_account().await })
+    };
+    entered.notified().await;
+    assert_eq!(cut_short.state().account.status, AccountStatus::SignedIn);
+    assert!(cut_short.state().connection.committed.is_local());
+    assert_eq!(
+        remembered(&f).as_deref(),
+        Some("one"),
+        "the restored account forgot the instance"
+    );
+    // The Desktop ends here.
+    launching.abort();
+    let _ = launching.await;
+    drop(cut_short);
+    assert_eq!(remembered(&f).as_deref(), Some("one"));
+
+    // The next launch opens it.
+    let opening = selection(&session, "one", Reply::Ready(ready("account-a", "one")));
+    let (next, result) = launch(&f, ok(session.clone()), opening).await;
+    result.unwrap();
+    assert!(on_instance(&next, "one"));
+    assert_eq!(remembered(&f).as_deref(), Some("one"));
+    assert!(f.http.replies.lock().unwrap().is_empty());
+}
+
+/// AUTH-SETUP-176. An instance that does not open at a launch (it cannot be
+/// reached, or its view cannot be shown) leaves this launch on this computer
+/// and stays the one the next launch opens. Opening it later in the same run
+/// is an ordinary opening.
+#[tokio::test]
+async fn an_instance_that_does_not_open_at_a_launch_is_opened_at_the_next() {
+    let session = catalog("account-a", &["one"]);
+    for past_going_back in [false, true] {
+        let f = quit_on_instance_one(&session).await;
+        let opening = if past_going_back {
+            // Everything answers, and the view cannot be shown.
+            f.view.open_failure.store(true, Ordering::SeqCst);
+            selection(&session, "one", Reply::Ready(ready("account-a", "one")))
+        } else {
+            // The instance does not answer its sign-in.
+            vec![
+                ("/api/mobile/session", ok(session.clone())),
+                ("/auth/login", Reply::Failure),
+            ]
+        };
+        let (failed, result) = launch(&f, ok(session.clone()), opening).await;
+        let code = result.unwrap_err().code;
+        assert_eq!(
+            code,
+            if past_going_back {
+                "window_unavailable"
+            } else {
+                "network_unavailable"
+            }
+        );
+        assert!(failed.state().connection.committed.is_local(), "{code}");
+        assert_eq!(failed.state().account.status, AccountStatus::SignedIn, "{code}");
+        assert_eq!(remembered(&f).as_deref(), Some("one"), "{code}");
+        f.view.open_failure.store(false, Ordering::SeqCst);
+
+        // What does not leave the instance does not forget it either: the
+        // account's list read again, a step back, the way home.
+        f.http
+            .replies
+            .lock()
+            .unwrap()
+            .push_back(("/api/mobile/session", ok(session.clone())));
+        for stays in [
+            ClientAction::RefreshInstances,
+            ClientAction::Cancel,
+            ClientAction::ReturnHome,
+        ] {
+            let reply = action(&failed, stays.clone()).await;
+            assert!(reply.ok, "{stays:?}: {:?}", reply.error);
+            assert_eq!(remembered(&f).as_deref(), Some("one"), "{stays:?}");
+        }
+
+        // Later in the same run it opens as any instance does.
+        f.http
+            .replies
+            .lock()
+            .unwrap()
+            .extend(selection(&session, "one", Reply::Ready(ready("account-a", "one"))));
+        let reply = action(
+            &failed,
+            ClientAction::SelectInstance {
+                instance_id: "one".into(),
+            },
+        )
+        .await;
+        assert!(reply.ok, "{:?}", reply.error);
+        assert!(on_instance(&failed, "one"));
+        assert!(f.http.replies.lock().unwrap().is_empty(), "{code}");
+    }
+
+    // Or at the next launch, by itself.
+    let f = quit_on_instance_one(&session).await;
+    let opening = vec![
+        ("/api/mobile/session", ok(session.clone())),
+        ("/auth/login", Reply::Failure),
+    ];
+    let (_, result) = launch(&f, ok(session.clone()), opening).await;
+    assert!(result.is_err());
+    let opening = selection(&session, "one", Reply::Ready(ready("account-a", "one")));
+    let (next, result) = launch(&f, ok(session.clone()), opening).await;
+    result.unwrap();
+    assert!(on_instance(&next, "one"));
+}
+
+/// AUTH-SETUP-176. What forgets the remembered instance, after a launch that
+/// could not open it as much as at any other time: someone going back to
+/// this computer or signing out, another account, and the account's list no
+/// longer having it at that address.
+#[tokio::test]
+async fn only_leaving_an_instance_or_losing_it_forgets_it() {
+    let session = catalog("account-a", &["one"]);
+    // An opening the instance does not answer.
+    let unopened = || {
+        vec![
+            ("/api/mobile/session", ok(session.clone())),
+            ("/auth/login", Reply::Failure),
+        ]
+    };
+
+    // Back to this computer, and signing out.
+    for leaves in [ClientAction::ReturnLocal, ClientAction::SignOut { intent_id: None }] {
+        let f = quit_on_instance_one(&session).await;
+        let (failed, result) = launch(&f, ok(session.clone()), unopened()).await;
+        assert!(result.is_err());
+        assert_eq!(remembered(&f).as_deref(), Some("one"));
+        let reply = action(&failed, leaves.clone()).await;
+        assert!(reply.ok, "{leaves:?}: {:?}", reply.error);
+        assert_eq!(remembered(&f), None, "{leaves:?}");
+        // The next launch stays on this computer and asks the instance nothing.
+        let signed_out = matches!(leaves, ClientAction::SignOut { .. });
+        let next = relaunched(&f);
+        if !signed_out {
+            f.http
+                .replies
+                .lock()
+                .unwrap()
+                .push_back(("/api/mobile/session", ok(session.clone())));
+        }
+        next.restore_account().await.unwrap();
+        assert!(next.state().connection.committed.is_local(), "{leaves:?}");
+        assert!(f.http.replies.lock().unwrap().is_empty(), "{leaves:?}");
+    }
+
+    // The account's list no longer has it, or has it at another address:
+    // forgotten at the launch that reads the list, with nothing asked of it.
+    let mut moved = catalog("account-a", &["one"]);
+    moved["instances"][0]["host"] = json!("renamed.avibe.bot");
+    moved["instances"][0]["url"] = json!("https://renamed.avibe.bot");
+    for listed in [catalog("account-a", &["two"]), catalog("account-a", &[]), moved] {
+        let f = quit_on_instance_one(&session).await;
+        let (next, result) = launch(&f, ok(listed.clone()), vec![]).await;
+        result.unwrap();
+        assert!(next.state().connection.committed.is_local());
+        assert_eq!(remembered(&f), None, "{listed}");
+    }
+    // The same when the list is read again in a run that could not open it.
+    let f = quit_on_instance_one(&session).await;
+    let (failed, result) = launch(&f, ok(session.clone()), unopened()).await;
+    assert!(result.is_err());
+    f.http
+        .replies
+        .lock()
+        .unwrap()
+        .push_back(("/api/mobile/session", ok(catalog("account-a", &["two"]))));
+    assert!(action(&failed, ClientAction::RefreshInstances).await.ok);
+    assert_eq!(remembered(&f), None);
+
+    // Another account answers for the kept sign-in: signed out, and forgotten.
+    let f = quit_on_instance_one(&session).await;
+    let (next, result) = launch(&f, ok(catalog("account-b", &["one"])), vec![]).await;
+    assert_eq!(result.unwrap_err().code, "account_changed");
+    assert_eq!(next.state().account.status, AccountStatus::SignedOut);
+    assert_eq!(remembered(&f), None);
+    assert_eq!(f.store.load("unused").unwrap().account_id, None);
+
+    // An account that owes its second factor at the launch has opened
+    // nothing yet and keeps its instance; using a different account instead
+    // forgets the account and the instance with it.
+    let f = quit_on_instance_one(&session).await;
+    let owed = Reply::Ready(response(
+        403,
+        json!({"error":"two_factor_required","email":"account-a@example.test","gate":"challenge","methods":["totp"]}),
+        None,
+    ));
+    let (owing, result) = launch(&f, owed, vec![]).await;
+    result.unwrap();
+    assert_eq!(owing.state().account.status, AccountStatus::SecondFactorRequired);
+    assert_eq!(remembered(&f).as_deref(), Some("one"));
+    assert!(action(&owing, ClientAction::AbortSignIn).await.ok);
+    // (The forgetting is written without being waited for.)
+    for _ in 0..200 {
+        if f.store.load("unused").unwrap().account_id.is_none() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert_eq!(f.store.load("unused").unwrap().account_id, None);
+    assert_eq!(remembered(&f), None);
 }
