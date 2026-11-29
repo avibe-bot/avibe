@@ -108,9 +108,10 @@ def _end(db, row, state, reason, now, *, consume=False):
                (item_state, now, row["item_id"], row["epoch"]))
 
 
-def expire(db, epoch, now):
+def expire(db, epoch, now, *, schedule_only=False):
+    scope = " AND operation IN ('alarm.create','reminder.create','alarm.cancel','reminder.cancel')" if schedule_only else ''
     rows = db.execute("SELECT * FROM channel_requests WHERE epoch=? AND state IN (?,?) AND deadline<=? "
-                      "AND (lease_token IS NULL OR item_id IS NULL)", (epoch, *PENDING, now)).fetchall()
+                      "AND (lease_token IS NULL OR item_id IS NULL)" + scope, (epoch, *PENDING, now)).fetchall()
     for row in rows:
         _end(db, row, "expired", "deadline_elapsed", now)
 
@@ -129,9 +130,9 @@ def _enqueue(db, target, operation, args, session, now, deadline, *, request_id,
 def create(db, target: Target, operation: str, args: dict, session: str | None, now: float,
            *, waiter=None, waiter_until=None):
     """Args are canonical and capability-checked by the service holding the registry transaction."""
-    expire(db, target.epoch, now)
     if operation not in {"alarm.create", "reminder.create", "health.connect", "health.refresh"}:
         raise MobileError("invalid_operation")
+    expire(db, target.epoch, now, schedule_only=operation.endswith('.create'))
     dedup = hashlib.sha256(_json([target.epoch, session, operation, args]).encode()).hexdigest() if session else None
     old = db.execute("SELECT * FROM channel_requests WHERE dedup=?", (dedup,)).fetchone()
     if old:
@@ -152,7 +153,7 @@ def create(db, target: Target, operation: str, args: dict, session: str | None, 
 
 
 def cancel_item(db, target, capability, item_id, session, now):
-    expire(db, target.epoch, now)
+    expire(db, target.epoch, now, schedule_only=True)
     item = db.execute("SELECT * FROM channel_items WHERE id=? AND epoch=? AND capability=?",
                       (item_id, target.epoch, capability)).fetchone()
     if not item:
@@ -178,7 +179,8 @@ def cancel_item(db, target, capability, item_id, session, now):
 
 
 def withdraw(db, target, rid, session, now):
-    expire(db, target.epoch, now)
+    operation = lookup(db, target.epoch, rid)['operation']
+    expire(db, target.epoch, now, schedule_only=not operation.startswith('health.'))
     row = lookup(db, target.epoch, rid)
     if row["state"] not in PENDING:
         return {"request": public(row)}
@@ -194,7 +196,7 @@ def withdraw(db, target, rid, session, now):
 
 
 def items(db, target, capability, now):
-    expire(db, target.epoch, now)
+    expire(db, target.epoch, now, schedule_only=True)
     return [{"id": row["id"], "capability": capability, "device_id": target.device_id,
              "state": row["state"], **json.loads(row["args"])} for row in db.execute(
         "SELECT * FROM channel_items WHERE epoch=? AND capability=? AND state IN ('pending','set','canceling','unknown') "
@@ -205,9 +207,9 @@ def _instant(stamp: float) -> str:
     return datetime.fromtimestamp(stamp, timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
-def claim(db, target, now, *, allow_create, exclude, request_id=None, allowed):
+def claim(db, target, now, *, allow_create, exclude, request_id=None, allowed, schedule_only=False):
     """allowed(row) rechecks current capability/grant and originating Session ACL, under registry lock."""
-    expire(db, target.epoch, now)
+    expire(db, target.epoch, now, schedule_only=schedule_only)
     params = [target.epoch, *PENDING]
     sql = "SELECT * FROM channel_requests WHERE epoch=? AND state IN (?,?)"
     if request_id is not None:
@@ -239,8 +241,8 @@ def claim(db, target, now, *, allow_create, exclude, request_id=None, allowed):
     return {"requests": []}
 
 
-def leased(db, target, rid, token, now):
-    expire(db, target.epoch, now)
+def leased(db, target, rid, token, now, *, schedule_only=False):
+    expire(db, target.epoch, now, schedule_only=schedule_only)
     row = lookup(db, target.epoch, rid)
     if not isinstance(token, str) or not row["lease_token"] or not secrets.compare_digest(row["lease_token"], token):
         raise MobileError("claim_mismatch", 409)

@@ -104,6 +104,17 @@ def test_expired_removal_preserves_item_for_bound_retry(queue, capability, prior
         assert new['epoch'] == old['epoch'] and new['item_id'] == row['id']
 
 
+def test_cached_schedule_paths_do_not_expire_health_work(queue):
+    with queue.transaction() as db:
+        refresh, _ = q.create(db, PHONE, 'health.refresh', {'metrics': ['steps']}, 'origin', NOW)
+        alarm, _ = q.create(db, PHONE, 'alarm.create', ARGS, 'origin', NOW + 901)
+        q.items(db, PHONE, 'alarm', NOW + 902)
+        q.claim(db, PHONE, NOW + 903, request_id=alarm['id'], allow_create=True, exclude=[],
+                schedule_only=True, allowed=lambda row: row['operation'] == 'alarm.create')
+        q.withdraw(db, PHONE, alarm['id'], 'origin', NOW + 904)
+        assert q.lookup(db, PHONE.epoch, refresh['id'])['state'] == 'waiting_for_device'
+
+
 def test_callback_recovery_respects_waiter_and_reuses_run(queue):
     with queue.transaction() as db:
         r, _ = q.create(db, PHONE, 'alarm.create', ARGS, 'origin', NOW,

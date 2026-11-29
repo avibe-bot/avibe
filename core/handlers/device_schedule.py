@@ -276,7 +276,7 @@ def _stored_schedule(private, db, owner, now, request_id):
         for row in _rows(db, owner, now):
             if (request['epoch'], request['device_id'], request['instance_id'], request['subject']) == (
                     row['epoch'], row['device_id'], owner.instance, owner.subject):
-                queue.expire(private, row['epoch'], now)
+                queue.expire(private, row['epoch'], now, schedule_only=True)
                 return row, queue.lookup(private, row['epoch'], request_id)
     raise MobileError('request_not_found', 404)
 
@@ -340,7 +340,7 @@ def claim_once(token, data):
             with _release(token=token, registry_write=bool(poll_id and not installed)) as (db, private, owner, now, row):
                 if installed and row['poll_id'] != poll_id:
                     return {'requests': []}  # superseded by a more recent foreground poll
-                claimed = queue.claim(private, _target(row), now, allow_create=data['allow_create'], exclude=exclude,
+                claimed = queue.claim(private, _target(row), now, schedule_only=True, allow_create=data['allow_create'], exclude=exclude,
                                       request_id=data.get('request_id'), allowed=lambda req: _deliverable(db, owner, row, req))
                 remaining = until - time.monotonic()
                 if claimed['requests'] or remaining <= 0 or not wait:
@@ -382,7 +382,7 @@ def progress(token, data):
     if data['phase'] != 'waiting_for_user':
         raise MobileError('invalid_payload')
     with _release(token=token, existing_queue=True) as (db, private, owner, now, row):
-        req = queue.leased(private, _target(row), data['id'], data['lease_token'], now)
+        req = queue.leased(private, _target(row), data['id'], data['lease_token'], now, schedule_only=True)
         if not _deliverable(db, owner, row, req):
             raise MobileError('request_not_found', 404)
         if req['state'] == 'waiting_for_device':
@@ -395,7 +395,7 @@ def result(token, data):
     object_fields(data, {'id','lease_token','operation','item_id','generation','receipt'})
     text(data['id']); integer(data['generation'],1,2**31-1)
     with _release(token=token, existing_queue=True) as (_, private, _, now, row):
-        req = queue.leased(private, _target(row),data['id'],data['lease_token'],now)
+        req = queue.leased(private, _target(row), data['id'], data['lease_token'], now, schedule_only=True)
         if req['operation'] not in wire.SCHEDULE or (req['operation'],req['item_id'],req['generation']) != (data['operation'],data['item_id'],data['generation']):
             raise MobileError('receipt_mismatch',409)
         item = private.execute('SELECT args FROM channel_items WHERE epoch=? AND id=?',(row['epoch'],req['item_id'])).fetchone()
