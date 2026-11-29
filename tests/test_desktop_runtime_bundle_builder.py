@@ -356,18 +356,35 @@ def test_node_toolchain_rejects_npm_links_outside_package(monkeypatch, tmp_path)
         )
 
 
-def test_existing_show_manifest_must_match_the_pinned_digest(monkeypatch, tmp_path):
+def test_existing_show_manifest_must_match_release_bytes(monkeypatch, tmp_path):
     repository = tmp_path / "repository"
     manifest = repository / "vibe" / "show_runtime_manifest.json"
     manifest.parent.mkdir(parents=True)
     manifest.write_text("tampered", encoding="utf-8")
     monkeypatch.setattr(builder, "REPO_ROOT", repository)
 
+    expected = tmp_path / "show-runtime-manifest.json"
+    expected.write_bytes(b"verified release bytes")
     with pytest.raises(SystemExit, match="does not match"):
-        builder.ensure_show_runtime_manifest(
-            {"show_runtime_manifest": {"sha256": "0" * 64}},
-            tmp_path / "cache",
-        )
+        builder.stage_show_runtime_manifest(expected)
+    assert manifest.read_bytes() == b"tampered"
+
+
+def test_private_runtime_archive_must_contain_the_release_show_manifest(tmp_path):
+    # A valid but stale manifest used to pass every private Runtime probe.
+    expected = tmp_path / "show-runtime-manifest.json"
+    expected.write_bytes(b'{"runtime_version":"this release"}')
+    archive = tmp_path / "runtime.zip"
+    installed = "python/lib/python3.12/site-packages/vibe/show_runtime_manifest.json"
+    for content in (None, b'{"runtime_version":"previous release"}', expected.read_bytes()):
+        with zipfile.ZipFile(archive, "w") as packaged:
+            if content is not None:
+                packaged.writestr(installed, content)
+        if content == expected.read_bytes():
+            builder.verify_archived_show_manifest(archive, expected)
+        else:
+            with pytest.raises(SystemExit, match="Packaged Show Runtime manifest"):
+                builder.verify_archived_show_manifest(archive, expected)
 
 
 def test_runtime_zip_uses_portable_relative_path_order(tmp_path):

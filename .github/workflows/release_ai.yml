@@ -972,6 +972,8 @@ jobs:
             --title "$TAG" \
             --notes-file release.md
       - name: Dispatch desktop Stage 2
+        # For stable tags publish.yml owns the runtime assets; notes alone are not ready.
+        if: startsWith(steps.tag.outputs.tag, 'gh-v')
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ steps.tag.outputs.tag }}

@@ -934,6 +934,28 @@ def test_macos_desktop_builds_pin_xcode_and_check_link_metadata():
     assert "Contents/Helpers/cua-driver=13.0" in package_check["run"]
 
 
+@pytest.mark.parametrize("tag", [TAG, "v3.1.2", ""])
+def test_desktop_workflow_builds_with_the_matching_release_manifest(tmp_path, tag):
+    # RC, stable, and unsigned warm-up all enter the same reusable package job.
+    prepare = step("Prepare Show Runtime manifest")
+    assert prepare["env"]["RELEASE_TAG"] == "${{ inputs.release_tag }}"
+    runtime = step("Build verified private Runtime")
+    # Run the actual workflow commands, intercepting just the two external programs.
+    programs = ["scripts/prepare_local_show_runtime_manifest.py", "desktop/scripts/build-runtime-bundle.py"]
+    for i, program in enumerate(programs):
+        path = tmp_path / program
+        path.parent.mkdir(parents=True)
+        path.write_text(f"import json, sys\nfrom pathlib import Path\nPath('args{i}').write_text(json.dumps(sys.argv[1:]))")
+    env = {**os.environ, "RELEASE_TAG": tag, "RUNNER_TEMP": str(tmp_path / "runner temp")}
+    for command in (prepare["run"], runtime["run"].replace("${{ matrix.target }}", "aarch64-apple-darwin")):
+        subprocess.run(["bash", "-ec", command], cwd=tmp_path, env=env, check=True)
+    source = json.loads((tmp_path / "args0").read_text())
+    package = json.loads((tmp_path / "args1").read_text())
+    manifest = source[source.index("--output") + 1]
+    assert source == (["--release-tag", tag] if tag else []) + ["--output", manifest]
+    assert package[package.index("--show-runtime-manifest") + 1] == manifest
+
+
 def test_workflow_signs_every_macos_layer_before_recording():
     package = workflow("desktop-package.yml")
     triggers = package.get("on", package.get(True))

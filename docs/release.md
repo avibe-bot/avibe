@@ -197,10 +197,14 @@ The official workflows stage notes and release assets in one immutable tag/relea
 `Release (AI Notes)` generates notes and publishes the core/runtime assets for
 GitHub-only pre-releases; for official stable tags it leaves a Draft for
 `Publish to PyPI`, which remains the stable core/PyPI finalizer after exact
-notes verification. `Desktop Release (Stage 2)` runs independently after the
-core stage, preserves the exact tag/source binding, and attaches the verified
-signed desktop set to the same release. The updater and mirror each treat a
-partial desktop set as unavailable until Stage 2 completes.
+notes verification. Each publisher dispatches `Desktop Release (Stage 2)` only
+after publishing the core assets. Desktop takes the digest-verified Show Runtime
+manifest from that same tag and checks its bytes inside the final `runtime.zip`;
+a missing or different manifest fails packaging rather than falling back to an
+older release. Untagged builds use the ordinary local wheel's latest stable
+manifest. Stage 2 attaches the verified signed desktop set to the same release.
+The updater and mirror each treat a partial desktop set as unavailable until
+Stage 2 completes.
 
 The two release workflows may reuse a canonical Show Runtime bundle set from a
 previous successful release run when every identity field matches: trusted

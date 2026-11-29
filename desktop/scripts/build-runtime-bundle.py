@@ -137,26 +137,29 @@ def extract_source(archive: Path, destination: Path) -> Path:
     return created[0]
 
 
-def ensure_show_runtime_manifest(sources: dict[str, Any], cache_dir: Path) -> tuple[Path, bool]:
+def stage_show_runtime_manifest(expected: Path) -> tuple[Path, bool]:
     destination = REPO_ROOT / "vibe" / "show_runtime_manifest.json"
-    expected = sources["show_runtime_manifest"]["sha256"]
+    content = expected.read_bytes()
     if destination.is_file():
-        if sha256(destination) != expected:
-            raise SystemExit(
-                "Existing vibe/show_runtime_manifest.json does not match "
-                "desktop/runtime-sources.json"
-            )
+        if destination.read_bytes() != content:
+            raise SystemExit("Existing vibe/show_runtime_manifest.json does not match the verified release manifest")
         return destination, False
-    source = download(sources["show_runtime_manifest"], cache_dir)
-    destination.write_bytes(source.read_bytes())
+    destination.write_bytes(content)
     return destination, True
 
 
-def build_wheel(work_dir: Path, private_python: Path, sources: dict[str, Any], cache_dir: Path) -> Path:
+def verify_archived_show_manifest(archive: Path, expected: Path) -> None:
+    with zipfile.ZipFile(archive) as packaged:
+        members = [name for name in packaged.namelist() if name.endswith("/site-packages/vibe/show_runtime_manifest.json")]
+        if len(members) != 1 or packaged.read(members[0]) != expected.read_bytes():
+            raise SystemExit("Packaged Show Runtime manifest does not match the verified release manifest")
+
+
+def build_wheel(work_dir: Path, private_python: Path, expected_manifest: Path) -> Path:
     if not (REPO_ROOT / "ui" / "dist" / "index.html").is_file():
         raise SystemExit("ui/dist is missing; build the Workbench before the private Runtime")
 
-    generated_manifest, remove_manifest = ensure_show_runtime_manifest(sources, cache_dir)
+    generated_manifest, remove_manifest = stage_show_runtime_manifest(expected_manifest)
     wheel_dir = work_dir / "wheel"
     wheel_dir.mkdir()
     try:
@@ -928,6 +931,7 @@ def sign_payload(target_config: dict[str, Any], payload: Path, identity: str, ke
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target", required=True)
+    parser.add_argument("--show-runtime-manifest", type=Path, help="Verified manifest staged by release packaging")
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
     parser.add_argument("--cache", type=Path, default=DESKTOP_DIR / "target" / "runtime-cache")
     # A signed packaging run exports these after importing its Developer ID.
@@ -974,7 +978,13 @@ def main() -> int:
         if python_root.name != "python":
             raise SystemExit(f"Unexpected Python archive root: {python_root.name}")
         private_python = payload / target_config["python_entrypoint"]
-        wheel = build_wheel(work_dir, private_python, sources, args.cache)
+        expected_manifest = args.show_runtime_manifest
+        if expected_manifest is None:
+            # Untagged local builds follow the ordinary local wheel's stable-release policy.
+            expected_manifest = work_dir / "show-runtime-manifest.json"
+            run([sys.executable, str(REPO_ROOT / "scripts" / "prepare_local_show_runtime_manifest.py"),
+                 "--output", str(expected_manifest)])
+        wheel = build_wheel(work_dir, private_python, expected_manifest)
         runtime_version = install_python_environment(
             private_python,
             wheel,
@@ -1013,6 +1023,7 @@ def main() -> int:
         try:
             archive = staged_output / "runtime.zip"
             unpacked_size, entry_count, tree_sha256 = create_runtime_zip(payload, archive)
+            verify_archived_show_manifest(archive, expected_manifest)
             wheel_digest = sha256(wheel)
             manifest = {
                 "schema_version": 2,

@@ -245,11 +245,23 @@ jobs:
           --release-tag "$RELEASE_TAG" --env-file "$GITHUB_ENV"
           --work-dir "$RUNNER_TEMP/apple-signing"
 
+      - name: Prepare Show Runtime manifest
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        shell: bash
+        run: |
+          args=()
+          if [[ -n "$RELEASE_TAG" ]]; then args+=(--release-tag "$RELEASE_TAG"); fi
+          python scripts/prepare_local_show_runtime_manifest.py "${args[@]}" --output "$RUNNER_TEMP/show-runtime-manifest.json"
+
       # Reads AVIBE_CODESIGN_IDENTITY/KEYCHAIN when the identity was imported.
       - name: Build verified private Runtime
+        shell: bash
         run: >
           python desktop/scripts/build-runtime-bundle.py
           --target "${{ matrix.target }}"
+          --show-runtime-manifest "$RUNNER_TEMP/show-runtime-manifest.json"
 
       - name: Install pinned driver validation dependency
         if: runner.os == 'macOS'
