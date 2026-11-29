@@ -101,7 +101,7 @@ test('the lineup keeps Proposal A order, hub-and-spoke intro, 4-tile Hub destina
   await openSetup(page, 'en', { keepFolded: true });
   await page.clock.runFor(2000);
   const vibey = page.locator('.onboarding-assistant[data-backend="vibey"]');
-  await expect(vibey.getByRole('button', { name: /gpt-5\.6-sol/ })).toBeVisible();
+  await expect(vibey.getByRole('button', { name: /Default model for Vibey/ })).toContainText('gpt-5.6-sol');
   expect(await page.locator('[data-setup-screen="assistants"] .onboarding-assistant').evaluateAll((nodes) =>
     nodes.map((node) => node.getAttribute('data-backend')))).toEqual(STORY_LINEUP);
   // Primary CTA stays on the exact vertical anchor across steps (no step-to-step jump).
