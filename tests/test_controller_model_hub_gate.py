@@ -55,6 +55,7 @@ def test_controller_builds_one_model_hub_aggregate_by_default_or_explicit_enable
     service = SimpleNamespace(
         reconcile_builtin_models=AsyncMock(return_value=[]),
         backfill_models_dev_limits=AsyncMock(return_value=[]),
+        backfill_subscription_models=AsyncMock(return_value=[]),
     )
     calls = []
 
@@ -239,6 +240,7 @@ def test_controller_builds_one_model_hub_aggregate_by_default_or_explicit_enable
     asyncio.run(drain_refresh())
     assert service.reconcile_builtin_models.await_count == 2
     service.backfill_models_dev_limits.assert_awaited_once_with()
+    service.backfill_subscription_models.assert_awaited_once_with()
 
     # A catalog change moves each runtime at its next turn: the agent adopts
     # the committed catalog, and nothing restarts.
@@ -267,6 +269,7 @@ async def test_controller_periodic_tick_reconciles_cross_process_snapshot_change
     controller.model_hub_service = SimpleNamespace(
         reconcile_builtin_models=reconcile_builtin_models,
         backfill_models_dev_limits=AsyncMock(return_value=[]),
+        backfill_subscription_models=AsyncMock(return_value=[]),
     )
     controller._loop = asyncio.get_running_loop()
     controller._shutdown_requested = False
@@ -306,6 +309,7 @@ async def test_controller_shutdown_joins_reconcile_and_rejects_late_completion()
     controller.model_hub_service = SimpleNamespace(
         reconcile_builtin_models=reconcile_builtin_models,
         backfill_models_dev_limits=AsyncMock(return_value=[]),
+        backfill_subscription_models=AsyncMock(return_value=[]),
         stop=stop,
     )
     controller.runtime_work_supervisor = None

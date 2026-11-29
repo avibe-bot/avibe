@@ -417,6 +417,14 @@ def _described_as_fit_for_agent_turns(match: Mapping[str, Any]) -> bool:
     )
 
 
+def _first_party_agent_model(match: Mapping[str, Any]) -> bool:
+    return (
+        match.get("match_kind") == "exact"
+        and match.get("first_party") is True
+        and _described_as_fit_for_agent_turns(match)
+    )
+
+
 def _described_as_unfit_for_agent_turns(match: Mapping[str, Any]) -> bool:
     """models.dev says the model takes no tool calls, or takes or answers in something other than text."""
 
@@ -7273,6 +7281,52 @@ class ModelHubService:
             await self._commit_synced(previous, config)
             for backend in changed:
                 await self._refresh_backend_catalog(backend)
+            return changed
+
+    def _unadded_subscription_models(self, config: ModelHubConfig) -> Iterable[tuple[BackendName, str]]:
+        sources = {source.id: source for source in config.sources if source.kind == "subscription"}
+        for backend in ("codex", "claude"):
+            agent = config.agents[backend]
+            if agent.mode != "hub":
+                continue
+            excluded = {model.id for model in agent.models} | set(agent.removed_model_ids)
+            for source_id in agent.sources.order:
+                source = sources.get(source_id)
+                if source is None or not self._eligible_for_agent(source, backend):
+                    continue
+                for model in source.models:
+                    if not model.retired and model.id not in excluded:
+                        excluded.add(model.id)
+                        yield backend, model.id
+
+    async def backfill_subscription_models(self) -> list[BackendName]:
+        """Append newly listed first-party models as ordinary provider rows; never remove one."""
+        wanted = {mid for _, mid in self._unadded_subscription_models(self.store.load())}
+        if not wanted:
+            return []
+        descriptions = await asyncio.to_thread(self._models_dev_descriptions, sorted(wanted))
+        matches = {mid: row for mid, row in descriptions.items() if _first_party_agent_model(row)}
+        if not matches:
+            return []
+        async with self._mutation_lock:
+            if not self._reconcile_store_writable():
+                return []
+            previous = self.store.load()
+            config = self._clone_config(previous)
+            changed: list[BackendName] = []
+            for backend, mid in self._unadded_subscription_models(config):
+                match = matches.get(mid)
+                if match is None or _NATIVE_VENDOR_BACKENDS.get(match["provider_id"]) != backend:
+                    continue
+                candidate = self._provider_candidate(config, backend, mid, match)
+                if candidate is not None:
+                    config.agents[backend].models.append(candidate[0])
+                    if backend not in changed:
+                        changed.append(backend)
+            if changed:
+                await self._commit_synced(previous, config)
+                for backend in changed:
+                    await self._refresh_backend_catalog(backend)
             return changed
 
     def hosted_evidence(self, *, engine_release: str | None = None) -> HostedEvidence:
