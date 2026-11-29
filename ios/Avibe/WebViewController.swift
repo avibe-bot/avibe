@@ -697,6 +697,23 @@ final class WebViewController: UIViewController {
             || (cachedNavigation != nil && cachedPageMatchEpoch == systemScheduleNavigationEpoch)
     }
 
+    /// The response header only the instance's Workbench document carries
+    /// (set by the instance on its Workbench HTML, never by page content).
+    static let workbenchHeader = "X-Avibe-Workbench"
+
+    /// The instance's own Workbench document: a 200 HTML answer carrying the
+    /// instance's Workbench mark, for a Workbench URL of the instance.
+    static func isWorkbenchResponse(status: Int?, url: URL?, headers: [String: String], of origin: WebOrigin) -> Bool {
+        let lowered = Dictionary(headers.map { ($0.key.lowercased(), $0.value) }, uniquingKeysWith: { first, _ in first })
+        guard status == 200, let url, isWorkbenchURL(url, of: origin),
+              lowered[workbenchHeader.lowercased()] == "1",
+              lowered["content-type"]?.lowercased().hasPrefix("text/html") == true
+        else {
+            return false
+        }
+        return true
+    }
+
     /// A Workbench page of the instance: its origin, and not a Show page,
     /// a published page or an API answer.
     static func isWorkbenchURL(_ url: URL, of origin: WebOrigin) -> Bool {
@@ -1511,6 +1528,7 @@ final class WebViewController: UIViewController {
                 // at its own URL: a positive match for this document only.
                 let answered = URL(string: fresh.url)
                 if !fresh.redirected, !fresh.controlled, let answered,
+                   Self.isWorkbenchResponse(status: fresh.status, url: answered, headers: fresh.headers, of: self.instanceOrigin),
                    WebOrigin(url: answered, requiresHTTPS: false) == self.instanceOrigin,
                    answered.path.isEmpty || answered.path == "/",
                    answered.query == nil, answered.fragment == nil,
@@ -2775,8 +2793,11 @@ extension WebViewController: WKNavigationDelegate {
             && navigationResponse.isForMainFrame
         if isPrimaryMainFrame {
             let http = navigationResponse.response as? HTTPURLResponse
-            primaryResponseVerified = http?.statusCode == 200
-                && http?.url.map { Self.isWorkbenchURL($0, of: instanceOrigin) } == true
+            primaryResponseVerified = Self.isWorkbenchResponse(
+                status: http?.statusCode, url: http?.url,
+                headers: (http?.allHeaderFields ?? [:]).reduce(into: [String: String]()) { $0["\($1.key)"] = "\($1.value)" },
+                of: instanceOrigin
+            )
         }
         preparePrimaryNavigationSettlement(
             for: webView,

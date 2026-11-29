@@ -603,20 +603,31 @@ final class DeviceLinkTests: XCTestCase {
     func testAnEndedLinkTheInstanceNoLongerKnowsIsRetired() async throws {
         store.records = [linkedRecord(shellVersion: shellVersion)]
         let coordinator = makeCoordinator()
-        for refusal in [401, 403] {
+        // A bare refusal, or `ineligible`, says nothing about this bearer.
+        for (refusal, code) in [(403, nil), (401, nil), (403, "ineligible")] as [(Int, String?)] {
             store.state = DeviceLinkState(links: [linkedRecord(shellVersion: shellVersion)])
-            channel.respond = { _ in DeviceChannelResponse(status: refusal, body: nil, retryAfter: nil) }
+            channel.respond = { _ in
+                DeviceChannelResponse(status: refusal, body: code.map { ["ok": false, "code": $0] }, retryAfter: nil)
+            }
             coordinator.signedOut()
             coordinator.authenticated(accountID: "account-1", instanceIDs: ["instance-1"])
             await coordinator.withdrawPending()
-            XCTAssertTrue(store.revokes.isEmpty, "\(refusal)")
+            XCTAssertEqual(store.revokes.map(\.bearer), [oldBearer], "\(refusal) \(code ?? "bare")")
+        }
+        for (refusal, code) in [(401, "unknown_credential"), (403, "link_revoked")] {
+            store.state = DeviceLinkState(links: [linkedRecord(shellVersion: shellVersion)])
+            channel.respond = { _ in DeviceChannelResponse(status: refusal, body: ["ok": false, "code": code], retryAfter: nil) }
+            coordinator.signedOut()
+            coordinator.authenticated(accountID: "account-1", instanceIDs: ["instance-1"])
+            await coordinator.withdrawPending()
+            XCTAssertTrue(store.revokes.isEmpty, code)
         }
         installServer()
         let body = try answer(await coordinator.challenge(context(), isCurrent: isLive))
         XCTAssertEqual(body["state"] as? String, "challenge")
 
         store.state = DeviceLinkState(links: [sentCandidateRecord()])
-        channel.respond = { _ in DeviceChannelResponse(status: 401, body: nil, retryAfter: nil) }
+        channel.respond = { _ in DeviceChannelResponse(status: 401, body: ["ok": false, "code": "unknown_credential"], retryAfter: nil) }
         coordinator.signedOut()
         await coordinator.withdrawPending()
         XCTAssertEqual(store.revokes.map(\.bearer), [sentBearer])
@@ -696,14 +707,41 @@ final class DeviceLinkTests: XCTestCase {
         XCTAssertNil(body["mode"], "nothing left to rotate")
         XCTAssertNil(store.records.first?.current)
 
-        // A transient failure keeps what is there and reports nothing.
+        // A refusal that may lift (bare, ineligible) or a transient failure
+        // keeps what is there and reports nothing; the same bearer is then
+        // confirmed once the refusal lifts.
         store.records = [linkedRecord(shellVersion: shellVersion)]
-        coordinator.suspend()
-        coordinator.authenticated(accountID: "account-1", instanceIDs: ["instance-1"])
-        channel.respond = { _ in DeviceChannelResponse(status: 503, body: nil, retryAfter: nil) }
-        let unknown = try answer(await coordinator.challenge(context(), isCurrent: isLive))
-        XCTAssertEqual(unknown["state"] as? String, "unavailable")
+        server.active = [oldBearer]
+        for (status, code) in [(503, nil), (403, nil), (403, "ineligible"), (401, nil)] as [(Int, String?)] {
+            coordinator.suspend()
+            coordinator.authenticated(accountID: "account-1", instanceIDs: ["instance-1"])
+            channel.respond = { _ in
+                DeviceChannelResponse(status: status, body: code.map { ["ok": false, "code": $0] }, retryAfter: nil)
+            }
+            let unknown = try answer(await coordinator.challenge(context(), isCurrent: isLive))
+            XCTAssertEqual(unknown["state"] as? String, "unavailable", "\(status) \(code ?? "bare")")
+            XCTAssertEqual(store.records.first?.current?.bearer, oldBearer, "\(status) \(code ?? "bare")")
+        }
+        installServer()
+        let lifted = try answer(await coordinator.challenge(context(), isCurrent: isLive))
+        XCTAssertEqual(lifted["state"] as? String, "linked")
         XCTAssertEqual(store.records.first?.current?.bearer, oldBearer)
+    }
+
+    /// A recovery whose initiating document is replaced while it waits sends
+    /// nothing more; its journal stays for the next authorized recovery.
+    func testARecoveryStopsWhenItsAdmissionEndsMidway() async throws {
+        let coordinator = makeCoordinator()
+        store.records = [sentCandidateRecord()]
+        let held = channel.pause { $0.path == .manifest }
+        async let outcome = coordinator.challenge(context(), isCurrent: isLive)
+        try await channel.waitForRequests(1)
+        live = false
+        await held.deliver()
+        guard case .forbidden = await outcome else { return XCTFail("the admission ended") }
+        XCTAssertEqual(channel.requests.count, 1, "no close and no rotation after the admission ended")
+        XCTAssertEqual(store.records.first?.candidate?.bearer, sentBearer)
+        XCTAssertEqual(store.records.first?.candidate?.code, sentCode)
     }
 
     func testALapseDuringARedeemInstallsNothingAndKeepsTheCandidateToAskAbout() async throws {
@@ -1071,6 +1109,8 @@ private final class FakeInstance {
 
     private static let oldBearer = "old-bearer-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
 
+    private var unknown: DeviceChannelResponse { status(401, ["ok": false, "code": "unknown_credential"]) }
+
     private func status(_ status: Int, _ body: [String: Any]? = nil) -> DeviceChannelResponse {
         DeviceChannelResponse(status: status, body: body, retryAfter: nil)
     }
@@ -1078,7 +1118,7 @@ private final class FakeInstance {
     func handle(_ request: FakeDeviceChannel.Request) -> DeviceChannelResponse {
         switch (request.method, request.path) {
         case ("PUT", .manifest):
-            guard let bearer = request.bearer, active.contains(bearer) else { return status(401) }
+            guard let bearer = request.bearer, active.contains(bearer) else { return unknown }
             return status(200, [
                 "device_channel": 1, "device_id": bearer == Self.oldBearer ? "dev_old" : "dev_1", "link_epoch": 3,
             ])
@@ -1110,7 +1150,7 @@ private final class FakeInstance {
                 retired.insert(bearer)
                 return status(204)
             }
-            return status(401)
+            return unknown
         default:
             return status(404)
         }

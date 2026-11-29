@@ -265,6 +265,25 @@ struct DeviceChannelResponse {
     let status: Int
     let body: [String: Any]?
     let retryAfter: TimeInterval?
+
+    /// The contract's fixed error code, `{ok:false, code}`.
+    var errorCode: String? { body?["code"] as? String }
+
+    /// The instance's own word that this exact credential is not, and can
+    /// no longer become, an active link: unknown to it (401) or revoked
+    /// (403), as a typed protocol answer. A bare 401/403, `ineligible`, or a
+    /// refusal from something in front of the instance says neither.
+    var retiresCredential: Bool {
+        (status == 401 && errorCode == DeviceChannelErrorCode.unknownCredential)
+            || (status == 403 && errorCode == DeviceChannelErrorCode.revoked)
+    }
+}
+
+/// The contract's error codes this App acts on (#4517).
+enum DeviceChannelErrorCode {
+    static let unknownCredential = "unknown_credential"
+    static let revoked = "link_revoked"
+    static let linkExists = "link_exists"
 }
 
 protocol DeviceChannelRequesting {
@@ -624,7 +643,9 @@ final class DeviceLinkCoordinator {
             // A redeem whose answer was lost: the instance may hold this
             // bearer now. Ask with it before anything replaces it.
             let verified = await verify(candidate.bearer, origin: context.origin)
-            guard generation == eraseGeneration else { return .forbidden }
+            // The admission is asked again before anything else goes out;
+            // the journal stays for the next authorized recovery.
+            guard generation == eraseGeneration, isCurrent() else { return .forbidden }
             switch verified {
             case .linked(let deviceID, let epoch):
                 next.current = DeviceLinkCredential(
@@ -640,7 +661,7 @@ final class DeviceLinkCoordinator {
                 // no longer install it later.
                 guard let code = candidate.code,
                       await close(candidate.bearer, code: code, origin: context.origin),
-                      generation == eraseGeneration
+                      generation == eraseGeneration, isCurrent()
                 else {
                     return isCurrent() ? Self.unavailable("unavailable") : .forbidden
                 }
@@ -657,18 +678,20 @@ final class DeviceLinkCoordinator {
             // A link kept from before this launch or a lapse: its instance
             // confirms it before it is reported or rotated.
             let verified = await verify(current.bearer, origin: context.origin)
-            guard generation == eraseGeneration else { return .forbidden }
+            guard generation == eraseGeneration, isCurrent() else { return .forbidden }
             switch verified {
             case .linked:
                 confirmed.insert(binding)
-            case .rejected:
-                // Revoked meanwhile: nothing of it is left; a new link follows.
+            case .rejected(retired: true):
+                // Unknown to its instance or revoked there: nothing of it is
+                // left; a new link follows.
                 next.current = nil
                 guard write(next, replacing: context) else {
                     return Self.unavailable("local_state_unavailable")
                 }
-            case .unknown:
-                return isCurrent() ? Self.unavailable("unavailable") : .forbidden
+            case .rejected(retired: false), .unknown:
+                // A refusal that may lift: kept, unused, asked again later.
+                return Self.unavailable("unavailable")
             }
         }
 
@@ -699,7 +722,9 @@ final class DeviceLinkCoordinator {
 
     private enum Verified {
         case linked(deviceID: String, epoch: Int)
-        case rejected(status: Int)
+        /// Refused (401/403); `retired` when the instance said in its own
+        /// typed words that the credential is unknown or revoked.
+        case rejected(retired: Bool)
         case unknown
     }
 
@@ -719,7 +744,7 @@ final class DeviceLinkCoordinator {
             }
             return .linked(deviceID: linked.deviceID, epoch: linked.epoch)
         case 401, 403:
-            return .rejected(status: response.status)
+            return .rejected(retired: response.retiresCredential)
         default:
             return .unknown
         }
@@ -837,7 +862,7 @@ final class DeviceLinkCoordinator {
             outcome = .answer(["state": "linked", "device_id": linked.deviceID])
         case 401:
             outcome = Self.failed("code_invalid")
-        case 409 where response.body?["code"] as? String == "link_exists":
+        case 409 where response.errorCode == DeviceChannelErrorCode.linkExists:
             // The instance still holds a link of this iPhone whose bearer is
             // gone: the owner signs it out on the instance first.
             outcome = Self.failed("link_exists")
@@ -946,13 +971,13 @@ final class DeviceLinkCoordinator {
                 body: revoke.code.map { ["code": $0] }, timeout: Self.manifestSeconds
             )
             // A candidate counts as withdrawn only on the instance's
-            // acknowledgement that its admission is closed: not knowing it
-            // (401) or refusing (403) proves nothing while a redeem may
-            // still install it. A committed link's bearer cannot become
-            // active again, so an instance that does not know it (401) or
-            // holds it revoked (403) has retired it too.
-            guard let status = response?.status,
-                  (200..<300).contains(status) || (revoke.code == nil && (status == 401 || status == 403))
+            // acknowledgement that its admission is closed: nothing else
+            // proves a redeem can no longer install it. A committed link's
+            // bearer cannot become active again, so the instance's typed
+            // word that it is unknown or revoked retires it too; a bare
+            // 401/403 (ineligible, or not from the instance) does not.
+            guard let response,
+                  (200..<300).contains(response.status) || (revoke.code == nil && response.retiresCredential)
             else {
                 continue
             }

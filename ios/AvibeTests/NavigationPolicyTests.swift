@@ -5256,6 +5256,7 @@ extension NavigationPolicyTests {
         let rows: [(name: String, path: String, live: Bool)] = [
             ("200 at the root", "/", true),
             ("200 deeper in the Workbench", "/chat/abc", true),
+            ("200 without the Workbench mark", "/notice", false),
             ("404", "/missing", false),
             ("500", "/broken", false),
             ("redirected", "/moved", false),
@@ -5266,7 +5267,8 @@ extension NavigationPolicyTests {
         for row in rows {
             let server = try LocalHTTPServer { request in
                 switch request.path {
-                case "/", "/chat/abc", "/landing", "/show/ses1/": return .html(page)
+                case "/", "/chat/abc", "/landing", "/show/ses1/": return .html(page, headers: [("X-Avibe-Workbench", "1")])
+                case "/notice": return .html(page)
                 case "/broken": return LocalHTTPResponse(status: 500, headers: [("Content-Type", "text/html")], body: Data(page.utf8))
                 case "/moved": return LocalHTTPResponse(status: 302, headers: [("Location", "/landing")], body: Data())
                 case "/sw.js": return LocalHTTPResponse(status: 200, headers: [("Content-Type", "text/javascript")], body: Data(worker.utf8))
@@ -5348,9 +5350,9 @@ extension NavigationPolicyTests {
                 case "/" where redirects:
                     return LocalHTTPResponse(status: 302, headers: [("Location", "/landing")], body: Data())
                 case "/other":
-                    return .html("<!doctype html><title>other</title>")
+                    return .html("<!doctype html><title>other</title>", headers: [("X-Avibe-Workbench", "1")])
                 case "/", "/landing":
-                    return .html(cached)
+                    return .html(cached, headers: [("X-Avibe-Workbench", "1")])
                 default:
                     return .status(404)
                 }
