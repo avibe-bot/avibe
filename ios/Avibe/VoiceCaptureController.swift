@@ -1377,6 +1377,10 @@ final class VoiceCaptureController {
         guard sending != take.id else { return }
         sending = take.id
         let deliverGeneration = generation
+        // On disk before its first send: if the App ends while it is on its
+        // way, the next run finds it (what was said is never lost). Every
+        // end of a take (`end`, `forget`) removes it again.
+        persist(&take)
         state = .sending(take)
         await take.activity?.update(content(for: take, phase: .sending))
         let result = await send(&take, byUser: true)
