@@ -19,10 +19,24 @@ import { useRouteSurfaceWindowEvent } from '@/lib/routeSurfaceActivity';
 
 import { inForegroundSurface, isFindInChatKeydown } from './chatShortcuts';
 
+interface WindowSliceSnapshot {
+  messages: WorkbenchMessage[];
+  nextBeforeId: string | null;
+  historicalWindow: boolean;
+}
+
 interface PreFindReadingPosition {
   followingTail: boolean;
   scrollTop: number;
   historicalWindow: boolean;
+  anchorMessageId: string | null;
+  anchorOffsetTop: number;
+  windowSnapshot: WindowSliceSnapshot;
+}
+
+interface FindAnchor {
+  messageId: string;
+  occurrenceInMessage: number;
 }
 
 interface ServerFindState {
@@ -35,17 +49,15 @@ interface ServerFindState {
 export interface UseChatFindOptions {
   sessionId: string | undefined;
   messages: readonly WorkbenchMessage[];
+  olderCursor: string | null;
   showHarnessMessages: boolean;
   showPageActive: boolean;
   historicalWindow: boolean;
   followingTailRef: React.MutableRefObject<boolean>;
   transcriptScrollRef: React.MutableRefObject<HTMLDivElement | null>;
-  onLoadAroundWindow: (window: {
-    messages: WorkbenchMessage[];
-    nextBeforeId: string | null;
-    historicalWindow: boolean;
-  }) => void;
+  onLoadAroundWindow: (window: WindowSliceSnapshot) => void;
   onReloadLatest: () => Promise<boolean>;
+  onFocusFallback?: () => void;
 }
 
 export interface ChatFindController {
@@ -56,6 +68,7 @@ export interface ChatFindController {
   totalMatches: number;
   currentMatch: number;
   activeMatch: ActiveFindMatch | null;
+  matchedMessageIds: ReadonlySet<string>;
   searching: boolean;
   loadingOlder: boolean;
   openFind: () => void;
@@ -66,10 +79,54 @@ export interface ChatFindController {
 }
 
 const FIND_SERVER_DEBOUNCE_MS = 120;
+const EMPTY_MATCHED_IDS: ReadonlySet<string> = new Set();
+
+function captureVisibleRowAnchor(el: HTMLDivElement | null): { messageId: string | null; offsetTop: number } {
+  if (!el) return { messageId: null, offsetTop: 0 };
+  const containerTop = el.getBoundingClientRect().top;
+  const rows = el.querySelectorAll<HTMLElement>('[data-message-id]');
+  for (const row of rows) {
+    const rect = row.getBoundingClientRect();
+    if (rect.bottom > containerTop) {
+      const id = row.getAttribute('data-message-id');
+      if (id) return { messageId: id, offsetTop: rect.top - containerTop };
+    }
+  }
+  return { messageId: null, offsetTop: 0 };
+}
+
+function restoreReadingScroll(
+  el: HTMLDivElement | null,
+  saved: PreFindReadingPosition,
+  followingTailRef: React.MutableRefObject<boolean>,
+  historicalWindow: boolean,
+): void {
+  if (!el) return;
+  if (saved.followingTail && !historicalWindow) {
+    followingTailRef.current = true;
+    el.scrollTop = el.scrollHeight;
+    return;
+  }
+  if (saved.anchorMessageId) {
+    const escaped =
+      typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+        ? CSS.escape(saved.anchorMessageId)
+        : saved.anchorMessageId.replace(/["\\]/g, '\\$&');
+    const row = el.querySelector<HTMLElement>(`[data-message-id="${escaped}"]`);
+    if (row) {
+      const containerTop = el.getBoundingClientRect().top;
+      const currentOffset = row.getBoundingClientRect().top - containerTop;
+      el.scrollTop = Math.max(0, el.scrollTop + (currentOffset - saved.anchorOffsetTop));
+      return;
+    }
+  }
+  el.scrollTop = saved.scrollTop;
+}
 
 export function useChatFind({
   sessionId,
   messages,
+  olderCursor,
   showHarnessMessages,
   showPageActive,
   historicalWindow,
@@ -77,40 +134,53 @@ export function useChatFind({
   transcriptScrollRef,
   onLoadAroundWindow,
   onReloadLatest,
+  onFocusFallback,
 }: UseChatFindOptions): ChatFindController {
   const api = useApi();
-  // Scope open/query state to the session it was opened in so switching sessions or
-  // entering Show Page mode closes Find in the same render without cascading effects.
+  // Anchor the active match by (messageId, occurrenceInMessage) instead of flat index so
+  // live arrivals, Hide-details toggles, or server reconciliation never drift the highlight.
   const [findSession, setFindSession] = useState<{
     sessionId: string;
     query: string;
-    activeIndex: number;
+    anchor: FindAnchor | null;
   } | null>(null);
   const [focusNonce, setFocusNonce] = useState(0);
   const [scrollNonce, setScrollNonce] = useState(0);
   const [serverState, setServerState] = useState<ServerFindState | null>(null);
   const [settledAroundKey, setSettledAroundKey] = useState<string | null>(null);
 
+  // Immediately clear stale Find state when switching sessions or entering Show Page mode
+  // so returning to an earlier session or leaving Show Page never resurrects an old Find bar.
+  if (findSession && (findSession.sessionId !== sessionId || showPageActive)) {
+    setFindSession(null);
+    setServerState(null);
+    setSettledAroundKey(null);
+  }
+
   const preFindPositionRef = useRef<PreFindReadingPosition | null>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
   const jumpedWindowRef = useRef(false);
   const aroundSeqRef = useRef(0);
   const messagesRef = useRef(messages);
-  const activeAnchorRef = useRef<{ messageId: string; occurrenceInMessage: number } | null>(null);
+  const olderCursorRef = useRef(olderCursor);
 
   useEffect(() => {
     messagesRef.current = messages;
   }, [messages]);
 
-  // Clear refs on session switch (refs only — state is already scoped by sessionId).
+  useEffect(() => {
+    olderCursorRef.current = olderCursor;
+  }, [olderCursor]);
+
   useEffect(() => {
     aroundSeqRef.current += 1;
     preFindPositionRef.current = null;
+    previousFocusRef.current = null;
     jumpedWindowRef.current = false;
   }, [sessionId]);
 
   const open = Boolean(sessionId && !showPageActive && findSession?.sessionId === sessionId);
   const query = open ? (findSession?.query ?? '') : '';
-  const activeIndex = open ? (findSession?.activeIndex ?? -1) : -1;
 
   const loadedMessageIds = useMemo(() => new Set(messages.map((m) => m.id)), [messages]);
   const localMatches = useMemo(
@@ -129,18 +199,23 @@ export function useChatFind({
     [matchingServerMatches, localMatches, loadedMessageIds],
   );
   const totalMatches = useMemo(() => totalFindMatches(mergedMatches), [mergedMatches]);
-  const clampedActiveIndex =
-    totalMatches === 0 ? -1 : activeIndex >= 0 && activeIndex < totalMatches ? activeIndex : totalMatches - 1;
-  const activeMatch = useMemo(
-    () => (open && query.trim() ? resolveMatchAtIndex(mergedMatches, clampedActiveIndex) : null),
-    [open, query, mergedMatches, clampedActiveIndex],
+  const matchedMessageIds = useMemo<ReadonlySet<string>>(
+    () => (open && query.trim() && mergedMatches.length > 0
+      ? new Set(mergedMatches.map((entry) => entry.message_id))
+      : EMPTY_MATCHED_IDS),
+    [open, query, mergedMatches],
   );
 
-  useEffect(() => {
-    activeAnchorRef.current = activeMatch
-      ? { messageId: activeMatch.messageId, occurrenceInMessage: activeMatch.occurrenceInMessage }
-      : null;
-  }, [activeMatch]);
+  const resolvedFlatIndex = useMemo(() => {
+    if (!open || !query.trim() || totalMatches === 0) return -1;
+    const anchored = findFlatIndexForAnchor(mergedMatches, findSession?.anchor ?? null);
+    return anchored !== null ? anchored : pickInitialFlatIndex(mergedMatches, loadedMessageIds);
+  }, [open, query, totalMatches, mergedMatches, findSession?.anchor, loadedMessageIds]);
+
+  const activeMatch = useMemo(
+    () => (open && query.trim() ? resolveMatchAtIndex(mergedMatches, resolvedFlatIndex) : null),
+    [open, query, mergedMatches, resolvedFlatIndex],
+  );
 
   const searching = Boolean(open && query.trim() && !serverSettledForQuery);
   const aroundKey =
@@ -160,39 +235,85 @@ export function useChatFind({
     setServerState(null);
     setSettledAroundKey(null);
 
+    const prevFocus = previousFocusRef.current;
+    previousFocusRef.current = null;
+
     const saved = preFindPositionRef.current;
     const jumped = jumpedWindowRef.current;
     preFindPositionRef.current = null;
     jumpedWindowRef.current = false;
-    if (!saved) return;
 
-    if (jumped && !saved.historicalWindow) {
-      void onReloadLatest();
+    const restoreFocus = () => {
+      if (prevFocus && prevFocus.isConnected) {
+        prevFocus.focus({ preventScroll: true });
+      } else {
+        onFocusFallback?.();
+      }
+    };
+
+    if (!saved) {
+      requestAnimationFrame(restoreFocus);
       return;
     }
 
-    requestAnimationFrame(() => {
-      const el = transcriptScrollRef.current;
-      if (!el) return;
-      if (saved.followingTail && !historicalWindow) {
-        followingTailRef.current = true;
-        el.scrollTop = el.scrollHeight;
-      } else {
-        el.scrollTop = saved.scrollTop;
+    if (jumped) {
+      if (!saved.historicalWindow && saved.followingTail) {
+        void onReloadLatest();
+        requestAnimationFrame(restoreFocus);
+        return;
       }
+      if (saved.windowSnapshot.messages.length > 0) {
+        onLoadAroundWindow(saved.windowSnapshot);
+        requestAnimationFrame(() => {
+          requestAnimationFrame(() => {
+            restoreReadingScroll(
+              transcriptScrollRef.current,
+              saved,
+              followingTailRef,
+              saved.windowSnapshot.historicalWindow,
+            );
+            restoreFocus();
+          });
+        });
+        return;
+      }
+    }
+
+    requestAnimationFrame(() => {
+      restoreReadingScroll(transcriptScrollRef.current, saved, followingTailRef, historicalWindow);
+      restoreFocus();
     });
-  }, [followingTailRef, historicalWindow, onReloadLatest, transcriptScrollRef]);
+  }, [
+    followingTailRef,
+    historicalWindow,
+    onFocusFallback,
+    onLoadAroundWindow,
+    onReloadLatest,
+    transcriptScrollRef,
+  ]);
 
   const openFind = useCallback(() => {
     if (!sessionId || showPageActive) return;
     if (!open) {
+      const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+      previousFocusRef.current =
+        activeEl instanceof HTMLElement && activeEl !== document.body ? activeEl : null;
+      const el = transcriptScrollRef.current;
+      const rowAnchor = captureVisibleRowAnchor(el);
       preFindPositionRef.current = {
         followingTail: followingTailRef.current && !historicalWindow,
-        scrollTop: transcriptScrollRef.current?.scrollTop ?? 0,
+        scrollTop: el?.scrollTop ?? 0,
         historicalWindow,
+        anchorMessageId: rowAnchor.messageId,
+        anchorOffsetTop: rowAnchor.offsetTop,
+        windowSnapshot: {
+          messages: [...messagesRef.current],
+          nextBeforeId: olderCursorRef.current,
+          historicalWindow,
+        },
       };
       jumpedWindowRef.current = false;
-      setFindSession({ sessionId, query: '', activeIndex: -1 });
+      setFindSession({ sessionId, query: '', anchor: null });
       setServerState(null);
       setSettledAroundKey(null);
     }
@@ -205,15 +326,22 @@ export function useChatFind({
       aroundSeqRef.current += 1;
       setSettledAroundKey(null);
       if (!next.trim()) {
-        setFindSession({ sessionId, query: next, activeIndex: -1 });
+        setFindSession({ sessionId, query: next, anchor: null });
         setServerState(null);
         return;
       }
       const liveLoadedIds = new Set(messagesRef.current.map((m) => m.id));
       const immediateLocal = buildLocalFindMatches(messagesRef.current, next, showHarnessMessages);
-      const initial = pickInitialFlatIndex(immediateLocal, liveLoadedIds);
-      setFindSession({ sessionId, query: next, activeIndex: initial });
-      if (initial >= 0) setScrollNonce((n) => n + 1);
+      const initialIndex = pickInitialFlatIndex(immediateLocal, liveLoadedIds);
+      const initialMatch = resolveMatchAtIndex(immediateLocal, initialIndex);
+      setFindSession({
+        sessionId,
+        query: next,
+        anchor: initialMatch
+          ? { messageId: initialMatch.messageId, occurrenceInMessage: initialMatch.occurrenceInMessage }
+          : null,
+      });
+      if (initialMatch) setScrollNonce((n) => n + 1);
     },
     [sessionId, showHarnessMessages],
   );
@@ -222,16 +350,23 @@ export function useChatFind({
     (delta: 1 | -1) => {
       if (!sessionId || totalMatches <= 0) return;
       setSettledAroundKey(null);
-      setFindSession((prev) => {
-        if (!prev || prev.sessionId !== sessionId) return prev;
-        return {
-          ...prev,
-          activeIndex: stepFindIndex(prev.activeIndex, totalMatches, delta),
-        };
-      });
+      const nextIndex = stepFindIndex(resolvedFlatIndex, totalMatches, delta);
+      const nextMatch = resolveMatchAtIndex(mergedMatches, nextIndex);
+      if (!nextMatch) return;
+      setFindSession((prev) =>
+        prev && prev.sessionId === sessionId
+          ? {
+              ...prev,
+              anchor: {
+                messageId: nextMatch.messageId,
+                occurrenceInMessage: nextMatch.occurrenceInMessage,
+              },
+            }
+          : prev,
+      );
       setScrollNonce((n) => n + 1);
     },
-    [sessionId, totalMatches],
+    [mergedMatches, resolvedFlatIndex, sessionId, totalMatches],
   );
 
   // Desktop Cmd/Ctrl+F opens/focuses Find only when chat owns the keyboard; Esc closes it.
@@ -282,17 +417,25 @@ export function useChatFind({
             includeHarness: requestIncludeHarness,
             matches: serverMatches,
           });
+          // If no local hit existed when the user typed, anchor onto the newest server hit and scroll.
           const liveIds = new Set(messagesRef.current.map((m) => m.id));
           const liveLocal = buildLocalFindMatches(messagesRef.current, requestQuery, requestIncludeHarness);
           const nextMerged = mergeFindMatches(serverMatches, liveLocal, liveIds);
-          const preserved = findFlatIndexForAnchor(nextMerged, activeAnchorRef.current);
-          const nextIndex = preserved !== null ? preserved : pickInitialFlatIndex(nextMerged, liveIds);
-          setFindSession((prev) =>
-            prev && prev.sessionId === requestSessionId && prev.query === requestQuery
-              ? { ...prev, activeIndex: nextIndex }
-              : prev,
-          );
-          if (preserved === null && nextIndex >= 0) setScrollNonce((n) => n + 1);
+          let needsScroll = false;
+          setFindSession((prev) => {
+            if (!prev || prev.sessionId !== requestSessionId || prev.query !== requestQuery) return prev;
+            if (prev.anchor && findFlatIndexForAnchor(nextMerged, prev.anchor) !== null) return prev;
+            const nextIdx = pickInitialFlatIndex(nextMerged, liveIds);
+            const nextMatch = resolveMatchAtIndex(nextMerged, nextIdx);
+            if (nextMatch) needsScroll = true;
+            return {
+              ...prev,
+              anchor: nextMatch
+                ? { messageId: nextMatch.messageId, occurrenceInMessage: nextMatch.occurrenceInMessage }
+                : null,
+            };
+          });
+          if (needsScroll) setScrollNonce((n) => n + 1);
         })
         .catch(() => {
           if (controller.signal.aborted) return;
@@ -352,6 +495,7 @@ export function useChatFind({
     totalMatches,
     currentMatch: activeMatch?.globalIndex ?? 0,
     activeMatch,
+    matchedMessageIds,
     searching,
     loadingOlder,
     openFind,

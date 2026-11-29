@@ -50,6 +50,35 @@ describe('ChatFindBar', () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
+  it('buffers IME composition text locally and notifies onQueryChange only on compositionEnd', () => {
+    void i18n.changeLanguage('en');
+    const onQueryChange = vi.fn();
+
+    render(
+      <ChatFindBar
+        variant="desktop"
+        query=""
+        onQueryChange={onQueryChange}
+        currentMatch={0}
+        totalMatches={0}
+        focusNonce={1}
+        onStep={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const input = screen.getByLabelText('Find in chat') as HTMLInputElement;
+    fireEvent.compositionStart(input);
+    fireEvent.change(input, { target: { value: 'fa' } });
+    fireEvent.change(input, { target: { value: 'fabu' } });
+    expect(onQueryChange).not.toHaveBeenCalled();
+    expect(input.value).toBe('fabu');
+
+    fireEvent.compositionEnd(input, { currentTarget: { value: '发布' }, target: { value: '发布' } });
+    expect(onQueryChange).toHaveBeenCalledTimes(1);
+    expect(onQueryChange).toHaveBeenCalledWith('发布');
+  });
+
   it('shows calm No matches and disables step buttons when totalMatches is 0', () => {
     void i18n.changeLanguage('en');
     const onStep = vi.fn();

@@ -3714,9 +3714,18 @@ export const ChatPage: React.FC = () => {
     },
     [],
   );
+  const handleFindFocusFallback = useCallback(() => {
+    const surface = chatSurfaceRef.current;
+    if (!surface) return;
+    const composerInput = surface.querySelector<HTMLElement>(
+      '[data-composer-input="true"], [contenteditable="true"], textarea:not([disabled])',
+    );
+    composerInput?.focus({ preventScroll: true });
+  }, []);
   const chatFind = useChatFind({
     sessionId,
     messages: transcriptRows,
+    olderCursor,
     showHarnessMessages: details.harnessMessages,
     showPageActive,
     historicalWindow,
@@ -3724,6 +3733,7 @@ export const ChatPage: React.FC = () => {
     transcriptScrollRef,
     onLoadAroundWindow: handleLoadFindAroundWindow,
     onReloadLatest: reloadLatestMessages,
+    onFocusFallback: handleFindFocusFallback,
   });
   const conversationBotName = conversationBot
     ? botDisplayName(conversationBot)
@@ -3909,6 +3919,7 @@ export const ChatPage: React.FC = () => {
               ? {
                   query: chatFind.query,
                   activeMatch: chatFind.activeMatch,
+                  matchedMessageIds: chatFind.matchedMessageIds,
                   scrollNonce: chatFind.scrollNonce,
                 }
               : undefined
@@ -5321,6 +5332,7 @@ interface TranscriptProps {
   find?: {
     query: string;
     activeMatch: ActiveFindMatch | null;
+    matchedMessageIds: ReadonlySet<string>;
     scrollNonce: number;
   };
   /** Floating overlay mounted above the scroll viewport (desktop Find bar + loading-older pill). */
@@ -5683,9 +5695,13 @@ export const Transcript: React.FC<TranscriptProps> = ({
           onOpenLocalFile={openLocalFile}
           readOnly={readOnly}
           highlighted={message.id === highlightedId}
-          findQuery={find?.query?.trim() ? find.query : undefined}
+          findQuery={
+            find?.query?.trim() && find.matchedMessageIds.has(message.id) ? find.query : undefined
+          }
           findActiveOccurrence={
-            find?.activeMatch?.messageId === message.id ? find.activeMatch.occurrenceInMessage : null
+            find?.activeMatch?.messageId === message.id && find.matchedMessageIds.has(message.id)
+              ? find.activeMatch.occurrenceInMessage
+              : null
           }
           harnessOpen={openRowIds.has(message.id)}
           onHarnessOpenChange={setHarnessRowOpen}
@@ -6241,15 +6257,49 @@ export const Transcript: React.FC<TranscriptProps> = ({
   ]);
 
 
-  // Scroll the active in-conversation Find match into center view whenever the user
-  // steps between matches or brings an older history window in via ?around_id=.
+  // Scroll the active in-conversation Find match into center view ONLY on an explicit
+  // navigation request (query change / step / around-load) or when a previously unloaded
+  // target row just entered `messages` — never on unrelated live updates while reading.
   const activeFindOccurrence = find?.activeMatch?.occurrenceInMessage ?? null;
   const findScrollNonce = find?.scrollNonce ?? 0;
+  const activeFindRowLoaded = Boolean(activeFindMessageId && messages.some((m) => m.id === activeFindMessageId));
+  const lastFindScrollRef = useRef<{
+    nonce: number;
+    messageId: string | null;
+    occurrence: number | null;
+    completed: boolean;
+  }>({ nonce: 0, messageId: null, occurrence: null, completed: true });
+
   useEffect(() => {
-    if (!activeFindMessageId) return;
-    if (!messages.some((m) => m.id === activeFindMessageId)) return;
+    const prev = lastFindScrollRef.current;
+    if (!activeFindMessageId) {
+      lastFindScrollRef.current = { nonce: findScrollNonce, messageId: null, occurrence: null, completed: true };
+      return;
+    }
+    const isNewRequest =
+      prev.nonce !== findScrollNonce ||
+      prev.messageId !== activeFindMessageId ||
+      prev.occurrence !== activeFindOccurrence;
+    if (!isNewRequest && prev.completed) return;
+
+    if (!activeFindRowLoaded) {
+      lastFindScrollRef.current = {
+        nonce: findScrollNonce,
+        messageId: activeFindMessageId,
+        occurrence: activeFindOccurrence,
+        completed: false,
+      };
+      return;
+    }
+
     const el = scrollRef.current;
     if (!el) return;
+    lastFindScrollRef.current = {
+      nonce: findScrollNonce,
+      messageId: activeFindMessageId,
+      occurrence: activeFindOccurrence,
+      completed: true,
+    };
     stopGlideToLatest();
     let raf2 = 0;
     suppressAnchorRef.current = true;
@@ -6263,7 +6313,7 @@ export const Transcript: React.FC<TranscriptProps> = ({
         target.scrollIntoView({ block: 'center' });
         lastScrollTopRef.current = Math.max(0, el.scrollTop);
         const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
-        setShowJump(distance > 240 || needsLatestReload);
+        setShowJump(distance > 240 || needsLatestReloadRef.current);
       }
       raf2 = requestAnimationFrame(() => {
         suppressAnchorRef.current = false;
@@ -6278,9 +6328,8 @@ export const Transcript: React.FC<TranscriptProps> = ({
   }, [
     activeFindMessageId,
     activeFindOccurrence,
+    activeFindRowLoaded,
     findScrollNonce,
-    messages,
-    needsLatestReload,
     captureAnchor,
     setFollowingTail,
     stopGlideToLatest,

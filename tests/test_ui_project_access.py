@@ -533,6 +533,8 @@ def test_session_bootstrap_uses_effective_project_chat_role(monkeypatch, tmp_pat
     viewer_bootstrap = _get(client, f"/api/sessions/{ids['session_a']}/bootstrap")
 
     assert viewer_bootstrap.status_code == 200
+    assert _get(client, f"/api/sessions/{ids['session_a']}/messages/find?q=needle").status_code == 200
+    assert _get(client, f"/api/sessions/{ids['session_b']}/messages/find?q=needle").status_code == 404
     viewer_payload = viewer_bootstrap.get_json()
     assert viewer_payload["capabilities"] == {"can_chat": False}
     assert viewer_payload["agents"] == []
@@ -1018,6 +1020,8 @@ def test_viewer_no_match_owner_and_local_matrix(monkeypatch, tmp_path) -> None:
     assert viewer_project_detail["metadata"] == {}
     assert _get(viewer, f"/api/sessions/{ids['session_a']}").status_code == 200
     assert _get(viewer, f"/api/sessions/{ids['session_b']}").status_code == 404
+    assert _get(viewer, f"/api/sessions/{ids['session_a']}/messages/find?q=needle").status_code == 200
+    assert _get(viewer, f"/api/sessions/{ids['session_b']}/messages/find?q=needle").status_code == 404
     headers = csrf_headers(viewer, REMOTE_ORIGIN)
     mark_read = viewer.post(
         f"/api/sessions/{ids['session_a']}/mark-read",

@@ -1,0 +1,247 @@
+// @vitest-environment jsdom
+import { act, renderHook } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import type { WorkbenchMessage } from '@/context/ApiContext';
+
+import { useChatFind } from './useChatFind';
+
+const mocks = vi.hoisted(() => ({
+  api: {
+    findSessionMessages: vi.fn(),
+    listSessionMessages: vi.fn(),
+  },
+}));
+
+vi.mock('@/context/ApiContext', () => ({
+  useApi: () => mocks.api,
+}));
+
+function makeMsg(id: string, text: string): WorkbenchMessage {
+  return {
+    id,
+    scope_id: 'avibe::project::p1',
+    session_id: 'ses_a',
+    platform: 'avibe',
+    author: 'agent',
+    type: 'result',
+    source: 'agent',
+    author_id: null,
+    author_name: null,
+    native_message_id: null,
+    parent_native_message_id: null,
+    text,
+    content: {},
+    metadata: {},
+    created_at: '2026-11-29T10:00:00Z',
+    updated_at: '2026-11-29T10:00:00Z',
+    delivered_at: '2026-11-29T10:00:00Z',
+    read_at: null,
+  };
+}
+
+describe('useChatFind', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.clearAllMocks();
+    mocks.api.findSessionMessages.mockResolvedValue({ matches: [], total: 0 });
+    mocks.api.listSessionMessages.mockResolvedValue({
+      messages: [],
+      next_before_id: null,
+      next_after_id: null,
+    });
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('preserves active anchor when server matches arrive and drops stale around_id responses', async () => {
+    const m1 = makeMsg('m1', 'release one');
+    const m2 = makeMsg('m2', 'release two');
+    const older1 = makeMsg('m_old_1', 'older release 1');
+    const older2 = makeMsg('m_old_2', 'older release 2');
+
+    let resolveOlder1!: (v: unknown) => void;
+    let resolveOlder2!: (v: unknown) => void;
+    mocks.api.findSessionMessages.mockResolvedValue({
+      matches: [
+        { message_id: 'm_old_2', count: 1 },
+        { message_id: 'm_old_1', count: 1 },
+        { message_id: 'm1', count: 1 },
+        { message_id: 'm2', count: 1 },
+      ],
+      total: 4,
+    });
+    mocks.api.listSessionMessages
+      .mockImplementationOnce(() => new Promise((r) => { resolveOlder1 = r; }))
+      .mockImplementationOnce(() => new Promise((r) => { resolveOlder2 = r; }));
+
+    const onLoadAroundWindow = vi.fn();
+    const onReloadLatest = vi.fn().mockResolvedValue(true);
+    const followingTailRef = { current: true };
+    const transcriptScrollRef = { current: null };
+
+    const { result } = renderHook(
+      ({ sessionId, messages, showPageActive }) =>
+        useChatFind({
+          sessionId,
+          messages,
+          olderCursor: 'm_old_1',
+          showHarnessMessages: true,
+          showPageActive,
+          historicalWindow: false,
+          followingTailRef,
+          transcriptScrollRef,
+          onLoadAroundWindow,
+          onReloadLatest,
+        }),
+      { initialProps: { sessionId: 'ses_a', messages: [m1, m2], showPageActive: false } },
+    );
+
+    act(() => result.current.openFind());
+    act(() => result.current.setQuery('release'));
+    // Instant local feedback before server settles: newest loaded match (m2) is active.
+    expect(result.current.totalMatches).toBe(2);
+    expect(result.current.activeMatch).toEqual({ messageId: 'm2', occurrenceInMessage: 0, globalIndex: 2 });
+    expect(Array.from(result.current.matchedMessageIds)).toEqual(['m1', 'm2']);
+
+    // Server responds with 2 older hits; anchor stays on m2 (now 4 / 4) without drifting!
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(150);
+    });
+    expect(result.current.totalMatches).toBe(4);
+    expect(result.current.activeMatch).toEqual({ messageId: 'm2', occurrenceInMessage: 0, globalIndex: 4 });
+
+    // Step back to m1 (loaded), then m_old_1 (triggers around_id #1), then immediately m_old_2 (#2).
+    act(() => result.current.step(-1));
+    expect(result.current.activeMatch?.messageId).toBe('m1');
+    act(() => result.current.step(-1));
+    expect(result.current.activeMatch?.messageId).toBe('m_old_1');
+    expect(result.current.loadingOlder).toBe(true);
+    act(() => result.current.step(-1));
+    expect(result.current.activeMatch?.messageId).toBe('m_old_2');
+
+    // Stale response #1 resolves late and MUST be ignored.
+    await act(async () => {
+      resolveOlder1({ messages: [older1], next_before_id: null, next_after_id: 'm1' });
+      await Promise.resolve();
+    });
+    expect(onLoadAroundWindow).not.toHaveBeenCalled();
+
+    // Fresh response #2 resolves and loads older2 window.
+    await act(async () => {
+      resolveOlder2({ messages: [older2], next_before_id: null, next_after_id: 'm_old_1' });
+      await Promise.resolve();
+    });
+    expect(onLoadAroundWindow).toHaveBeenCalledTimes(1);
+    expect(onLoadAroundWindow).toHaveBeenCalledWith({
+      messages: [older2],
+      nextBeforeId: null,
+      historicalWindow: true,
+    });
+  });
+
+  it('closes Find permanently on session switch A -> B -> A and Show Page toggle', () => {
+    const m1 = makeMsg('m1', 'release');
+    const { result, rerender } = renderHook(
+      ({ sessionId, showPageActive }) =>
+        useChatFind({
+          sessionId,
+          messages: [m1],
+          olderCursor: null,
+          showHarnessMessages: true,
+          showPageActive,
+          historicalWindow: false,
+          followingTailRef: { current: true },
+          transcriptScrollRef: { current: null },
+          onLoadAroundWindow: vi.fn(),
+          onReloadLatest: vi.fn().mockResolvedValue(true),
+        }),
+      { initialProps: { sessionId: 'ses_a', showPageActive: false } },
+    );
+
+    act(() => {
+      result.current.openFind();
+      result.current.setQuery('release');
+    });
+    expect(result.current.open).toBe(true);
+
+    // Switch A -> B -> A: Find must stay closed when returning to A.
+    rerender({ sessionId: 'ses_b', showPageActive: false });
+    expect(result.current.open).toBe(false);
+    rerender({ sessionId: 'ses_a', showPageActive: false });
+    expect(result.current.open).toBe(false);
+    expect(result.current.query).toBe('');
+
+    // Reopen, toggle Show Page on then off: Find must stay closed.
+    act(() => {
+      result.current.openFind();
+      result.current.setQuery('release');
+    });
+    expect(result.current.open).toBe(true);
+    rerender({ sessionId: 'ses_a', showPageActive: true });
+    expect(result.current.open).toBe(false);
+    rerender({ sessionId: 'ses_a', showPageActive: false });
+    expect(result.current.open).toBe(false);
+  });
+
+  it('restores original historical window and previous focus when Find closes', async () => {
+    const histMsg = makeMsg('m_hist', 'original historical window');
+    const jumpMsg = makeMsg('m_other', 'release jump');
+    mocks.api.findSessionMessages.mockResolvedValue({
+      matches: [{ message_id: 'm_other', count: 1 }],
+      total: 1,
+    });
+    mocks.api.listSessionMessages.mockResolvedValue({
+      messages: [jumpMsg],
+      next_before_id: 'm_before_jump',
+      next_after_id: 'm_after_jump',
+    });
+
+    const onLoadAroundWindow = vi.fn();
+    const onReloadLatest = vi.fn().mockResolvedValue(true);
+    const focusTarget = document.createElement('textarea');
+    document.body.appendChild(focusTarget);
+    focusTarget.focus();
+
+    const { result } = renderHook(() =>
+      useChatFind({
+        sessionId: 'ses_a',
+        messages: [histMsg],
+        olderCursor: 'm_before_hist',
+        showHarnessMessages: true,
+        showPageActive: false,
+        historicalWindow: true,
+        followingTailRef: { current: false },
+        transcriptScrollRef: { current: null },
+        onLoadAroundWindow,
+        onReloadLatest,
+      }),
+    );
+
+    act(() => result.current.openFind());
+    act(() => result.current.setQuery('release'));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(150);
+    });
+    expect(onLoadAroundWindow).toHaveBeenCalledTimes(1);
+
+    // Move focus away (as if Find input had focus), then close Find.
+    focusTarget.blur();
+    act(() => result.current.closeFind());
+    await act(async () => {
+      await vi.runAllTimersAsync();
+    });
+
+    // Must restore the original historical slice & cursor instead of calling onReloadLatest!
+    expect(onReloadLatest).not.toHaveBeenCalled();
+    expect(onLoadAroundWindow).toHaveBeenLastCalledWith({
+      messages: [histMsg],
+      nextBeforeId: 'm_before_hist',
+      historicalWindow: true,
+    });
+    expect(document.activeElement).toBe(focusTarget);
+    focusTarget.remove();
+  });
+});

@@ -1,7 +1,7 @@
 // Shipped Find bar and loading-older pill for in-conversation search (avibe-bot/avibe#4238).
 // ui/design: chat/find/matches, chat/find/loading-older, chat/find/no-matches,
 //            chat/find/phone-matches, chat/find/phone-loading-older, chat/find/phone-no-matches.
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ChevronDown, ChevronUp, Loader2, Search, X } from 'lucide-react';
 
@@ -39,6 +39,8 @@ export const ChatFindBar: React.FC<ChatFindBarProps> = ({
 }) => {
   const { t } = useTranslation();
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const composingRef = useRef(false);
+  const [composingValue, setComposingValue] = useState<string | null>(null);
 
   useEffect(() => {
     const el = inputRef.current;
@@ -49,6 +51,7 @@ export const ChatFindBar: React.FC<ChatFindBarProps> = ({
     el.select();
   }, [focusNonce]);
 
+  const inputValue = composingValue ?? query;
   const hasQuery = query.trim().length > 0;
   const noMatches = !hasQuery || totalMatches === 0;
   const showNoMatchesLabel = hasQuery && totalMatches === 0 && !searching;
@@ -74,6 +77,26 @@ export const ChatFindBar: React.FC<ChatFindBarProps> = ({
       <Loader2 className="size-3 animate-spin" aria-hidden="true" />
     </span>
   );
+
+  const handleChange = (event: React.ChangeEvent<HTMLInputElement>) => {
+    const next = event.target.value;
+    if (composingRef.current || (event.nativeEvent as InputEvent | undefined)?.isComposing) {
+      setComposingValue(next);
+      return;
+    }
+    if (composingValue !== null) setComposingValue(null);
+    onQueryChange(next);
+  };
+
+  const handleCompositionStart = () => {
+    composingRef.current = true;
+  };
+
+  const handleCompositionEnd = (event: React.CompositionEvent<HTMLInputElement>) => {
+    composingRef.current = false;
+    setComposingValue(null);
+    onQueryChange(event.currentTarget.value);
+  };
 
   const handleKeyDown = (event: React.KeyboardEvent<HTMLInputElement>) => {
     if (isComposingKey(event)) return;
@@ -103,8 +126,10 @@ export const ChatFindBar: React.FC<ChatFindBarProps> = ({
             <Input
               ref={inputRef}
               variant="bare"
-              value={query}
-              onChange={(event) => onQueryChange(event.target.value)}
+              value={inputValue}
+              onChange={handleChange}
+              onCompositionStart={handleCompositionStart}
+              onCompositionEnd={handleCompositionEnd}
               onKeyDown={handleKeyDown}
               placeholder={placeholder}
               aria-label={placeholder}
@@ -167,8 +192,10 @@ export const ChatFindBar: React.FC<ChatFindBarProps> = ({
             <Input
               ref={inputRef}
               variant="bare"
-              value={query}
-              onChange={(event) => onQueryChange(event.target.value)}
+              value={inputValue}
+              onChange={handleChange}
+              onCompositionStart={handleCompositionStart}
+              onCompositionEnd={handleCompositionEnd}
               onKeyDown={handleKeyDown}
               placeholder={placeholder}
               aria-label={placeholder}
@@ -225,7 +252,7 @@ export const ChatFindLoadingPill: React.FC = () => {
   return (
     <div
       data-testid="chat-find-loading-older"
-      className="pointer-events-none absolute inset-x-0 top-2.5 z-20 flex justify-center px-4"
+      className="pointer-events-none absolute inset-x-0 top-2.5 z-20 flex justify-center px-4 md:top-14"
     >
       <div
         role="status"

@@ -17,6 +17,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any, Iterable, Mapping, Optional
 
+from markdown_it import MarkdownIt
 from sqlalchemy import and_, bindparam, case, delete, func, literal, or_, select, update
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import DatabaseError
@@ -52,7 +53,7 @@ from storage.sender_identity import attach_sender_labels
 from storage.sessions_service import session_agent_display_label
 from vibe.authorization import AuthorizationContext, require_instance_role
 from vibe.message_identity import HARNESS_TYPE, INPUT_TURN_AUTHOR_TYPES, NOTIFY_TYPE, VAULT_TYPE
-from vibe.message_types import types_with
+from vibe.message_types import activity_role_for, is_detached_completion, spec_for, types_with
 
 
 logger = logging.getLogger(__name__)
@@ -643,13 +644,32 @@ def search_messages(
 
 
 _LEGACY_RESULT_FOOTER_RE = re.compile(
-    r"^(?:✅|⚠️|❌) (?:⏱️ (?:\d+m )?\d+s(?: · 🪙 \d+(?:\.\d+)?[kM]? tok)?|🪙 \d+(?:\.\d+)?[kM]? tok)$"
+    r"^(?:✅|⚠️|❌) (?:⏱️ (?:[0-9]+m )?[0-9]+s(?: · 🪙 [0-9]+(?:\.[0-9]+)?[kM]? tok)?|🪙 [0-9]+(?:\.[0-9]+)?[kM]? tok)\Z"
 )
+_MEDIA_PROXY_URL_RE = re.compile(r"^/api/media/[^/?#]+")
+_HEALTH_REQUEST_ID_RE = re.compile(r"^mreq_[0-9a-f]{32}\Z")
+_HEALTH_REQUEST_OPERATIONS = frozenset({"health.connect", "health.refresh"})
+_HEALTH_REQUEST_STATES = frozenset({"queued", "claimed", "succeeded", "failed", "expired", "canceled"})
+_SECRET_REQUEST_RE = re.compile(r"\$<([A-Za-z_][A-Za-z0-9_]*)>")
 _MARKDOWN_CODE_SPAN_RE = re.compile(r"```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]*`")
-_MARKDOWN_IMAGE_RE = re.compile(r"!\[[^\]]*\]\([^)\n]+\)")
-_MARKDOWN_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)\n]+\)")
-_NON_HARNESS_TYPES = frozenset({"annotation", "interim", "notify", "error", "output"})
-_FIND_MAX_MATCHED_MESSAGES = 2000
+_INDENTED_CODE_LINE_RE = re.compile(r"^(?: {4}|\t)")
+_MENTION_MARKER_RE = re.compile(r"([@#])<([^>\n]+)>")
+_AGENT_MENTION_RE = re.compile(
+    r"([@#])<([^>\n]+)>|(?<![A-Za-z0-9_/:.?=&@#\\])#(ses(?:_[a-z][a-z0-9-]{1,23}|[A-Za-z0-9][A-Za-z0-9_-]{0,62}))(?![A-Za-z0-9_-])"
+)
+# CommonMark + GFM tables/strikethrough with html=True so raw HTML tokens are
+# parsed as html_inline/html_block and omitted, mirroring ReactMarkdown without rehype-raw.
+_FIND_MARKDOWN = MarkdownIt("commonmark", {"html": True}).enable(["table", "strikethrough"])
+
+
+def _parse_json_dict(raw: Any) -> dict[str, Any]:
+    if not raw or not isinstance(raw, str):
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
 
 
 def _strip_result_footer(
@@ -657,86 +677,295 @@ def _strip_result_footer(
     *,
     author: str | None,
     msg_type: str | None,
-    content_json: str | None,
+    content: Mapping[str, Any],
 ) -> str:
     """Mirror ``ui/src/lib/resultFooter.ts`` so hover-only duration/token footers do not match."""
     if author != "agent" or msg_type not in ("result", "error"):
         return text
-    if content_json:
-        try:
-            content = json.loads(content_json)
-        except json.JSONDecodeError:
-            content = None
-        if isinstance(content, dict):
-            structured = content.get("result_footer")
-            if isinstance(structured, str) and structured.strip():
-                suffix = f"\n\n{structured.strip()}"
-                return text[: -len(suffix)] if text.endswith(suffix) else text
-    if _LEGACY_RESULT_FOOTER_RE.match(text):
+    structured = content.get("result_footer")
+    if isinstance(structured, str) and structured.strip():
+        suffix = f"\n\n{structured.strip()}"
+        return text[: -len(suffix)] if text.endswith(suffix) else text
+    if _LEGACY_RESULT_FOOTER_RE.fullmatch(text):
         return ""
     split_at = text.rfind("\n\n")
-    if split_at >= 0 and _LEGACY_RESULT_FOOTER_RE.match(text[split_at + 2 :]):
+    if split_at >= 0 and _LEGACY_RESULT_FOOTER_RE.fullmatch(text[split_at + 2 :]):
         return text[:split_at]
     return text
 
 
-def _strip_hidden_markdown_urls(text: str) -> str:
-    """Drop hidden Markdown image/link destinations while preserving code spans and bare URLs."""
-    if "](" not in text:
-        return text
+def _inline_alt_text(tokens: Optional[Iterable[Any]]) -> str:
+    """Collect plain visible alt text from an image token's children."""
+    if not tokens:
+        return ""
+    parts: list[str] = []
+    for tok in tokens:
+        t = tok.type
+        if t in ("text", "code_inline"):
+            parts.append(tok.content)
+        elif t in ("softbreak", "hardbreak"):
+            parts.append("\n")
+        elif t == "image":
+            parts.append(_inline_alt_text(tok.children) or tok.content)
+    return "".join(parts)
 
-    def _clean_segment(segment: str) -> str:
-        segment = _MARKDOWN_IMAGE_RE.sub("", segment)
-        return _MARKDOWN_LINK_RE.sub(r"\1", segment)
+
+def _rewrite_outside_code(text: str, transform: Any) -> str:
+    """Apply ``transform(segment)`` only outside fenced, inline, and indented code."""
+    def _rewrite_non_code(segment: str) -> str:
+        lines = segment.split("\n")
+        return "\n".join(
+            line if _INDENTED_CODE_LINE_RE.match(line) else transform(line)
+            for line in lines
+        )
 
     parts: list[str] = []
     last = 0
     for match in _MARKDOWN_CODE_SPAN_RE.finditer(text):
-        parts.append(_clean_segment(text[last : match.start()]))
+        parts.append(_rewrite_non_code(text[last : match.start()]))
         parts.append(match.group(0))
         last = match.end()
-    parts.append(_clean_segment(text[last:]))
+    parts.append(_rewrite_non_code(text[last:]))
     return "".join(parts)
 
 
-def _is_health_request_notify(row: Mapping[str, Any]) -> bool:
-    if row.get("type") != NOTIFY_TYPE or row.get("author") != HARNESS_TYPE:
-        return False
-    raw_meta = row.get("metadata_json")
-    if not raw_meta:
-        return False
-    try:
-        meta = json.loads(raw_meta)
-    except json.JSONDecodeError:
-        return False
-    mobile_request = meta.get("mobile_request") if isinstance(meta, dict) else None
-    return isinstance(mobile_request, dict) and bool(mobile_request.get("id"))
+def _prepare_markdown_for_find(
+    body: str,
+    *,
+    is_agent_authored: bool,
+    is_harness: bool,
+    content: Mapping[str, Any],
+) -> tuple[str, set[tuple[str, str]]]:
+    """Mirror ``Markdown.tsx`` pre-parse rewrites (secret cards, mention chips) and
+    collect citation link targets that render as ``<CitationBadge>`` without link text."""
+    text = body
+    if is_agent_authored and "$<" in text:
+        text = _rewrite_outside_code(
+            text,
+            lambda line: _SECRET_REQUEST_RE.sub(lambda m: f"[{m.group(1)}](avibe-secret:{m.group(1)})", line),
+        )
+
+    raw_refs = content.get("references")
+    refs = [r for r in raw_refs if isinstance(r, Mapping)] if isinstance(raw_refs, list) else []
+    agent_mentions = is_agent_authored or is_harness
+    if (agent_mentions or refs) and ("@" in text or "#" in text):
+        resolved_bots = {str(r.get("handle")) for r in refs if r.get("kind") == "bot" and r.get("handle")}
+        resolved_sessions = {
+            str(r.get("session_id"))
+            for r in refs
+            if r.get("kind") == "session" and r.get("session_id") and r.get("openable") is not False
+        }
+
+        def _rewrite_mentions(line: str) -> str:
+            if agent_mentions:
+                def _repl_agent(m: re.Match[str]) -> str:
+                    trigger, inner, bare_ses = m.group(1), m.group(2), m.group(3)
+                    if bare_ses:
+                        return f"[](avibe-mention:session:{bare_ses})" if bare_ses in resolved_sessions else m.group(0)
+                    if trigger == "#":
+                        if inner in resolved_sessions:
+                            return f"[](avibe-mention:session:{inner})"
+                        return f"#\\<{inner}>"
+                    if inner.startswith("bot:"):
+                        handle = inner[4:]
+                        if handle in resolved_bots:
+                            return f"[](avibe-mention:bot:{handle})"
+                    return f"@\\<{inner}>"
+
+                return _AGENT_MENTION_RE.sub(_repl_agent, line)
+            return _MENTION_MARKER_RE.sub(lambda m: f"[](avibe-mention:{m.group(1)}{m.group(2)})", line)
+
+        text = _rewrite_outside_code(text, _rewrite_mentions)
+
+    citation_pairs: set[tuple[str, str]] = set()
+    if is_agent_authored:
+        raw_citations = content.get("citations")
+        if isinstance(raw_citations, list):
+            for entry in raw_citations:
+                if isinstance(entry, Mapping):
+                    url = entry.get("url")
+                    label = entry.get("label")
+                    if isinstance(url, str) and isinstance(label, str):
+                        citation_pairs.add((url, label))
+    return text, citation_pairs
 
 
-def _is_harness_transcript_row(row: Mapping[str, Any]) -> bool:
-    """Mirror ``chatRowKind(row).kind === 'harness'`` for Bot Hide-details filtering."""
-    msg_type = row.get("type")
-    author = row.get("author")
-    if msg_type in _NON_HARNESS_TYPES or author in ("agent", "system"):
-        return False
-    return msg_type == HARNESS_TYPE or row.get("source") == HARNESS_TYPE
-
-
-def _visible_transcript_text(row: Mapping[str, Any]) -> str:
-    text = row.get("content_text") or ""
-    if not text or _is_health_request_notify(row):
+def _render_inline_tokens(
+    tokens: Optional[Iterable[Any]],
+    *,
+    citation_pairs: set[tuple[str, str]] | None = None,
+) -> str:
+    """Project an inline token stream into the exact visible text drawn by Markdown."""
+    if not tokens:
         return ""
-    text = _strip_result_footer(
-        text,
+    token_list = list(tokens)
+    parts: list[str] = []
+    skip_link_depth = 0
+    idx = 0
+    while idx < len(token_list):
+        tok = token_list[idx]
+        t = tok.type
+        if t == "link_open":
+            href = str(tok.attrGet("href") or "")
+            if skip_link_depth > 0 or href.startswith(("avibe-mention:", "avibe-secret:")):
+                skip_link_depth += 1
+                idx += 1
+                continue
+            if citation_pairs:
+                # Look ahead to matching link_close to check whether this link renders as CitationBadge.
+                depth = 1
+                inner_parts: list[str] = []
+                scan = idx + 1
+                while scan < len(token_list) and depth > 0:
+                    st = token_list[scan]
+                    if st.type == "link_open":
+                        depth += 1
+                    elif st.type == "link_close":
+                        depth -= 1
+                    elif st.type in ("text", "code_inline"):
+                        inner_parts.append(st.content)
+                    scan += 1
+                if (href, "".join(inner_parts)) in citation_pairs:
+                    idx = scan
+                    continue
+            idx += 1
+            continue
+        if t == "link_close":
+            if skip_link_depth > 0:
+                skip_link_depth -= 1
+            idx += 1
+            continue
+        if skip_link_depth > 0:
+            idx += 1
+            continue
+        if t in ("text", "code_inline"):
+            parts.append(tok.content)
+        elif t in ("softbreak", "hardbreak"):
+            parts.append("\n")
+        elif t == "image":
+            src = str(tok.attrGet("src") or "")
+            if not src or _MEDIA_PROXY_URL_RE.match(src):
+                # Same-origin proxy images render as <ChatImage> bitmaps with no visible text;
+                # images with an empty src render null.
+                idx += 1
+                continue
+            alt = _inline_alt_text(tok.children)
+            parts.append(f"🖼 {alt or src}")
+        idx += 1
+    return "".join(parts)
+
+
+def _markdown_visible_blocks(
+    text: str,
+    *,
+    citation_pairs: set[tuple[str, str]] | None = None,
+) -> list[str]:
+    """Project Markdown source into rendered leaf text blocks matching ``rehypeFindHighlights``."""
+    blocks: list[str] = []
+    for tok in _FIND_MARKDOWN.parse(text):
+        if tok.type == "inline":
+            rendered = _render_inline_tokens(tok.children, citation_pairs=citation_pairs)
+            if rendered:
+                blocks.append(rendered)
+        elif tok.type in ("fence", "code_block"):
+            if tok.content:
+                blocks.append(tok.content)
+    return blocks
+
+
+def _is_valid_health_request(value: Any) -> bool:
+    """Mirror ``readHealthRequest`` in ``ui/src/lib/healthRequests.ts``."""
+    if not isinstance(value, Mapping):
+        return False
+    req_id = value.get("id")
+    if not isinstance(req_id, str) or not _HEALTH_REQUEST_ID_RE.fullmatch(req_id):
+        return False
+    if value.get("operation") not in _HEALTH_REQUEST_OPERATIONS:
+        return False
+    if value.get("state") not in _HEALTH_REQUEST_STATES:
+        return False
+    if not isinstance(value.get("requires_user"), bool):
+        return False
+    if not isinstance(value.get("created_at"), str) or not isinstance(value.get("expires_at"), str):
+        return False
+    metrics = value.get("metrics")
+    if not isinstance(metrics, list) or not all(isinstance(item, str) for item in metrics):
+        return False
+    error = value.get("error")
+    if error is not None and (not isinstance(error, Mapping) or not isinstance(error.get("code"), str)):
+        return False
+    return True
+
+
+def _chat_row_kind(row: Mapping[str, Any], metadata: Mapping[str, Any]) -> str:
+    """Mirror ``chatRowKind`` in ``ui/src/lib/chatRowKind.ts`` family precedence."""
+    msg_type = str(row.get("type") or "")
+    if msg_type == "annotation":
+        return "annotation"
+    spec = spec_for(msg_type)
+    render = spec["render"]
+    is_boundary = render == "agent" and (
+        activity_role_for(msg_type, metadata) == "boundary"
+        or is_detached_completion(msg_type, metadata)
+    )
+    if is_boundary or render == "muted":
+        return "boundary"
+    if render == "status":
+        event = metadata.get("event")
+        if isinstance(event, str) and event in spec["agentRenderWhenEvents"]:
+            return "agentNotice"
+        return "notify"
+    author = row.get("author")
+    if author == "agent":
+        return "agent"
+    if author == "system":
+        return "system"
+    if row.get("source") == HARNESS_TYPE:
+        return "harness"
+    return "user"
+
+
+def _visible_transcript_blocks(
+    row: Mapping[str, Any],
+    *,
+    include_harness: bool = True,
+) -> list[str]:
+    content = _parse_json_dict(row.get("content_json"))
+    metadata = _parse_json_dict(row.get("metadata_json"))
+    row_kind = _chat_row_kind(row, metadata)
+    if not include_harness and row_kind == "harness":
+        return []
+    if (
+        row_kind == "notify"
+        and row.get("author") == HARNESS_TYPE
+        and _is_valid_health_request(metadata.get("mobile_request"))
+    ):
+        return []
+    fallback_text = content.get("text") if isinstance(content.get("text"), str) else ""
+    raw_text = row.get("content_text") or fallback_text or ""
+    if not raw_text:
+        return []
+    body = _strip_result_footer(
+        raw_text,
         author=row.get("author"),
         msg_type=row.get("type"),
-        content_json=row.get("content_json"),
+        content=content,
     )
-    if not text:
-        return ""
-    if row.get("type") not in (NOTIFY_TYPE, "error"):
-        text = _strip_hidden_markdown_urls(text)
-    return text
+    if not body:
+        return []
+    if row_kind == "notify":
+        return [body]
+    is_agent_authored = (
+        spec_for(str(row.get("type") or ""))["render"] != "status"
+        and row.get("author") == "agent"
+    )
+    prepared, citation_pairs = _prepare_markdown_for_find(
+        body,
+        is_agent_authored=is_agent_authored,
+        is_harness=row_kind == "harness",
+        content=content,
+    )
+    return _markdown_visible_blocks(prepared, citation_pairs=citation_pairs)
 
 
 def find_in_session(
@@ -746,11 +975,10 @@ def find_in_session(
     query: str,
     types: Optional[Iterable[str]] = None,
     include_harness: bool = True,
-    max_messages: int = _FIND_MAX_MATCHED_MESSAGES,
 ) -> dict[str, Any]:
     """Find case-insensitive substring occurrences within one session's rendered transcript.
 
-    Scans only ``session_id`` via ``ix_messages_session_type_created_id`` over
+    Scans only ``session_id`` via ``ix_messages_session_transcript_id`` over
     :data:`TRANSCRIPT_TYPES` (excluding hidden ``assistant`` / ``tool_call`` /
     ``agent_initiated`` rows), ordered chronologically by
     ``(coalesce(delivered_at, created_at), id)`` to match :func:`list_session_messages`.
@@ -760,8 +988,6 @@ def find_in_session(
         return {"matches": [], "total": 0}
 
     type_list = list(types if types is not None else TRANSCRIPT_TYPES)
-    if not include_harness:
-        type_list = [msg_type for msg_type in type_list if msg_type != HARNESS_TYPE]
     if not type_list:
         return {"matches": [], "total": 0}
 
@@ -778,34 +1004,22 @@ def find_in_session(
         )
         .where(messages.c.session_id == session_id)
         .where(messages.c.type.in_(type_list))
-        .where(messages.c.content_text.is_not(None))
         .order_by(order_value.asc(), messages.c.id.asc())
     )
-    # SQLite LIKE is case-insensitive only for ASCII. Use it as a pre-filter
-    # whenever the query is pure ASCII or caseless (CJK, digits, punctuation);
-    # for cased non-ASCII text (e.g. accented Latin) filter in Python below.
-    if raw_query.isascii() or raw_query.lower() == raw_query.upper():
-        like = escape_sql_like(raw_query)
-        stmt = stmt.where(messages.c.content_text.ilike(f"%{like}%", escape="\\"))
 
     needle = raw_query.lower()
-    cap = max(1, int(max_messages))
     matched: list[dict[str, Any]] = []
     total = 0
 
     for row in conn.execute(stmt).mappings():
-        if not include_harness and _is_harness_transcript_row(row):
+        blocks = _visible_transcript_blocks(row, include_harness=include_harness)
+        if not blocks:
             continue
-        visible = _visible_transcript_text(row)
-        if not visible:
-            continue
-        count = visible.lower().count(needle)
+        count = sum(block.lower().count(needle) for block in blocks)
         if count <= 0:
             continue
         matched.append({"message_id": row["id"], "count": count})
         total += count
-        if len(matched) >= cap:
-            break
 
     return {"matches": matched, "total": total}
 

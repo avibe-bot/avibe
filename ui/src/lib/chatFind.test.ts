@@ -1,4 +1,9 @@
 import { describe, expect, it } from 'vitest';
+import { unified } from 'unified';
+import remarkParse from 'remark-parse';
+import remarkGfm from 'remark-gfm';
+import remarkBreaks from 'remark-breaks';
+import remarkRehype from 'remark-rehype';
 
 import type { WorkbenchMessage } from '@/context/ApiContext';
 
@@ -10,166 +15,230 @@ import {
   pickInitialFlatIndex,
   rehypeFindHighlights,
   resolveMatchAtIndex,
+  splitTextByFindRanges,
   splitTextForFind,
   stepFindIndex,
-  stripHiddenMarkdownUrls,
   totalFindMatches,
+  visibleTranscriptText,
 } from './chatFind';
 
-const msg = (
+function makeMsg(
   id: string,
   text: string,
-  over: Partial<WorkbenchMessage> = {},
-): WorkbenchMessage => ({
-  id,
-  scope_id: 'avibe::project::proj_1',
-  session_id: 'ses_1',
-  platform: 'avibe',
-  author: 'user',
-  type: 'user',
-  source: 'user',
-  author_id: 'local',
-  author_name: null,
-  native_message_id: null,
-  parent_native_message_id: null,
-  text,
-  content: {},
-  metadata: {},
-  created_at: '2026-11-29T10:00:00Z',
-  updated_at: '2026-11-29T10:00:00Z',
-  delivered_at: '2026-11-29T10:00:00Z',
-  read_at: null,
-  ...over,
-});
+  overrides: Partial<WorkbenchMessage> = {},
+): WorkbenchMessage {
+  return {
+    id,
+    scope_id: 'avibe::project::p1',
+    session_id: 'ses_1',
+    platform: 'avibe',
+    author: 'agent',
+    type: 'result',
+    source: 'agent',
+    author_id: null,
+    author_name: null,
+    native_message_id: null,
+    parent_native_message_id: null,
+    text,
+    content: {},
+    metadata: {},
+    created_at: '2026-11-29T10:00:00Z',
+    updated_at: '2026-11-29T10:00:00Z',
+    delivered_at: '2026-11-29T10:00:00Z',
+    read_at: null,
+    ...overrides,
+  };
+}
 
-describe('chatFind matching and indexing', () => {
-  it('counts non-overlapping case-insensitive occurrences and ignores hidden Markdown URLs & result footers', () => {
-    expect(countSubstringMatches('Release before RELEASE', 'release')).toBe(2);
-    expect(countSubstringMatches('aaaa', 'aa')).toBe(2);
-    expect(stripHiddenMarkdownUrls('See [docs](https://x.test/release) and ![img](/api/media/release)')).toBe(
-      'See docs and ',
-    );
-    expect(stripHiddenMarkdownUrls('Keep `release` and https://x.test/release')).toBe(
-      'Keep `release` and https://x.test/release',
-    );
+describe('visibleTranscriptText & rendered Markdown parity', () => {
+  it('matches phrases spanning inline formatting and ignores Markdown syntax & hidden URLs', () => {
+    const boldLink = makeMsg('m1', 'go **now** and See [docs](https://example.com/secretword) now');
+    expect(visibleTranscriptText(boldLink, true)).toBe('go now and See docs now');
+    expect(buildLocalFindMatches([boldLink], 'go now', true)).toEqual([{ message_id: 'm1', count: 1 }]);
+    expect(buildLocalFindMatches([boldLink], 'docs now', true)).toEqual([{ message_id: 'm1', count: 1 }]);
+    expect(buildLocalFindMatches([boldLink], '**', true)).toEqual([]);
+    expect(buildLocalFindMatches([boldLink], 'secretword', true)).toEqual([]);
 
-    const rows: WorkbenchMessage[] = [
-      msg('m1', 'See [docs](https://x.test/release)'),
-      msg('m2', 'Done.\n\n✅ ⏱️ 8s · 🪙 1.2k tok', {
-        author: 'agent',
-        type: 'result',
-        content: { result_footer: '✅ ⏱️ 8s · 🪙 1.2k tok' },
-      }),
-      msg('m3', 'Hidden harness release prompt', {
-        author: 'harness',
-        type: 'harness',
-        source: 'harness',
-      }),
-      msg('m4', 'Visible release notes for 3.2.10 release', {
-        author: 'agent',
-        type: 'result',
-      }),
-    ];
+    const refLink = makeMsg('m2', 'Read [guide][1]\n\n[1]: https://secretword.example');
+    expect(buildLocalFindMatches([refLink], 'guide', true)).toEqual([{ message_id: 'm2', count: 1 }]);
+    expect(buildLocalFindMatches([refLink], 'secretword', true)).toEqual([]);
 
-    expect(buildLocalFindMatches(rows, 'release', true)).toEqual([
-      { message_id: 'm3', count: 1 },
-      { message_id: 'm4', count: 2 },
-    ]);
-    expect(buildLocalFindMatches(rows, 'release', false)).toEqual([
-      { message_id: 'm4', count: 2 },
-    ]);
-    expect(buildLocalFindMatches(rows, '1.2k tok', true)).toEqual([]);
+    const cjkBold = makeMsg('m3', '1. **会话内查找**：高亮当前对话');
+    expect(buildLocalFindMatches([cjkBold], '查找：高亮', true)).toEqual([{ message_id: 'm3', count: 1 }]);
+
+    const fence = makeMsg('m4', '```typescript_info\nconst x = "**stars**";\n```');
+    expect(buildLocalFindMatches([fence], 'typescript_info', true)).toEqual([]);
+    expect(buildLocalFindMatches([fence], '**', true)).toEqual([{ message_id: 'm4', count: 2 }]);
   });
 
-  it('merges full-history server matches with loaded live matches and preserves chronological order', () => {
+  it('includes visible labels of non-proxy images and excludes proxy media images', () => {
+    const msg = makeMsg(
+      'm_img',
+      'See ![diagram](https://cdn.example/a.png), ![](https://cdn.example/pic.png), and ![hidden](/api/media/tok123)',
+    );
+    expect(buildLocalFindMatches([msg], 'diagram', true)).toEqual([{ message_id: 'm_img', count: 1 }]);
+    expect(buildLocalFindMatches([msg], 'pic.png', true)).toEqual([{ message_id: 'm_img', count: 1 }]);
+    expect(buildLocalFindMatches([msg], 'hidden', true)).toEqual([]);
+    expect(buildLocalFindMatches([msg], 'tok123', true)).toEqual([]);
+  });
+
+  it('skips mention chips, secret request cards, and citation badges so counts match rendered marks', () => {
+    const msg = makeMsg(
+      'm_widgets',
+      '@<bot:main> check main, enter $<OPENAI_KEY>, read [cited.example](https://cited.example/1)',
+      {
+        content: {
+          references: [{ kind: 'bot', handle: 'main', display_name: 'Main Bot' }],
+          citations: [{ index: 1, url: 'https://cited.example/1', label: 'cited.example' }],
+        },
+      },
+    );
+    expect(buildLocalFindMatches([msg], 'main', true)).toEqual([{ message_id: 'm_widgets', count: 1 }]);
+    expect(buildLocalFindMatches([msg], 'OPENAI_KEY', true)).toEqual([]);
+    expect(buildLocalFindMatches([msg], 'cited.example', true)).toEqual([]);
+  });
+
+  it('does not concatenate lines across <br> softBreaks in user messages', () => {
+    const userMsg = makeMsg('m_u', '发布\n说明', { author: 'user', type: 'user', source: 'user' });
+    expect(buildLocalFindMatches([userMsg], '发布说明', true)).toEqual([]);
+    expect(buildLocalFindMatches([userMsg], '发布', true)).toEqual([{ message_id: 'm_u', count: 1 }]);
+    expect(buildLocalFindMatches([userMsg], '说明', true)).toEqual([{ message_id: 'm_u', count: 1 }]);
+  });
+
+  it('excludes result_footer, valid health-request notify cards, and hidden harness rows', () => {
+    const footerMsg = makeMsg('m1', 'Done.\n\n✅ ⏱️ 12s · 🪙 1.4k tok', {
+      content: { result_footer: '✅ ⏱️ 12s · 🪙 1.4k tok' },
+    });
+    expect(visibleTranscriptText(footerMsg, true)).toBe('Done.');
+
+    const validHealth = makeMsg('m2', 'raw health body', {
+      author: 'harness',
+      type: 'notify',
+      metadata: {
+        mobile_request: {
+          id: `mreq_${'a1b2c3d4'.repeat(4)}`,
+          operation: 'health.connect',
+          state: 'queued',
+          created_at: '2026-11-29T10:00:00Z',
+          expires_at: '2026-11-29T10:15:00Z',
+          requires_user: true,
+          metrics: ['steps'],
+        },
+      },
+    });
+    expect(visibleTranscriptText(validHealth, true)).toBe('');
+
+    const malformedHealth = makeMsg('m2b', 'visible fallback pill', {
+      author: 'harness',
+      type: 'notify',
+      metadata: { mobile_request: { id: 'req_1' } },
+    });
+    expect(visibleTranscriptText(malformedHealth, true)).toBe('visible fallback pill');
+
+    const harnessMsg = makeMsg('m3', 'scheduled check', {
+      author: 'harness',
+      type: 'harness',
+      source: 'harness',
+    });
+    expect(visibleTranscriptText(harnessMsg, true)).toBe('scheduled check');
+    expect(visibleTranscriptText(harnessMsg, false)).toBe('');
+  });
+});
+
+describe('mergeFindMatches & navigation indexing', () => {
+  it('merges unloaded server matches with live local counts without losing chronological order', () => {
     const server = [
-      { message_id: 'old_1', count: 2 },
-      { message_id: 'loaded_1', count: 1 },
-      { message_id: 'loaded_2', count: 3 },
+      { message_id: 'm_old', count: 2 },
+      { message_id: 'm_1', count: 1 },
+      { message_id: 'm_2', count: 3 },
     ];
     const local = [
-      { message_id: 'loaded_1', count: 1 },
-      { message_id: 'loaded_2', count: 2 }, // live DOM count wins for loaded row
-      { message_id: 'live_new', count: 1 }, // brand-new streamed row appended
+      { message_id: 'm_1', count: 2 },
+      { message_id: 'm_3', count: 1 },
     ];
-    const loadedIds = new Set(['loaded_1', 'loaded_2', 'live_new']);
+    const loaded = new Set(['m_1', 'm_2', 'm_3']);
 
-    const merged = mergeFindMatches(server, local, loadedIds);
+    const merged = mergeFindMatches(server, local, loaded);
     expect(merged).toEqual([
-      { message_id: 'old_1', count: 2 },
-      { message_id: 'loaded_1', count: 1 },
-      { message_id: 'loaded_2', count: 2 },
-      { message_id: 'live_new', count: 1 },
+      { message_id: 'm_old', count: 2 },
+      { message_id: 'm_1', count: 2 },
+      { message_id: 'm_3', count: 1 },
     ]);
-    expect(totalFindMatches(merged)).toBe(6);
-
+    expect(totalFindMatches(merged)).toBe(5);
+    expect(pickInitialFlatIndex(merged, loaded)).toBe(4);
     expect(resolveMatchAtIndex(merged, 0)).toEqual({
-      messageId: 'old_1',
+      messageId: 'm_old',
       occurrenceInMessage: 0,
       globalIndex: 1,
     });
-    expect(resolveMatchAtIndex(merged, 4)).toEqual({
-      messageId: 'loaded_2',
-      occurrenceInMessage: 1,
-      globalIndex: 5,
-    });
-    expect(findFlatIndexForAnchor(merged, { messageId: 'loaded_2', occurrenceInMessage: 1 })).toBe(4);
+    expect(findFlatIndexForAnchor(merged, { messageId: 'm_1', occurrenceInMessage: 1 })).toBe(3);
   });
 
-  it('picks the newest loaded match first, falls back to newest unloaded match, and wraps cleanly', () => {
-    const matches = [
-      { message_id: 'old_1', count: 2 },
-      { message_id: 'loaded_1', count: 2 },
-    ];
-    expect(pickInitialFlatIndex(matches, new Set(['loaded_1']))).toBe(3);
-    expect(pickInitialFlatIndex([{ message_id: 'old_1', count: 2 }], new Set(['loaded_1']))).toBe(1);
+  it('wraps around smoothly on next/previous stepping', () => {
     expect(stepFindIndex(0, 4, -1)).toBe(3);
     expect(stepFindIndex(3, 4, 1)).toBe(0);
-    expect(stepFindIndex(-1, 0, 1)).toBe(-1);
+    expect(stepFindIndex(1, 4, 1)).toBe(2);
+    expect(stepFindIndex(-1, 4, -1)).toBe(3);
+    expect(stepFindIndex(0, 0, 1)).toBe(-1);
   });
 
-  it('splits plain text and highlights across inline Markdown spans while skipping mention/secret links', () => {
-    expect(splitTextForFind('One release, two RELEASE', 'release', 1)).toEqual([
-      { text: 'One ', kind: 'plain' },
+  it('splits plain text cleanly including Unicode case-folding length changes (Turkish İ)', () => {
+    expect(countSubstringMatches('Release release RELEASE', 'release')).toBe(3);
+    expect(splitTextForFind('Check release and RELEASE!', 'release', 1)).toEqual([
+      { text: 'Check ', kind: 'plain' },
       { text: 'release', kind: 'match' },
-      { text: ', two ', kind: 'plain' },
+      { text: ' and ', kind: 'plain' },
       { text: 'RELEASE', kind: 'active' },
+      { text: '!', kind: 'plain' },
     ]);
+    // Turkish capital dotted I (`İ` -> `i̇` length 1 -> 2) must not misalign following matches.
+    expect(splitTextForFind('İstanbul release', 'release', 0)).toEqual([
+      { text: 'İstanbul ', kind: 'plain' },
+      { text: 'release', kind: 'active' },
+    ]);
+    expect(splitTextByFindRanges('🖼 arch diagram', [{ start: 3, end: 15, active: true }])).toEqual([
+      { text: '🖼 ', kind: 'plain' },
+      { text: 'arch diagram', kind: 'active' },
+    ]);
+  });
+});
 
-    const tree = {
-      type: 'root',
-      children: [
-        {
-          type: 'element',
-          tagName: 'p',
-          children: [
-            { type: 'element', tagName: 'strong', children: [{ type: 'text', value: 'Release' }] },
-            { type: 'text', value: ' notes and ' },
-            {
-              type: 'element',
-              tagName: 'a',
-              properties: { href: 'avibe-mention:session:ses1' },
-              children: [{ type: 'text', value: 'Release notes' }],
-            },
-          ],
-        },
-      ],
-    };
+describe('rehypeFindHighlights', () => {
+  type TestNode = {
+    type: string;
+    tagName?: string;
+    value?: string;
+    properties?: Record<string, unknown>;
+    children?: TestNode[];
+  };
 
-    rehypeFindHighlights('release notes', 0)()(tree);
-    const p = tree.children[0];
-    const strongMark = p.children[0].children[0] as { tagName?: string; properties?: Record<string, unknown>; children?: Array<{ value?: string }> };
-    const plainMark = p.children[1] as { tagName?: string; properties?: Record<string, unknown>; children?: Array<{ value?: string }> };
-    const mentionLink = p.children[3] as { tagName?: string; children?: Array<{ type: string; value?: string }> };
+  function collectMarks(node: TestNode, out: Array<{ state: string; text: string }> = []) {
+    if (node.type === 'element' && node.tagName === 'mark') {
+      const text = (node.children ?? []).map((c) => c.value ?? '').join('');
+      out.push({ state: String(node.properties?.['data-chat-find-mark'] ?? ''), text });
+    }
+    for (const child of node.children ?? []) collectMarks(child, out);
+    return out;
+  }
 
-    expect(strongMark.tagName).toBe('mark');
-    expect(strongMark.properties?.['data-chat-find-mark']).toBe('active');
-    expect(strongMark.children?.[0]?.value).toBe('Release');
-    expect(plainMark.tagName).toBe('mark');
-    expect(plainMark.properties?.['data-chat-find-mark']).toBe('active');
-    expect(plainMark.children?.[0]?.value).toBe(' notes');
-    // Mention chip anchor stayed untouched.
-    expect(mentionLink.tagName).toBe('a');
-    expect(mentionLink.children?.[0]?.type).toBe('text');
+  it('highlights matches across inline formatting while respecting <br> boundaries and Turkish İ', () => {
+    const proc = unified()
+      .use(remarkParse)
+      .use(remarkGfm)
+      .use(remarkBreaks)
+      .use(remarkRehype)
+      .use(rehypeFindHighlights('release', 1));
+
+    const mdast = proc.parse('İstanbul **re**lease and [release](https://release.example)\n\nre\nlease');
+    const hast = proc.runSync(mdast) as unknown as TestNode;
+    const marks = collectMarks(hast);
+
+    // First match spans `**re**` + `lease` (two passive marks); second match is active inside link label;
+    // `re\nlease` separated by <br> must NOT match.
+    expect(marks).toEqual([
+      { state: 'match', text: 're' },
+      { state: 'match', text: 'lease' },
+      { state: 'active', text: 'release' },
+    ]);
   });
 });
