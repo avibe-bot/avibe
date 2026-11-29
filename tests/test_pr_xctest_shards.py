@@ -23,7 +23,10 @@ ROOT = Path(__file__).resolve().parents[1]
 def write_spec(products, target, *, v2=False):
     host = '__TESTROOT__/Debug-iphonesimulator/' + target + '-Host.app'
     row = {'BlueprintName': target, 'TestHostPath': host, 'TestBundlePath': f'__TESTHOST__/PlugIns/{target}.xctest'}
-    (products / host.removeprefix('__TESTROOT__/') / 'PlugIns' / (target + '.xctest')).mkdir(parents=True)
+    bundle = products / host.removeprefix('__TESTROOT__/') / 'PlugIns' / (target + '.xctest')
+    bundle.mkdir(parents=True)
+    if target == TARGET:
+        shutil.copyfile(ROOT / shards.SCHEDULE_VECTORS, bundle / shards.SCHEDULE_VECTORS.name)
     data = {'TestConfigurations': [{'TestTargets': [row]}]} if v2 else {target: row, '__xctestrun_metadata__': {}}
     (products / (target + '.xctestrun')).write_bytes(plistlib.dumps(data))
 
@@ -80,6 +83,112 @@ def run(tmp_path, monkeypatch):
         shutil.copytree(worker / 'collected', tmp_path / f'results-{index}')
     assert sorted(calls) == sorted(METHODS | {f'{OTHER}/Shared/test{i}' for i in range(4)})
     return tmp_path
+
+
+@pytest.mark.parametrize('touched', [False, True])
+def test_secure_context_skip_matches_unsharded_selector(tmp_path, monkeypatch, capsys, touched):
+    secure = TARGET + '/DirectRendezvousFetcherTests/testThisAppsWebViewsHaveNoServiceWorkerContainer'
+    enabled = native.CONTRACTS | {secure}
+    sources = [(native.Owners({'SharedHelper'}), True, Path('SharedHelper.swift'))]
+    if touched:
+        sources.append((native.Owners({'DirectRendezvousFetcherTests'}), True, Path('DirectRendezvousFetcherTests.swift')))
+    selectors, required = native.selection(TARGET, sources, enabled, set())
+    assert selectors == [TARGET] and (secure in required) == touched
+    # Compare identical per-method records under the original broad selection
+    # and the split (both the worker and final verification).
+    combined = tree(sorted(enabled), TARGET)
+    records = combined['testNodes'][0]['children'][0]['children']
+    for record in records:
+        if record['nodeIdentifier'] == secure.split('/', 1)[1] + '()':
+            record['result'] = 'Skipped'
+    row = shards.catalog(TARGET, enabled, required)
+    plan = {'identity': ['test'], 'targets': {TARGET: row}, 'remaining': 3}
+    monkeypatch.setattr(shards, 'identity', lambda: ['test'])
+    monkeypatch.setattr(shards, 'read_result', lambda file: json.loads((file / 'tree').read_text()))
+    for index, methods in enumerate(shards.partitions(plan)):
+        out = tmp_path / f'results-{index}'
+        result = out / f'{TARGET}.xcresult'
+        result.mkdir(parents=True)
+        shards.save(out / 'plan.json', plan)
+        sha = shards.digest(out / 'plan.json')
+        monkeypatch.setenv('PLAN_SHA', sha)
+        shards.save(out / 'execution.json', {'index': index, 'status': {TARGET: 0}, 'plan': sha})
+        report = tree([], TARGET)
+        report['testNodes'][0]['children'][0]['children'] = [r for r in records if TARGET + '/' + r['nodeIdentifier'][:-2] in methods]
+        shards.save(result / 'tree', report)
+        if secure in methods:
+            secure_shard = (out, index)
+    def worker():
+        return shards.inspect_shard(*secure_shard, plan)
+    if touched:
+        for verify in (lambda: native.verify(combined, TARGET, required), worker, lambda: shards.inspect(tmp_path)):
+            with pytest.raises(ValueError, match='skipped.*required XCTest'):
+                verify()
+    else:
+        assert native.verify(combined, TARGET, required) == {secure}
+        assert worker() == ([], {secure})
+        assert not shards.inspect(tmp_path)[1]
+        assert capsys.readouterr().out.count(secure + ' — Skipped (not required; no passing receipt)') == 2
+
+
+def test_all_skipped_is_not_a_passing_target(run):
+    for index in (0, 1):
+        result = run / f'results-{index}/{OTHER}.xcresult/cases'
+        data = json.loads(result.read_text())
+        for case in data['testNodes'][0]['children'][0]['children']:
+            case['result'] = 'Skipped'
+        shards.save(result, data)
+        if index == 0:
+            assert shards.inspect(run)[1] == []  # the other shard has real passes for this target
+    with pytest.raises(ValueError, match='No passing'):
+        shards.inspect(run)
+
+
+def test_relocated_schedule_vectors_match_the_merge_blob_without_the_producer(tmp_path, monkeypatch):
+    source, worker = tmp_path / 'build-checkout', tmp_path / 'independent-worker'
+    original = source / shards.SCHEDULE_VECTORS
+    original.parent.mkdir(parents=True)
+    shutil.copyfile(ROOT / shards.SCHEDULE_VECTORS, original)
+    subprocess.run(['git', 'init', '-q', source], check=True)
+    subprocess.run(['git', '-C', source, 'add', shards.SCHEDULE_VECTORS], check=True)
+    subprocess.run(['git', '-C', source, '-c', 'user.name=test', '-c', 'user.email=test@example.com', '-c', 'commit.gpgsign=false',
+                    'commit', '-qm', 'canonical vectors'], check=True)
+    subprocess.run(['git', 'clone', '-q', '--no-hardlinks', source, worker], check=True)
+    products = source / 'products'
+    products.mkdir()
+    write_spec(products, TARGET)
+    monkeypatch.chdir(source)
+    spec = shards.runfile(products, TARGET)
+    shutil.copytree(products, worker / 'restored')
+    monkeypatch.chdir(worker)
+    shutil.rmtree(source)  # the absolute build path can no longer be opened
+    assert shards.runfile(worker / 'restored', TARGET) == spec
+    resource, = (worker / 'restored').rglob(shards.SCHEDULE_VECTORS.name)
+    # Even making the consumer checkout's working copy agree with the wrong
+    # bundle must not make it match the selected Git SHA.
+    (worker / shards.SCHEDULE_VECTORS).write_text('{}')
+    resource.write_text('{}')
+    with pytest.raises(ValueError, match='differ from this checkout'):
+        shards.runfile(worker / 'restored', TARGET)
+    resource.unlink()
+    with pytest.raises(FileNotFoundError):
+        shards.runfile(worker / 'restored', TARGET)
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Xcode OpenStep project reader')
+def test_schedule_vector_is_the_original_fixture_only_in_the_test_bundle():
+    project = json.loads(subprocess.check_output(['/usr/bin/plutil', '-convert', 'json', '-o', '-', ROOT / native.PROJECT]))
+    objects = project['objects']
+    root = objects[project['rootObject']]
+    ref, = [key for key, obj in objects.items() if obj['isa'] == 'PBXFileReference' and
+            obj.get('path') == '../' + shards.SCHEDULE_VECTORS.as_posix()]
+    assert objects[ref]['sourceTree'] == '<group>' and ref in objects[root['mainGroup']]['children']
+    build_file, = [key for key, obj in objects.items() if obj.get('fileRef') == ref]
+    assert [(objects[t]['name'], objects[p]['isa']) for t in root['targets'] for p in objects[t]['buildPhases']
+            if build_file in objects[p].get('files', [])] == [(TARGET, 'PBXResourcesBuildPhase')]
+    swift = (ROOT / 'ios/AvibeTests/SystemScheduleTests.swift').read_text()
+    assert 'Bundle(for: Self.self).url(forResource: "system_schedule_contract_vectors", withExtension: "json")' in swift
+    assert 'URL(fileURLWithPath: #filePath)' not in swift
 
 
 def test_wrong_xctestrun_configuration_and_ambiguous_spec_fail(tmp_path):

@@ -267,7 +267,7 @@ def selection(target, sources, enabled, disabled):
     return sorted(s for s in selectors if not any(s.startswith(parent + "/") for parent in selectors)), required
 
 
-def verify(report, target, required, *, stalled=frozenset(), isolated=False):
+def verify(report, target, required, *, stalled=frozenset(), isolated=False, assigned=None):
     """Target, test identity and outcome must all come from the same result bundle."""
     cases = defaultdict(list)
 
@@ -275,8 +275,8 @@ def verify(report, target, required, *, stalled=frozenset(), isolated=False):
         kind = node["nodeType"]
         if kind in ("Unit test bundle", "UI test bundle"):
             bundle = node["name"]
-        if kind == "Test Case" and (isolated or stalled) and bundle != target:
-            raise ValueError(f"Unexpected XCTest bundle in stall recovery: {bundle}")
+        if kind == "Test Case" and (isolated or stalled or assigned is not None) and bundle != target:
+            raise ValueError(f"Unexpected XCTest bundle: {bundle}")
         if kind == "Test Case" and bundle == target:
             identifier = node["nodeIdentifier"].removesuffix("()")
             cases[f"{target}/{identifier}"].append(node.get("result"))
@@ -285,6 +285,13 @@ def verify(report, target, required, *, stalled=frozenset(), isolated=False):
 
     for node in report["testNodes"]:
         visit(node)
+    if assigned is not None:
+        if set(cases) != assigned or not required <= assigned:
+            raise ValueError(f"{target}: result and assigned methods differ: {sorted(set(cases) ^ assigned)}")
+        for method, outcomes in cases.items():
+            allowed = (["Failed"],) if method in stalled else (["Passed"], ["Skipped"])
+            if outcomes not in allowed:
+                raise ValueError(f"{method}: unexpected or duplicate outcome: {outcomes}")
     if isolated and set(cases) != required:
         raise ValueError(f"Isolated rerun ran unexpected cases: {sorted(cases)}")
     if stalled:
@@ -293,11 +300,12 @@ def verify(report, target, required, *, stalled=frozenset(), isolated=False):
         other = {s for s, outcomes in cases.items() if outcomes not in (["Passed"], ["Skipped"])}
         if other != stalled or any(cases[s] != ["Failed"] for s in stalled):
             raise ValueError(f"xcresult failures do not match the simulator stall: {sorted(other)}")
-    elif not any("Passed" in results for results in cases.values()):
+    elif assigned is None and not any("Passed" in results for results in cases.values()):
         raise ValueError(f"No passing {target} cases in xcresult")
     missing = sorted(s for s in required - stalled if cases.get(s) != ["Passed"])
     if missing:
         raise ValueError(f"Missing, skipped, duplicate or failed required XCTest: {missing}")
+    return {s for s, outcomes in cases.items() if outcomes == ["Skipped"]}
 
 
 def verify_membership(target, sources, derived):

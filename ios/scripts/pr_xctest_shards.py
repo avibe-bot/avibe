@@ -20,6 +20,7 @@ from ios.scripts.xctest_stall_retry import record_rerun, stalled_failures
 from scripts import ci_native_pr_tests as native
 
 PRODUCTS = 'AvibeDerivedData/Build/Products'
+SCHEDULE_VECTORS = Path('tests/fixtures/system_schedule_contract_vectors.json')
 OPT_IN = {
     'AvibeTests/NativeScreenCaptureTests/testCaptureNativeScreens',
     'AvibeTests/ShowShareForegroundTests/testRealShowControlsPresentTheSystemSheetInBothLanguagesAndThemes',
@@ -65,10 +66,18 @@ def runfile(products, target):
         host = row['TestHostPath']
         bundle = row['TestBundlePath'].replace('__TESTHOST__/', host + '/', 1)
         prefix = '__TESTROOT__/Debug-iphonesimulator/'
+        bundle_dir = products / bundle.removeprefix('__TESTROOT__/')
         if (not host.startswith(prefix) or not bundle.startswith(prefix) or '..' in Path(bundle).parts
-                or Path(bundle).name != target + '.xctest'
-                or not (products / bundle.removeprefix('__TESTROOT__/')).is_dir()):
+                or Path(bundle).name != target + '.xctest' or not bundle_dir.is_dir()):
             raise ValueError(f'Unexpected or absent Debug simulator test bundle in {file.name}')
+        if target == 'AvibeTests':
+            resource = bundle_dir / SCHEDULE_VECTORS.name
+            # Both pack() and run_methods() check the exact bundle Xcode will
+            # load. The reference is a blob of the checked-out merge, never a
+            # second hand-maintained copy or a path on the producer host.
+            if (resource.is_symlink() or not resource.resolve().is_relative_to(products.resolve())
+                    or resource.read_bytes() != subprocess.check_output(['git', 'show', f'HEAD:{SCHEDULE_VECTORS}'])):
+                raise ValueError('Bundled system schedule vectors differ from this checkout')
         matches.append(file.name)
     (name,) = matches
     return name
@@ -195,6 +204,7 @@ def inspect_shard(out, index, plan):
     if targets != set(status['status']) or {f.stem for f in out.glob('*.xcresult')} != targets:
         raise ValueError('Unexpected or missing result bundle')
     pending = []
+    skipped = set()
     for target in sorted(targets):
         code = status['status'][target]
         wanted = {s for s in methods if s.startswith(target + '/')}
@@ -209,17 +219,29 @@ def inspect_shard(out, index, plan):
         stalled = {f'{c.target}/{c.cls}/{c.method}' for c in failed}
         if len(stalled) != len(failed) or not stalled <= wanted:
             raise ValueError('Duplicate or unselected stall')
-        native.verify(read_result(out / f'{target}.xcresult'), target, wanted, isolated=True, stalled=stalled)
+        required = wanted & set(plan['targets'][target]['required'])
+        skipped.update(native.verify(read_result(out / f'{target}.xcresult'), target, required,
+                                     assigned=wanted, stalled=stalled))
         pending.extend(failed)
-    return pending
+    for method in sorted(skipped):
+        print(f'Shard {index}: {method} — Skipped (not required; no passing receipt)', flush=True)
+    return pending, skipped
 
 
 def inspect(temp):
     pending = []
+    skipped = set()
     for index in (0, 1):
         out = temp / f'results-{index}'
         plan = read_plan(out / 'plan.json')
-        pending.extend(inspect_shard(out, index, plan))
+        failures, omissions = inspect_shard(out, index, plan)
+        pending.extend(failures)
+        skipped.update(omissions)
+    # The original nonempty-pass condition is per target, not per worker. A
+    # failed candidate only becomes a pass after its mandatory isolated rerun.
+    for target, row in plan['targets'].items():
+        if not set(row['enabled']) - set(row['excluded']) - skipped:
+            raise ValueError(f'No passing {target} cases in xcresult')
     if len(pending) > plan['remaining']:
         raise ValueError('Shared PR simulator retry budget exceeded')
     return plan, pending

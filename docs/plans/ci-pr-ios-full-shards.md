@@ -15,15 +15,19 @@ checks and exact-master release qualification do not use the shard protocol.
 - Both workers download the builder's immutable artifact ID. The plan digest,
   merge SHA, run/attempt, host architecture, Xcode build and simulator SDK must
   match; the archive digest covers the actual generated Debug products and
-  `.xctestrun` files. Use a full workflow rerun for a new attempt; never fill
+  `.xctestrun` files. The schedule contract reads its JSON only from the XCTest
+  bundle; both hosts check its bytes against the merge's canonical Git blob.
+  Use a full workflow rerun for a new attempt; never fill
   missing evidence from a different attempt.
 - Each worker runs only its assigned methods against the prebuilt spec, with
   parallel testing off. Each result artifact contains the plan, driver exit
   codes/logs and original xcresults. The verdict reads both bundles again with
   `xcresulttool`, checks target-qualified case identities (including duplicates)
   and outcomes, and reconciles the disjoint assignments with the discovery
-  catalog. A skipped required case is not success. One worker, a test count or
-  a green producer job cannot satisfy the enclosing sensitive proof.
+  catalog. Every assigned method needs exactly one terminal receipt. A skipped
+  mandatory method is not success; a nonmandatory skip is named, never counted
+  as a pass. As before, an entirely skipped target is not green. One worker, a
+  test count or a green producer job cannot satisfy the enclosing sensitive proof.
 - Workers do not spend retry slots. Only a completed exit 65 whose own log
   meets the existing selected-suite stall rule **and** whose failed methods
   match the xcresult may request recovery. The verifier enforces the remaining
