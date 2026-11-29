@@ -45,6 +45,8 @@ final class HealthDataReaderTests: XCTestCase {
         ))
         let host = UIHostingController(rootView: HealthConsentView(request: request, answer: { _ in }))
         let window = UIWindow(windowScene: scene)
+        // Tall enough that the Form makes every row, whatever the simulator's size or text size.
+        window.frame = CGRect(x: 0, y: 0, width: 390, height: 2000)
         window.rootViewController = host
         window.makeKeyAndVisible()
         defer { window.isHidden = true; window.rootViewController = nil; previous?.makeKey() }
