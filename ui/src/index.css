@@ -1249,6 +1249,15 @@ pre,
    out over the fold, exit. Where no summary copy cross-fades in (the running card's compact view), what
    stands for it closed comes in after the fold: it fades in and grows from `--motion-scale-enter-sm` at
    its top-left corner, enter. Reduced motion: it only fades. */
+/* Typed length custom property animated by src/lib/transcriptMotion.ts for rows below a disclosure,
+   applied through `translate: 0 var(--transcript-disclose-y, 0px)`. Animating the custom property keeps
+   row offsets on the same `document.timeline.currentTime` frame clock as `clip-path: inset(...)` in
+   WebKit so rising rows never run ahead of the folding clip edge. */
+@property --transcript-disclose-y {
+  syntax: '<length>';
+  inherits: false;
+  initial-value: 0px;
+}
 .motion-disclose-leaving { pointer-events: none; }
 .motion-disclose-chrome-out {
   pointer-events: none;
