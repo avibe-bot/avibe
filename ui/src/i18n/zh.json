@@ -1993,6 +1993,8 @@
           "model": "{{model}} 每周额度",
           "modelSession": "{{model}} 5 小时额度",
           "monthly": "每月额度",
+          "primary": "主要额度",
+          "secondary": "次要额度",
           "span": {
             "hours": "{{hours}} 小时",
             "days": "{{days}} 天"
