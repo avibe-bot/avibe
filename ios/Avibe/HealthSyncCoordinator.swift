@@ -546,7 +546,9 @@ final class HealthSyncCoordinator: ObservableObject {
                     } else { _ = try await self.synchronize(requestID: requestID, waitForUpload: false) }
                 } catch { await self.handle(error, expectedEpoch: workEpoch) }
                 guard self.epoch == workEpoch else { return }
-                if recentFirst { await self.registerObservers() }
+                // A 422/426 on that upload or its result suspends sync and stops
+                // observers; registering them now would undo that.
+                if recentFirst, self.store?.state.suspended != true { await self.registerObservers() }
                 // Polling, the manifest and any unready reservation converge whatever the first sync did.
                 if self.epoch == workEpoch { self.requestConvergence() }
             }

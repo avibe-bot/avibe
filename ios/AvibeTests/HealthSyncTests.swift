@@ -987,6 +987,25 @@ final class HealthSyncTests: XCTestCase {
 
     private func isRecent(_ body: [String: Any]) -> Bool { body["stream"] as? String == "recent" }
 
+    // Observable contract: a 426 on the connect's foreground upload suspends
+    // sync, and the recent-first order never registers observers afterwards
+    // (which would turn background delivery back on for a suspended link).
+    @MainActor
+    func testASuspendingAnswerToTheRecentUploadLeavesObserversOff() async throws {
+        let fixture = try coordinatorFixture(history: true)
+        fixture.client.historyOffer = Self.offer
+        fixture.client.uploadErrors = [HealthSyncError.http(426, "contract_unsupported", nil)]
+        let operation = fixture.connect()
+        try await eventually { fixture.coordinator.consent != nil }
+        fixture.coordinator.answerConsent(true)
+        let state = await operation.value
+        XCTAssertEqual(state, "connected")
+        try await eventually { fixture.coordinator.notice == "health.update_required" }
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertNil(fixture.reader.observer, "observers stay off while suspended")
+        XCTAssertEqual(fixture.reader.starts, 0)
+    }
+
     // Observable contract: a HealthKit delivery a minute or more after the
     // wake began is a new wake for the history retry count, so a process iOS
     // keeps alive between deliveries still retries and reaches the limit;
