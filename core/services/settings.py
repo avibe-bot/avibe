@@ -82,12 +82,8 @@ def load_config(
     target = config_path or paths.get_config_path()
 
     if default_factory is None:
-        # Pure read: no lock and NO side effects — ``V2Config.load``
-        # unconditionally ``ensure_data_dirs()`` (creating the whole
-        # home tree), and taking the config file lock would mkdir the
-        # config directory too. A caller asking for a must-exist config
-        # must not mutate its environment; check existence first and
-        # raise without loading. A bare read cannot lose updates.
+        # A must-exist read never takes the writer lock or seeds a missing
+        # file. A present but malformed file may produce recovery evidence.
         if not target.exists():
             raise FileNotFoundError(f"V2 config not found at {target}")
         return V2Config.load(target)

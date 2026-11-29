@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlsplit
 
+from config import paths
 from config.v2_config import V2Config
 from vibe.connection_settings import relay_enrollment_status, suspend_elapsed
 from vibe.direct_certificates import CertificateResult, DirectCertificateClient
@@ -247,6 +248,14 @@ class _OwnedRendezvous:
         self._owner._rendezvous.set_admission_listener(listener, publisher=self._publisher)
 
 
+_ConfigStamp = tuple[Path, int, int, int, int, int]
+
+
+def _config_stamp(path: Path) -> _ConfigStamp:
+    stat = path.stat()
+    return path, stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
 class DirectAccessLifecycle:
     def __init__(
         self, app: Any, *, certificate_client: Any = None,
@@ -263,7 +272,7 @@ class DirectAccessLifecycle:
         self._supervisor_factory = supervisor_factory or _default_supervisor_factory
         self._rendezvous = rendezvous or default_rendezvous
         self._publisher = object()  # Unclaimed until start; never matches the unmanaged publisher.
-        self._config_loader = config_loader or V2Config.load
+        self._config_loader = config_loader
         self._loop: asyncio.AbstractEventLoop | None = None
         self._runner: asyncio.Task | None = None
         self._config_task: asyncio.Task | None = None
@@ -530,24 +539,40 @@ class DirectAccessLifecycle:
     def stop_for_pairing_change(self, timeout_seconds: float = 10.0) -> bool:
         return self.suspend_for_pairing_change(timeout_seconds) is not False
 
-    def _load_config(self, generation: int) -> tuple[int, V2Config]:
-        return generation, copy.deepcopy(self._config_loader())
+    def _load_config(
+        self, generation: int, previous: _ConfigStamp | None,
+    ) -> tuple[int, _ConfigStamp | None, V2Config | None]:
+        if self._config_loader is not None:
+            # An injected source need not represent the local file (or own its object).
+            return generation, None, copy.deepcopy(self._config_loader())
+        path = paths.get_config_path()
+        stamp = _config_stamp(path)
+        if stamp == previous:
+            return generation, stamp, None
+        config = V2Config.load(path)
+        # Don't publish bytes from a read racing a replacement, or remember a
+        # stamp for bytes we haven't read. A failed stat/read is retried too.
+        if _config_stamp(path) != stamp:
+            return generation, None, None
+        return generation, stamp, config
 
     async def _watch_config(self) -> None:
+        accepted_generation, stamp = -1, None
         while not self._shutdown:
             try:
                 # Config observation must not wait for binary hashing: CLI
                 # opt-out is a disk-only write, without the Web notification.
                 if self._config_read_task is None:
                     self._config_read_task = asyncio.create_task(asyncio.to_thread(
-                        self._load_config, self._generation,
+                        self._load_config, self._generation, stamp if accepted_generation == self._generation else None,
                     ), name="direct-config-observation")
                     self._config_read_task.add_done_callback(
                         lambda done: done.exception() if not done.cancelled() else None,
                     )
-                generation, config = await asyncio.shield(self._config_read_task)
-                if generation == self._generation and not self._shutdown:
+                generation, observed, config = await asyncio.shield(self._config_read_task)
+                if generation == self._generation and not self._shutdown and config is not None:
                     self._observe_config(config)
+                    accepted_generation, stamp = self._generation, observed
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -562,7 +587,8 @@ class DirectAccessLifecycle:
         from core.managed_runtime import omit_managed_runtime_log_details
 
         try:
-            if _config_signature(self._config_loader()) != signature:
+            load = self._config_loader or V2Config.load
+            if _config_signature(load()) != signature:
                 return generation, None, "other"
         except Exception:
             return generation, None, "other"

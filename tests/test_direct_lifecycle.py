@@ -768,6 +768,49 @@ async def test_late_binary_observation_cannot_cross_off_on_generation(reports, m
         new_release.set()
 
 
+async def test_disabled_disk_observer_skips_unchanged_reads_and_retries_replacement(reports, monkeypatch):
+    from config import v2_config
+
+    config = _config(direct=False)
+    config.save()
+    path = paths.get_config_path()
+    before = path.stat()
+    replacement = path.with_suffix('.next')
+    replacement.write_bytes(path.read_bytes().replace(b'instance-one', b'instance-two'))
+    assert replacement.stat().st_size == before.st_size
+    os.utime(replacement, ns=(before.st_atime_ns, before.st_mtime_ns))
+
+    polls = reads = 0
+    fail_next = False
+    real_read = v2_config.read_snapshot
+    real_poll = DirectAccessLifecycle._load_config
+
+    def read(*args, **kwargs):
+        nonlocal reads, fail_next
+        reads += 1
+        if fail_next:
+            fail_next = False
+            raise PermissionError('transient read failure')
+        return real_read(*args, **kwargs)
+
+    def poll(*args, **kwargs):
+        nonlocal polls
+        polls += 1
+        return real_poll(*args, **kwargs)
+
+    monkeypatch.setattr(module, 'CONFIG_POLL_INTERVAL_SECONDS', 0.01)
+    monkeypatch.setattr(v2_config, 'read_snapshot', read)
+    monkeypatch.setattr(DirectAccessLifecycle, '_load_config', poll)
+    async with _owner(config, reports, config_loader=None) as (owner, *_):
+        await _wait(lambda: polls >= 4)
+        assert reads == 1
+        fail_next = True
+        os.replace(replacement, path)
+        await _wait(lambda: owner._config.remote_access.vibe_cloud.instance_id == 'instance-two')
+        assert reads == 3
+        assert owner.status().enabled is False
+
+
 async def test_cli_disk_only_optout_remains_observable_during_stalled_binary_hash(reports, monkeypatch):
     from vibe import cli, runtime
 
@@ -794,7 +837,7 @@ async def test_cli_disk_only_optout_remains_observable_during_stalled_binary_has
         "ok": True, "direct": {"enabled": cfg.remote_access.vibe_cloud.direct, "state": "disabled"},
     })
     try:
-        async with _owner(config, reports, binary_resolver=resolver, config_loader=V2Config.load) as (owner, calls, cert, rv):
+        async with _owner(config, reports, binary_resolver=resolver, config_loader=None) as (owner, calls, cert, rv):
             await _permission(owner, config)
             await _wait(lambda: owner.status().state == "running")
             await _wait(entered.is_set)
