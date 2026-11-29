@@ -1502,6 +1502,47 @@ describe('SourceDetailPanel', () => {
     expect(screen.queryByText(/as soon as you start|旧的登录立即失效/i)).toBeNull();
   });
 
+  it.each([
+    { label: 'active', state: { status: 'active' as const, retry_at: null, detail_key: null } },
+    { label: 'standby', state: { status: 'standby' as const, retry_at: null, detail_key: null } },
+    { label: 'cooldown', state: { status: 'cooldown' as const, retry_at: null, detail_key: 'models.source.cooldown.rate_limited' as const } },
+    { label: 'non-credential needs_action', state: { status: 'needs_action' as const, retry_at: null, detail_key: 'models.source.needs_action.account_banned' as const } },
+    { label: 'error', state: { status: 'error' as const, retry_at: null, detail_key: 'models.source.error.unclassified' as const } },
+  ])('always offers hub subscription re-login in $label state through the hub confirm and existing journey', async ({ state }) => {
+    const hubSub: Source = {
+      ...source,
+      kind: 'subscription',
+      vendor: 'openai',
+      supply_channel: 'hub',
+      billing: 'monthly',
+      state,
+    };
+    const onReauth = vi.fn();
+    render(<I18nextProvider i18n={i18n}><CommittedPanel source={hubSub} trackMutation={immediateTrack} onReauth={onReauth} /></I18nextProvider>);
+
+    const button = screen.getByRole('button', { name: /^Sign in$|^重新登录$/i });
+    expect(button.getAttribute('data-repair-kind')).toBeNull();
+    await userEvent.click(button);
+
+    expect(await screen.findByText(/go through|没成功/i)).toBeTruthy();
+    expect(screen.queryByText(/as soon as you start|旧的登录立即失效/i)).toBeNull();
+    expect(onReauth).not.toHaveBeenCalled();
+
+    await userEvent.click(screen.getByRole('button', { name: /^Start sign-in$|^开始登录$/i }));
+    expect(onReauth).toHaveBeenCalledWith(hubSub);
+  });
+
+  it.each([
+    { label: 'healthy native subscription', patch: { kind: 'subscription' as const, supply_channel: 'native_cli' as const, state: { status: 'active' as const, retry_at: null, detail_key: null } } },
+    { label: 'cooldown native subscription', patch: { kind: 'subscription' as const, supply_channel: 'native_cli' as const, state: { status: 'cooldown' as const, retry_at: null, detail_key: 'models.source.cooldown.rate_limited' as const } } },
+    { label: 'banned native subscription', patch: { kind: 'subscription' as const, supply_channel: 'native_cli' as const, state: { status: 'needs_action' as const, retry_at: null, detail_key: 'models.source.needs_action.account_banned' as const } } },
+    { label: 'healthy hub api_key', patch: { kind: 'api_key' as const, supply_channel: 'hub' as const, state: { status: 'active' as const, retry_at: null, detail_key: null } } },
+  ])('keeps re-login absent for $label', ({ patch }) => {
+    render(<I18nextProvider i18n={i18n}><CommittedPanel source={{ ...source, ...patch }} trackMutation={immediateTrack} onReauth={vi.fn()} /></I18nextProvider>);
+
+    expect(screen.queryByRole('button', { name: /^Sign in$|^重新登录$/i })).toBeNull();
+  });
+
 });
 
 // What a Source's model rows say about hosted tools (§8.2, frame yjGXx). The
