@@ -492,8 +492,20 @@ REASON_NEXT = {
 
 _UNAVAILABLE = "Avibe could not do this just now, so nothing was sent. Try once more; if it fails again, tell the user."
 
+#: Health refused for a non-owner Web or App identity (Product wording, 11-30). The code name is
+#: provisional until the Health lane's gate lands; every Health command and `request` on a Health
+#: request carry it, and the answer must not differ by whether Health is connected.
+HEALTH_REFUSED = "health_not_available"
+
+#: Codes whose output also carries a fixed ``error`` sentence for the user.
+ERROR_SENTENCE = {HEALTH_REFUSED: "Health commands are not available with this account on this instance."}
+
 ERROR_NEXT = {
     **LINK_NEXT,
+    HEALTH_REFUSED: (
+        "Tell the user plainly that Health on this Avibe is used from its owner's account. "
+        "Do not suggest a workaround."
+    ),
     "device_required": "Several devices can do this: {candidates}. Ask the user which one, then add --device ID.",
     "device_unavailable": (
         "No device of the user can do this now (none linked, switched off in Settings > Devices, or not this "
@@ -735,11 +747,13 @@ def execute(args) -> dict:
         code = getattr(error, "code", None)
         if not isinstance(code, str):
             raise
-        details = dict(getattr(error, "details", None) or {})
+        # A fixed-sentence refusal shows nothing else, so it cannot hint at what exists.
+        details = {} if code in ERROR_SENTENCE else dict(getattr(error, "details", None) or {})
         details.setdefault("request_id", getattr(args, "request_id", None))
         return error_payload(
             code,
             next_for_error(capability, code, details),
+            error=ERROR_SENTENCE.get(code),
             reason=details.get("reason"),
             candidates=details.get("candidates"),
         )

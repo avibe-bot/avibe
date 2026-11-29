@@ -224,3 +224,16 @@ def test_removed_commands_fail_with_one_line_naming_vibe_device(monkeypatch, cap
     assert exit_info.value.code == 2 and err.count("\n") == 1
     body = json.loads(err)
     assert body["code"] == "command_removed" and replacement in body["next"]
+
+
+def test_health_refusal_carries_the_fixed_sentence_and_no_facts(monkeypatch, capsys):
+    """Product's wording, identical whether or not Health is connected; no details leak into the output."""
+
+    refusal = Refusal(cli_device.HEALTH_REFUSED, reason="anything", connected=True)
+    for line in ("vibe device health read", "vibe device health status", "vibe device health connect"):
+        service = FakeService(health_read=refusal, health_status=refusal, create_request=refusal)
+        code, body, _ = run(monkeypatch, capsys, line, service)
+        assert code == 1 and body["error"] == "Health commands are not available with this account on this instance."
+        assert body["next"] == ("Tell the user plainly that Health on this Avibe is used from its owner's account. "
+                                "Do not suggest a workaround.")
+        assert set(body) == {"schema_version", "ok", "kind", "code", "error", "next"}
