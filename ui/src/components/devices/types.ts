@@ -127,7 +127,7 @@ export type Reach =
 
 
 export type AddKind = 'iphone' | 'android' | 'computer';
-/** `remove`: sign the open device out. `health-off`: turn the open device's Health off.
+/** `health-off`: turn the open device's Health off.
  *  `remove-all-remote`: at the computer itself, every remote device. */
 export type DevicesConfirm = 'health-off' | 'turn-off' | 'remove-others' | 'remove-all-remote' | 'this-computer-only' | { unlinkedHealth: string };
 
