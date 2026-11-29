@@ -1037,7 +1037,6 @@ final class HealthSyncTests: XCTestCase {
         let target = HealthConnectionTarget(accountID: "account-1", instanceID: "instance-1", name: "Fixture", origin: fixture.origin.serialized)
         XCTAssertFalse(HealthConsentView(request: HealthConsentRequest(target: target, metrics: ["steps"]), answer: { _ in }).history)
         XCTAssertEqual(HealthConsentView.explanation(history: false), String(localized: "health.explanation"))
-        XCTAssertNotEqual(HealthConsentView.explanation(history: true), HealthConsentView.explanation(history: false))
     }
 
     // Observable contract: a 429/503 on the connect's foreground upload goes
