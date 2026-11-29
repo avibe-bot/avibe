@@ -1131,6 +1131,9 @@ describe('SourceDetailPanel', () => {
       </I18nextProvider></ToastProvider>);
       const refresh = screen.queryByRole('button', { name: locale.t('settings.models.quota.refreshAccount') });
       expect(Boolean(refresh), `${kind} ${detail}`).toBe(offered);
+      // Hub subscriptions and API keys keep `立即测试` beside the cooldown pill; on a
+      // quota/rate-paused Hub subscription it sits alongside `刷新额度`.
+      expect(Boolean(screen.queryByRole('button', { name: locale.t('settings.models.sourceTest.testNow') })), `${kind} ${detail}`).toBe(true);
       if (refresh) {
         await userEvent.click(refresh);
         expect(refreshQuota).toHaveBeenCalledTimes(1);
