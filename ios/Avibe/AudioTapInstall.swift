@@ -6,6 +6,10 @@ import AVFAudio
 /// 11-29, TestFlight 61.1, two crashes in a restart after a configuration
 /// change) or for a bus that already has one. Here that is a thrown error, and
 /// the take ends as it would for any input that will not start.
+///
+/// A refusal unwinds through Swift frames that have no cleanups, so what they
+/// held (the format, the tap block) leaks once per refusal: fine for a take's
+/// start, not for a hot path.
 enum AudioTapInstall {
     struct Refused: Error, Equatable {
         let reason: String
@@ -24,13 +28,20 @@ enum AudioTapInstall {
         }
     }
 
-    /// The format the hardware input has now: after a configuration change
-    /// the input node's output format can still be the old one, and a tap
-    /// installed on that is refused. Nil while the input has no rate or no
-    /// channels (a route still settling).
-    static func hardwareFormat(of input: AVAudioInputNode) -> AVAudioFormat? {
-        let format = input.inputFormat(forBus: 0)
-        guard format.sampleRate > 0, format.channelCount > 0 else { return nil }
-        return format
+    /// The format to tap the input on after a configuration change, its
+    /// engine stopped: the output side's layout (with voice processing on,
+    /// the processed mono, not the raw microphones of the hardware side) at
+    /// the rate the hardware has now (the output side can still have the old
+    /// one, and a tap on that is refused). Nil while the hardware has no rate
+    /// or the output no channels (a route still settling).
+    static func tapFormat(of input: AVAudioInputNode) -> AVAudioFormat? {
+        tapFormat(hardware: input.inputFormat(forBus: 0), output: input.outputFormat(forBus: 0))
+    }
+
+    /// The same, from the input node's two sides.
+    static func tapFormat(hardware: AVAudioFormat, output: AVAudioFormat) -> AVAudioFormat? {
+        guard hardware.sampleRate > 0, output.channelCount > 0 else { return nil }
+        if output.sampleRate == hardware.sampleRate { return output }
+        return AVAudioFormat(standardFormatWithSampleRate: hardware.sampleRate, channels: output.channelCount)
     }
 }

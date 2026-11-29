@@ -1514,12 +1514,12 @@ final class NativeHoldEngineInput: NativeHoldRestartableInput, @unchecked Sendab
     static func state(of engine: AVAudioEngine) -> NativeHoldInputState? {
         let session = AVAudioSession.sharedInstance()
         guard session.isInputAvailable else { return nil }
-        // The hardware's: the node's output format can lag a change.
-        let format = engine.inputNode.inputFormat(forBus: 0)
+        // What a restart would tap: the node's output format can lag a change.
+        let format = AudioTapInstall.tapFormat(of: engine.inputNode)
         return .init(
             port: session.currentRoute.inputs.first?.portType.rawValue ?? "none",
-            rate: Int(format.sampleRate),
-            channels: Int(format.channelCount)
+            rate: format.map { Int($0.sampleRate) } ?? 0,
+            channels: format.map { Int($0.channelCount) } ?? 0
         )
     }
 
@@ -1533,7 +1533,7 @@ final class NativeHoldEngineInput: NativeHoldRestartableInput, @unchecked Sendab
         engine.stop()
         let input = engine.inputNode
         input.removeTap(onBus: 0)
-        guard let format = AudioTapInstall.hardwareFormat(of: input),
+        guard let format = AudioTapInstall.tapFormat(of: input),
               let converter = NativeHoldPCMConverter(input: format)
         else {
             throw AudioTapInstall.Refused(reason: "format")

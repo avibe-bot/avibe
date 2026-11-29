@@ -437,8 +437,9 @@ final class VoiceCaptureEngineRecorder: VoiceCaptureStartingEngine, @unchecked S
         engine.stop()
         let input = engine.inputNode
         input.removeTap(onBus: 0)
-        // The format the hardware has now; a refused tap ends the take.
-        if let format = AudioTapInstall.hardwareFormat(of: input),
+        // The output's layout at the hardware's present rate; a refused tap
+        // ends the take.
+        if let format = AudioTapInstall.tapFormat(of: input),
            let converter = NativeHoldPCMConverter(input: format),
            (try? AudioTapInstall.install(on: input, format: format, block: tap(converter))) != nil {
             engine.prepare()
