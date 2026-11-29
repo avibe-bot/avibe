@@ -536,6 +536,15 @@ ERROR_NEXT = {
     "private_storage_unavailable": _UNAVAILABLE,
     "service_unavailable": "Avibe is not running, so nothing was sent. Tell the user.",
     "invalid_wait": f"Use --wait between 0 and {MAX_WAIT:g} seconds.",
+    "link_revoked": (
+        "This iPhone's connection to Avibe has ended, so nothing was sent. Do not retry or switch phones. "
+        "If the user wants it back, they sign in to this instance in Avibe on that iPhone; then run "
+        "`vibe device list` again."
+    ),
+    "not_found": (
+        "This Avibe version does not offer device commands. Tell the user it needs an Avibe update; do not "
+        "fall back to other commands."
+    ),
 }
 
 #: Guidance attached to a device in ``vibe device list`` for each capability state.

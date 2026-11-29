@@ -140,6 +140,7 @@ def test_create_echoes_the_resolved_clock_time_in_the_device_zone(monkeypatch, c
         ("alarm", "instance_eligibility_unavailable", "legacy_owner_unproven", "nothing was sent; stored data is kept"),
         ("health", "health_read_changed", None, "still arriving on this instance; nothing failed"),
         ("alarm", "device_not_linked", None, "open this instance once in Avibe"),
+        ("alarm", "link_revoked", None, "Do not retry or switch phones"),
         ("alarm", "a_code_added_later", None, "It did not go through (a_code_added_later)"),
     ],
 )
