@@ -1304,6 +1304,10 @@ final class VoiceCaptureController {
                 guard generation == sendGeneration else { return .superseded }
                 return .sent(take.text ?? message)
             }
+            // Begun before and no longer a repeat the instance would know
+            // (past its window, or it never said): it may have arrived, and
+            // a new POST could deliver it twice.
+            if take.entry?.posted == true { return .unknown }
             if take.text == nil {
                 let audio = try Data(contentsOf: audioURL(of: take))
                 take.text = try await take.instance.transcribe(

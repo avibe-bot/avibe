@@ -1444,6 +1444,28 @@ final class VoiceCaptureTests: XCTestCase {
         XCTAssertEqual(messages.delivered, ["hello"])
     }
 
+    /// A lost answer kept past the instance's window is not sent again by
+    /// Retry: a new POST (its late note recomputed) could be a second message.
+    func testALostAnswerPastTheWindowIsNotSentAgainByRetry() async {
+        var clock = Date()
+        let world = World()
+        world.now = { clock }
+        let controller = world.controller()
+        await keepATake(world, controller)
+        world.instance.statusResult = .success(.init(available: true, consent: .granted, dedupeWindow: 2 * 3600))
+        world.instance.postError = Failure.offline
+        await controller.sendKept(.byItself)
+        XCTAssertEqual(controller.unsentCount, 1)
+        let posts = world.instance.captures.count
+
+        clock = clock.addingTimeInterval(61 * 60)
+        world.instance.postError = nil
+        await controller.retry()
+        XCTAssertEqual(world.instance.captures.count, posts, "no second POST")
+        XCTAssertEqual(controller.unsentCount, 0)
+        XCTAssertTrue(world.earlier.last?.contains("sendUnknown") == true, "\(world.earlier)")
+    }
+
     /// A message whose POST was begun when the App ended is never posted
     /// again: it may have arrived. The next message says so.
     func testATakeWhosePostWasBegunIsNotSentAgainAfterARelaunch() async {
