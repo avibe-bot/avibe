@@ -573,8 +573,9 @@ the main Bot acts on the user's computer.
   is deliberate: a process that has made no WebView yet (launched in the
   background for a take) is answered "no cookies" at once by WebKit,
   whatever the store holds, until something has been loaded. If the
-  instance answers 401 `remote_access_login_required` the session is copied
-  once more, once per client, and the request made again. A cookie store that does not answer within
+  instance answers a request 401 `remote_access_login_required`, the
+  session is copied again and that request made once more (a kept take
+  keeps its client, and the account may have signed in since). A cookie store that does not answer within
   3 s at the load fails the request as unreachable (`session no_answer`),
   never as signed out; at the second copy the instance's 401 stands (it
   refused the request before doing anything with it, so a message POST is

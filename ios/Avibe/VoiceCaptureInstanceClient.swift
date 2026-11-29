@@ -71,8 +71,8 @@ struct VoiceCaptureTarget: Equatable {
 /// request made with the App's port closed would leave one that takes the
 /// page at the return (`InstanceSessionCopy`). The store is given the
 /// instance's session cookie from the account's store once its document
-/// has loaded and before any request, and once more if the instance says
-/// there is no session; it has no route of the App, so these requests
+/// has loaded and before any request, and again for a request the instance
+/// answers "no session"; it has no route of the App, so these requests
 /// never pass the App's local listener and go by WebKit's ordinary path,
 /// in front and in the background, whatever the connection choice is. The
 /// store ends with the view.
@@ -136,26 +136,19 @@ final class VoiceCaptureInstanceClient: NSObject, WKNavigationDelegate {
     /// The request the document is being loaded for.
     private var loadingFor = "-"
 
-    /// The account's session was copied once more for a 401: whether that
-    /// has ended, and the copy itself, shared by requests that overlap it.
-    private var sessionCopiedAgain: Task<InstanceSessionCopy.Outcome, Never>?
-    private var sessionCopiedAgainEnded = false
-    /// Copies the host's session from the account's cookie store to this
-    /// client's (`InstanceSessionCopy.copy`; tests give their own answer).
-    private let sessionCopy: SessionCopy
-
-    typealias SessionCopy = @MainActor (
-        _ account: WKHTTPCookieStore, _ client: WKHTTPCookieStore, _ host: String
-    ) async -> InstanceSessionCopy.Outcome
+    /// The account's session being copied once more after the instance said
+    /// there is none: one copy at a time, shared by the requests whose
+    /// refusal overlaps it.
+    private var sessionCopyingAgain: Task<InstanceSessionCopy.Outcome, Never>?
+    /// How often this client's page process has ended.
+    private var contentProcessEnds = 0
 
     init(
         target: VoiceCaptureTarget,
-        dictationID: String = "ios-action-\(UUID().uuidString.lowercased())",
-        sessionCopy: @escaping SessionCopy = { await InstanceSessionCopy.copy(from: $0, to: $1, host: $2) }
+        dictationID: String = "ios-action-\(UUID().uuidString.lowercased())"
     ) {
         self.target = target
         self.dictationID = dictationID
-        self.sessionCopy = sessionCopy
     }
 
     private func gaveUp(_ request: String, _ cause: String) {
@@ -369,9 +362,6 @@ final class VoiceCaptureInstanceClient: NSObject, WKNavigationDelegate {
             gaveUp(label, "closed")
             throw Failure.closed
         }
-        // Whether this request began with the session as it was copied at
-        // the start: only then can copying it once more change its answer.
-        let beganBeforeTheSecondCopy = !sessionCopiedAgainEnded
         try await ensureReady(for: label)
         var bodyString: Any = NSNull()
         if let json {
@@ -380,12 +370,19 @@ final class VoiceCaptureInstanceClient: NSObject, WKNavigationDelegate {
         }
         let response = try await fetch(label, method, path, bodyString, deadline)
         // The instance says there is no session: the copy may be older than
-        // the account's (the page signed in again since this client was
-        // made). The session is copied once more, once per client, and the
-        // request made again: the instance refused the first before doing
-        // anything with it.
-        guard Self.asksForTheSessionAgain(response), beganBeforeTheSecondCopy, !closed, let webView else {
+        // the account's. A take that is kept keeps its client, and the user
+        // may have signed in since it was copied. So the session is copied
+        // again and the request made once more: once for each request (the
+        // instance refused the first before doing anything with it), and
+        // into the store of the document that is current by then (one
+        // whose process ended meanwhile is loaded again, with its own copy).
+        guard Self.asksForTheSessionAgain(response), !closed else {
             return response
+        }
+        try await ensureReady(for: label)
+        guard !closed, let webView else {
+            gaveUp(label, "closed")
+            throw Failure.closed
         }
         let copied = await copySessionAgain(into: webView)
         guard !closed else {
@@ -394,6 +391,7 @@ final class VoiceCaptureInstanceClient: NSObject, WKNavigationDelegate {
         }
         switch copied {
         case .copied:
+            try await ensureReady(for: label)
             return try await fetch(label, method, path, bodyString, deadline)
         case .none:
             // The account has no session either: the instance's answer stands.
@@ -476,27 +474,30 @@ final class VoiceCaptureInstanceClient: NSObject, WKNavigationDelegate {
 
     /// The account's session, copied into `store` (`InstanceSessionCopy`).
     private func copySession(into store: WKWebsiteDataStore) async -> InstanceSessionCopy.Outcome {
-        await sessionCopy(
-            WKWebsiteDataStore(forIdentifier: target.storeIdentifier).httpCookieStore,
-            store.httpCookieStore,
-            target.origin.host
+        await InstanceSessionCopy.copy(
+            from: WKWebsiteDataStore(forIdentifier: target.storeIdentifier).httpCookieStore,
+            to: store.httpCookieStore,
+            host: target.origin.host
         )
     }
 
-    /// The second copy, made once in this client's life and shared by the
-    /// requests whose 401 overlaps it.
+    /// The copy after the instance's "no session": one at a time, shared by
+    /// the requests whose refusal overlaps it. A closed client reads
+    /// nothing of the account's store.
     private func copySessionAgain(into webView: WKWebView) async -> InstanceSessionCopy.Outcome {
-        if let sessionCopiedAgain {
-            return await sessionCopiedAgain.value
+        if let sessionCopyingAgain {
+            return await sessionCopyingAgain.value
         }
         let store = webView.configuration.websiteDataStore
         let copy = Task { @MainActor in
-            let outcome = await self.copySession(into: store)
-            self.sessionCopiedAgainEnded = true
-            return outcome
+            self.closed ? .noAnswer : await self.copySession(into: store)
         }
-        sessionCopiedAgain = copy
-        return await copy.value
+        sessionCopyingAgain = copy
+        let outcome = await copy.value
+        if sessionCopyingAgain == copy {
+            sessionCopyingAgain = nil
+        }
+        return outcome
     }
 
     /// Same-origin fetch from the instance document. A mutating request
@@ -555,7 +556,15 @@ final class VoiceCaptureInstanceClient: NSObject, WKNavigationDelegate {
 
     private func makeReady(for label: String) async throws {
         loadingFor = label
+        let ends = contentProcessEnds
         try await load()
+        // The page's process ended while the session was being copied (the
+        // load itself had finished): not ready over a dead page. The next
+        // request loads again.
+        guard contentProcessEnds == ends else {
+            gaveUp(label, "webcontent")
+            throw Failure.offline
+        }
         ready = true
     }
 
@@ -584,6 +593,13 @@ final class VoiceCaptureInstanceClient: NSObject, WKNavigationDelegate {
         // and with what the store holds only once something has been loaded
         // (measured 2026-11-30, docs/plans/remote-direct-ios.md section 8).
         // Copied before the load, a signed-in account read as signed out.
+        //
+        // A client closed since the load finished (a sign-out, an account
+        // change) reads nothing of the account's store.
+        guard !closed else {
+            gaveUp(loadingFor, "closed")
+            throw Failure.closed
+        }
         let copied = await copySession(into: store)
         guard !closed else {
             gaveUp(loadingFor, "closed")
@@ -642,6 +658,7 @@ final class VoiceCaptureInstanceClient: NSObject, WKNavigationDelegate {
     nonisolated func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         Task { @MainActor in
             ready = false
+            contentProcessEnds += 1
             gaveUp(loadingFor, "webcontent")
             finishLoad(.failure(Failure.offline))
         }
