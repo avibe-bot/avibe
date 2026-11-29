@@ -20,7 +20,15 @@
 //! (the lock puts its cover into a window's content as soon as the window has
 //! one, and takes the keyboard on purpose), and anything else that was given
 //! it deliberately. The window itself and tao's content view are nobody in
-//! particular: they are what a window has before anyone is chosen.
+//! particular: they are what a window has before anyone is chosen. This is
+//! the cautious form of "only a page or the lock's cover holds the keyboard":
+//! any other view of the window that holds it is left alone too, as today.
+//!
+//! One thing can undo it: tao makes its content view the first responder
+//! again whenever a window's style mask is set (resizable, minimizable,
+//! closable, decorations, simple fullscreen). The shell sets none of these
+//! on a window after it is built; one that starts to must give the page the
+//! keyboard again afterwards.
 //!
 //! The cover remembers who held the keyboard before it, and gives it back at
 //! unlock. For a window covered before its page was given the keyboard, that
