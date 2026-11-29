@@ -7,6 +7,7 @@ on:
     paths:
       - ".github/workflows/appstore-shots.yml"
       - "ui/design/frames/appstore/**"
+      - ".github/appstore/**"
 
 permissions:
   contents: read
@@ -32,6 +33,13 @@ jobs:
         run: |
           npm run design:shot -- appstore --scale 3 --lang en --out "$RUNNER_TEMP/shots/en"
           npm run design:shot -- appstore --scale 3 --lang zh --out "$RUNNER_TEMP/shots/zh"
+      - name: Captions
+        run: |
+          sudo apt-get install -y -q fonts-noto-cjk >/dev/null
+          python3 -m pip install -q pillow
+          ls -R "$RUNNER_TEMP/shots" | head -40
+          python3 .github/appstore/captions.py "$RUNNER_TEMP/shots/en" en "$RUNNER_TEMP/shots/captioned"
+          python3 .github/appstore/captions.py "$RUNNER_TEMP/shots/zh" zh "$RUNNER_TEMP/shots/captioned"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: appstore-shots
