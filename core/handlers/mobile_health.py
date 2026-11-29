@@ -46,6 +46,15 @@ def live_owner(config=None):
 
 
 def current_identity(store: MobileStore, *, retire=True, service_sweep=False) -> dict:
+    return _checked_identity(store, retire=retire, service_sweep=service_sweep)[0]
+
+
+def refresh_health_owner(store: MobileStore) -> bool:
+    """Return this sweep's publication outcome, never infer it from an older slot."""
+    return _checked_identity(store, retire=True, service_sweep=True)[1]
+
+
+def _checked_identity(store, *, retire, service_sweep):
     """Only live owner proof can migrate or retire an enrollment."""
     from config.v2_config import V2Config, config_file_lock
     from vibe.account_session_revoke import pairing_epoch
@@ -62,7 +71,15 @@ def current_identity(store: MobileStore, *, retire=True, service_sweep=False) ->
     if service_sweep:
         from storage import mobile_read_proof
         reservation = mobile_read_proof.reserve(store, config, observed)
+    published = False
     identity = live_owner(config)
+    if reservation:
+        from core import device_channel_release
+        if device_channel_release.SHIPS_V1:
+            # This GET establishes ownership only. Even failed legacy Health
+            # reconciliation below must not turn a link-only owner into consent.
+            from storage.device_link_read_proof import publish_base
+            published = bool(publish_base(reservation, identity))
     # External I/O never owns local locks. Preserve both epoch and enrollment fences.
     with config_file_lock():
         current = V2Config.load()
@@ -80,7 +97,7 @@ def current_identity(store: MobileStore, *, retire=True, service_sweep=False) ->
             reconcile_live_owner(store, identity, observed, retire, None, None)
         if reservation:
             mobile_read_proof.publish(store, reservation, identity)
-    return identity
+    return identity, published
 
 
 def reconcile_live_owner(store, identity, observed, retire, conn, binding):

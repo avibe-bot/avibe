@@ -21,6 +21,7 @@ import threading
 from config import paths
 from config.atomic_io import write_atomic
 from config.v2_config import V2Config, config_file_lock
+from core import device_channel_release
 from core.mobile_health_contract import MobileError
 from storage.mobile_store import MobileStore, mobile_store_path
 from vibe.account_session_revoke import pairing_epoch
@@ -76,7 +77,17 @@ def _optional(fn):
 @_optional
 def invalidate_device_locked(mid):
     """At full disconnect/owner-check intent, even if the worker later expires."""
-    if _slot().get('device') == mid:
+    record = _slot()
+    if device_channel_release.SHIPS_V1:
+        # A live Health pause cancels any in-flight endorsement, even when its
+        # candidate is not yet on disk. Never manufacture a positive by editing
+        # a malformed reservation. A valid base still says nothing about Health.
+        if record:
+            if _age(record) is None:
+                write_atomic(_path(), '{}')
+            else:
+                write_atomic(_path(), json.dumps({**record, 'attempt': secrets.token_hex(16), 'health': None}))
+    elif record.get('device') == mid:
         write_atomic(_path(), '{}')
 
 
@@ -157,12 +168,17 @@ def _well_formed(record):
 
     scope = record.get('scope')
     started = record.get('verified')
-    return (set(record) == {'scope', 'device', 'subject', 'pid', 'generation', 'attempt', 'verified', 'grant', 'intent', 'association'}
-            and isinstance(scope, list) and len(scope) == 3 and text(scope[0])
-            and (record['association'] is None or hex_key(record['association'], 64))
-            and (record['intent'] == 'initial' or hex_key(record['intent'], 32)) and hex_key(record['grant'], 64)
+    if device_channel_release.SHIPS_V1:
+        from storage import device_link_read_proof as links
+        shape = links.well_formed(record)
+    else:
+        shape = (set(record) == {'scope', 'device', 'subject', 'pid', 'generation', 'attempt', 'verified', 'grant', 'intent', 'association'}
+                 and (record['association'] is None or hex_key(record['association'], 64))
+                 and (record['intent'] == 'initial' or hex_key(record['intent'], 32)) and hex_key(record['grant'], 64)
+                 and text(record['device']))
+    return (shape and isinstance(scope, list) and len(scope) == 3 and text(scope[0])
             and hex_key(scope[1], 64) and hex_key(scope[2], 64)
-            and text(record['device']) and text(record['subject']) and text(record['generation'])
+            and text(record['subject']) and text(record['generation'])
             and type(record['pid']) is int and 0 < record['pid'] <= 2**31 - 1
             and hex_key(record['attempt'], 32)
             and type(started) in (int, float) and 0 <= started < 2**63 and math.isfinite(started))
@@ -184,6 +200,9 @@ def _age(record):
 @_optional
 def reserve(store, config, observed):
     """Only a paired service sweep reserves; preserve a still-valid prior proof during I/O."""
+    if device_channel_release.SHIPS_V1:
+        from storage import device_link_read_proof as links
+        return links.reserve(config, store, observed)
     pid = os.getpid()
     generation = _generation(pid)
     if not generation:
@@ -223,6 +242,9 @@ def _private_admits(record, db):
 def publish(store, reservation, identity):
     if not reservation:
         return
+    if device_channel_release.SHIPS_V1:
+        from storage import device_link_read_proof as links
+        return links.endorse(store, reservation)
     record, started = reservation
     if identity['owner_subject'] != record['subject'] or identity['id'] != record['scope'][0]:
         return
@@ -244,6 +266,7 @@ class _Miss(Exception):
 class ReadAdmission:
     def __init__(self, record):
         self.record = record
+        self.health = {**record, **(record['health'] or {})} if device_channel_release.SHIPS_V1 else record
 
     def check_external(self):
         record = self.record
@@ -257,12 +280,12 @@ class ReadAdmission:
 
     def check_producer(self, db, device):
         # Bind the actual producing row, not just a second active-device lookup.
-        if not device or device['id'] != self.record['device']:
+        if not device or device['id'] != self.health['device']:
             raise _Miss
         self.check_private(db)
 
     def check_private(self, db):
-        if not _private_admits(self.record, db):
+        if not _private_admits(self.health, db):
             raise _Miss
 
     def check_release(self, db):
@@ -305,6 +328,13 @@ def _association(reg, mid):
 
 
 def _registry_admits(record, reg):
+    if device_channel_release.SHIPS_V1:
+        from storage import device_link_read_proof as links
+        return links.health_admits(reg, record)
+    return _legacy_registry_admits(record, reg)
+
+
+def _legacy_registry_admits(record, reg):
     mid = record['device']
     return (not _retired(reg, record['scope'][2]) and not _pending(reg, mid)
             and _intent_generation(reg, mid) == record['intent'] and _association(reg, mid) == record['association'])
@@ -330,12 +360,31 @@ def _validated_locked(record, scope, registry, db):
 
 @_optional
 def validate_schedule_proof_locked(config, registry_conn, *, health_conn=None) -> OwnerProof | None:
-    """Schedule only. Caller holds config → registry BEGIN IMMEDIATE → private writer.
+    """Schedule only. Call first in a fresh, explicit registry transaction under the config lock.
 
+    A channel reader can use BEGIN; a mutation retains its write transaction.
     Do not carry the result outside the releasing transaction. While the witness
     is a Health enrollment, its private writer transaction must still be held.
     No network, new transactions, migration or value-row access.
     """
+    if device_channel_release.SHIPS_V1:
+        from sqlalchemy.exc import DBAPIError
+        from storage import device_link_read_proof as links
+        try:
+            raw = (registry_conn if isinstance(registry_conn, sqlite3.Connection)
+                   else registry_conn.connection.driver_connection)
+            if not raw.in_transaction:
+                return None  # SQLAlchemy's logical autobegin alone does not pin SQLite.
+            scope = _scope(V2Config.load())
+            record = _slot()
+            if not scope or scope != _scope(config) or scope != record.get('scope') or not _well_formed(record):
+                return None
+            if not links.base_admits(registry_conn, record) or _slot() != record:
+                return None
+            age = _age(record)
+            return None if age is None else OwnerProof(scope[0], scope[2], scope[1], record['subject'], age)
+        except DBAPIError:
+            return None  # The caller owns the transaction and its rollback.
     if health_conn is None or not health_conn.in_transaction:
         return None
     scope = _scope(V2Config.load())  # Caller may have loaded its config before acquiring the fence.
@@ -348,10 +397,13 @@ _flight_lock = threading.Lock()
 _flight: Future | None = None
 
 
-def refresh_service_proof(store=None) -> bool:
+def refresh_service_proof(store=None, *, periodic=False) -> bool:
     """Controller only. An eligibility sweep and overlapping misses share its one GET."""
     from core.handlers.mobile_health import current_identity
 
+    if device_channel_release.SHIPS_V1:
+        from storage.device_link_read_proof import coordinated_refresh
+        return coordinated_refresh(store, periodic=periodic)
     global _flight
     scheduled = store is not None
     if not scheduled and not current_process_owns_service_instance():
@@ -399,7 +451,13 @@ def _ready_hint(store, proof):
 
 def prepare_schedule_proof() -> bool:
     """Outside all locks, only after local schedule/caller/link preflight. Not authority."""
-    if local_result(_ready_hint):
+    if device_channel_release.SHIPS_V1:
+        from storage import device_link_read_proof as links
+        if links.ready():
+            return True
+        if not links.has_witness():
+            return False
+    elif local_result(_ready_hint):
         return True
     if current_process_owns_service_instance():
         return refresh_service_proof()
