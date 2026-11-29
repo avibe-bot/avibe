@@ -231,6 +231,42 @@ async def test_timeout_kills_the_tree_including_background_children(tmp_path, ma
     assert _process_gone(int((tmp_path / "bg.pid").read_text()))
 
 
+async def test_progress_ticks_do_not_restart_job_wait(tmp_path, make_ctx, monkeypatch):
+    host = _host(tmp_path)
+    waits = 0
+    real_wait = host.wait
+
+    async def counted_wait(*args, **kwargs):
+        nonlocal waits
+        waits += 1
+        return await real_wait(*args, **kwargs)
+
+    monkeypatch.setattr(host, "wait", counted_wait)
+    # Release the real command only after multiple quiet progress ticks, not after a
+    # wall-clock delay that might elapse before the first poll on a busy machine.
+    polls = 0
+    real_poll = bash_module.JobOutput.poll_off_loop
+    finish = tmp_path / "finish"
+
+    async def counted_poll(output):
+        nonlocal polls
+        changed = await real_poll(output)
+        polls += 1
+        if polls == 5:
+            finish.touch()
+        return changed
+
+    monkeypatch.setattr(bash_module.JobOutput, "poll_off_loop", counted_poll)
+    result = await BashTool(TrackingJobHost(host)).execute(
+        {"command": "while [ ! -f finish ]; do sleep 0.05; done; echo final", "timeout": 10},
+        make_ctx(on_progress=lambda _: None),
+    )
+
+    assert result_text(result) == "final\n"
+    assert polls >= 5
+    assert waits == 1
+
+
 async def test_abort_kills_the_command(tmp_path, make_ctx):
     cancel = CancelToken()
     seen = []
@@ -416,7 +452,7 @@ async def test_the_foreground_window_hands_over_and_the_command_runs_once(tmp_pa
 
 
 class SteppedClock:
-    """``bash``'s monotonic clock, moved only by the test; ``read`` is set each time ``bash`` looks at it."""
+    """The job host's monotonic wait clock, moved only by the test."""
 
     def __init__(self) -> None:
         self.now = 0.0
@@ -430,12 +466,12 @@ class SteppedClock:
 async def test_watch_true_returns_at_once(tmp_path, make_ctx, monkeypatch):
     """At the 0.5 s grace after the command may run, however long the launch itself took."""
     clock = SteppedClock()
-    monkeypatch.setattr(bash_module, "time", clock)
     host = _host(tmp_path, Watches())
     real_start = host.start
 
     async def slow_start(*args, **kwargs):
         job_id = await real_start(*args, **kwargs)
+        monkeypatch.setattr(jobs_module, "time", clock)
         clock.now = 100.0  # the launch took 100 s; the grace counts from here
         return job_id
 
@@ -455,7 +491,7 @@ async def test_watch_true_returns_at_once(tmp_path, make_ctx, monkeypatch):
             assert not running.done(), running.result()  # a call that failed to start
             await next_read()
         clock.now = 100.49
-        # bash reads 100.49, then comes back for another reading: it decided to keep waiting.
+        # The host reads 100.49, then comes back for another reading: it decided to keep waiting.
         await next_read()
         await next_read()
         assert not running.done()
@@ -463,6 +499,7 @@ async def test_watch_true_returns_at_once(tmp_path, make_ctx, monkeypatch):
         result = await asyncio.wait_for(running, timeout=10)
     finally:
         running.cancel()
+        monkeypatch.setattr(jobs_module, "time", time)  # Real clock for cleanup.
 
     assert result_text(result).startswith("Command is still running and is now Watch wch_1.")
     assert host.status(result.details["job_id"]).state == "running"
@@ -478,6 +515,40 @@ async def test_watch_true_keeps_the_result_of_a_command_that_already_ended(tmp_p
 
     assert result.is_error
     assert result_text(result) == "(no output)\n\nCommand exited with code 3"
+    assert watches.by_job == {}
+
+
+async def test_handover_rechecks_a_command_that_ended_during_output_refresh(tmp_path, make_ctx, monkeypatch):
+    watches = Watches()
+    host = _host(tmp_path, watches)
+    refreshing = asyncio.Event()
+    window_ended = asyncio.Event()
+    real_wait, real_poll = host.wait, bash_module.JobOutput.poll_off_loop
+    finish = tmp_path / "finish"
+
+    async def wait(job_id, *, deadline_s):
+        # Ensure the refresh spans the host's window, even on a busy machine.
+        await hang_guard.within(refreshing.wait(), "output refresh to start")
+        status = await real_wait(job_id, deadline_s=deadline_s)
+        window_ended.set()
+        return status
+
+    async def poll(output):
+        refreshing.set()
+        await hang_guard.within(window_ended.wait(), "foreground window to expire")
+        finish.touch()
+        job_id = host.find_job(instance())
+        await hang_guard.until(lambda: host.status(job_id).state == "exited", "command to exit during refresh")
+        return await real_poll(output)
+
+    monkeypatch.setattr(host, "wait", wait)
+    monkeypatch.setattr(bash_module.JobOutput, "poll_off_loop", poll)
+    result = await BashTool(host, foreground_window_s=0.05).execute(
+        {"command": "while [ ! -f finish ]; do sleep 0.05; done; echo done", "timeout": 10},
+        make_ctx(on_progress=lambda _: None),
+    )
+
+    assert result_text(result) == "done\n"
     assert watches.by_job == {}
 
 

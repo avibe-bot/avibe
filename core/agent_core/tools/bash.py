@@ -14,11 +14,9 @@ import asyncio
 import logging
 import os
 import re
-import time
 from datetime import datetime, timezone
 from typing import Any, Mapping, Optional
 
-from core.agent_core.cancel import CancelToken
 from core.agent_core.messages import ToolCallBlock
 from core.agent_core.tools.args import (
     ToolInputError,
@@ -347,20 +345,12 @@ class BashTool:
             return error_result(f"Could not start the command: {os_reason(exc)}.")
 
         # The handover clock starts once the command may run, so the launch never counts against it.
-        started = time.monotonic()
         output = JobOutput(self._jobs, job_id)
         # watch=true still lets a command that ends at once report its own result instead of becoming a Watch.
-        handover_at = min(self._window_s, _WATCH_GRACE_S) if watch else self._window_s
+        window: Optional[float] = min(self._window_s, _WATCH_GRACE_S) if watch else self._window_s
         handover_error: Optional[Exception] = None
-        last_progress = ""
         while True:
-            elapsed = time.monotonic() - started
-            hand_over = handover_error is None and elapsed >= handover_at
-            # A handover is decided only after a fresh status: a command that already ended keeps its own result.
-            slice_s = 0.0 if hand_over else _PROGRESS_INTERVAL_S
-            if handover_error is None:
-                slice_s = min(slice_s, max(0.0, handover_at - elapsed))
-            status = await self._wait_or_cancel(job_id, slice_s, ctx.cancel)
+            status = await self._wait_in_foreground(job_id, window, ctx, output)
 
             if status is not None and status.state == "gone":
                 # Whoever stopped the job recorded why; the job host or its wrapper may have stopped it first.
@@ -375,17 +365,10 @@ class BashTool:
             if ctx.cancel.cancelled:
                 await self._jobs.kill(job_id, reason=STOP_ABORTED)
                 return await stopped_result(output, ABORTED_LINE)
-            if hand_over:
-                watch_id, handover_error = await self._hand_over(job_id)
-                if watch_id is not None:
-                    return await handover_result(output, watch_id)
-                continue
-            # Off the event loop: following a flood of output costs CPU every Session would otherwise wait on.
-            if ctx.on_progress is not None and await output.poll_off_loop():
-                tail = output.snapshot().content
-                if tail != last_progress:
-                    last_progress = tail
-                    ctx.on_progress(tail)
+            watch_id, handover_error = await self._hand_over(job_id)
+            if watch_id is not None:
+                return await handover_result(output, watch_id)
+            window = None  # No Watch owns it: keep following until it ends or is stopped.
 
     async def _hand_over(self, job_id: str) -> tuple[Optional[str], Optional[Exception]]:
         """``(watch_id, None)``, or ``(None, error)`` when no Watch owns the job and it stays in the foreground.
@@ -405,17 +388,36 @@ class BashTool:
         logger.info("Job %s stays in the foreground: %s", job_id, error)
         return None, error
 
-    async def _wait_or_cancel(self, job_id: str, seconds: float, cancel: CancelToken) -> Optional[JobStatus]:
-        """The job's status after at most ``seconds``, or ``None`` as soon as ``cancel`` fires."""
-        if cancel.cancelled:
+    async def _wait_in_foreground(
+        self, job_id: str, window: Optional[float], ctx: ToolContext, output: JobOutput
+    ) -> Optional[JobStatus]:
+        """Keep the completion wait (and its probe backoff) alive across output refreshes."""
+        if ctx.cancel.cancelled:
             return None
-        waiting = asyncio.ensure_future(self._jobs.wait(job_id, deadline_s=seconds))
-        cancelled = asyncio.ensure_future(cancel.wait())
+        waiting = asyncio.create_task(self._jobs.wait(job_id, deadline_s=window))
+        cancelled = asyncio.create_task(ctx.cancel.wait())
+        last_progress = ""
+        tick = _PROGRESS_INTERVAL_S if ctx.on_progress is not None else None
         try:
-            await asyncio.wait({waiting, cancelled}, return_when=asyncio.FIRST_COMPLETED)
+            while not ctx.cancel.cancelled:
+                done, _ = await asyncio.wait({waiting, cancelled}, timeout=tick, return_when=asyncio.FIRST_COMPLETED)
+                if done:
+                    break
+                if ctx.on_progress is not None and await output.poll_off_loop():
+                    tail = output.snapshot().content
+                    if tail != last_progress:
+                        last_progress = tail
+                        ctx.on_progress(tail)
+                if waiting.done():
+                    # If the window ended *during* a slow output refresh, its running status may
+                    # be stale. Probe once at handover rather than detach a command that finished.
+                    if waiting.result().state == "running" and not ctx.cancel.cancelled:
+                        waiting = asyncio.create_task(self._jobs.wait(job_id, deadline_s=0))
+                        await asyncio.wait({waiting, cancelled}, return_when=asyncio.FIRST_COMPLETED)
+                    break
         finally:
             for task in (waiting, cancelled):
                 if not task.done():
                     task.cancel()
             await asyncio.gather(waiting, cancelled, return_exceptions=True)
-        return waiting.result() if waiting.done() and not waiting.cancelled() else None
+        return None if waiting.cancelled() else waiting.result()
