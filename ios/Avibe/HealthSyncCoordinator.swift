@@ -121,7 +121,9 @@ final class HealthSyncCoordinator: ObservableObject {
     private var wakeID = UUID().uuidString
     private var wakeStartedAt = Date.distantPast
     private func beginWake(ifOlderThan age: TimeInterval = 0) {
-        guard now().timeIntervalSince(wakeStartedAt) >= age else { return }
+        // A resume always begins one; a clock set back never pins the old wake.
+        let elapsed = now().timeIntervalSince(wakeStartedAt)
+        guard age == 0 || elapsed >= age || elapsed < 0 else { return }
         wakeID = UUID().uuidString
         wakeStartedAt = now()
     }
