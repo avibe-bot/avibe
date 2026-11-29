@@ -7060,43 +7060,11 @@ _DETECT_CLI_INFLIGHT: dict[tuple[Any, ...], _InflightDictEntry] = {}
 _ANTIGRAVITY_AUTH_INFLIGHT: dict[tuple[Any, ...], _InflightDictEntry] = {}
 
 
-def _antigravity_auth_generation_path() -> Path:
-    return paths.get_state_dir() / "antigravity-auth-generation"
-
-
-def _read_antigravity_auth_generation() -> str:
-    try:
-        return _antigravity_auth_generation_path().read_text(encoding="utf-8").strip()
-    except OSError:
-        return ""
-
-
-def bump_antigravity_auth_epoch() -> None:
-    """Invalidate in-flight Antigravity passive auth probes after auth cutovers."""
-    generation = uuid.uuid4().hex
-    path = _antigravity_auth_generation_path()
-    tmp_path: Optional[str] = None
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(
-            "w",
-            dir=path.parent,
-            encoding="utf-8",
-            delete=False,
-            prefix=".antigravity-auth-generation-",
-        ) as tmp_file:
-            tmp_path = tmp_file.name
-            tmp_file.write(f"{generation}\n")
-            tmp_file.flush()
-        os.replace(tmp_path, path)
-        tmp_path = None
-    except OSError as exc:
-        logger.warning("Failed to persist Antigravity auth generation marker: %s", exc)
-        if tmp_path:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
+from modules.agents.antigravity.auth import (
+    antigravity_auth_generation_path as _antigravity_auth_generation_path,
+    bump_antigravity_auth_epoch as bump_antigravity_auth_epoch,
+    read_antigravity_auth_generation as _read_antigravity_auth_generation,
+)
 
 
 async def _coalesce_inflight_dict(

@@ -10,6 +10,7 @@ import subprocess
 from pathlib import Path
 
 from modules.agents.catalog import AGENT_BACKEND_REGISTRY
+from vibe.cli_repair import native_vendor_install_target
 from vibe.desktop_backends import is_desktop_backend_path, resolve_published_desktop_backend
 
 logger = logging.getLogger(__name__)
@@ -260,6 +261,10 @@ def _candidate_cli_paths(
                 home / ".local" / "bin" / "opencode",
             ]
         )
+    elif binary == "agy" or (os.name == "nt" and binary.lower() in {"agy", "agy.exe"}):
+        native_target = native_vendor_install_target("antigravity", home=home)
+        if native_target is not None:
+            candidates.append(native_target)
 
     common_candidates = [
         home / ".local" / "bin" / binary,

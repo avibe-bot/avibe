@@ -201,3 +201,24 @@ def test_probe_uses_private_backend_environment_supplier(tmp_path, monkeypatch):
     monkeypatch.setattr(desktop_backends, "desktop_backend_subprocess_environment", environment)
     health = asyncio.run(probe_cli("codex", str(executable), env=fixture_env(tmp_path)))
     assert health.status == "ok" and supplied == [("codex", str(executable))]
+
+
+def test_probe_cli_disables_antigravity_auto_update_for_non_desktop_without_mutating_env(tmp_path):
+    executable = make_cli(
+        tmp_path,
+        'import os\nprint("1.2.3" if os.environ.get("AGY_CLI_DISABLE_AUTO_UPDATE") == "true" else "auto-update-enabled")\n',
+    )
+    caller_env = fixture_env(tmp_path)
+    caller_env.pop("AGY_CLI_DISABLE_AUTO_UPDATE", None)
+    parent_before = os.environ.get("AGY_CLI_DISABLE_AUTO_UPDATE")
+
+    health = asyncio.run(probe_cli("antigravity", str(executable), env=caller_env))
+    assert health.status == "ok" and health.version == "1.2.3"
+    assert "AGY_CLI_DISABLE_AUTO_UPDATE" not in caller_env
+    assert os.environ.get("AGY_CLI_DISABLE_AUTO_UPDATE") == parent_before
+
+    caller_env_false = {**caller_env, "AGY_CLI_DISABLE_AUTO_UPDATE": "false"}
+    health_override = asyncio.run(probe_cli("antigravity", str(executable), env=caller_env_false))
+    assert health_override.status == "ok" and health_override.version == "1.2.3"
+    assert caller_env_false["AGY_CLI_DISABLE_AUTO_UPDATE"] == "false"
+    assert os.environ.get("AGY_CLI_DISABLE_AUTO_UPDATE") == parent_before
