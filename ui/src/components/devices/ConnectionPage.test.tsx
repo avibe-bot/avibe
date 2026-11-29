@@ -675,6 +675,17 @@ describe('ConnectionPage · binding again', () => {
     expect(screen.queryByRole('button', { name: '解除绑定' })).toBeNull();
   });
 
+  it('says unbinding clears Health history kept with no phone linked', async () => {
+    vi.spyOn(devicesApi, 'address').mockResolvedValue(address({ healthConnected: false, healthHeld: true }));
+    vi.spyOn(devicesApi, 'unbindPreview').mockResolvedValue('unbind-1');
+    vi.spyOn(devicesApi, 'devices').mockResolvedValue({ devices: [], unlinkedHealth: [], signedOut: [], bulk: null });
+    mount();
+
+    fireEvent.click(await screen.findByRole('button', { name: '解除绑定' }));
+    const dialog = await screen.findByRole('dialog');
+    expect(dialog.textContent).toContain('已同步的健康数据会清掉');
+  });
+
   it('follows binding as a new computer whose answer was lost, and goes on to Devices once it is unbound', async () => {
     vi.spyOn(devicesApi, 'rebind').mockResolvedValue({ state: 'asNewOffered', reason: 'predecessor_unrecoverable' });
     vi.spyOn(devicesApi, 'rebindClaim').mockResolvedValue({ state: 'error', code: 'installation_unverified', reasonCode: 'predecessor_unrecoverable' });

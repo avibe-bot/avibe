@@ -1286,7 +1286,7 @@ def describe() -> dict[str, Any]:
     if binding is None:
         return {"ok": True, "hostname": None, "public_url": None, "eligible": False, "ineligible_reason": reason,
                 "hold_days": None, "release_at_if_changed_now": None, "operation": None, "state_error": None,
-                "unrecognized_change": None, "cleanup": [], "health": {"connected": False, "cleanup": "none"}}
+                "unrecognized_change": None, "cleanup": [], "health": {"connected": False, "held": False, "cleanup": "none"}}
     state = _load_state(binding.instance_id)
     read_at = state.get("state_read_at")
     # One way to read per opening of the page, never two.
@@ -1363,8 +1363,8 @@ def describe() -> dict[str, Any]:
         "state_error": _standing_refusal_for(binding),
         "unrecognized_change": state.get("unrecognized_change"),
         "cleanup": cleanup,
-        # Read by unbind: true while a full revoke would clear anything.
-        "health": {"connected": _health_held(), "cleanup": "pending" if health_pending else "none"},
+        # connected: an address change ends a link; held: unbind (a full revoke) clears something.
+        "health": {"connected": _health_connected(), "held": _health_held(), "cleanup": "pending" if health_pending else "none"},
     }
 
 
