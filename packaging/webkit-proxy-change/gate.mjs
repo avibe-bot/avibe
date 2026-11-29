@@ -62,8 +62,15 @@ export function makeGate(distDir, log) {
     request(req, res, details) {
       const via = details.proxyConnection ? 'direct' : 'other';
       const p = details.path;
+      // The instance's session cookie, as `vibe/remote_access.py` sets it:
+      // host-only, HttpOnly, Secure. Only whether a request carried it is
+      // logged.
+      const sessionCookie = /(^|;\s*)__Host-vibe_remote_session=/.test(req.headers.cookie ?? '');
+      if (!sessionCookie) {
+        res.setHeader('set-cookie', '__Host-vibe_remote_session=gate-session; Path=/; Secure; HttpOnly; SameSite=Lax');
+      }
       log('gate_request', {
-        ...details, via, page: req.headers['x-avibe-page'] ?? null,
+        ...details, via, sessionCookie, page: req.headers['x-avibe-page'] ?? null,
         fetchMode: req.headers['sec-fetch-mode'] ?? null, fetchDest: req.headers['sec-fetch-dest'] ?? null,
       });
       // `/api/gate-slow?ms=`: a request the test starts itself and that is

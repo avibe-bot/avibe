@@ -64,6 +64,7 @@ private final class Browser: NSObject, WKNavigationDelegate {
     private(set) var contentTerminations = 0
     var warmedConnection: String?
     private var otherView: WKWebView?
+    private var otherStore: WKWebsiteDataStore?
 
     init(fixture: ProbeCase, anchor: SecCertificate, initialRoute: String? = nil, userScript: String? = nil) {
         self.fixture = fixture
@@ -119,13 +120,17 @@ private final class Browser: NSObject, WKNavigationDelegate {
     /// is kept: the App's own hidden client (a voice take, the Lock Screen
     /// card's registration) is such a view. Nothing waits for it; the
     /// stand-in instance says whether and how its request arrived.
-    func otherViewLoad(_ path: String) {
+    ///
+    /// `host`: another host than the case's (the parent domain, as avibe.bot
+    /// is to an instance). `privateStore`: the view is on the store
+    /// `seedPrivateStore()` made, not on the page's.
+    func otherViewLoad(_ path: String, host: String? = nil, privateStore: Bool = false) {
         let configuration = WKWebViewConfiguration()
-        configuration.websiteDataStore = store
+        configuration.websiteDataStore = privateStore ? (otherStore ?? .nonPersistent()) : store
         let other = WKWebView(frame: .zero, configuration: configuration)
         other.navigationDelegate = self
         otherView = other
-        other.load(URLRequest(url: URL(string: "https://\(fixture.host)\(path)")!))
+        other.load(URLRequest(url: URL(string: "https://\(host ?? fixture.host)\(path)")!))
     }
 
     /// The other view is released, as the App releases its client.
@@ -133,6 +138,28 @@ private final class Browser: NSObject, WKNavigationDelegate {
         otherView?.navigationDelegate = nil
         otherView = nil
     }
+
+    /// Option 2: a store that exists only in memory, with no route, given
+    /// the one session cookie of the case's host from the page's store
+    /// through WebKit's cookie store. Says how many cookies the page's
+    /// store had, how many matched, how many the private store then holds,
+    /// and the copied cookie's attributes; never its value.
+    func seedPrivateStore() async -> [String: Any] {
+        let all = await store.httpCookieStore.allCookies()
+        let own = all.filter { $0.name == "__Host-vibe_remote_session" && $0.domain == fixture.host }
+        let target = WKWebsiteDataStore.nonPersistent()
+        for cookie in own { await target.httpCookieStore.setCookie(cookie) }
+        let copied = await target.httpCookieStore.allCookies()
+        otherStore = target
+        let attributes = copied.first.map {
+            "httpOnly=\($0.isHTTPOnly) secure=\($0.isSecure) session=\($0.expiresDate == nil) path=\($0.path) domain=\($0.domain == fixture.host ? "host" : "other")"
+        } ?? "none"
+        return ["ok": own.count == 1 && copied.count == 1, "pageCookies": all.count, "matched": own.count,
+                "copied": copied.count, "attributes": attributes]
+    }
+
+    /// The private store is released, as the App releases it with its client.
+    func privateStoreRelease() { otherStore = nil }
 
     /// Hides or shows the WebView's window, as the App leaving and coming
     /// back does to its page. If WebKit does not report that to the page
@@ -291,7 +318,8 @@ private final class Browser: NSObject, WKNavigationDelegate {
         completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
     ) {
         guard challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
-              challenge.protectionSpace.host.hasSuffix(".webkit-proxy.test"),
+              challenge.protectionSpace.host.hasSuffix(".webkit-proxy.test")
+                || challenge.protectionSpace.host == "webkit-proxy.test",
               let trust = challenge.protectionSpace.serverTrust
         else { completionHandler(.performDefaultHandling, nil); return }
         SecTrustSetPolicies(trust, SecPolicyCreateSSL(true, challenge.protectionSpace.host as CFString))
@@ -938,6 +966,113 @@ final class WebKitProxyChangeTests: XCTestCase {
             } catch { failure = error }
             browser.otherViewRelease()
             await browser.route("direct", allowFailover: true)
+            let reopened = try await control("/proxy-listener?state=open&host=\(fixture.host)")
+            if failure != nil { await browser.record("listener-open", reopened) }
+            if let failure { throw failure }
+        case "gatePrivateStore", "gatePrivateStoreBusy", "gateParentHost":
+            // Option 2. With no fail-over on the route in the background
+            // (#4504), a request the App itself makes there must not leave a
+            // connection that takes the page at the return.
+            // `gatePrivateStore…`: the App's hidden client is on a store of
+            // its own, in memory, with no route, seeded with the session
+            // cookie; the route is NOT opened again for it. `…Busy`: the
+            // page has reads in flight when the App leaves. Asked again
+            // once the page is back in front.
+            // `gateParentHost`: the account's own WebView, on the page's
+            // store, asks the parent domain (push management), with
+            // fail-over opened again for it. The parent shares the host's
+            // address and certificate here, which is the case HTTP/2 lets
+            // one connection serve both: does the page ride it afterwards?
+            let parent = fixture.action == "gateParentHost"
+            let busy = fixture.action == "gatePrivateStoreBusy"
+            await browser.route("direct", allowFailover: fixture.allowFailover ?? true)
+            try await browser.open(fixture.path ?? "/")
+            try await gateSettle(browser, "loaded")
+            let loaded = try await control("/gate-summary?host=\(fixture.host)&since=0")
+            await browser.record("before-background", loaded)
+            guard (loaded["requests"] as? Int ?? 0) > 0, loaded["origin"] as? Int == 0
+            else { throw ProbeError("the page did not load through the port: \(loaded)") }
+            if busy {
+                // The page's own requests in flight: every answer but the
+                // session's takes 3 s, and a made-up return makes it ask.
+                let before = (try await control("/gate-mark"))["count"] as? Int ?? 0
+                let slowed = try await control("/gate-slow?host=\(fixture.host)&ms=3000")
+                await browser.record("slow", slowed)
+                _ = try await browser.observe("bridge", expression: "window.__gate.hold(false)")
+                _ = await browser.setVisible(false)
+                try await Task.sleep(for: .milliseconds(300))
+                let again = await browser.setVisible(true)
+                await browser.record("shown-first", again)
+                try await Task.sleep(for: .milliseconds(900))
+                let flying = try await control("/gate-summary?host=\(fixture.host)&since=\(before)")
+                await browser.record("in-flight", flying)
+            }
+            _ = try await browser.observe("bridge", expression: "window.__gate.hold(true)")
+            let hidden = await browser.setVisible(false)
+            await browser.record("hidden", hidden)
+            let mark = (try await control("/gate-mark"))["count"] as? Int ?? 0
+            // Written before anything is cut, as the App does.
+            await browser.route("direct", allowFailover: false)
+            let closed = try await control("/proxy-listener?state=closed&host=\(fixture.host)")
+            await browser.record("listener-closed", closed)
+            var failure: Error?
+            do {
+                guard closed["ok"] as? Bool == true else { throw ProbeError("the port was not closed: \(closed)") }
+                try await Task.sleep(for: .seconds(2))
+                if parent {
+                    // Opened again for the account's request, as today.
+                    await browser.route("direct", allowFailover: true)
+                    browser.otherViewLoad("/api/push/gate", host: "webkit-proxy.test")
+                } else {
+                    let seeded = await browser.seedPrivateStore()
+                    await browser.record("private-store-seeded", seeded)
+                    browser.otherViewLoad("/api/csrf-token", privateStore: true)
+                }
+                try await Task.sleep(for: .seconds(4))
+                let own = try await control("/gate-summary?host=\(fixture.host)&since=\(mark)")
+                await browser.record("other-view-asked", own)
+                if busy {
+                    let unslowed = try await control("/gate-slow?host=\(fixture.host)&ms=0")
+                    await browser.record("slow", unslowed)
+                }
+                // The return, with the other view still alive.
+                let back = (try await control("/gate-mark"))["count"] as? Int ?? 0
+                let shown = await browser.setVisible(true)
+                await browser.record("shown", shown)
+                try await Task.sleep(for: .milliseconds(400))
+                let opened = try await control("/proxy-listener?state=open&host=\(fixture.host)")
+                await browser.record("listener-open", opened)
+                guard opened["ok"] as? Bool == true else { throw ProbeError("the port was not opened again: \(opened)") }
+                await browser.route("direct", allowFailover: true)
+                _ = try await browser.observe("bridge-answers", expression: "window.__gate.hold(false)")
+                try await Task.sleep(for: .seconds(8))
+                let after = try await control("/gate-summary?host=\(fixture.host)&since=\(back)")
+                await browser.record("after-return", after)
+                try await Task.sleep(for: .seconds(14))
+                let late = try await control("/gate-summary?host=\(fixture.host)&since=\(back)")
+                await browser.record("after-22s", late)
+                try await Task.sleep(for: .seconds(38))
+                let minute = try await control("/gate-summary?host=\(fixture.host)&since=\(back)")
+                await browser.record("after-60s", minute)
+                if !parent {
+                    // In front: a voice take asks from the private store
+                    // while the page is in use.
+                    let front = (try await control("/gate-mark"))["count"] as? Int ?? 0
+                    browser.otherViewLoad("/api/csrf-token", privateStore: true)
+                    // The page is made to ask too, as on any return.
+                    _ = await browser.setVisible(false)
+                    try await Task.sleep(for: .milliseconds(300))
+                    _ = await browser.setVisible(true)
+                    try await Task.sleep(for: .seconds(12))
+                    let inFront = try await control("/gate-summary?host=\(fixture.host)&since=\(front)")
+                    await browser.record("front-asked", inFront)
+                }
+                _ = try? await browser.observe("page-after", expression: "window.__gate.snapshot()")
+            } catch { failure = error }
+            browser.otherViewRelease()
+            browser.privateStoreRelease()
+            await browser.route("direct", allowFailover: true)
+            _ = try? await control("/gate-slow?host=\(fixture.host)&ms=0")
             let reopened = try await control("/proxy-listener?state=open&host=\(fixture.host)")
             if failure != nil { await browser.record("listener-open", reopened) }
             if let failure { throw failure }

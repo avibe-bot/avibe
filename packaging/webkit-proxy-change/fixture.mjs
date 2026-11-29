@@ -153,7 +153,10 @@ function makeOrigin(route, protocol, host, port) {
     const connection = req.httpVersionMajor === 2
       ? idFor(req.stream.session, 'session') : idFor(req.socket, 'socket');
     const socketKey = `${req.socket.remotePort}:${req.socket.localPort}`;
-    return {route, protocol:req.httpVersion, alpn:req.socket.alpnProtocol, connection,
+    // The name the connection was opened for: a request for another host on
+    // it was coalesced onto it by the client.
+    let sni = null; try { sni = req.socket.servername ?? null; } catch { sni = null; }
+    return {route, protocol:req.httpVersion, alpn:req.socket.alpnProtocol, connection, sni,
       tcpConnection:socketIDs.get(socketKey) ?? idFor(req.socket, 'socket'),
       proxyConnection:upstreamConnections.get(socketKey) ?? null,
       stream:req.stream?.id ?? null, case:fixture?.id ?? null, host:hostName,
@@ -174,6 +177,12 @@ function makeOrigin(route, protocol, host, port) {
     res.on('error', error => log('response_error', {...details, error:String(error)}));
     res.on('finish', () => log('response_finished', details));
     res.on('close', () => log('response_closed', {...details, finished:res.writableFinished}));
+    if (!details.case && details.host === 'webkit-proxy.test' && details.path.startsWith('/api/push/')) {
+      // The parent domain as the control plane: the account's own requests
+      // (push management) are answered, on whatever connection they came.
+      res.writeHead(200, {'content-type':'application/json', 'cache-control':'no-store'});
+      res.end(JSON.stringify({ok:true})); return;
+    }
     if (!details.case) { res.writeHead(403); res.end(); return; }
     const fixture = byHost.get(details.host);
     if (fixture?.action?.startsWith('gate')) { gate.request(req, res, details); return; }
@@ -428,6 +437,16 @@ const control = http.createServer(async (req,res) => {
         // milliseconds since the mark's event (at most 40).
         own:requests.filter(e => !e.proxyConnection).slice(0, 40).map(e => `${e.method} ${e.path}${e.id ? '?id=' + e.id : ''}`),
         ownAt:requests.filter(e => !e.proxyConnection).slice(0, 40).map(e => e.time),
+        // The names WebKit's own connections were opened for (another name
+        // than the host's is a coalesced connection), how many requests
+        // carried the session cookie on each side, and what the parent
+        // domain was asked since the mark.
+        ownSni:[...new Set(requests.filter(e => !e.proxyConnection).map(e => e.sni ?? 'unknown'))],
+        ownConnections:[...new Set(requests.filter(e => !e.proxyConnection).map(e => e.connection))],
+        withCookie:{proxy:requests.filter(e => e.proxyConnection && e.sessionCookie).length,
+          own:requests.filter(e => !e.proxyConnection && e.sessionCookie).length},
+        parent:events.filter(e => e.sequence > since && e.event === 'request' && e.host === 'webkit-proxy.test')
+          .slice(0, 10).map(e => ({path:e.path, connection:e.connection, sni:e.sni ?? null, proxy:Boolean(e.proxyConnection)})),
         streams:seen.filter(e => e.event === 'gate_stream').map(e => e.via),
         signIn:requests.filter(e => e.path === '/auth/login').length});
     } else if (url.pathname === '/proxy-mode') {

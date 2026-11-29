@@ -1,6 +1,6 @@
 [
-  {"id":"gate-home-nofailpage-h2","origin":"h2","proxy":"h2","action":"gateInflightPageNoFailover","allowFailover":true,"path":"/chat/gate-session"},
-  {"id":"gate-home-nofailhome-h2","origin":"h2","proxy":"h2","action":"gateInflightPageNoFailover","allowFailover":true},
-  {"id":"gate-home-nofailblocked-h2","origin":"h2","proxy":"h2","action":"gateInflightNoFailoverBlocked","allowFailover":true},
-  {"id":"gate-home-nofailtight-h2","origin":"h2","proxy":"h2","action":"gateInflightNoFailoverTight","allowFailover":true}
+  {"id":"gate-home-private-h2","origin":"h2","proxy":"h2","action":"gatePrivateStore","allowFailover":true},
+  {"id":"gate-chat-private-h2","origin":"h2","proxy":"h2","action":"gatePrivateStoreBusy","allowFailover":true,"path":"/chat/gate-session"},
+  {"id":"gate-home-parent-h2","origin":"h2","proxy":"h2","action":"gateParentHost","allowFailover":true},
+  {"id":"gate-home-otherviewnofail-h2","origin":"h2","proxy":"h2","action":"gateOtherViewNoFailover","allowFailover":true}
 ]
