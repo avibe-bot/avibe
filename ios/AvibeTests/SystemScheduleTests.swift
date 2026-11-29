@@ -228,6 +228,31 @@ final class SystemScheduleTests: XCTestCase {
         XCTAssertEqual(platform.cancelWriteCalls, 1)
     }
 
+    /// The deadline is read after the cancel's checks and ledger read: a
+    /// cutoff passing during them leaves nothing admitted.
+    @MainActor
+    func testAClaimedCancelReadsTheClockAfterItsChecks() async throws {
+        let (directory, initial) = try makeStore()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let owner = try XCTUnwrap(initial.managementOwner(accountID: "account-1"))
+        let io = FaultingSystemScheduleFileIO()
+        let store = FileSystemSystemScheduleStore(fileURL: directory.appendingPathComponent("ledger.json"), fileIO: io)
+        var clock = now
+        let platform = SystemSchedulePlatformSpy()
+        let coordinator = SystemScheduleCoordinator(platform: platform, store: store, now: { clock })
+        let context = claimedContext(owner: owner)
+        await scheduled(coordinator, context: context)
+        io.onRead = { clock = self.now.addingTimeInterval(2) }
+        var admitted = 0
+        let receipt = await coordinator.cancel(makeCancelRequest(), context: context,
+            deadline: now.addingTimeInterval(1), onAdmitted: { admitted += 1 }, stillCurrent: { true })
+        XCTAssertEqual(receipt.state, .expired)
+        XCTAssertEqual(admitted, 0)
+        XCTAssertEqual(platform.cancelWriteCalls, 0)
+        XCTAssertEqual(store.record(operationID: "operation-1", instanceID: "instance-1", owner: owner)?.lifecycle,
+                       .managedScheduled)
+    }
+
     /// An admission write that failed after its rename is written back at
     /// once: a reopened ledger holds the record as it was, so recovery
     /// removes nothing.
@@ -3373,6 +3398,8 @@ final class FaultingSystemScheduleFileIO: SystemScheduleFileIO {
 
     private let checkpoint: ((Checkpoint) throws -> Void)?
     private let beforeRename: (() throws -> Void)?
+    /// Runs as the ledger is read (the commit barrier's re-read included).
+    var onRead: (() -> Void)?
     private var awaitingFinalDirectorySync = false
 
     init(
@@ -3388,6 +3415,11 @@ final class FaultingSystemScheduleFileIO: SystemScheduleFileIO {
     override func ensureDurableDirectory(_ directory: URL) throws {
         awaitingFinalDirectorySync = false
         try super.ensureDurableDirectory(directory)
+    }
+
+    override func readData(at url: URL) throws -> Data {
+        onRead?()
+        return try super.readData(at: url)
     }
 
     override func syncFile(_ descriptor: Int32) throws {

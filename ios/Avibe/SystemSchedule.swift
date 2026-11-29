@@ -1761,11 +1761,10 @@ final class SystemScheduleCoordinator {
             return await join(slot, requestID: request.requestID, isCancel: true)
         }
         if let deadline {
-            // A claimed cancel: one clock sample decides, and the decision's
-            // first ledger write is made in this same turn, before anything
-            // is queued. Only an admitted removal's cleanup is queued.
-            let late = now() >= deadline
-            switch admitCancel(request, context: context, late: late, onAdmitted: onAdmitted,
+            // A claimed cancel: decided and first written in this same turn,
+            // before anything is queued. Only an admitted removal's cleanup
+            // is queued.
+            switch admitCancel(request, context: context, deadline: deadline, onAdmitted: onAdmitted,
                                stillCurrent: stillCurrent) {
             case .answered(let receipt):
                 return receipt
@@ -1809,7 +1808,7 @@ final class SystemScheduleCoordinator {
         slot: ExecutionSlot,
         stillCurrent: @escaping @MainActor () -> Bool
     ) async -> SystemScheduleReceipt {
-        switch admitCancel(request, context: context, late: nil, onAdmitted: {}, stillCurrent: stillCurrent) {
+        switch admitCancel(request, context: context, deadline: nil, onAdmitted: {}, stillCurrent: stillCurrent) {
         case .answered(let receipt):
             return receipt
         case .cleanup(let record):
@@ -1818,12 +1817,12 @@ final class SystemScheduleCoordinator {
     }
 
     /// A cancel's synchronous part, up to and including its first ledger
-    /// write. `late`: nil for the page's cancel (no deadline), else the one
-    /// decision for a claimed one.
+    /// write. `deadline`: a claimed cancel's, sampled once after the checks
+    /// and the lookup, just before the decision's write; nil for the page's.
     private func admitCancel(
         _ request: SystemScheduleCancelRequest,
         context: SystemScheduleContext,
-        late: Bool?,
+        deadline: Date?,
         onAdmitted: @MainActor () -> Void,
         stillCurrent: @MainActor () -> Bool
     ) -> CancelAdmission {
@@ -1843,6 +1842,9 @@ final class SystemScheduleCoordinator {
         ), record.intent.kind == request.kind else {
             return answered(cancelFailure(request, code: "item_not_found"))
         }
+        // The one decision, after every check and read, with nothing between
+        // it and the write it allows.
+        let late = deadline.map { now() >= $0 }
         if [.closedNoItem, .closedRemoved, .detachedCleaned, .detachedAbsent]
             .contains(record.lifecycle)
         {
