@@ -112,6 +112,34 @@ def test_older_observation_cannot_authorize_after_newer_transfer(enrollment, mon
         devices.issue_link(enrollment, 'instance', {'challenge': candidate()[1]})
 
 
+def test_delayed_contrary_observation_commits_retirement_without_replacing_owner(enrollment, monkeypatch):
+    token, challenge = candidate()
+    admission = devices.issue_link(enrollment, 'instance', {'challenge': challenge})['code']
+    devices.redeem_link({'code': admission, 'credential': token}, None)
+    replacement, challenge = candidate()
+    pending = devices.issue_link(enrollment, 'instance', {'challenge': challenge, 'mode': 'rotate'})['code']
+
+    def earlier_get(_):
+        monkeypatch.setattr(devices, 'live_owner', lambda _: {'id': 'instance', 'owner_subject': 'person'})
+        # A newer GET for the recorded owner finishes before this older observation.
+        with devices._live_transaction() as (_, current, _now):
+            assert current.subject == 'person'
+        return {'id': 'instance', 'owner_subject': 'other'}
+
+    monkeypatch.setattr(devices, 'live_owner', earlier_get)
+    with pytest.raises(MobileError, match='instance_eligibility_unavailable'):
+        with devices._live_transaction():
+            pytest.fail('a stale observation authorized a caller')
+    from sqlalchemy import select
+    from storage import device_channel_registry as registry
+    with get_cached_sqlite_engine().connect() as db:
+        assert db.scalar(select(registry.observations.c.subject)) == 'person'
+        with pytest.raises(MobileError, match='link_revoked'):
+            registry.known_device(db, token, int(time.time()))
+        with pytest.raises(MobileError, match='device_unauthorized'):
+            registry.precheck_redeem(db, pending, replacement, token, int(time.time()))
+
+
 def test_pairing_change_invalidates_pending_issuance(enrollment, monkeypatch):
     token, challenge = candidate()
     code = devices.issue_link(enrollment, 'instance', {'challenge': challenge})['code']

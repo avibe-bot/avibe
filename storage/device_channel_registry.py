@@ -41,14 +41,21 @@ def reserve_observation(conn, binding, instance):
 def observe(conn, owner, sequence, now):
     key = and_(observations.c.binding == owner.binding, observations.c.instance_id == owner.instance)
     current = conn.execute(select(observations).where(key)).mappings().one()
-    if sequence <= current['applied']:
-        raise MobileError('instance_eligibility_unavailable', 503)
-    if (current['subject'], current['pairing_epoch']) != (owner.subject, owner.pairing_epoch):
+    contrary = (current['subject'], current['pairing_epoch']) != (owner.subject, owner.pairing_epoch)
+    if contrary:
         revoke(conn, and_(links.c.binding == owner.binding, links.c.instance_id == owner.instance), now)
         conn.execute(codes.update().where(codes.c.binding == owner.binding, codes.c.instance_id == owner.instance)
                      .values(digest=None))
+    if sequence <= current['applied']:
+        if contrary:
+            # The older result is evidence of a discontinuity, not the current owner.
+            # Invalidate every already-started release, including one between its two writers.
+            barrier = current['issued'] + 1
+            conn.execute(observations.update().where(key).values(issued=barrier, applied=barrier))
+        return False
     conn.execute(observations.update().where(key).values(applied=sequence, subject=owner.subject,
                                                          pairing_epoch=owner.pairing_epoch))
+    return True
 
 
 def observation_current(conn, owner, sequence):
@@ -71,12 +78,12 @@ def scoped(table, owner: Owner, device=None):
     return and_(*terms)
 
 
-def active_link_locked(conn, *, instance_id, binding, owner_subject, now, device_id=None, epoch=None) -> bool:
+def active_link_locked(conn, *, instance_id, binding, owner_subject, pairing_epoch, now, device_id=None, epoch=None) -> bool:
     """Indexed proof eligibility under the caller's existing registry transaction; never mint a proof here."""
-    if not (instance_id and binding and owner_subject) or device_registry.binding_retired(conn, binding):
+    if not (instance_id and binding and owner_subject and pairing_epoch) or device_registry.binding_retired(conn, binding):
         return False
     stmt = select(links.c.epoch).where(links.c.binding == binding, links.c.instance_id == instance_id,
-                                      links.c.subject == owner_subject,
+                                      links.c.subject == owner_subject, links.c.pairing_epoch == pairing_epoch,
                                       links.c.revoked_at.is_(None), links.c.credential_hash.is_not(None),
                                       links.c.last_seen > now - IDLE)
     if device_id is not None:

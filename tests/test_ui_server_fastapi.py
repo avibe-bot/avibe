@@ -2936,7 +2936,9 @@ def test_terminal_restart_failure_does_not_block_config_restart_retry(monkeypatc
     assert scheduled == [{"delay_seconds": 0.0, "trigger": "web-ui-config", "scope": "service"}]
 
 
-def test_static_ui_assets_use_cache_headers(monkeypatch, tmp_path):
+@pytest.mark.parametrize('ships', [False, True])
+def test_static_ui_assets_use_cache_headers(monkeypatch, tmp_path, ships):
+    monkeypatch.setattr(ui_server.device_channel_release, 'SHIPS_V1', ships)
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "home"))
     ui_dist = tmp_path / "dist"
     assets_dir = ui_dist / "assets"
@@ -2952,8 +2954,10 @@ def test_static_ui_assets_use_cache_headers(monkeypatch, tmp_path):
     manifest_response = client.get("/manifest.webmanifest")
     index_response = client.get("/")
     spa_response = client.get("/workbench/session-1")
-    assert index_response.headers.get_list('x-avibe-workbench') == ['1']
-    assert spa_response.headers.get_list('x-avibe-workbench') == ['1']
+    expected_marks = ['1'] if ships else []
+    assert index_response.headers.get_list('x-avibe-workbench') == expected_marks
+    assert spa_response.headers.get_list('x-avibe-workbench') == expected_marks
+    assert index_response.content == spa_response.content == b'<html></html>'
     assert 'x-avibe-workbench' not in asset_response.headers
     assert 'x-avibe-workbench' not in client.get('/manifest.webmanifest', headers={'X-Avibe-Workbench':'1'}).headers
     partial = client.get('/index.html', headers={'Range':'bytes=0-3'})
@@ -2969,7 +2973,8 @@ def test_static_ui_assets_use_cache_headers(monkeypatch, tmp_path):
     assert spa_response.headers["Cache-Control"] == "no-store, private"
 
 
-def test_non_workbench_html_cannot_supply_its_own_mark():
+def test_non_workbench_html_cannot_supply_its_own_mark(monkeypatch):
+    monkeypatch.setattr(ui_server.device_channel_release, 'SHIPS_V1', True)
     from starlette.responses import HTMLResponse
 
     # Exercise the same final send guard with a simulated untrusted upstream.

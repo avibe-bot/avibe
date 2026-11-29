@@ -81,6 +81,27 @@ def _close(token, code):
         registry.close_admission(main, token, int(time.time()), code=code)
 
 
+def guard_workbench_document(scope, send):
+    if scope['type'] != 'http':
+        return send
+    from starlette.datastructures import MutableHeaders
+    document = scope['avibe.workbench_document'] = {}
+
+    async def guarded(message):
+        if message['type'] == 'http.response.start':
+            headers = MutableHeaders(scope=message)
+            mark = headers.getlist('x-avibe-workbench')
+            if mark:
+                del headers['x-avibe-workbench']
+            if (message['status'] == 200 and document.get('stamp') and mark == [document['stamp']]
+                    and len(types := headers.getlist('content-type')) == 1
+                    and types[0].partition(';')[0].strip().lower() == 'text/html'):
+                headers['X-Avibe-Workbench'] = '1'
+        await send(message)
+
+    return guarded
+
+
 def register_device_channel_routes(app):
     async def dispatch(request: Request):
         async def handler():

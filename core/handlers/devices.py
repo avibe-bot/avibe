@@ -63,7 +63,10 @@ def _live_transaction():
     owner = registry.Owner(expected[1], expected[0], observed['owner_subject'], expected[2])
     # Commit the transition separately: refusing the operation must never roll it back.
     with _scope_write(expected) as db:
-        registry.observe(db, owner, ticket, int(time.time()))
+        accepted = registry.observe(db, owner, ticket, int(time.time()))
+    if not accepted:
+        # Refuse only after the observation transaction commits its revocations.
+        raise MobileError('instance_eligibility_unavailable', 503)
     with _scope_write(expected) as db:
         if not registry.observation_current(db, owner, ticket) or not 0 <= time.monotonic() - started < 180:
             raise MobileError('instance_eligibility_unavailable', 503)

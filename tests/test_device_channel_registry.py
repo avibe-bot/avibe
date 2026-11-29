@@ -71,9 +71,13 @@ def test_admission_is_one_use_and_rotating_a_bearer_preserves_management_epoch(e
             r.known_device(db, secrets.token_urlsafe(32), 103)
         assert err.value.status == 401
         assert r.known_device(db, rotated, 103)['epoch'] == link['link_epoch']
-        assert r.active_link_locked(db, instance_id='instance', binding='binding', owner_subject='subject', now=103)
-        assert not r.active_link_locked(db, instance_id='instance', binding='binding', owner_subject='guest', now=103)
-        assert not r.active_link_locked(db, instance_id='instance', binding='binding', owner_subject='subject', now=101+r.IDLE)
+        scope = dict(instance_id='instance', binding='binding', owner_subject='subject', pairing_epoch=OWNER.pairing_epoch)
+        assert r.active_link_locked(db, **scope, now=103)
+        assert not r.active_link_locked(db, **(scope | {'owner_subject': 'guest'}), now=103)
+        assert not r.active_link_locked(db, **scope, now=101+r.IDLE)
+        # No intervening owner GET or registry retirement after the pairing secret changed.
+        assert not r.active_link_locked(db, **(scope | {'pairing_epoch': 'new-pairing'}),
+                                        device_id='first', epoch=link['link_epoch'], now=103)
 
 
 def test_revocation_invalidates_pending_codes_and_reenrollment_never_resumes_epoch(engine):
@@ -187,6 +191,52 @@ def test_withdrawal_does_not_restart_the_issuance_window(engine):
     with pytest.raises(MobileError, match='link_rate_limited'):
         issue(engine, now=159)
     assert issue(engine, now=160)[1]
+
+
+@pytest.mark.parametrize('ships', [False, True])
+@pytest.mark.parametrize('operation', ['list', 'settings', 'cookie', 'binding'])
+def test_existing_registry_paths_use_only_legacy_sql(engine, monkeypatch, ships, operation):
+    """Positive SQL grammar: fail closed on new syntax in these pre-existing transactions."""
+    import re
+    from sqlalchemy import event
+    from core import device_channel_release
+    from storage import device_registry
+
+    token, code = issue(engine, sid='other')
+    redeem(engine, code, token)
+    monkeypatch.setattr(device_channel_release, 'SHIPS_V1', ships)
+    statements = []
+
+    def capture(_db, _cursor, sql, *_):
+        if 'device_channel_' in sql.lower():
+            statements.append(' '.join(sql.lower().split()))
+
+    event.listen(engine, 'before_cursor_execute', capture)
+    try:
+        if operation == 'list':
+            device_registry.list_devices('binding', 'subject', owner=True, caller='signed', now=111)
+        elif operation == 'settings':
+            device_registry.sign_out('binding', 'subject', owner=True, caller='signed', device_id='second', now=111, lifetime=1000)
+        elif operation == 'cookie':
+            with write(engine) as db:
+                device_registry.revoke_sid(db, 'other', 10000, 111)
+        else:
+            device_registry.retire_binding('binding', now=111)
+    finally:
+        event.remove(engine, 'before_cursor_execute', capture)
+    if not ships:
+        assert statements == []
+        return
+    assert statements
+    # These SQLAlchemy statements need only ordinary SELECT/UPDATE and conjunctions.
+    # A new clause/function/operator (not just RETURNING) requires compatibility review.
+    column = r'device_channel_(?:links|codes)\.[a-z_]+'
+    predicate = rf'{column} (?:= \?|!= \?|> \?|is (?:not )?null)'
+    where = rf' where {predicate}(?: and {predicate})*'
+    allowed = [rf'select {column}(?:, {column})* from device_channel_links' + where,
+               r'update device_channel_links set credential_hash=\?, revoked_at=\?, grant_revision=\(device_channel_links\.grant_revision \+ \?\), grant_id=\?, poll_id=\?, poll_until=\?' + where,
+               r'update device_channel_codes set digest=\?' + where]
+    assert all(any(re.fullmatch(pattern, sql) for pattern in allowed) for sql in statements), statements
 
 
 def test_ordinary_signout_without_a_channel_link(engine):
