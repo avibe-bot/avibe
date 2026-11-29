@@ -80,17 +80,22 @@ def scoped(table, owner: Owner, device=None):
 
 def active_link_locked(conn, *, instance_id, binding, owner_subject, pairing_epoch, now, device_id=None, epoch=None) -> bool:
     """Indexed proof eligibility under the caller's existing registry transaction; never mint a proof here."""
-    if not (instance_id and binding and owner_subject and pairing_epoch) or device_registry.binding_retired(conn, binding):
+    if not (instance_id and binding and owner_subject and pairing_epoch):
         return False
-    stmt = select(links.c.epoch).where(links.c.binding == binding, links.c.instance_id == instance_id,
-                                      links.c.subject == owner_subject, links.c.pairing_epoch == pairing_epoch,
-                                      links.c.revoked_at.is_(None), links.c.credential_hash.is_not(None),
-                                      links.c.last_seen > now - IDLE)
+    # Both raw read-only CLI snapshots and SQLAlchemy serving transactions use
+    # this predicate on the caller's connection. Never open a second snapshot.
+    execute = getattr(conn, 'exec_driver_sql', None) or conn.execute
+    sql = ('SELECT 1 FROM device_channel_links WHERE binding=? AND instance_id=? AND subject=? AND pairing_epoch=? '
+           'AND revoked_at IS NULL AND credential_hash IS NOT NULL AND last_seen>? '
+           'AND NOT EXISTS (SELECT 1 FROM state_meta WHERE key=?)')
+    args = [binding, instance_id, owner_subject, pairing_epoch, now - IDLE, 'remote_access.retired_registry.v1:' + binding]
     if device_id is not None:
-        stmt = stmt.where(links.c.device_id == device_id)
+        sql += ' AND device_id=?'
+        args.append(device_id)
     if epoch is not None:
-        stmt = stmt.where(links.c.epoch == epoch)
-    return conn.scalar(stmt.limit(1)) is not None
+        sql += ' AND epoch=?'
+        args.append(epoch)
+    return execute(sql + ' LIMIT 1', tuple(args)).fetchone() is not None
 
 
 def known_code(conn, raw, now, kind='link'):

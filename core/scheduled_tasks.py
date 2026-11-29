@@ -157,6 +157,7 @@ logger = logging.getLogger(__name__)
 _MOBILE_PAIRED_JOB = "mobile-health-maintenance"
 _MOBILE_RECOVERY_JOB = "mobile-health-callback-recovery"
 _DEVICE_CHANNEL_WAKE = "device-channel-deadline"
+_LINK_OWNER_JOB = "device-link-owner-check"
 
 _TaskStoreResult = TypeVar("_TaskStoreResult")
 
@@ -5238,6 +5239,20 @@ class ScheduledTaskService:
                         )
                     elif mode != wanted and job is not None:
                         self.scheduler.remove_job(job_id)
+                from core import device_channel_release
+                if device_channel_release.SHIPS_V1:
+                    from storage.device_link_read_proof import has_witness
+                    # A paired Health sweep already performs the live GET. Without
+                    # one, schedule only while an eligible owner link exists.
+                    wanted_link = mode != 'paired' and await self._run_runtime_sync(has_witness)
+                    if self._mobile_dirty:
+                        continue
+                    job = self.scheduler.get_job(_LINK_OWNER_JOB)
+                    if wanted_link and job is None:
+                        self.scheduler.add_job(self._link_owner_sweep, 'interval', seconds=60, id=_LINK_OWNER_JOB, args=[],
+                                               replace_existing=True, coalesce=True, max_instances=1)
+                    elif not wanted_link and job is not None:
+                        self.scheduler.remove_job(_LINK_OWNER_JOB)
                 if self._mobile_deliver and not self._mobile_dirty:
                     self._mobile_deliver = False
                     if mode is not None:
@@ -5265,6 +5280,10 @@ class ScheduledTaskService:
 
     async def _device_channel_wake(self) -> None:
         self._request_mobile_probe(deliver=True)
+
+    async def _link_owner_sweep(self) -> None:
+        from storage.mobile_read_proof import refresh_service_proof
+        await self._run_runtime_sync(refresh_service_proof, periodic=True)
 
     async def _mobile_maintenance(self, callbacks_only: bool = False) -> None:
         from core.handlers.mobile_health import maintenance_pass
@@ -6224,7 +6243,7 @@ class ScheduledTaskService:
         for job in list(self.scheduler.get_jobs()):
             if device_channel_release.SHIPS_V1 and job.id == _DEVICE_CHANNEL_WAKE:
                 continue
-            if job.id not in desired_job_ids and job.id not in {_MOBILE_PAIRED_JOB, _MOBILE_RECOVERY_JOB}:
+            if job.id not in desired_job_ids and job.id not in {_MOBILE_PAIRED_JOB, _MOBILE_RECOVERY_JOB, _LINK_OWNER_JOB}:
                 self.scheduler.remove_job(job.id)
                 self._one_shot_job_identities.pop(job.id, None)
         for task_id in set(self._job_ids) - desired_ids:

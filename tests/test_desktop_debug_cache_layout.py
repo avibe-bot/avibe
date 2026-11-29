@@ -1,6 +1,8 @@
 """Exercise the archive made by the master step, not a hand-made warm cache."""
 
 import os
+import random
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -14,34 +16,58 @@ import yaml
     ('unit', 'header only'), ('legacy', 'empty directories'), ('legacy', 'missing deps'),
     ('unit', 'wrong unit'), ('legacy', 'wrong unit'), ('unit', 'wrong crate'),
     ('unit', 'empty library'), ('legacy', 'invalid fingerprint'), ('unit', 'empty fingerprint'),
-    ('unit', 'not a library'),
+    ('unit', 'not a library'), ('unit', 'repo full'), ('legacy', 'both limits'), ('unit', 'path collision'),
 ])
 def test_desktop_debug_cache_round_trip(tmp_path, monkeypatch, layout, case):
-    workflow = Path(__file__).resolve().parents[1] / '.github/workflows/desktop-shell.yml'
+    repo = Path(__file__).resolve().parents[1]
+    workflow = repo / '.github/workflows/desktop-shell.yml'
     job = yaml.safe_load(workflow.read_bytes())['jobs']['shell']
     steps = {s['id']: s for s in job['steps'] if 'id' in s}
     cwd = job['defaults']['run']['working-directory']
     producer = tmp_path / 'master'
     consumer = tmp_path / 'pr'
     (consumer / 'desktop').mkdir(parents=True)
+    (producer / 'desktop').mkdir(parents=True)
+    (producer / 'scripts').mkdir()
+    shutil.copyfile(repo / 'desktop/Cargo.lock', producer / 'desktop/Cargo.lock')
+    if case == 'path collision':
+        with (producer / 'desktop/Cargo.lock').open('a') as lock:
+            lock.write('\n[[package]]\nname = "syn"\nversion = "0.0.1"\n')
+    shutil.copyfile(repo / 'scripts/desktop_debug_cache.py', producer / 'scripts/desktop_debug_cache.py')
     profile = producer / 'desktop/target/debug'
-    # Model the build tree after local packages have been cleaned. A package
-    # can name its library independently of the package's own name.
+    # Model library, build-script and proc-macro outputs after local package cleanup.
     unit = '0123456789abcdef'
     lib_unit = '1000000000000000' if case == 'wrong unit' else unit
-    name = 'other' if case == 'wrong crate' else 'dep_lib'
+    name = 'other' if case == 'wrong crate' else 'syn'
     lib_name = f'lib{name}.rlib' if case == 'unhashed' else f'lib{name}-{lib_unit}.rlib'
     if layout == 'unit':
-        fingerprint = f'build/dep-pkg/{unit}/fingerprint/lib-dep_lib'
-        library = f'build/dep-pkg/{lib_unit}/out/{lib_name}'
-        generated = f'build/dep-pkg/{unit}/out/generated.h'
+        fingerprint = f'build/syn/{unit}/fingerprint/lib-syn'
+        library = f'build/syn/{lib_unit}/out/{lib_name}'
+        generated = f'build/syn/{unit}/out/generated.h'
     else:
-        fingerprint = f'.fingerprint/dep-pkg-{unit}/lib-dep_lib'
+        fingerprint = f'.fingerprint/syn-{unit}/lib-syn'
         library = f'deps/{lib_name}'
-        generated = f'build/dep-pkg-{unit}/out/generated.h'
+        generated = f'build/syn-{unit}/out/generated.h'
         for directory in ['build', '.fingerprint', 'deps']:
             (profile / directory).mkdir(parents=True)
     expected = {fingerprint: b'c78d9beeaa991ab0', library: b'!<arch>\nfixture', generated: b'header'}
+    # Script execution, generated source, metadata and proc-macro binaries are
+    # part of the selection too; only the matched .rlib proves eligibility.
+    extra = 'a49b1098754321ef'
+    if layout == 'unit':
+        expected.update({f'build/serde_derive/{extra}/out/serde_derive-{extra}.dll': b'dll',
+                         f'build/proc-macro2/{extra}/run/root-output': b'out-directory',
+                         f'build/proc-macro2/{extra}/out/generated.rs': b'generated'})
+        unwanted = f'build/serde-unrelated/{extra}/out/bulk'
+        outside = f'build/unrelated/{unit}/fingerprint/lib-unrelated'
+        outside_lib = f'build/unrelated/{unit}/out/libunrelated-{unit}.rlib'
+    else:
+        expected.update({f'.fingerprint/serde_derive-{extra}/lib-serde_derive': b'fingerprint',
+                         f'deps/serde_derive-{extra}.dll.lib': b'import library',
+                         f'deps/syn-{unit}.d': b'dep-info', f'deps/libsyn-{unit}.rmeta': b'rmeta'})
+        unwanted = 'deps/libserde_unrelated-1212121212121212.rlib'
+        outside = '.fingerprint/unrelated-3434343434343434/lib-unrelated'
+        outside_lib = 'deps/libunrelated-3434343434343434.rlib'
     if case == 'empty directories':
         expected.clear()
     elif case in {'header only', 'missing deps'}:
@@ -54,7 +80,14 @@ def test_desktop_debug_cache_round_trip(tmp_path, monkeypatch, layout, case):
         expected[library] = b'not an archive'
     elif case in {'invalid fingerprint', 'empty fingerprint'}:
         expected[fingerprint] = b'not a valid hash' if case == 'invalid fingerprint' else b''
-    for path, contents in {**expected, 'examples/local': b'x', 'incremental/state': b'x', 'avibe-desktop': b'x'}.items():
+    noise = random.Random(42).randbytes(32 * 1024)
+    omitted = {unwanted: noise, outside: b'abcddcba01234567', outside_lib: b'!<arch>\noutside',
+               'examples/local': b'x', 'incremental/state': b'x', 'avibe-desktop': b'x'}
+    # The incomplete legacy fixture must not accidentally recreate deps.
+    if case == 'missing deps':
+        omitted = {k: v for k, v in omitted.items() if not k.startswith('deps/')}
+        expected = {k: v for k, v in expected.items() if not k.startswith('deps/')}
+    for path, contents in (omitted | expected).items():
         (profile / path).parent.mkdir(parents=True, exist_ok=True)
         (profile / path).write_bytes(contents)
 
@@ -65,18 +98,38 @@ def test_desktop_debug_cache_round_trip(tmp_path, monkeypatch, layout, case):
         monkeypatch.setenv(key, str(value))
     # Only the external inventory and package listing are fixtures. Run the
     # producer's real tar, byte measurement, budget decision and staged reader.
+    inventory = tmp_path / 'inventory-fixture'
+    own = 550_000_000 if case == 'both limits' else 0
+    other = 9_000_000_000 if case in {'repo full', 'both limits'} else 0
+    sibling = 20_000_000
+    inventory.write_text(f'refs/heads/master\tdesktop-pr-debug-v1-fixture-x\t{own}\n'
+                         f'refs/heads/master\tdesktop-pr-debug-v1-sibling-y\t{sibling}\n'
+                         f'refs/pull/1/merge\tother\t{other}\n')
     script = '''cargo() { [[ "$1" == metadata ]] && echo '{"packages":[]}'; }
-    gh() { test "$1" = api; }
+    gh() { test "$1" = api && cat "$RUNNER_TEMP/inventory-fixture"; }
     python() { "$FIXTURE_PYTHON" "$@"; }
     ''' + steps['cargo-size']['run']
     result = subprocess.run(['bash', '-c', script], cwd=producer / steps['cargo-size'].get('working-directory', cwd),
                             env={**os.environ, 'FIXTURE_PYTHON': sys.executable}, capture_output=True, text=True)
-    if case not in {'valid', 'unhashed'}:
+    if case not in {'valid', 'unhashed', 'repo full', 'both limits'}:
         assert result.returncode != 0 and 'leaving cache cold' in result.stderr
         for file in ['desktop-debug-deps.tar.gz', 'desktop-cache-inventory.tsv', 'desktop-debug-measurement.txt', 'output']:
             assert not (tmp_path / file).exists()
         return
     assert result.returncode == 0, result.stderr
+    size = (tmp_path / 'desktop-debug-deps.tar.gz').stat().st_size
+    assert size < len(noise)  # The whole tree cannot meet this fixture bound, even compressed.
+    reason = {'repo full': 'repository-headroom', 'both limits': 'existing-host-entries,repository-headroom'}.get(case, 'fits')
+    line = (f'Desktop Cargo fixture/fixture: compressed_bytes={size} own_bytes={own} sibling_bytes={sibling} '
+            f'used_bytes={own + sibling + other} sibling_reserve=530000000 headroom=800000000 '
+            f'host_limit=550000000 repo_limit=10000000000 budget={reason}')
+    assert line in result.stdout.splitlines() and line in (tmp_path / 'summary').read_text().splitlines()
+    if case == 'repo full':
+        assert not (tmp_path / 'output').exists()
+        return
+    if case == 'both limits':
+        assert (tmp_path / 'output').read_text().splitlines() == [f'blocked_bytes={size}']
+        return
     assert (tmp_path / 'output').read_text().splitlines() == ['fits=true']
     monkeypatch.chdir(consumer / steps['reuse'].get('working-directory', cwd))
     exec(steps['reuse']['run'], {})

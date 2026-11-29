@@ -8310,7 +8310,9 @@
       "sleep": "sleep",
       "heartRate": "heart rate",
       "restingHeartRate": "resting heart rate",
-      "hrv": "heart rate variability"
+      "hrv": "heart rate variability",
+      "clearAction": "Clear Health data",
+      "clearedToast": "Cleared Health data"
     },
     "detail": {
       "connection": "Connection",
@@ -8369,6 +8371,9 @@
       "healthOffTitle": "Turn off Health?",
       "healthOffBody": "Sync stops; Health data already synced stays. To sync again, connect Health on the iPhone.",
       "healthOffAction": "Turn off Health",
+      "healthClearTitle": "Clear Health data?",
+      "healthClearBody": "All Health data on this Avibe is deleted and Health is disconnected on every phone. This cannot be undone.",
+      "healthClearAction": "Clear",
       "removeOthersTitle": "Sign out all other devices?",
       "removeOthersBody": "Every device but this one, {{count}} in all, is signed out of {{account}}.",
       "removeOthersAction": "Sign out all",

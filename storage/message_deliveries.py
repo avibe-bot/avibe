@@ -282,13 +282,20 @@ def composer_delivery_key(
     return f"composer:v1:{_sha256_text(identity)}"
 
 
+# How long a client message id names one input (`composer_delivery_key`): a
+# send repeated within it is the same Delivery. Told to the iOS App with the
+# voice status (`client_message_id_hours`), which then repeats a voice POST
+# whose answer it lost.
+COMPOSER_DEDUPE_HOURS = 24
+
+
 def existing_composer_delivery(conn: Connection, key: str) -> dict[str, Any] | None:
     """Caller holds the write lock through admission. Only release this key on expiry."""
     row = get_delivery_by_dedupe(conn, key)
     if row is not None:
         submitted = datetime.fromisoformat(row["submitted_at"].replace("Z", "+00:00"))
         now = datetime.fromisoformat(utc_now_iso().replace("Z", "+00:00"))
-        if now < submitted + timedelta(hours=24):
+        if now < submitted + timedelta(hours=COMPOSER_DEDUPE_HOURS):
             return row
         conn.execute(update(message_deliveries).where(message_deliveries.c.id == row["id"]).values(dedupe_key=None))
     return None

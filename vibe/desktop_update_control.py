@@ -141,6 +141,8 @@ def create_or_reuse_control_request(
         status = read_desktop_update_status(status_path)
         if not status or action not in status.get("host_actions", []):
             raise DesktopUpdateRequestError("desktop_update_action_unsupported")
+        if status.get("install"):
+            raise DesktopUpdateRequestError("update_in_progress")
         install = read_desktop_update_request(target.with_name("desktop-update-request.json"))
         remote = status["remote_request"]
         if (_remote_in_flight(remote) and not _remote_request_expired(remote, install, moment)) or (

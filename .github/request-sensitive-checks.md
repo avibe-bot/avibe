@@ -1,1 +1,2 @@
-Run ui-browser-checks and ios-shell: this PR changes what the chat composer keeps when the page is torn down before a send is answered (the iPhone App case); the new browser spec and the App shell exercise it.
+Run ui-browser-checks: this PR fixes WebKit disclosure clip/row clock synchronization in ui/src/lib/transcriptMotion.ts and ui/src/index.css so Playwright chat-scroll/motion.spec.ts passes under both WebKit and Chromium.
+Run the sensitive PR checks for #4558: clearing Health data is irreversible and crosses the browser-session and native device ownership boundaries.

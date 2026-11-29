@@ -6,6 +6,7 @@ final-edge activity rejection ~90m, later successful automatic retry ~150m.
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 from pathlib import Path
@@ -82,6 +83,7 @@ class Case:
             return json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
 
         producer = self.wait(runtime_ready, 90, "real idle producer did not become ready")
+        self.instance_port = int(producer["local"].removeprefix("http://127.0.0.1:"))
         self.fixture = Fixture(self.root, self.build)
         save(self.root / "config.json", {"root": str(self.root), "run_id": os.environ["GITHUB_RUN_ID"], "local": producer["local"],
                                        "proxy": self.fixture.proxy, "certificate": str(self.fixture.certificate)})
@@ -141,6 +143,30 @@ class Case:
     def command_events(self, action: str):
         return [event for event in self.events() if event["event"] == "panel_command" and event["action"]["type"] == action]
 
+    def observe_install(self, name: str, *, running: bool):
+        # A second client of the real Runtime route, independent of shell IPC,
+        # DOM and the status-file writer. Never publish the full API response.
+        conn = http.client.HTTPConnection("127.0.0.1", self.instance_port, timeout=5)
+        try:
+            conn.request("GET", "/api/version")
+            response = conn.getresponse()
+            assert response.status == 200, response.status
+            snapshot = json.loads(response.read())
+        finally:
+            conn.close()
+        assert snapshot["managed_by"] == "desktop"
+        install = snapshot["install"]
+        if running:
+            assert set(install) == {"phase", "target", "started_at"}
+            assert install["phase"] == "installing" and install["target"] == self.build["next_version"]
+            assert snapshot["desktop_version"] == self.build["base_version"] and snapshot["has_update"]
+        else:
+            assert install is None
+        assert snapshot["remote_request"] is None
+        evidence = {key: snapshot[key] for key in ("managed_by", "desktop_version", "has_update", "install")}
+        save(self.evidence / f"instance-api-{name}.json", evidence)
+        return evidence
+
     def success(self, expected_auto: bool, timeout: float = 120):
         old_pid = self.native_pid
         target = self.wait(lambda: next((event for event in self.events() if event["event"] == "native_ready"
@@ -157,6 +183,8 @@ class Case:
                               and "view=updates" in event.get("url", "") for event in self.events()), 30, "target panel did not load")
         assert self.wait(lambda: self.panel.snapshot(), 10, "target WebView is unusable")
         assert self.panel.checked("autoUpdate") is expected_auto
+        settled = self.observe_install("relaunched", running=False)
+        assert settled["desktop_version"] == self.build["next_version"] and not settled["has_update"]
         assert not self.fixture.denied, self.fixture.denied
         save(self.evidence / "handoff.json", {"old_pid": old_pid, "new": target,
                                               "target_binary_sha256": digest(self.binary), "auto_update": expected_auto})
@@ -190,7 +218,11 @@ def explicit(case: Case):
     assert len(case.command_events("update_check")) == 1
     assert len(case.command_events("update_set_prereleases")) == 2
     assert not case.command_events("update_install")
+    (case.root / "gate-arm").write_text("observe instance API before handoff", encoding="utf-8")
     case.panel.click("install")
+    case.wait(lambda: any(e["event"] == "before_commit" for e in case.events()), 90, "explicit install never reached handoff")
+    case.observe_install("running", running=True)
+    (case.root / "gate-release").write_text("continue installation", encoding="utf-8")
     case.success(False)
     assert len(case.command_events("update_install")) == 1
     assert case.fixture.payload_count() == 1
@@ -214,6 +246,7 @@ def automatic(case: Case):
     assert len(case.fixture.indexes()) >= 2 and case.fixture.payload_count() == 1
     assert case.fixture.indexes()[1]["monotonic"] - first["monotonic"] >= 59 * 60
     assert case.native.poll() is None and digest(case.binary) == case.build["binary_sha256"]["base"]
+    case.observe_install("automatic-running", running=True)
     ticket = uuid.uuid4().hex
     with (case.root / "runtime-commands.jsonl").open("a", encoding="utf-8") as stream:
         stream.write(json.dumps({"action": "activity", "id": ticket}) + "\n")
@@ -223,6 +256,7 @@ def automatic(case: Case):
     boundary = len(case.events())
     (case.root / "gate-release").write_text("recheck actual policy now", encoding="utf-8")
     case.wait(lambda: case.phase("available", boundary), 30, "activity did not block final installer commit")
+    case.observe_install("automatic-deferred", running=False)
     assert case.native.poll() is None and digest(case.binary) == case.build["binary_sha256"]["base"]
     assert not any(event["event"] == "native_ready" and event["version"] == case.build["next_version"] for event in case.events())
     save(case.evidence / "final-edge-rejection.json", {"edge": edge, "activity": observation, "old_binary_retained": True})

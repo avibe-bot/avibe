@@ -175,6 +175,7 @@
 		1B0000000000000000000037 /* VoiceCaptureOutboxTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2B0000000000000000000037 /* VoiceCaptureOutboxTests.swift */; };
 		16000000000000000000000031 /* VoiceCaptureAlert.swift in Sources */ = {isa = PBXBuildFile; fileRef = 26000000000000000000000031 /* VoiceCaptureAlert.swift */; };
 		1A0000000000000000000000 /* HealthDataReader.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2A0000000000000000000000 /* HealthDataReader.swift */; };
+		1A00000000000000000000F1 /* HealthHistory.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2A00000000000000000000F1 /* HealthHistory.swift */; };
 		1A0000000000000000000001 /* HealthDeviceStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2A0000000000000000000001 /* HealthDeviceStore.swift */; };
 		1A0000000000000000000002 /* HealthDeviceClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2A0000000000000000000002 /* HealthDeviceClient.swift */; };
 		1A0000000000000000000003 /* HealthSyncCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2A0000000000000000000003 /* HealthSyncCoordinator.swift */; };
@@ -385,6 +386,7 @@
 		2B0000000000000000000037 /* VoiceCaptureOutboxTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceCaptureOutboxTests.swift; sourceTree = "<group>"; };
 		26000000000000000000000031 /* VoiceCaptureAlert.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceCaptureAlert.swift; sourceTree = "<group>"; };
 		2A0000000000000000000000 /* HealthDataReader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HealthDataReader.swift; sourceTree = "<group>"; };
+		2A00000000000000000000F1 /* HealthHistory.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HealthHistory.swift; sourceTree = "<group>"; };
 		2A0000000000000000000001 /* HealthDeviceStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HealthDeviceStore.swift; sourceTree = "<group>"; };
 		2A0000000000000000000002 /* HealthDeviceClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HealthDeviceClient.swift; sourceTree = "<group>"; };
 		2A0000000000000000000003 /* HealthSyncCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HealthSyncCoordinator.swift; sourceTree = "<group>"; };
@@ -486,6 +488,7 @@
 				2A0000000000000000000002 /* HealthDeviceClient.swift */,
 				2A0000000000000000000001 /* HealthDeviceStore.swift */,
 				2A0000000000000000000000 /* HealthDataReader.swift */,
+				2A00000000000000000000F1 /* HealthHistory.swift */,
 				200000000000000000000001 /* AvibeApp.swift */,
 				200000000000000000000002 /* AppModel.swift */,
 				2000000000000000000000E8 /* AppShortcuts.swift */,
@@ -1096,6 +1099,7 @@
 				1A0000000000000000000002 /* HealthDeviceClient.swift in Sources */,
 				1A0000000000000000000001 /* HealthDeviceStore.swift in Sources */,
 				1A0000000000000000000000 /* HealthDataReader.swift in Sources */,
+				1A00000000000000000000F1 /* HealthHistory.swift in Sources */,
 				100000000000000000000002 /* AppModel.swift in Sources */,
 				1000000000000000000000E8 /* AppShortcuts.swift in Sources */,
 				100000000000000000000001 /* AvibeApp.swift in Sources */,

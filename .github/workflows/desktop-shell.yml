@@ -82,7 +82,7 @@ jobs:
         id: cargo-key
         shell: bash
         env:
-          BUILD_INPUTS: ${{ hashFiles('desktop/Cargo.lock', 'desktop/**/Cargo.toml', '**/.cargo/config*', '**/rust-toolchain*', '.github/workflows/desktop-shell.yml') }}
+          BUILD_INPUTS: ${{ hashFiles('desktop/Cargo.lock', 'desktop/**/Cargo.toml', '**/.cargo/config*', '**/rust-toolchain*', '.github/workflows/desktop-shell.yml', 'scripts/desktop_debug_cache.py') }}
         run: |
           set -euo pipefail
           test -n "$BUILD_INPUTS"
@@ -353,47 +353,15 @@ jobs:
           # workspace membership. The reader builds its own code and fixtures.
           cargo metadata --locked --all-features --format-version 1 > "$RUNNER_TEMP/cargo-metadata.json"
           python - <<'PY'
-          import json, os, pathlib, re, subprocess
+          import json, os, pathlib, subprocess
           metadata = pathlib.Path(os.environ['RUNNER_TEMP'], 'cargo-metadata.json')
           packages = json.loads(metadata.read_bytes())['packages']
           for package in packages:
               if package['source'] is None:
                   subprocess.run(['cargo', 'clean', '-p', package['id']], check=True)
-
-          # In Cargo 1.100 the fingerprint and output are siblings within a
-          # build unit. Legacy deps files carry the unit ID in their name.
-          profile = pathlib.Path('target/debug')
-          legacy = any((profile / d).exists() for d in ('.fingerprint', 'deps'))
-          dirs = ['build', '.fingerprint', 'deps'] if legacy else ['build']
-          markers = '.fingerprint/*/lib-*' if legacy else 'build/*/*/fingerprint/lib-*'
-          def has_library(marker):
-              if marker.is_symlink() or not marker.is_file() or marker.stat().st_size != 16:
-                  return False
-              if not re.fullmatch(b'[0-9a-f]{16}', marker.read_bytes()):
-                  return False
-              crate = marker.name.removeprefix('lib-')
-              if legacy:
-                  unit = marker.parent.name.rsplit('-', 1)[-1]
-                  libs = [profile / 'deps' / f'lib{crate}-{unit}.rlib']
-              else:
-                  unit_dir = marker.parents[1]
-                  unit = unit_dir.name
-                  libs = [unit_dir / 'out' / name for name in (f'lib{crate}-{unit}.rlib', f'lib{crate}.rlib')]
-              if re.fullmatch('[0-9a-f]{16}', unit):
-                  for lib in libs:
-                      if not lib.is_symlink() and lib.is_file() and lib.stat().st_size > 8:
-                          with lib.open('rb') as f:
-                              if f.read(8) == b'!<arch>\n':
-                                  return True
-              return False
-
-          if not all((profile / d).is_dir() for d in dirs) or not any(map(has_library, profile.glob(markers))):
-              raise SystemExit('No matching Cargo dependency library and fingerprint; leaving cache cold.')
-          archive = pathlib.Path(os.environ['RUNNER_TEMP'], 'desktop-debug-deps.tar.gz')
-          with archive.open('wb') as out:
-              subprocess.run(['tar', '-czf', '-', '-C', 'target', *('debug/' + d for d in dirs)], stdout=out, check=True)
           PY
           archive="$RUNNER_TEMP/desktop-debug-deps.tar.gz"
+          python ../scripts/desktop_debug_cache.py "$archive"
           bytes=$(wc -c < "$archive" | tr -d ' ')
           gh api --paginate "repos/$GITHUB_REPOSITORY/actions/caches?per_page=100" --jq '.actions_caches[] | [.ref,.key,.size_in_bytes] | @tsv' > "$RUNNER_TEMP/desktop-cache-inventory.tsv"
           read -r used own sibling < <(awk -F '\t' -v prefix="desktop-pr-debug-v1-$RUNNER_OS-" '
@@ -403,11 +371,21 @@ jobs:
             }
             END { printf "%.0f %.0f %.0f\n", total, own, sibling }' "$RUNNER_TEMP/desktop-cache-inventory.tsv")
           # Margin for two observed ~375 MB manifest writes. Not a global reservation.
-          reserve=$((550000000 - sibling)); (( reserve >= 0 )) || reserve=0
-          printf 'Desktop Cargo %s/%s: %s compressed bytes, %s repository bytes in use.\n' "$RUNNER_OS" "$RUNNER_ARCH" "$bytes" "$used" >> "$GITHUB_STEP_SUMMARY"
-          if (( own + bytes <= 550000000 && used + bytes + reserve + 800000000 <= 10000000000 )); then
+          host_limit=550000000
+          headroom=800000000
+          repo_limit=10000000000
+          reserve=$((host_limit - sibling)); (( reserve >= 0 )) || reserve=0
+          reasons=()
+          if (( bytes > host_limit )); then reasons+=(archive-over-host-limit)
+          elif (( own + bytes > host_limit )); then reasons+=(existing-host-entries)
+          fi
+          if (( used + bytes + reserve + headroom > repo_limit )); then reasons+=(repository-headroom); fi
+          reason=$(IFS=,; echo "${reasons[*]:-fits}")
+          printf 'Desktop Cargo %s/%s: compressed_bytes=%s own_bytes=%s sibling_bytes=%s used_bytes=%s sibling_reserve=%s headroom=%s host_limit=%s repo_limit=%s budget=%s\n' \
+            "$RUNNER_OS" "$RUNNER_ARCH" "$bytes" "$own" "$sibling" "$used" "$reserve" "$headroom" "$host_limit" "$repo_limit" "$reason" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [[ "$reason" == fits ]]; then
             echo 'fits=true' >> "$GITHUB_OUTPUT"
-          elif (( bytes > 0 && bytes <= 550000000 && own > 0 )); then
+          elif (( bytes > 0 && bytes <= host_limit && own > 0 )); then
             # Only a measurement travels to maintenance, never the archive.
             printf '%s\n' "$bytes" > "$RUNNER_TEMP/desktop-debug-measurement.txt"
             echo "blocked_bytes=$bytes" >> "$GITHUB_OUTPUT"

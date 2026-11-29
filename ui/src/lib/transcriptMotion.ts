@@ -238,15 +238,21 @@ const clockNow = () => {
   const moving = document.getAnimations().some((animation) => animation.id === DISCLOSE && animation.playState === 'running');
   return moving ? timeline : Math.max(timeline, now - STALE_TIMELINE_MS);
 };
+/** Registered CSS `<length>` custom property (src/index.css) that moves rows below a disclosure via
+ *  `translate: 0 var(--transcript-disclose-y, 0px)`. Animating this custom property keeps row offsets on the
+ *  exact same `document.timeline.currentTime` frame clock as `clip-path: inset(...)` in WebKit, preventing
+ *  compositor-accelerated `translate` from racing ahead of the folding clip edge and overlapping content. */
+const DISCLOSE_Y_VAR = '--transcript-disclose-y';
 /** Every share a row has, and the animation drawing their sum. */
 const sharesOf = new WeakMap<HTMLElement, Set<Share>>();
 const drawing = new WeakMap<HTMLElement, Animation>();
 /** Keyframes a row's sum is sampled at: two to a frame, so it is drawn as smoothly as one curve. */
 const SAMPLE_MS = 1000 / 120;
 
-/** Draws `row` at the sum of its shares from now on: one animation of its `translate`, sampled from the sum and
- *  started at the document's current time, so it goes on exactly where the last one was, on the compositor.
- *  Shares that are over at no offset are let go, and so is the animation once the sum has settled at none. */
+/** Draws `row` at the sum of its shares from now on: one animation of `--transcript-disclose-y` applied through
+ *  `translate`, sampled from the sum and started on the shared disclosure clock so it stays in lockstep with
+ *  the `clip-path` reveal/fold edge in both Chromium and WebKit. Shares that are over at no offset are let go,
+ *  and so is the animation and inline `translate` once the sum has settled at none. */
 function redraw(row: HTMLElement) {
   const shares = sharesOf.get(row) ?? new Set<Share>();
   const now = clockNow();
@@ -256,16 +262,24 @@ function redraw(row: HTMLElement) {
     previous?.cancel();
     drawing.delete(row);
     sharesOf.delete(row);
+    row.style.translate = '';
     return;
   }
   const list = [...shares];
   const end = Math.max(now, ...list.map((share) => share.start + share.duration));
-  const steps = Math.max(1, Math.ceil((end - now) / SAMPLE_MS));
+  const firstStart = Math.min(...list.map((share) => share.start));
+  const sampleStart = Math.max(now, Math.min(firstStart, end));
+  const spanMs = Math.max(0, end - sampleStart);
+  const steps = Math.max(1, Math.ceil(spanMs / SAMPLE_MS));
   const sum = (time: number) => list.reduce((total, share) => total + shareAt(share, time), 0);
-  const keyframes = Array.from({ length: steps + 1 }, (_, step) => ({ offset: step / steps, translate: `0 ${sum(now + ((end - now) * step) / steps)}px` }));
+  row.style.translate = `0 var(${DISCLOSE_Y_VAR}, 0px)`;
+  const keyframes = Array.from({ length: steps + 1 }, (_, step) => ({
+    offset: step / steps,
+    [DISCLOSE_Y_VAR]: `${sum(sampleStart + (spanMs * step) / steps)}px`,
+  }));
   const hold = list.some((share) => share.hold);
-  const animation = tagged(row.animate(keyframes, { duration: Math.max(1, end - now), easing: 'linear', fill: 'both', endDelay: hold ? FOLD_HOLD_MS : 0 }));
-  animation.startTime = now;
+  const animation = tagged(row.animate(keyframes, { duration: Math.max(1, spanMs), easing: 'linear', fill: 'both', endDelay: hold ? FOLD_HOLD_MS : 0 }));
+  animation.startTime = sampleStart;
   previous?.cancel();
   drawing.set(row, animation);
   if (!hold && list.every((share) => Math.abs(share.to) < 0.01)) {
