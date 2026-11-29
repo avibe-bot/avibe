@@ -70,10 +70,7 @@ fn write_status(app: &AppHandle, state: &State) -> bool {
     ) else {
         return false;
     };
-    let record = record
-        .with_remote(true, state.remote_request.clone())
-        .with_auto_update(Some(state.auto_update))
-        .with_control(state.control_request.clone());
+    let record = overlay_status(record, state);
     if let Err(error) = updater.status.write(&record) {
         eprintln!("desktop update control status: {error}");
         false
@@ -271,6 +268,7 @@ mod tests {
             availability_interactive: false,
             auto_update: false,
             remote_request: None,
+            install: None,
             active_request: None,
             control_request: None,
         }

@@ -40,12 +40,8 @@ carries only the desktop app's last check (`vibe/desktop_update_status.py`).
 - A result names what was updated; the other subject's own row shows it is
   behind.
 - An instance update shows as running until it ends, wherever it was started.
-  Known limit: an install started at a desktop-managed host itself is not
-  reported by that host today (see Background); relaying it is a later shell
-  change, outside these three PRs. Pressing Update from another surface
-  during such an install installs nothing twice: the host's updater is busy
-  and does not take the request, which expires unanswered, and the panel says
-  the host's desktop app did not respond (not that another update is running).
+  New desktop-managed hosts report their own installs through `install`;
+  older shells report only installs requested through `remote_request`.
 - No new setting, no confirmation dialog, and the existing boundary holds: the
   panel is drawn by the local shell, and a remote page never drives this
   computer's updater.
@@ -176,8 +172,12 @@ the shell should say which receipt is its own.
 
 ### A. The Runtime reports an install in progress (`/api/version`)
 
-A standalone Runtime's `get_version_info()` gains one additive field. A
-desktop-managed host does not carry it; its `remote_request` already says this.
+`get_version_info()` has an additive `install` field. A desktop-managed
+host uses it for a host-started install only: `installing` from the start of
+download through replacement, `restarting` at the committed handoff. Requests
+from another device still have their own `remote_request` receipt. The native
+busy gate stays held through exit. A live report blocks new Runtime check,
+setting and install requests with `409 update_in_progress` without queuing one.
 
 ```json
 "install": null | {
@@ -187,7 +187,7 @@ desktop-managed host does not carry it; its `remote_request` already says this.
 }
 ```
 
-- `installing` while an installer owns the install lock
+- On a standalone Runtime, `installing` while an installer owns the install lock
   (`atomic_upgrade_lock`): `POST /api/upgrade`, `vibe upgrade`, and the
   automatic update alike. Only an installer marks the lock; its other holders
   (a plain restart, pruning, launcher repair, activation) report nothing.
