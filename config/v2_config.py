@@ -4144,17 +4144,24 @@ class V2Config:
         Explicit saves remain writes, and recovery keeps its backup evidence.
 
         A plain load (``persist_migrations=False``) never writes config.json and
-        takes no config lock. Its only disk effects are data-dir bootstrap and
-        uniquely named, append-only evidence backups, both outside the config
-        lock. Every writer publishes the file with an atomic replace, so the read
-        sees one whole snapshot: the old file or the new one. The read takes no
+        takes no config lock. Startup and explicit writes own home bootstrap;
+        a plain read's only disk effect is a recovery evidence backup. Every
+        writer publishes the file with an atomic replace, so the read sees one
+        whole snapshot: the old file or the new one. The read takes no
         lock in either mode: migration persistence re-reads the file under the
         config lock and replaces it only if it still holds these bytes. A lock
         here would also invert the canonical order (config lock, then SQLite
         writer) for every caller that reads config inside an open SQLite write
         transaction, while a config writer waits for that SQLite writer.
         """
-        paths.ensure_data_dirs()
+        if persist_migrations:
+            paths.ensure_data_dirs()
+        else:
+            # Preserve the source-checkout fence even for valid reads: callers
+            # can act on the config, and malformed input can create a backup.
+            from storage.migrations import guard_source_checkout_default_state_bootstrap
+
+            guard_source_checkout_default_state_bootstrap()
         path = config_path or paths.get_config_path()
         if not path.exists():
             raise FileNotFoundError(f"Config not found: {path}")
