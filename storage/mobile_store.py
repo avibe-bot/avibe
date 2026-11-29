@@ -1014,21 +1014,24 @@ class MobileStore:
         first, last = day(start), day(end)
         selected = health_reads.grouping(by, (last - first).days + 1)
         self.cleanup()
-        # Commit a value-free audit before retrieving any values. Do not hold
-        # SQLite's writer reservation while computing multi-year summaries.
-        with self.transaction() as conn:
+        # Snapshot only the selected, winning payload bytes and gap metadata.
+        # Even a deferred transaction in the private rollback-journal DB holds
+        # a shared lock. Release it before decoding JSON or reducing buckets.
+        with self.transaction(read_only=True) as conn:
             device = self.active_device(conn)
             if not device:
                 raise MobileError("not_connected", 409)
+            cursor, _ = history.progress(conn, device["id"])
+            snapshot = {name: health_reads.snapshot_metric(conn, device, name, start, end, cursor) for name in names}
+        now = datetime.fromisoformat(_now())
+        result = {name: health_reads.read_metric(snapshot.pop(name), device, name, first, last, selected, cursor, max_age, now)
+                  for name in names}
+        with self.transaction() as conn:
+            active = self.active_device(conn)
+            if (not active or active["id"] != device["id"] or not owner_matches(active, {
+                    "id": device["instance_id"], "owner": device["owner"], "owner_subject": device["owner_subject"]})):
+                raise MobileError("not_connected", 409)
             self._audit(conn, "health.read", caller=caller, session_id=session_id, names=names,
                         start=start, end=end, device_id=device["id"], grouping=selected)
-        with self.transaction(read_only=True) as conn:
-            active = self.active_device(conn)
-            if not active or active["id"] != device["id"]:
-                raise MobileError("not_connected", 409)
-            cursor, _ = history.progress(conn, active["id"])
-            now = datetime.fromisoformat(_now())
-            result = {name: health_reads.read_metric(conn, active, name, first, last, selected, cursor, max_age, now)
-                      for name in names}
-            return {**({"by": selected} if by is not None or selected != "day" else {}),
-                    **({"history": cursor} if cursor else {}), "metrics": result}
+        return {**({"by": selected} if by is not None or selected != "day" else {}),
+                **({"history": cursor} if cursor else {}), "metrics": result}

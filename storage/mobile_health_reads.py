@@ -62,33 +62,41 @@ def _bucket(name, dates, items):
     return {"from": dates[0].isoformat(), "to": dates[-1].isoformat(), **counts, "fields": fields}
 
 
-def read_metric(conn, device, name, first, last, by, history, max_age, now):
-    # Rank only rowids, not health JSON, in the SQLite sorter. Read the winning
-    # payloads once in date order; don't materialize a decade of workouts in RAM.
-    rows = iter(conn.execute(
-        "WITH ranked AS (SELECT h.rowid AS rid,h.day,ROW_NUMBER() OVER (PARTITION BY h.day "
-        "ORDER BY h.device_id=? DESC,h.received_at DESC,h.device_id) AS rank "
-        "FROM devices d JOIN health_days h ON h.device_id=d.id "
-        "WHERE d.instance_id=? AND d.owner_subject IS ? AND (d.owner_subject IS NOT NULL OR d.owner=?) "
-        "AND h.metric=? AND h.day BETWEEN ? AND ?) "
-        "SELECT day,rid FROM ranked WHERE rank=1 ORDER BY day",
-        (device["id"], device["instance_id"], device["owner_subject"], device["owner"], name, first.isoformat(), last.isoformat()),
-    ))
-    row = next(rows, None)
+# Sort only keys and receipt metadata. Fetch only winning payloads by rowid;
+# no date-order cursor assumption about keys written by a released binary.
+_WINNERS = """
+    WITH ranked AS (
+        SELECT h.rowid AS rid, ROW_NUMBER() OVER (
+            PARTITION BY h.day ORDER BY h.device_id=? DESC,h.received_at DESC,h.device_id
+        ) AS rank FROM devices d JOIN health_days h ON h.device_id=d.id
+        WHERE d.instance_id=? AND d.owner_subject IS ? AND (d.owner_subject IS NOT NULL OR d.owner=?)
+        AND h.metric=? AND h.day BETWEEN ? AND ?
+    ) SELECT h.day,CAST(h.item AS BLOB),h.received_at FROM ranked JOIN health_days h ON h.rowid=ranked.rid
+      WHERE rank=1
+"""
+
+
+def snapshot_metric(conn, device, name, start, end, history):
+    params = (device["id"], device["instance_id"], device["owner_subject"], device["owner"], name, start, end)
+    rows = {day: (raw, received) for day, raw, received in conn.execute(_WINNERS, params)}
+    gaps = {r[0] for r in conn.execute("SELECT day FROM health_history_gaps WHERE device_id=? AND metric=? "
+                                       "AND day BETWEEN ? AND ?", (device["id"], name, start, end))} if history else set()
+    return rows, gaps
+
+
+def read_metric(snapshot, device, name, first, last, by, history, max_age, now):
+    rows, gaps = snapshot
     confirmed = name in json.loads(device["metrics"])
     zone = json.loads(device["manifest"] or "{}").get("timezone")
-    gaps = {r[0] for r in conn.execute("SELECT day FROM health_history_gaps WHERE device_id=? AND metric=? "
-                                       "AND day BETWEEN ? AND ?", (device["id"], name, first.isoformat(), last.isoformat()))} if history else set()
     oldest = oldest_text = None
     missing = False
 
     def item_for(dt):
-        nonlocal row, oldest, oldest_text, missing
+        nonlocal oldest, oldest_text, missing
         key = dt.isoformat()
-        if row and row[0] == key:
-            raw, received = conn.execute("SELECT item,received_at FROM health_days WHERE rowid=?", (row[1],)).fetchone()
+        if stored := rows.pop(key, None):
+            raw, received = stored
             item = {**json.loads(raw), "received_at": received}
-            row = next(rows, None)
             stamp = datetime.fromisoformat(item["queried_at"].replace("Z", "+00:00"))
             if oldest is None or stamp < oldest:
                 oldest, oldest_text = stamp, item["queried_at"]
