@@ -1,0 +1,111 @@
+"""The CLI and native route share a lease and recheck authority inside the releasing transaction."""
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+
+import pytest
+
+from core.handlers import devices, device_schedule
+from core.mobile_health_contract import MobileError
+from storage.db import get_cached_sqlite_engine
+from storage.models import agent_sessions
+from tests.test_device_channel_service import candidate, enrollment as enrollment
+from vibe import ui_server, ui_device_channel_routes as routes
+from vibe.authorization import instance_owner_context
+
+
+@pytest.fixture
+def flow(enrollment, monkeypatch):
+    token, challenge = candidate()
+    admission = devices.issue_link(enrollment, 'instance', {'challenge': challenge})
+    devices.redeem_link({'code': admission['code'], 'credential': token}, None)
+    devices.report_manifest(token, {'contract':1,'app_version':'1','os_version':'1','timezone':'UTC','capabilities':{'alarm':'authorized'}})
+    monkeypatch.setattr(device_schedule, 'V2Config', devices.V2Config)
+    proof = SimpleNamespace(instance_id='instance', binding='binding', pairing_epoch='epoch', owner_subject='person', age_seconds=1)
+    def validate(config, db, *, health_conn):
+        assert db.in_transaction() and health_conn.in_transaction
+        return proof
+    provider = SimpleNamespace(prepare_schedule_proof=lambda: True, validate_schedule_proof_locked=validate)
+    monkeypatch.setattr(device_schedule, 'mobile_read_proof', provider)
+    with get_cached_sqlite_engine().begin() as db:
+        db.execute(agent_sessions.insert().values(id='source',agent_backend='fixture',agent_variant='default',session_anchor='source',
+                   native_session_id='source',status='active',metadata_json='{}',created_at='2026-01-01T00:00:00Z',updated_at='2026-01-01T00:00:00Z'))
+    ctx = devices.Invocation('source', instance_owner_context())
+    client = ui_server.app.test_client()
+    def post(path,data):
+        return client.post(path,json=data,headers={'Authorization':'Bearer '+token})
+    return ctx,proof,provider,post
+
+
+def create(ctx):
+    return devices.create_request(ctx,'alarm.create',{'title':'Wake up','at':(datetime.now(timezone.utc)+timedelta(hours=1)).isoformat()})['request']
+
+
+def test_cli_schedule_through_native_receipt(flow):
+    ctx,proof,_,post = flow
+    req = create(ctx)
+    response = post(routes.CLAIM_PATH,{'wait_seconds':0,'allow_create':True,'exclude':[],'request_id':req['id']})
+    assert response.status_code==200, response.text
+    claim, = response.json()['requests']
+    assert claim['args']['title']=='Wake up'
+    receipt = dict(contract=1,requestId=claim['id'],operationId=claim['item_id'],kind='alarm',state='scheduled',
+                   systemIdentifier='fixture-os-id',fireAt=claim['args']['fire_at'],timeZone='UTC',authorization='authorized',error=None)
+    payload = {key:claim[key] for key in ('id','item_id','generation','lease_token','operation')}
+    payload['receipt'] = receipt
+    wrong_attempt = post(routes.RESULT_PATH,{**payload,'generation':2})
+    assert (wrong_attempt.status_code, wrong_attempt.json()) == (409, {'ok':False,'code':'receipt_mismatch'})
+    invisible = post(routes.RESULT_PATH, {**payload, 'id':'dreq_'+'0'*32})
+    assert (invisible.status_code, invisible.json()) == (404, {'ok':False,'code':'request_not_found'})
+    for _ in range(2):
+        res = post(routes.RESULT_PATH,payload)
+        assert res.status_code == 200 and res.json()=={'state':'done'},res.text
+    different = {**payload, 'receipt':{**receipt,'systemIdentifier':'another-fixture-os-id'}}
+    conflict = post(routes.RESULT_PATH, different)
+    assert (conflict.status_code, conflict.json()) == (409, {'ok':False,'code':'receipt_conflict'})
+    item, = devices.list_items(ctx,'alarm')['items']
+    assert (item['id'],item['title'],item['state'])==(req['id'],'Wake up','set')
+    proof.pairing_epoch = 'retired'
+    with pytest.raises(MobileError,match='instance_eligibility_unavailable'):
+        devices.list_items(ctx,'alarm')
+
+
+def test_result_does_not_infer_absence_from_missing_queue(flow):
+    from storage.mobile_store import MobileStore
+    ctx, _, _, post = flow
+    req = create(ctx)
+    with MobileStore(existing_only=True).transaction() as db:
+        db.execute('ALTER TABLE channel_requests RENAME TO unavailable_requests')
+    payload = {'id':req['id'], 'item_id':req['id'], 'operation':'alarm.create', 'generation':1,
+               'lease_token':'fixture', 'receipt':{}}
+    response = post(routes.RESULT_PATH, payload)
+    assert response.status_code == 503
+    with MobileStore(existing_only=True).transaction() as db:
+        assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='channel_requests'").fetchone()
+
+
+def test_claim_of_migrated_attempt_preserves_both_ids(flow):
+    from storage.mobile_store import MobileStore
+    ctx, _, _, post = flow
+    req = create(ctx)
+    # Seed the persisted post-copy shape, not a migration or a new producer.
+    attempt, operation = 'ssr_' + '1' * 32, 'original-agent-operation'
+    with MobileStore(existing_only=True).transaction() as db:
+        db.execute('UPDATE channel_items SET id=? WHERE id=?', (operation,req['id']))
+        db.execute('UPDATE channel_requests SET id=?,item_id=?,lease_token=? WHERE id=?',
+                   (attempt,operation,'retained-lease',req['id']))
+    response = post(routes.CLAIM_PATH, {'wait_seconds':0, 'allow_create':True, 'exclude':[], 'request_id':attempt})
+    claim, = response.json()['requests']
+    assert (claim['id'], claim['item_id'], claim['lease_token']) == (attempt, operation, 'retained-lease')
+
+
+def test_archive_during_prepare_prevents_release(flow):
+    ctx,proof,provider,post = flow
+    req = create(ctx)
+    def archive():
+        with get_cached_sqlite_engine().begin() as db:
+            db.execute(agent_sessions.update().where(agent_sessions.c.id=='source').values(status='archived'))
+        return True
+    provider.prepare_schedule_proof = archive
+    body = {'wait_seconds':0,'allow_create':True,'exclude':[],'request_id':req['id']}
+    assert post(routes.CLAIM_PATH,body).json()=={'requests':[]}
+    proof.age_seconds = 180
+    assert post(routes.CLAIM_PATH,body).status_code==503

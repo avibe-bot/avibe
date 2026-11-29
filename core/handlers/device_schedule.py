@@ -1,0 +1,203 @@
+"""Schedule commands and native receipts share one owner, registry and private-store fence."""
+from __future__ import annotations
+
+from contextlib import contextmanager
+from dataclasses import dataclass
+import json
+import os
+import time
+
+from sqlalchemy import select
+
+from config.v2_config import V2Config, config_file_lock
+from core import device_channel_contract as wire
+from core.mobile_health_contract import MobileError, integer, object_fields, text
+from storage import device_channel_registry as links, device_request_store as queue, workbench_sessions_service as sessions
+from storage import mobile_read_proof
+from storage.db import get_cached_sqlite_engine
+from storage.mobile_store import MobileStore
+from storage.models import device_function_settings as settings
+from vibe.authorization import AuthorizationContext, current_invocation_authority, instance_owner_context
+
+
+@dataclass(frozen=True)
+class Invocation:
+    session_id: str | None
+    authority: AuthorizationContext
+
+
+def invocation():
+    authority = current_invocation_authority()
+    return Invocation(os.environ.get('AVIBE_SESSION_ID') or None,
+                      instance_owner_context() if authority is None else authority)
+
+
+def _caller(ctx):
+    active = current_invocation_authority()
+    if not isinstance(ctx, Invocation) or (active is not None and active != ctx.authority) or not ctx.authority.has_role('editor'):
+        raise MobileError('instance_access_forbidden', 403)
+    if ctx.authority.is_remote and not ctx.authority.is_instance_owner:
+        raise MobileError('instance_access_forbidden', 403)
+    return ctx.authority
+
+
+def _session(db, sid, authority, *, edit=False):
+    if sid is None:
+        return
+    try:
+        getter = sessions.require_session_chat_access if edit else sessions.get_active_session
+        getter(db, sid, authorization_context=authority)
+    except (LookupError, PermissionError):
+        raise MobileError('session_not_found', 404) from None
+
+
+def _rows(db, owner, now):
+    return db.execute(select(links.links).where(links.scoped(links.links, owner), links.links.c.pairing_epoch == owner.pairing_epoch,
+        links.links.c.credential_hash.is_not(None), links.links.c.revoked_at.is_(None),
+        links.links.c.last_seen > now-links.IDLE).order_by(links.links.c.device_id)).mappings().all()
+
+
+@contextmanager
+def _release(*, ctx=None, token=None, existing_queue=False):
+    from core.handlers.devices import _enabled, _scope
+    _enabled()
+    auth = _caller(ctx) if token is None else None
+    with get_cached_sqlite_engine().connect() as db:
+        if token is not None:
+            links.known_device(db, token, int(time.time()))
+        else:
+            _session(db, ctx.session_id, auth, edit=True)
+            if db.scalar(select(links.links.c.epoch).where(links.links.c.revoked_at.is_(None),
+                    links.links.c.last_seen > int(time.time())-links.IDLE).limit(1)) is None:
+                raise MobileError('device_unavailable', 409)
+    if not mobile_read_proof.prepare_schedule_proof():
+        raise MobileError('instance_eligibility_unavailable', 503)
+    with config_file_lock(), get_cached_sqlite_engine().begin() as db:
+        db.exec_driver_sql('BEGIN IMMEDIATE')
+        config = V2Config.load()
+        instance, binding, pairing = _scope(config)
+        now = int(time.time())
+        if token is not None:
+            row = links.known_device(db, token, now)
+            if (row['instance_id'], row['binding']) != (instance, binding):
+                raise MobileError('instance_not_eligible', 403)
+        # Submission of a retained receipt must never initialize an empty
+        # queue and mistake missing storage for an invisible request.
+        store = MobileStore(existing_only=existing_queue)
+        if not existing_queue:
+            queue.install(store)
+        with store.transaction() as private:
+            proof = mobile_read_proof.validate_schedule_proof_locked(config, db, health_conn=private)
+            if not proof or (proof.instance_id, proof.binding, proof.pairing_epoch) != (instance, binding, pairing) or not (
+                    proof.owner_subject and 0 <= proof.age_seconds < 180):
+                raise MobileError('instance_eligibility_unavailable', 503)
+            # Taking the private writer can block. Use the time at release,
+            # not the earlier preflight time, for idle expiry of this bearer.
+            now = int(time.time())
+            owner = links.Owner(binding, instance, proof.owner_subject, pairing)
+            if token is not None:
+                row = links.known_device(db, token, now)
+            if not links.active_link_locked(db, instance_id=instance, binding=binding, owner_subject=owner.subject,
+                                            pairing_epoch=pairing, now=now):
+                raise MobileError('device_unavailable', 409)
+            if token is not None:
+                links.require_owner(row, owner)
+            else:
+                if auth.is_remote and (auth.subject, auth.instance_id) != (owner.subject, owner.instance):
+                    raise MobileError('instance_access_forbidden', 403)
+                _session(db, ctx.session_id, auth, edit=True)
+            yield db, private, owner, now, row if token is not None else None
+
+
+def _target(row):
+    return queue.Target(row['epoch'], row['device_id'], row['display_name'] or 'iPhone',row['instance_id'],row['subject'],row['grant_revision'])
+
+
+def _on(db, row):
+    return db.scalar(select(settings.c.schedule_on).where(settings.c.binding == row['binding'],
+        settings.c.subject == row['subject'],settings.c.device_id == row['device_id'])) != 0
+
+
+def create_request(ctx, operation, args, *, device=None, wait=0):
+    if operation not in {'alarm.create','reminder.create'}:
+        raise MobileError('invalid_operation')
+    cap = operation.split('.')[0]
+    with _release(ctx=ctx) as (db, private, owner, now, _):
+        eligible = []
+        for row in _rows(db, owner, now):
+            if device is not None and device != row['device_id']:
+                continue
+            manifest = json.loads(row['manifest']) if row['manifest'] else {}
+            if cap in manifest.get('capabilities', {}) and _on(db, row):
+                eligible.append((row, manifest['timezone']))
+        if not eligible:
+            raise MobileError('device_unavailable',409)
+        if len(eligible) != 1:
+            raise MobileError('device_required',409,details={'candidates':[{'id':r['device_id'],'name':r['display_name'] or 'iPhone'} for r,_ in eligible]})
+        row, zone = eligible[0]
+        args = wire.schedule_args(args, zone)
+        request, _ = queue.create(private, _target(row), operation, args, ctx.session_id, now)
+        return {'request':queue.public(request)}
+
+
+def list_items(ctx, capability, *, device=None):
+    if capability not in {'alarm','reminder'}:
+        raise MobileError('invalid_operation')
+    with _release(ctx=ctx) as (db, private, owner, now, _):
+        items = []
+        for row in _rows(db, owner, now):
+            if device is None or row['device_id'] == device:
+                items.extend(queue.items(private, _target(row), capability, now))
+        return {'items':items}
+
+
+def claim_once(token, data):
+    object_fields(data, {'wait_seconds','allow_create','exclude'}, {'request_id'})
+    integer(data['wait_seconds'], 0, 25)
+    exclude = data['exclude']
+    if (type(data['allow_create']) is not bool or not isinstance(exclude,list) or len(exclude)>64
+            or any(not isinstance(t,str) or not links.TOKEN.fullmatch(t) for t in exclude) or len(set(exclude))!=len(exclude)):
+        raise MobileError('invalid_payload')
+    if 'request_id' in data:
+        text(data['request_id'])
+    with _release(token=token) as (db, private, owner, now, row):
+        def allowed(request):
+            if request['operation'] not in wire.SCHEDULE:
+                return False
+            if request['operation'].endswith('.create') and not request['lease_token'] and not _on(db,row):
+                return False
+            try:
+                _session(db, request['session_id'], AuthorizationContext(instance_role='owner',subject=owner.subject,
+                              instance_id=owner.instance,is_remote=True))
+            except MobileError:
+                return False
+            return True
+        return queue.claim(private, _target(row), now, allow_create=data['allow_create'],exclude=exclude,
+                           request_id=data.get('request_id'), allowed=allowed)
+
+
+def result(token, data):
+    object_fields(data, {'id','lease_token','operation','item_id','generation','receipt'})
+    text(data['id']); integer(data['generation'],1,2**31-1)
+    with _release(token=token, existing_queue=True) as (_, private, _, now, row):
+        req = queue.leased(private, _target(row),data['id'],data['lease_token'],now)
+        if req['operation'] not in wire.SCHEDULE or (req['operation'],req['item_id'],req['generation']) != (data['operation'],data['item_id'],data['generation']):
+            raise MobileError('receipt_mismatch',409)
+        item = private.execute('SELECT args FROM channel_items WHERE epoch=? AND id=?',(row['epoch'],req['item_id'])).fetchone()
+        if not item:
+            raise MobileError('private_storage_unavailable',503)
+        try:
+            args = json.loads(item['args'])
+            if not isinstance(args, dict) or not all(isinstance(args.get(k), str) for k in ('fire_at', 'time_zone')):
+                raise ValueError
+            if req['receipt'] is not None:
+                # A corrupt or incomplete record cannot be evidence of a
+                # conflicting settlement. Validate the saved receipt first.
+                previous = json.loads(req['receipt'])
+                _, prior_state, _ = wire.schedule_outcome(req, args, previous)
+                if req['state'] != prior_state and not (req['state'] == 'canceled' and req['operation'].endswith('.create')):
+                    raise ValueError
+        except (TypeError, ValueError, KeyError, RecursionError, MobileError):
+            raise MobileError('private_storage_unavailable',503) from None
+        receipt,state,reason = wire.schedule_outcome(req,args,data['receipt'])
+        return queue.settle(private,req,receipt=receipt,state=state,reason=reason,now=now)
