@@ -10277,6 +10277,7 @@ async def device_list():
 
     def load():
         from storage.importer import ensure_sqlite_state
+        from storage.mobile_store import has_health_history
         ensure_sqlite_state()
         scope = _device_owner_scope(viewer)
         health_identity = _device_health_identity(viewer)
@@ -10284,9 +10285,12 @@ async def device_list():
             conn.exec_driver_sql('BEGIN')
             from storage.device_account_signout import recent
             now = int(time.time())
-            return (*device_catalog.snapshot(conn, viewer, *scope, now, paths=paths, health_identity=health_identity), recent(conn, _device_issuer_scope(viewer) or binding, subject, owner, now))
+            snap = device_catalog.snapshot(conn, viewer, *scope, now, paths=paths, health_identity=health_identity)
+            sign_outs = recent(conn, _device_issuer_scope(viewer) or binding, subject, owner, now)
+        health_history = ((bool(health_identity) if caller else True) and has_health_history()) if owner else False
+        return (*snap, sign_outs, health_history)
     try:
-        rows, _, unlinked, history = await asyncio.to_thread(load)
+        rows, _, unlinked, history, health_history = await asyncio.to_thread(load)
     except DeviceError as exc:
         return jsonify({'error':exc.code}),exc.status
     for row in rows.values():
@@ -10298,11 +10302,7 @@ async def device_list():
         if effective=='ready' and await internal_client.health_identity() is None:
             effective = 'unavailable'
         host['functions'] = [{'kind':'computerUse','fixed':True,'can_change':False,'on':status.enabled,'status':effective}]
-    def owner_fields():
-        from storage.mobile_store import has_health_history
-        return {**_device_owner_fields(), 'health_history': has_health_history()}
-
-    fields = await asyncio.to_thread(owner_fields) if owner else {}
+    fields = {**(await asyncio.to_thread(_device_owner_fields)), 'health_history': health_history} if owner else {}
     return jsonify({**groups, **fields, 'unlinked_health':unlinked, 'recent_sign_outs':history, 'bulk_action': ('other_sessions' if caller else 'all_remote') if binding else None})
 
 
@@ -10316,6 +10316,25 @@ async def device_health_clear(starlette_request: FastAPIRequest):
         from storage.mobile_store import MobileStore, mobile_store_path
         from vibe.authorization import current_invocation_authority
 
+        try:
+            from core.mobile_health_authority import require_health_authority
+        except ModuleNotFoundError:
+            # #4559 (core.mobile_health_authority) is not on master yet; match its exact contract
+            # until it lands and this fallback can be removed.
+            def require_health_authority(ctx):
+                if (
+                    ctx is None
+                    or not ctx.is_instance_owner
+                    or (ctx.is_remote and not (ctx.subject and ctx.instance_id))
+                ):
+                    raise MobileError('health_owner_session_required', 403)
+
+        context = _request_authorization_context()
+        try:
+            require_health_authority(context)
+        except MobileError as exc:
+            return jsonify({'error': exc.code}), exc.status
+
         viewer = _device_viewer()
         if (
             not viewer
@@ -10327,17 +10346,22 @@ async def device_health_clear(starlette_request: FastAPIRequest):
             return jsonify({'error': 'device_access_forbidden'}), 403
         if viewer[3]:
             instance, _ = _device_owner_scope(viewer)
-            context = _request_authorization_context()
-            if not viewer[0] or not instance or not context or context.instance_id != instance:
+            if not viewer[0] or not instance or context.instance_id != instance:
                 return jsonify({'error': 'device_access_forbidden'}), 403
 
         def clear():
             if viewer[3]:
+                from core.handlers.mobile_health import context_is_owner, live_owner
                 from storage.importer import ensure_sqlite_state
                 ensure_sqlite_state()
                 with get_cached_sqlite_engine().connect() as conn:
                     conn.exec_driver_sql('BEGIN')
                     gates.live_caller(conn, viewer, int(time.time()))
+                # A remote maintenance admin may hold an email-granted `owner` role without
+                # owning this instance's Health data; verify live Health ownership before purging.
+                identity = live_owner()
+                if not context_is_owner(context, identity):
+                    raise DeviceError('device_access_forbidden', 403)
             try:
                 os.lstat(mobile_store_path())
             except FileNotFoundError:

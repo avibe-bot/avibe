@@ -8315,7 +8315,7 @@
       "healthOffBody": "Sync stops; Health data already synced stays. To sync again, connect Health on the iPhone.",
       "healthOffAction": "Turn off Health",
       "healthClearTitle": "Clear Health data?",
-      "healthClearBody": "All Health history on this Avibe is deleted and Health is disconnected on every phone, which must connect again to sync; this cannot be undone.",
+      "healthClearBody": "All Health data on this Avibe is deleted and Health is disconnected on every phone. This cannot be undone.",
       "healthClearAction": "Clear",
       "removeOthersTitle": "Sign out all other devices?",
       "removeOthersBody": "Every device but this one, {{count}} in all, is signed out of {{account}}.",

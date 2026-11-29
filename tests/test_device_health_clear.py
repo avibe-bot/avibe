@@ -156,7 +156,33 @@ def test_targeted_health_revoke_keeps_history_until_clear(install):
     assert listing(owner)["health_history"] is False
 
 
+def test_maintenance_admin_with_owner_role_cannot_see_or_clear_health_history(install):
+    from tests.test_remote_access_vibe_cloud import _session_claims
+    from vibe import remote_access
+
+    store, _cookie, _target, _mid, _pending_id = _seed_linked_health_with_history(install)
+    before_counts = _store_counts(store)
+
+    # An email-granted maintenance administrator holds role="owner" without owning Health.
+    claims = {**_session_claims(install, role="owner"), "vibe_instance_access_source": "email"}
+    admin_cookie = remote_access.make_session_cookie(
+        install,
+        "admin@test.invalid",
+        "admin",
+        session_claims=claims,
+        device_headers={"User-Agent": "Mozilla/5.0 (Macintosh) Chrome/131.0 Safari/537.36"},
+    )
+    admin = client(admin_cookie)
+    assert listing(admin)["health_history"] is False
+    denied = admin.post("/api/devices/health/clear", base_url=ORIGIN, headers=csrf_headers(admin, ORIGIN), json={})
+    assert denied.status_code == 403
+    assert denied.get_json()["error"] == "device_access_forbidden"
+    assert _store_counts(store) == before_counts
+
+
 def test_absent_mobile_store_reports_false_and_clear_does_not_create_store(install):
+    install.remote_access.vibe_cloud.instance_secret = "fixture-runtime-credential"
+    install.save()
     owner = client(login(install, "owner", "owner"))
     assert not mobile_store_path().exists()
     assert listing(owner)["health_history"] is False
@@ -166,3 +192,29 @@ def test_absent_mobile_store_reports_false_and_clear_does_not_create_store(insta
     assert clear.status_code == 200
     assert clear.get_json() == {"ok": True, "purged": True}
     assert not mobile_store_path().exists()
+
+
+def test_clear_uses_shared_mobile_health_authority_when_present(install, monkeypatch):
+    import sys
+    from types import ModuleType
+    from core.mobile_health_contract import MobileError
+
+    store, _cookie, _target, _mid, _pending_id = _seed_linked_health_with_history(install)
+    before_counts = _store_counts(store)
+    seen = []
+
+    fake_module = ModuleType("core.mobile_health_authority")
+
+    def fake_require(context):
+        seen.append(context)
+        raise MobileError("health_owner_session_required", 403)
+
+    fake_module.require_health_authority = fake_require
+    monkeypatch.setitem(sys.modules, "core.mobile_health_authority", fake_module)
+
+    local = ui_server.app.test_client()
+    denied = local.post("/api/devices/health/clear", base_url=LOCAL_ORIGIN, headers=csrf_headers(local, LOCAL_ORIGIN), json={})
+    assert denied.status_code == 403
+    assert denied.get_json()["error"] == "health_owner_session_required"
+    assert len(seen) == 1 and seen[0] is not None
+    assert _store_counts(store) == before_counts
