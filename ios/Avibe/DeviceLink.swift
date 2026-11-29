@@ -66,6 +66,13 @@ struct DeviceLinkCandidate: Codable, Equatable {
     /// A redeem carried it and no answer came back: the instance may have
     /// installed it. Asked about once (manifest) before another is made.
     var sent: Bool
+    /// When its challenge went out. Its code lives 120 s from about then;
+    /// past `redeemableUntil` no redeem can install this bearer any more.
+    let issuedAt: Date
+
+    var redeemableUntil: Date { issuedAt.addingTimeInterval(DeviceLinkCandidate.codeLifetime) }
+    /// The code's 120 s, and room for a redeem the instance handles late.
+    static let codeLifetime: TimeInterval = 180
 }
 
 struct DeviceLinkRecord: Codable, Equatable {
@@ -77,6 +84,50 @@ struct DeviceLinkRecord: Codable, Equatable {
     var candidate: DeviceLinkCandidate?
 }
 
+/// A link this iPhone ended (the person signed out, another account signed
+/// in, the instance left the account) that its instance has not confirmed
+/// withdrawn yet. Its bearer has one use left: `DELETE /api/device/v1/link`.
+/// No new link to that instance is attempted while it waits.
+struct DeviceLinkRevoke: Codable, Equatable {
+    let accountID: String
+    let instanceID: String
+    let origin: String
+    let installationID: String
+    /// The ended link's epoch; nil for a candidate the instance may hold.
+    let linkEpoch: Int?
+    let bearer: String
+    /// For a candidate: until then a redeem in flight may still install
+    /// it, so an instance not knowing the bearer (401) proves nothing yet.
+    let unknownConclusiveAfter: Date?
+}
+
+struct DeviceLinkState: Codable, Equatable {
+    var links: [DeviceLinkRecord] = []
+    var revokes: [DeviceLinkRevoke] = []
+
+    var isEmpty: Bool { links.isEmpty && revokes.isEmpty }
+
+    /// Ends `record`: its bearers (the current one, and a candidate the
+    /// instance may hold) wait for their withdrawal.
+    mutating func retire(_ record: DeviceLinkRecord) {
+        links.removeAll { $0.accountID == record.accountID && $0.instanceID == record.instanceID }
+        var ended: [(bearer: String, epoch: Int?, after: Date?)] =
+            record.current.map { [($0.bearer, $0.linkEpoch, nil)] } ?? []
+        // A candidate a redeem carried may be live, or become live while
+        // that redeem is still on its way: it is withdrawn as well.
+        if let candidate = record.candidate, candidate.sent {
+            ended.append((candidate.bearer, nil, candidate.redeemableUntil))
+        }
+        for (bearer, epoch, after) in ended where !revokes.contains(where: { $0.bearer == bearer }) {
+            revokes.append(DeviceLinkRevoke(
+                accountID: record.accountID, instanceID: record.instanceID, origin: record.origin,
+                installationID: record.installationID, linkEpoch: epoch, bearer: bearer,
+                unknownConclusiveAfter: after
+            ))
+        }
+    }
+}
+
 enum DeviceLinkStoreError: Error, Equatable {
     /// The Keychain cannot be read before the first unlock.
     case locked
@@ -86,12 +137,13 @@ enum DeviceLinkStoreError: Error, Equatable {
 }
 
 protocol DeviceLinkStoring {
-    func load() throws -> [DeviceLinkRecord]
-    func save(_ records: [DeviceLinkRecord]) throws
+    func load() throws -> DeviceLinkState
+    func save(_ state: DeviceLinkState) throws
 }
 
-/// One App-private Keychain item for every link: this device only, never
-/// synchronized, never shared with the notification service.
+/// One App-private Keychain item for every link and pending withdrawal:
+/// this device only, never synchronized, never shared with the
+/// notification service.
 struct DeviceLinkKeychainStore: DeviceLinkStoring {
     private let itemAccess: PushKeychainItemAccessing
 
@@ -101,7 +153,7 @@ struct DeviceLinkKeychainStore: DeviceLinkStoring {
 
     private struct Contents: Codable {
         var version = 1
-        var links: [DeviceLinkRecord]
+        var state: DeviceLinkState
     }
 
     private var query: [String: Any] {
@@ -111,14 +163,14 @@ struct DeviceLinkKeychainStore: DeviceLinkStoring {
          kSecAttrSynchronizable as String: false]
     }
 
-    func load() throws -> [DeviceLinkRecord] {
+    func load() throws -> DeviceLinkState {
         var request = query
         request[kSecReturnData as String] = true
         request[kSecMatchLimit as String] = kSecMatchLimitOne
         let (status, value) = itemAccess.copyMatching(request)
         switch status {
         case errSecSuccess: break
-        case errSecItemNotFound: return []
+        case errSecItemNotFound: return DeviceLinkState()
         case errSecInteractionNotAllowed: throw DeviceLinkStoreError.locked
         default: throw DeviceLinkStoreError.unavailable
         }
@@ -128,11 +180,11 @@ struct DeviceLinkKeychainStore: DeviceLinkStoring {
         else {
             throw DeviceLinkStoreError.corrupt
         }
-        return contents.links
+        return contents.state
     }
 
-    func save(_ records: [DeviceLinkRecord]) throws {
-        if records.isEmpty {
+    func save(_ state: DeviceLinkState) throws {
+        if state.isEmpty {
             let status = itemAccess.delete(query)
             guard status == errSecSuccess || status == errSecItemNotFound else {
                 throw status == errSecInteractionNotAllowed
@@ -140,7 +192,7 @@ struct DeviceLinkKeychainStore: DeviceLinkStoring {
             }
             return
         }
-        guard let data = try? JSONEncoder().encode(Contents(links: records)) else {
+        guard let data = try? JSONEncoder().encode(Contents(state: state)) else {
             throw DeviceLinkStoreError.unavailable
         }
         let attributes: [String: Any] = [
@@ -381,14 +433,20 @@ final class DeviceLinkCoordinator {
     private let manifestBody: @MainActor () -> [String: Any]
     private let adoption: @MainActor (_ accountID: String, _ instanceID: String) -> DeviceLinkAdoption
     private let random: (Int) -> String?
+    private let now: () -> Date
 
     /// Bindings with a call running.
     private var busy: Set<String> = []
     /// Challenges handed out, by attempt: the binding and the document each
     /// went to. Memory only, so no attempt outlives the process.
     private var attempts: [String: (binding: String, document: DeviceLinkDocument)] = [:]
-    /// Raised by every erase: a call whose wait spans one writes nothing.
+    /// Raised by every erase and every suspension: a call whose wait spans
+    /// one writes nothing.
     private(set) var eraseGeneration = 0
+    /// The account session lapsed, or its state is unknown (a second factor
+    /// pending, no answer): no link is used, and none is dropped, until
+    /// avibe.bot confirms the same account again.
+    private(set) var suspended = false
     private let pendingEraseKey = "deviceLink.erasePending"
     private let defaults: UserDefaults
 
@@ -400,8 +458,10 @@ final class DeviceLinkCoordinator {
         route: @escaping @MainActor (String) -> DeviceChannelRoute,
         manifestBody: @escaping @MainActor () -> [String: Any],
         adoption: @escaping @MainActor (String, String) -> DeviceLinkAdoption,
-        random: @escaping (Int) -> String? = DeviceLinkEncoding.random(bytes:)
+        random: @escaping (Int) -> String? = DeviceLinkEncoding.random(bytes:),
+        now: @escaping () -> Date = Date.init
     ) {
+        self.now = now
         self.store = store
         self.defaults = defaults
         self.marks = DeviceChannelV1Marks(defaults: defaults)
@@ -434,41 +494,45 @@ final class DeviceLinkCoordinator {
     // MARK: Records
 
     private enum Loaded {
-        case records([DeviceLinkRecord])
+        case state(DeviceLinkState)
         case locked
         case unavailable
     }
 
-    /// Every link, after any erase a locked Keychain held back.
-    private func loadAll() -> Loaded {
+    /// Every link and pending withdrawal, after a sign-out that a locked
+    /// Keychain held back has been applied.
+    private func load() -> Loaded {
         do {
-            var records = try store.load()
+            var state = try store.load()
             if defaults.bool(forKey: pendingEraseKey) {
-                records = []
-                try store.save([])
+                state.links.forEach { state.retire($0) }
+                try store.save(state)
                 defaults.removeObject(forKey: pendingEraseKey)
             }
-            return .records(records)
+            return .state(state)
         } catch DeviceLinkStoreError.locked {
             return .locked
         } catch DeviceLinkStoreError.corrupt {
             // Unusable as it is: dropped, so the next first open links anew.
-            guard (try? store.save([])) != nil else { return .unavailable }
-            return .records([])
+            guard (try? store.save(DeviceLinkState())) != nil else { return .unavailable }
+            return .state(DeviceLinkState())
         } catch {
             return .unavailable
         }
     }
 
-    private func write(_ record: DeviceLinkRecord?, replacing context: DeviceLinkContext) -> Bool {
-        guard case .records(var records) = loadAll() else { return false }
-        records.removeAll { $0.accountID == context.accountID && $0.instanceID == context.instanceID }
-        if let record { records.append(record) }
-        do {
-            try store.save(records)
-            return true
-        } catch {
-            return false
+    /// Reads, changes and writes the state; false when it could not.
+    @discardableResult
+    private func update(_ change: (inout DeviceLinkState) -> Void) -> Bool {
+        guard case .state(var state) = load() else { return false }
+        change(&state)
+        return (try? store.save(state)) != nil
+    }
+
+    private func write(_ record: DeviceLinkRecord, replacing context: DeviceLinkContext) -> Bool {
+        update { state in
+            state.links.removeAll { $0.accountID == context.accountID && $0.instanceID == context.instanceID }
+            state.links.append(record)
         }
     }
 
@@ -478,7 +542,7 @@ final class DeviceLinkCoordinator {
         _ context: DeviceLinkContext,
         isCurrent: @escaping @MainActor () -> Bool
     ) async -> DeviceLinkOutcome {
-        guard isCurrent() else { return .forbidden }
+        guard !suspended, isCurrent() else { return .forbidden }
         let binding = Self.binding(context)
         guard !busy.contains(binding) else { return .busy }
         // A live primary document of this binding speaks v1: pinned before
@@ -491,28 +555,42 @@ final class DeviceLinkCoordinator {
         guard let installationID = context.installationID else {
             return Self.unavailable("local_state_unavailable")
         }
-        let records: [DeviceLinkRecord]
-        switch loadAll() {
-        case .records(let all): records = all
+        var state: DeviceLinkState
+        switch load() {
+        case .state(let loaded): state = loaded
         case .locked: return Self.unavailable("keychain_locked")
         case .unavailable: return Self.unavailable("local_state_unavailable")
+        }
+        if state.revokes.contains(where: { $0.origin == context.origin && $0.instanceID == context.instanceID }) {
+            // An ended link this instance has not confirmed withdrawn comes
+            // first: no new one is attempted while it may still be live.
+            await withdrawPending()
+            guard generation == eraseGeneration, isCurrent() else { return .forbidden }
+            guard case .state(let after) = load() else { return Self.unavailable("local_state_unavailable") }
+            guard !after.revokes.contains(where: { $0.origin == context.origin && $0.instanceID == context.instanceID })
+            else {
+                return Self.unavailable("revoke_pending")
+            }
+            state = after
         }
         if adoption(context.accountID, context.instanceID) == .blocked {
             return Self.unavailable("local_state_unavailable")
         }
-        var record = records.first {
+        var record = state.links.first {
             $0.accountID == context.accountID && $0.instanceID == context.instanceID
         }
         if let existing = record, existing.installationID != installationID || existing.origin != context.origin {
             // Another installation's or another address's link: not this
-            // one's to use. The instance is told, if it still answers.
-            deleteRemote(existing)
-            record = nil
+            // one's to use. It is withdrawn before anything new is made.
+            guard update({ $0.retire(existing) }) else { return Self.unavailable("local_state_unavailable") }
+            Task { await self.withdrawPending() }
+            return Self.unavailable("revoke_pending")
         }
         var next = record ?? DeviceLinkRecord(
             accountID: context.accountID, instanceID: context.instanceID,
             origin: context.origin, installationID: installationID
         )
+        record = nil
 
         if let candidate = next.candidate, candidate.sent {
             // A redeem whose answer was lost: the instance may hold this
@@ -527,9 +605,10 @@ final class DeviceLinkCoordinator {
                 )
                 next.candidate = nil
                 marks.insert(accountID: context.accountID, instanceID: context.instanceID)
-            case .rejected:
+            case .rejected(let status) where status == 403 || now() >= candidate.redeemableUntil:
                 next.candidate = nil
-            case .unknown:
+            case .rejected, .unknown:
+                // Not known yet, and a late redeem may still install it.
                 return isCurrent() ? Self.unavailable("unavailable") : .forbidden
             }
             guard write(next, replacing: context) else {
@@ -545,22 +624,26 @@ final class DeviceLinkCoordinator {
         guard let bearer = random(32), let attempt = random(16) else {
             return Self.unavailable("local_state_unavailable")
         }
-        next.candidate = DeviceLinkCandidate(bearer: bearer, attempt: attempt, sent: false)
+        next.candidate = DeviceLinkCandidate(bearer: bearer, attempt: attempt, sent: false, issuedAt: now())
         guard write(next, replacing: context) else {
             return Self.unavailable("local_state_unavailable")
         }
         attempts = attempts.filter { $0.value.binding != binding }
         attempts[attempt] = (binding, context.document)
-        return .answer([
+        var answer: [String: Any] = [
             "state": "challenge",
             "attempt": attempt,
             "challenge": DeviceLinkEncoding.challenge(for: bearer),
-        ])
+        ]
+        // Only native knows it still holds the old bearer: the page passes
+        // this to the instance's code issuance as is.
+        if next.current != nil { answer["mode"] = "rotate" }
+        return .answer(answer)
     }
 
     private enum Verified {
         case linked(deviceID: String, epoch: Int)
-        case rejected
+        case rejected(status: Int)
         case unknown
     }
 
@@ -580,7 +663,7 @@ final class DeviceLinkCoordinator {
             }
             return .linked(deviceID: linked.deviceID, epoch: linked.epoch)
         case 401, 403:
-            return .rejected
+            return .rejected(status: response.status)
         default:
             return .unknown
         }
@@ -606,7 +689,7 @@ final class DeviceLinkCoordinator {
         code: String,
         isCurrent: @escaping @MainActor () -> Bool
     ) async -> DeviceLinkOutcome {
-        guard isCurrent() else { return .forbidden }
+        guard !suspended, isCurrent() else { return .forbidden }
         let binding = Self.binding(context)
         guard !busy.contains(binding) else { return .busy }
         guard let issued = attempts[attempt], issued.binding == binding,
@@ -620,8 +703,8 @@ final class DeviceLinkCoordinator {
         attempts.removeValue(forKey: attempt)
         let generation = eraseGeneration
 
-        guard case .records(let records) = loadAll(),
-              var record = records.first(where: {
+        guard case .state(let state) = load(),
+              var record = state.links.first(where: {
                   $0.accountID == context.accountID && $0.instanceID == context.instanceID
               }),
               let candidate = record.candidate, candidate.attempt == attempt, !candidate.sent
@@ -650,11 +733,10 @@ final class DeviceLinkCoordinator {
             timeout: Self.redeemSeconds
         )
         guard generation == eraseGeneration else {
-            // Signed out (or the account changed) while it ran: nothing is
-            // written, and a link it made is withdrawn.
-            if let response, (200..<300).contains(response.status) {
-                deleteRemote(origin: context.origin, bearer: candidate.bearer)
-            }
+            // Signed out, suspended or detached while it ran: whatever the
+            // answer, this call installs nothing and answers nothing. The
+            // erase already set the sent candidate aside for withdrawal; a
+            // suspension keeps it, and the next challenge asks about it.
             return .forbidden
         }
         guard let response else {
@@ -685,6 +767,10 @@ final class DeviceLinkCoordinator {
             outcome = .answer(["state": "linked", "device_id": linked.deviceID])
         case 401:
             outcome = Self.failed("code_invalid")
+        case 409 where response.body?["code"] as? String == "link_exists":
+            // The instance still holds a link of this iPhone whose bearer is
+            // gone: the owner signs it out on the instance first.
+            outcome = Self.failed("link_exists")
         case 403, 409:
             outcome = Self.failed("ineligible")
         case 404, 413, 422, 426:
@@ -707,59 +793,127 @@ final class DeviceLinkCoordinator {
 
     // MARK: Account and instance changes
 
-    /// Signed out, for any reason: every link goes now. The instances are
-    /// told where they still answer; an offline one learns it on revocation
-    /// or expiry.
-    func signedOut() {
+    /// The account session lapsed, or its state is unknown: every use stops
+    /// at once, and the links stay (locked in the Keychain), so the same
+    /// owner signing in again finds the link that work in flight is bound
+    /// to (security review of #4510: a lapse is not a sign-out).
+    func suspend() {
+        guard !suspended else { return }
+        suspended = true
         eraseGeneration += 1
         attempts.removeAll()
-        guard case .records(let records) = loadAll() else {
+    }
+
+    /// Signed out by the person: every link ends now, and its bearer is
+    /// kept only to withdraw it from its instance (`DeviceLinkRevoke`).
+    func signedOut() {
+        suspended = false
+        eraseGeneration += 1
+        attempts.removeAll()
+        let ended = update { state in state.links.forEach { state.retire($0) } }
+        guard ended else {
+            // Locked: applied at the next read, before anything else.
             defaults.set(true, forKey: pendingEraseKey)
             return
         }
-        do {
-            try store.save([])
-        } catch {
-            defaults.set(true, forKey: pendingEraseKey)
-        }
-        records.forEach(deleteRemote)
+        Task { await withdrawPending() }
     }
 
     /// avibe.bot's answer for the signed-in account: links of another
-    /// account go, and so do links of instances it no longer lists (an empty
-    /// list says nothing about instances).
+    /// account end, and so do links of instances it no longer lists (an
+    /// empty list says nothing about instances). The account's own links
+    /// are usable again.
     func authenticated(accountID: String, instanceIDs: [String]) {
-        guard case .records(let records) = loadAll() else { return }
+        suspended = false
+        guard case .state(let state) = load() else { return }
         let listed = Set(instanceIDs)
-        let (kept, gone) = records.reduce(into: ([DeviceLinkRecord](), [DeviceLinkRecord]())) {
-            let keep = $1.accountID == accountID && (listed.isEmpty || listed.contains($1.instanceID))
-            if keep { $0.0.append($1) } else { $0.1.append($1) }
+        let gone = state.links.filter {
+            $0.accountID != accountID || (!listed.isEmpty && !listed.contains($0.instanceID))
         }
-        guard !gone.isEmpty else { return }
-        eraseGeneration += 1
-        let goneBindings = Set(gone.map { $0.accountID + "\u{0}" + $0.instanceID })
-        attempts = attempts.filter { !goneBindings.contains($0.value.binding) }
-        guard (try? store.save(kept)) != nil else { return }
-        gone.forEach(deleteRemote)
+        if !gone.isEmpty {
+            eraseGeneration += 1
+            let goneBindings = Set(gone.map { $0.accountID + "\u{0}" + $0.instanceID })
+            attempts = attempts.filter { !goneBindings.contains($0.value.binding) }
+            guard update({ state in gone.forEach { state.retire($0) } }) else { return }
+        }
+        Task { await withdrawPending() }
     }
 
-    private func deleteRemote(_ record: DeviceLinkRecord) {
-        if let current = record.current {
-            deleteRemote(origin: record.origin, bearer: current.bearer)
+    // MARK: Withdrawal
+
+    private var withdrawing: Task<Void, Never>?
+
+    /// Sends every pending withdrawal once; one pass at a time. Called at
+    /// launch, when the network returns, after a link ends, and before a
+    /// new link to an instance that has one pending.
+    func withdrawPending() async {
+        if let withdrawing {
+            await withdrawing.value
+            return
         }
-        if let candidate = record.candidate, candidate.sent {
-            deleteRemote(origin: record.origin, bearer: candidate.bearer)
-        }
+        let pass = Task { @MainActor in await self.withdrawOnce() }
+        withdrawing = pass
+        await pass.value
+        withdrawing = nil
     }
 
-    private func deleteRemote(origin: String, bearer: String) {
-        let route = route(origin)
-        let client = client
-        Task {
-            _ = try? await client.send(
-                origin: origin, route: route == .unavailable ? .normal : route, bearer: bearer,
-                method: "DELETE", path: .link, body: nil, timeout: Self.manifestSeconds
+    private func withdrawOnce() async {
+        guard case .state(let state) = load(), !state.revokes.isEmpty else { return }
+        for revoke in state.revokes {
+            let route = route(revoke.origin)
+            let response = try? await client.send(
+                origin: revoke.origin, route: route == .unavailable ? .normal : route,
+                bearer: revoke.bearer, method: "DELETE", path: .link, body: nil,
+                timeout: Self.manifestSeconds
             )
+            // Confirmed withdrawn, or a credential the instance keeps
+            // revoked (403) or does not know (401). Not knowing a candidate
+            // proves nothing while a redeem may still install it.
+            guard let status = response?.status else { continue }
+            let unknownIsFinal = revoke.unknownConclusiveAfter.map { now() >= $0 } ?? true
+            guard (200..<300).contains(status) || status == 403 || (status == 401 && unknownIsFinal) else {
+                if status == 401, let after = revoke.unknownConclusiveAfter { wake(at: after) }
+                continue
+            }
+            update { $0.revokes.removeAll { $0.bearer == revoke.bearer } }
         }
+    }
+
+    private var wakeTask: Task<Void, Never>?
+
+    /// Asks again once a candidate's redeem can no longer install it.
+    private func wake(at date: Date) {
+        guard wakeTask == nil else { return }
+        let delay = max(1, date.timeIntervalSince(now()) + 1)
+        wakeTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(delay))
+            guard let self, !Task.isCancelled else { return }
+            self.wakeTask = nil
+            await self.withdrawPending()
+        }
+    }
+
+    /// Whether any withdrawal is still pending.
+    var hasPendingWithdrawal: Bool {
+        guard case .state(let state) = load() else { return false }
+        return !state.revokes.isEmpty
+    }
+
+    private var pathMonitor: NWPathMonitor?
+
+    /// From launch on: whenever the network is there (at once, and each
+    /// time it returns), pending withdrawals are sent.
+    func watchNetwork() {
+        guard pathMonitor == nil else { return }
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] path in
+            guard path.status == .satisfied else { return }
+            Task { @MainActor [weak self] in
+                guard let self, self.hasPendingWithdrawal else { return }
+                await self.withdrawPending()
+            }
+        }
+        monitor.start(queue: DispatchQueue(label: "bot.avibe.device-link.path", qos: .utility))
+        pathMonitor = monitor
     }
 }

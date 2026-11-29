@@ -910,6 +910,9 @@ final class AppModel: ObservableObject {
             ) { [weak self] _ in
                 MainActor.assumeIsolated {
                     self?.runtimeOpenWillEnterForeground()
+                    if let self, self.deviceLink.hasPendingWithdrawal {
+                        Task { await self.deviceLink.withdrawPending() }
+                    }
                 }
             }
         ]
@@ -918,6 +921,9 @@ final class AppModel: ObservableObject {
             await self?.systemScheduleCoordinator.retryPendingCleanup()
             await self?.bootstrap()
         }
+        // Ended device links their instances have not confirmed withdrawn:
+        // sent now and whenever the network returns (#4510).
+        deviceLink.watchNetwork()
     }
 
     deinit {
@@ -3863,19 +3869,18 @@ final class AppModel: ObservableObject {
         )
     }
 
-    /// Links follow the account as Health's pairing does: any sign-out ends
-    /// them all, and avibe.bot's answer ends another account's and those of
-    /// instances it no longer lists. A sign-out read before the first
-    /// unlock, when the account itself may not be readable, is not trusted.
+    /// Links follow the account: the person signing out ends them all;
+    /// a lapsed or unknown account session only stops their use until
+    /// avibe.bot confirms the same account, whose answer also ends another
+    /// account's links and those of instances it no longer lists.
     private func deviceLinkAccountEvent(_ event: HealthAccountEvent) {
         switch event {
-        case .signedOut(let explicit):
-            guard explicit || UIApplication.shared.isProtectedDataAvailable else { return }
+        case .signedOut(explicit: true):
             deviceLink.signedOut()
+        case .signedOut(explicit: false), .authorizationUnavailable:
+            deviceLink.suspend()
         case .authenticated(let accountID, let instanceIDs):
             deviceLink.authenticated(accountID: accountID, instanceIDs: instanceIDs)
-        case .authorizationUnavailable:
-            break
         }
     }
 
