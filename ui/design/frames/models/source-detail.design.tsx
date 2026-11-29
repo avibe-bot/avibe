@@ -100,7 +100,7 @@ const designFrames = frames([
   {
     name: 'hub-subscription-reauth-confirm',
     title: '供应商详情 · 模型网关订阅重新登录确认（ChatGPT Pro）',
-    width: 720,
+    width: 1000,
     height: 624,
     status: 'shipped',
     fixtures: { api: baseApi },
