@@ -984,9 +984,10 @@ describe('AgentRoutePicker Vibey new-model hint', () => {
   const VibeyOwner: React.FC<{
     role?: InstanceRole;
     initial?: AgentRouteValue;
+    presentation?: 'columns' | 'compact';
     onWrite?: (patch: AgentRoutePatch) => void;
     showToast?: (message: string, type?: 'success' | 'error' | 'warning') => void;
-  }> = ({ role = 'owner', initial = VIBEY_ROUTE, onWrite = () => {}, showToast = () => {} }) => {
+  }> = ({ role = 'owner', initial = VIBEY_ROUTE, presentation = 'compact', onWrite = () => {}, showToast = () => {} }) => {
     const [route, setRoute] = useState<AgentRouteValue>(initial);
     return (
       <ToastContext.Provider value={{ showToast }}>
@@ -996,7 +997,7 @@ describe('AgentRoutePicker Vibey new-model hint', () => {
           <RouteSurfaceActiveContext.Provider value={true}>
             <MemoryRouter>
               <AgentRoutePicker
-                presentation="compact"
+                presentation={presentation}
                 value={route}
                 agents={VIBEY_AGENTS}
                 onChange={(patch) => {
@@ -1126,13 +1127,14 @@ describe('AgentRoutePicker Vibey new-model hint', () => {
     expect(updateHomePreferences).toHaveBeenLastCalledWith({ vibey_hint_dismissed: ['claude-opus-5-5'] });
   });
 
-  it('keeps the stale-supplier guard on one-tap add and refreshes hints on 409', async () => {
+  it('keeps the stale-supplier guard on one-tap add and refreshes hints on 409 even when server new_model_ids is now suppressed', async () => {
     hubMode = 'hub';
     const staleOpus = candidate('claude-opus-5-5', 'Claude Opus 5.5', 'src_old', 'Old Relay');
     const freshOpus = candidate('claude-opus-5-5', 'Claude Opus 5.5', 'src_new', 'New Relay');
     vi.spyOn(modelsApi, 'getAgentModelCandidates')
       .mockResolvedValueOnce({ builtin: [], providers: [staleOpus], in_list: [], new_model_ids: ['claude-opus-5-5'] })
-      .mockResolvedValueOnce({ builtin: [], providers: [freshOpus], in_list: [], new_model_ids: ['claude-opus-5-5'] });
+      // On the 3rd opening, the view written on open already suppressed `new_model_ids` server-side.
+      .mockResolvedValueOnce({ builtin: [], providers: [freshOpus], in_list: [], new_model_ids: [] });
     const initialCatalog = [savedRow('sonnet', 'Sonnet')];
     const afterAdd = [...initialCatalog, savedRow('claude-opus-5-5', 'Claude Opus 5.5')];
     vi.spyOn(modelsApi, 'getAgentSources').mockResolvedValue(vibeySupply(initialCatalog));
@@ -1150,12 +1152,72 @@ describe('AgentRoutePicker Vibey new-model hint', () => {
     expect(showToast).toHaveBeenCalledWith('settings.models.gateway.catalog.saveSuppliersChanged', 'error');
     expect(onWrite).not.toHaveBeenCalled();
 
-    // Retrying sends the refreshed expected_suppliers instead of the stale ones.
+    // The row stays visible with refreshed suppliers; retrying sends `src_new`.
     await user.click(await screen.findByRole('button', { name: /Claude Opus 5\.5/ }));
     expect(putModels).toHaveBeenNthCalledWith(2, 'vibey', expect.objectContaining({
       expected_suppliers: { 'claude-opus-5-5': [{ source_id: 'src_new', model_id: 'claude-opus-5-5' }] },
     }));
     expect(onWrite).toHaveBeenCalledWith({ model: 'claude-opus-5-5' });
+  });
+
+  it('records only one view when browsing to another Agent and back to Vibey within the same opening', async () => {
+    hubMode = 'hub';
+    const opus55 = candidate('claude-opus-5-5', 'Claude Opus 5.5', 'src_claude', 'Claude API');
+    vi.spyOn(modelsApi, 'getAgentModelCandidates').mockResolvedValue({
+      builtin: [],
+      providers: [opus55],
+      in_list: [],
+      new_model_ids: ['claude-opus-5-5'],
+    });
+    const user = userEvent.setup();
+    render(<VibeyOwner presentation="columns" />);
+
+    await user.click(screen.getByRole('button', { name: /vibey/i }));
+    await screen.findByRole('button', { name: /Claude Opus 5\.5/ });
+    expect(updateHomePreferences).toHaveBeenCalledTimes(1);
+
+    // Switch to Claude and back to Vibey without closing the popover.
+    await user.click(screen.getByRole('button', { name: /^claude/i }));
+    expect(document.querySelector('[data-new-models]')).toBeNull();
+    await user.click(screen.getByRole('button', { name: /^vibey/i }));
+    await screen.findByRole('button', { name: /Claude Opus 5\.5/ });
+    expect(updateHomePreferences).toHaveBeenCalledTimes(1);
+  });
+
+  it('preserves a newer route pick made while a hinted-model add is still in flight', async () => {
+    hubMode = 'hub';
+    const opus55 = candidate('claude-opus-5-5', 'Claude Opus 5.5', 'src_claude', 'Claude API');
+    vi.spyOn(modelsApi, 'getAgentModelCandidates').mockResolvedValue({
+      builtin: [],
+      providers: [opus55],
+      in_list: [],
+      new_model_ids: ['claude-opus-5-5'],
+    });
+    const initialCatalog = [savedRow('sonnet', 'Sonnet'), savedRow('opus', 'Opus')];
+    const afterAdd = [...initialCatalog, savedRow('claude-opus-5-5', 'Claude Opus 5.5')];
+    vi.spyOn(modelsApi, 'getAgentSources').mockResolvedValue(vibeySupply(initialCatalog));
+    let finishPut!: (agent: AgentSupply) => void;
+    vi.spyOn(modelsApi, 'putAgentModels').mockReturnValue(new Promise<AgentSupply>((resolve) => { finishPut = resolve; }));
+    const onWrite = vi.fn();
+    const user = userEvent.setup();
+    render(<VibeyOwner onWrite={onWrite} />);
+
+    await user.click(screen.getByRole('button', { name: /vibey/i }));
+    await user.click(await screen.findByRole('button', { name: /Claude Opus 5\.5/ }));
+
+    // Before the save resolves, the user explicitly picks `opus`.
+    await user.click(screen.getByRole('button', { name: /^opus$/ }));
+    expect(onWrite).toHaveBeenCalledTimes(1);
+    expect(onWrite).toHaveBeenLastCalledWith({ model: 'opus' });
+
+    await act(async () => {
+      finishPut(vibeySupply(afterAdd));
+    });
+
+    // The newly added model is in the list and the hint is gone, but `opus` stays selected.
+    expect(await screen.findByRole('button', { name: /^Claude Opus 5\.5/ })).toBeTruthy();
+    expect(document.querySelector('[data-new-models]')).toBeNull();
+    expect(onWrite).toHaveBeenCalledTimes(1);
   });
 
   it('never fetches or shows Vibey hints for viewers/editors without add permission or non-Vibey backends', async () => {

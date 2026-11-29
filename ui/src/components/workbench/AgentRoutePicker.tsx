@@ -160,6 +160,8 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
   const [hintExpanded, setHintExpanded] = useState(false);
   const [addingHintId, setAddingHintId] = useState<string | null>(null);
   const hintViewedForOpenRef = useRef(false);
+  const hintEpochRef = useRef(0);
+  const routePickSeqRef = useRef(0);
   const mountedRef = useRef(true);
   useEffect(() => {
     mountedRef.current = true;
@@ -180,6 +182,7 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
   // only delay the highlight — and lock out the very next click.
   const applyPatch = useCallback(
     (changes: AgentRoutePatch) => {
+      routePickSeqRef.current += 1;
       // Picking a model/effort on an INHERITED route must persist the whole
       // displayed route, not just the changed field: otherwise the owner stores
       // a bare model against no Agent at all.
@@ -464,32 +467,35 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
 
   const openRef = useRef(open);
   const backendRef = useRef(backend);
+  const routeOriginRef = useRef({ agent: currentAgent ?? null, backend, model: currentModel ?? null });
   const backendReasoningRef = useRef(backendReasoning);
   const pickModelRef = useRef(pickModel);
+  const visibleHintIdsRef = useRef<string[]>([]);
+
+  // Reset the per-opening view guard only when the menu actually closes, so
+  // browsing other Agents and returning to Vibey within one opening counts once.
   useEffect(() => {
-    openRef.current = open;
-    backendRef.current = backend;
-    backendReasoningRef.current = backendReasoning;
-    pickModelRef.current = pickModel;
-  });
+    if (!open) hintViewedForOpenRef.current = false;
+  }, [open]);
 
   const canHintVibey = open && surfaceActive && backend === 'vibey' && authorization.capabilities.can_manage_instance;
   useEffect(() => {
     if (!canHintVibey) return;
     let cancelled = false;
+    const epoch = ++hintEpochRef.current;
     void import('../settings/models/vibeyModelHint')
       .then(({ loadVibeyNewModelHints }) => loadVibeyNewModelHints())
       .then((rows) => {
-        if (cancelled) return;
+        if (cancelled || epoch !== hintEpochRef.current) return;
         setHintCandidates(rows);
         if (rows.length < 2) setHintExpanded(false);
       })
       .catch(() => {
-        if (!cancelled) setHintCandidates([]);
+        if (!cancelled && epoch === hintEpochRef.current) setHintCandidates([]);
       });
     return () => {
       cancelled = true;
-      hintViewedForOpenRef.current = false;
+      hintEpochRef.current += 1;
       setHintCandidates([]);
       setHintExpanded(false);
     };
@@ -499,6 +505,14 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
     () => hintCandidates.filter((candidate) => !models.includes(candidate.id)),
     [hintCandidates, models],
   );
+  useEffect(() => {
+    openRef.current = open;
+    backendRef.current = backend;
+    routeOriginRef.current = { agent: currentAgent ?? null, backend, model: currentModel ?? null };
+    backendReasoningRef.current = backendReasoning;
+    pickModelRef.current = pickModel;
+    visibleHintIdsRef.current = visibleHintCandidates.map((candidate) => candidate.id);
+  });
   const showNewModelsHint =
     backend === 'vibey' &&
     Boolean(openAddModelExit) &&
@@ -518,6 +532,7 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
   const dismissNewModelsHint = () => {
     if (addingHintId !== null) return;
     const ids = visibleHintCandidates.map((candidate) => candidate.id);
+    hintEpochRef.current += 1;
     setHintCandidates([]);
     setHintExpanded(false);
     if (ids.length > 0) {
@@ -527,19 +542,33 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
 
   const addHintedModel = (candidate: ModelCandidate) => {
     if (addingHintId !== null) return;
+    const startSeq = routePickSeqRef.current;
+    const startOrigin = { agent: currentAgent ?? null, backend, model: currentModel ?? null };
+    const startEpoch = hintEpochRef.current;
     setAddingHintId(candidate.id);
     void (async () => {
       try {
-        const { addVibeyHintedModel, loadVibeyNewModelHints, SUPPLIERS_CHANGED_REASON } = await import(
+        const { addVibeyHintedModel, refreshVibeyHintCandidates, SUPPLIERS_CHANGED_REASON } = await import(
           '../settings/models/vibeyModelHint'
         );
         const result = await addVibeyHintedModel(candidate);
         if (!mountedRef.current) return;
         if (!result.ok) {
           toast?.showToast(t(result.reason) as string, 'error');
-          if (result.reason === SUPPLIERS_CHANGED_REASON && openRef.current && backendRef.current === 'vibey') {
-            const refreshed = await loadVibeyNewModelHints().catch(() => null);
-            if (refreshed && mountedRef.current && openRef.current && backendRef.current === 'vibey') {
+          if (
+            result.reason === SUPPLIERS_CHANGED_REASON &&
+            openRef.current &&
+            backendRef.current === 'vibey' &&
+            hintEpochRef.current === startEpoch
+          ) {
+            const refreshed = await refreshVibeyHintCandidates(visibleHintIdsRef.current).catch(() => null);
+            if (
+              refreshed &&
+              mountedRef.current &&
+              openRef.current &&
+              backendRef.current === 'vibey' &&
+              hintEpochRef.current === startEpoch
+            ) {
               setHintCandidates(refreshed);
               if (refreshed.length < 2) setHintExpanded(false);
             }
@@ -564,7 +593,15 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
           if (next.length < 2) setHintExpanded(false);
           return next;
         });
-        if (backendRef.current === 'vibey') {
+        // Only auto-select the newly added model if the user (or parent) has not
+        // already moved to a newer route selection while the save was in flight.
+        const currentOrigin = routeOriginRef.current;
+        const routeUnchanged =
+          routePickSeqRef.current === startSeq &&
+          currentOrigin.backend === 'vibey' &&
+          currentOrigin.agent === startOrigin.agent &&
+          currentOrigin.model === startOrigin.model;
+        if (routeUnchanged) {
           pickModelRef.current(candidate.id, catalog?.reasoningOptions ?? backendReasoningRef.current);
         }
       } finally {
