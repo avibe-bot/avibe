@@ -2036,6 +2036,66 @@ final class VoiceCaptureTests: XCTestCase {
         )
     }
 
+    /// The message POST carries the take's `dictationID` as
+    /// `metadata.client_message_id` and keeps the same id across retries and
+    /// outbox restoration.
+    func testPostMessagePayloadCarriesDictationIdAsClientMessageIdAcrossRetries() throws {
+        let target = VoiceCaptureTarget(
+            accountID: "a", instanceID: "i",
+            origin: try XCTUnwrap(WebOrigin.parseConfigured("https://instance-one.example")),
+            storeIdentifier: UUID()
+        )
+        let client = VoiceCaptureInstanceClient(target: target)
+        let first = client.messagePayload(
+            "hello", capture: "0 [background]", timing: "record=120", earlier: "offline",
+            spokenAt: "2026-11-29T12:00:00Z"
+        )
+        XCTAssertEqual(first["text"] as? String, "hello")
+        let firstMetadata = try XCTUnwrap(first["metadata"] as? [String: Any])
+        XCTAssertEqual(firstMetadata["input"] as? String, "voice")
+        XCTAssertEqual(firstMetadata["client_message_id"] as? String, client.dictationID)
+        XCTAssertEqual(firstMetadata["capture_attempt"] as? String, "0 [background]")
+        XCTAssertEqual(firstMetadata["capture_timing"] as? String, "record=120")
+        XCTAssertEqual(firstMetadata["capture_earlier"] as? String, "offline")
+        XCTAssertEqual(firstMetadata["spoken_at"] as? String, "2026-11-29T12:00:00Z")
+        // Valid JSON wire payload.
+        let encoded = try JSONSerialization.data(withJSONObject: first)
+        let decoded = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        let decodedMetadata = try XCTUnwrap(decoded["metadata"] as? [String: Any])
+        XCTAssertEqual(decodedMetadata["client_message_id"] as? String, client.dictationID)
+
+        // An in-memory retry on the same client keeps the same id.
+        let retryInMemory = client.messagePayload("hello")
+        let retryInMemoryMetadata = try XCTUnwrap(retryInMemory["metadata"] as? [String: Any])
+        XCTAssertEqual(retryInMemoryMetadata["client_message_id"] as? String, client.dictationID)
+        XCTAssertNil(retryInMemoryMetadata["capture_attempt"])
+        XCTAssertNil(retryInMemoryMetadata["capture_timing"])
+        XCTAssertNil(retryInMemoryMetadata["capture_earlier"])
+        XCTAssertNil(retryInMemoryMetadata["spoken_at"])
+
+        // Persisting to the outbox and restoring on a later run keeps the same id.
+        let base = FileManager.default.temporaryDirectory.appending(path: "voice-idempotency-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+        let outbox = VoiceCaptureOutbox(directory: base.appending(path: "VoiceOutbox"))
+        let audio = base.appending(path: "take.m4a")
+        try Data([1, 2, 3]).write(to: audio)
+        let now = Date(timeIntervalSince1970: 1_795_135_000)
+        let entry = VoiceOutboxEntry(
+            id: UUID(), sequence: outbox.nextSequence(), createdAt: now, spokenAt: now,
+            accountID: target.accountID, instanceID: target.instanceID,
+            origin: target.origin.serialized, storeIdentifier: target.storeIdentifier,
+            dictationID: client.dictationID, capture: "0 [background]", timing: "record=120",
+            inBackground: true
+        )
+        try outbox.add(entry, movingAudioFrom: audio)
+        let restoredEntry = try XCTUnwrap(VoiceCaptureOutbox(directory: outbox.directory).entries().first)
+        let restoredClient = VoiceCaptureInstanceClient(target: target, dictationID: restoredEntry.dictationID)
+        let restoredPayload = restoredClient.messagePayload("hello")
+        let restoredMetadata = try XCTUnwrap(restoredPayload["metadata"] as? [String: Any])
+        XCTAssertEqual(restoredMetadata["client_message_id"] as? String, client.dictationID)
+    }
+
     // MARK: The hidden document waits for the direct path's load gate
     // (39.1, 00:44Z: its load was issued right after Avibe came forward,
     // while the App's local listener was closed or being bound again)
