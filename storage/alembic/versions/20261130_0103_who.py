@@ -28,13 +28,13 @@ def upgrade() -> None:
     op.create_index(
         "ix_who_messages_accepted",
         "messages",
-        ["session_id", "type", "author", "delivered_at", "id"],
+        ["author", "session_id", "type", "delivered_at", "id"],
         if_not_exists=True,
     )
     op.create_index(
         "ix_who_messages_legacy",
         "messages",
-        ["session_id", "type", "author", "delivered_at", "created_at", "id"],
+        ["author", "session_id", "type", "delivered_at", "created_at", "id"],
         if_not_exists=True,
     )
     op.create_index(
@@ -62,7 +62,7 @@ def upgrade() -> None:
     op.create_index(
         "ix_definitions_armed_kind",
         "run_definitions",
-        ["definition_type", "enabled", "deleted_at", "retired_at"],
+        ["retired_at", "definition_type", "enabled", "deleted_at"],
         if_not_exists=True,
     )
     op.create_index("ix_agents_archived", "agents", ["archived_at"], if_not_exists=True)
