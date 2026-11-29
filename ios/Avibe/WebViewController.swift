@@ -676,10 +676,10 @@ final class WebViewController: UIViewController {
     /// navigation (not the cache). Set at each commit, cleared when the web
     /// content process ends.
     private var primaryDocumentLive = false
-    /// The history entry the cached page was shown in: going back to it
-    /// may restore those bytes from WebKit's back-forward cache, which is
-    /// no live document either.
-    private weak var cachedPageItem: WKBackForwardListItem?
+    /// The primary navigation in progress received a main-frame response.
+    /// A document restored from WebKit's back-forward cache (going back to
+    /// the cached page, say) commits without one: no live document.
+    private var primaryNavigationHadResponse = false
     /// The navigation generation in which the page shown from the cache was
     /// found to be exactly what the instance serves now at its URL
     /// (`checkCachedPageIsCurrent`): a fresh 200, no redirect, the same
@@ -2751,6 +2751,7 @@ extension WebViewController: WKNavigationDelegate {
         }
         let isPrimaryMainFrame = isPrimaryWebView(webView)
             && navigationResponse.isForMainFrame
+        if isPrimaryMainFrame { primaryNavigationHadResponse = true }
         preparePrimaryNavigationSettlement(
             for: webView,
             isMainFrame: isPrimaryMainFrame
@@ -2881,6 +2882,7 @@ extension WebViewController: WKNavigationDelegate {
                 leaveCachedPage()
             }
             systemScheduleNavigationEpoch += 1
+            primaryNavigationHadResponse = false
             preparePrimaryNavigationSettlement(for: webView, isMainFrame: true)
             primaryWebContentTerminationHandled = false
             primaryNavigationInProgress = true
@@ -2909,13 +2911,10 @@ extension WebViewController: WKNavigationDelegate {
         NativeHoldCapture.shared.stop(webView: webView)
         retainedWebViewFactory?.resetForNavigationCommit(in: webView)
         if isPrimaryWebView(webView) {
-            if navigation != nil, navigation === cachedNavigation {
-                cachedPageItem = webView.backForwardList.currentItem
-                primaryDocumentLive = false
-            } else {
-                primaryDocumentLive = cachedPageItem == nil
-                    || webView.backForwardList.currentItem !== cachedPageItem
-            }
+            primaryDocumentLive = (navigation == nil || navigation !== cachedNavigation)
+                && primaryNavigationHadResponse
+            // Used once: a later commit needs a response of its own.
+            primaryNavigationHadResponse = false
             if navigation !== cachedNavigation, cachedNavigation != nil {
                 // A live document replaced the cached page.
                 leaveCachedPage()
