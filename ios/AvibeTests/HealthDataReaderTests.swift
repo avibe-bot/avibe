@@ -76,6 +76,12 @@ final class HealthDataReaderTests: XCTestCase {
                 let text = bundle.localizedString(forKey: key, value: nil, table: nil)
                 XCTAssertTrue(text.contains(clearable[language]!), "\(language) \(key): \(text)")
             }
+            // The Health permission prompt iOS shows right after this page.
+            let prompt = bundle.localizedString(forKey: "NSHealthShareUsageDescription", value: nil, table: "InfoPlist")
+            XCTAssertNotEqual(prompt, "NSHealthShareUsageDescription", language)
+            for claim in untrue[language]! {
+                XCTAssertFalse(prompt.localizedCaseInsensitiveContains(claim), "\(language) prompt: \(prompt)")
+            }
             let summary = bundle.localizedString(forKey: "health.summary", value: nil, table: nil)
             XCTAssertTrue(String(format: summary, "Personal Workbench").contains("Personal Workbench"), "\(language) \(summary)")
         }
