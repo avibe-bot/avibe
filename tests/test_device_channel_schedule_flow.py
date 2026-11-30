@@ -46,6 +46,73 @@ def create(ctx):
     return devices.create_request(ctx,'alarm.create',{'title':'Wake up','at':(datetime.now(timezone.utc)+timedelta(hours=1)).isoformat()})['request']
 
 
+@pytest.mark.parametrize('witness,target', [('phone','second'), ('second','phone')])
+@pytest.mark.parametrize('boundary', ['witness','bearer','generation','bystander','candidates'])
+def test_release_uses_provider_witness_and_only_decision_targets(channel, monkeypatch, witness, target, boundary):
+    import time
+    from sqlalchemy import select
+    from core import inbox_events
+    from storage import device_channel_registry as registry, device_request_store as queue, mobile_read_proof as proof
+    from storage.mobile_store import MobileStore
+    from tests.test_device_link_read_proof import validated
+    cfg, viewer, calls = channel
+    monkeypatch.setattr(inbox_events, 'is_controller_process', lambda: True)
+    monkeypatch.delenv('AVIBE_SESSION_ID', raising=False)
+    credentials = {}
+    for device in (witness,target,'third'):
+        sid = viewer[3]
+        if device != 'phone':
+            sid = 'fixture-'+device
+            with get_cached_sqlite_engine().begin() as db:
+                original = db.execute(select(registry.sessions).where(registry.sessions.c.session_id==viewer[3])).mappings().one()
+                db.execute(registry.sessions.insert().values({**dict(original),'session_id':sid,'device_id':device}))
+        credentials[device], _ = enroll((cfg, (*viewer[:3],sid), calls))
+        devices.report_manifest(credentials[device], {'contract':1,'app_version':'1','os_version':'1','timezone':'UTC',
+                                                     'capabilities':{'alarm':'authorized'}})
+    now = int(time.time())
+    with get_cached_sqlite_engine().begin() as db:
+        db.execute(registry.links.update().values(last_seen=now-2))
+        db.execute(registry.links.update().where(registry.links.c.device_id==witness).values(last_seen=now))
+    assert proof.prepare_schedule_proof() and validated(cfg).witness_device == witness
+    ctx = devices.invocation()
+    args = {'title':'Scoped', 'at':(datetime.now(timezone.utc)+timedelta(hours=1)).isoformat()}
+    rid = devices.create_request(ctx, 'alarm.create', args, device=target)['request']['id']
+    expires = {'bearer':target,'witness':witness,'generation':'third','bystander':'third','candidates':'third'}[boundary]
+    with get_cached_sqlite_engine().begin() as db:
+        db.execute(registry.links.update().where(registry.links.c.device_id==expires).values(last_seen=now-registry.IDLE+10))
+    wall = [now+1]
+    monkeypatch.setattr(device_schedule, 'time', SimpleNamespace(time=lambda:wall[0], monotonic=time.monotonic))
+    if boundary in ('bystander','candidates'):
+        select_args = device_schedule._select_args
+        def select_then_cross(*a, **kw):
+            try:
+                return select_args(*a, **kw)
+            finally:
+                wall[0] = now+11
+        monkeypatch.setattr(device_schedule,'_select_args',select_then_cross)
+        if boundary == 'bystander':
+            assert devices.create_request(ctx,'alarm.create',args,device=target)['request']['device_id'] == target
+        else:
+            with pytest.raises(MobileError) as denied:
+                devices.create_request(ctx,'alarm.create',args)
+            assert (denied.value.code, denied.value.details) == ('instance_eligibility_unavailable', None)
+        return
+    claim = queue.claim
+    def cross_after_claim(*a, **kw):
+        staged = claim(*a, **kw)
+        assert staged['requests'][0]['id'] == rid
+        wall[0] = now+11
+        if boundary == 'generation':
+            monkeypatch.setattr(proof,'_generation',lambda pid:None)
+        return staged
+    monkeypatch.setattr(queue, 'claim', cross_after_claim)
+    with pytest.raises(MobileError) as denied:
+        device_schedule.claim_once(credentials[target], {'wait_seconds':0,'allow_create':True,'exclude':[]})
+    assert denied.value.code == ('link_revoked' if boundary == 'bearer' else 'instance_eligibility_unavailable')
+    with MobileStore(existing_only=True).transaction(read_only=True) as db:
+        assert db.execute('SELECT lease_token FROM channel_requests WHERE id=?', (rid,)).fetchone()[0] is None
+
+
 def test_production_link_proof_serves_cli_and_native_receipt(channel, monkeypatch):
     from core import inbox_events
     from storage import mobile_read_proof
