@@ -8,11 +8,40 @@ typealias LiveActivityAction = @MainActor (NativeBridgeRequest, WebOrigin) async
 
 typealias HealthConnectAction = @MainActor (String, String, WebOrigin, HealthConnectionOptions) async -> String
 
+/// Why the primary WebView started a full load of the instance's page.
+/// Closed set; one load, one reason. Declared here so `AvibeSheetFixture`
+/// (which compiles `NativeBridge.swift` without `DirectPathUse.swift`) resolves
+/// the bridge types; `DirectPathUse` typealiases them.
+enum DirectPageLoadReason: String, CaseIterable, Sendable {
+    case first
+    case processEnded = "process_ended"
+    case cutWhileLoading = "cut_while_loading"
+    case staleReplacement = "stale_replacement"
+    case `return` = "return"
+    case user
+    case other
+}
+
+/// Why the page told the App it was about to reload or redirect itself.
+enum DirectPageReloadReason: String, CaseIterable, Sendable {
+    case upgradeReload = "upgrade_reload"
+    case loginRedirect = "login_redirect"
+    case errorReload = "error_reload"
+}
+
+/// Why the page's live `/api/events` stream completed a reconnect cycle.
+enum DirectStreamReconnectReason: String, CaseIterable, Sendable {
+    case linkEnded = "link_ended"
+    case error
+    case liveness
+    case other
+}
+
 /// Pure-observation bridge callbacks for page-initiated reloads and live stream
 /// reconnects (`pageDiagnostics` v1). Counts only; no URLs, hosts or ids.
 struct DirectPageDiagnosticsProvider {
-    let pageReloadReason: @MainActor (WebOrigin, DirectPathUse.PageReloadReason) -> Void
-    let streamReconnect: @MainActor (WebOrigin, DirectPathUse.StreamReconnectReason) -> Void
+    let pageReloadReason: @MainActor (WebOrigin, DirectPageReloadReason) -> Void
+    let streamReconnect: @MainActor (WebOrigin, DirectStreamReconnectReason) -> Void
 }
 
 struct NativeBridgePolicy {
@@ -1835,7 +1864,7 @@ private final class NativeBridgeHandler: NSObject, WKScriptMessageHandlerWithRep
             guard
                 request.params.count == 1,
                 let rawReason = request.params["reason"] as? String,
-                let reason = DirectPathUse.PageReloadReason(rawValue: rawReason)
+                let reason = DirectPageReloadReason(rawValue: rawReason)
             else {
                 reply(
                     replyHandler,
@@ -1861,7 +1890,7 @@ private final class NativeBridgeHandler: NSObject, WKScriptMessageHandlerWithRep
             guard
                 request.params.count == 1,
                 let rawReason = request.params["reason"] as? String,
-                let reason = DirectPathUse.StreamReconnectReason(rawValue: rawReason)
+                let reason = DirectStreamReconnectReason(rawValue: rawReason)
             else {
                 reply(
                     replyHandler,

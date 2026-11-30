@@ -130,32 +130,9 @@ final class DirectPathUse: @unchecked Sendable {
         case otherDocuments = "other_documents"
     }
 
-    /// Why the primary WebView started a full load of the instance's page.
-    /// Closed set; one load, one reason.
-    enum PageLoadReason: String, CaseIterable, Sendable {
-        case first
-        case processEnded = "process_ended"
-        case cutWhileLoading = "cut_while_loading"
-        case staleReplacement = "stale_replacement"
-        case `return` = "return"
-        case user
-        case other
-    }
-
-    /// Why the page told the App it was about to reload or redirect itself.
-    enum PageReloadReason: String, CaseIterable, Sendable {
-        case upgradeReload = "upgrade_reload"
-        case loginRedirect = "login_redirect"
-        case errorReload = "error_reload"
-    }
-
-    /// Why the page's live `/api/events` stream completed a reconnect cycle.
-    enum StreamReconnectReason: String, CaseIterable, Sendable {
-        case linkEnded = "link_ended"
-        case error
-        case liveness
-        case other
-    }
+    typealias PageLoadReason = DirectPageLoadReason
+    typealias PageReloadReason = DirectPageReloadReason
+    typealias StreamReconnectReason = DirectStreamReconnectReason
 
     /// Why committed direct connections were closed for a path that was
     /// gone: the transport's own cause for the loss (`DirectLossCause`, the
