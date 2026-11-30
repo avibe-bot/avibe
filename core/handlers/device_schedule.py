@@ -13,7 +13,7 @@ import time
 from sqlalchemy import select
 
 from config.v2_config import V2Config, config_file_lock
-from core import device_channel_contract as wire
+from core import device_channel_contract as wire, device_poll_wake
 from core.handlers.device_schedule_admission import Admission, AcceptedReceipt, EvidenceRefusal, LeaseDeadline, checked, command_output, selected_link
 from core.mobile_health_contract import MobileError, integer, object_fields, text
 from storage import device_channel_registry as links, device_request_store as queue, workbench_sessions_service as sessions
@@ -255,6 +255,7 @@ class PollAttachment:
     def signal(self):
         # Visible immediately even if every worker is occupied by a held poll.
         self.detached.set()
+        device_poll_wake.detached()
 
     def set(self):
         self.signal()
@@ -615,11 +616,15 @@ def claim_once(token, data, *, detached=None):
                 if detached.is_set():
                     raise MobileError('poll_detached', 409)
                 epoch = row['epoch']
+                replacing = row['poll_id'] is not None
                 poll_target = _link_key(owner, row)
                 db.execute(links.links.update().where(poll_target).values(
                     poll_id=poll_id, poll_until=None))
             installed = True
+            if replacing:
+                device_poll_wake.changed()
         while True:
+            generation = device_poll_wake.generation() if wait else None
             if detached.is_set():
                 raise MobileError('poll_detached', 409)
             admission = Admission()
@@ -636,15 +641,21 @@ def claim_once(token, data, *, detached=None):
                 remaining = until - time.monotonic()
                 if claimed['requests'] or remaining <= 0 or not wait:
                     return claimed
+                # A sticky schedule lease is already reclaimable (unless excluded);
+                # only an unleased request has a server-enforced expiry.
+                deadline = queue.schedule_deadline(private, epoch)
                 if not presenting:
                     if not detached.attach(_poll_path(poll_id)):
                         raise MobileError('poll_detached', 409)
                     db.execute(links.links.update().where(poll_target,
                         links.links.c.poll_id == poll_id).values(poll_until=now + remaining + 1))
                     presenting = True
-            # CLI writers are separate processes. Only the foreground request polls;
-            # no store transaction, owner proof or bearer-derived target is reused.
-            _poll_sleep(min(remaining, 0.35))
+            # IPC or replacement during the scan is visible before sleeping. Never
+            # retain either writer or reuse its authority after a wake.
+            timeout = min(_POLL_FALLBACK_SECONDS, until - time.monotonic())
+            if isinstance(deadline, (float, int)) and deadline > now:
+                timeout = min(timeout, deadline - time.time())
+            device_poll_wake.wait(generation, detached, timeout)
     except LeaseDeadline:
         # The failed lease admits nothing. Admit the empty response separately;
         # if proof or attachment was lost, do not substitute a successful poll.
@@ -658,7 +669,7 @@ def claim_once(token, data, *, detached=None):
                 db.execute(links.links.update().where(poll_target, links.links.c.poll_id == poll_id).values(poll_id=None, poll_until=None))
 
 
-_poll_sleep = time.sleep
+_POLL_FALLBACK_SECONDS = 5.0
 
 
 def _deliverable(db, owner, row, request):
