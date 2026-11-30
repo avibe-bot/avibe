@@ -757,6 +757,14 @@ final class HealthSyncCoordinator: ObservableObject {
                 await stopLocal(unregister: false, capturedIdentity: saved)
                 return
             }
+            // On the device link the last grant it named is restored first,
+            // before any queued entry is judged; an adoption's outbox
+            // reconciliation still owed is done before anything is sent; and
+            // with no grant nothing is read or sent.
+            if let store, store.state.channelLink != nil {
+                currentGrantID = store.state.channelGrant
+                guard finishAdoption(store), store.state.channelGrant != nil else { return }
+            }
             guard store?.state.suspended != true else { return }
             identity = saved
             authorizationPaused = false
@@ -900,6 +908,15 @@ final class HealthSyncCoordinator: ObservableObject {
     }
 
     private func manifest(background: Bool) async throws {
+        // On the device link the manifest is the link's (#4510 D7): its reply
+        // brings the current grant and history frontier back before this
+        // returns.
+        if isOnLink {
+            channelFrontierDue = true
+            guard await onChannelManifestDue?() == true else { throw HealthSyncError.code("link_unavailable") }
+            channelFrontierDue = false
+            return
+        }
         let token = epoch
         let pending = store?.state.pendingConsent
         var body = manifestBody(background: background)
@@ -949,7 +966,8 @@ final class HealthSyncCoordinator: ObservableObject {
     }
 
     private func beginPolling() {
-        guard pollTask == nil, foreground, identity != nil, store?.state.suspended != true else { return }
+        // On the device link its requests come through the common loop.
+        guard !isOnLink, pollTask == nil, foreground, identity != nil, store?.state.suspended != true else { return }
         let token = epoch
         let id = UUID()
         pollID = id
@@ -1038,6 +1056,8 @@ final class HealthSyncCoordinator: ObservableObject {
 
     private func synchronize(requestID: String? = nil, waitForUpload: Bool = true, backfillOnly: Bool = false,
                              reserveForeground: Bool = false) async throws -> [String: String] {
+        // On the device link nothing is read while the link cannot take it.
+        guard channelAllowsWork else { throw HealthSyncError.code("link_unavailable") }
         let token = epoch
         // Every invocation represents work requested after the active query began.
         // Keep it waiting, then query again; an older snapshot cannot satisfy it.
@@ -1070,8 +1090,11 @@ final class HealthSyncCoordinator: ObservableObject {
             // last 8 days of the whole confirmed set; the history walk, not a
             // 30-day first or expansion read, fills everything older.
             let recent = self.historyAdvertisement != nil
+            // Checked again where the read starts: a grant lost while this
+            // call waited for another sync reads nothing.
             let grant = self.currentGrantID
             if self.grantIsRetired { throw HealthSyncError.code("grant_retired") }
+            guard self.linkAuthorizes(grant: grant) else { throw HealthSyncError.code("link_unavailable") }
             let pendingBackfill = recent ? [] : store.state.backfillMetrics ?? []
             let requested = requestID.flatMap { store.state.completed[$0]?.states.keys.map { $0 } }
             let backfill = !pendingBackfill.isEmpty && (backfillOnly || requested.map { Set($0).isSubset(of: Set(pendingBackfill)) } == true)
@@ -1094,13 +1117,19 @@ final class HealthSyncCoordinator: ObservableObject {
             // Data read under a grant that changed meanwhile is never relabelled.
             // ... nor enqueued under a grant refused while it was read.
             guard self.currentGrantID == grant, !self.grantIsRetired else { throw HealthSyncError.code("grant_retired") }
+            // On the device link nothing is queued without its grant.
+            guard grant != nil || !self.isOnLink else { throw HealthSyncError.code("link_unavailable") }
             if let grant { payload["grant_id"] = grant }
             if recent, self.historyAdvertisement != nil {
                 payload["stream"] = "recent"
                 // A marked recent upload is this wake's seed; no extra one is asked for.
                 self.seedWake = self.wakeID
             }
+            let onLink = self.isOnLink
             let id = try store.enqueue(payload) { state, uploadID in
+                // On the device link any recent window queued under its grant
+                // pays the fresh window owed after adoption, in this write.
+                if onLink, grant != nil { state.channelFreshWindowOwed = nil }
                 if let requestID, var result = state.completed[requestID] {
                     result.states = Dictionary(uniqueKeysWithValues: result.states.keys.map {
                         ($0, window.metricStates[$0] ?? "internal")
@@ -1151,6 +1180,8 @@ final class HealthSyncCoordinator: ObservableObject {
 
     private func drainUploads() async throws {
         guard let store, !store.state.suspended, let identity else { return }
+        // On the device link nothing is sent while the link cannot take it.
+        guard channelAllowsWork else { throw HealthSyncError.code("link_unavailable") }
         try requireAccount()
         if let retryAfter, retryAfter > now() { throw HealthSyncError.http(503, "retry_later", retryAfter.timeIntervalSince(now())) }
         dropForeignGrantUploads(headsOnly: true)
@@ -1354,6 +1385,8 @@ final class HealthSyncCoordinator: ObservableObject {
 
     private func networkAuthorized(_ token: UUID) -> Bool {
         epoch == token && !authorizationPaused && (try? requireAccount()) != nil && store?.state.suspended != true
+            // On the link nothing goes out without a grant.
+            && !(isOnLink && store?.state.channelGrant == nil)
     }
 
     private func finishWaiters(_ id: String, result: Result<Void, Error>) {
@@ -1361,7 +1394,8 @@ final class HealthSyncCoordinator: ObservableObject {
     }
 
     private func sendResults() async throws {
-        guard let store, !store.state.suspended else { return }
+        // On the device link results go back through the common loop.
+        guard let store, !store.state.suspended, !isOnLink else { return }
         let token = epoch
         for result in Array(store.state.completed.values) where result.ready && !result.acknowledged && result.uploadID == nil {
             try requireCurrent(token)
@@ -1389,6 +1423,8 @@ final class HealthSyncCoordinator: ObservableObject {
 
     private func request(_ method: String, _ path: String, _ body: [String: Any]? = nil) async throws -> [String: Any] {
         guard let identity else { throw HealthSyncError.code("not_connected") }
+        // The legacy device paths are never used once on the device link.
+        guard !isOnLink else { throw HealthSyncError.code("not_connected") }
         try requireAccount()
         if let retryAfter, retryAfter > now() {
             throw HealthSyncError.http(503, "retry_later", retryAfter.timeIntervalSince(now()))
@@ -1406,7 +1442,16 @@ final class HealthSyncCoordinator: ObservableObject {
         guard let error = error as? HealthSyncError else { return }
         let status: Int?
         if case .http(let value, _, _) = error { status = value } else { status = nil }
-        if status == 401 || ["device_unauthorized", "device_revoked", "instance_not_eligible"].contains(error.code) {
+        if isOnLink, status == 401 || status == 403 {
+            // The link's own refusal: the link layer decides about the link,
+            // and Health keeps its device and data (#4510 D7).
+            return
+        } else if isOnLink, status == 426 || error.code == "contract_unsupported" {
+            // The link's version stop belongs to that credential (the request
+            // loop holds it); Health's row is not suspended for it.
+            notice = "health.update_required"
+            stopForegroundWork()
+        } else if status == 401 || ["device_unauthorized", "device_revoked", "instance_not_eligible"].contains(error.code) {
             await stopLocal(unregister: false, expectedEpoch: expectedEpoch)
         } else if status == 422 || status == 426 || error.code == "contract_unsupported"
                     || ["invalid_payload", "incomplete_window"].contains(error.code) {
@@ -1433,6 +1478,7 @@ final class HealthSyncCoordinator: ObservableObject {
     }
 
     private func revoke(_ captured: HealthDeviceIdentity) async {
+        guard !linkAdoptedDeviceIDs.contains(captured.deviceID) else { return }
         _ = try? await client.request(origin: captured.origin, credential: captured.credential,
             method: "DELETE", path: "/api/mobile/device/v1/", body: nil)
     }
@@ -1445,6 +1491,16 @@ final class HealthSyncCoordinator: ObservableObject {
                               preservingConnection: UUID? = nil) -> UUID {
         if let expectedEpoch, expectedEpoch != epoch { return epoch }
         let old = capturedIdentity ?? identity ?? (try? credentials.load())
+        // A device a link adopted has no legacy authority left to revoke:
+        // its bearer never goes to the legacy paths again.
+        if let old {
+            let durable = store ?? (try? HealthDeviceStore(directory: directory))
+            // On a link, or unknown with the channel announced: no legacy
+            // revoke (the bearer never goes there again).
+            if durable?.state.channelLink != nil || (durable == nil && historyEnabled) {
+                linkAdoptedDeviceIDs.insert(old.deviceID)
+            }
+        }
         epoch = UUID()
         let stoppedEpoch = epoch
         connecting = nil
@@ -1600,11 +1656,22 @@ final class HealthSyncCoordinator: ObservableObject {
     /// manifest reply's grant and history. Local only; throws only if the
     /// store cannot be written.
     func reconcileAfterAdoption() throws {
+        try discardLegacyOutbox()
+        startFreshRecentWindow()
+    }
+
+    /// The legacy outbox discarded (recent and history), its waiters
+    /// failed. Idempotent; starts nothing.
+    func discardLegacyOutbox() throws {
         guard let store else { throw HealthSyncError.code("not_connected") }
         let adopted = HealthSyncError.code("connection_changed")
         for id in store.state.uploads { try discardUpload(id, store: store, error: adopted) }
         for id in store.state.history?.uploads ?? [] { uploadingIDs.remove(id) }
         try store.removeHistoryUploads()
+    }
+
+    /// The one fresh recent window after adoption.
+    func startFreshRecentWindow() {
         let token = epoch
         Task { @MainActor [weak self] in
             guard let self, self.epoch == token else { return }
@@ -1786,6 +1853,9 @@ final class HealthSyncCoordinator: ObservableObject {
     /// or reading, and protected data is available. A locked store never
     /// counts toward a metric's failed wakes.
     private func startHistorySlice() {
+        // On the device link: not before the link can take it, nor before a
+        // manifest asked for (after a history conflict) brought the frontier.
+        guard channelAllowsWork, !channelFrontierDue, store?.state.channelFreshWindowOwed != true else { return }
         guard historyTask == nil, syncTask == nil, historyAdvertisement != nil,
               let store, !store.state.suspended, store.state.uploads.isEmpty,
               let history = store.state.history, history.uploads.isEmpty, !history.complete,
@@ -1802,6 +1872,10 @@ final class HealthSyncCoordinator: ObservableObject {
             let calendar = HealthHistory.calendar()
             guard let from = HealthHistory.day(fromName, calendar: calendar) else { return }
             let metrics = history.metrics
+            // Checked again where the walk starts, and never without a grant
+            // on the device link.
+            guard self.channelAllowsWork, !self.channelFrontierDue,
+                  self.currentGrantID != nil || !self.isOnLink else { return }
             let grant = self.currentGrantID
             func stamped(_ body: [String: Any]) -> [String: Any] {
                 var body = body
@@ -1833,6 +1907,7 @@ final class HealthSyncCoordinator: ObservableObject {
                 // reader to another set while this task waits.
                 defer { self.reader.configure(metrics: self.confirmedMetrics) }
                 self.reader.configure(metrics: metrics)
+                guard self.linkAuthorizes(grant: grant) else { return }
                 let discovery = try await self.reader.oldestSampleDay(now: self.now())
                 try self.requireCurrent(token)
                 // A type whose discovery fails is retried in later wakes like a
@@ -1863,6 +1938,8 @@ final class HealthSyncCoordinator: ObservableObject {
                         break
                     }
                     self.reader.configure(metrics: metrics)
+                    // Each read only under the authority it was frozen with.
+                    guard self.linkAuthorizes(grant: grant) else { return }
                     let window = try await self.reader.query(days: days, through: through, now: self.now())
                         .selecting(metrics)
                     try self.requireCurrent(token)
@@ -1900,6 +1977,252 @@ final class HealthSyncCoordinator: ObservableObject {
                 if !Self.isTerminal(error) { self.scheduleRetry(token) }
             }
         }
+    }
+
+    // MARK: On the device link (#4510 D7)
+
+    /// Health's device has been adopted by a device link: its traffic goes
+    /// over that link, never to the legacy paths.
+    var isOnLink: Bool { store?.state.channelLink != nil }
+
+    /// Asks the device link for its manifest now and returns once its reply
+    /// (grant, history frontier) has been delivered here.
+    /// True only when this very request's reply was accepted and delivered.
+    var onChannelManifestDue: (() async -> Bool)?
+    /// A channel manifest was asked for and has not yet brought its reply:
+    /// history waits for the frontier it carries.
+    private var channelFrontierDue = false
+
+    /// Whether Health may read or send now: always off the link; on it, only
+    /// with a grant and the adoption's reconciliation done.
+    private var channelAllowsWork: Bool {
+        guard let state = store?.state, state.channelLink != nil else { return true }
+        return !channelHeld && state.channelGrant != nil && state.channelReconcilePending != true
+    }
+
+    /// The one authority for Health's data on the device link, checked at
+    /// every read and every send: true off the link; on it, only for the
+    /// exact current grant, not retired, with nothing held, owed or
+    /// suspended. `grant` is the grant the work was frozen under.
+    func linkAuthorizes(grant: String?) -> Bool {
+        guard let state = store?.state, state.channelLink != nil else { return true }
+        guard let grant else { return false }
+        return channelAllowsWork && !state.suspended && grant == currentGrantID && !grantIsRetired
+    }
+
+    /// A manifest reply that could not be recorded: nothing is read or sent
+    /// until one is (held in memory, so it never runs on the old grant).
+    private var channelHeld = false
+
+    /// The link (`deviceID#linkEpoch`) Health accepted, for the App's transport.
+    var adoptedLink: String? { store?.state.channelLink }
+
+    /// Devices whose legacy authority a link took over: never revoked on the
+    /// legacy paths.
+    private var linkAdoptedDeviceIDs: Set<String> = []
+
+    /// The legacy bearer a new link to `instanceID` adopts: this account's
+    /// committed device there, readable, bound to this App's data store, with
+    /// nothing to clean up and not already on a link. A suspended device
+    /// (the instance answered 426 to its legacy paths) is adopted too.
+    func adoptionBearer(accountID: String, instanceID: String, origin: String) -> String? {
+        guard !cleanupPending, !startupBindingUntrusted,
+              let store = store ?? (try? HealthDeviceStore(directory: directory)),
+              !store.state.cleanupPending, store.state.channelLink == nil,
+              let saved = (try? credentials.load()) ?? nil,
+              saved.accountID == accountID, saved.instanceID == instanceID, saved.origin == origin,
+              currentAccountID == accountID, store.state.committedDeviceID == saved.deviceID, bindingMatches(saved)
+        else {
+            return nil
+        }
+        return saved.credential
+    }
+
+    /// The App's link transport for this device's uploads (#4510 D7).
+    var linkTransport: HealthLinkProvider? {
+        get { (client as? HealthDeviceClient)?.link }
+        set {
+            (client as? HealthDeviceClient)?.link = newValue
+            (uploader as? HealthBackgroundUploader)?.link = newValue
+        }
+    }
+
+    /// The App's handling of an instance's typed refusal of a link
+    /// credential a background upload carried.
+    var onLinkRefused: (@MainActor (_ bearer: String, _ updateRequired: Bool) -> Void)? {
+        get { (uploader as? HealthBackgroundUploader)?.onLinkRefused }
+        set { (uploader as? HealthBackgroundUploader)?.onLinkRefused = newValue }
+    }
+
+    /// The committed device on a link, for the App's transport: its account,
+    /// instance and the origin and legacy credential its uploads carry.
+    var linkedDevice: HealthDeviceIdentity? { isOnLink ? identity : nil }
+
+    /// What a new link to `instanceID` takes over from Health: its legacy
+    /// bearer for adoption; nothing for an instance Health is not paired
+    /// with or whose device a link already adopted (the next link carries no
+    /// legacy authority); and a block for a paired device that cannot be
+    /// adopted now, since a link made without it would make adoption
+    /// impossible.
+    func linkAdoption(accountID: String, instanceID: String, origin: String) -> DeviceLinkAdoption {
+        let saved: HealthDeviceIdentity?
+        do { saved = try credentials.load() } catch { return .blocked }
+        guard let saved, saved.accountID == accountID, saved.instanceID == instanceID else { return .none }
+        if let store = store ?? (try? HealthDeviceStore(directory: directory)), store.state.channelLink != nil {
+            return .none
+        }
+        // Only to the origin it was paired at: a device whose instance moved
+        // is not adopted elsewhere (the move ends it here).
+        return adoptionBearer(accountID: accountID, instanceID: instanceID, origin: origin).map { .bearer($0) } ?? .blocked
+    }
+
+    /// An accepted manifest reply on the link of Health's instance (`link`
+    /// is its `deviceID#linkEpoch`). The first one adopts the device: the
+    /// adoption is written durably with `suspended` cleared, then the grant
+    /// it names is assigned, its history offer applied and the legacy outbox
+    /// reconciled (in that order). Later ones refresh the grant and offer.
+    @discardableResult
+    func channelManifest(
+        accountID: String, instanceID: String, origin: String, link: String, grantID: String?, history: [String: Any]?
+    ) async -> Bool {
+        guard !cleanupPending, !startupBindingUntrusted, currentAccountID == accountID,
+              let store = store ?? (try? HealthDeviceStore(directory: directory)),
+              !store.state.cleanupPending, let saved = (try? credentials.load()) ?? nil,
+              saved.accountID == accountID, saved.instanceID == instanceID, saved.origin == origin,
+              store.state.committedDeviceID == saved.deviceID, bindingMatches(saved)
+        else {
+            return false
+        }
+        self.store = store
+        let offer: [String: Any] = ["health_history": history ?? NSNull()]
+        // A link adopts the device only with the grant the adoption gives it
+        // (the candidate-authenticated manifest names it); a link made
+        // without the legacy bearer names none and adopts nothing.
+        guard store.state.channelLink != nil || grantID != nil else { return false }
+        guard store.state.channelLink == nil else {
+            // An adoption's reconciliation still owed comes before anything.
+            guard finishAdoption(store) else { return false }
+            let hadGrant = store.state.channelGrant != nil
+            // Written first; nothing changes if it cannot be.
+            if store.state.channelLink != link || store.state.channelGrant != grantID {
+                do {
+                    try store.update {
+                        $0.channelLink = link
+                        $0.channelGrant = grantID
+                    }
+                } catch {
+                    // Not recorded: hold everything until a reply is.
+                    channelHeld = true
+                    reader.stopObserving()
+                    stopForegroundWork()
+                    return false
+                }
+            }
+            let wasHeld = channelHeld
+            channelHeld = false
+            currentGrantID = grantID
+            guard grantID != nil else {
+                // On the link with no grant (it was retired, or this is a new
+                // link not yet consented): nothing is read or sent until one is
+                // named. The pairing stays.
+                reader.stopObserving()
+                stopForegroundWork()
+                return true
+            }
+            do { try applyHistoryAdvertisement(offer, seedsFrontier: true) } catch { return false }
+            // Any accepted reply carries the current frontier.
+            channelFrontierDue = false
+            // A confirmed link: what waited for it goes now; a grant named
+            // again after none brings the readers back.
+            // Restored after this reply returns: this call may come from inside
+            // the convergence pass that asked for the manifest, which resume
+            // would otherwise wait on.
+            if identity == nil || authorizationPaused || !hadGrant || wasHeld { resumeAfterReply() }
+            else { requestConvergence() }
+            return true
+        }
+        // No grant is set unless the adoption is durable, with the outbox
+        // reconciliation it owes recorded in the same write.
+        do {
+            try store.update {
+                $0.channelLink = link
+                $0.channelGrant = grantID
+                $0.channelReconcilePending = true
+                $0.channelFreshWindowOwed = true
+                $0.suspended = false
+            }
+        } catch {
+            return false
+        }
+        // Legacy work under way (a held claim, a late 426) acts on nothing
+        // from here.
+        epoch = UUID()
+        stopForegroundWork()
+        historyTask?.cancel()
+        historyTask = nil
+        currentGrantID = grantID
+        // The adoption stays recorded whatever follows; what did not apply
+        // is retried (history waits for a frontier, the reconciliation is owed)
+        // and the reply is not acknowledged.
+        var applied = true
+        do { try applyHistoryAdvertisement(offer, seedsFrontier: false) } catch {
+            channelFrontierDue = true
+            applied = false
+        }
+        if !finishAdoption(store) { applied = false }
+        resumeAfterReply()
+        return applied
+    }
+
+    /// Health's work taken up again once the reply being delivered returns.
+    private func resumeAfterReply() {
+        let token = epoch
+        Task { @MainActor [weak self] in
+            guard let self, self.epoch == token else { return }
+            await self.resume(foreground: self.foreground)
+        }
+    }
+
+    /// One owed fresh window at a time.
+    private var freshWindowRunning = false
+
+    /// The post-adoption recent window: owed (durably) until it is queued.
+    private func startOwedFreshWindow(_ store: HealthDeviceStore) {
+        guard !freshWindowRunning else { return }
+        freshWindowRunning = true
+        let token = epoch
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.freshWindowRunning = false }
+            guard self.epoch == token else { return }
+            do {
+                // Its enqueue pays the debt in the same write.
+                _ = try await self.synchronize(waitForUpload: false)
+                if self.epoch == token { self.requestConvergence() }
+            } catch {
+                guard self.epoch == token else { return }
+                await self.handle(error, expectedEpoch: token)
+                if !Self.isTerminal(error) { self.scheduleRetry(token) }
+            }
+        }
+    }
+
+    /// The legacy outbox discarded once after adoption; retried at launch
+    /// until it is, and nothing is sent before.
+    @discardableResult
+    private func finishAdoption(_ store: HealthDeviceStore) -> Bool {
+        if store.state.channelReconcilePending == true {
+            do {
+                try discardLegacyOutbox()
+                try store.update { $0.channelReconcilePending = nil }
+            } catch {
+                return false
+            }
+        }
+        // The fresh recent window after adoption stays owed until it is
+        // queued; history waits for it.
+        if store.state.channelFreshWindowOwed == true { startOwedFreshWindow(store) }
+        return true
     }
 
     private static func validID(_ id: String) -> Bool {

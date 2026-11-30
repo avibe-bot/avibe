@@ -55,7 +55,7 @@ final class DeviceLinkTests: XCTestCase {
             shellVersion: shellVersion,
             route: { [weak self] _ in self?.route ?? .unavailable },
             manifestBody: { ["contract": 1] },
-            adoption: { [weak self] _, _ in self?.adoption ?? .blocked },
+            adoption: { [weak self] _, _, _ in self?.adoption ?? .blocked },
             random: { [weak self] bytes in
                 guard let self else { return nil }
                 self.randomCount += 1
@@ -960,7 +960,7 @@ final class DeviceLinkTests: XCTestCase {
         XCTAssertThrowsError(try keychain.load()) { XCTAssertEqual($0 as? DeviceLinkStoreError, .corrupt) }
         let coordinator = DeviceLinkCoordinator(
             store: keychain, defaults: defaults, client: channel, shellVersion: shellVersion,
-            route: { _ in .normal }, manifestBody: { [:] }, adoption: { _, _ in .none }
+            route: { _ in .normal }, manifestBody: { [:] }, adoption: { _, _, _ in .none }
         )
         coordinator.authenticated(accountID: "account-1", instanceIDs: [])
         let body = try answer(await coordinator.challenge(context(), isCurrent: isLive))
