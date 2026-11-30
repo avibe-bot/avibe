@@ -116,7 +116,7 @@ class TestRecordParser(unittest.TestCase):
 
 class TestStderrParser(unittest.TestCase):
     def test_relaunch_ok_within_10s(self) -> None:
-        text = (FIXTURES_DIR / "stderr_relaunch_ok.ts.log").read_text(encoding="utf-8")
+        text = (FIXTURES_DIR / "stderr_relaunch_ok.ts.txt").read_text(encoding="utf-8")
         res = gate_parse.parse_desktop_stderr(text)
         self.assertEqual(res["panic_count"], 0)
         self.assertEqual(res["direct_session_started_count"], 1)
@@ -125,26 +125,26 @@ class TestStderrParser(unittest.TestCase):
         self.assertEqual(res["reload_signal_count"], 0)
 
     def test_relaunch_slow_reports_elapsed_above_10s(self) -> None:
-        text = (FIXTURES_DIR / "stderr_relaunch_slow.ts.log").read_text(encoding="utf-8")
+        text = (FIXTURES_DIR / "stderr_relaunch_slow.ts.txt").read_text(encoding="utf-8")
         res = gate_parse.parse_desktop_stderr(text)
         self.assertEqual(res["direct_session_started_count"], 1)
         self.assertAlmostEqual(res["first_direct_session_started_sec"], 12.4)
 
     def test_relaunch_panic_detected(self) -> None:
-        text = (FIXTURES_DIR / "stderr_relaunch_panic.ts.log").read_text(encoding="utf-8")
+        text = (FIXTURES_DIR / "stderr_relaunch_panic.ts.txt").read_text(encoding="utf-8")
         res = gate_parse.parse_desktop_stderr(text)
         self.assertEqual(res["panic_count"], 1)
         self.assertEqual(res["direct_session_started_count"], 0)
 
     def test_restore_unreachable_code_extracted(self) -> None:
-        text = (FIXTURES_DIR / "stderr_restore_unreachable.ts.log").read_text(encoding="utf-8")
+        text = (FIXTURES_DIR / "stderr_restore_unreachable.ts.txt").read_text(encoding="utf-8")
         res = gate_parse.parse_desktop_stderr(text)
         self.assertEqual(res["panic_count"], 0)
         self.assertEqual(res["direct_session_started_count"], 0)
         self.assertEqual(res["restore_errors"], ["instance_authorization_unavailable"])
 
     def test_direct_toggle_stderr_started_and_ended(self) -> None:
-        text = (FIXTURES_DIR / "stderr_direct_toggle.ts.log").read_text(encoding="utf-8")
+        text = (FIXTURES_DIR / "stderr_direct_toggle.ts.txt").read_text(encoding="utf-8")
         res = gate_parse.parse_desktop_stderr(text)
         self.assertEqual(res["direct_session_started_count"], 2)
         self.assertEqual(res["direct_session_ended_count"], 1)
@@ -153,7 +153,7 @@ class TestStderrParser(unittest.TestCase):
 
 class TestVibeUiLogAndDirectStatus(unittest.TestCase):
     def test_direct_toggle_log_off_and_on(self) -> None:
-        text = (FIXTURES_DIR / "vibe_ui_direct_toggle.log").read_text(encoding="utf-8")
+        text = (FIXTURES_DIR / "vibe_ui_direct_toggle.txt").read_text(encoding="utf-8")
         off_res = gate_parse.parse_vibe_ui_log(text, since_hms="21:46:34")
         self.assertTrue(off_res["tunnel_fallback_seen"])
         self.assertAlmostEqual(off_res["first_tunnel_elapsed_sec"], 0.0)
@@ -164,7 +164,7 @@ class TestVibeUiLogAndDirectStatus(unittest.TestCase):
         self.assertAlmostEqual(on_res["first_target_elapsed_sec"], 5.0)
 
     def test_link_recovery_timing_after_lift(self) -> None:
-        text = (FIXTURES_DIR / "vibe_ui_link_recovery.log").read_text(encoding="utf-8")
+        text = (FIXTURES_DIR / "vibe_ui_link_recovery.txt").read_text(encoding="utf-8")
         res = gate_parse.parse_vibe_ui_log(text, since_hms="21:50:25", target_selected="ipv4")
         self.assertEqual(res["latest_selected"], "ipv4")
         self.assertAlmostEqual(res["first_target_elapsed_sec"], 3.0)

@@ -1,0 +1,3 @@
+2026-11-30 21:49:47,000 - vibe.direct_transport - INFO - [direct_transport.py:647] - handle - direct path connection=2 phase=change selected=ipv4 scope=local partial=False suppressed=0 client=desktop relay.ok=0 ipv4.ok=1
+2026-11-30 21:50:12,300 - vibe.direct_transport - INFO - [direct_transport.py:647] - handle - direct path connection=2 phase=change selected=relay scope=none partial=False suppressed=0 client=desktop relay.ok=1 ipv4.ok=0
+2026-11-30 21:50:28,500 - vibe.direct_transport - INFO - [direct_transport.py:647] - handle - direct path connection=2 phase=change selected=ipv4 scope=local partial=False suppressed=0 client=desktop relay.ok=1 ipv4.ok=1
