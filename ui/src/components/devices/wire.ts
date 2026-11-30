@@ -48,8 +48,8 @@ function deviceFunction(raw: unknown): DeviceFunction | null {
           canChange,
           data: health(fn.data),
           syncedAt: instant(fn.syncedAt),
-          // Placeholder wire field (`health_update_required`) until the instance contract settles its name.
-          ...(typeof fn.health_update_required === 'boolean' ? { healthUpdateRequired: fn.health_update_required } : {}),
+          // Only an explicit `app_update_required: true` marks an active legacy-App Health row.
+          ...(fn.app_update_required === true ? { appUpdateRequired: true } : {}),
         }
         : null;
     case 'computerUse':

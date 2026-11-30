@@ -30,9 +30,10 @@ export type DeviceFunction =
     canChange: boolean;
     data: HealthData[];
     syncedAt?: string;
-    /** Placeholder name until the instance contract finalizes it: the phone's Health pairing is on
-     *  an older App build and needs an App update to keep syncing. */
-    healthUpdateRequired?: boolean;
+    /** Set only when `GET /api/devices` marks this phone's active Health enrollment with
+     *  `app_update_required: true` (released App build not yet adopted after device-channel cutover).
+     *  Display-only; never inferred from app version, sync time, or unlinked Health rows. */
+    appUpdateRequired?: boolean;
   }
   /** The computer that runs Avibe only, and never changed from this page. */
   | { kind: 'computerUse'; status: 'ready' | 'needs_permission' | 'off' | 'unavailable' };

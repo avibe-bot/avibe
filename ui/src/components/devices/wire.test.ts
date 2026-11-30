@@ -127,7 +127,7 @@ describe('devicesFromWire', () => {
     }
   });
 
-  it('reads optional boolean health_update_required on a health function, ignoring omitted and non-boolean values', () => {
+  it('reads app_update_required on a health function only when strictly true, ignoring omitted, false, and non-boolean values', () => {
     const healthFn = (extra: Record<string, unknown> = {}) => {
       const fn = devicesFromWire({
         mine: [row({ functions: [{ kind: 'health', on: true, can_change: true, data: ['steps'], ...extra }] })],
@@ -135,11 +135,10 @@ describe('devicesFromWire', () => {
       expect(fn?.kind).toBe('health');
       return fn?.kind === 'health' ? fn : undefined;
     };
-    expect(healthFn({ health_update_required: true })?.healthUpdateRequired).toBe(true);
-    expect(healthFn({ health_update_required: false })?.healthUpdateRequired).toBe(false);
-    expect(healthFn()?.healthUpdateRequired).toBeUndefined();
-    for (const value of [undefined, null, 'true', 'false', 1, 0, {}]) {
-      expect(healthFn({ health_update_required: value })?.healthUpdateRequired).toBeUndefined();
+    expect(healthFn({ app_update_required: true })?.appUpdateRequired).toBe(true);
+    expect(healthFn()?.appUpdateRequired).toBeUndefined();
+    for (const value of [false, undefined, null, 'true', 'false', 1, 0, {}]) {
+      expect(healthFn({ app_update_required: value })?.appUpdateRequired).toBeUndefined();
     }
   });
 });
