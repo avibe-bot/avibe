@@ -547,7 +547,7 @@ def test_g3_settlement_returns_are_consumed() -> None:
 def test_settlement_generations_are_reserved_only_at_attempt_start() -> None:
     """Search re-enable is the one explicit non-attempt exception (model-hub.md settlement freshness)."""
     allowed_owners = {
-        SERVICE: {"_invoke_admitted", "_reenable_search_service", "admitted"},
+        SERVICE: {"_invoke_admitted", "_reenable_search_service"},
         ROUTER: {"resolve"},
         ROOT / "core/handlers/model_hub/search_chain.py": {"invoke", "on_sent"},
     }
@@ -566,13 +566,8 @@ def test_settlement_generations_are_reserved_only_at_attempt_start() -> None:
         }
         assert owners == expected
         if path == SERVICE:
-            # A revoked Source's Test reserves only in its exact adapter admission callback.
-            user_test = _functions(tree)["_user_test_call"]
-            test_admitted = _functions(user_test)["admitted"]
-            reserve = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
-                       and _call_name(node) == "_reserve_settlement_generation"
-                       and _owner_name(node, parents) == "admitted"]
-            assert len(reserve) == 1 and reserve[0] in ast.walk(test_admitted)
+            # Manual Tests order only other Tests at admission; a failed Test must
+            # never reserve a Source-wide verdict over a real in-flight call.
             admission = _functions(tree)["_invoke_admitted"]
             source = ast.get_source_segment(path.read_text(encoding="utf-8"), admission)
             assert source is not None

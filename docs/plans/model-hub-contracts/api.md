@@ -1431,8 +1431,24 @@ closed live key and validates only as `channel: hub`, `reachable: false`, and
 It never reports the removed persistent network/timeout cooldown keys.
 
 The independently selected saved-Source model test (`probe_source`) is not an
-Agent probe or recovery request: it calls once without changing Source health
-or scheduling retry. Its legacy `models.source.cooldown.network` and
+Agent probe or recovery request. It calls once. Only protocol-verified success on the
+selected model and still-current grant can clear Source-wide health and pending verification;
+failed Tests, including unrecognized HTTP 200 responses, change neither. A later grant or
+blocker wins. A Test never verifies other models, efforts, hosted tools, or token renewal.
+A successful manual Test records private proof for that exact credential generation in the same
+Source write as health and verification, even if it was already available. Subsequent inventory
+warnings alone cannot block that grant, regardless of their date, including across restart.
+The proof is private to the config document, not part of a public Source or settings response.
+Released v3.2.9 and rc3 readers ignore it and can load all Sources unchanged. An older writer
+may drop the proof on save; after upgrading again, a fresh Test can establish it.
+Untested and replacement grants retain the normal bound terminal sign-in warning behavior.
+A verified result reports inference even if the save is refused; in that case the proof,
+health and verification do not change and no recovery event is emitted.
+
+Later classified Source-wide failures on actual routed calls can still block the Source.
+A failed manual Test remains diagnostic, even for an explicit upstream revocation or 401.
+Without qualifying traffic, availability can remain stale indefinitely; no polling, expiry
+estimate, or synthetic probe bounds that interval. The Test's legacy `models.source.cooldown.network` and
 `models.source.cooldown.timeout` error identities remain display-only results,
 not persisted cooldowns. It must not use the live backoff copy that promises
 a forthcoming retry. This distinction is explicit at the shared probe-result

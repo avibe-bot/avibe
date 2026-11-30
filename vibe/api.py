@@ -1190,7 +1190,7 @@ def save_config(
     # Generic settings pages round-trip GET /api/config, so treat this section
     # as a read-only projection here rather than accepting a potentially stale
     # client snapshot.
-    payload = {key: value for key, value in payload.items() if key != "model_hub"}
+    payload = {key: value for key, value in payload.items() if key not in {"model_hub", "model_hub_manual_test_proofs"}}
     payload = _strip_agent_auth_fields(payload)
     payload = _strip_preserved_config_secrets(payload)
     payload = _mark_explicit_audio_asr_enabled(payload)
@@ -1563,7 +1563,7 @@ def config_to_payload(
             # resets ``agents.avault.cli_path`` to the dataclass default.
             "avault": config.agents.avault.__dict__,
         },
-        "model_hub": config.model_hub.to_payload(),
+        **config.model_hub.document_fields(private=include_internal),
         "gateway": _project_secret_fields(
             config.gateway.__dict__ if config.gateway else None,
             _GATEWAY_SECRET_FIELDS,

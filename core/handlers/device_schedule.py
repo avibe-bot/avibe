@@ -13,7 +13,7 @@ import time
 from sqlalchemy import select
 
 from config.v2_config import V2Config, config_file_lock
-from core import device_channel_contract as wire
+from core import device_channel_contract as wire, device_poll_wake
 from core.handlers.device_schedule_admission import Admission, AcceptedReceipt, EvidenceRefusal, LeaseDeadline, checked, command_output, selected_link
 from core.mobile_health_contract import MobileError, integer, object_fields, text
 from storage import device_channel_registry as links, device_request_store as queue, workbench_sessions_service as sessions
@@ -66,9 +66,7 @@ def _local_links(db, instance, binding, pairing, now):
 
 
 def _rows(db, owner, now):
-    predicate = (links.scoped(links.links, owner) & (links.links.c.pairing_epoch == owner.pairing_epoch)
-                 & links.links.c.credential_hash.is_not(None))
-    return [r for r in links.read_links(db, predicate, now) if r['link_state'] in ('usable', 'indeterminate')]
+    return _local_links(db, owner.instance, owner.binding, owner.pairing_epoch, now)
 
 
 def _usable(row, now):
@@ -145,7 +143,7 @@ def _release(*, ctx=None, token=None, existing_queue=False, registry_write=False
         row = None
         if token is not None:
             row = links.known_device(db, token, now)
-            links.require_owner(row, owner)
+            links.require_pairing(row, owner)
             admission.bearer_until = links.require_idle_cutoff(row['last_seen'], now)
         else:
             if auth.is_remote and auth.instance_id != owner.instance:
@@ -207,7 +205,7 @@ def _release(*, ctx=None, token=None, existing_queue=False, registry_write=False
 
 
 def _link_key(owner, row):
-    return (links.scoped(links.links, owner, row['device_id']) & (links.links.c.epoch == row['epoch']) &
+    return (links.scoped(links.links, owner, row['device_id'], link_subject=row['subject']) & (links.links.c.epoch == row['epoch']) &
             (links.links.c.pairing_epoch == owner.pairing_epoch))
 
 
@@ -255,6 +253,7 @@ class PollAttachment:
     def signal(self):
         # Visible immediately even if every worker is occupied by a held poll.
         self.detached.set()
+        device_poll_wake.detached()
 
     def set(self):
         self.signal()
@@ -387,7 +386,7 @@ def _after_enqueue(ctx, request):
                 or req['deadline'] <= now or present(row, req['operation'], now)
                 or not _deliverable(db, owner, row, req)):
             return {'request': queue.public(req)}
-        sub = exact_native_target(db, owner.binding, owner.subject, row['device_id'])
+        sub = exact_native_target(db, owner.binding, row['subject'], row['device_id'])
         if sub is None:
             return {'request': queue.public(req)}
         private.execute('DELETE FROM channel_pushes WHERE at<=?', (now - 3600,))
@@ -400,7 +399,7 @@ def _after_enqueue(ctx, request):
     # permission to disclose the title. Prepare again without holding any lock.
     with _release(ctx=ctx, existing_queue=True) as (db, private, owner, now, _):
         row, req = _stored_schedule(private, db, owner, now, request['id'])
-        sub = exact_native_target(db, owner.binding, owner.subject, row['device_id'])
+        sub = exact_native_target(db, owner.binding, row['subject'], row['device_id'])
         if (sub is None or (row['epoch'], row['credential_hash'], _encryption_target(sub)) != reserved_target
                 or req['state'] not in queue.PENDING or req['lease_token'] or not req['alert_reserved']
                 or req['deadline'] <= now or present(row, req['operation'], now)
@@ -428,7 +427,7 @@ def _after_enqueue(ctx, request):
         admission = Admission()
         with _release(ctx=ctx, existing_queue=True, prepared=True, admission=admission) as (db, private, owner, now, _):
             row, req = _stored_schedule(private, db, owner, now, request['id'])
-            target = exact_native_target(db, owner.binding, owner.subject, row['device_id'])
+            target = exact_native_target(db, owner.binding, row['subject'], row['device_id'])
             admission.push_deadline = req['deadline']
             if (not target or (row['epoch'], row['credential_hash'], _encryption_target(target)) != reserved_target
                     or (req['operation'], req['args'], req['session_id'], req['deadline']) != intent_facts
@@ -459,14 +458,14 @@ def _create_schedule(stack, ctx, operation, args, device, until, receipt):
         raise MobileError('invalid_operation')
     cap = operation.split('.')[0]
     with _release(ctx=ctx, selected=device, receipt=receipt) as (db, private, owner, now, _):
-        row, canonical = checked(lambda: _select_args(db, owner, now, device, cap, args))
+        row, canonical = checked(lambda: _select_args(db, owner, now, device, cap, args, ctx.authority))
         request, _ = queue.create(private, _target(row), operation, canonical, ctx.session_id, now, check=_check_for(row), metadata=metadata_with_resource_user_context(None, ctx.authority))
         public = queue.public(request)
         receipt.stage({'request':public})
         return public, _reserve_wait(stack, private, row, request, ctx, until)
 
 
-def _select_args(db, owner, now, device, capability, args):
+def _select_args(db, owner, now, device, capability, args, caller):
     eligible = []
     matched = False
     for row in _rows(db, owner, now):
@@ -484,8 +483,8 @@ def _select_args(db, owner, now, device, capability, args):
             _used(row)
     if not eligible:
         if device and not matched:
-            from core.handlers.device_discovery import refuse_unlinked
-            refuse_unlinked(db, owner.binding, owner.subject, device)
+            from core.handlers.device_discovery import onboarding_subject, refuse_unlinked
+            refuse_unlinked(db, owner.binding, onboarding_subject(caller, owner), device)
         raise MobileError('device_unavailable', 409)
     if len(eligible) != 1:
         raise MobileError('device_required', 409, details={'candidates': [
@@ -516,7 +515,7 @@ def _stored_schedule(private, db, owner, now, request_id):
 
 def _matching_link(db, owner, now, record):
     c = links.links.c
-    scope = (links.scoped(links.links, owner, record['device_id']) & (c.pairing_epoch == owner.pairing_epoch)
+    scope = (links.scoped(links.links, owner, record['device_id'], link_subject=record['subject']) & (c.pairing_epoch == owner.pairing_epoch)
              & c.credential_hash.is_not(None))
     for row in links.read_links(db, scope, now, expected_epoch=record['epoch']):
         if row['link_state'] == 'indeterminate':
@@ -527,7 +526,7 @@ def _matching_link(db, owner, now, record):
 
 
 def _stored_target(private, db, owner, now, request_id):
-    request = queue.find_request(private, request_id, instance=owner.instance, subject=owner.subject)
+    request = queue.find_request(private, request_id, instance=owner.instance)
     if request is not None and request['operation'] in wire.SCHEDULE:
         row = _matching_link(db, owner, now, request)
         if row is not None:
@@ -579,12 +578,49 @@ def _cancel_schedule(stack, ctx, capability, item_id, device, until, receipt):
 
 
 def _item_target(private, db, owner, now, device, capability, item_id):
-    item = queue.find_item(private, item_id, instance=owner.instance, subject=owner.subject, device_id=device)
+    item = queue.find_item(private, item_id, instance=owner.instance, device_id=device)
     if item is not None and item['capability'] == capability:
         row = _matching_link(db, owner, now, item)
         if row is not None:
             return row
     raise MobileError('item_not_found', 404)
+
+
+@dataclass
+class _HeldPoll:
+    id: str
+    epoch: str
+    target: object
+    presenting: bool = False
+
+
+def _claim_scan(token, data, *, detached, poll, until):
+    """One admitted scan: return a wire reply, or (None, next wall-clock deadline)."""
+    if detached.is_set():
+        raise MobileError('poll_detached', 409)
+    admission = Admission()
+    with _release(token=token, attachment=detached, admission=admission) as (db, private, owner, now, row):
+        if poll is not None and (row['poll_id'] != poll.id or row['epoch'] != poll.epoch):
+            return {'requests': []}, None  # superseded; even this empty reply needs admission
+        claimed = queue.claim(private, _target(row), now, schedule_only=True, allow_create=data['allow_create'],
+                              exclude=data['exclude'], request_id=data.get('request_id'),
+                              allowed=lambda req: _deliverable(db, owner, row, req), first_lease=admission.first_lease)
+        if detached.is_set():
+            # Abort the private transaction even when disconnect arrived during selection.
+            raise MobileError('poll_detached', 409)
+        remaining = until - time.monotonic()
+        if claimed['requests'] or remaining <= 0 or poll is None:
+            return claimed, None
+        # A sticky schedule lease is already reclaimable (unless excluded);
+        # only an unleased request has a server-enforced expiry.
+        deadline = queue.schedule_deadline(private, poll.epoch)
+        if not poll.presenting:
+            if not detached.attach(_poll_path(poll.id)):
+                raise MobileError('poll_detached', 409)
+            db.execute(links.links.update().where(poll.target, links.links.c.poll_id == poll.id).values(
+                poll_until=now + remaining + 1))
+            poll.presenting = True
+        return None, deadline if isinstance(deadline, (float, int)) and deadline > now else None
 
 
 def claim_once(token, data, *, detached=None):
@@ -604,8 +640,7 @@ def claim_once(token, data, *, detached=None):
     if detached is None:
         detached = PollAttachment()
     until = time.monotonic() + wait
-    installed = False
-    presenting = False
+    poll = None
     try:
         if poll_id:
             # This commit fences the predecessor even if no candidate can be
@@ -615,36 +650,24 @@ def claim_once(token, data, *, detached=None):
                 if detached.is_set():
                     raise MobileError('poll_detached', 409)
                 epoch = row['epoch']
+                replacing = row['poll_id'] is not None
                 poll_target = _link_key(owner, row)
                 db.execute(links.links.update().where(poll_target).values(
                     poll_id=poll_id, poll_until=None))
-            installed = True
+            poll = _HeldPoll(poll_id, epoch, poll_target)
+            if replacing:
+                device_poll_wake.changed()
         while True:
-            if detached.is_set():
-                raise MobileError('poll_detached', 409)
-            admission = Admission()
-            with _release(token=token, attachment=detached, admission=admission) as (db, private, owner, now, row):
-                if installed and (row['poll_id'] != poll_id or row['epoch'] != epoch):
-                    return {'requests': []}  # superseded; this empty scan still needs admission
-                claimed = queue.claim(private, _target(row), now, schedule_only=True, allow_create=data['allow_create'], exclude=exclude,
-                                      request_id=data.get('request_id'), allowed=lambda req: _deliverable(db, owner, row, req),
-                                      first_lease=admission.first_lease)
-                if detached is not None and detached.is_set():
-                    # No returned lease: abort the private transaction even if the
-                    # disconnect arrived during candidate selection.
-                    raise MobileError('poll_detached', 409)
-                remaining = until - time.monotonic()
-                if claimed['requests'] or remaining <= 0 or not wait:
-                    return claimed
-                if not presenting:
-                    if not detached.attach(_poll_path(poll_id)):
-                        raise MobileError('poll_detached', 409)
-                    db.execute(links.links.update().where(poll_target,
-                        links.links.c.poll_id == poll_id).values(poll_until=now + remaining + 1))
-                    presenting = True
-            # CLI writers are separate processes. Only the foreground request polls;
-            # no store transaction, owner proof or bearer-derived target is reused.
-            _poll_sleep(min(remaining, 0.35))
+            generation = device_poll_wake.generation() if wait else None
+            reply, deadline = _claim_scan(token, data, detached=detached, poll=poll, until=until)
+            if reply is not None:
+                return reply
+            # IPC or replacement during the scan is visible before sleeping. Never
+            # retain either writer or reuse its authority after a wake.
+            timeout = min(_POLL_FALLBACK_SECONDS, until - time.monotonic())
+            if deadline is not None:
+                timeout = min(timeout, deadline - time.time())
+            device_poll_wake.wait(generation, detached, timeout)
     except LeaseDeadline:
         # The failed lease admits nothing. Admit the empty response separately;
         # if proof or attachment was lost, do not substitute a successful poll.
@@ -652,28 +675,52 @@ def claim_once(token, data, *, detached=None):
             return {'requests': []}
     finally:
         detached.set()
-        if installed:
-            remove_unheld_lock(_poll_path(poll_id))
+        if poll is not None:
+            remove_unheld_lock(_poll_path(poll.id))
             with get_cached_sqlite_engine().begin() as db:
-                db.execute(links.links.update().where(poll_target, links.links.c.poll_id == poll_id).values(poll_id=None, poll_until=None))
+                db.execute(links.links.update().where(poll.target, links.links.c.poll_id == poll.id).values(poll_id=None, poll_until=None))
 
 
-_poll_sleep = time.sleep
+_POLL_FALLBACK_SECONDS = 5.0
 
 
 def _deliverable(db, owner, row, request):
     if (request['operation'] not in wire.SCHEDULE or
             (request['epoch'], request['instance_id'], request['subject'], request['device_id']) !=
-            (row['epoch'], owner.instance, owner.subject, row['device_id'])):
+            (row['epoch'], owner.instance, row['subject'], row['device_id'])):
         return False
     if request['operation'].endswith('.create') and not request['lease_token']:
         manifest = json.loads(row['manifest']) if row['manifest'] else {}
         if not _on(db, row) or request['operation'].split('.')[0] not in manifest.get('capabilities', {}):
             return False
+    if not request['operation'].endswith('.create'):
+        return True  # Original-device removal carries no create title.
+    return _target_can_read(db, row, request['session_id'])
+
+
+def _target_can_read(db, row, session_id):
+    from sqlalchemy.exc import SQLAlchemyError
+    from storage.remote_access_authorization_service import instance_binding_generation, load_scoped_in_transaction
+    from vibe.remote_access import accepted_link_account_context
+
+    instance = row['instance_id']
     try:
-        _session(db, request['session_id'], AuthorizationContext(instance_role='owner', subject=owner.subject,
-                 instance_id=owner.instance, is_remote=True))
-    except MobileError:
+        ready = instance_binding_generation(instance_id=instance, instance_kind='personal', conn=db) is not None
+        record = load_scoped_in_transaction(db, instance_id=instance, subject=row['subject'],
+                                            scope_kind='instance', scope_ref=instance)
+        phone = accepted_link_account_context(V2Config.load(), record, binding_gate=ready)
+    except SQLAlchemyError:
+        raise MobileError('instance_eligibility_unavailable', 503) from None
+    except Exception:
+        # Uninterpretable local account evidence grants nothing; a later row can admit this same request.
+        return False
+    if phone is None:
+        return False
+    try:
+        _session(db, session_id, phone)
+    except MobileError as exc:
+        if exc.code != 'session_not_found':
+            raise
         return False
     return True
 
@@ -689,11 +736,11 @@ def progress(token, data):
     _lease_input(data['lease_token'])
     if data['phase'] != 'waiting_for_user':
         raise MobileError('invalid_payload')
-    with _release(token=token, existing_queue=True) as (db, private, owner, now, row):
+    with _release(token=token, existing_queue=True) as (_, private, _, now, row):
         queue.expire(private, _target(row), now, schedule_only=True)
         def progress_target():
             req = queue.require_lease(private, _target(row), data['id'], data['lease_token'])
-            if not _deliverable(db, owner, row, req):
+            if req['operation'] not in wire.SCHEDULE:
                 raise MobileError('request_not_found', 404)
             return req
         req = checked(progress_target)

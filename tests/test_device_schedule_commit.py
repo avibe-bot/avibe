@@ -176,7 +176,7 @@ def test_immediate_held_return_supersedes_sleeping_poll(flow,monkeypatch,boundar
         tokens.append(token)
         return worker(token,data,**kw)
     monkeypatch.setattr(service,'claim_once',capture)
-    def sleeping(_):
+    def sleeping(previous, attachment, timeout):
         first = create(ctx)
         # The outer request owns the test client's ASGI portal; the second
         # worker is independent, as it would be on another native connection.
@@ -218,7 +218,12 @@ def test_immediate_held_return_supersedes_sleeping_poll(flow,monkeypatch,boundar
                 immediate = worker(tokens[0],{**POLL,'wait_seconds':3})
                 assert [r['id'] for r in immediate['requests']] == ([first['id']] if boundary == 'work' else [])
         next_id.append(devices.create_request(ctx,'alarm.create',{'title':'Other','at':first['fire_at']})['request']['id'])
-    monkeypatch.setattr(service,'_poll_sleep',sleeping)
+    real_wait = service.device_poll_wake.wait
+    def replace_before_wait(previous, attachment, timeout):
+        sleeping(previous, attachment, timeout)
+        assert service.device_poll_wake.generation() != previous
+        real_wait(previous, attachment, timeout)
+    monkeypatch.setattr(service.device_poll_wake, 'wait', replace_before_wait)
     assert post(routes.CLAIM_PATH,{**POLL,'wait_seconds':4}).json() == {'requests':[]}
     with MobileStore(existing_only=True).transaction(read_only=True) as db:
         assert db.execute('SELECT lease_token FROM channel_requests WHERE id=?',next_id).fetchone()[0] is None

@@ -32,7 +32,7 @@ def enrollment(monkeypatch):
             email='fixture@example.invalid',login_role='owner',device_id='phone',identity_source='installation',
             kind='iphone_app',signed_in_at=now,last_active_at=now,cookie_exp=now+900,expires_at=now+900))
     # Keep all lookups and both transactions; do not invoke real Cloud credentials or networking.
-    config = SimpleNamespace(remote_access=SimpleNamespace(vibe_cloud=SimpleNamespace(instance_id='instance',
+    config = SimpleNamespace(remote_access=SimpleNamespace(vibe_cloud=SimpleNamespace(instance_id='instance', instance_kind='personal',
                                 runtime_credentials=lambda: ('fixture',)*3)))
     monkeypatch.setattr(devices, 'V2Config', SimpleNamespace(load=lambda:config))
     monkeypatch.setattr(devices, 'device_binding', lambda c: 'binding')
@@ -156,7 +156,7 @@ def test_pairing_change_invalidates_pending_issuance(enrollment, monkeypatch):
         devices.redeem_link({'code': code, 'credential': token}, None)
 
 
-def test_two_accounts_linking_one_installation_keep_independent_credentials(enrollment):
+def test_two_accounts_linking_one_installation_keep_independent_credentials(enrollment, monkeypatch):
     from storage import device_channel_registry as registry, device_registry
 
     now = int(time.time())
@@ -185,6 +185,14 @@ def test_two_accounts_linking_one_installation_keep_independent_credentials(enro
         devices.redeem_link({'code': code_b, 'credential': token_b}, token_a)
     link_b = devices.redeem_link({'code': code_b, 'credential': token_b}, None)
     assert link_a['device_id'] != link_b['device_id'] and link_a['link_epoch'] != link_b['link_epoch']
+    # A grant on the other installation is not a reason to open Health storage for this candidate.
+    with get_cached_sqlite_engine().begin() as db:
+        db.execute(registry.links.update().where(registry.links.c.subject == a[1]).values(grant_id='foreign-grant'))
+    monkeypatch.setattr(devices, '_existing_store', lambda: pytest.fail('opened another account’s Health store'))
+    recovered = devices.report_manifest(token_b, {'contract': 1, 'app_version': '1', 'os_version': '1',
+                                                 'timezone': 'UTC', 'capabilities': {}})
+    assert (recovered['device_id'], recovered['link_epoch']) == (link_b['device_id'], link_b['link_epoch'])
+    assert 'grant_id' not in recovered and 'history' not in recovered
     replacement, admission = issue_for(b, rotate=True)
     rotation = {'code': admission, 'credential': replacement}
     with pytest.raises(MobileError, match='link_exists'):
@@ -192,6 +200,7 @@ def test_two_accounts_linking_one_installation_keep_independent_credentials(enro
     assert devices.redeem_link(rotation, token_b) == link_b
     with get_cached_sqlite_engine().begin() as db:
         db.exec_driver_sql('BEGIN IMMEDIATE')
+        now = int(time.time())  # Check activity after enrollment and rotation, not at installation time.
         assert registry.close_admission(db, token_a, now, code=admission) == []
         assert registry.known_device(db, token_a, now)['subject'] == 'a'
         assert registry.known_device(db, replacement, now)['subject'] == 'b'
