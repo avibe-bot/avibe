@@ -1,0 +1,174 @@
+"""Two real stores, signed installation rows and link/consent spends; no fabricated grants."""
+import base64
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import hashlib
+import json
+import secrets
+
+import pytest
+from sqlalchemy import select
+
+from core import device_channel_contract as wire, device_channel_release
+from core.handlers import devices
+from core.handlers.device_health_transaction import live_writer
+from core.mobile_health_contract import METRICS, MobileError
+from storage import device_channel_registry as registry, device_health_data as data, device_health_source as sources
+from storage import device_request_store as queue, mobile_health_history as history
+from storage.db import get_cached_sqlite_engine
+from storage.mobile_store import MobileStore
+from tests.test_device_health_cleanup import install, pair_health_install  # noqa: F401
+from tests.test_instance_device_registry import login, mock_device_access
+from tests.test_mobile_health import upload_payload
+from vibe import remote_access
+from vibe.authorization import AuthorizationContext
+
+
+@dataclass
+class Phone:
+    viewer: tuple
+    device: str
+    ctx: AuthorizationContext
+    token: str | None = None
+    epoch: str | None = None
+
+    def admission(self, *, rotate=False):
+        raw = secrets.token_urlsafe(32)
+        challenge = base64.urlsafe_b64encode(hashlib.sha256(raw.encode()).digest()).decode().rstrip('=')
+        return raw, devices.issue_link(self.viewer, self.ctx.instance_id, {'challenge': challenge, **(
+            {'mode': 'rotate'} if rotate else {})})['code']
+
+    def enroll(self):
+        raw, code = self.admission(rotate=self.token is not None)
+        self.epoch = devices.redeem_link({'code':code, 'credential':raw}, self.token)['link_epoch']
+        self.token = raw
+        # C2 wires the pool's manifest admission; its persisted wire shape is already known.
+        manifest = wire.manifest(dict(contract=1,app_version='1',os_version='1',timezone='UTC',
+                                      capabilities={'health':'available'}))
+        with live_writer() as w:
+            row = registry.known_device(w.reg,raw,w.now)
+            w.reg.execute(registry.links.update().where(registry.links.c.epoch == row['epoch']).values(
+                manifest=json.dumps(manifest)))
+        return self
+
+    def enqueue(self, op='health.connect', requested=None):
+        with live_writer() as w:
+            req, _ = w.enqueue(self.ctx.subject,self.device,self.epoch,op,requested,None)
+            return req['id'] if req else None
+
+    def claim(self, rid):
+        with live_writer() as w:
+            target = data.target(registry.known_device(w.reg,self.token,w.now))
+            claim, = queue.claim(w.private,target,w.now,allow_create=True,exclude=[],request_id=rid,
+                                 allowed=lambda req: True)['requests']
+            return w.display_connect(self.token,claim) if claim['operation'] == 'health.connect' else claim
+
+    def approve(self, claim, names):
+        with live_writer() as w:
+            return w.approve(self.ctx,self.viewer,claim['id'],names)['approval']
+
+    def consume(self, claim, names, proof):
+        with live_writer() as w:
+            return w.consume(self.token,claim['id'],claim['lease_token'],names,proof)['grant_id']
+
+    def setup(self, names):
+        claim = self.claim(self.enqueue())
+        proof = self.approve(claim,names)
+        return claim, proof, self.consume(claim,names,proof)
+
+    def upload(self, gid, seq, names, *, failures=()):
+        with live_writer() as w:
+            day = datetime.fromtimestamp(w.now,timezone.utc).date().isoformat()
+            body = dict(upload_payload(seq=seq,day=day,names=names,empty=True),stream='recent',grant_id=gid)
+            body['items'] = [item for item in body['items'] if item['metric'] not in failures]
+            body['failures'] = [dict(metric=n,code='internal',at=body['computed_at']) for n in failures]
+            return w.upload(self.token,body)
+
+    def acked(self, claim):
+        with live_writer() as w:
+            return w.recent_acked(self.token,claim['id'],claim['lease_token'])
+
+
+@pytest.fixture
+def phones(install, monkeypatch):
+    pair_health_install(install,monkeypatch)
+    mock_device_access(monkeypatch,{'owner':('owner','owner'),'member':('viewer','direct')})
+    monkeypatch.setattr(device_channel_release,'SHIPS_V1',True)
+    store = MobileStore()
+    queue.install(store)
+    instance = install.remote_access.vibe_cloud.instance_id
+    store.retire_other_identities(instance=instance,owner='owner@test.invalid',owner_subject='owner',expected_device=None)
+
+    def add(subject, installation):
+        role = 'owner' if subject == 'owner' else 'viewer'
+        cookie = login(install,subject,role,installation=installation)
+        sid = remote_access.parse_session_identity(install,cookie)['browser_session_id']
+        with get_cached_sqlite_engine().connect() as db:
+            row = db.execute(select(registry.sessions).where(registry.sessions.c.session_id == sid)).mappings().one()
+        ctx = AuthorizationContext(is_remote=True,subject=subject,instance_id=instance,instance_role=role,instance_kind='personal')
+        return Phone((row['binding'],subject,role=='owner',sid),row['device_id'],ctx)
+    return store, add
+
+
+def test_member_approval_replay_rotation_expansion_and_recent_evidence(phones):
+    _, add = phones
+    b = add('member','one').enroll()
+    claim, approval, first = b.setup(['steps'])
+    assert registry.usable_epoch(first) and b.consume(claim,['steps'],approval) == first
+    with live_writer() as w:
+        grant, _, dev = w.recover(b.token,first)
+        assert (grant.account,grant.owner,dev['owner_subject']) == ('member','owner','owner')
+        assert json.loads(dev['metrics']) == ['steps']
+    b.enroll()  # same management epoch; link bearer changes, not consent
+    assert b.consume(claim,['steps'],approval) == first
+    assert b.upload(first,10,['steps'])['accepted_seq'] == 10
+    refresh = b.claim(b.enqueue('health.refresh',['steps']))
+    assert not b.acked(refresh)  # ACK from before enqueue
+    with live_writer() as w:
+        w.upload(b.token,dict(grant_id=first,stream='history',device_seq=99,metrics=['steps'],complete=True))
+    assert not b.acked(refresh)
+    b.upload(first,11,['steps'],failures=['steps'])
+    assert not b.acked(refresh)
+    b.upload(first,12,['steps'])
+    assert b.acked(refresh)
+    expand, _, second = b.setup([m for m in METRICS if m != 'steps'])
+    assert second != first and expand['args']['confirmed_metrics'] == ['steps']
+    with pytest.raises(MobileError,match='grant_retired'):
+        b.upload(first,13,['steps'])
+    assert not b.acked(refresh)
+    assert not b.acked(expand)
+    assert b.claim(b.enqueue())['operation'] == 'health.refresh'
+    b.upload(second,13,METRICS)
+    assert b.acked(expand) and b.enqueue() is None
+
+
+def test_racing_sheets_require_new_display_and_keep_old_days_and_links(phones):
+    store, add = phones
+    a, b = add('owner','alpha').enroll(), add('member','beta').enroll()
+    ca, cb = a.claim(a.enqueue()), b.claim(b.enqueue())
+    pa, pb = a.approve(ca,['sleep']), b.approve(cb,['steps'])
+    ga = a.consume(ca,['sleep'],pa)
+    a.upload(ga,21,['sleep'])
+    with pytest.raises(MobileError,match='source_changed'):
+        b.approve(cb,['steps'])
+    with pytest.raises(MobileError,match='source_changed'):
+        b.consume(cb,['steps'],pb)
+    again = b.claim(cb['id'])
+    assert again['lease_token'] != cb['lease_token']
+    assert again['args'] == dict(metrics=list(METRICS),confirmed_metrics=[],replaces_device_name='Work device')
+    fresh = b.approve(again,['steps'])
+    with pytest.raises(MobileError,match='claim_mismatch'):
+        b.consume(cb,['steps'],fresh)
+    gb = b.consume(again,['steps'],fresh)
+    assert gb != ga and b.upload(gb,1,['steps'])['accepted_seq'] == 1
+    with pytest.raises(MobileError,match='grant_retired'):
+        a.upload(ga,22,['sleep'])
+    with pytest.raises(MobileError):
+        a.consume(ca,['sleep'],pa)
+    with live_writer() as w:
+        assert registry.known_device(w.reg,a.token,w.now)['epoch'] == a.epoch
+        _, _, dev = w.recover(b.token,gb)
+        assert json.loads(dev['metrics']) == ['steps']
+        assert history.progress(w.private, dev['id'])[1] == 0
+    with store.transaction(read_only=True) as db:
+        assert db.execute('SELECT COUNT(DISTINCT device_id) FROM health_days').fetchone()[0] == 2
