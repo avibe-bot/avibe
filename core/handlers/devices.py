@@ -173,7 +173,9 @@ def report_manifest(token, data):
                   'accepted_at': datetime.fromtimestamp(now, timezone.utc).isoformat()}
         if row['grant_id']:
             result.update(grant_id=row['grant_id'], history=_history(row))
-        db.execute(registry.links.update().where(registry.links.c.credential_hash == row['credential_hash']).values(
+        db.execute(registry.links.update().where(registry.scoped(registry.links, owner, row['device_id']),
+            registry.links.c.epoch == row['epoch'], registry.links.c.pairing_epoch == owner.pairing_epoch,
+            registry.links.c.credential_hash == row['credential_hash']).values(
             manifest=json.dumps(manifest, separators=(',', ':')), last_seen=now))
         return result
 

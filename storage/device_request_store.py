@@ -20,6 +20,8 @@ from storage.mobile_store import MobileStore
 
 PENDING = ("waiting_for_device", "waiting_for_user")
 LEASE_SECONDS = 60
+_WORK_SCOPE = 'epoch=? AND device_id=? AND instance_id=? AND subject=?'
+_WORK_KEY = 'id=? AND ' + _WORK_SCOPE
 _RETIRING = ("operation IN ('alarm.create','reminder.create','alarm.cancel','reminder.cancel') "
              "AND (ended IS NULL OR continuation IN ('pending','claimed'))")
 _RETIRE_BATCH = ('SELECT * FROM channel_requests INDEXED BY chq_retiring WHERE epoch=? AND ' + _RETIRING + ' LIMIT 100')
@@ -90,7 +92,8 @@ def install(store: MobileStore) -> str:
                     WHEN NEW.collect_at IS NULL AND NEW.ended IS NOT NULL AND NEW.continuation IN ('sent','consumed','none')
                     AND NEW.operation IN ('alarm.create','alarm.cancel','reminder.create','reminder.cancel')
                     BEGIN UPDATE channel_requests SET collect_at=max(NEW.ended, CAST(strftime('%s','now') AS REAL))+604800
-                    WHERE id=NEW.id; END""")
+                    WHERE id=NEW.id AND epoch=NEW.epoch AND device_id=NEW.device_id
+                      AND instance_id=NEW.instance_id AND subject=NEW.subject; END""")
         db.execute('INSERT OR IGNORE INTO channel_identity VALUES (1,?)', (secrets.token_hex(16),))
         return db.execute('SELECT incarnation FROM channel_identity WHERE singleton=1').fetchone()[0]
 
@@ -112,6 +115,29 @@ class Target:
     subject: str
     grant_revision: int
     binding: str = ''
+
+
+    @property
+    def work_scope(self):
+        return self.epoch, self.device_id, self.instance, self.subject
+
+
+def _row_scope(row):
+    return row['epoch'], row['device_id'], row['instance_id'], row['subject']
+
+
+def _work_key(row):
+    return (row['id'], *_row_scope(row))
+
+
+def update_request(db, row, assignments, values=(), *, guard='', guard_args=()):
+    """Write only the decoded, admitted request. SQL fragments are static caller-owned clauses."""
+    sql = f'UPDATE channel_requests SET {assignments} WHERE {_WORK_KEY}'
+    if guard:
+        sql += ' AND ' + guard
+    result = db.execute(sql, (*values, *_work_key(row), *guard_args))
+    if not guard:
+        _need(result.rowcount == 1)
 
 
 def _json(value) -> str:
@@ -330,9 +356,8 @@ def _related_item(db, row):
 def _end(db, row, state, reason, now, *, consume=False, os_identifier=None):
     if row['item_id'] is not None:
         _need(_related_item(db, row) is not None)
-    db.execute("UPDATE channel_requests SET state=?,reason=?,ended=?,dedup=NULL,"
-               "continuation=CASE WHEN ? THEN 'consumed' ELSE continuation END WHERE id=?",
-               (state, reason, now, consume, row["id"]))
+    update_request(db, row, "state=?,reason=?,ended=?,dedup=NULL,"
+                   "continuation=CASE WHEN ? THEN 'consumed' ELSE continuation END", (state, reason, now, consume))
     if row["item_id"] is None:
         return
     removal = row["operation"].endswith(".cancel")
@@ -345,19 +370,20 @@ def _end(db, row, state, reason, now, *, consume=False, os_identifier=None):
     else:
         uncertain = (state == 'canceled' and row['lease_token']) or (state != 'done' and os_identifier)
         item_state = 'set' if state == 'done' else 'unknown' if uncertain else 'absent'
-    db.execute("UPDATE channel_items SET state=?,updated=? WHERE id=? AND epoch=?",
-               (item_state, now, row["item_id"], row["epoch"]))
+    item_key = (row['item_id'], *_row_scope(row))
+    _need(db.execute(f'UPDATE channel_items SET state=?,updated=? WHERE {_WORK_KEY}',
+                     (item_state, now, *item_key)).rowcount == 1)
     if not removal:
         # Retain only the projection needed to answer an ensure after history GC.
         final = public(lookup(db, row['epoch'], row['id']))
-        db.execute('UPDATE channel_items SET origin_request=? WHERE id=? AND epoch=? AND origin_session IS NOT NULL',
-                   (_json(final), row['item_id'], row['epoch']))
+        db.execute(f'UPDATE channel_items SET origin_request=? WHERE {_WORK_KEY} AND origin_session IS NOT NULL',
+                   (_json(final), *item_key))
 
 
-def expire(db, epoch, now, *, schedule_only=False):
+def expire(db, target: Target, now, *, schedule_only=False):
     scope = " AND operation IN ('alarm.create','reminder.create','alarm.cancel','reminder.cancel')" if schedule_only else ''
-    rows = list(_rows(db, "SELECT * FROM channel_requests WHERE epoch=? AND state IN (?,?) AND deadline<=? "
-                      "AND (lease_token IS NULL OR item_id IS NULL)" + scope, (epoch, *PENDING, now)))
+    rows = list(_rows(db, f"SELECT * FROM channel_requests WHERE {_WORK_SCOPE} AND state IN (?,?) AND deadline<=? "
+                      "AND (lease_token IS NULL OR item_id IS NULL)" + scope, (*target.work_scope, *PENDING, now)))
     for row in rows:
         _end(db, row, "expired", "deadline_elapsed", now)
     return len(rows)
@@ -423,7 +449,7 @@ def create(db, target: Target, operation: str, args: dict, session: str | None, 
            *, waiter=None, waiter_until=None, check=_direct, metadata=None):
     if operation not in {'alarm.create', 'reminder.create', 'health.connect', 'health.refresh'}:
         raise MobileError('invalid_operation')
-    expire(db, target.epoch, now, schedule_only=operation.endswith('.create'))
+    expire(db, target, now, schedule_only=operation.endswith('.create'))
     old, dedup, deadline = check(lambda: _create_decision(db, target, operation, args, session, now))
     if old is not None:
         return old, False
@@ -474,7 +500,7 @@ def _cancel_decision(db, target, capability, item_id):
 
 
 def cancel_item(db, target, capability, item_id, session, now, *, check=_direct, metadata=None):
-    expire(db, target.epoch, now, schedule_only=True)
+    expire(db, target, now, schedule_only=True)
     item, create_row, prev, reuse = check(lambda: _cancel_decision(db, target, capability, item_id))
     if create_row:
         _end(db, create_row, 'canceled', 'withdrawn', now, consume=bool(session and session == create_row['session_id']))
@@ -484,7 +510,8 @@ def cancel_item(db, target, capability, item_id, session, now, *, check=_direct,
         return reuse, False
     op = capability + '.cancel'
     generation = max(item['last_removal'], prev['generation'] if prev else 0) + 1
-    db.execute("UPDATE channel_items SET state='canceling',updated=?,last_removal=? WHERE id=?", (now, generation, item_id))
+    _need(db.execute(f"UPDATE channel_items SET state='canceling',updated=?,last_removal=? WHERE {_WORK_KEY}",
+                     (now, generation, *_work_key(item))).rowcount == 1)
     return _enqueue(db, target, op, {"purpose": "user"}, session, now, now + 86400,
                     request_id="dreq_" + secrets.token_hex(16), item_id=item_id,
                     generation=generation, metadata=metadata,
@@ -501,7 +528,7 @@ def withdraw(db, target, rid, session, now, *, check=_direct, metadata=None):
             raise MobileError('removal_in_flight', 409)
         return row
     operation = check(read)['operation']
-    expire(db, target.epoch, now, schedule_only=not operation.startswith('health.'))
+    expire(db, target, now, schedule_only=not operation.startswith('health.'))
     row = check(decision)
     if row["state"] not in PENDING:
         return {"request": public(row)}
@@ -515,7 +542,7 @@ def withdraw(db, target, rid, session, now, *, check=_direct, metadata=None):
 
 
 def items(db, target, capability, now):
-    expire(db, target.epoch, now, schedule_only=True)
+    expire(db, target, now, schedule_only=True)
     return [{"id": row["id"], "capability": capability, "device_id": target.device_id,
              "state": row["state"], **json.loads(row["args"])} for row in _rows(db,
         "SELECT * FROM channel_items WHERE epoch=? AND capability=? AND state!='absent' "
@@ -528,7 +555,7 @@ def _instant(stamp: float) -> str:
 
 def claim(db, target, now, *, allow_create, exclude, request_id=None, allowed, schedule_only=False, first_lease=None):
     """allowed(row) rechecks current capability/grant and originating Session ACL, under registry lock."""
-    expire(db, target.epoch, now, schedule_only=schedule_only)
+    expire(db, target, now, schedule_only=schedule_only)
     # A request-id poll must classify that exact row even if its stored epoch/state
     # would otherwise keep it out of the ready index.
     if request_id is not None:
@@ -553,8 +580,7 @@ def claim(db, target, now, *, allow_create, exclude, request_id=None, allowed, s
             if first_lease is not None:
                 first_lease(row['deadline'])
             lease_until = now + LEASE_SECONDS
-            db.execute('UPDATE channel_requests SET lease_token=?, lease_until=? WHERE id=?',
-                       (token, lease_until, row['id']))
+            update_request(db, row, 'lease_token=?, lease_until=?', (token, lease_until))
         return {"requests": [{**{k: row[k] for k in ("id", "operation", "item_id", "instance_id", "device_id",
                                                       "session_id", "generation")}, "link_epoch": target.epoch,
                               "lease_token": token, "deadline_at": _instant(row["deadline"]),
@@ -563,7 +589,7 @@ def claim(db, target, now, *, allow_create, exclude, request_id=None, allowed, s
 
 
 def leased(db, target, rid, token, now, *, schedule_only=False):
-    expire(db, target.epoch, now, schedule_only=schedule_only)
+    expire(db, target, now, schedule_only=schedule_only)
     return require_lease(db, target, rid, token)
 
 
@@ -598,36 +624,40 @@ def collect(db, now):
             facts = json.loads(item['origin_request'])
             _need(item['origin_session'] == row['session_id'] and facts['id'] == row['id'] and
                   facts['state'] == row['state'] and facts.get('reason') == row['reason'])
-        db.execute('DELETE FROM channel_requests WHERE id=?', (row['id'],))
+        _need(db.execute(f'DELETE FROM channel_requests WHERE {_WORK_KEY}', _work_key(row)).rowcount == 1)
         if item is not None and item['state'] == 'absent':
-            db.execute('DELETE FROM channel_items WHERE id=? AND NOT EXISTS '
-                       '(SELECT 1 FROM channel_requests WHERE item_id=?)', (item['id'], item['id']))
+            db.execute(f'DELETE FROM channel_items WHERE {_WORK_KEY} AND NOT EXISTS '
+                       '(SELECT 1 FROM channel_requests WHERE item_id=?)', (*_work_key(item), item['id']))
 
 
-def retire(db, epoch, now):
-    # Never interpret a lost account proof as retirement. The caller holds a
-    # main writer and has positive evidence for this exact former epoch.
+def retire(db, confirmed_target, now):
+    """Caller holds the registry writer and proved retirement for precisely this scoped target."""
+    epoch = confirmed_target['epoch']
+    scope = (epoch, confirmed_target['device'], confirmed_target['instance'], confirmed_target['subject'])
+    # Keep the bounded index probes; compare the actual selected work, not another hint.
     rows = list(_rows(db, _RETIRE_BATCH, (epoch,)))
     for row in rows:
+        _need(_row_scope(row) == scope)
         if row['ended'] is None:
             _end(db, row, 'canceled', 'link_revoked', now, consume=True)
         else:
-            db.execute("UPDATE channel_requests SET continuation='consumed',waiter=NULL,waiter_until=NULL WHERE id=?",
-                       (row['id'],))
+            update_request(db, row, "continuation='consumed',waiter=NULL,waiter_until=NULL")
     if len(rows) < 100:
         # A retired management epoch cannot address OS items again. Forget
         # detached private labels only; never send an OS removal or delete by device.
         items = list(_rows(db, 'SELECT * FROM channel_items WHERE epoch=? LIMIT 100', (epoch,)))
         for item in items:
+            _need(_row_scope(item) == scope)
             # The epoch scan above must have disposed of all live attempts on this
             # item. A broken epoch/verb could have hidden one from that scan.
             remaining = next(_rows(db, "SELECT * FROM channel_requests WHERE item_id=? AND "
                                    "(ended IS NULL OR continuation NOT IN ('sent','consumed','none')) LIMIT 1",
                                    (item['id'],)), None)
             _need(remaining is None)
-            db.execute('DELETE FROM channel_items WHERE id=?', (item['id'],))
+            _need(db.execute(f'DELETE FROM channel_items WHERE {_WORK_KEY}', _work_key(item)).rowcount == 1)
         if len(items) < 100:
-            db.execute('DELETE FROM channel_epochs WHERE epoch=?', (epoch,))
+            db.execute('DELETE FROM channel_epochs WHERE epoch=? AND device=? AND instance=? AND subject=? AND binding=?',
+                       (*scope, confirmed_target['binding']))
 
 
 def claim_callback(db, row, now, *, waiter_status):
@@ -638,8 +668,7 @@ def claim_callback(db, row, now, *, waiter_status):
         status = waiter_status(row['waiter'])
         if status == 'held' or (status != 'free' and now < (row['waiter_until'] or now)):
             return False
-    db.execute("UPDATE channel_requests SET continuation='claimed',waiter=NULL,waiter_until=NULL WHERE id=?",
-               (row['id'],))
+    update_request(db, row, "continuation='claimed',waiter=NULL,waiter_until=NULL")
     return True
 
 
@@ -662,7 +691,7 @@ def check_settlement(row, receipt):
 def settle(db: sqlite3.Connection, row, *, receipt: dict, state: str, reason: str | None, now: float):
     encoded = check_settlement(row, receipt)
     if row['receipt'] is None:
-        db.execute("UPDATE channel_requests SET receipt=? WHERE id=?", (encoded, row["id"]))
+        update_request(db, row, 'receipt=?', (encoded,))
         if row["state"] in PENDING:
             _end(db, row, state, reason, now, os_identifier=receipt.get('systemIdentifier'))
     return {"state": lookup(db, row["epoch"], row["id"])["state"]}

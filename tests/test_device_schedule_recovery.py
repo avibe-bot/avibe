@@ -63,7 +63,7 @@ def test_two_phone_recovery_boundaries(flow, pair, monkeypatch, boundary):
         expire = queue.expire
         def cross_after_stage(db, target, *args, **kwargs):
             updated = expire(db, target, *args, **kwargs)
-            if target == epoch:
+            if target.epoch == epoch:
                 assert updated == 1
                 seen.append('expiry')
                 wall[0] += 3
@@ -145,6 +145,47 @@ def test_unready_binding_then_ready_preserves_obligation(flow, monkeypatch, tmp_
     else:
         assert states()[remote] == ('expired', 'sent', a) and set(runs()) == {a,b}
         assert runs()[a][2][access.RESOURCE_USER_CONTEXT_METADATA_KEY]['sub'] == 'editor'
+
+
+@pytest.mark.parametrize('stage', ['pending', 'owed', 'detached_item'])
+def test_other_phones_epoch_cannot_prove_retirement(flow, pair, stage):
+    ctx, _, _, post = flow
+    rid = pair[0]
+    store = MobileStore(existing_only=True)
+    with store.transaction() as db:
+        db.execute('UPDATE channel_requests SET deadline=? WHERE id=?', (time.time()+3600, rid))
+        epoch, stable = db.execute('SELECT epoch,callback_run FROM channel_requests WHERE id=?', (rid,)).fetchone()
+    if stage != 'pending':
+        from tests.test_device_channel_schedule_flow import retained_result
+        from vibe import ui_device_channel_routes as routes
+        payload = retained_result(post)
+        assert payload['id'] == rid and post(routes.RESULT_PATH,payload).json() == {'state':'done'}
+    if stage == 'detached_item':
+        with store.transaction() as db:
+            db.execute("UPDATE channel_requests SET continuation='sent' WHERE id=?", (rid,))
+            queue.collect(db, queue.collection_due(db))
+            assert queue.find_request(db, rid) is None
+    with store.transaction() as db:
+        db.execute("UPDATE channel_epochs SET device='second' WHERE epoch=?", (epoch,))
+    # B has a perfectly well-formed different epoch: positive replacement for B,
+    # never for the requests, callback or managed item owned by A.
+    with pytest.raises(MobileError, match='private_storage_unavailable') as exc:
+        recovery._maintain(time.time())
+    assert exc.value.status == 503
+    with store.transaction() as db:
+        assert db.execute('SELECT device FROM channel_epochs WHERE epoch=?', (epoch,)).fetchone()[0] == 'second'
+        db.execute("UPDATE channel_epochs SET device='phone' WHERE epoch=?", (epoch,))
+    items = devices.list_items(ctx, 'alarm', device='phone')['items']
+    assert [(i['id'], i['state']) for i in items] == [(rid, 'pending' if stage == 'pending' else 'set')]
+    if stage == 'pending':
+        from vibe import ui_device_channel_routes as routes
+        claim, = post(routes.CLAIM_PATH, dict(request_id=rid, allow_create=True, wait_seconds=0, exclude=[])).json()['requests']
+        assert claim['id'] == rid
+    elif stage == 'owed':
+        assert recovery.recover(scheduled_tasks.TaskExecutionStore())[1]
+        assert runs()[stable][1] == 'device:' + rid
+    else:
+        assert devices.cancel_item(ctx, 'alarm', rid)['request']['operation'] == 'alarm.cancel'
 
 
 @pytest.mark.parametrize('already_committed', [False, True])

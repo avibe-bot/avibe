@@ -150,7 +150,7 @@ def test_callback_recovery_respects_waiter_and_reuses_run(queue):
     with queue.transaction() as db:
         r, _ = q.create(db, PHONE, 'alarm.create', ARGS, 'origin', NOW,
                         waiter='a' * 32, waiter_until=NOW + 30)
-        q.expire(db, PHONE.epoch, NOW + 1801)
+        q.expire(db, PHONE, NOW + 1801)
         row = q.lookup(db, PHONE.epoch, r['id'])
         assert not q.claim_callback(db, row, NOW + 1801, waiter_status=lambda _: 'held')
         assert q.claim_callback(db, row, NOW + 1801, waiter_status=lambda _: 'free')
@@ -244,9 +244,9 @@ def test_unreadable_evidence_is_retryable_and_preserved(queue, consumer, table, 
         elif consumer == 'list':
             q.items(db, PHONE, 'alarm', NOW)
         elif consumer == 'expire':
-            q.expire(db, PHONE.epoch, NOW + 3600)
+            q.expire(db, PHONE, NOW + 3600)
         elif consumer == 'retire':
-            q.retire(db, PHONE.epoch, NOW)
+            q.retire(db, db.execute('SELECT * FROM channel_epochs WHERE epoch=?', (PHONE.epoch,)).fetchone(), NOW)
         else:
             q.collect(db, 2**32)
     assert (exc.value.status, exc.value.code) == (503, 'private_storage_unavailable')
@@ -310,7 +310,7 @@ def test_ensure_and_retirement_probes_use_bounded_item_indexes(queue):
         db.set_trace_callback(calls.append)
         try:
             assert q.create(db, PHONE, 'alarm.create', ARGS, 'origin', NOW)[0]['id'] == row['id']
-            q.retire(db, PHONE.epoch, NOW)
+            q.retire(db, db.execute('SELECT * FROM channel_epochs WHERE epoch=?', (PHONE.epoch,)).fetchone(), NOW)
         finally:
             db.set_trace_callback(None)
         for predicate, index in [('WHERE origin_intent=', 'chi_ensure'), ('generation IN (1,', 'chq_item_history'),
@@ -318,6 +318,21 @@ def test_ensure_and_retirement_probes_use_bounded_item_indexes(queue):
             sql, = [s for s in calls if s.startswith('SELECT *') and predicate in s]
             plan = ' '.join(r[3] for r in db.execute('EXPLAIN QUERY PLAN ' + sql))
             assert 'SEARCH' in plan and index in plan and 'SCAN ' not in plan and 'TEMP B-TREE' not in plan, plan
+
+
+@pytest.mark.parametrize('field,foreign', [('device_id','another'), ('instance','elsewhere'), ('subject','someone')])
+def test_expiry_never_borrows_another_targets_epoch(queue, field, foreign):
+    from dataclasses import replace
+
+    other = replace(PHONE, **{field: foreign})  # well-formed work, colliding stored epoch
+    with queue.transaction() as db:
+        first, _ = q.create(db, PHONE, 'alarm.create', ARGS, 'origin', NOW)
+        second, _ = q.create(db, other, 'alarm.create', ARGS, 'origin', NOW)
+        assert q.expire(db, PHONE, NOW+1801) == 1
+        assert q.find_request(db, first['id'])['state'] == 'expired'
+        assert q.find_item(db, first['id'])['state'] == 'absent'
+        assert q.find_item(db, second['id'])['state'] == 'pending'
+        assert claim(db, other, rid=second['id'])[0]['id'] == second['id']
 
 
 def test_failing_exact_query_is_not_absence(queue):

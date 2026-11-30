@@ -202,8 +202,13 @@ def _release(*, ctx=None, token=None, existing_queue=False, registry_write=False
                     raise MobileError('poll_detached', 409)
             admitted_at = confirm(attachment)
             if row is not None:
-                db.execute(links.links.update().where(links.links.c.epoch == row['epoch'],
+                db.execute(links.links.update().where(_link_key(owner, row),
                     links.links.c.credential_hash == row['credential_hash']).values(last_seen=int(admitted_at)))
+
+
+def _link_key(owner, row):
+    return (links.scoped(links.links, owner, row['device_id']) & (links.links.c.epoch == row['epoch']) &
+            (links.links.c.pairing_epoch == owner.pairing_epoch))
 
 
 def _check_for(row):
@@ -285,8 +290,7 @@ def _reserve_wait(stack, private, row, request, ctx, until):
     path = mobile_store_path().parent / 'waiters' / (waiter + '.lock')
     stack.callback(remove_unheld_lock, path)
     stack.enter_context(MigrationFileLock(path, timeout_seconds=0))
-    private.execute('UPDATE channel_requests SET waiter=?,waiter_until=? WHERE id=?',
-                    (waiter, time.time() + left, request['id']))
+    queue.update_request(private, request, 'waiter=?,waiter_until=?', (waiter, time.time() + left))
     return waiter
 
 
@@ -310,9 +314,9 @@ def _finish_wait(ctx, rid, waiter, until, *, status_only=False, matched_item=Fal
                 response = {'request': AcceptedReceipt.facts(public) if status_only else public}
                 if not (terminal and output is not None and waiter == req['waiter']
                         and req['session_id'] == ctx.session_id and req['continuation'] == 'pending'):
-                    private.execute('UPDATE channel_requests SET waiter=NULL,waiter_until=NULL WHERE id=? AND waiter=?',
-                                    (rid, waiter))
+                    queue.update_request(private, req, 'waiter=NULL,waiter_until=NULL', guard='waiter=?', guard_args=(waiter,))
                     return response
+                written_request = req
                 break
         _wait_sleep(min(0.2, remaining))
     # Keep the waiter file lease, not either DB transaction, across the actual
@@ -322,8 +326,8 @@ def _finish_wait(ctx, rid, waiter, until, *, status_only=False, matched_item=Fal
         with _release(ctx=ctx, existing_queue=True) as (db, private, owner, now, _):
             _, req = _stored_schedule(private, db, owner, now, rid)
             if req['session_id'] == ctx.session_id and req['state'] == response['request']['state']:
-                private.execute("UPDATE channel_requests SET continuation='consumed',waiter=NULL,waiter_until=NULL "
-                                "WHERE id=? AND waiter=? AND continuation='pending'", (rid, waiter))
+                queue.update_request(private, written_request, "continuation='consumed',waiter=NULL,waiter_until=NULL",
+                                     guard="waiter=? AND continuation='pending'", guard_args=(waiter,))
     except Exception:
         # Output already succeeded. If consumption did not, recovery still owes a Run.
         pass
@@ -390,7 +394,7 @@ def _after_enqueue(ctx, request):
         if private.execute('SELECT count(*) FROM channel_pushes WHERE device_id=?', (row['device_id'],)).fetchone()[0] >= 12:
             return {'request': queue.public(req)}
         private.execute('INSERT INTO channel_pushes(device_id,at) VALUES(?,?)', (row['device_id'], now))
-        private.execute('UPDATE channel_requests SET alert_reserved=1 WHERE id=?', (req['id'],))
+        queue.update_request(private, req, 'alert_reserved=1')
         reserved_target = (row['epoch'], row['credential_hash'], _encryption_target(sub))
     # The reservation commit may block. It prevents duplicate sends; it is not
     # permission to disclose the title. Prepare again without holding any lock.
@@ -416,6 +420,7 @@ def _after_enqueue(ctx, request):
         except ValueError:
             return {'request': queue.public(req)}
         intent_facts = (req['operation'], req['args'], req['session_id'], req['deadline'])
+        push_request = req
 
     # Only the bounded proof fetch happens here, outside transport/config/DB locks.
     # The transport receives no title until it calls admit at its local handoff.
@@ -442,7 +447,7 @@ def _after_enqueue(ctx, request):
             try:
                 with _release(ctx=ctx, existing_queue=True) as (db, private, owner, now, _):
                     _, req = _stored_schedule(private, db, owner, now, request['id'])
-                    private.execute('UPDATE channel_requests SET notified=1 WHERE id=?', (req['id'],))
+                    queue.update_request(private, push_request, 'notified=1')
                     return {'request': {**queue.public(req), 'notified': True}}
             except Exception:
                 return {'request':{**AcceptedReceipt.facts(request), 'notified':True}}
@@ -505,7 +510,7 @@ def list_items(ctx, capability, *, device=None):
 def _stored_schedule(private, db, owner, now, request_id):
     text(request_id)
     row = checked(lambda: _stored_target(private, db, owner, now, request_id))
-    queue.expire(private, row['epoch'], now, schedule_only=True)
+    queue.expire(private, _target(row), now, schedule_only=True)
     return row, queue.lookup(private, row['epoch'], request_id)
 
 
@@ -606,11 +611,12 @@ def claim_once(token, data, *, detached=None):
             # This commit fences the predecessor even if no candidate can be
             # admitted, or the worker dies before its first scan. NULL expiry
             # means not presenting: replacement is not evidence of reach.
-            with _release(token=token, registry_only=True, registry_write=True) as (db, _, _, _, row):
+            with _release(token=token, registry_only=True, registry_write=True) as (db, _, owner, _, row):
                 if detached.is_set():
                     raise MobileError('poll_detached', 409)
                 epoch = row['epoch']
-                db.execute(links.links.update().where(links.links.c.epoch == epoch).values(
+                poll_target = _link_key(owner, row)
+                db.execute(links.links.update().where(poll_target).values(
                     poll_id=poll_id, poll_until=None))
             installed = True
         while True:
@@ -633,7 +639,7 @@ def claim_once(token, data, *, detached=None):
                 if not presenting:
                     if not detached.attach(_poll_path(poll_id)):
                         raise MobileError('poll_detached', 409)
-                    db.execute(links.links.update().where(links.links.c.epoch == epoch,
+                    db.execute(links.links.update().where(poll_target,
                         links.links.c.poll_id == poll_id).values(poll_until=now + remaining + 1))
                     presenting = True
             # CLI writers are separate processes. Only the foreground request polls;
@@ -649,7 +655,7 @@ def claim_once(token, data, *, detached=None):
         if installed:
             remove_unheld_lock(_poll_path(poll_id))
             with get_cached_sqlite_engine().begin() as db:
-                db.execute(links.links.update().where(links.links.c.poll_id == poll_id).values(poll_id=None, poll_until=None))
+                db.execute(links.links.update().where(poll_target, links.links.c.poll_id == poll_id).values(poll_id=None, poll_until=None))
 
 
 _poll_sleep = time.sleep
@@ -684,7 +690,7 @@ def progress(token, data):
     if data['phase'] != 'waiting_for_user':
         raise MobileError('invalid_payload')
     with _release(token=token, existing_queue=True) as (db, private, owner, now, row):
-        queue.expire(private, row['epoch'], now, schedule_only=True)
+        queue.expire(private, _target(row), now, schedule_only=True)
         def progress_target():
             req = queue.require_lease(private, _target(row), data['id'], data['lease_token'])
             if not _deliverable(db, owner, row, req):
@@ -692,7 +698,7 @@ def progress(token, data):
             return req
         req = checked(progress_target)
         if req['state'] == 'waiting_for_device':
-            private.execute("UPDATE channel_requests SET state='waiting_for_user' WHERE id=?", (req['id'],))
+            queue.update_request(private, req, "state='waiting_for_user'")
             return {'state': 'waiting_for_user'}
         return {'state': req['state']}
 
@@ -710,7 +716,7 @@ def result(token, data):
         raise MobileError('receipt_mismatch', 409)
     data = {**data, 'receipt':receipt}
     with _release(token=token, existing_queue=True) as (_, private, _, now, row):
-        queue.expire(private, row['epoch'], now, schedule_only=True)
+        queue.expire(private, _target(row), now, schedule_only=True)
         req, receipt, state, reason = checked(lambda: _result_evidence(private, row, data))
         response = queue.settle(private, req, receipt=receipt, state=state, reason=reason, now=now)
     _schedule_changed()

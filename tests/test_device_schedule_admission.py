@@ -179,12 +179,12 @@ def test_retirement_search_skips_disposed_history_even_on_empty_pass(flow):
     ctx, _, _, _ = flow
     create(ctx)
     with MobileStore(existing_only=True).transaction() as db:
-        epoch, = db.execute('SELECT epoch FROM channel_requests').fetchone()
+        retired = db.execute('SELECT * FROM channel_epochs').fetchone()
         for expected in (1, 0):
             traced = []
             db.set_trace_callback(traced.append)
             try:
-                queue.retire(db, epoch, time.time())
+                queue.retire(db, retired, time.time())
             finally:
                 db.set_trace_callback(None)
             sql, = (stmt for stmt in traced if stmt.lstrip().upper().startswith('SELECT * FROM CHANNEL_REQUESTS')

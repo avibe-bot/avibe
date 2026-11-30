@@ -89,7 +89,7 @@ def _maintain(_wake_hint):
                 target = private.execute('SELECT * FROM channel_epochs WHERE epoch=?', (epoch,)).fetchone()
                 now = time.time()  # after both writers, not when the hint was computed
                 if target and _epoch_status(registry, target, now)[0] is True:
-                    queue.retire(private, epoch, now)
+                    queue.retire(private, target, now)
     return ready
 
 
@@ -129,9 +129,13 @@ def _waiter_status(waiter):
     return probe_lock_holder(mobile_store_path().parent / 'waiters' / (waiter + '.lock'))
 
 
+def _same_owner(owner, hint):
+    return (hint['binding'], hint['instance'], hint['subject']) == (owner.binding, owner.instance, owner.subject)
+
+
 def _target(db, owner, now, hint):
     """A scan hint never establishes authority. Bind only this exact target to the final gate."""
-    if (hint['binding'], hint['instance'], hint['subject']) != (owner.binding, owner.instance, owner.subject):
+    if not _same_owner(owner, hint):
         return None
     c = links.links.c
     scope = (links.scoped(links.links, owner, hint['device']) & (c.pairing_epoch == owner.pairing_epoch) &
@@ -145,7 +149,7 @@ def _scan_link(caller, hint):
         row = _target(db, owner, now, hint)
         if row is None:
             return []
-        queue.expire(private, row['epoch'], now, schedule_only=True)
+        queue.expire(private, service._target(row), now, schedule_only=True)
         # Only outstanding ids, never private evidence or waiter decisions, leave this transaction.
         return [r[0] for r in private.execute('SELECT id FROM channel_requests WHERE ' + _OWED + ' ORDER BY ended,id',
                                                (row['epoch'],))]
@@ -162,6 +166,8 @@ def _committed(db, req):
 
 
 def _request(private, owner, hint, rid):
+    if not _same_owner(owner, hint):
+        return None
     req = queue.find_request(private, rid, instance=owner.instance, subject=owner.subject,
                              device_id=hint['device'], epoch=hint['epoch'])
     if (req is not None and req['operation'] in wire.SCHEDULE and req['state'] in _TERMINALS
@@ -171,8 +177,7 @@ def _request(private, owner, hint, rid):
 
 
 def _disposition(private, req, state):
-    private.execute('UPDATE channel_requests SET continuation=?,waiter=NULL,waiter_until=NULL WHERE id=?',
-                    (state, req['id']))
+    queue.update_request(private, req, 'continuation=?,waiter=NULL,waiter_until=NULL', (state,))
 
 
 def _authority(metadata, owner):
