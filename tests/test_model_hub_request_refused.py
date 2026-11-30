@@ -14,7 +14,7 @@ from config.v2_config import ModelHubSourceStateConfig
 from core.backend_failure import emit_backend_failure
 from core.handlers.model_hub.adapter import RawOutcomeKind
 from core.handlers.model_hub.classification import classify_outcome
-from core.handlers.model_hub.service import _binding
+from core.handlers.model_hub.service import ModelHubError, _binding
 from core.handlers.model_hub.turn_gateway import ModelHubTurnGateway
 from core.run_settlement import SETTLED_BY_TERMINAL_RESULT
 from modules.agents.model_hub import ModelHubRuntimeRouter
@@ -157,6 +157,24 @@ async def test_recorded_messages_refusal_and_saved_source_test(tmp_path, case):
     finally:
         await gateway.close()
         await server.close()
+
+
+@pytest.mark.parametrize("ban_first", [False, True])
+async def test_mixed_exhaustion_keeps_the_real_blocker_but_next_turn_can_use_the_refusing_source(tmp_path, ban_first):
+    sources = [_source("src_primary01", "First"), _source("src_backup001", "Second")]
+    service = _vibey_service(tmp_path, sources)
+    denied, banned = (sources[1], sources[0]) if ban_first else sources
+    service.adapter.outcomes.extend([
+        _outcome(RawOutcomeKind.HTTP_ERROR, source_id=s.id, status=403, code="account_banned" if s == banned else None)
+        for s in sources
+    ])
+    with pytest.raises(ModelHubError) as failure:
+        await service.resolve(backend="vibey", model_id="menu-alias", request={})
+    assert (failure.value.status, failure.value.supply_state) == (400, "interrupted")
+    facts = failure.value.turn_outcome.supply_facts
+    assert not facts.retry_at
+    assert [(b.source_id, b.reason) for b in facts.blockers] == [(banned.id, "account_banned")]
+    assert service.agent_chain("vibey", "menu-alias")["current"]["source_id"] == denied.id
 
 
 @pytest.mark.parametrize(

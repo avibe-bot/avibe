@@ -454,9 +454,10 @@ _VIEWED_DISCOVERY_AGE = timedelta(minutes=30)
 # A Source marked stale is listed again once its listing is this old.
 _STALE_LISTING_AGE = timedelta(minutes=15)
 # A credential waiting on the user cannot list models until the user acts.
+_REVOKED_DETAIL = "models.source.needs_action.credential_revoked"
 _UNDISCOVERABLE_SOURCE_DETAILS = frozenset({
     "models.source.needs_action.oauth_expired",
-    "models.source.needs_action.credential_revoked",
+    _REVOKED_DETAIL,
     "models.source.needs_action.account_banned",
 })
 _REORDER_ORDER_UNSET = object()
@@ -3375,11 +3376,12 @@ class ModelHubService:
         listed = next((item for item in previous.sources if item.id == source.id), None)
         if not (
             listed is not None
-            and (listed.state.status == "cooldown" or await self._confirmed_subscription_expiry(listed))
+            and (listed.state.status == "cooldown" or listed.state.detail_key == _REVOKED_DETAIL
+                 or await self._confirmed_subscription_expiry(listed))
             and source_identity(listed) == source_identity(source)
         ):
-            # A listing cannot retire a cooldown or prove that an expired subscription
-            # renewed: the engine can list its local models without contacting the provider.
+            # Listing models need not contact the provider. It cannot retire a cooldown,
+            # a revoked mark, or a confirmed subscription expiry on the same grant.
             source.state = ModelHubSourceStateConfig(status="standby")
         removed_hops, interrupted = self._guard_inventory_mutation(
             previous,
@@ -5817,7 +5819,8 @@ class ModelHubService:
                     confirmed_interruptions=confirmed_interruptions,
                 )
             except ModelHubError as exc:
-                if exc.code != "discovery_failed" or await self._confirmed_subscription_expiry(source):
+                if (exc.code != "discovery_failed" or source.state.detail_key == _REVOKED_DETAIL
+                        or await self._confirmed_subscription_expiry(source)):
                     raise
                 source.state = ModelHubSourceStateConfig(
                     status="error",
@@ -9942,7 +9945,7 @@ class ModelHubService:
                     # Ordered at admission but not reserved: a failed test must
                     # not displace another attempt's verdict, while a successful
                     # one supersedes attempts admitted before it.
-                    if source.state.detail_key == "models.source.needs_action.credential_revoked":
+                    if source.state.detail_key == _REVOKED_DETAIL:
                         # Only the latest Test of a blocked grant may restore it,
                         # even if a newer Test failed and left no health write.
                         attempt_generation = self._reserve_settlement_generation(source.id, source=source)
@@ -11047,10 +11050,9 @@ class ModelHubService:
                 return
             # Only the saved Source's own manual Test can disprove a legacy
             # revoked mark; neither routine traffic nor another grant can.
-            revoked = "models.source.needs_action.credential_revoked"
             tested_revocation = (
                 tested_source is not None and tested_source.state == source.state
-                and source.state.status == "needs_action" and source.state.detail_key == revoked
+                and source.state.status == "needs_action" and source.state.detail_key == _REVOKED_DETAIL
             )
             if tested_revocation and await self._confirmed_subscription_expiry(source, check_grant=True):
                 return
@@ -11245,6 +11247,7 @@ class ModelHubService:
         backend: BackendName,
         model_id: str,
         config: ModelHubConfig | None = None,
+        refused_source_ids: frozenset[str] = frozenset(),
     ) -> tuple[ModelHubConfig, ModelHubTurnResolution]:
         """Inspect the complete effective chain used by the next turn.
 
@@ -11262,6 +11265,7 @@ class ModelHubService:
                 config,
                 backend,
             ),
+            excluded_runnable_sources=refused_source_ids,
             live_recovery=self.recovery_annotations(config),
         )
         return config, resolution
@@ -11289,8 +11293,8 @@ class ModelHubService:
             # while replay after output is still forbidden for this turn.
             return None
         if decision.reason == "request_refused" and outcome.stream_started:
-            return produce_turn_outcome(
-                "turn.streamed_refusal", refused_sources=(self._source_label(self.store.load(), source_id),),
+            return self._produce_refused_terminal_outcome(
+                (self._source_label(self.store.load(), source_id),), stream_started=True,
             )
         category = terminal_outcome_category(outcome, decision)
         if category == "served":
@@ -11395,6 +11399,17 @@ class ModelHubService:
             config=config,
             resolution=resolution,
             last_upstream_failure=last_upstream_failure,
+        )
+
+    @staticmethod
+    def _produce_refused_terminal_outcome(
+        source_labels: tuple[str, ...], *, stream_started: bool = False,
+        last_upstream_failure: TurnUpstreamFailure | None = None,
+    ) -> TurnOutcomeProjectionInput:
+        """A request verdict from its attempted Sources, independent of next-turn supply."""
+        return produce_turn_outcome(
+            "turn.streamed_refusal" if stream_started else "turn.refused",
+            refused_sources=source_labels, last_upstream_failure=last_upstream_failure,
         )
 
     @staticmethod
@@ -12652,18 +12667,17 @@ class ModelHubService:
                     else None
                 ),
             )
-        if only_refusals and refused_sources:
+        final_config, final_resolution = self._inspect_terminal_chain(
+            backend=cast(BackendName, backend), model_id=model_id,
+            refused_source_ids=frozenset(refused_sources),
+        )
+        if only_refusals and refused_sources and not any(not hop.runnable for hop in final_resolution.inspected_hops):
             raise ModelHubError(
                 "request_refused", status=400,
-                turn_outcome=produce_turn_outcome(
-                    "turn.refused", refused_sources=tuple(refused_sources.values()),
-                    last_upstream_failure=last_upstream_failure,
+                turn_outcome=self._produce_refused_terminal_outcome(
+                    tuple(refused_sources.values()), last_upstream_failure=last_upstream_failure,
                 ),
             )
-        final_config, final_resolution = self._inspect_terminal_chain(
-            backend=cast(BackendName, backend),
-            model_id=model_id,
-        )
         # A request that admitted nothing in any walk (another waiter held the
         # half-open slot, or the window closed first) found every hop blocked;
         # it exhausted no attempt of its own.
@@ -12676,14 +12690,17 @@ class ModelHubService:
         turn_outcome = produce_outcome(
             config=final_config,
             resolution=final_resolution,
-            last_upstream_failure=last_upstream_failure,
+            # A Models action must point to the actual supply blocker, not to
+            # the still-runnable Source that refused only this request. That
+            # refusal's exact HTTP diagnostic remains in attempt provenance.
+            last_upstream_failure=None if failed_reason == "request_refused" else last_upstream_failure,
         )
         final_facts = turn_outcome.supply_facts
         if final_facts is None:
             raise AssertionError("exhausted outcome must carry supply facts")
         raise ModelHubError(
             RECOVERY_EXHAUSTED_CODE if window_closed else "mapping_target_unavailable",
-            status=503,
+            status=400 if refused_sources and final_facts.supply_state == "interrupted" else 503,
             supply_state=final_facts.supply_state,
             data=(
                 _recovery_cause(failed_reason or (recovery_request.reason if recovery_request is not None else None))

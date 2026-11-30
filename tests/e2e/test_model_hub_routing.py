@@ -71,17 +71,19 @@ def _real_route_service(tmp_path, adapter, mocks, protocol, inventory, *, backen
     return service, menu, target, sources
 
 
-@pytest.mark.parametrize("backup", [False, True])
-def test_recorded_403_through_pinned_engine(tmp_path, monkeypatch, backup):
+@pytest.mark.parametrize("behaviors", [("403_refused",), ("403_refused", "ok"),
+                                      ("403_refused", "403_banned"), ("403_banned", "403_refused")])
+def test_recorded_403_through_pinned_engine(tmp_path, monkeypatch, behaviors):
     """The real CPA must preserve the raw refusal, not manufacture a credential diagnosis."""
     async def exercise(adapter, first, second):
-        mocks = [first, second] if backup else [first]
+        mocks = [first, second][:len(behaviors)]
         service, menu, target, sources = _real_route_service(tmp_path, adapter, mocks, "anthropic", ["vendor/unlisted-route-target"])
         agent = service.store.load().agents["opencode"]
         agent.sources.order = [s.id for s in sources]
         agent.routes[menu] = ModelHubRouteConfig(tuple(ModelHubRouteHopConfig(s.id, target) for s in sources))
         await service.runtime_start()
-        first.configure(auth="403_refused")
+        for mock, behavior in zip(mocks, behaviors):
+            mock.configure(auth=behavior)
         gateway = ModelHubTurnGateway(service)
         try:
             base, token = await gateway.endpoint("opencode", process_scope="fixture", turn_id="turn-refused",
@@ -90,13 +92,20 @@ def test_recorded_403_through_pinned_engine(tmp_path, monkeypatch, backup):
                 async with client.post(f"{base}/v1/messages", headers={"Authorization": f"Bearer {token}"}, json={
                     "model": menu, "messages": [{"role": "user", "content": "ping"}], "max_tokens": 32,
                 }) as response:
-                    assert response.status == (200 if backup else 400), await response.text()
-                    if not backup:
+                    assert response.status == (200 if "ok" in behaviors else 400), await response.text()
+                    if len(behaviors) == 1:
                         body = await response.json()
                         assert body["error"]["code"] == "request_refused"
                         assert sources[0].display_name in body["error"]["message"]
-            assert all(s.state.status == "standby" for s in service.store.load().sources)
-            assert [sum(r["path"] == "/v1/messages" for r in m.requests()) for m in (first, second)] == [1, int(backup)]
+                    elif "403_banned" in behaviors:
+                        message = (await response.json())["error"]["message"]
+                        assert sources[behaviors.index("403_banned")].display_name in message
+                        assert "account unavailable" in message
+                        assert "temporarily unavailable" not in message
+            assert [s.state.status for s in service.store.load().sources] == [
+                "needs_action" if b == "403_banned" else "standby" for b in behaviors
+            ]
+            assert [sum(r["path"] == "/v1/messages" for r in m.requests()) for m in (first, second)] == [1, int(len(behaviors) == 2)]
         finally:
             await gateway.close()
 

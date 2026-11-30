@@ -539,6 +539,7 @@ def resolve_model_hub_turn(
     now: datetime | None = None,
     unavailable_source_ids: frozenset[str] = frozenset(),
     supply_channel: Literal["hub"] | None = None,
+    excluded_runnable_sources: frozenset[str] = frozenset(),
     live_recovery: Mapping[str, SourceRecoveryAnnotation] | None = None,
 ) -> ModelHubTurnResolution:
     """Annotate the effective route without changing its membership or tier."""
@@ -580,6 +581,10 @@ def resolve_model_hub_turn(
         )
         for hop in route.hops
     )
+    # A request's exhaustion view excludes hops it has already learned will
+    # refuse it. Keep current blockers, even one that appeared after a refusal.
+    if excluded_runnable_sources:
+        inspected_hops = tuple(hop for hop in inspected_hops if not (hop.runnable and hop.source_id in excluded_runnable_sources))
     route_reason = (
         inspect_exact_hop(
             config,

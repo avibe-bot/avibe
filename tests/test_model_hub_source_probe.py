@@ -145,6 +145,26 @@ def test_successful_test_lifts_cooldown_only_for_its_own_current_attempt(tmp_pat
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize('listing_fails', [False, True])
+async def test_inventory_refresh_never_recovers_or_replaces_a_revoked_grant(tmp_path, listing_fails):
+    service, store, adapter = _service(tmp_path)
+    await service.create_source(_draft())
+    source = store.config.sources[0]
+    source.state = ModelHubSourceStateConfig(status='needs_action', detail_key='models.source.needs_action.credential_revoked')
+    adapter.invoke = AsyncMock(side_effect=AssertionError('listing is not a model Test'))
+    if listing_fails:
+        adapter.discover_models = AsyncMock(side_effect=ModelHubError('discovery_failed'))
+        with pytest.raises(ModelHubError, match='discovery_failed'):
+            await service.refresh_source(source.id)
+    else:
+        await service.refresh_source(source.id)
+    reloaded = type(store.config).from_payload(store.config.to_payload()).sources[0]
+    assert reloaded.state == source.state
+    assert reloaded.credential_ref == source.credential_ref
+    assert not [event for event in service.events.list() if event['kind'] == 'recover']
+    adapter.invoke.assert_not_called()
+
+
 @pytest.mark.parametrize('case', [
     'unverified_200', 'test_refused', 'newer_attempt', 'replaced_grant', 'wrong_source', 'wrong_model',
     'balance_exhausted', 'account_banned', 'oauth_expired', 'plan_excludes_product', 'spend_limit_reached',

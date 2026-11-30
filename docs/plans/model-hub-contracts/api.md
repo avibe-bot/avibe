@@ -816,7 +816,10 @@ Recognized machine codes retain precedence (including a named billing error and 
 existing 408 plus recognized request-code timeout rule). A provider 403 with no closed
 classification falls through **only for this request** (`request_refused`), without
 Source state or backoff. If every attempted Source refused, return downstream 400
-and name the Sources; never replay output. 401 retains its credential handling;
+and name the Sources; never replay output. If another Source is blocked, inspect supply
+for this request without its already-refusing runnable hops: a permanent blocker remains
+an interruption, not a timer. This does not remove any hop from the next request.
+401 retains its credential handling;
 429, 5xx, and actual network failures retain their existing recovery policy,
 except the unlisted-target server refusal below.
 `unclassified_error` remains for residual Source-level unknown failures outside this
