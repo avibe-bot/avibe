@@ -1207,7 +1207,7 @@ def test_start_ui_replaces_a_ui_with_an_invalid_runtime_identity(tmp_path, monke
         if pid == 12345
         else None,
     )
-    monkeypatch.setattr(runtime, "stop_pid", lambda pid: stopped.append(pid) or True)
+    monkeypatch.setattr(runtime, "_stop_runtime_pid", lambda pid, *_: stopped.append(pid) or True)
     monkeypatch.setattr(runtime, "spawn_background", fake_spawn)
     monkeypatch.setattr(runtime, "wait_for_ui_server", lambda _host, _port: True)
 
@@ -1256,7 +1256,7 @@ def test_start_ui_restarts_old_specific_bind_without_desktop_listener(tmp_path, 
         if pid == 12345
         else None,
     )
-    monkeypatch.setattr(runtime, "stop_pid", lambda pid: stopped.append(pid) or True)
+    monkeypatch.setattr(runtime, "_stop_runtime_pid", lambda pid, *_: stopped.append(pid) or True)
     monkeypatch.setattr(runtime, "spawn_background", fake_spawn)
     monkeypatch.setattr(runtime, "wait_for_ui_server", lambda _host, _port: True)
 
@@ -1382,7 +1382,7 @@ def test_start_ui_restarts_old_default_or_wildcard_ui_without_ready_identity(tmp
         if pid == 12345
         else None,
     )
-    monkeypatch.setattr(runtime, "stop_pid", lambda pid: stopped.append(pid) or True)
+    monkeypatch.setattr(runtime, "_stop_runtime_pid", lambda pid, *_: stopped.append(pid) or True)
     monkeypatch.setattr(runtime, "spawn_background", fake_spawn)
     monkeypatch.setattr(runtime, "wait_for_ui_server", lambda _host, _port: True)
 
@@ -1429,7 +1429,7 @@ def test_start_ui_refuses_to_replace_a_stale_ui_that_will_not_stop(tmp_path, mon
         if pid == 12345
         else None,
     )
-    monkeypatch.setattr(runtime, "stop_pid", lambda pid: stop_attempts.append(pid) or False)
+    monkeypatch.setattr(runtime, "_stop_runtime_pid", lambda pid, *_: stop_attempts.append(pid) or False)
     monkeypatch.setattr(
         runtime,
         "spawn_background",
