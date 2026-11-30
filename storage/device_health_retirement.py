@@ -63,29 +63,32 @@ def end_idle(target):
     """Fence only the positively idle, still-published incarnation before queue retirement."""
     if not device_channel_release.SHIPS_V1:
         return
-    from sqlalchemy import func
     c = links.links.c
     with writer() as reg:
         now = int(time.time())
-        match = ((c.binding == target['binding']) & (c.instance_id == target['instance']) &
-                 (c.subject == target['subject']) & (c.device_id == target['device']) & (c.epoch == target['epoch']) &
-                 c.revoked_at.is_(None) & c.grant_id.is_not(None) & (func.typeof(c.last_seen) == 'integer') &
-                 (c.last_seen >= 0) & (c.last_seen <= now - links.IDLE))
-        if reg.scalar(select(c.grant_id).where(match)):
-            links.revoke(reg, match, now)
+        scope = ((c.binding == target['binding']) & (c.instance_id == target['instance']) &
+                 (c.subject == target['subject']) & (c.device_id == target['device']))
+        rows = links.read_links(reg,scope,now,expected_epoch=target['epoch'])
+        if rows and rows[0]['link_state'] == 'idle-expired':
+            links.revoke(reg,scope & (c.epoch == target['epoch']) & c.grant_id.is_not(None),now)
 
 
 def finish_cleanup():
     with get_cached_sqlite_engine().connect() as reg:
         hints = list(reg.scalars(select(state_meta.c.key).where(_cleanup_scope()).limit(128)))
+    deferred = False
     for key in hints:
         with writer() as reg:
             raw = reg.scalar(select(state_meta.c.value_json).where(state_meta.c.key == key))
             if raw is None:
                 continue
-            g = sources.data.Grant(**json.loads(raw))
-            if key != _CLEANUP + g.id:
-                raise MobileError('registry_unavailable',503)
+            try:
+                g = sources.data.Grant(**json.loads(raw))
+                if key != _CLEANUP + g.id:
+                    raise ValueError
+            except (ValueError,TypeError,KeyError,RecursionError):
+                deferred = True
+                continue  # No trusted retired identity; leave its journal entry untouched.
             c = links.links.c
             successor = reg.scalar(select(c.grant_id).where(c.health_device_id == g.mobile,c.grant_id.is_not(None)))
             if not successor:
@@ -95,11 +98,13 @@ def finish_cleanup():
                     proposal = db.execute('SELECT 1 FROM channel_health_proposals WHERE id=? AND identity=?',
                                           (g.id,g.identity)).fetchone()
                     if not proposal:
-                        raise MobileError('private_storage_unavailable',503)
+                        deferred = True
+                        continue  # One missing proposal cannot retire another phone or stall its work.
                     if db.execute('SELECT 1 FROM devices WHERE id=? AND instance_id=? AND owner_subject=? AND revoked_at IS NULL',
                                   (g.mobile,g.instance,g.owner)).fetchone():
                         store.revoke_locked(db, device_id=g.mobile,caller='device_sign_out')
             reg.execute(state_meta.delete().where(state_meta.c.key == key, state_meta.c.value_json == raw))
+    return deferred
 
 
 def _queue_id(reg):

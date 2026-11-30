@@ -106,11 +106,11 @@ def _maintain(_wake_hint):
     return ready
 
 
-def next_wake(now):
+def next_wake(now, *, defer_cleanup=False):
     """Read only scheduling metadata. An absent store or pre-channel schema needs no job."""
     from storage import device_health_retirement as retire
     with get_cached_sqlite_engine().connect() as registry:
-        if retire.pending(registry) is not None or retire.cleanup_due(registry):
+        if retire.pending(registry) is not None or (not defer_cleanup and retire.cleanup_due(registry)):
             return now
         marker = service._incarnation(registry)
         if marker is None:
@@ -291,7 +291,7 @@ def recover(request_store):
     with get_cached_sqlite_engine().connect() as reg:
         pending = retire.pending(reg)
     retire.finish_erase(pending)
-    retire.finish_cleanup()
+    deferred = retire.finish_cleanup()
     now = time.time()
     due = next_wake(now)
     if due is None or due > now:
@@ -324,5 +324,7 @@ def recover(request_store):
     # Common proof and store failures propagate to periodic reconciliation. Held
     # waiters, local vetoes and temporarily unrestorable callbacks stay owed.
     now = time.time()
-    due = next_wake(now)
+    # An unprovable retired identity stays fenced for periodic reconciliation;
+    # it does not create a tight wake loop or suppress another link's deadline.
+    due = next_wake(now, defer_cleanup=True) if deferred else next_wake(now)
     return (now + 5 if due is not None and due <= now else due), delivered

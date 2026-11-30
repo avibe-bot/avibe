@@ -16,7 +16,6 @@ from core.mobile_health_authority import admitted_health_command
 from core.mobile_health_contract import MobileError, day, metrics
 from storage import device_health_source as sources, device_health_data as data, device_health_retirement as retire
 from storage import device_request_store as queue, mobile_read_proof as proof
-from storage.db import get_cached_sqlite_engine
 from storage.mobile_store import MobileStore, existing_mobile_store_path
 from vibe.authorization import current_invocation_authority
 from vibe.connection_settings import suspend_elapsed
