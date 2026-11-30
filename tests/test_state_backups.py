@@ -827,14 +827,14 @@ def test_a_copy_written_before_the_counter_existed_is_never_offered(tmp_path: Pa
     assert backups.find_restorable_backup(backups_dir, written_at_or_after=0) is None
 
 
-def test_restoring_a_rollback_point_destroys_neither_side(tmp_path: Path) -> None:
+def test_restoring_a_rollback_point_destroys_neither_side(restore_state_dir: Path) -> None:
     # A restore is a swap, and the property is that both sides survive it. The
     # database being rolled back FROM is the only copy of whatever the failing
     # version committed, and the restore's own outcome can turn out to be the bad
     # one, so neither the live database nor the rollback point may be consumed to
     # produce the other.
-    db_path = tmp_path / "vibe.sqlite"
-    backups_dir = tmp_path / "backups"
+    db_path = restore_state_dir / "vibe.sqlite"
+    backups_dir = restore_state_dir / "backups"
     _stamp(db_path, "20260806_0047")
     with sqlite3.connect(db_path) as conn:
         conn.execute("create table payload (value text)")
@@ -867,13 +867,13 @@ def test_restoring_a_rollback_point_destroys_neither_side(tmp_path: Path) -> Non
     assert oct(db_path.stat().st_mode)[-3:] == "600"
 
 
-def test_a_restore_leaves_no_journal_from_the_displaced_generation(tmp_path: Path) -> None:
+def test_a_restore_leaves_no_journal_from_the_displaced_generation(restore_state_dir: Path) -> None:
     # The sidecars are not tidiness. A `-wal` left beside the restored file
     # belongs to the database that was displaced, and SQLite would replay it into
     # the restored one and call the result consistent -- a rollback that reports
     # success while handing back the schema it was rolling back from.
-    db_path = tmp_path / "vibe.sqlite"
-    backups_dir = tmp_path / "backups"
+    db_path = restore_state_dir / "vibe.sqlite"
+    backups_dir = restore_state_dir / "backups"
     _stamp(db_path, "20260806_0047")
     with sqlite3.connect(db_path) as conn:
         conn.execute("create table payload (value text)")
@@ -896,7 +896,7 @@ def test_a_restore_leaves_no_journal_from_the_displaced_generation(tmp_path: Pat
     assert replaced is not None and replaced.exists()
 
 
-def test_a_restore_over_a_missing_database_leaves_no_orphan_journal(tmp_path: Path) -> None:
+def test_a_restore_over_a_missing_database_leaves_no_orphan_journal(restore_state_dir: Path) -> None:
     # Same rule, on the branch that has nothing to displace. A migration can end
     # with the live name holding no database and its log still beside it, and a
     # log is paired to a database by name -- SQLite validates the log's own
@@ -905,8 +905,8 @@ def test_a_restore_over_a_missing_database_leaves_no_orphan_journal(tmp_path: Pa
     # older database, and SQLite replays it and reports a recovered database:
     # back comes exactly what the rollback was removing, in the one code path
     # that only ever runs when something has already gone wrong.
-    db_path = tmp_path / "vibe.sqlite"
-    backups_dir = tmp_path / "backups"
+    db_path = restore_state_dir / "vibe.sqlite"
+    backups_dir = restore_state_dir / "backups"
     _stamp(db_path, "20260806_0047")
     with sqlite3.connect(db_path) as conn:
         conn.execute("create table payload (value text)")
@@ -928,14 +928,14 @@ def test_a_restore_over_a_missing_database_leaves_no_orphan_journal(tmp_path: Pa
     assert _db_contents(db_path) == point_contents
 
 
-def test_a_restore_that_cannot_be_staged_leaves_the_database_alone(tmp_path: Path) -> None:
+def test_a_restore_that_cannot_be_staged_leaves_the_database_alone(restore_state_dir: Path) -> None:
     # The replacement is copied and verified before anything about the live
     # database changes, so a rollback point that turns out to be unreadable costs
     # nothing. The alternative -- displace first, then discover it -- leaves the
     # machine with no database at all, which is the failure this whole change
     # exists to prevent.
-    db_path = tmp_path / "vibe.sqlite"
-    backups_dir = tmp_path / "backups"
+    db_path = restore_state_dir / "vibe.sqlite"
+    backups_dir = restore_state_dir / "backups"
     _stamp(db_path, "20260806_0047")
     with sqlite3.connect(db_path) as conn:
         conn.execute("create table payload (value text)")
@@ -955,11 +955,11 @@ def test_a_restore_that_cannot_be_staged_leaves_the_database_alone(tmp_path: Pat
 
 @pytest.mark.parametrize("eligible_older", [False, True])
 @pytest.mark.parametrize("missing_source", [False, True])
-def test_failed_restore_names_only_the_next_eligible_older_copy(tmp_path, eligible_older, missing_source):
+def test_failed_restore_names_only_the_next_eligible_older_copy(restore_state_dir, eligible_older, missing_source):
     # Sequence, not a reversed clock or the live revision, orders suggestions.
     # Known-failed copies and copies newer than the requested point are excluded;
     # even an eligible suggestion must never trigger an automatic second restore.
-    db_path = tmp_path / "vibe.sqlite"
+    db_path = restore_state_dir / "vibe.sqlite"
     copies = []
     for index, revision in enumerate(("a", "a", "b", "b")):
         _stamp(db_path, revision)
@@ -1004,10 +1004,10 @@ def test_failed_restore_names_only_the_next_eligible_older_copy(tmp_path, eligib
     ("failure", "previous"),
     [("fsync", "deferred"), ("disk-full", "deferred"), ("disk-full", "passed"), ("disk-full", "failed")],
 )
-def test_staging_io_failure_preserves_actual_backup_verification(tmp_path, monkeypatch, failure, previous):
+def test_staging_io_failure_preserves_actual_backup_verification(restore_state_dir, monkeypatch, failure, previous):
     # Target I/O faults must neither disqualify a healthy copy nor erase known
     # corruption. Exercise every prior-result class, not only a fresh clone.
-    db_path = tmp_path / "vibe.sqlite"
+    db_path = restore_state_dir / "vibe.sqlite"
     _stamp(db_path, "old")
 
     def clone(source, destination):
@@ -1074,7 +1074,7 @@ def test_staging_io_failure_preserves_actual_backup_verification(tmp_path, monke
     assert not list(older.parent.glob("*/vibe.sqlite.replaced"))
 
 
-def test_repeated_restores_to_one_rollback_point_do_not_grow_the_window(tmp_path: Path) -> None:
+def test_repeated_restores_to_one_rollback_point_do_not_grow_the_window(restore_state_dir: Path) -> None:
     # A displaced database is a full copy, so it needs a bound like every other
     # copy in this directory. It gets the one that already exists by living inside
     # the rollback point it came from: a second restore to the same point replaces
@@ -1082,8 +1082,8 @@ def test_repeated_restores_to_one_rollback_point_do_not_grow_the_window(tmp_path
     # point takes it along. Otherwise a machine retrying an upgrade adds one copy
     # of the database per attempt -- the exact growth this window was bounded to
     # stop.
-    db_path = tmp_path / "vibe.sqlite"
-    backups_dir = tmp_path / "backups"
+    db_path = restore_state_dir / "vibe.sqlite"
+    backups_dir = restore_state_dir / "backups"
     _stamp(db_path, "20260806_0047")
     with sqlite3.connect(db_path) as conn:
         conn.execute("create table payload (value text)")
@@ -1138,7 +1138,9 @@ def test_no_rename_a_swap_performs_can_cost_the_live_generation(
     while True:
         renames += 1
         root = tmp_path / f"failing-rename-{renames}"
-        root.mkdir()
+        monkeypatch.setenv("AVIBE_HOME", str(root))
+        root = root / "state"
+        root.mkdir(parents=True)
         db_path = root / "vibe.sqlite"
         _stamp(db_path, "20260806_0047")
         with sqlite3.connect(db_path) as conn:
@@ -1208,7 +1210,7 @@ def test_no_rename_a_swap_performs_can_cost_the_live_generation(
 
 
 def test_the_displaced_generation_is_durable_before_the_live_path_commits(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    restore_state_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # The same invariant as the test above, stated against power loss instead of
     # against an exception. A rename is visible to this process the moment it
@@ -1225,8 +1227,8 @@ def test_the_displaced_generation_is_durable_before_the_live_path_commits(
     # live rename, whichever renames those turn out to be. A sidecar added later
     # is covered without editing this test, which is the point -- the `-shm` and
     # `-wal` pair is a SQLite detail that has changed before.
-    db_path = tmp_path / "vibe.sqlite"
-    backups_dir = tmp_path / "backups"
+    db_path = restore_state_dir / "vibe.sqlite"
+    backups_dir = restore_state_dir / "backups"
     _stamp(db_path, "20260806_0047")
     with sqlite3.connect(db_path) as conn:
         conn.execute("create table payload (value text)")

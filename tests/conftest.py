@@ -464,6 +464,16 @@ def _sqlite_state_template_factory(tmp_path_factory):
 
 
 @pytest.fixture
+def restore_state_dir(tmp_path, monkeypatch):
+    """Select a real managed layout for tests which exercise offline restoration."""
+    home = tmp_path / "données"
+    monkeypatch.setenv("AVIBE_HOME", str(home))
+    state_dir = home / "state"
+    state_dir.mkdir(parents=True)
+    return state_dir
+
+
+@pytest.fixture
 def sqlite_db_factory(tmp_path, _sqlite_state_template_factory):
     """Give behavioral tests independent, fully initialized state databases.
 
