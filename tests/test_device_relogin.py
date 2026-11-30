@@ -146,7 +146,9 @@ def mine(c):
 @pytest.fixture
 def issuer(install, monkeypatch):
     """An issuer pairing names the account sign-out epoch, so account references are enrolled."""
-    mock_device_access(monkeypatch, {'owner': ('owner', 'owner')})
+    # Shared by relogin and sign-out completion: these three accounts actually have access.
+    mock_device_access(monkeypatch, {'owner': ('owner', 'owner'), 'member': ('member', 'email'),
+                                     'admin': ('owner', 'email')})
     install.remote_access.vibe_cloud.backend_url = "https://issuer.invalid"
     install.remote_access.vibe_cloud.instance_secret = "test-device-secret"
     install.save()
