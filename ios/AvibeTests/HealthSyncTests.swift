@@ -2775,8 +2775,11 @@ final class HealthSyncTests: XCTestCase {
         }
         fixture.client.claims = []
         fixture.uploader.autoAcknowledge = true
-        _ = Task { await fixture.coordinator.resume(foreground: true) }
+        let resuming = Task { await fixture.coordinator.resume(foreground: true) }
         try await eventually { fixture.client.pendingClaims.count == 1 && fixture.uploader.uploads.count == 1 }
+        // Let the activation refresh finish, including its backfill check, so a
+        // test's own scope change cannot race the tail of `resume`.
+        await resuming.value
         return fixture
     }
 
