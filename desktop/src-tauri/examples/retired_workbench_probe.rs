@@ -53,6 +53,16 @@
 //! Item 4 asks the same module whom the keyboard goes back to when the lock's
 //! cover comes out (`restored`), for each holder a cover can have recorded.
 //!
+//! Item 5 types a key. A window is built from this thread with the builder
+//! settings `app_windows.rs` uses (hidden, without focus, at about:blank, its
+//! drag handler off), given the shell's step, navigated to a page, and brought
+//! forward, in the shell's order; then one key goes through the window as
+//! AppKit sends a typed key. The page counts the keys it hears on its window,
+//! with nothing in it focused. The same window without the step must hear
+//! none: that is the app before the step, and what shows this case can tell
+//! the difference. The key is sent to the window itself, so which window is
+//! key on a desktop is not part of this.
+//!
 //! WebKit throttles timers in a hidden page, nearly to nothing within seconds,
 //! so silence alone proves nothing; the weak reference and the stream decide.
 //! A hidden control view that is not retired must keep its WKWebView and its
@@ -100,6 +110,19 @@ fn page(name: &str) -> String {
     )
 }
 
+/// A page that says when it has loaded, when it hears a key on its window
+/// (nothing in it is focused), and while its document has focus.
+fn keys(name: &str) -> String {
+    format!(
+        "<!doctype html><title>{name}</title><body><script>\
+         const say = (what) => fetch('/ping/{name}-' + what + '?t=' + Date.now(), {{cache: 'no-store'}}).catch(() => {{}});\
+         window.addEventListener('keydown', () => say('key'), true);\
+         setInterval(() => {{ if (document.hasFocus()) say('focused'); }}, 100);\
+         say('loaded');\
+         </script>"
+    )
+}
+
 fn frame(name: &str) -> String {
     format!(
         "<!doctype html><script>\
@@ -143,6 +166,9 @@ fn serve(mut stream: TcpStream, seen: Shared) {
         }
         "frame" => {
             let _ = stream.write_all(html(frame(&name)).as_bytes());
+        }
+        "keys" => {
+            let _ = stream.write_all(html(keys(&name)).as_bytes());
         }
         "ping" => {
             // Date the sign by when the page sent it; a request handled late
@@ -318,6 +344,66 @@ fn brought_forward(window: &WebviewWindow, what: &str) -> native::Keyboard {
         );
     }
     keyboard
+}
+
+/// Builds a window as `app_windows.rs` builds an app window, from this thread
+/// and not the main one, gives it the shell's step or not, navigates it and
+/// brings it forward in the shell's order, then types one key. Returns
+/// whether the page heard it.
+#[cfg(target_os = "macos")]
+fn typed_key_reaches_page(app: &AppHandle, label: &str, step: bool, address: SocketAddr, seen: &Shared) -> bool {
+    use avibe_desktop_lib::macos_first_responder::give_to_page;
+    let what = if step {
+        "an app window as the shell builds it"
+    } else {
+        "the same window without the shell's step"
+    };
+    let window = WebviewWindowBuilder::new(app, label, WebviewUrl::External("about:blank".parse().unwrap()))
+        .title("Avibe")
+        .inner_size(820., 540.)
+        .min_inner_size(720., 480.)
+        .center()
+        .resizable(true)
+        .decorations(true)
+        .disable_drag_drop_handler()
+        .visible(false)
+        .focused(false)
+        .incognito(true)
+        .on_navigation(|_| true)
+        .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
+        .on_page_load(|_, _| {})
+        .build()
+        .unwrap();
+    if step {
+        give_to_page(&window);
+    }
+    let started = now();
+    window
+        .navigate(format!("http://{address}/keys/{label}").parse().unwrap())
+        .unwrap();
+    wait_for(&format!("{label} to load"), Duration::from_secs(20), || {
+        pings_since(seen, &format!("{label}-loaded"), started) >= 1
+    });
+    window.unminimize().unwrap();
+    window.show().unwrap();
+    window.set_focus().unwrap();
+    wait_for("the window to be on screen", Duration::from_secs(10), || {
+        native::keyboard(&window).on_screen
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    let keyboard = native::keyboard(&window);
+    let typed = now();
+    native::type_key(&window);
+    std::thread::sleep(Duration::from_millis(1500));
+    let heard = pings_since(seen, &format!("{label}-key"), typed);
+    println!(
+        "{what}: key window {}, first responder {} (the web view: {}); the document had focus {} times since it loaded; one key typed, the page heard {heard}",
+        keyboard.key_window,
+        keyboard.holder,
+        keyboard.in_page,
+        pings_since(seen, &format!("{label}-focused"), started),
+    );
+    heard >= 1
 }
 
 fn start(view: &Webview, address: SocketAddr, seen: &Shared) {
@@ -509,6 +595,36 @@ mod native {
             })
             .unwrap();
         receiver.recv_timeout(std::time::Duration::from_secs(10)).unwrap()
+    }
+
+    /// One key, down and up, sent through the window as AppKit sends a typed
+    /// key: to whoever is its first responder.
+    pub fn type_key(window: &WebviewWindow) {
+        use objc2::{runtime::AnyObject, ClassType};
+        use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType};
+        use objc2_foundation::{NSPoint, NSProcessInfo, NSString};
+        let (sender, receiver) = std::sync::mpsc::channel();
+        window
+            .with_webview(move |platform| {
+                // SAFETY: Tauri hands out the live NSWindow on the main thread.
+                let window = unsafe { Retained::retain(platform.ns_window().cast::<NSWindow>()) }.unwrap();
+                let time = NSProcessInfo::processInfo().systemUptime();
+                let context: Option<&AnyObject> = None;
+                let keys = NSString::from_str("a");
+                for kind in [NSEventType::KeyDown, NSEventType::KeyUp] {
+                    // SAFETY: NSEvent's documented constructor and argument types.
+                    let event: Option<Retained<NSEvent>> = unsafe {
+                        msg_send![NSEvent::class(), keyEventWithType: kind, location: NSPoint::new(0., 0.),
+                            modifierFlags: NSEventModifierFlags::empty(), timestamp: time,
+                            windowNumber: window.windowNumber(), context: context, characters: &*keys,
+                            charactersIgnoringModifiers: &*keys, isARepeat: false, keyCode: 0u16]
+                    };
+                    window.sendEvent(&event.unwrap());
+                }
+                sender.send(()).unwrap();
+            })
+            .unwrap();
+        receiver.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
     }
 
     /// Whom `restored` gives a window's keyboard back to, for each holder a
@@ -748,6 +864,20 @@ fn main() {
                          a view put into the window keeps the keyboard, and so does any holder when two pages are on show"
                     );
                     println!("item 4: at unlock the keyboard goes back to its holder if that is a view put into the window, and to the window's one page otherwise");
+
+                    // A typed key, in the shell's order of calls.
+                    let without = typed_key_reaches_page(&handle, "typed-without", false, address, &seen);
+                    let with = typed_key_reaches_page(&handle, "typed-with", true, address, &seen);
+                    assert!(
+                        !without,
+                        "a window without the shell's step heard the typed key: this case no longer tells the step apart"
+                    );
+                    assert!(
+                        with,
+                        "a key typed into a new app window did not reach its page: the page is not the one \
+                         that gets the keys once the window is navigated and brought forward"
+                    );
+                    println!("item 5: a key typed into a new app window reaches its page, and does not without the shell's step");
                 }
 
                 println!("retired workbench probe passed");
