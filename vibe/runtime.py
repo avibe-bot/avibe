@@ -474,6 +474,11 @@ def acquire_service_instance_lock() -> None:
     global _SERVICE_INSTANCE_LOCK_HANDLE, _SERVICE_INSTANCE_LOCK_OWNER_PID
     if _SERVICE_INSTANCE_LOCK_HANDLE is not None:
         return
+    _SERVICE_INSTANCE_LOCK_HANDLE = _open_service_instance_lock()
+    _SERVICE_INSTANCE_LOCK_OWNER_PID = os.getpid()
+
+
+def _open_service_instance_lock():
     ensure_dirs()
     lock_path = get_service_lock_path()
     lock_path.parent.mkdir(parents=True, exist_ok=True)
@@ -484,8 +489,7 @@ def acquire_service_instance_lock() -> None:
         raise ServiceAlreadyRunningError(lock_path=lock_path, holder_pid=holder_pid)
     _write_service_instance_lock_record(lock_file, SERVICE_PHASE_STARTING)
     _write_runtime_pid(paths.get_runtime_pid_path(), os.getpid())
-    _SERVICE_INSTANCE_LOCK_HANDLE = lock_file
-    _SERVICE_INSTANCE_LOCK_OWNER_PID = os.getpid()
+    return lock_file
 
 
 def _write_service_instance_lock_record(lock_file, phase: str) -> None:
@@ -655,10 +659,57 @@ def service_instance_still_starting(pid: int) -> bool:
     return record.get("pid") == pid and record.get("phase") in {SERVICE_PHASE_STARTING, SERVICE_PHASE_MIGRATING}
 
 
+class _BorrowedServiceHandle:
+    """First published already pinned. Never promote a previously exposed handle."""
+
+    def __init__(self, file):
+        self.file = file
+        self.token = object()
+        self.owner = (os.getpid(), threading.current_thread())
+
+    def __getattr__(self, name):
+        # Existing readiness/phase reporting still writes the actual held file.
+        if name in {'fileno', 'seek', 'truncate', 'write', 'flush'}:
+            return getattr(self.file, name)
+        raise AttributeError(name)
+
+
+@contextmanager
+def borrow_service_instance_lock():
+    """Acquire a fresh, already-borrowed service generation for the handoff.
+
+    At scope exit the same locked descriptor becomes the ordinary lifetime
+    handle; the caller owns normal final teardown. No unlock/relock or mutex.
+    A service already started the ordinary way cannot be upgraded in place.
+    """
+    global _SERVICE_INSTANCE_LOCK_HANDLE, _SERVICE_INSTANCE_LOCK_OWNER_PID
+    if _SERVICE_INSTANCE_LOCK_HANDLE is not None:
+        raise RuntimeError('cutover requires a fresh service acquisition')
+    pinned = _BorrowedServiceHandle(_open_service_instance_lock())
+    _SERVICE_INSTANCE_LOCK_OWNER_PID = os.getpid()
+    _SERVICE_INSTANCE_LOCK_HANDLE = pinned
+    try:
+        yield pinned.token
+    finally:
+        if pinned.owner != (os.getpid(), threading.current_thread()) or _SERVICE_INSTANCE_LOCK_HANDLE is not pinned:
+            raise RuntimeError('only the service borrower may end its scope')
+        _SERVICE_INSTANCE_LOCK_HANDLE = pinned.file
+
+
+def service_borrow_is_live(token: object) -> bool:
+    handle = _SERVICE_INSTANCE_LOCK_HANDLE
+    return (type(handle) is _BorrowedServiceHandle and handle.token is token
+            and handle.owner == (os.getpid(), threading.current_thread()) and current_process_owns_service_instance())
+
+
 def release_service_instance_lock() -> None:
     global _SERVICE_INSTANCE_LOCK_HANDLE, _SERVICE_INSTANCE_LOCK_OWNER_PID, _PENDING_SQLITE_BACKUP_READINESS
-    _PENDING_SQLITE_BACKUP_READINESS = None
     lock_file = _SERVICE_INSTANCE_LOCK_HANDLE
+    # Test the very object this call would release. There is no mutable
+    # borrow flag to race: ordinary handles are never promoted in place.
+    if type(lock_file) is _BorrowedServiceHandle:
+        raise RuntimeError('service lifetime lock is borrowed')
+    _PENDING_SQLITE_BACKUP_READINESS = None
     if lock_file is None:
         return
     _SERVICE_INSTANCE_LOCK_HANDLE = None
