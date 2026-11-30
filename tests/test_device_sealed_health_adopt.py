@@ -15,7 +15,8 @@ from storage import device_channel_registry as links, device_cutover as cut, dev
 from storage import device_legacy_health as index, device_legacy_notice as notice, mobile_health_history as history
 from storage.db import get_cached_sqlite_engine
 from storage.importer import ensure_sqlite_state
-from storage.mobile_store import MobileStore, mobile_store_path
+from storage.mobile_store import mobile_store_path
+from tests.fixtures.sealed_health_guards import guard_released_calls
 from tests.test_device_channel_service import candidate
 from tests.test_device_cutover import main_seal
 from tests.test_device_health_cleanup import pair_health_install, phone
@@ -62,14 +63,7 @@ def test_signed_first_link_carries_actual_tagged_receipt(tmp_path,monkeypatch,va
         main_seal(); verified = cut.verify_sealed_source()
         engine=get_cached_sqlite_engine(); store=verified.mobile_store()
         monkeypatch.setattr(device_channel_release,'SHIPS_V1',True)
-        def forbidden(*args,**kw):
-            pytest.fail('released Health ownership, auth or cleanup was entered on the seal')
-        from core.handlers import mobile_health
-        monkeypatch.setattr(mobile_health,'reconcile_live_owner',forbidden)
-        monkeypatch.setattr(health,'reconcile_live_owner',forbidden)
-        for method in ('retire_other_identities','_settle_history_owner','authenticate','_revoke_device',
-                       'revoke_confirmed_pairing','revoke_locked','cleanup','read_owner_settled'):
-            monkeypatch.setattr(MobileStore,method,forbidden)
+        guard_released_calls(monkeypatch)
         writer=tx.private_writer
         monkeypatch.setattr(tx,'private_writer',lambda reg,*a,**kw:writer(reg,*a,**kw,source=cut.open_paired_source(reg)))
         legacy.prepare(verified,engine,0)
@@ -85,12 +79,23 @@ def test_signed_first_link_carries_actual_tagged_receipt(tmp_path,monkeypatch,va
             assert evidence(db,mid)==before
             frontier = history.progress(db,mid)
         baseline = private_digest(store)
-        with pytest.raises(MobileError):
+        # These are the actual retired native routes receiving the actual old
+        # bearer, not a direct call to the retirement response constructor.
+        from vibe import ui_server
+        native = ui_server.app.test_client()
+        for method, suffix in [('post','pair'), ('post','binding-ticket'), ('put','manifest'), ('put','health/days'),
+                               ('post','requests/claim'), ('post',f"requests/{old['request']}/result"),
+                               ('delete','health'), ('delete','')]:
+            refusal = getattr(native,method)('/api/mobile/device/v1/'+suffix,headers={'Authorization':'Bearer '+old['credential']})
+            assert (refusal.status_code, refusal.get_json()) == (426, {'ok':False,'code':'contract_unsupported'})
+            assert refusal.headers['Cache-Control']=='no-store'
+        assert private_digest(store)==baseline
+        with pytest.raises(MobileError, match='unknown_credential'):
             devices.upload_health_days(old['credential'],{'grant_id':'0'*32})
         assert private_digest(store)==baseline
         other,challenge=candidate()
         code = devices.issue_link(wrong,who.instance_id,{'challenge':challenge})['code']
-        with pytest.raises(MobileError):
+        with pytest.raises(MobileError, match='device_unauthorized'):
             devices.redeem_link({'code':code,'credential':other},old['credential'])
         assert private_digest(store)==baseline
         new,challenge=candidate()

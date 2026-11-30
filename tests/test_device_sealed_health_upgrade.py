@@ -16,6 +16,7 @@ from storage import device_health_source as sources, device_legacy_attach as leg
 from storage import device_cutover as cut
 from storage.db import get_cached_sqlite_engine
 from storage.importer import ensure_sqlite_state
+from tests.fixtures.sealed_health_guards import guard_released_calls
 from tests.test_device_channel_schedule_flow import create as create_alarm
 from tests.test_device_health_cleanup import pair_health_install, phone
 from tests.test_device_health_consent import Phone
@@ -49,6 +50,7 @@ def test_first_private_work_without_an_index(tmp_path, monkeypatch, tag, phase, 
     try:
         main_seal()
         paired = cut.verify_sealed_source()
+        guard_released_calls(monkeypatch)
         monkeypatch.setattr(device_channel_release,'SHIPS_V1',True)
         # Wire the real serving resolver at the admitted seams, as the switch will do.
         monkeypatch.setattr(schedule,'_release',partial(schedule._release,open_source=cut.open_paired_source))
