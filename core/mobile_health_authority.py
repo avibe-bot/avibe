@@ -1,4 +1,10 @@
-"""Health admission uses the represented account, not Session or Agent labels."""
+"""Health admission checks that an invocation belongs to this installation.
+
+Every account that uses this instance may use Health; roles are not compared.
+Refused: a declared remote caller without valid claims, or one whose claims
+name another instance, binding or instance kind than this installation's
+current ready binding. Session or Agent labels never count as an account.
+"""
 
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -7,10 +13,8 @@ from core.mobile_health_contract import MobileError
 from vibe.authorization import AuthorizationContext, current_invocation_authority, instance_owner_context
 
 HEALTH_AUTHORITY_REQUIRED = "health_owner_session_required"
-HEALTH_AUTHORITY_MESSAGE = "Health commands are not available with this account on this instance."
-HEALTH_AUTHORITY_NEXT = (
-    "Tell the user plainly that Health on this Avibe is used from its owner's account. Do not suggest a workaround."
-)
+HEALTH_AUTHORITY_MESSAGE = "Sign in to this Avibe again to use Health."
+HEALTH_AUTHORITY_NEXT = "Health was not used. Tell the user to sign in to this Avibe again to use Health."
 
 
 def _refused() -> MobileError:
@@ -18,8 +22,8 @@ def _refused() -> MobileError:
 
 
 def require_health_authority(context: AuthorizationContext | None) -> None:
-    """Check the represented account and the installation it still speaks for, offline."""
-    if context is None or not context.is_instance_owner:
+    """Check, offline, that the represented account speaks for this installation."""
+    if context is None:
         raise _refused()
     if not context.is_remote:
         return
