@@ -897,6 +897,15 @@ def generate_wire_fixtures(monkeypatch, tmp_path: Path) -> dict[str, dict]:
                     "error": None,
                 },
             }
+            stale_body = {**late_result_body, "lease_token": wrong_lease_body["lease_token"],
+                          "receipt": {**late_result_body["receipt"], "systemIdentifier": "stale-os-id"}}
+            foreign_resp = native.post(routes.RESULT_PATH, headers=auth_b, json=stale_body)
+            assert (foreign_resp.status_code, foreign_resp.json()) == (404, {"ok": False, "code": "request_not_found"})
+            stale_resp = native.post(routes.RESULT_PATH, headers=auth_a, json=stale_body)
+            assert (stale_resp.status_code, stale_resp.json()) == (410, {"ok": False, "code": "request_terminal"})
+            fixtures["error_410_request_terminal_stale_lease.json"] = _http_fixture(
+                "POST", routes.RESULT_PATH, stale_body, stale_resp
+            )
             late_result_resp = native.post(routes.RESULT_PATH, headers=auth_a, json=late_result_body)
             assert (late_result_resp.status_code, late_result_resp.json()) == (200, {"state": "canceled"})
             fixtures["result_schedule_canceled_late.json"] = _http_fixture(
