@@ -58,7 +58,10 @@ def _protected_store(selected: Path, target: os.stat_result | None, dir_fd: int 
     )
     for store, database in databases:
         # SQLite may open the resolved main file; reserve both families of side names.
-        for base in dict.fromkeys((database, database.resolve())):
+        resolved = database.resolve()
+        # WindowsPath equality folds case even in a case-sensitive NTFS directory.
+        bases = (database,) if str(database) == str(resolved) else (database, resolved)
+        for base in bases:
             for suffix in ('', '-journal', '-wal', '-shm'):
                 reserved = base.with_name(base.name + suffix)
                 if target is not None:

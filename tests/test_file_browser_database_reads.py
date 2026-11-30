@@ -114,6 +114,44 @@ def test_absent_side_names_follow_the_directory_case_rules(database):
             assert fs.file_content(str(variant)).data == b'distinct'
 
 
+def test_case_only_db_spellings_keep_both_side_file_families(database, tmp_path, monkeypatch):
+    from pathlib import PureWindowsPath
+
+    from core import live_database_files as guard
+
+    # WindowsPath equality folds case even when NTFS uses case-sensitive lookup.
+    # Give both Windows spellings distinct real side files on any test volume.
+    class WindowsName(PureWindowsPath):
+        def resolve(self):
+            return self.with_name('VIBE.SQLITE')
+
+    configured = WindowsName('C:/instance/state/vibe.sqlite')
+    resolved = configured.resolve()
+    assert configured == resolved and str(configured) != str(resolved)
+    monkeypatch.setattr(guard.paths, 'get_sqlite_state_path', lambda: configured)
+    stat_file = guard._stat
+    physical = {}
+    for family, base in enumerate((configured, resolved)):
+        for suffix in ('-wal', '-shm', '-journal'):
+            side = tmp_path / f'family{family}{suffix}'
+            side.touch()
+            physical[str(base) + suffix] = side
+
+    def lookup(path, dir_fd=None):
+        if isinstance(path, WindowsName):
+            side = physical.get(str(path))
+            return side.stat() if side is not None else None
+        return stat_file(path, dir_fd)
+
+    monkeypatch.setattr(guard, '_stat', lookup)
+    for side in physical.values():
+        with pytest.raises(guard.LiveDatabaseRead):
+            guard.require_non_database_file(side)
+    independent = tmp_path / 'VIBE.SQLITE-wal'
+    independent.write_bytes(b'ordinary')
+    assert fs.file_content(str(independent)).data == b'ordinary'
+
+
 def test_reserved_absent_side_files_beside_db_link_and_its_target(database, tmp_path):
     real = tmp_path / 'actual'
     real.touch()
