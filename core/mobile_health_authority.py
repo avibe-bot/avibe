@@ -1,16 +1,24 @@
-"""Health admission uses the represented account, not Session or Agent labels."""
+"""Health admission checks that an invocation belongs to this installation.
+
+Every account that uses this instance may use Health: any recognized instance
+role is admitted and all of them are equivalent, as is standalone local
+execution (``instance_owner_context()``). Refused: a context with no or an
+unknown role (remote or not), a declared remote caller without valid claims,
+or one whose claims name another instance, binding or instance kind than this
+installation's current ready binding. Session or Agent labels never count.
+"""
 
 from contextlib import contextmanager
 from contextvars import ContextVar
 
 from core.mobile_health_contract import MobileError
-from vibe.authorization import AuthorizationContext, current_invocation_authority, instance_owner_context
+from vibe.authorization import (
+    INSTANCE_ROLES, AuthorizationContext, current_invocation_authority, instance_owner_context,
+)
 
 HEALTH_AUTHORITY_REQUIRED = "health_owner_session_required"
-HEALTH_AUTHORITY_MESSAGE = "Health commands are not available with this account on this instance."
-HEALTH_AUTHORITY_NEXT = (
-    "Tell the user plainly that Health on this Avibe is used from its owner's account. Do not suggest a workaround."
-)
+HEALTH_AUTHORITY_MESSAGE = "Sign in to this Avibe again to use Health."
+HEALTH_AUTHORITY_NEXT = "Health was not used. Tell the user to sign in to this Avibe again to use Health."
 
 
 def _refused() -> MobileError:
@@ -18,8 +26,10 @@ def _refused() -> MobileError:
 
 
 def require_health_authority(context: AuthorizationContext | None) -> None:
-    """Check the represented account and the installation it still speaks for, offline."""
-    if context is None or not context.is_instance_owner:
+    """Check, offline, that the represented account speaks for this installation."""
+    if context is None or context.instance_role not in INSTANCE_ROLES:
+        # An account carries a recognized role. A blank context is what an
+        # untrusted caller resolves to, not standalone local execution.
         raise _refused()
     if not context.is_remote:
         return
