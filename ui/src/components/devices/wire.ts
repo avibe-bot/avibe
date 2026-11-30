@@ -42,7 +42,15 @@ function deviceFunction(raw: unknown): DeviceFunction | null {
       return typeof fn.on === 'boolean' ? { kind: fn.kind, on: fn.on, canChange } : null;
     case 'health':
       return typeof fn.on === 'boolean'
-        ? { kind: 'health', on: fn.on, canChange, data: health(fn.data), syncedAt: instant(fn.syncedAt) }
+        ? {
+          kind: 'health',
+          on: fn.on,
+          canChange,
+          data: health(fn.data),
+          syncedAt: instant(fn.syncedAt),
+          // Only an explicit `legacy_health_awaiting_adoption: true` marks an active legacy-App Health row.
+          ...(fn.legacy_health_awaiting_adoption === true ? { awaitingAdoption: true } : {}),
+        }
         : null;
     case 'computerUse':
       return {
