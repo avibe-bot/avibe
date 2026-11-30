@@ -88,9 +88,9 @@ class Admission:
         # carried over from the scan. A sticky lease has no first_deadline.
         if attachment is not None and attachment.is_set():
             raise MobileError('poll_detached', 409)
-        if not proof.admits(wall=wall, elapsed=monotonic):
+        now = proof.decision_wall(wall=wall, elapsed=monotonic)
+        if now is None:
             raise MobileError('instance_eligibility_unavailable', 503)
-        now = wall()
         if self.bearer_until is not None and now >= self.bearer_until:
             raise MobileError('link_revoked', 403)
         if self.idle_until is not None and now >= self.idle_until:
@@ -115,6 +115,10 @@ class AcceptedReceipt:
     """The fallback exists iff the private commit returned successfully."""
     def __init__(self):
         self.pending = self.accepted = None
+        self.commit_attempted = False
+
+    def attempting_commit(self):
+        self.commit_attempted = True
 
     @staticmethod
     def facts(request):
@@ -143,6 +147,8 @@ class AcceptedReceipt:
         try:
             return command(receipt, *args)
         except Exception:
+            if receipt.commit_attempted and receipt.accepted is None:
+                raise MobileError('execution_unknown', 503) from None
             output = command_output()
             if receipt.accepted is None or (output is not None and output.attempted and not output.written):
                 raise

@@ -79,18 +79,28 @@ def _release(*, ctx=None, token=None, existing_queue=False, registry_write=False
     from core.handlers.devices import _enabled, _scope
     _enabled()
     auth = _caller(ctx) if token is None else None
-    with get_cached_sqlite_engine().connect() as db:
+    # A local refusal discloses signed registry facts. Pin Session ACL, link
+    # absence and any signed-device projection to one physical read snapshot.
+    with config_file_lock(), get_cached_sqlite_engine().begin() as db:
+        db.exec_driver_sql('BEGIN')
         if token is not None:
             links.known_device(db, token, int(time.time()))
         else:
             _session(db, ctx.session_id, auth, edit=True)
-            if db.scalar(select(links.links.c.epoch).where(links.links.c.revoked_at.is_(None),
-                    links.links.c.last_seen > int(time.time())-links.IDLE).limit(1)) is None:
+            instance, binding, pairing = _scope(V2Config.load())
+            if (links.device_registry.binding_retired(db, binding) or
+                    (auth.is_remote and auth.instance_id != instance)):
+                raise MobileError('instance_access_forbidden', 403)
+            local = select(links.links.c.epoch).where(links.links.c.instance_id == instance,
+                links.links.c.binding == binding, links.links.c.pairing_epoch == pairing,
+                links.links.c.credential_hash.is_not(None), links.links.c.revoked_at.is_(None),
+                links.links.c.last_seen > int(time.time())-links.IDLE)
+            if auth.is_remote:
+                local = local.where(links.links.c.subject == auth.subject)
+            if db.scalar(local.limit(1)) is None:
                 if selected and auth.is_remote:
                     from core.handlers.device_discovery import refuse_unlinked
-                    instance, binding, _ = _scope(V2Config.load())
-                    if auth.instance_id == instance and not links.device_registry.binding_retired(db, binding):
-                        refuse_unlinked(db, binding, auth.subject, selected)
+                    refuse_unlinked(db, binding, auth.subject, selected)
                 raise MobileError('device_unavailable', 409)
         initialize = not registry_only and not existing_queue and _incarnation(db) is None
     if initialize:
@@ -130,9 +140,6 @@ def _release(*, ctx=None, token=None, existing_queue=False, registry_write=False
             if auth.is_remote and (auth.subject, auth.instance_id) != (owner.subject, owner.instance):
                 raise MobileError('instance_access_forbidden', 403)
             _session(db, ctx.session_id, auth, edit=True)
-        if not links.active_link_locked(db, instance_id=instance, binding=binding, owner_subject=owner.subject,
-                                        pairing_epoch=pairing, now=now):
-            raise MobileError('device_unavailable', 409)
         def confirm(attachment=None):
             return admission.decide(wall=time.time, monotonic=suspend_elapsed, proof=proof,
                                     started=started, attachment=attachment)
@@ -147,7 +154,8 @@ def _release(*, ctx=None, token=None, existing_queue=False, registry_write=False
             raise MobileError('private_storage_unavailable', 503)
         store = MobileStore(existing_only=True)
         with (ExitStack() as commit_guard, admission.bind(),
-              store.transaction(exclusive=True, after_commit=receipt.committed if receipt is not None else None) as private):
+              store.transaction(exclusive=True, before_commit=receipt.attempting_commit if receipt else None,
+                                after_commit=receipt.committed if receipt else None) as private):
             queue.require_incarnation(private, json.loads(marker))
             stamp = confirm()
             # The outer writers own both snapshots. Neither inner release commits.
@@ -248,9 +256,15 @@ def present(row, operation, now):
 
 def _reserve_wait(stack, private, row, request, ctx, until):
     left = until - time.monotonic()
-    if (left <= 0 or not present(row, request['operation'], time.time())
-            or request['state'] not in queue.PENDING or request['session_id'] != ctx.session_id
-            or request['continuation'] not in ('none', 'pending') or request['waiter']):
+    if (left <= 0 or request['session_id'] != ctx.session_id or request['waiter']
+            or request['continuation'] not in ('none', 'pending')):
+        return None
+    if request['state'] in queue.PENDING:
+        if not present(row, request['operation'], time.time()):
+            return None
+    elif command_output() is None or request['continuation'] != 'pending':
+        # An already-terminal result needs no phone presence, but only its
+        # origin's real output writer may take an outstanding continuation.
         return None
     waiter = secrets.token_hex(16)
     path = mobile_store_path().parent / 'waiters' / (waiter + '.lock')
@@ -264,7 +278,7 @@ def _reserve_wait(stack, private, row, request, ctx, until):
 _wait_sleep = time.sleep
 
 
-def _finish_wait(ctx, rid, waiter, until, *, status_only=False):
+def _finish_wait(ctx, rid, waiter, until, *, status_only=False, matched_item=False):
     output = command_output()
     while True:
         with _release(ctx=ctx, existing_queue=True) as (db, private, owner, now, _):
@@ -272,7 +286,13 @@ def _finish_wait(ctx, rid, waiter, until, *, status_only=False):
             terminal = req['state'] not in queue.PENDING
             remaining = until - time.monotonic()
             if terminal or remaining <= 0 or waiter != req['waiter']:
-                response = {'request': AcceptedReceipt.facts(queue.public(req)) if status_only else queue.public(req)}
+                public = queue.public(req)
+                if matched_item:
+                    item = private.execute('SELECT state FROM channel_items WHERE epoch=? AND id=?',
+                                           (req['epoch'], req['item_id'])).fetchone()
+                    if item and item['state'] in ('unknown', 'canceling'):
+                        public['item_state'] = item['state']
+                response = {'request': AcceptedReceipt.facts(public) if status_only else public}
                 if not (terminal and output is not None and waiter == req['waiter']
                         and req['session_id'] == ctx.session_id and req['continuation'] == 'pending'):
                     private.execute('UPDATE channel_requests SET waiter=NULL,waiter_until=NULL WHERE id=? AND waiter=?',
@@ -318,7 +338,10 @@ def _create_command(receipt, ctx, operation, args, device, until):
 
 def _follow_up(ctx, request, waiter, until, *, status_only=False):
     _schedule_changed()
-    return _finish_wait(ctx, request['id'], waiter, until, status_only=status_only) if waiter else _after_enqueue(ctx, request)
+    if waiter:
+        return _finish_wait(ctx, request['id'], waiter, until, status_only=status_only,
+                            matched_item='item_state' in request)
+    return _after_enqueue(ctx, request)
 
 
 def _schedule_changed():
@@ -620,9 +643,15 @@ def _deliverable(db, owner, row, request):
     return True
 
 
+def _lease_input(value):
+    if not isinstance(value, str) or not re.fullmatch(r'(?:[A-Za-z0-9_-]{43}|ssl_[A-Za-z0-9_-]{32})', value):
+        raise MobileError('invalid_payload')
+
+
 def progress(token, data):
     object_fields(data, {'id', 'lease_token', 'phase'})
     text(data['id'])
+    _lease_input(data['lease_token'])
     if data['phase'] != 'waiting_for_user':
         raise MobileError('invalid_payload')
     with _release(token=token, existing_queue=True) as (db, private, owner, now, row):
@@ -642,6 +671,11 @@ def progress(token, data):
 def result(token, data):
     object_fields(data, {'id','lease_token','operation','item_id','generation','receipt'})
     text(data['id']); integer(data['generation'],1,2**31-1)
+    _lease_input(data['lease_token'])
+    text(data['item_id'])
+    if not isinstance(data['operation'], str) or data['operation'] not in wire.SCHEDULE:
+        raise MobileError('invalid_operation')
+    data = {**data, 'receipt': wire.parse_schedule_receipt(data['receipt'])}
     with _release(token=token, existing_queue=True) as (_, private, _, now, row):
         queue.expire(private, row['epoch'], now, schedule_only=True)
         req, receipt, state, reason = checked(lambda: _result_evidence(private, row, data))

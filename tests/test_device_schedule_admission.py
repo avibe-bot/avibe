@@ -14,7 +14,7 @@ from storage import device_channel_registry as registry, device_request_store as
 from storage.db import get_cached_sqlite_engine
 from storage.mobile_store import MobileStore, mobile_store_path
 from storage.models import agent_runs, agent_sessions, device_schedule_links
-from tests.test_device_channel_schedule_flow import create, flow as flow
+from tests.test_device_channel_schedule_flow import create, flow as flow, retained_result
 from tests.test_device_channel_service import candidate, enrollment as enrollment
 from vibe import ui_device_channel_routes as routes
 from vibe.authorization import AuthorizationContext
@@ -39,12 +39,12 @@ def test_failed_native_create_with_identifier_stays_removable(flow):
 
 def test_lost_established_file_is_not_recreated_by_poll(flow):
     ctx, _, _, post = flow
-    req = create(ctx)
+    create(ctx)
+    payload = retained_result(post)
     path = mobile_store_path()
     path.rename(path.with_suffix('.saved'))
     assert post(routes.CLAIM_PATH, POLL).status_code == 503
-    assert post(routes.RESULT_PATH, dict(id=req['id'], item_id=req['id'], operation='alarm.create',
-                generation=1, lease_token='retained', receipt={})).status_code == 503
+    assert post(routes.RESULT_PATH, payload).status_code == 503
     assert not path.exists()
 
 
@@ -114,7 +114,7 @@ def test_age_after_candidate_scan_rolls_back_first_lease(flow, monkeypatch):
         assert db.execute('SELECT lease_token FROM channel_requests').fetchone()[0] is None
 
 
-@pytest.mark.parametrize('case', ['absent', 'conflict', 'malformed'])
+@pytest.mark.parametrize('case', ['absent', 'conflict', 'mismatch'])
 def test_result_refusal_rederived_without_tentative_expiry(flow, monkeypatch, case):
     ctx, proof, _, post = flow
     request = create(ctx)
@@ -129,7 +129,7 @@ def test_result_refusal_rederived_without_tentative_expiry(flow, monkeypatch, ca
     elif case == 'absent':
         payload['id'] = 'invisible'
     else:
-        payload['receipt'] = {}
+        payload['receipt']['kind'] = 'reminder'
     pending = create(ctx)
     with MobileStore(existing_only=True).transaction() as db:
         db.execute('UPDATE channel_requests SET deadline=0 WHERE id=?', (pending['id'],))
@@ -146,6 +146,27 @@ def test_result_refusal_rederived_without_tentative_expiry(flow, monkeypatch, ca
     assert (response.status_code, response.json()) == (503, {'ok':False,'code':'instance_eligibility_unavailable'})
     with MobileStore(existing_only=True).transaction(read_only=True) as db:
         assert db.execute('SELECT state FROM channel_requests WHERE id=?', (pending['id'],)).fetchone()[0] == 'waiting_for_device'
+
+
+@pytest.mark.parametrize('field,value', [('kind', []), ('state', {}), ('authorization', []), ('timeZone', '/UTC'),
+                                         ('fireAt', '0001-01-01T00:00:00+01:00')])
+def test_receipt_grammar_never_opens_admission(monkeypatch, field, value):
+    monkeypatch.setattr(service, '_release', lambda **kw: pytest.fail('looked up an invalid envelope'))
+    receipt = dict(contract=1, requestId='r', operationId='i', kind='alarm', state='scheduled',
+                   authorization='authorized', systemIdentifier='s', timeZone='UTC', fireAt=None, error=None)
+    receipt[field] = value
+    with pytest.raises(MobileError, match='invalid_receipt'):
+        service.result(None, dict(id='r', item_id='i', generation=1, operation='alarm.create',
+                                  lease_token='A'*43, receipt=receipt))
+
+
+@pytest.mark.parametrize('entry', ['progress', 'result'])
+def test_lease_grammar_never_opens_admission(monkeypatch, entry):
+    monkeypatch.setattr(service, '_release', lambda **kw: pytest.fail('looked up an invalid lease'))
+    extra = {'phase':'waiting_for_user'} if entry == 'progress' else dict(item_id='i', generation=1,
+                                                                         operation='alarm.create', receipt={})
+    with pytest.raises(MobileError, match='invalid_payload'):
+        getattr(service, entry)(None, dict(id='r', lease_token='é'*43, **extra))
 
 
 def test_manifest_fences_first_claim_not_sticky_or_removal(flow):
@@ -198,7 +219,8 @@ def test_disconnect_notifies_worker_before_it_can_lease(flow, monkeypatch):
 
 
 @pytest.mark.parametrize('legacy,code', [(False,'device_not_linked'),(True,'app_update_required')])
-def test_explicit_proven_unlinked_or_legacy_target(flow, legacy, code):
+def test_explicit_proven_unlinked_or_legacy_target(flow, monkeypatch, legacy, code):
+    from core.handlers import device_discovery
     _, _, provider, _ = flow
     ctx = service.Invocation('source',AuthorizationContext(instance_role='owner', subject='person', instance_id='instance', is_remote=True))
     with get_cached_sqlite_engine().begin() as db:
@@ -207,7 +229,17 @@ def test_explicit_proven_unlinked_or_legacy_target(flow, legacy, code):
             db.execute(device_schedule_links.insert().values(operation_id='prior',registry_binding='binding',
                        registry_subject='person',registry_device='phone'))
     provider.prepare_schedule_proof = lambda: pytest.fail('unlinked target fetched proof')
+    monkeypatch.setattr(service, 'MobileStore', lambda **kw: pytest.fail('unlinked target opened private storage'))
+    signed = device_discovery._signed
+    def projection(db, *args):
+        assert db.connection.driver_connection.in_transaction
+        with get_cached_sqlite_engine().begin() as other:
+            other.execute(registry.sessions.update().values(expires_at=0))
+        return signed(db, *args)
+    monkeypatch.setattr(device_discovery, '_signed', projection)
     with pytest.raises(MobileError, match=code):
+        devices.create_request(ctx,'alarm.create',{},device='phone')
+    with pytest.raises(MobileError, match='device_unavailable'):
         devices.create_request(ctx,'alarm.create',{},device='phone')
 
 

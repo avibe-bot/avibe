@@ -68,6 +68,33 @@ def validated(cfg):
         return proof.validate_schedule_proof_locked(cfg, reg)
 
 
+def test_decision_shares_provider_wall_sample(channel):
+    from core.handlers.device_schedule_admission import Admission
+    cfg, _, _ = channel
+    enroll(channel)
+    assert proof.prepare_schedule_proof()
+    p = validated(cfg)
+    cutoff = p.witness_idle_until
+    decision = Admission()
+    decision.bearer_until = decision.idle_until = decision.first_deadline = cutoff
+    decision.push_deadline = cutoff + 5
+    samples = iter([cutoff - .25, cutoff])
+    decide = lambda: decision.decide(wall=lambda:next(samples), monotonic=lambda:p.verified+1, proof=p, started=p.verified)
+    assert decide() == cutoff - .25 and decision.ttl == 5
+    with pytest.raises(MobileError, match='instance_eligibility_unavailable'):
+        decide()
+
+
+@pytest.mark.parametrize('bad_seen', ['not-a-timestamp', -1, 2**60])
+def test_unusable_witness_time_is_no_proof(channel, bad_seen):
+    cfg, _, _ = channel
+    enroll(channel)
+    assert proof.prepare_schedule_proof() and validated(cfg)
+    with get_cached_sqlite_engine().begin() as db:
+        db.execute(registry.links.update().values(last_seen=bad_seen))
+    assert validated(cfg) is None
+
+
 def test_link_only_refresh_and_rotation_never_open_health(channel, monkeypatch):
     cfg, _, calls = channel
     assert not mobile_store_path().exists()
@@ -238,16 +265,19 @@ def test_recorded_veto_brackets_schedule_admission(channel, monkeypatch, when):
     cfg, _, _ = channel
     enroll(channel)
     assert proof.prepare_schedule_proof()
-    select = links.base_admits
+    select = links.witness_idle_cutoff
+    samples = []
     def around_select(reg, record):
+        samples.append(tuple(record['witness']))
         if when == 'before_select':
             proof.observe('other')
         admitted = select(reg, record)
         if when == 'after_select':
             proof.observe('other')
         return admitted
-    monkeypatch.setattr(links, 'base_admits', around_select)
+    monkeypatch.setattr(links, 'witness_idle_cutoff', around_select)
     assert bool(validated(cfg)) is (when == 'after_admission')
+    assert len(samples) == 1
     if when == 'after_admission':
         proof.observe('other')
     assert validated(cfg) is None

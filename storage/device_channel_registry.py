@@ -100,7 +100,9 @@ def active_link_idle_cutoff_locked(conn, *, instance_id, binding, owner_subject,
         sql += ' AND epoch=?'
         args.append(epoch)
     row = execute(sql + ' LIMIT 1', tuple(args)).fetchone()
-    return None if row is None else row[0] + IDLE
+    if row is None or type(row[0]) is not int or not 0 <= row[0] <= now:
+        return None
+    return row[0] + IDLE
 
 
 def known_code(conn, raw, now, kind='link'):

@@ -358,15 +358,16 @@ class ScheduleOwnerProof(OwnerProof):
     service_pid: int
     service_generation: str
 
-    def admits(self, *, wall, elapsed):
-        # Check generation before sampling the final clocks; neither observation
-        # renews the provider's original verification or the witness's activity.
+    def decision_wall(self, *, wall, elapsed):
+        # Read the wall clock once after generation validation. The caller must
+        # use this very sample for bearer, target, lease and push expiry too.
         try:
-            return (_generation(self.service_pid) == self.service_generation
-                    and wall() < self.witness_idle_until
-                    and 0 <= elapsed() - self.verified < MAX_AGE)
+            if _generation(self.service_pid) != self.service_generation:
+                return None
+            now = wall()
+            return now if now < self.witness_idle_until and 0 <= elapsed() - self.verified < MAX_AGE else None
         except (OSError, ValueError, OverflowError, AttributeError):
-            return False
+            return None
 
 
 def _validated_locked(record, scope, registry, db):

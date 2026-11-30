@@ -67,12 +67,21 @@ def health_args(operation, args, confirmed):
     return {'metrics':[m for m in METRICS if m in requested]}
 
 
-def schedule_outcome(row, item, receipt):
+def parse_schedule_receipt(receipt):
+    """Validate the input-only grammar before an attempt lookup can disclose anything."""
     from storage.system_schedule_service import _canonical_receipt, SystemScheduleServiceError
+    if (not isinstance(receipt, dict) or type(receipt.get('contract')) is not int
+            or not all(isinstance(receipt.get(field), str) for field in ('kind', 'state', 'authorization'))):
+        raise MobileError('invalid_receipt')
     try:
-        receipt = _canonical_receipt(receipt).payload
-    except SystemScheduleServiceError:
+        return _canonical_receipt(receipt).payload
+    except (SystemScheduleServiceError, ValueError, OverflowError):
+        # ZoneInfo rejects non-relative keys; UTC normalization can overflow.
         raise MobileError('invalid_receipt') from None
+
+
+def schedule_outcome(row, item, receipt):
+    receipt = parse_schedule_receipt(receipt)
     op = row['operation']
     cap, verb = op.split('.')
     if (receipt['operationId'], receipt['requestId'], receipt['kind']) != (row['item_id'],row['id'],cap):

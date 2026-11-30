@@ -22,7 +22,7 @@ def run():
     service.V2Config = SimpleNamespace(load=lambda: None)
     devices._scope = lambda config: ('instance', 'binding', 'epoch')
     proof = SimpleNamespace(instance_id='instance', binding='binding', pairing_epoch='epoch', owner_subject='person',
-                            age_seconds=1, admits=lambda **_: True)
+                            age_seconds=1, decision_wall=lambda *, wall, elapsed: wall())
     service.mobile_read_proof = SimpleNamespace(prepare_schedule_proof=lambda: True,
                                                 validate_schedule_proof_locked=lambda config, db: proof)
     service._schedule_changed = lambda: None

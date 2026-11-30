@@ -252,7 +252,7 @@ class MobileStore:
 
     @contextmanager
     def transaction(self, *, read_only: bool = False, exclusive: bool = False, timeout: float = 5,
-                    after_commit=None) -> Iterator[sqlite3.Connection]:
+                    before_commit=None, after_commit=None) -> Iterator[sqlite3.Connection]:
         conn = sqlite3.connect(self.path.absolute().as_uri() + '?mode=rw', uri=True, timeout=timeout, isolation_level=None)
         conn.row_factory = sqlite3.Row
         try:
@@ -260,6 +260,8 @@ class MobileStore:
             conn.execute("PRAGMA secure_delete=ON")
             conn.execute('BEGIN EXCLUSIVE' if exclusive else 'BEGIN' if read_only else 'BEGIN IMMEDIATE')
             yield conn
+            if before_commit is not None:
+                before_commit()
             try:
                 conn.commit()
             except Exception:

@@ -26,7 +26,7 @@ def flow(enrollment, monkeypatch):
     def validate(config, db):
         assert db.connection.driver_connection.in_transaction
         origin = device_schedule.suspend_elapsed()
-        proof.admits = lambda *, wall, elapsed: 0 <= proof.age_seconds + elapsed() - origin < 180
+        proof.decision_wall = lambda *, wall, elapsed: wall() if 0 <= proof.age_seconds + elapsed() - origin < 180 else None
         return proof
     provider = SimpleNamespace(prepare_schedule_proof=lambda: True, validate_schedule_proof_locked=validate)
     monkeypatch.setattr(device_schedule, 'mobile_read_proof', provider)
@@ -209,14 +209,22 @@ def test_cli_schedule_through_native_receipt(flow):
         devices.list_items(ctx,'alarm')
 
 
+def retained_result(post):
+    claim, = post(routes.CLAIM_PATH, {'wait_seconds':0, 'allow_create':True, 'exclude':[]}).json()['requests']
+    payload = {k:claim[k] for k in ('id','item_id','operation','generation','lease_token')}
+    payload['receipt'] = dict(contract=1, requestId=claim['id'], operationId=claim['item_id'], kind='alarm',
+        state='scheduled', systemIdentifier='fixture', fireAt=claim['args']['fire_at'], timeZone='UTC',
+        authorization='authorized', error=None)
+    return payload
+
+
 def test_result_does_not_infer_absence_from_missing_queue(flow):
     from storage.mobile_store import MobileStore
     ctx, _, _, post = flow
-    req = create(ctx)
+    create(ctx)
+    payload = retained_result(post)
     with MobileStore(existing_only=True).transaction() as db:
         db.execute('ALTER TABLE channel_requests RENAME TO unavailable_requests')
-    payload = {'id':req['id'], 'item_id':req['id'], 'operation':'alarm.create', 'generation':1,
-               'lease_token':'fixture', 'receipt':{}}
     poll = post(routes.CLAIM_PATH, {'wait_seconds': 0, 'allow_create': True, 'exclude': []})
     assert poll.status_code == 503
     response = post(routes.RESULT_PATH, payload)

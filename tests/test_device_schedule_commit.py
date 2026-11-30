@@ -15,7 +15,7 @@ from core.mobile_health_contract import MobileError
 from storage import device_channel_registry as registry, device_request_store as queue
 from storage.db import get_cached_sqlite_engine
 from storage.mobile_store import MobileStore, mobile_store_path
-from tests.test_device_channel_schedule_flow import create, flow as flow
+from tests.test_device_channel_schedule_flow import create, flow as flow, retained_result
 from tests.test_device_channel_service import enrollment as enrollment
 from tests.test_device_schedule_admission import POLL
 from vibe import ui_device_channel_routes as routes
@@ -54,6 +54,46 @@ def test_wait_output_or_recovered_run_after_process_death(flow, tmp_path, entry,
         runs = db.execute(agent_runs.select().where(agent_runs.c.source_actor == 'device:'+rid)).mappings().all()
         assert [(r['id'], r['session_id']) for r in runs] == ([(row['callback_run'], 'source')] if owed else [])
     assert devices.show_request(ctx, rid)['request']['state'] == 'expired'
+
+
+@pytest.mark.parametrize('entry', ['inline', 'standalone'])
+@pytest.mark.parametrize('prior', ['pending','claimed','other_waiter'])
+def test_settlement_before_wait_reservation(flow, entry, prior):
+    from core.scheduled_tasks import TaskExecutionStore
+    from storage.models import agent_runs
+    ctx, _, _, post = flow
+    req = create(ctx)
+    payload = retained_result(post)
+    assert post(routes.RESULT_PATH, payload).json() == {'state':'done'}
+    def ownership():
+        with MobileStore(existing_only=True).transaction(read_only=True) as db:
+            return tuple(db.execute('SELECT continuation,waiter FROM channel_requests WHERE id=?',
+                                    (req['id'],)).fetchone())
+    if prior != 'pending':
+        with MobileStore(existing_only=True).transaction() as db:
+            db.execute('UPDATE channel_requests SET continuation=?,waiter=? WHERE id=?',
+                       ('claimed' if prior == 'claimed' else 'pending',
+                        'other' if prior == 'other_waiter' else None, req['id']))
+    before = ownership()
+    written = []
+    def write(response):
+        current = ownership()
+        if prior == 'pending':
+            assert current[0] == 'pending' and current[1]
+        else:
+            assert current == before
+        written.append(response['request'])
+    if entry == 'inline':
+        devices.run_with_output(write, devices.create_request, ctx, 'alarm.create',
+                                {'title':req['title'], 'at':req['fire_at']}, wait=10)
+    else:
+        devices.run_with_output(write, devices.wait_request, ctx, req['id'], 10)
+    assert [(r['id'],r['state']) for r in written] == [(req['id'],'done')]
+    assert ownership() == (('consumed',None) if prior == 'pending' else before)
+    if prior == 'pending':
+        recovery.recover(TaskExecutionStore())
+        with get_cached_sqlite_engine().connect() as db:
+            assert not db.execute(agent_runs.select().where(agent_runs.c.source_actor=='device:'+req['id'])).first()
 
 
 def test_exclusive_private_admission_cannot_outlive_clock(flow, monkeypatch):
@@ -257,8 +297,9 @@ def test_command_acceptance_begins_only_at_confirmed_private_commit(flow, monkey
     assert ids == ([accepted['id']] if after else [])
 
 
+@pytest.mark.parametrize('cleanup', ['ok','rollback','close'])
 @pytest.mark.parametrize('landed', [False, True])
-def test_unconfirmed_driver_commit_reports_no_id(flow, monkeypatch, landed):
+def test_unconfirmed_driver_commit_reports_no_id(flow, monkeypatch, landed, cleanup):
     ctx, _, _, _ = flow
     create(ctx)  # Initialize schema before installing the private-driver fault.
     orig_connect = sqlite3.connect
@@ -268,8 +309,19 @@ def test_unconfirmed_driver_commit_reports_no_id(flow, monkeypatch, landed):
                                                    ('%Unconfirmed%',)).fetchone():
                 if landed:
                     super().commit()
+                self.unconfirmed = True
                 raise sqlite3.OperationalError('commit reply unavailable')
             return super().commit()
+
+        def rollback(self):
+            if getattr(self, 'unconfirmed', False) and cleanup == 'rollback':
+                raise sqlite3.OperationalError('rollback unavailable')
+            return super().rollback()
+
+        def close(self):
+            super().close()
+            if getattr(self, 'unconfirmed', False) and cleanup == 'close':
+                raise sqlite3.OperationalError('close unavailable')
     def connect(database, *args, **kwargs):
         if str(database).startswith(mobile_store_path().absolute().as_uri() + '?mode=rw'):
             kwargs['factory'] = Fault
@@ -415,7 +467,8 @@ def test_only_successful_native_traffic_advances_activity(flow):
     claim, = post(routes.CLAIM_PATH,POLL).json()['requests']
     assert seen() > prior
     prior = age()
-    payload = {'id':req['id'],'phase':'waiting_for_user','lease_token':'bad'}
+    wrong_token = ('A' if claim['lease_token'][0] != 'A' else 'B') + claim['lease_token'][1:]
+    payload = {'id':req['id'],'phase':'waiting_for_user','lease_token':wrong_token}
     assert post(routes.PROGRESS_PATH,payload).status_code == 409 and seen() == prior
     assert post(routes.PROGRESS_PATH,{**payload,'lease_token':claim['lease_token']}).status_code == 200 and seen()>prior
     prior = age()
