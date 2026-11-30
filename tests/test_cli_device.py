@@ -356,7 +356,8 @@ NATIVE_ONLY = {
 #: Request reasons the service can set: native receipt states, phone errors, and its own.
 REASONS = ("user_denied", "permission_denied", "unsupported", "failed", "expired", "stale_context", "cancelled",
            "withdrawn", "link_revoked", "app_update_required", "user_declined", "protected_data_unavailable",
-           "capability_unavailable", "internal", "already_connected", "deadline_elapsed", "contract_unsupported")
+           "capability_unavailable", "internal", "already_connected", "deadline_elapsed", "contract_unsupported",
+           "item_not_managed")
 OPERATIONS = ("alarm.create", "alarm.cancel", "reminder.create", "reminder.cancel", "health.connect", "health.refresh")
 
 
@@ -482,8 +483,8 @@ def test_withdrawing_a_create_the_phone_already_claimed_does_not_say_it_is_gone(
 
 #: Reasons the service sets with each terminal state of an alarm or reminder request.
 TIMED_REASONS = {
-    "declined": (None, "user_denied", "permission_denied"),
-    "failed": (None, "unsupported", "failed", "stale_context", "app_update_required"),
+    "declined": (None, "user_denied", "permission_denied", "item_not_managed"),
+    "failed": (None, "unsupported", "failed", "stale_context", "app_update_required", "item_not_managed"),
     "expired": (None, "expired", "deadline_elapsed"),
     "canceled": (None, "withdrawn", "cancelled", "link_revoked"),
 }
@@ -512,6 +513,16 @@ def test_terminal_texts_claim_no_more_about_the_phone_than_the_service_knows():
                         assert not any(claim in claims for claim in CLAIMS_SET), (where, text)
                     if "unknown" in possible and reason in (None, "link_revoked"):
                         assert f"vibe device {capability.name} list" in text, (where, text)
+
+
+def test_cancel_for_an_item_the_phone_no_longer_manages_says_to_delete_it_there():
+    for capability in (cli_device.ALARM, cli_device.REMINDER):
+        for state in ("failed", "declined"):
+            text = cli_device.next_for_request(capability, {
+                "operation": f"{capability.name}.cancel", "capability": capability.name, "state": state,
+                "device": "My iPhone", "reason": "item_not_managed"})
+            assert "delete it there" in text and "Clock or Reminders" in text and capability.name in text
+            assert "still set" not in text and "again" not in text
 
 
 def test_item_lists_are_paged_like_every_other_list(monkeypatch, capsys):
@@ -571,7 +582,7 @@ def test_a_health_connect_that_did_not_finish_may_still_have_connected(state):
 NATIVE_SITES = {
     "admission_closed": {"precheck_redeem"},
     "binding_ticket_rate_limited": {"issue"},
-    "claim_mismatch": {"_request", "_scope", "consume", "require_lease", "_record_result"},
+    "claim_mismatch": {"_request", "_scope", "consume", "require_lease", "require_result_lease", "_record_result"},
     "credential_reused": {"issue"},
     "device_revoked": {"_install_link", "issue", "legacy_device", "_ensure_active", "authenticate",
                        "lookup_credential"},
@@ -587,7 +598,7 @@ NATIVE_SITES = {
     "poll_detached": {"private_writer", "_claim_scan", "_release", "_scan_reply", "claim_once", "decide"},
     "push_delivery_unavailable": {"_after_enqueue", "admit", "release", "decide"},
     "receipt_conflict": {"check_settlement"},
-    "receipt_mismatch": {"schedule_outcome", "_result_evidence", "result"},
+    "receipt_mismatch": {"schedule_outcome", "_result_evidence", "result", "require_result_lease"},
     "recovery_required": {"schedule_outcome"},
     "source_changed": {"_recover_link", "_request", "_scope", "approve", "consume", "publish"},
     "stale_seq": {"accept", "upload"},

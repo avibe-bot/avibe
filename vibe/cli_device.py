@@ -202,6 +202,11 @@ _TIMED_REQUEST_NEXT = {
         "This request was dropped because the phone's connection to Avibe ended, so whether it is on {device} is "
         "unknown: check `vibe device {capability} list` and tell the user."
     ),
+    # Arrives with the cutover's S1b PR (the instance side); no service code raises it yet.
+    "cancel:reason:item_not_managed": (
+        "The phone no longer manages this {capability}, for example after a sign-out there. It may still exist in "
+        "Clock or Reminders; Avibe cannot remove it, so tell the user to delete it there."
+    ),
     "cancel:declined": (
         "{device} did not confirm the removal, so whether it remains is unknown: check `vibe device {capability} list` "
         "and tell the user."
