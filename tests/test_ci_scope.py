@@ -457,8 +457,9 @@ IDENTITY_PRODUCERS = {'ui-browser-checks', 'windows-control-ipc'}
     'vibe/binding_admission.py', 'vibe/personal_claims.py', 'core/agent_auth_service.py',
     'vibe/ui_server.py', 'vibe/authorization.py', 'vibe/remote_access.py',
     'storage/resource_access_service.py', 'storage/remote_access_authorization_service.py',
-    'vibe/account_session_revoke.py', 'vibe/device_metadata.py',
+    'vibe/account_session_revoke.py', 'vibe/account_signout_worker.py', 'vibe/device_metadata.py',
     'storage/device_registry.py', 'storage/device_account_signout.py', 'storage/device_activity.py',
+    'storage/device_health_owner_checks.py',
     'vibe/ui_compat.py', 'vibe/declared_proxy.py', 'vibe/direct_ingress.py', 'vibe/network_position.py', 'vibe/instance_address.py',
     'config/v2_config.py', 'storage/lock.py', 'storage/db.py', 'storage/models.py',
     'vibe/runtime.py', 'config/atomic_io.py', 'core/agent_core/tools/windows_files.py',
@@ -481,6 +482,9 @@ def test_unrelated_paths_do_not_admit_identity_by_name(path):
 def test_admission_unions_with_other_named_proofs():
     from scripts.ci_fast_pr import LINUX, selected
 
+    assert selected(scope('vibe/account_signout_worker.py', 'storage/device_health_owner_checks.py')) == (
+        {'identity'}, LINUX | IDENTITY_PRODUCERS,
+    )
     assert selected(scope('storage/db.py', 'storage/alembic/env.py', 'ios/Avibe/App.swift')) == (
         {'identity', 'migration', 'ios'}, LINUX | IDENTITY_PRODUCERS | {'install-upgrade-shards', 'ios-shell'},
     )
