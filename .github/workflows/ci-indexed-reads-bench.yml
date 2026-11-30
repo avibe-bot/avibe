@@ -9,14 +9,14 @@ permissions:
   contents: read
 
 jobs:
-  index-attribution:
+  audit-final-verification:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 30
     permissions:
       contents: read
     env:
       BASE_REF: "28852fd47830ef2dd5e6ab55e03e5e2f333b6a70"
-      CANDIDATE_REF: "65571b4ba20c9075db16af3319997e6b135bc4b0"
+      CANDIDATE_REF: "3d210b29c05f38f57258475d16d8eb85c775eb4d"
     steps:
       - name: Checkout harness branch
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -54,31 +54,46 @@ jobs:
           printf '%s\n' '<!doctype html><html><body></body></html>' > ui/dist/index.html
           uv sync --locked --no-install-project
 
-      - name: Run isolated per-index attribution (10k / 100k / 1M)
+      - name: Run audit-scale storage comparison (26 paths incl. all-platform CTE & memo check)
         run: |
           mkdir -p artifacts
-          candidate/.venv/bin/python harness/scripts/bench_index_attribution.py run \
+          candidate/.venv/bin/python harness/scripts/bench_indexed_reads.py compare \
             --base "$GITHUB_WORKSPACE/base" \
             --candidate "$GITHUB_WORKSPACE/candidate" \
-            --preset ci \
-            --groups all \
+            --preset audit \
             --warmup 2 \
-            --iterations 7 \
-            --insert-batch 2000 \
-            --insert-rounds 7 \
+            --iterations 9 \
             --python "$GITHUB_WORKSPACE/candidate/.venv/bin/python" \
-            --json-out "$GITHUB_WORKSPACE/artifacts/index_attribution.json" \
-            --md-out "$GITHUB_WORKSPACE/artifacts/index_attribution.md" \
+            --json-out "$GITHUB_WORKSPACE/artifacts/audit_compare.json" \
+            --md-out "$GITHUB_WORKSPACE/artifacts/audit_compare.md" \
             --quiet
-          head -n 250 artifacts/index_attribution.md
-          cat artifacts/index_attribution.md >> "$GITHUB_STEP_SUMMARY"
+          head -n 60 artifacts/audit_compare.md
+          head -n 120 artifacts/audit_compare.md >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload per-index attribution artifacts
+      - name: Run audit-scale HTTP route addendum (real GET /api/inbox & POST mark-read handlers)
+        run: |
+          candidate/.venv/bin/python harness/scripts/bench_http_routes_addendum.py compare \
+            --base "$GITHUB_WORKSPACE/base" \
+            --candidate "$GITHUB_WORKSPACE/candidate" \
+            --preset audit \
+            --warmup 2 \
+            --iterations 9 \
+            --python "$GITHUB_WORKSPACE/candidate/.venv/bin/python" \
+            --json-out "$GITHUB_WORKSPACE/artifacts/http_routes_addendum.json" \
+            --md-out "$GITHUB_WORKSPACE/artifacts/http_routes_addendum.md" \
+            --quiet
+          head -n 45 artifacts/http_routes_addendum.md
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          head -n 80 artifacts/http_routes_addendum.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload final audit & HTTP route artifacts
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: indexed-reads-per-index-attribution
+          name: indexed-reads-final-3d210b29
           path: |
-            artifacts/index_attribution.json
-            artifacts/index_attribution.md
+            artifacts/audit_compare.json
+            artifacts/audit_compare.md
+            artifacts/http_routes_addendum.json
+            artifacts/http_routes_addendum.md
           if-no-files-found: warn

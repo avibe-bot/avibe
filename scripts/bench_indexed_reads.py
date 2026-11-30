@@ -1854,6 +1854,36 @@ def _worker_run_suite(config_path: Path, output_path: Path) -> None:
                 "unread_by_scope_2types",
                 lambda c: messages_service.unread_counts(c, platform="avibe"),
             )
+            _run_direct(
+                "unread_by_session_all_platforms_1type",
+                lambda c: messages_service.unread_counts_by_session(c, platform=None),
+            )
+            _run_with_unread_types(
+                ("result", "error"),
+                "unread_by_session_all_platforms_2types",
+                lambda c: messages_service.unread_counts_by_session(c, platform=None),
+            )
+            _run_with_unread_types(
+                ("result", "error"),
+                "unread_by_scope_all_platforms_2types",
+                lambda c: messages_service.unread_counts(c, platform=None),
+            )
+            # Memo path regression check (test_only_what_a_person_typed_is_offered_to_the_memo)
+            from modules.agents.vibey.context import VibeyContextHost
+
+            memo_host = VibeyContextHost(engine, environment=lambda _: {})
+            with engine.connect() as _mc:
+                memo_ids = [
+                    r[0]
+                    for r in _mc.execute(
+                        select(messages.c.id).where(messages.c.type == "user").limit(3)
+                    ).all()
+                ] + ["msg_missing"]
+            _run_store(
+                "memo_user_messages",
+                engine,
+                lambda: memo_host.user_messages(memo_ids),
+            )
 
             # --- Harness list_runs_page ---
             _run_store(
