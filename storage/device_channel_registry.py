@@ -70,8 +70,9 @@ def digest(value: str) -> str:
     return hashlib.sha256(value.encode('ascii')).hexdigest()
 
 
-def scoped(table, owner: Owner, device=None):
-    terms = [table.c.binding == owner.binding, table.c.subject == owner.subject,
+def scoped(table, owner: Owner, device=None, *, link_subject=None):
+    subject = owner.subject if link_subject is None else link_subject
+    terms = [table.c.binding == owner.binding, table.c.subject == subject,
              table.c.instance_id == owner.instance]
     if device is not None:
         terms.append(table.c.device_id == device)
@@ -120,19 +121,25 @@ def known_device(conn, credential, now):
     return row
 
 
-def require_owner(row, owner):
-    if not owner.subject or (row['binding'], row['instance_id'], row['subject'], row['pairing_epoch']) != (
-            owner.binding, owner.instance, owner.subject, owner.pairing_epoch):
+def require_pairing(row, owner):
+    if not owner.subject or (row['binding'], row['instance_id'], row['pairing_epoch']) != (
+            owner.binding, owner.instance, owner.pairing_epoch):
         raise MobileError('instance_not_eligible', 403)
 
 
-def issuer(conn, owner, sid, now):
+def require_owner(row, owner):
+    require_pairing(row, owner)
+    if row['subject'] != owner.subject:
+        raise MobileError('instance_not_eligible', 403)
+
+
+def issuer(conn, binding, subject, sid, now):
     from storage.models import state_meta
     from storage.remote_access_authorization_service import REVOKED_BROWSER_SESSION_KEY_PREFIX
-    if not sid or not owner.subject or device_registry.binding_retired(conn, owner.binding):
+    if not sid or not subject or device_registry.binding_retired(conn, binding):
         raise MobileError('instance_not_eligible', 403)
     row = conn.execute(select(sessions).where(
-        sessions.c.session_id == sid, sessions.c.binding == owner.binding, sessions.c.subject == owner.subject,
+        sessions.c.session_id == sid, sessions.c.binding == binding, sessions.c.subject == subject,
         sessions.c.kind == 'iphone_app', sessions.c.identity_source == 'installation', sessions.c.cookie_exp > now,
         sessions.c.expires_at > now, ~select(state_meta.c.key).where(
             state_meta.c.key == REVOKED_BROWSER_SESSION_KEY_PREFIX + sid).exists())).mappings().first()
@@ -141,12 +148,16 @@ def issuer(conn, owner, sid, now):
     return row
 
 
-def issue(conn, owner, sid, now, *, challenge=None, consent=None, rotate=False):
-    device = issuer(conn, owner, sid, now)['device_id']
-    link = conn.execute(select(links).where(scoped(links, owner, device))).mappings().first()
+def issue(conn, owner, subject, sid, now, *, challenge=None, consent=None, rotate=False):
+    installation = issuer(conn, owner.binding, subject, sid, now)
+    if consent is not None and subject != owner.subject:
+        raise MobileError('instance_not_eligible', 403)
+    device = installation['device_id']
+    link_scope = scoped(links, owner, device, link_subject=subject)
+    link = conn.execute(select(links).where(link_scope)).mappings().first()
     if link and link['revoked_at'] is None and link['last_seen'] <= now - IDLE:
-        revoke(conn, scoped(links, owner, device), now)
-        link = conn.execute(select(links).where(scoped(links, owner, device))).mappings().one()
+        revoke(conn, link_scope, now)
+        link = conn.execute(select(links).where(link_scope)).mappings().one()
     kind = 'link' if consent is None else 'consent'
     key = and_(codes.c.issuer_sid == sid, codes.c.kind == kind)
     recent = conn.execute(select(codes.c.window_start, codes.c.issued).where(key)).first()
@@ -169,7 +180,7 @@ def issue(conn, owner, sid, now, *, challenge=None, consent=None, rotate=False):
         if not reserved.rowcount:
             raise MobileError('credential_reused', 409)
     values = dict(digest=digest(raw), challenge=challenge, binding=owner.binding, instance_id=owner.instance,
-                  subject=owner.subject, pairing_epoch=owner.pairing_epoch, device_id=device, epoch=link['epoch'] if link else None,
+                  subject=subject, pairing_epoch=owner.pairing_epoch, device_id=device, epoch=link['epoch'] if link else None,
                   prior_digest=link['credential_hash'] if link else None, expires_at=now+120, window_start=window,
                   issued=count+1, request_id=consent[0] if consent else None, scope_digest=consent[1] if consent else None,
                   grant_revision=link['grant_revision'] if consent else None)
@@ -204,11 +215,12 @@ def precheck_redeem(conn, code_value, candidate, prior, now):
 
 def redeem(conn, owner, code_value, candidate, prior, now):
     code, candidate_digest = precheck_redeem(conn, code_value, candidate, prior, now)
-    require_owner(code, owner)
-    installation = issuer(conn, owner, code['issuer_sid'], now)
+    require_pairing(code, owner)
+    subject = code['subject']
+    installation = issuer(conn, owner.binding, subject, code['issuer_sid'], now)
     if installation['device_id'] != code['device_id']:
         raise MobileError('device_unauthorized', 401)
-    key = scoped(links, owner, installation['device_id'])
+    key = scoped(links, owner, installation['device_id'], link_subject=subject)
     old = conn.execute(select(links).where(key)).mappings().first()
     if (old['epoch'] if old else None, old['credential_hash'] if old else None) != (code['epoch'], code['prior_digest']):
         raise MobileError('link_changed', 409)
@@ -219,7 +231,7 @@ def redeem(conn, owner, code_value, candidate, prior, now):
     if active and old['last_seen'] <= now-IDLE:
         raise MobileError('device_revoked', 403)
     if active:
-        require_owner(old, owner)
+        require_pairing(old, owner)
     epoch = old['epoch'] if active else secrets.token_hex(16)
     common = dict(credential_hash=candidate_digest, last_seen=now, display_name=installation['display_name'])
     if active:
@@ -228,7 +240,7 @@ def redeem(conn, owner, code_value, candidate, prior, now):
         values = dict(instance_id=owner.instance, pairing_epoch=owner.pairing_epoch, epoch=epoch, revoked_at=None,
                       manifest=None, grant_revision=0, grant_id=None, health_device_id=None,
                       poll_id=None, poll_until=None, **common)
-        stmt = insert(links).values(binding=owner.binding, subject=owner.subject, device_id=installation['device_id'], **values)
+        stmt = insert(links).values(binding=owner.binding, subject=subject, device_id=installation['device_id'], **values)
         conn.execute(stmt.on_conflict_do_update(index_elements=['binding','subject','device_id'], set_=values))
     conn.execute(digests.update().where(digests.c.digest == candidate_digest).values(state='installed'))
     if active:

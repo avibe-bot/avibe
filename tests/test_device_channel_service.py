@@ -70,7 +70,7 @@ def test_signed_issue_native_redeem_manifest_and_retire(enrollment, monkeypatch)
 
 def test_ineligible_observation_and_repair_during_get_do_not_issue(enrollment, monkeypatch):
     _, challenge = candidate()
-    monkeypatch.setattr(devices,'live_owner',lambda c: {'id':'instance','owner_subject':'other'})
+    monkeypatch.setattr(devices,'live_owner',lambda c: {'id':'another-instance','owner_subject':'person'})
     with pytest.raises(MobileError,match='instance_not_eligible'):
         devices.issue_link(enrollment,'instance',{'challenge':challenge})
     epoch = ['first']
@@ -83,28 +83,28 @@ def test_ineligible_observation_and_repair_during_get_do_not_issue(enrollment, m
         devices.issue_link(enrollment,'instance',{'challenge':challenge})
 
 
-def test_transfer_commits_revocation_even_when_request_is_refused(enrollment, monkeypatch):
+def test_transfer_ends_old_credentials_but_an_accepted_sid_can_enroll_again(enrollment, monkeypatch):
     token, challenge = candidate()
     code = devices.issue_link(enrollment, 'instance', {'challenge': challenge})['code']
     devices.redeem_link({'code': code, 'credential': token}, None)
     replacement, challenge = candidate()
     pending = devices.issue_link(enrollment, 'instance', {'challenge': challenge, 'mode': 'rotate'})['code']
     monkeypatch.setattr(devices, 'live_owner', lambda _: {'id': 'instance', 'owner_subject': 'successor'})
-    with pytest.raises(MobileError):
-        devices.issue_link(enrollment, 'instance', {'challenge': candidate()[1]})
-    monkeypatch.setattr(devices, 'live_owner', lambda _: {'id': 'instance', 'owner_subject': 'person'})
-    devices.issue_link(enrollment, 'instance', {'challenge': candidate()[1]})
-    with pytest.raises(MobileError, match='link_revoked'):
-        devices.report_manifest(token, {})
+    # The precheck succeeds; the live observation then retires the old pool. Refusing
+    # this redemption must not roll back that retirement or require SID invalidation.
     with pytest.raises(MobileError, match='device_unauthorized'):
         devices.redeem_link({'code': pending, 'credential': replacement}, token)
+    with pytest.raises(MobileError, match='link_revoked'):
+        devices.report_manifest(token, {})
+    fresh, challenge = candidate()
+    code = devices.issue_link(enrollment, 'instance', {'challenge': challenge})['code']
+    devices.redeem_link({'code': code, 'credential': fresh}, None)
 
 
 def test_older_observation_cannot_authorize_after_newer_transfer(enrollment, monkeypatch):
     def observe_newer(_):
         monkeypatch.setattr(devices, 'live_owner', lambda _: {'id': 'instance', 'owner_subject': 'successor'})
-        with pytest.raises(MobileError, match='instance_not_eligible'):
-            devices.issue_link(enrollment, 'instance', {'challenge': candidate()[1]})
+        devices.issue_link(enrollment, 'instance', {'challenge': candidate()[1]})
         return {'id': 'instance', 'owner_subject': 'person'}
 
     monkeypatch.setattr(devices, 'live_owner', observe_newer)
@@ -140,12 +140,63 @@ def test_delayed_contrary_observation_commits_retirement_without_replacing_owner
             registry.precheck_redeem(db, pending, replacement, token, int(time.time()))
 
 
+@pytest.mark.parametrize('instance,binding', [('foreign', 'binding'), ('instance', 'foreign')])
+def test_foreign_signed_scope_cannot_issue(enrollment, instance, binding, monkeypatch):
+    viewer = (binding, *enrollment[1:])
+    monkeypatch.setattr(devices, 'live_owner', lambda _: pytest.fail('unexpected Cloud call'))
+    with pytest.raises(MobileError, match='instance_not_eligible'):
+        devices.issue_link(viewer, instance, {'challenge': candidate()[1]})
+
+
 def test_pairing_change_invalidates_pending_issuance(enrollment, monkeypatch):
     token, challenge = candidate()
     code = devices.issue_link(enrollment, 'instance', {'challenge': challenge})['code']
     monkeypatch.setattr(devices, 'pairing_epoch', lambda _: 'next')
     with pytest.raises(MobileError, match='device_unauthorized'):
         devices.redeem_link({'code': code, 'credential': token}, None)
+
+
+def test_two_accounts_linking_one_installation_keep_independent_credentials(enrollment):
+    from storage import device_channel_registry as registry, device_registry
+
+    now = int(time.time())
+    report = {'installation_id': 'same-hardware', 'kind': 'iphone_app', 'display_name': 'One phone'}
+    viewers = []
+    for subject in ['a', 'b']:
+        sid = 'signed-' + subject
+        with get_cached_sqlite_engine().begin() as db:
+            db.execute(remote_device_sessions.insert().values(session_id=sid, binding='binding', subject=subject,
+                email='fixture@example.invalid', login_role='editor', device_id=sid, identity_source='session',
+                kind='browser', signed_in_at=now, last_active_at=now, cookie_exp=now+900, expires_at=now+900))
+        assert device_registry.describe_self('binding', subject, sid, report, now) == 200
+        viewers.append(('binding', subject, False, sid))
+
+    def issue_for(viewer, *, rotate=False):
+        token, challenge = candidate()
+        data = {'challenge': challenge, **({'mode': 'rotate'} if rotate else {})}
+        return token, devices.issue_link(viewer, 'instance', data)['code']
+
+    a, b = viewers
+    token_a, code_a = issue_for(a)
+    token_b, code_b = issue_for(b)  # A different issuer is not an instance transfer.
+    link_a = devices.redeem_link({'code': code_a, 'credential': token_a}, None)
+    # A's bearer is not adoption authority for B's signed installation.
+    with pytest.raises(MobileError, match='device_unauthorized'):
+        devices.redeem_link({'code': code_b, 'credential': token_b}, token_a)
+    link_b = devices.redeem_link({'code': code_b, 'credential': token_b}, None)
+    assert link_a['device_id'] != link_b['device_id'] and link_a['link_epoch'] != link_b['link_epoch']
+    replacement, admission = issue_for(b, rotate=True)
+    rotation = {'code': admission, 'credential': replacement}
+    with pytest.raises(MobileError, match='link_exists'):
+        devices.redeem_link(rotation, token_a)
+    assert devices.redeem_link(rotation, token_b) == link_b
+    with get_cached_sqlite_engine().begin() as db:
+        db.exec_driver_sql('BEGIN IMMEDIATE')
+        assert registry.close_admission(db, token_a, now, code=admission) == []
+        assert registry.known_device(db, token_a, now)['subject'] == 'a'
+        assert registry.known_device(db, replacement, now)['subject'] == 'b'
+        registry.close_admission(db, replacement, now)
+        assert registry.known_device(db, token_a, now)['epoch'] == link_a['link_epoch']
 
 
 def test_invalid_prior_never_prepares_proof_or_opens_private_store(enrollment, monkeypatch):

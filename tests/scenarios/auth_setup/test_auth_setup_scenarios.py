@@ -2104,7 +2104,7 @@ def device_owner_permissions(monkeypatch):
     grants = dict(_REMOTE_SESSION_OWNER_CLAIMS)
 
     def device_request(cfg, method, suffix, payload, **_):
-        assert (method, suffix, payload['sub']) == ('POST', 'authorization-context', 'owner-1')
+        assert (method, suffix, payload['sub']) == ('POST', 'authorization-context', grants.get('sub', 'owner-1'))
         return {**grants, **payload, 'instance_kind': 'personal'}
 
     monkeypatch.setattr(remote_access, '_device_json_request', device_request)
@@ -2192,7 +2192,8 @@ def test_device_account_signout_from_verified_exchange(monkeypatch, tmp_path, ca
 
 
 
-def test_signed_owner_reports_iphone_and_enrolls_then_withdraws_channel(monkeypatch, tmp_path, device_owner_permissions):
+@pytest.mark.parametrize('role', ['viewer', 'editor', 'member', 'owner'])
+def test_signed_account_reports_iphone_and_enrolls_then_withdraws_channel(monkeypatch, tmp_path, device_owner_permissions, role):
     """Scenario: AUTH-SETUP-935. The cookie, installation report and channel registry are real."""
     import base64
     import hashlib
@@ -2216,8 +2217,11 @@ def test_signed_owner_reports_iphone_and_enrolls_then_withdraws_channel(monkeypa
     page, native = app.test_client(), app.test_client()
     origin = cloud.public_url
     authorize = httpx.URL(page.get('/auth/login?next=/inbox', base_url=origin).headers['Location'])
-    claims = {**_REMOTE_SESSION_OWNER_CLAIMS, 'iss': cloud.issuer, 'aud': cloud.client_id,
-              'sub': 'owner-1', 'email': 'owner@example.com', 'email_verified': True,
+    subject = 'owner-1' if role == 'owner' else 'phone-account'
+    device_owner_permissions.update(sub=subject, vibe_instance_role=role,
+                                    vibe_instance_access_source='owner' if role == 'owner' else 'email')
+    claims = {**device_owner_permissions, 'iss': cloud.issuer, 'aud': cloud.client_id,
+              'email': 'phone@example.invalid', 'email_verified': True,
               'nonce': authorize.params['nonce'], 'exp': int(time.time()) + 300}
     signed = jwt.encode(claims, key, algorithm='RS256')
     monkeypatch.setattr(remote_access.requests, 'post', lambda *a, **kw: SimpleNamespace(
@@ -2247,8 +2251,14 @@ def test_signed_owner_reports_iphone_and_enrolls_then_withdraws_channel(monkeypa
     auth = {'Authorization': 'Bearer ' + credential}
     manifest = {'contract': 1, 'app_version': '1', 'os_version': '1', 'timezone': 'UTC',
                 'capabilities': {'alarm': 'authorized'}}
+    from core.handlers import devices
+    monkeypatch.setattr(devices, '_existing_store', lambda: pytest.fail('manifest opened private Health storage'))
     live = native.put(routes.MANIFEST_PATH, base_url=origin, headers=auth, json=manifest)
-    assert live.status_code == 200 and live.get_json()['link_epoch'] == redeemed.get_json()['link_epoch']
+    if role == 'owner':
+        assert live.status_code == 200 and live.get_json()['link_epoch'] == redeemed.get_json()['link_epoch']
+    else:
+        # The link is live, but this enrollment slice grants no manifest or Health read-through.
+        assert live.status_code == 403 and live.get_json() == {'ok': False, 'code': 'instance_not_eligible'}
     closed = native.delete(routes.LINK_PATH, base_url=origin, headers=auth)
     assert closed.status_code == 204 and not closed.content
     ended = native.put(routes.MANIFEST_PATH, base_url=origin, headers=auth, json=manifest)

@@ -78,16 +78,18 @@ def issue_link(viewer, instance, data):
     object_fields(data, {'challenge'}, {'mode'})
     if ('mode' in data and data['mode'] != 'rotate') or not isinstance(data['challenge'], str) or not registry.TOKEN.fullmatch(data['challenge']):
         raise MobileError('invalid_payload')
-    if not viewer or not viewer[2] or not viewer[3] or not instance:
+    if not viewer or not viewer[1] or not viewer[3] or not instance:
         raise MobileError('instance_not_eligible', 403)
     binding, subject, _, sid = viewer
-    expected = registry.Owner(binding, instance, subject, _scope(V2Config.load())[2])
+    expected = _scope(V2Config.load())
+    if (instance, binding) != expected[:2]:
+        raise MobileError('instance_not_eligible', 403)
     with get_cached_sqlite_engine().connect() as db:
-        registry.issuer(db, expected, sid, int(time.time()))
+        registry.issuer(db, binding, subject, sid, int(time.time()))
     with _live_transaction() as (db, owner, now):
-        if expected != owner:
+        if expected != (owner.instance, owner.binding, owner.pairing_epoch):
             raise MobileError('instance_not_eligible', 403)
-        return registry.issue(db, owner, sid, now, challenge=data['challenge'], rotate='mode' in data)
+        return registry.issue(db, owner, subject, sid, now, challenge=data['challenge'], rotate='mode' in data)
 
 
 def redeem_link(data, prior):
