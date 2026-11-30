@@ -457,17 +457,17 @@ final class HealthSyncCoordinator: ObservableObject {
     func accountEvent(_ event: HealthAccountEvent) {
         switch event {
         case .signedOut(let explicit):
-            HealthConsentJournal.clear(in: directory)
             if startupBindingUntrusted && !explicit {
                 guard protectedDataAvailable() else { return }
                 startupBindingUntrusted = false
             }
+            HealthConsentJournal.clear(in: directory)
             _ = beginCleanup(unregister: true)
         case .authorizationUnavailable:
             guard !cleanupPending else { return }
             // A consent over the device link only pauses: what is here (its
             // credentials, queued uploads, sync state) survives.
-            if connecting != nil, connectionAttempt?.preservesConnection != true, !linkConnecting {
+            if connecting != nil, connectionAttempt?.preservesConnection != true, linkConnectingID == nil {
                 _ = beginCleanup(unregister: true)
             } else { pauseAuthority() }
         case .authenticated(let accountID, let instances):
@@ -526,14 +526,15 @@ final class HealthSyncCoordinator: ObservableObject {
         }
     }
 
-    /// A `health.connect` over the device link is under way.
-    private var linkConnecting = false
+    /// The `health.connect` over the device link that is under way (its
+    /// attempt): only its owner retires the marker.
+    private var linkConnectingID: UUID?
 
     private func pauseAuthority() {
         authorizationPaused = true
         epoch = UUID()
         // An interrupted link consent ends its sheet; its work finds the epoch gone.
-        if linkConnecting { answerConsent(false) }
+        if linkConnectingID != nil { answerConsent(false) }
         if let attempt = connectionAttempt, attempt.preservesConnection {
             // An interrupted expansion retires only its foreground attempt.
             // Existing credentials, approval intent and durable uploads survive.
@@ -2506,9 +2507,9 @@ final class HealthSyncCoordinator: ObservableObject {
         }
         let attempt = UUID()
         connecting = attempt
-        linkConnecting = true
+        linkConnectingID = attempt
         defer {
-            linkConnecting = false
+            if linkConnectingID == attempt { linkConnectingID = nil }
             if connecting == attempt { connecting = nil }
             resumeAuthorizedConnection()
         }

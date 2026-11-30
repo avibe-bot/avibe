@@ -4115,6 +4115,25 @@ final class HealthSyncTests: XCTestCase {
         XCTAssertEqual(try HealthDeviceStore(directory: fixture.directory).state.channelGrant, Self.linkGrant)
     }
 
+    /// An implicit sign-out the protected-data guard declines to act on leaves
+    /// the consent record alone.
+    @MainActor
+    func testAnIgnoredSignOutLeavesTheConsentRecord() async throws {
+        let fixture = try coordinatorFixture()
+        fixture.coordinator.accountIDProvider = { "account-1" }
+        _ = try await runConnect(fixture, linkRequest(origin: fixture.origin.serialized), linkHooks(LinkProbe(), consent: .unavailable))
+        XCTAssertNotNil(HealthConsentJournal.read(in: fixture.directory))
+        // The start could not read its credentials (first unlock not done).
+        fixture.credentials.loadError = HealthCredentialReadError.status(errSecInteractionNotAllowed)
+        fixture.coordinator.captureStartupReadiness()
+        fixture.credentials.loadError = nil
+        fixture.coordinator.protectedDataAvailable = { false }
+        fixture.coordinator.accountEvent(.signedOut(explicit: false))
+        XCTAssertNotNil(HealthConsentJournal.read(in: fixture.directory), "an implicit sign-out of an unreadable start is not acted on")
+        fixture.coordinator.accountEvent(.signedOut(explicit: true))
+        XCTAssertNil(HealthConsentJournal.read(in: fixture.directory))
+    }
+
     /// Signing out removes a consent record left behind by an unanswered one.
     @MainActor
     func testSignOutRemovesAnUnansweredConsentsRecord() async throws {
