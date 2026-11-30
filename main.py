@@ -194,15 +194,15 @@ def main():
         if device_channel_release.SHIPS_V1:
             from vibe import device_cutover_handoff
 
-            previous = device_cutover_handoff.previous_service()
-        acquire_service_instance_lock()
+            # Born pinned, not an ordinary service handle promoted after scan.
+            storage_start = device_cutover_handoff.storage_start()
+        else:
+            acquire_service_instance_lock()
+            storage_start = nullcontext()
+        # Final release is a no-op if the shipping acquisition was refused.
         lock_acquired = True
-        # Only this start's own failure may be reported for it.
-        clear_service_start_failure()
-
-        # Only the candidate service owns this region. In a shipping build the
-        # guard covers the outer migration commit, not just the revision body.
-        with device_cutover_handoff.storage_start(previous) if device_channel_release.SHIPS_V1 else nullcontext():
+        with storage_start:
+            clear_service_start_failure()
             config = load_config()
             setup_logging(config.runtime.log_level)
             logger = logging.getLogger(__name__)

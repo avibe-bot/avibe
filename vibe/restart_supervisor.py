@@ -887,6 +887,23 @@ def _schedule_restart_locked(
         if python_executable
         else get_restart_invocation_command(vibe_path=vibe_path)
     )
+    join_path = None
+    if device_channel_release.SHIPS_V1:
+        from vibe.device_cutover_handoff import cut_state
+        from vibe.upgrade import restart_record_is_pending
+
+        if cut_state() != 'paired':
+            # This is a scheduling hint under the existing activation lock,
+            # never an exit witness. Keep launch identity out of HTTP status.
+            join_path = paths.get_runtime_dir() / 'device-restart-job.json'
+            join_key = {'launch': invocation, 'desktop': sorted(desktop_caller_provenance()),
+                        'delay': delay_seconds, 'prepare': prepare_show_runtime, 'trigger': trigger}
+            restart_path = runtime.get_restart_status_path()
+            active = runtime.read_json(restart_path) or {}
+            if (active.get('job_id') and restart_record_is_pending(active, restart_path)
+                    and runtime.read_json(join_path) == {'job_id': active['job_id'], 'key': join_key}):
+                return active
+            scope = 'all'
     command = [*invocation[:-1], "__restart-supervisor"] if invocation and invocation[-1] == "restart" else [
         *(invocation or ["vibe"]),
         "__restart-supervisor",
@@ -928,6 +945,8 @@ def _schedule_restart_locked(
     if trigger == "upgrade":
         record_install_restart_locked(job_id=job_id)
     _write_status(payload)
+    if join_path is not None:
+        runtime.write_json(join_path, {'job_id': job_id, 'key': join_key})
     try:
         with log_path.open("a", encoding="utf-8") as log:
             log.write(f"{_now_iso()} spawning restart supervisor job_id={job_id} delay_seconds={delay_seconds!r}\n")

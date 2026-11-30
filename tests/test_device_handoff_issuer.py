@@ -1,0 +1,158 @@
+"""Real service issuer and Alembic stamp; only enumerate test-owned processes."""
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import time
+
+import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.pool import NullPool
+
+from config import paths
+from storage import device_cutover as cut, migrations
+from storage.importer import ensure_sqlite_state
+from storage.mobile_store import MobileStore
+from tests.fixtures.device_handoff_graph import cut_graph
+from vibe import device_cutover_handoff as handoff, runtime
+
+pytestmark = pytest.mark.no_sqlite_template
+
+
+@pytest.mark.parametrize('fresh', [True, False], ids=['absent-registry', 'existing-registry'])
+def test_service_issues_on_real_exclusion_through_alembic_commit_and_pair(monkeypatch, tmp_path, fresh):
+    main = paths.get_sqlite_state_path()
+    if not fresh:
+        ensure_sqlite_state()
+        MobileStore()
+    monkeypatch.setattr(handoff.processes.psutil, 'pids', lambda: [os.getpid()])
+    with cut_graph(tmp_path) as revision:
+        try:
+            with handoff.storage_start():
+                guard = handoff.current_guard()
+                with pytest.raises(RuntimeError, match='borrowed'):
+                    runtime.release_service_instance_lock()
+                ordinary = create_engine(migrations.sqlite_url(main), poolclass=NullPool)
+                try:
+                    with ordinary.begin() as conn:
+                        conn.exec_driver_sql('BEGIN')
+                        with pytest.raises(cut.CutoverNotReady):
+                            cut.seal_schedule(conn, guard=guard)
+                finally:
+                    ordinary.dispose()
+                migrations.run_migrations(main, revision=revision)
+                assert handoff.cut_state() == 'main'
+                guard.require_live()
+            assert runtime.current_process_owns_service_instance()
+            with pytest.raises(cut.CutoverNotReady):
+                guard.require_live()
+            assert handoff.cut_state() == 'paired'
+            with closing(sqlite3.connect(main)) as db:
+                db.execute('BEGIN')
+                assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [(revision,)]
+                source = cut.open_paired_source(db)
+                assert (source.private is None) is fresh
+                assert (source.baseline / 'main.sqlite3').is_file()
+        finally:
+            runtime.release_service_instance_lock()
+        def unexpected(*_, **__):
+            pytest.fail('paired startup repeated discovery, a seal, or the private open')
+        monkeypatch.setattr(handoff.processes, 'discover', unexpected)
+        monkeypatch.setattr(cut, 'verify_sealed_source', unexpected)
+        monkeypatch.setattr(cut, '_private_input', unexpected)
+        try:
+            with handoff.storage_start():
+                with pytest.raises(handoff.DeviceNotReady):
+                    handoff.current_guard()
+        finally:
+            runtime.release_service_instance_lock()
+
+
+@pytest.mark.parametrize('fault', ['before-proof', 'after-main', 'after-private'])
+def test_dead_holder_never_leaves_admission_for_the_next_start(monkeypatch, tmp_path, fault):
+    # No listeners, signals, or machine-wide process inventory on a developer
+    # host. A dying test process exercises real SQLite and both kernel locks.
+    from tests.test_device_health_release_compat import phone_env
+
+    home = tmp_path / 'home'
+    home.mkdir(mode=0o700)
+    env = phone_env(home)
+    monkeypatch.setenv('AVIBE_HOME', env['AVIBE_HOME'])
+    ensure_sqlite_state()
+    MobileStore()
+    code = '''
+import os, sys
+from pathlib import Path
+from storage import device_cutover as cut, migrations
+from vibe import device_cutover_handoff as handoff
+from tests.fixtures.device_handoff_graph import cut_graph
+fault = sys.argv[1]
+handoff.processes.psutil.pids = lambda: [os.getpid()]
+if fault == 'before-proof':
+    handoff.processes.discover = lambda **kw: os._exit(71)
+if fault == 'after-private':
+    commit = cut._commit_private
+    def interrupted(*args):
+        commit(*args)
+        os._exit(71)
+    cut._commit_private = interrupted
+with cut_graph(Path(sys.argv[2])) as revision, handoff.storage_start():
+    migrations.run_migrations(revision=revision)
+    if fault == 'after-main':
+        os._exit(71)
+raise AssertionError('did not die at the selected boundary')
+'''
+    attempt = tmp_path/'interrupted'
+    attempt.mkdir()
+    root = Path(__file__).resolve().parents[1]
+    assert subprocess.run([sys.executable,'-c',code,fault,str(attempt)], cwd=root, env=env, timeout=40).returncode == 71
+    assert handoff.cut_state() == ('predecessor' if fault == 'before-proof' else 'main')
+    # The second issuer must discover an unrecorded retiree even after main or
+    # private committed. It gets a fresh proof; recovery cannot consume a receipt.
+    pkg = tmp_path/'retiree'/'vibe'
+    pkg.mkdir(parents=True)
+    (pkg/'__init__.py').touch()
+    (pkg/'ui_server.py').write_text('def run_ui_server():\n    pass\n')
+    with subprocess.Popen([sys.executable,'-c', 'from vibe.ui_server import run_ui_server; '
+                           'import sys; print("draining", flush=True); sys.stdin.readline()'],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, cwd=pkg.parent, env=env) as p:
+        monkeypatch.setattr(handoff.processes.psutil, 'pids', lambda: [p.pid,os.getpid()])
+        assert p.stdout.readline().strip() == 'draining'
+        def retire():
+            try:
+                deadline = time.monotonic() + 6
+                while True:
+                    status = handoff.local_status() or {}
+                    if status.get('reason') == 'waiting_for_previous_ui' and status.get('pid') == p.pid:
+                        break
+                    assert time.monotonic() < deadline
+                    time.sleep(.01)
+                assert not list(paths.get_state_dir().glob('mobile/baseline-*'))
+                assert handoff.cut_state() == ('predecessor' if fault == 'before-proof' else 'main')
+            finally:
+                p.stdin.close()
+                p.wait(timeout=5)
+        original = cut._connect
+        def observed(path, mode):
+            if path.parent.name == 'mobile':
+                assert p.poll() is not None, 'recovery-capable private open before retiree exited'
+            return original(path, mode)
+        monkeypatch.setattr(cut, '_connect', observed)
+        try:
+            with ThreadPoolExecutor(1) as worker, cut_graph(tmp_path/'retry') as revision:
+                done = worker.submit(retire)
+                with handoff.storage_start():
+                    assert p.poll() is not None
+                    if fault == 'before-proof':
+                        migrations.run_migrations(revision=revision)
+                    else:
+                        assert handoff.cut_state() == 'paired'  # recovery before ordinary store construction
+                done.result(timeout=6)
+            assert handoff.cut_state() == 'paired'
+        finally:
+            runtime.release_service_instance_lock()
+            if not p.stdin.closed:
+                p.stdin.close()

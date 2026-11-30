@@ -19,6 +19,12 @@ from vibe import device_cutover_handoff as handoff, runtime
 pytestmark = pytest.mark.no_sqlite_template
 
 
+@pytest.fixture(autouse=True)
+def shipping_candidate(monkeypatch):
+    from core import device_channel_release
+    monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
+
+
 def test_startup_classifies_authoritative_registry_without_creating_a_private_store():
     db_path = paths.get_sqlite_state_path()
     assert handoff.cut_state() == 'initial'
@@ -38,6 +44,12 @@ def test_startup_classifies_authoritative_registry_without_creating_a_private_st
             handoff.cut_state()
         db.execute("INSERT INTO state_meta VALUES('device.storage.cut.v1', ?)", (json.dumps({'phase': 'main'}),))
         db.commit()
+        with pytest.raises(handoff.InvalidCutoverState):
+            handoff.cut_state()  # A phase string is not a valid data receipt.
+        info = db_path.stat()
+        record = {'phase': 'main', 'cut': 'ab'*16, 'main_file': [info.st_dev,info.st_ino], 'file': None}
+        db.execute("UPDATE state_meta SET value_json=? WHERE key='device.storage.cut.v1'", (json.dumps(record),))
+        db.commit()
         assert handoff.cut_state() == 'main'
         db.execute('CREATE TABLE alembic_version(version_num TEXT PRIMARY KEY)')
         db.execute("DELETE FROM state_meta WHERE key='compatibility_epoch'")
@@ -51,11 +63,10 @@ def test_cannot_enter_storage_behind_an_inaccessible_predecessor(monkeypatch):
     def unknown(**_):
         raise handoff.processes.CoverageUnknown
     monkeypatch.setattr(handoff.processes, 'discover', unknown)
-    monkeypatch.setattr(handoff, '_storage_scope', lambda *_: pytest.fail('issued from an incomplete inventory'))
-    runtime.acquire_service_instance_lock()
+    monkeypatch.setattr(handoff.admission, 'CutoverAdmissionGuard', lambda *_: pytest.fail('issued before exit'))
     try:
         with pytest.raises(handoff.DeviceNotReady):
-            with handoff.storage_start(set()):
+            with handoff.storage_start():
                 pytest.fail('performed database preparation')
     finally:
         runtime.release_service_instance_lock()
@@ -93,12 +104,7 @@ sys.stdin.readline()
             assert child.stdout.readline().strip() == 'unlocked'
             assert not handoff.previous_service()
             monkeypatch.setattr(handoff.psutil, 'pids', lambda: [os.getpid(), child.pid])
-            runtime.acquire_service_instance_lock()
             class BoundaryReached(Exception): pass
-            def at_storage(_gate):
-                assert child.poll() is not None
-                raise BoundaryReached
-            monkeypatch.setattr(handoff, '_storage_scope', at_storage)
             def let_worker_finish():
                 try:
                     deadline = time.monotonic() + 5
@@ -113,8 +119,10 @@ sys.stdin.readline()
                 with ThreadPoolExecutor(1) as pool:
                     finished = pool.submit(let_worker_finish)
                     with pytest.raises(BoundaryReached):
-                        with handoff.storage_start(set()):
-                            pytest.fail('reached a migration instead of the storage boundary')
+                        with handoff.storage_start():
+                            assert child.poll() is not None
+                            handoff.current_guard().require_live()
+                            raise BoundaryReached
                     finished.result(timeout=5)
             finally:
                 runtime.release_service_instance_lock()
@@ -155,7 +163,7 @@ def test_contended_start_rechecks_state_in_canonical_lock_order(monkeypatch):
     state = iter(('main', 'paired'))
     monkeypatch.setattr(handoff, 'cut_state', lambda: next(state))
     monkeypatch.setattr(handoff.processes, 'discover', lambda **_: pytest.fail('rediscovered for a paired registry'))
-    monkeypatch.setattr(handoff, '_storage_scope', lambda _: pytest.fail('resealed a paired registry'))
+    monkeypatch.setattr(handoff.admission, 'CutoverAdmissionGuard', lambda *_: pytest.fail('issued on paired state'))
     def hold_ui():
         with runtime.ui_start_exclusion():
             entered.set()
@@ -169,8 +177,7 @@ def test_contended_start_rechecks_state_in_canonical_lock_order(monkeypatch):
         holder = pool.submit(hold_ui)
         try:
             assert entered.wait(5)
-            runtime.acquire_service_instance_lock()
-            with handoff.storage_start(set()):
+            with handoff.storage_start():
                 assert released.is_set() and runtime.current_process_owns_service_instance()
                 with pytest.raises(handoff.DeviceNotReady):
                     handoff.current_guard()
@@ -200,16 +207,16 @@ def test_active_job_waits_for_known_retiree_not_a_respawning_source(monkeypatch,
     job = {'stage_durations': {'wait_service_lock_release_seconds': 0} if stop_finished else {}}
     monkeypatch.setattr(handoff, '_active_supervisor', lambda: job)
     monkeypatch.setattr(handoff.processes, 'has_container_ui_supervisor', lambda g: g == p and container)
-    monkeypatch.setattr(handoff, '_storage_scope', lambda _: pytest.fail('unverified storage admission'))
-    runtime.acquire_service_instance_lock()
+    monkeypatch.setattr(handoff.admission, 'CutoverAdmissionGuard', lambda *_: pytest.fail('unverified admission'))
     try:
         if unknown:
             with pytest.raises(handoff.DeviceNotReady):
-                with handoff.storage_start(set()):
+                with handoff.storage_start():
                     pytest.fail('started private work behind a respawning listener')
             assert handoff.local_status()['reason'] == 'coverage_unknown'
             assert not p.exited()
         else:
+            runtime.acquire_service_instance_lock()
             handoff._drain(set())
             assert p.exited()
     finally:
@@ -289,6 +296,67 @@ def test_local_wait_status_expires_with_its_writer_and_never_enters_shared_statu
     monkeypatch.setattr(runtime, 'process_start_token', lambda _pid: 'different-writer')
     assert cli.cmd_status() == 0
     assert 'device_upgrade' not in shown[-1]
+
+
+def test_repeated_owed_restart_requests_join_one_job_but_not_a_different_target(monkeypatch, tmp_path):
+    from core import device_channel_release
+    from vibe import restart_supervisor as supervisor
+
+    monkeypatch.setenv('AVIBE_HOME', str(tmp_path/'instance'))
+    monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
+    monkeypatch.setattr(supervisor, 'outside_desktop_session', lambda: False)
+    monkeypatch.setattr(supervisor, '_read_recorded_pid', lambda: None)
+    monkeypatch.setattr(supervisor, 'get_restart_environment', lambda **_: {})
+    monkeypatch.setattr(supervisor, 'desktop_caller_provenance', frozenset)
+    spawned = []
+    def spawn(argv, **kwargs):
+        spawned.append(argv)
+        return SimpleNamespace(pid=24)
+    monkeypatch.setattr(supervisor.subprocess, 'Popen', spawn)
+    barrier = threading.Barrier(2)
+    def submit(scope):
+        barrier.wait(timeout=5)
+        return supervisor.schedule_restart(trigger='test', scope=scope, python_executable=sys.executable)
+    with ThreadPoolExecutor(2) as pool:
+        a, b = pool.map(submit, ('all','service'))
+    assert a['job_id'] == b['job_id'] and a['scope'] == b['scope'] == 'all'
+    assert len(spawned) == 1
+    other = supervisor.schedule_restart(trigger='test', scope='service', python_executable=str(tmp_path/'other-python'))
+    assert other['job_id'] != a['job_id'] and len(spawned) == 2
+
+
+def test_direct_candidate_abandons_gate_before_request_and_never_uses_stop_receipt(monkeypatch):
+    from vibe import restart_supervisor as supervisor
+
+    # No real process or signal: the stop boundary sees the original role/birth
+    # selection, but can take the gate and cannot borrow a storage grant.
+    ui = handoff.processes.Generation(71, 'old-ui', 'ui')
+    tick = iter(range(10))
+    monkeypatch.setattr(handoff, 'time', SimpleNamespace(monotonic=lambda: next(tick), sleep=lambda _: None))
+    monkeypatch.setattr(handoff, '_role_pids', lambda: {'ui': ui.pid, 'service': os.getpid()})
+    monkeypatch.setattr(handoff.processes, 'recorded_pids', lambda: {ui.pid})
+    monkeypatch.setattr(handoff.processes, 'discover', lambda **_: {ui})
+    monkeypatch.setattr(handoff.processes.Generation, 'exited', lambda _: False)
+    monkeypatch.setattr(handoff, '_active_supervisor', lambda: None)
+    # No OS lookup ever touches the synthetic pid. Other identities are real.
+    proc, start = handoff.psutil.Process, runtime.process_start_token
+    monkeypatch.setattr(handoff.psutil, 'Process', lambda pid=None: SimpleNamespace(status=lambda: 'sleeping')
+                        if pid == ui.pid else proc(pid))
+    monkeypatch.setattr(runtime, 'process_start_token', lambda pid: ui.start if pid == ui.pid else start(pid))
+    requested = []
+    def schedule(*, trigger, scope, **_):
+        with runtime.ui_start_exclusion(timeout_seconds=0), pytest.raises(handoff.DeviceNotReady):
+            handoff.current_guard()
+        requested.append((trigger,scope))
+    monkeypatch.setattr(supervisor, 'schedule_restart', schedule)
+    try:
+        with pytest.raises(handoff.DeviceNotReady, match='requires a full restart'):
+            with handoff.storage_start():
+                pytest.fail('candidate should have abandoned its attempt')
+        assert requested == [('device-storage-handoff','all')]
+        assert not paths.get_sqlite_state_path().exists()
+    finally:
+        runtime.release_service_instance_lock()
 
 
 def test_off_fresh_interpreter_never_imports_handoff_or_reads_handoff_status(tmp_path):

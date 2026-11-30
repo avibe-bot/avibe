@@ -88,6 +88,7 @@ def _same_home(proc: psutil.Process, home: os.stat_result) -> bool | None:
         candidates = [str(Path(user_home) / name) for name in (paths.AVIBE_HOME_DIRNAME, paths.LEGACY_HOME_DIRNAME)]
     else:
         return None
+    known_other = False
     for name in candidates:
         try:
             info = _target_path(proc, name).stat()
@@ -97,12 +98,17 @@ def _same_home(proc: psutil.Process, home: os.stat_result) -> bool | None:
             return None
         if not stat.S_ISDIR(info.st_mode):
             return None
-        return os.path.samestat(info, home)
-    # A missing home does not prove this live runtime used a different inode.
-    return None
+        if os.path.samestat(info, home):
+            return True
+        known_other = True
+        # A long-lived process may have selected the legacy directory before
+        # the modern default was created. Consider both physical identities.
+    return False if known_other else None
 
 
 def _role(proc: psutil.Process, argv: list[str]) -> Role | None:
+    if runtime._systemd_scope_target_argv(argv):
+        return None  # Only the independently enumerated child opens the stores.
     if len(argv) >= 3 and '-c' in argv[1:]:
         index = argv.index('-c', 1) + 1
         if index < len(argv) and _UI_ENTRY.match(argv[index]):
@@ -110,8 +116,8 @@ def _role(proc: psutil.Process, argv: list[str]) -> Role | None:
     if len(argv) >= 3 and argv[1:3] == ['-m', 'vibe.service_main']:
         return 'service'
     entry = 'main.py' if argv[1:3] == ['-m', 'main'] else runtime._service_entry_arg_from_argv(argv)
-    if not entry or runtime._systemd_scope_target_argv(argv):
-        return None  # The wrapper does not open the store. Its child is enumerated independently.
+    if not entry:
+        return None
     path = Path(entry)
     if path.name == 'service_main.py' and path.parent.name == 'vibe':
         return 'service'  # Installed generations can move after launch.
