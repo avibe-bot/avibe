@@ -427,6 +427,46 @@ final class DeviceRequestsTests: XCTestCase {
         XCTAssertEqual(try results.load().map(\.leaseToken), ["lease-2"])
     }
 
+    /// A reply applies to the very receipt and lease that was sent: one that
+    /// arrives after a newer lease's receipt replaced the entry settles or
+    /// retries nothing of the replacement.
+    func testALateReplyNeverSettlesAReplacementUnderANewerLease() async throws {
+        for (status, body) in [
+            (200, ["state": "done"]), (410, ["ok": false, "code": "request_terminal"]),
+        ] as [(Int, [String: Any])] {
+            try results.save([])
+            let loop = makeLoop()
+            let first = try XCTUnwrap(DeviceRequestClaim.parse(claimBody(lease: "lease-1"), link: try use()))
+            let second = try XCTUnwrap(DeviceRequestClaim.parse(claimBody(lease: "lease-2"), link: try use()))
+            // The first receipt is kept by a lease mismatch.
+            channel.respond = { _ in DeviceChannelResponse(status: 409, body: ["ok": false, "code": "claim_mismatch"], retryAfter: nil) }
+            _ = await DeviceRequestReporterProbe.settle(loop, first, ["state": "scheduled"])
+            XCTAssertEqual(try results.load().map(\.leaseToken), ["lease-1"])
+            clock = clock.addingTimeInterval(120)
+            // Its send is in flight; the answer for lease 1 is final, any other lease still mismatches.
+            channel.respond = { request in
+                request.body?["lease_token"] as? String == "lease-1"
+                    ? DeviceChannelResponse(status: status, body: body, retryAfter: nil)
+                    : DeviceChannelResponse(status: 409, body: ["ok": false, "code": "claim_mismatch"], retryAfter: nil)
+            }
+            let sentBefore = channel.requests.filter { $0.path == .result }.count
+            let held = channel.pause { $0.path == .result }
+            async let flushed: Void = loop.flushResults()
+            try await eventually { self.channel.requests.filter { $0.path == .result }.count == sentBefore + 1 }
+            // The same request is claimed again under lease 2 and its receipt replaces the entry.
+            _ = await DeviceRequestReporterProbe.settle(loop, second, ["state": "scheduled"])
+            XCTAssertEqual(try results.load().map(\.leaseToken), ["lease-2"])
+            await held.deliver()
+            await flushed
+            XCTAssertEqual(try results.load().map(\.leaseToken), ["lease-2"], "\(status)")
+            // It was not sent as lease 1 again, and it is still its own to settle.
+            clock = clock.addingTimeInterval(120)
+            channel.respond = { _ in DeviceChannelResponse(status: 200, body: ["state": "done"], retryAfter: nil) }
+            await loop.flushResults()
+            XCTAssertTrue(try results.load().isEmpty, "\(status)")
+        }
+    }
+
     func testAKeptReceiptsLeaseIsNotClaimedAgain() async throws {
         let handler = RecordingHandler()
         let loop = makeLoop(handler: handler)
