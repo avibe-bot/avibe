@@ -2792,7 +2792,18 @@
         "success": "{{model}} responded successfully · {{ms}} ms",
         "failure": "{{model}} did not pass this test: {{reason}}",
         "unknown": "The model request failed.",
-        "requestFailed": "The test result could not be confirmed. Your provider is still saved."
+        "requestFailed": "The test result could not be confirmed. Your provider is still saved.",
+        "providerResponse": "Provider response",
+        "expand": "Expand",
+        "collapse": "Collapse",
+        "truncated": "Truncated",
+        "unreached": {
+          "network": "Could not reach the provider",
+          "timeout": "Request timed out before a provider response arrived",
+          "credential": "No usable credential; request was not sent to the provider",
+          "engine": "Model Hub unavailable",
+          "generic": "No response received from the provider"
+        }
       },
       "sourceDetail": {
         "advanced": "Advanced settings",
