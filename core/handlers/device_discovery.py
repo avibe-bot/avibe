@@ -82,6 +82,7 @@ def list_devices(ctx):
         with service._release(ctx=ctx, registry_only=True) as (db, _, owner, now, _):
             phones = _signed(db, owner.binding, now, owner.subject)
             for row in service._rows(db, owner, now):
+                service._used(row)  # Every emitted linked card contributes facts to this snapshot.
                 manifest = json.loads(row['manifest']) if row['manifest'] else {}
                 enabled = service._on(db, row)
                 caps = {cap: ('off' if not enabled else 'needs_permission' if perm in ('denied', 'restricted') else 'ready')

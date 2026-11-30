@@ -118,7 +118,7 @@ def recover(request_store):
     ready = []
     with service._release(ctx=caller, existing_queue=True) as (db, private, owner, now, _):
         for row in service._rows(db, owner, now):
-            queue.expire(private, row['epoch'], now, schedule_only=True)
+            expired = queue.expire(private, row['epoch'], now, schedule_only=True)
             batch_size = 0
             for req in private.execute("SELECT id,waiter,waiter_until FROM channel_requests WHERE epoch=? AND ended IS NOT NULL "
                     "AND continuation IN ('pending','claimed') AND operation IN "
@@ -132,6 +132,8 @@ def recover(request_store):
                 batch_size += 1
                 if batch_size == 100:
                     break
+            if expired or batch_size:
+                service._used(row)
     delivered = False
     for rid in ready:
         with service._release(ctx=caller, existing_queue=True, callback=True) as (db, private, owner, now, _):

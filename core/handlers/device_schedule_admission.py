@@ -118,7 +118,11 @@ class AcceptedReceipt:
 
     @staticmethod
     def facts(request):
-        return {k:request[k] for k in ('id','capability','operation','device_id','device','state','notified')}
+        facts = {k:request[k] for k in ('id','capability','operation','device_id','device','state','notified')}
+        # An uncertain managed-item match is a status fact, not original intent.
+        if request.get('item_state') in ('unknown', 'canceling'):
+            facts['item_state'] = request['item_state']
+        return facts
 
     def stage(self, response):
         self.pending = {k:self.facts(v) for k,v in response.items()}

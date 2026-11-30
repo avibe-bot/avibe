@@ -187,6 +187,15 @@ def _release(*, ctx=None, token=None, existing_queue=False, registry_write=False
             confirm(attachment)
 
 
+def _check_for(row):
+    def check(predicate):
+        def scoped():
+            _used(row)
+            return predicate()
+        return checked(scoped)
+    return check
+
+
 def _target(row):
     return queue.Target(row['epoch'], row['device_id'], row['display_name'] or 'iPhone',row['instance_id'],row['subject'],row['grant_revision'],row['binding'])
 
@@ -408,7 +417,7 @@ def _create_schedule(stack, ctx, operation, args, device, until, receipt):
     cap = operation.split('.')[0]
     with _release(ctx=ctx, selected=device, receipt=receipt) as (db, private, owner, now, _):
         row, canonical = checked(lambda: _select_args(db, owner, now, device, cap, args))
-        request, _ = queue.create(private, _target(row), operation, canonical, ctx.session_id, now)
+        request, _ = queue.create(private, _target(row), operation, canonical, ctx.session_id, now, check=_check_for(row))
         public = queue.public(request)
         receipt.stage({'request':public})
         return public, _reserve_wait(stack, private, row, request, ctx, until)
@@ -479,7 +488,7 @@ def cancel_request(ctx, request_id):
 def _withdraw_command(receipt, ctx, request_id):
     with _release(ctx=ctx, existing_queue=True, receipt=receipt) as (db, private, owner, now, _):
         row, _ = _stored_schedule(private, db, owner, now, request_id)
-        receipt.stage(queue.withdraw(private, _target(row), request_id, ctx.session_id, now))
+        receipt.stage(queue.withdraw(private, _target(row), request_id, ctx.session_id, now, check=_check_for(row)))
     _schedule_changed()
     if 'cleanup_request' in receipt.accepted:
         cleanup = _after_enqueue(ctx, receipt.accepted['cleanup_request'])['request']
@@ -503,7 +512,7 @@ def _cancel_schedule(stack, ctx, capability, item_id, device, until, receipt):
     text(item_id)
     with _release(ctx=ctx, existing_queue=True, receipt=receipt) as (db, private, owner, now, _):
         row = checked(lambda: _item_target(private, db, owner, now, device, capability, item_id))
-        req, _ = queue.cancel_item(private, _target(row), capability, item_id, ctx.session_id, now)
+        req, _ = queue.cancel_item(private, _target(row), capability, item_id, ctx.session_id, now, check=_check_for(row))
         public = AcceptedReceipt.facts(queue.public(req))
         receipt.stage({'request':public})
         return public, _reserve_wait(stack, private, row, req, ctx, until)

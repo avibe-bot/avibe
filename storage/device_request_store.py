@@ -159,6 +159,7 @@ def expire(db, epoch, now, *, schedule_only=False):
                       "AND (lease_token IS NULL OR item_id IS NULL)" + scope, (epoch, *PENDING, now)).fetchall()
     for row in rows:
         _end(db, row, "expired", "deadline_elapsed", now)
+    return len(rows)
 
 
 def _enqueue(db, target, operation, args, session, now, deadline, *, request_id, item_id, generation,
@@ -175,12 +176,11 @@ def _enqueue(db, target, operation, args, session, now, deadline, *, request_id,
     return lookup(db, target.epoch, request_id)
 
 
-def create(db, target: Target, operation: str, args: dict, session: str | None, now: float,
-           *, waiter=None, waiter_until=None):
-    """Args are canonical and capability-checked by the service holding the registry transaction."""
-    if operation not in {"alarm.create", "reminder.create", "health.connect", "health.refresh"}:
-        raise MobileError("invalid_operation")
-    expire(db, target.epoch, now, schedule_only=operation.endswith('.create'))
+def _direct(predicate):
+    return predicate()
+
+
+def _create_decision(db, target, operation, args, session, now):
     managed = operation.endswith('.create') and session is not None
     identity = [target.binding, target.instance, target.subject, target.device_id, target.epoch, session, operation, args]
     dedup = hashlib.sha256(_json(identity).encode()).hexdigest() if session else None
@@ -202,18 +202,30 @@ def create(db, target: Target, operation: str, args: dict, session: str | None, 
                            session_id=session, continuation='none', waiter=None)
             if match['state'] in ('unknown','canceling'):
                 old = {**dict(old), 'item_state': match['state']}
-            return old, False
+            return old, dedup, None
     old = db.execute("SELECT * FROM channel_requests WHERE dedup=?", (dedup,)).fetchone()
     if old:
-        return old, False
-    rid = "dreq_" + secrets.token_hex(16)
-    deadline = now + (900 if operation == "health.refresh" else 86400)
-    item = None
-    if operation.endswith(".create"):
-        item = rid
-        deadline = min(deadline, datetime.fromisoformat(args["fire_at"].replace("Z", "+00:00")).timestamp())
+        return old, dedup, None
+    deadline = now + (900 if operation == 'health.refresh' else 86400)
+    if operation.endswith('.create'):
+        deadline = min(deadline, datetime.fromisoformat(args['fire_at'].replace('Z', '+00:00')).timestamp())
         if deadline <= now:
-            raise MobileError("fire_time_in_past", 409)
+            raise MobileError('fire_time_in_past', 409)
+    return None, dedup, deadline
+
+
+def create(db, target: Target, operation: str, args: dict, session: str | None, now: float,
+           *, waiter=None, waiter_until=None, check=_direct):
+    if operation not in {'alarm.create', 'reminder.create', 'health.connect', 'health.refresh'}:
+        raise MobileError('invalid_operation')
+    expire(db, target.epoch, now, schedule_only=operation.endswith('.create'))
+    old, dedup, deadline = check(lambda: _create_decision(db, target, operation, args, session, now))
+    if old is not None:
+        return old, False
+    rid = 'dreq_' + secrets.token_hex(16)
+    item = None
+    if operation.endswith('.create'):
+        item = rid
         db.execute("INSERT INTO channel_items (id,epoch,instance_id,subject,device_id,capability,args,state,updated,origin_intent,origin_session) "
                    "VALUES (?,?,?,?,?,?,?,'pending',?,?,?)",
                    (item, target.epoch, target.instance, target.subject, target.device_id, operation.split(".")[0],
@@ -222,25 +234,33 @@ def create(db, target: Target, operation: str, args: dict, session: str | None, 
                     generation=1, dedup=dedup, waiter=waiter, waiter_until=waiter_until), True
 
 
-def cancel_item(db, target, capability, item_id, session, now):
-    expire(db, target.epoch, now, schedule_only=True)
+def _cancel_decision(db, target, capability, item_id):
     item = db.execute("SELECT * FROM channel_items WHERE id=? AND epoch=? AND capability=?",
                       (item_id, target.epoch, capability)).fetchone()
     if not item:
         raise MobileError("item_not_found", 404)
     create_row = db.execute("SELECT * FROM channel_requests WHERE epoch=? AND item_id=? AND operation=? LIMIT 1",
                             (target.epoch, item_id, capability + ".create")).fetchone()
-    if create_row and create_row["state"] in PENDING:
-        _end(db, create_row, "canceled", "withdrawn", now, consume=bool(session and session == create_row["session_id"]))
-        if not create_row["lease_token"]:
-            return lookup(db, target.epoch, create_row["id"]), False
-    op = capability + ".cancel"
+    op = capability + '.cancel'
     prev = db.execute("SELECT * FROM channel_requests WHERE epoch=? AND item_id=? AND operation=? "
                       "ORDER BY generation DESC LIMIT 1", (target.epoch, item_id, op)).fetchone()
-    if prev and (prev["state"] in PENDING or prev["state"] == "done"):
-        return prev, False
-    if item["state"] == "absent":
-        raise MobileError("item_not_found", 404)
+    active_create = create_row if create_row and create_row['state'] in PENDING else None
+    reuse = prev if prev and (prev['state'] in PENDING or prev['state'] == 'done') else None
+    if item['state'] == 'absent' and not reuse and not (active_create and not active_create['lease_token']):
+        raise MobileError('item_not_found', 404)
+    return item, active_create, prev, reuse
+
+
+def cancel_item(db, target, capability, item_id, session, now, *, check=_direct):
+    expire(db, target.epoch, now, schedule_only=True)
+    item, create_row, prev, reuse = check(lambda: _cancel_decision(db, target, capability, item_id))
+    if create_row:
+        _end(db, create_row, 'canceled', 'withdrawn', now, consume=bool(session and session == create_row['session_id']))
+        if not create_row['lease_token']:
+            return lookup(db, target.epoch, create_row['id']), False
+    if reuse:
+        return reuse, False
+    op = capability + '.cancel'
     generation = max(item['last_removal'], prev['generation'] if prev else 0) + 1
     db.execute("UPDATE channel_items SET state='canceling',updated=?,last_removal=? WHERE id=?", (now, generation, item_id))
     return _enqueue(db, target, op, {"purpose": "user"}, session, now, now + 86400,
@@ -249,18 +269,21 @@ def cancel_item(db, target, capability, item_id, session, now):
                     removal_prior_state='set' if item['state'] == 'set' else 'unknown'), True
 
 
-def withdraw(db, target, rid, session, now):
-    operation = lookup(db, target.epoch, rid)['operation']
+def withdraw(db, target, rid, session, now, *, check=_direct):
+    def decision():
+        row = lookup(db, target.epoch, rid)
+        if row['state'] in PENDING and row['operation'].endswith('.cancel') and row['lease_token']:
+            raise MobileError('removal_in_flight', 409)
+        return row
+    operation = check(lambda: lookup(db, target.epoch, rid))['operation']
     expire(db, target.epoch, now, schedule_only=not operation.startswith('health.'))
-    row = lookup(db, target.epoch, rid)
+    row = check(decision)
     if row["state"] not in PENDING:
         return {"request": public(row)}
     if row["operation"].endswith(".create"):
-        cleanup, _ = cancel_item(db, target, row["operation"].split(".")[0], row["item_id"], session, now)
+        cleanup, _ = cancel_item(db, target, row["operation"].split(".")[0], row["item_id"], session, now, check=check)
         extra = {"cleanup_request": public(cleanup)} if cleanup["id"] != rid else {}
     else:
-        if row["operation"].endswith(".cancel") and row["lease_token"]:
-            raise MobileError("removal_in_flight", 409)
         _end(db, row, "canceled", "withdrawn", now, consume=bool(session and session == row["session_id"]))
         extra = {}
     return {"request": public(lookup(db, target.epoch, rid)), **extra}
