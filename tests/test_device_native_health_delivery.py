@@ -123,6 +123,20 @@ def test_signed_partial_consent_first_manifest_and_exact_legacy_receipt(delivery
         assert db.execute(agent_runs.select().where(agent_runs.c.source_actor=='device:'+preserved)).mappings().one()['id'] == stable
 
 
+def test_conflicting_success_after_failure_checks_only_this_connects_approval(delivery):
+    _, phone, native = delivery
+    claim, _, _ = phone.setup(['steps'])
+    def submit(receipt):
+        return native.post(routes.RESULT_PATH, headers=bearer(phone), json=result(claim, receipt))
+    failure = {'outcome':'failed', 'error':{'code':'internal'}}
+    assert submit(failure).json() == {'state':'failed'}
+    phone.setup(['sleep'])  # sleep is now confirmed, but was never approved for the first attempt
+    assert submit(failure).json() == {'state':'failed'}
+    for metric, expected in [('sleep', 'invalid_payload'), ('steps', 'receipt_conflict')]:
+        reply = submit({'outcome':'succeeded','result':{'metrics':{metric:'empty'}}})
+        assert reply.json()['code'] == expected
+
+
 def test_adoption_uses_indexed_prior_and_returns_existing_history(phones, monkeypatch):
     store, add = phones
     enable_channel(monkeypatch)
@@ -220,7 +234,7 @@ def test_contrary_live_answer_never_uses_surviving_schedule_proof(delivery, monk
         assert queue.lookup(db,p.epoch,alarm)['lease_token'] is None
 
 
-def test_only_the_owning_family_expires_work_and_a_changed_head_is_not_spent(delivery):
+def test_only_the_owning_family_expires_work_and_ready_health_is_not_skipped(delivery):
     from tests.test_device_instance_pool import args
     store, p, _ = delivery
     devices.report_manifest(p.token, {**MANIFEST, 'capabilities':{'alarm':'authorized','health':'available'}})
@@ -236,11 +250,13 @@ def test_only_the_owning_family_expires_work_and_a_changed_head_is_not_spent(del
     with store.transaction(read_only=True) as db:
         assert queue.lookup(db,p.epoch,old)['state'] == 'waiting_for_device'
     options = {**POLL, 'exclude':[claim['lease_token']]}
-    assert schedule.claim_once(p.token, options) == {'requests':[]}
+    assert schedule.claim_once(p.token, options)['requests'][0]['id'] == rid
+    with store.transaction(read_only=True) as db:
+        assert queue.lookup(db,p.epoch,old)['state'] == 'waiting_for_device'
+        assert queue.lookup(db,p.epoch,tail)['lease_token'] is None
+    assert schedule.claim_once(p.token, {**POLL,'request_id':tail})['requests'][0]['id'] == tail
     with store.transaction(read_only=True) as db:
         assert queue.lookup(db,p.epoch,old)['state'] == 'expired'
-        assert queue.lookup(db,p.epoch,tail)['lease_token'] is None
-    assert schedule.claim_once(p.token, options)['requests'][0]['id'] == rid
 
 
 def test_parked_poll_observes_only_committed_enqueue(delivery, monkeypatch):

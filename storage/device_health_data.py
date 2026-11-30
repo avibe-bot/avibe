@@ -182,6 +182,18 @@ def attempt(db, req):
     return row
 
 
+def applied_additions(db, req, args):
+    """The proposal applied to this attempt, independent of today's grant or device."""
+    gid = attempt(db, req)['grant_id']
+    if gid is None:
+        return []  # a failed connect need not have reached consent
+    proposal = db.execute('SELECT metrics FROM channel_health_proposals WHERE id=? AND request_id=? AND applied=1',
+                          (gid, req['id'])).fetchone()
+    if proposal is None:
+        raise unavailable()
+    return sorted(set(stored_metrics(proposal['metrics'])) - set(args['confirmed_metrics']))
+
+
 def display(db, req, generation):
     a = attempt(db, req)
     lease = req['lease_token']

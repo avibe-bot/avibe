@@ -31,6 +31,8 @@ def _eligible(db, row, req):
 
 def mixed_head(db, private, row, target, now, rows, *, exact=False, reconciled=False):
     for req in rows:
+        if req['operation'] in wire.SCHEDULE and not req['lease_token'] and req['deadline'] <= now:
+            continue  # B would expire this row before selection. Only its writer may actually do so.
         if req['operation'] in wire.HEALTH:
             if not reconciled and (exact or req['deadline'] <= now):
                 return req  # needs a live decision, not a disclosure
@@ -97,8 +99,11 @@ def health_status_update(token, data, selected, *, progress):
             raise MobileError('receipt_mismatch', 409)
         if not progress and req['receipt'] is not None:
             saved = json.loads(req['receipt'])
+            args = json.loads(req['args'])
             approved = list(saved['result']['metrics']) if saved['outcome'] == 'succeeded' else None
-            wire.health_outcome(req, json.loads(req['args']), data['receipt'], recent_acked=True, approved=approved,
+            if approved is None and req['operation'] == 'health.connect' and data['receipt']['outcome'] == 'succeeded':
+                approved = health.applied_additions(w.private, req, args)
+            wire.health_outcome(req, args, data['receipt'], recent_acked=True, approved=approved,
                                 settled=approved is None)
             queue.check_settlement(req, data['receipt'])
             return {'state': req['state']}
