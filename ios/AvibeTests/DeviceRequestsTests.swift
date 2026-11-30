@@ -387,10 +387,17 @@ final class DeviceRequestsTests: XCTestCase {
             await loop.reporter.presented(claim)
             XCTAssertEqual(loop.failureCount(of: "instance-1"), 0, "\(status)")
         }
-        // Anything that is not that typed answer still backs the link off.
-        channel.respond = { _ in DeviceChannelResponse(status: 500, body: nil, retryAfter: nil) }
-        await loop.reporter.presented(claim)
-        XCTAssertEqual(loop.failureCount(of: "instance-1"), 1)
+        // Anything that is not that typed answer (the fixed envelope: `ok` false and a code) still backs the link off.
+        var expected = 0
+        for (status, body) in [
+            (500, nil), (409, ["ok": false]), (409, ["code": "claim_mismatch"]), (409, ["ok": true, "code": "claim_mismatch"]),
+            (410, ["ok": "false", "code": "request_terminal"]),
+        ] as [(Int, [String: Any]?)] {
+            channel.respond = { _ in DeviceChannelResponse(status: status, body: body, retryAfter: nil) }
+            await loop.reporter.presented(claim)
+            expected += 1
+            XCTAssertEqual(loop.failureCount(of: "instance-1"), expected, "\(status) \(String(describing: body))")
+        }
     }
 
     /// A lease mismatch proves only that, not that the request is settled: the
@@ -464,6 +471,43 @@ final class DeviceRequestsTests: XCTestCase {
             channel.respond = { _ in DeviceChannelResponse(status: 200, body: ["state": "done"], retryAfter: nil) }
             await loop.flushResults()
             XCTAssertTrue(try results.load().isEmpty, "\(status)")
+        }
+    }
+
+    /// Two claims of one request overlap (a poll's and an exact-ID one): the
+    /// older lease's handler finishing after the newer lease's receipt was
+    /// kept leaves that receipt; finishing before, it is replaced. Tokens are
+    /// never ordered: only the order the offers arrived in counts.
+    func testAnOlderClaimFinishingLateNeverReplacesANewerLeasesReceipt() async throws {
+        for newerFirst in [true, false] {
+            try results.save([])
+            let handler = RecordingHandler()
+            let loop = makeLoop(handler: handler)
+            var offer = "lease-1"
+            channel.respond = { [self] request in
+                request.path == .result
+                    ? DeviceChannelResponse(status: 409, body: ["ok": false, "code": "claim_mismatch"], retryAfter: nil)
+                    : DeviceChannelResponse(status: 200, body: ["requests": [claimBody(lease: offer)]], retryAfter: nil)
+            }
+            let id = "dreq_0123456789abcdef0123456789abcdef"
+            _ = await loop.claimExact(requestID: id, instanceID: "instance-1")
+            offer = "lease-2"
+            _ = await loop.claimExact(requestID: id, instanceID: "instance-1")
+            let first = try XCTUnwrap(handler.claims.first { $0.leaseToken == "lease-1" })
+            let second = try XCTUnwrap(handler.claims.first { $0.leaseToken == "lease-2" })
+            if newerFirst {
+                _ = await DeviceRequestReporterProbe.settle(loop, second, ["state": "scheduled", "n": 2])
+                let late = await DeviceRequestReporterProbe.settle(loop, first, ["state": "scheduled", "n": 1])
+                XCTAssertTrue(late, "the request's receipt is kept")
+            } else {
+                _ = await DeviceRequestReporterProbe.settle(loop, first, ["state": "scheduled", "n": 1])
+                XCTAssertEqual(try results.load().map(\.leaseToken), ["lease-1"], "with none of the newer lease's, it is kept")
+                _ = await DeviceRequestReporterProbe.settle(loop, second, ["state": "scheduled", "n": 2])
+            }
+            let kept = try results.load()
+            XCTAssertEqual(kept.map(\.leaseToken), ["lease-2"], "newerFirst \(newerFirst)")
+            let receipt = try XCTUnwrap(JSONSerialization.jsonObject(with: try XCTUnwrap(kept.first).receipt) as? [String: Any])
+            XCTAssertEqual(receipt["n"] as? Int, 2)
         }
     }
 
@@ -647,6 +691,8 @@ final class DeviceRequestsTests: XCTestCase {
         // result, an untyped 404/409 (not necessarily the instance's).
         for (status, body) in [
             (202, nil), (200, ["html": true]), (404, nil), (409, nil), (200, ["state": "waiting_for_device"]),
+            // Only the instance's `200` is its answer: a terminal state in any other 2xx is not.
+            (202, ["state": "done"]), (201, ["state": "canceled"]), (204, ["state": "done"]),
             (409, ["ok": false, "code": "temporary"]), (404, ["ok": false, "code": "receipt_conflict"]),
             // Only the typed pairs settle: not a bare 410, nor a code at another status.
             (410, nil), (410, ["ok": false, "code": "receipt_conflict"]), (409, ["ok": false, "code": "request_terminal"]),

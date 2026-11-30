@@ -467,6 +467,30 @@ final class DeviceRequestLoop {
     /// When each receipt answered with a pending state is sent again, and
     /// how many times it was.
     private var resultRetry: [DeviceLeaseKey: (at: Date, count: Int)] = [:]
+
+    /// The lease of each request as this loop last saw it offered, newest
+    /// last (bounded). Lease tokens are opaque and never ordered: which lease
+    /// supersedes which is only what the instance's offers showed, in the
+    /// order they arrived here.
+    private struct RequestKey: Hashable {
+        let accountID: String
+        let instanceID: String
+        let linkEpoch: String
+        let id: String
+    }
+    private var offeredLease: [RequestKey: String] = [:]
+    private var offeredOrder: [RequestKey] = []
+    private static let offeredLimit = 256
+
+    private func noteOffered(_ claim: DeviceRequestClaim) {
+        let key = RequestKey(
+            accountID: claim.link.accountID, instanceID: claim.link.instanceID, linkEpoch: claim.link.linkEpoch, id: claim.id
+        )
+        if offeredLease.updateValue(claim.leaseToken, forKey: key) == nil {
+            offeredOrder.append(key)
+            if offeredOrder.count > Self.offeredLimit { offeredLease[offeredOrder.removeFirst()] = nil }
+        }
+    }
     var pendingResultRetries: Int { resultRetry.count }
     /// Transient failures counted for an instance's backoff (tests).
     func failureCount(of instanceID: String) -> Int { failures[instanceID] ?? 0 }
@@ -829,6 +853,7 @@ final class DeviceRequestLoop {
         for object in requests {
             let parsed = DeviceRequestClaim.parse(object, link: link)
             if let claim = parsed, handlers[claim.operation] != nil {
+                noteOffered(claim)
                 claims.append(claim)
             } else if let claim = parsed {
                 // Nothing here carries it out: left to its lease, not asked
@@ -900,8 +925,7 @@ final class DeviceRequestLoop {
         if (200..<300).contains(response.status) { return }
         // A typed refusal of this request leaves the link alone; the request
         // is left to its claim.
-        let typed = (response.body?["ok"] as? NSNumber).map { CFGetTypeID($0) == CFBooleanGetTypeID() && !$0.boolValue } == true
-        if typed, Self.progressRefusals.contains(response.status) { return }
+        if response.typedErrorCode != nil, Self.progressRefusals.contains(response.status) { return }
         handleFailure(claim.link, response)
     }
 
@@ -919,11 +943,19 @@ final class DeviceRequestLoop {
         do {
             var entries = try results.load()
             // One receipt per request on a link: a claim of the same request under a
-            // newer lease replaces the one a lease mismatch kept.
-            entries.removeAll {
-                $0.accountID == entry.accountID && $0.instanceID == entry.instanceID
-                    && $0.linkEpoch == entry.linkEpoch && $0.id == entry.id
+            // newer lease replaces the one a lease mismatch kept. An older claim
+            // that finishes late (an offer of a newer lease was seen since) never
+            // replaces a receipt of another lease: that one stays.
+            func sameRequest(_ other: DeviceResultEntry) -> Bool {
+                other.accountID == entry.accountID && other.instanceID == entry.instanceID
+                    && other.linkEpoch == entry.linkEpoch && other.id == entry.id
             }
+            let key = RequestKey(accountID: entry.accountID, instanceID: entry.instanceID, linkEpoch: entry.linkEpoch, id: entry.id)
+            if let latest = offeredLease[key], latest != entry.leaseToken,
+               entries.contains(where: { sameRequest($0) && $0.leaseToken != entry.leaseToken }) {
+                return true
+            }
+            entries.removeAll(where: sameRequest)
             entries.append(entry)
             try results.save(entries)
         } catch {
@@ -1018,6 +1050,11 @@ final class DeviceRequestLoop {
             return .kept
         }
         if (200..<300).contains(response.status) {
+            // Only the instance's `200` is its answer to a receipt.
+            guard response.status == 200 else {
+                backOff(link)
+                return .kept
+            }
             let state = response.body?["state"] as? String
             if let state, Self.resultStates.contains(state) { return .settled }
             if let state, Self.pendingStates.contains(state) { return .pending }

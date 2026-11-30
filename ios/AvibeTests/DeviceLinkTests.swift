@@ -511,6 +511,9 @@ final class DeviceLinkTests: XCTestCase {
         for (answered, reason) in [
             (recorded.channelResponse, "link_changed"),
             (DeviceChannelResponse(status: 409, body: ["ok": false, "code": "something_else"], retryAfter: nil), "ineligible"),
+            // The word alone, outside the fixed envelope, is not the instance's typed answer.
+            (DeviceChannelResponse(status: 409, body: ["code": "link_changed"], retryAfter: nil), "ineligible"),
+            (DeviceChannelResponse(status: 409, body: ["ok": true, "code": "link_changed"], retryAfter: nil), "ineligible"),
         ] {
             let word = answered.errorCode ?? ""
             store.state = DeviceLinkState()
