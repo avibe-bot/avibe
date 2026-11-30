@@ -24,6 +24,7 @@ import {
   desktopPetShortcutsEqual,
   formatDesktopPetShortcut,
 } from '@/lib/desktopPetShortcuts';
+import type { DesktopPetSettings } from '@/lib/desktopShell';
 import { useDesktopPetSettings } from '@/lib/useDesktopPetSettings';
 import { Button } from '@/components/ui/button';
 import { Select } from '@/components/ui/select';
@@ -181,16 +182,14 @@ export const SettingsShortcutsPage: React.FC = () => {
     );
   };
 
-  const desktopShortcutControl = (id: DesktopShortcutId) => {
+  const desktopShortcutControl = (id: DesktopShortcutId, petState: DesktopPetSettings) => {
     const active = capturing === id;
     const message = error?.id === id ? error.message : null;
-    const shortcut = id === 'desktopVoice' ? pet.state?.voice_shortcut : pet.state?.toggle_shortcut;
-    const nativeError = pet.state?.errors.find(
+    const shortcut = id === 'desktopVoice' ? petState.voice_shortcut : petState.toggle_shortcut;
+    const nativeError = petState.errors.find(
       (error) => error.target === (id === 'desktopVoice' ? 'voice' : 'toggle'),
     );
-    const label = shortcut
-      ? formatDesktopPetShortcut(shortcut, t, isApplePlatform())
-      : t('settings.shortcuts.loading');
+    const label = formatDesktopPetShortcut(shortcut, t, isApplePlatform());
     return (
       <div className="flex min-w-[190px] flex-col items-stretch gap-1.5 md:items-end">
         <button
@@ -198,7 +197,7 @@ export const SettingsShortcutsPage: React.FC = () => {
           data-shortcut-capture={active ? 'active' : undefined}
           aria-label={t('settings.shortcuts.change', { action: desktopActionLabel(id) })}
           aria-pressed={active}
-          disabled={!pet.state || pet.loading}
+          disabled={pet.loading}
           onClick={() => {
             setCapturing(active ? null : id);
             setError(null);
@@ -235,7 +234,7 @@ export const SettingsShortcutsPage: React.FC = () => {
   const reset = () => {
     setCapturing(null);
     setError(null);
-    if (!pet.actions) {
+    if (!pet.supported || !pet.actions) {
       if (!writeActionShortcuts(defaultActionShortcuts())) {
         setPersistError(t('settings.shortcuts.saveFailed'));
         return;
@@ -267,7 +266,7 @@ export const SettingsShortcutsPage: React.FC = () => {
           variant="secondary"
           size="xs"
           onClick={reset}
-          disabled={pet.supported && (pet.loading || !pet.state)}
+          disabled={pet.loading || (pet.supported && !pet.state)}
         >
           <RotateCcw className="size-3.5" />
           {t('settings.shortcuts.reset')}
@@ -309,7 +308,7 @@ export const SettingsShortcutsPage: React.FC = () => {
           control={shortcutControl('showPageAnnotation')}
         />
       </SettingsPanel>
-      {pet.supported && (
+      {pet.supported && pet.state && (
         <SettingsPanel
           title={
             <span className="inline-flex items-center gap-2">
@@ -322,12 +321,12 @@ export const SettingsShortcutsPage: React.FC = () => {
           <SettingsRow
             title={desktopActionLabel('desktopVoice')}
             description={t('settings.shortcuts.desktopMiniVoice.description')}
-            control={desktopShortcutControl('desktopVoice')}
+            control={desktopShortcutControl('desktopVoice', pet.state)}
           />
           <SettingsRow
             title={desktopActionLabel('desktopToggle')}
             description={t('settings.shortcuts.desktopMiniToggle.description')}
-            control={desktopShortcutControl('desktopToggle')}
+            control={desktopShortcutControl('desktopToggle', pet.state)}
           />
           <SettingsRow
             title={t('settings.shortcuts.desktopMiniMode.title')}
@@ -335,8 +334,8 @@ export const SettingsShortcutsPage: React.FC = () => {
             control={(
               <Select
                 aria-label={t('settings.shortcuts.desktopMiniMode.title')}
-                value={pet.state?.voice_mode ?? 'hold'}
-                disabled={!pet.state || pet.loading}
+                value={pet.state.voice_mode}
+                disabled={pet.loading}
                 onChange={(event) => {
                   if (!pet.actions) return;
                   void pet.apply(() => pet.actions!.setVoiceMode(event.target.value as 'hold' | 'toggle'));
