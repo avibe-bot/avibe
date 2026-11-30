@@ -35,8 +35,10 @@ def _epoch_status(registry, target, now):
         links.links.c.subject == target['subject'], links.links.c.device_id == target['device'])).first()
     if row is None:
         return None, None  # no positive witness of either continuity or retirement
-    horizon = row.last_seen + links.IDLE
-    return (row.epoch != target['epoch'] or row.revoked_at is not None or horizon <= now), horizon
+    if row.epoch != target['epoch'] or row.revoked_at is not None:
+        return True, None
+    horizon = links.idle_cutoff(row.last_seen, now)
+    return (None, None) if horizon is None else (horizon <= now, horizon)
 
 
 def _maintain(now):

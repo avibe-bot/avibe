@@ -27,6 +27,8 @@ A read issued inside the positively verified primary Workbench document, in the 
 
 ## Schedule command outcomes
 
+As decided on November 30, 2026, device schedule commands impose no member restrictions beyond master’s `vibe schedule`: the caller needs the CLI editor floor and existing instance and Session access, while the owner proof identifies the devices, not the caller.
+
 Create means **ensure one matching managed item**, not “repeat this invocation.” Under one writer, match the authorized originating Session, owner, binding, selected device and management epoch, capability, and canonical title, instant and zone. Never group commands without a Session. Reuse an unfinished request or a completed create whose item is still `set`; `set` is last confirmed evidence, not a live OS read. If the matching item is `unknown` or `canceling`, create nothing: return the original `request.id` and `request.state` plus `request.item_state` equal to `unknown` or `canceling`. The CLI keys on that field, not the create result or its `reason`. Inspect the capability list; do not issue another create to resolve doubt. Retain the originating Session with the actionable item beyond request-history collection. Once the item is confirmed absent, a new create is independent.
 
 If the first create or cancellation commit is ambiguous, return `MobileError('execution_unknown', 503)` without details or a claimed request ID. Check the list, or show a previously known request ID; do not automatically replay. A confirmed withdrawal returns status and identity only, even when item cancellation withdraws the original unleased create.

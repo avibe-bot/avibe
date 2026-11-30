@@ -8,7 +8,7 @@ import hashlib
 import re
 import secrets
 
-from sqlalchemy import and_, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.dialects.sqlite import insert
 
 from core.mobile_health_contract import MobileError
@@ -78,6 +78,31 @@ def scoped(table, owner: Owner, device=None):
     return and_(*terms)
 
 
+# Activity is stamped on this instance, not by a phone. Do not extend a grant
+# for clock skew: a backward wall step costs a live check, not a revocation.
+LAST_SEEN_FUTURE_TOLERANCE = 0
+USABLE_LAST_SEEN_SQL = "typeof(last_seen)='integer' AND last_seen BETWEEN 0 AND ?"
+
+
+def idle_cutoff(last_seen, now):
+    if type(last_seen) is int and 0 <= last_seen <= now + LAST_SEEN_FUTURE_TOLERANCE:
+        return last_seen + IDLE
+    return None
+
+
+def not_proven_idle(now):
+    """Only a usable expired integer proves absence. Check included rows before use."""
+    seen = links.c.last_seen
+    return or_(func.typeof(seen) != 'integer', seen < 0, seen > now - IDLE)
+
+
+def require_idle_cutoff(last_seen, now):
+    cutoff = idle_cutoff(last_seen, now)
+    if cutoff is None:
+        raise MobileError('instance_eligibility_unavailable', 503)
+    return cutoff
+
+
 def active_link_locked(conn, **scope) -> bool:
     return active_link_idle_cutoff_locked(conn, **scope) is not None
 
@@ -91,8 +116,9 @@ def active_link_idle_cutoff_locked(conn, *, instance_id, binding, owner_subject,
     execute = getattr(conn, 'exec_driver_sql', None) or conn.execute
     sql = ('SELECT last_seen FROM device_channel_links WHERE binding=? AND instance_id=? AND subject=? AND pairing_epoch=? '
            'AND revoked_at IS NULL AND credential_hash IS NOT NULL AND last_seen>? '
-           'AND NOT EXISTS (SELECT 1 FROM state_meta WHERE key=?)')
-    args = [binding, instance_id, owner_subject, pairing_epoch, now - IDLE, 'remote_access.retired_registry.v1:' + binding]
+           f'AND {USABLE_LAST_SEEN_SQL} AND NOT EXISTS (SELECT 1 FROM state_meta WHERE key=?)')
+    args = [binding, instance_id, owner_subject, pairing_epoch, now - IDLE, now + LAST_SEEN_FUTURE_TOLERANCE,
+            'remote_access.retired_registry.v1:' + binding]
     if device_id is not None:
         sql += ' AND device_id=?'
         args.append(device_id)
@@ -100,9 +126,7 @@ def active_link_idle_cutoff_locked(conn, *, instance_id, binding, owner_subject,
         sql += ' AND epoch=?'
         args.append(epoch)
     row = execute(sql + ' LIMIT 1', tuple(args)).fetchone()
-    if row is None or type(row[0]) is not int or not 0 <= row[0] <= now:
-        return None
-    return row[0] + IDLE
+    return None if row is None else idle_cutoff(row[0], now)
 
 
 def known_code(conn, raw, now, kind='link'):
@@ -122,7 +146,8 @@ def known_device(conn, credential, now):
         if state in {'installed', 'retired'}:
             raise MobileError('link_revoked', 403)
         raise MobileError('unknown_credential', 401)
-    if row['revoked_at'] is not None or row['last_seen'] <= now - IDLE or device_registry.binding_retired(conn, row['binding']):
+    if (row['revoked_at'] is not None or device_registry.binding_retired(conn, row['binding'])
+            or require_idle_cutoff(row['last_seen'], now) <= now):
         raise MobileError('link_revoked', 403)
     return row
 
@@ -151,7 +176,7 @@ def issuer(conn, owner, sid, now):
 def issue(conn, owner, sid, now, *, challenge=None, consent=None, rotate=False):
     device = issuer(conn, owner, sid, now)['device_id']
     link = conn.execute(select(links).where(scoped(links, owner, device))).mappings().first()
-    if link and link['revoked_at'] is None and link['last_seen'] <= now - IDLE:
+    if link and link['revoked_at'] is None and require_idle_cutoff(link['last_seen'], now) <= now:
         revoke(conn, scoped(links, owner, device), now)
         link = conn.execute(select(links).where(scoped(links, owner, device))).mappings().one()
     kind = 'link' if consent is None else 'consent'
@@ -162,7 +187,7 @@ def issue(conn, owner, sid, now, *, challenge=None, consent=None, rotate=False):
         raise MobileError('link_rate_limited', 429)
     if consent is None and (not isinstance(challenge, str) or not TOKEN.fullmatch(challenge)):
         raise MobileError('invalid_payload')
-    if consent is not None and (not link or link['revoked_at'] is not None or link['last_seen'] <= now - IDLE):
+    if consent is not None and (not link or link['revoked_at'] is not None):
         raise MobileError('device_revoked', 403)
     raw = secrets.token_urlsafe(32)
     if consent is None:
@@ -223,7 +248,7 @@ def redeem(conn, owner, code_value, candidate, prior, now):
     if not reservation or reservation['state'] != 'open' or reservation['admission_hash'] != code['digest']:
         raise MobileError('admission_closed', 409)
     active = old and old['revoked_at'] is None
-    if active and old['last_seen'] <= now-IDLE:
+    if active and require_idle_cutoff(old['last_seen'], now) <= now:
         raise MobileError('device_revoked', 403)
     if active:
         require_owner(old, owner)

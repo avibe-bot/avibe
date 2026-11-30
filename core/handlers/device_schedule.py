@@ -42,7 +42,7 @@ def _caller(ctx):
     active = current_invocation_authority()
     if not isinstance(ctx, Invocation) or (active is not None and active != ctx.authority) or not ctx.authority.has_role('editor'):
         raise MobileError('instance_access_forbidden', 403)
-    if ctx.authority.is_remote and not ctx.authority.is_instance_owner:
+    if ctx.authority.is_remote and not (ctx.authority.subject and ctx.authority.instance_id):
         raise MobileError('instance_access_forbidden', 403)
     return ctx.authority
 
@@ -60,11 +60,11 @@ def _session(db, sid, authority, *, edit=False):
 def _rows(db, owner, now):
     return db.execute(select(links.links).where(links.scoped(links.links, owner), links.links.c.pairing_epoch == owner.pairing_epoch,
         links.links.c.credential_hash.is_not(None), links.links.c.revoked_at.is_(None),
-        links.links.c.last_seen > now-links.IDLE).order_by(links.links.c.device_id)).mappings().all()
+        links.not_proven_idle(now)).order_by(links.links.c.device_id)).mappings().all()
 
 
 def _used(row):
-    return selected_link(row, links.IDLE)
+    return selected_link(row, links.require_idle_cutoff(row['last_seen'], time.time()))
 
 
 _QUEUE_KEY = 'device_channel_queue_incarnation_v1'
@@ -94,11 +94,9 @@ def _release(*, ctx=None, token=None, existing_queue=False, registry_write=False
             local = select(links.links.c.epoch).where(links.links.c.instance_id == instance,
                 links.links.c.binding == binding, links.links.c.pairing_epoch == pairing,
                 links.links.c.credential_hash.is_not(None), links.links.c.revoked_at.is_(None),
-                links.links.c.last_seen > int(time.time())-links.IDLE)
-            if auth.is_remote:
-                local = local.where(links.links.c.subject == auth.subject)
+                links.not_proven_idle(int(time.time())))
             if db.scalar(local.limit(1)) is None:
-                if selected and auth.is_remote:
+                if selected and auth.is_remote and auth.is_instance_owner:
                     from core.handlers.device_discovery import refuse_unlinked
                     refuse_unlinked(db, binding, auth.subject, selected)
                 raise MobileError('device_unavailable', 409)
@@ -135,9 +133,9 @@ def _release(*, ctx=None, token=None, existing_queue=False, registry_write=False
         if token is not None:
             row = links.known_device(db, token, now)
             links.require_owner(row, owner)
-            admission.bearer_until = row['last_seen'] + links.IDLE
+            admission.bearer_until = links.require_idle_cutoff(row['last_seen'], now)
         else:
-            if auth.is_remote and (auth.subject, auth.instance_id) != (owner.subject, owner.instance):
+            if auth.is_remote and auth.instance_id != owner.instance:
                 raise MobileError('instance_access_forbidden', 403)
             _session(db, ctx.session_id, auth, edit=True)
         def confirm(attachment=None):
@@ -216,7 +214,7 @@ def _on(db, row):
 def _wait_bound(seconds):
     if type(seconds) not in (int, float) or not 0 <= seconds <= 300:
         raise MobileError('invalid_wait')
-    return time.monotonic() + seconds
+    return time.monotonic() + seconds if seconds > 0 else None
 
 
 class PollAttachment:
@@ -255,12 +253,12 @@ def present(row, operation, now):
 
 
 def _reserve_wait(stack, private, row, request, ctx, until):
-    left = until - time.monotonic()
-    if (left <= 0 or request['session_id'] != ctx.session_id or request['waiter']
+    if (until is None or request['session_id'] != ctx.session_id or request['waiter']
             or request['continuation'] not in ('none', 'pending')):
         return None
+    left = max(0, until - time.monotonic())
     if request['state'] in queue.PENDING:
-        if not present(row, request['operation'], time.time()):
+        if not left or not present(row, request['operation'], time.time()):
             return None
     elif command_output() is None or request['continuation'] != 'pending':
         # An already-terminal result needs no phone presence, but only its
@@ -675,7 +673,11 @@ def result(token, data):
     text(data['item_id'])
     if not isinstance(data['operation'], str) or data['operation'] not in wire.SCHEDULE:
         raise MobileError('invalid_operation')
-    data = {**data, 'receipt': wire.parse_schedule_receipt(data['receipt'])}
+    receipt = wire.parse_schedule_receipt(data['receipt'])
+    if (receipt['requestId'], receipt['operationId'], receipt['kind']) != (
+            data['id'], data['item_id'], data['operation'].partition('.')[0]):
+        raise MobileError('receipt_mismatch', 409)
+    data = {**data, 'receipt':receipt}
     with _release(token=token, existing_queue=True) as (_, private, _, now, row):
         queue.expire(private, row['epoch'], now, schedule_only=True)
         req, receipt, state, reason = checked(lambda: _result_evidence(private, row, data))

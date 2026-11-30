@@ -168,6 +168,28 @@ def test_discovery_reads_registry_not_private_queue(flow, monkeypatch):
     assert devices.list_devices(ctx)['devices'] == [host]
 
 
+@pytest.mark.parametrize('field', ['systemIdentifier','error','key','valid'])
+def test_wire_text_at_decode(field):
+    import asyncio
+    import json
+    class Request:
+        headers = {'content-type':'application/json'}
+        async def stream(self):
+            receipt = {'systemIdentifier':'réveil ⏰','error':None}
+            if field == 'key':
+                receipt[chr(0xd800)] = 'x'
+            elif field == 'error':
+                receipt['error'] = {'code':'error', 'message':chr(0xdfff)}
+            elif field != 'valid':
+                receipt[field] = chr(0xd800)
+            yield json.dumps({'receipt':receipt}, ensure_ascii=True).encode('ascii')
+    if field == 'valid':
+        assert asyncio.run(routes.body(Request()))['receipt']['systemIdentifier'] == 'réveil ⏰'
+    else:
+        with pytest.raises(MobileError, match='invalid_payload'):
+            asyncio.run(routes.body(Request()))
+
+
 def test_cli_schedule_through_native_receipt(flow):
     ctx,proof,_,post = flow
     req = create(ctx)
@@ -184,7 +206,10 @@ def test_cli_schedule_through_native_receipt(flow):
     payload['receipt'] = receipt
     wrong_attempt = post(routes.RESULT_PATH,{**payload,'generation':2})
     assert (wrong_attempt.status_code, wrong_attempt.json()) == (409, {'ok':False,'code':'receipt_mismatch'})
-    invisible = post(routes.RESULT_PATH, {**payload, 'id':'dreq_'+'0'*32})
+    absent = 'dreq_'+'0'*32
+    contradictory = post(routes.RESULT_PATH, {**payload, 'id':absent})
+    assert (contradictory.status_code, contradictory.json()) == (409, {'ok':False,'code':'receipt_mismatch'})
+    invisible = post(routes.RESULT_PATH, {**payload, 'id':absent, 'receipt':{**receipt, 'requestId':absent}})
     assert (invisible.status_code, invisible.json()) == (404, {'ok':False,'code':'request_not_found'})
     for _ in range(2):
         res = post(routes.RESULT_PATH,payload)

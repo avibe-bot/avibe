@@ -58,7 +58,8 @@ def test_wait_output_or_recovered_run_after_process_death(flow, tmp_path, entry,
 
 @pytest.mark.parametrize('entry', ['inline', 'standalone'])
 @pytest.mark.parametrize('prior', ['pending','claimed','other_waiter'])
-def test_settlement_before_wait_reservation(flow, entry, prior):
+@pytest.mark.parametrize('budget', ['available','elapsed'])
+def test_settlement_before_wait_reservation(flow, monkeypatch, entry, prior, budget):
     from core.scheduled_tasks import TaskExecutionStore
     from storage.models import agent_runs
     ctx, _, _, post = flow
@@ -74,6 +75,12 @@ def test_settlement_before_wait_reservation(flow, entry, prior):
             db.execute('UPDATE channel_requests SET continuation=?,waiter=? WHERE id=?',
                        ('claimed' if prior == 'claimed' else 'pending',
                         'other' if prior == 'other_waiter' else None, req['id']))
+    if budget == 'elapsed':
+        original = service._reserve_wait
+        def after_contention(stack, db, row, request, caller, until):
+            assert until is not None
+            return original(stack, db, row, request, caller, time.monotonic()-1)
+        monkeypatch.setattr(service, '_reserve_wait', after_contention)
     before = ownership()
     written = []
     def write(response):
@@ -194,7 +201,9 @@ def test_immediate_held_return_supersedes_sleeping_poll(flow,monkeypatch,boundar
                 with MobileStore(existing_only=True).transaction() as db:
                     db.execute('UPDATE channel_requests SET deadline=? WHERE id=?', (stamp+1,first['id']))
                 wall = [stamp]
-                child.setattr(service,'time',SimpleNamespace(time=lambda:wall[0],monotonic=time.monotonic))
+                # Keep the advanced wall through the predecessor's final scan: this
+                # case exercises lease expiry, not a backward server-clock step.
+                monkeypatch.setattr(service,'time',SimpleNamespace(time=lambda:wall[0],monotonic=time.monotonic))
                 original = queue.claim
                 def cross(*args, **kw):
                     selected = original(*args, **kw)

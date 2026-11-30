@@ -104,10 +104,10 @@ class Admission:
         return now
 
 
-def selected_link(row, idle):
+def selected_link(row, cutoff):
     serving = _current.get()
     if serving is not None:
-        serving.target(row['last_seen'] + idle)
+        serving.target(cutoff)
     return row
 
 

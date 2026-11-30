@@ -76,8 +76,8 @@ def list_devices(ctx):
             active = db.scalar(select(links.links.c.epoch).where(links.links.c.binding == binding,
                 links.links.c.instance_id == instance, links.links.c.pairing_epoch == pairing,
                 links.links.c.credential_hash.is_not(None), links.links.c.revoked_at.is_(None),
-                links.links.c.last_seen > now-links.IDLE).limit(1)) is not None
-            phones = {} if active or not auth.is_remote else _signed(db, binding, now, auth.subject)
+                links.not_proven_idle(now)).limit(1)) is not None
+            phones = _signed(db, binding, now, auth.subject) if not active and auth.is_remote and auth.is_instance_owner else {}
     if active:
         with service._release(ctx=ctx, registry_only=True) as (db, _, owner, now, _):
             phones = _signed(db, owner.binding, now, owner.subject)

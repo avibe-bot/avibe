@@ -66,6 +66,9 @@ async def body(request, *, optional=False, limit=16384):
         raise MobileError("invalid_payload")
     try:
         parsed = json.loads(raw.decode("utf-8"), object_pairs_hook=_object, parse_constant=_reject_constant)
+        # JSON escapes can introduce lone surrogates despite valid transport bytes.
+        # Check keys and values at ingress, before selecting any request or device.
+        json.dumps(parsed, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
     except (ValueError, RecursionError):
         raise MobileError("invalid_payload") from None
     if type(parsed) is not dict:

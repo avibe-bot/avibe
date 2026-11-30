@@ -95,6 +95,20 @@ def test_unusable_witness_time_is_no_proof(channel, bad_seen):
     assert validated(cfg) is None
 
 
+def test_refresh_selects_usable_witness_without_substituting_on_validation(channel):
+    cfg, viewer, calls = channel
+    enroll(channel)
+    assert proof.prepare_schedule_proof() and validated(cfg).witness_device == 'phone'
+    with get_cached_sqlite_engine().begin() as db:
+        sid = db.execute(registry.sessions.select().where(registry.sessions.c.session_id==viewer[3])).mappings().one()
+        db.execute(registry.sessions.insert().values({**dict(sid), 'session_id':'signed-second', 'device_id':'second'}))
+    enroll((cfg, (*viewer[:3], 'signed-second'), calls))
+    with get_cached_sqlite_engine().begin() as db:
+        db.execute(registry.links.update().where(registry.links.c.device_id=='phone').values(last_seen=2**60))
+    assert validated(cfg) is None
+    assert proof.prepare_schedule_proof() and validated(cfg).witness_device == 'second'
+
+
 def test_link_only_refresh_and_rotation_never_open_health(channel, monkeypatch):
     cfg, _, calls = channel
     assert not mobile_store_path().exists()
@@ -389,7 +403,7 @@ def test_witness_selection_is_scoped_index_range(channel):
     cfg, _, _ = channel
     with get_cached_sqlite_engine(read_only=True).connect() as db:
         details = ' '.join(r[-1] for r in db.exec_driver_sql('EXPLAIN QUERY PLAN ' + links._WITNESS,
-            (device_binding(cfg), cfg.remote_access.vibe_cloud.instance_id, pairing_epoch(cfg), 0)))
+            (device_binding(cfg), cfg.remote_access.vibe_cloud.instance_id, pairing_epoch(cfg), 0, int(time.time()))))
     assert ('SEARCH device_channel_links USING INDEX ix_dcl_proof_witness '
-            '(binding=? AND instance_id=? AND pairing_epoch=? AND revoked_at=? AND last_seen>?)') in details
+            '(binding=? AND instance_id=? AND pairing_epoch=? AND revoked_at=? AND last_seen>?') in details
     assert 'TEMP B-TREE' not in details

@@ -48,6 +48,47 @@ def test_lost_established_file_is_not_recreated_by_poll(flow):
     assert not path.exists()
 
 
+@pytest.mark.parametrize('bad_seen', [-1, 'unreadable', 2**60])
+def test_unusable_activity_preserves_native_work(flow, bad_seen):
+    ctx, _, _, post = flow
+    request = create(ctx)
+    with get_cached_sqlite_engine().begin() as db:
+        db.execute(registry.links.update().values(last_seen=bad_seen))
+    denied = post(routes.CLAIM_PATH, POLL)
+    assert (denied.status_code, denied.json()['code']) == (503, 'instance_eligibility_unavailable')
+    with pytest.raises(MobileError, match='instance_eligibility_unavailable'):
+        devices.show_request(ctx, request['id'])
+    recovery._maintain(time.time())
+    with MobileStore(existing_only=True).transaction(read_only=True) as db:
+        assert tuple(db.execute('SELECT state,continuation,lease_token FROM channel_requests').fetchone()) == (
+            'waiting_for_device','pending',None)
+        assert db.execute('SELECT id FROM channel_items').fetchone()[0] == request['id']
+    with get_cached_sqlite_engine().begin() as db:
+        assert db.scalar(registry.links.select().with_only_columns(registry.links.c.last_seen)) == bad_seen
+        db.execute(registry.links.update().values(revoked_at=1))
+    denied = post(routes.CLAIM_PATH, POLL)
+    assert (denied.status_code, denied.json()['code']) == (403, 'link_revoked')
+    recovery._maintain(time.time())
+    with MobileStore(existing_only=True).transaction(read_only=True) as db:
+        assert not db.execute('SELECT id FROM channel_items').fetchone()
+
+
+def test_schedule_cli_editor_floor_not_device_owner(flow):
+    _, _, _, _ = flow
+    def caller(role, subject, instance):
+        return service.Invocation(None, AuthorizationContext(instance_role=role, subject=subject,
+                                  instance_id=instance, is_remote=True))
+    editor = caller('editor','another-person','instance')
+    req = create(editor)
+    assert req['device_id'] == 'phone'
+    assert devices.list_items(editor, 'alarm')['items'][0]['id'] == req['id']
+    for bad in (caller('viewer','another-person','instance'), caller('editor',None,'instance'),
+                caller('editor','another-person','elsewhere')):
+        with pytest.raises(MobileError, match='instance_access_forbidden'):
+            devices.list_items(bad, 'alarm')
+    assert devices.cancel_item(editor,'alarm',req['id'])['request']['state'] == 'canceled'
+
+
 def test_callback_and_existence_probes_use_outstanding_index(flow):
     ctx, _, _, _ = flow
     create(ctx)
@@ -127,9 +168,9 @@ def test_result_refusal_rederived_without_tentative_expiry(flow, monkeypatch, ca
         assert post(routes.RESULT_PATH, payload).json() == {'state':'done'}
         payload['receipt']['systemIdentifier'] = 'different'
     elif case == 'absent':
-        payload['id'] = 'invisible'
+        payload['id'] = payload['receipt']['requestId'] = 'invisible'
     else:
-        payload['receipt']['kind'] = 'reminder'
+        payload['generation'] += 1
     pending = create(ctx)
     with MobileStore(existing_only=True).transaction() as db:
         db.execute('UPDATE channel_requests SET deadline=0 WHERE id=?', (pending['id'],))
