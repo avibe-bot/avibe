@@ -1414,6 +1414,11 @@ def _restore_sqlite_backup_locked(backup_dir: Path, db_path: Path) -> Path | Non
         for stale in staged_paths:
             stale.unlink(missing_ok=True)
         raise
+    # Restore requires stopped writers. Release this process's idle reader and
+    # writer handles BEFORE moving the old generation and its WAL sidecars.
+    from storage.db import dispose_cached_sqlite_engines
+
+    dispose_cached_sqlite_engines(target)
     replaced = _swap_live_database(target, staged, into=source_db.parent)
     # Only the live directory, because the swap already synced the rollback point
     # it displaced into -- it has to, in the middle of its own sequence rather

@@ -165,16 +165,19 @@ final class HealthRequestClaimHandler: DeviceRequestHandling {
     private let health: @MainActor () -> HealthSyncCoordinator?
     private let approval: @MainActor (_ claim: DeviceRequestClaim, _ displayID: String) async -> HealthPageAnswer?
     private let canPresent: @MainActor (_ instanceID: String) -> Bool
+    private let isInFront: @MainActor () -> Bool
 
     /// `approval` asks the claim's instance page for the signed approval of
     /// exactly the decision (`display_id`) the sheet showed.
     init(
         health: @escaping @MainActor () -> HealthSyncCoordinator?,
         canPresent: @escaping @MainActor (String) -> Bool,
+        isInFront: @escaping @MainActor () -> Bool,
         approval: @escaping @MainActor (DeviceRequestClaim, String) async -> HealthPageAnswer?
     ) {
         self.health = health
         self.canPresent = canPresent
+        self.isInFront = isInFront
         self.approval = approval
     }
 
@@ -199,7 +202,8 @@ final class HealthRequestClaimHandler: DeviceRequestHandling {
                     )
                 },
                 isOpen: { reporter.isOpen(claim) },
-                retryFloor: { reporter.retryFloor(for: claim) }
+                retryFloor: { reporter.retryFloor(for: claim) },
+                isInFront: isInFront
             ))
         case .healthRefresh:
             outcome = await health.refreshOnLink(request)

@@ -106,7 +106,8 @@ async def test_terminal_checks_the_selected_handoff_after_revocation(monkeypatch
     sink.assert_not_awaited()
 
 
-def test_owner_revoked_during_workbench_projection_cannot_receive_the_selected_frame(tmp_path, monkeypatch):
+@pytest.mark.parametrize("wake", ["unread", "ping"])
+def test_owner_revoked_during_workbench_projection_cannot_receive_the_selected_frame(tmp_path, monkeypatch, wake):
     """A check before projection is too early, even when the event was queued while signed in."""
     from unittest.mock import Mock
     from starlette.websockets import WebSocketDisconnect
@@ -140,7 +141,13 @@ def test_owner_revoked_during_workbench_projection_cannot_receive_the_selected_f
             broker.publish("message.new", {"text": f"allowed-{n}"})
             assert f"allowed-{n}" in socket.receive_text()
         assert resolves.call_count == 1
-        broker.publish("inbox.unread.changed", {"unread_by_session": {"private": 9}})
+        if wake == "unread":
+            broker.publish("inbox.unread.changed", {"unread_by_session": {"private": 9}})
+        else:
+            # There is no broker wakeup. A client ping must go to the same
+            # fenced writer, not send an unauthenticated heartbeat directly.
+            assert remote_access.revoke_browser_session(identity)
+            socket.send_text("ping")
         assert socket.receive_text().startswith("event: remote.authorization\n")
         with pytest.raises(WebSocketDisconnect) as closed:
             socket.receive_text()
