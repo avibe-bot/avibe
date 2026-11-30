@@ -326,6 +326,7 @@ export const TerminalTabs: React.FC<{
                   <TerminalView
                     sessionId={sid}
                     cwd={tab.cwd}
+                    active={tab.key === active}
                     onPersistent={setPersistent}
                     onStatus={(s) => setStatuses((m) => (m[tab.key] === s ? m : { ...m, [tab.key]: s }))}
                   />
