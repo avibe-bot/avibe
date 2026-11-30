@@ -2561,10 +2561,13 @@ final class HealthSyncCoordinator: ObservableObject {
         // within the request's own time: a system sheet left unanswered
         // releases this connect when the request ends, and what the system
         // answers later is ignored.
-        reader.configure(metrics: request.metrics)
+        var deadline: Task<Void, Never>?
         let authorization: Result<Void, Error>? = await withCheckedContinuation { continuation in
             let first = FirstResult(continuation)
             Task { @MainActor [reader] in
+                // Configured and asked in one turn: no other work can
+                // reconfigure the shared reader in between.
+                reader.configure(metrics: request.metrics)
                 do {
                     try await reader.authorize()
                     first.finish(.success(()))
@@ -2572,11 +2575,12 @@ final class HealthSyncCoordinator: ObservableObject {
                     first.finish(.failure(error))
                 }
             }
-            Task { @MainActor [weak self] in
+            deadline = Task { @MainActor [weak self] in
                 try? await Task.sleep(for: .seconds(max(0, request.expiresAt.timeIntervalSince(self?.now() ?? Date()))))
                 first.finish(nil)
             }
         }
+        deadline?.cancel()
         reader.configure(metrics: confirmedMetrics)
         guard current(), let authorization else { return .leave }
         if case .failure(let error) = authorization {
@@ -2736,6 +2740,9 @@ final class HealthSyncCoordinator: ObservableObject {
         channelFrontierDue = false
         guard epoch == token else { return .leave }
         guard manifested else {
+            // The manifest is retried by convergence; the observers do not
+            // wait for it.
+            if device.store.state.suspended != true { await registerObservers() }
             markManifestDue()
             requestConvergence()
             return .leave

@@ -4113,6 +4113,19 @@ final class HealthSyncTests: XCTestCase {
         XCTAssertNil(fixture.credentials.identity)
     }
 
+    /// A manifest that fails right after the consent does not leave the new
+    /// grant without observers: they are registered, and the manifest retried.
+    @MainActor
+    func testObserversAreRegisteredEvenIfTheFirstManifestFails() async throws {
+        let fixture = try coordinatorFixture()
+        fixture.coordinator.accountIDProvider = { "account-1" }
+        fixture.coordinator.onChannelManifestDue = { false }
+        let (outcome, _) = try await runConnect(fixture, linkRequest(origin: fixture.origin.serialized), linkHooks(LinkProbe()))
+        XCTAssertTrue(isLeave(outcome), "no receipt before the window is acknowledged")
+        XCTAssertNotNil(fixture.reader.observer, "observation is on")
+        XCTAssertEqual(try HealthDeviceStore(directory: fixture.directory).state.channelGrant, Self.linkGrant)
+    }
+
     /// An account authorization lapse during a consent pauses; the device that
     /// is here, its credentials and its state, survive.
     @MainActor
