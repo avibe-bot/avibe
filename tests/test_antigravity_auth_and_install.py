@@ -1212,3 +1212,247 @@ async def test_antigravity_auth_subprocesses_reject_invalid_private_desktop_exec
             on_irreversible_start=lambda: pytest.fail("invalid binary reached credential cutover"),
         )
     assert flow.antigravity_opener_shim_dir is None and not marker.exists()
+
+
+def test_antigravity_empty_cli_path_uses_catalog_default_agy_and_preserves_custom_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Empty Antigravity cli_path resolves catalog default `agy`; explicit `antigravity` or custom paths stay intact."""
+    from config.v2_config import V2Config
+    from tests.helpers.antigravity_harness import create_fake_agy_shim
+    from vibe import cli
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    state_file = tmp_path / "state.json"
+    state_file.write_text(json.dumps({"authenticated": True, "next_session_num": 1, "sessions": {}}), encoding="utf-8")
+    agy_shim = create_fake_agy_shim(bin_dir, state_file=state_file, launch_log=tmp_path / "launches-agy.jsonl", auth_mode=True, name="agy")
+    explicit_shim = create_fake_agy_shim(bin_dir, state_file=state_file, launch_log=tmp_path / "launches-explicit.jsonl", auth_mode=True, name="antigravity")
+
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}/usr/bin{os.pathsep}/bin")
+    monkeypatch.setattr(api, "_cached_latest", lambda _name: None)
+
+    cfg = V2Config.default()
+    cfg.agents.antigravity.enabled = True
+    cfg.agents.antigravity.cli_path = ""
+    cfg.save()
+
+    # Empty cli_path resolves catalog default `agy`.
+    empty_detect = api.detect_cli("", "antigravity")
+    assert empty_detect["status"] == "ok" and os.path.realpath(empty_detect["path"]) == os.path.realpath(str(agy_shim))
+
+    runtime_empty = asyncio.run(api.get_backend_runtime_async("antigravity", ""))
+    runtime_none = asyncio.run(api.get_backend_runtime_async("antigravity", None))
+    assert runtime_empty["installed"] is True and runtime_empty["cli_path"] == "agy"
+    assert os.path.realpath(runtime_empty["resolved_path"]) == os.path.realpath(str(agy_shim))
+    assert runtime_none["installed"] is True and runtime_none["cli_path"] == "agy"
+    assert os.path.realpath(runtime_none["resolved_path"]) == os.path.realpath(str(agy_shim))
+
+    fingerprint = api._agent_runtime_fingerprint("antigravity")
+    assert fingerprint is not None
+    assert fingerprint[0] == "agy"
+    assert fingerprint[1] == os.path.realpath(str(agy_shim))
+
+    doctor_report = cli._doctor(deep=False, language="en")
+    agent_group = next(g for g in doctor_report["groups"] if "Agent" in g["name"])
+    agy_items = [item for item in agent_group["items"] if "Antigravity" in item["message"]]
+    assert len(agy_items) == 1 and agy_items[0]["status"] == "pass"
+
+    # Explicit binary named `antigravity` is NOT rewritten to `agy`.
+    explicit_detect = api.detect_cli("antigravity", "antigravity")
+    assert explicit_detect["status"] == "ok"
+    assert os.path.realpath(explicit_detect["path"]) == os.path.realpath(str(explicit_shim))
+    explicit_runtime = asyncio.run(api.get_backend_runtime_async("antigravity", "antigravity"))
+    assert explicit_runtime["installed"] is True and explicit_runtime["cli_path"] == "antigravity"
+    assert os.path.realpath(explicit_runtime["resolved_path"]) == os.path.realpath(str(explicit_shim))
+
+    # Explicit missing custom path is preserved and never silently falls back to `agy`.
+    missing_custom = str(tmp_path / "custom-missing-agy")
+    assert api.detect_cli(missing_custom, "antigravity")["status"] == "missing"
+    custom_runtime = asyncio.run(api.get_backend_runtime_async("antigravity", missing_custom))
+    assert custom_runtime["installed"] is False and custom_runtime["cli_path"] == missing_custom
+
+
+@pytest.mark.asyncio
+async def test_antigravity_disabled_connection_test_uses_saved_auth_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Settings connection test uses saved Antigravity auth/project/endpoint even when enabled=False."""
+    from config.v2_compat import to_app_config
+    from config.v2_config import V2Config
+    from core.agent_auth_service import AgentAuthService
+
+    fixture = FakeAgyAuthFixture(tmp_path / "fake-agy")
+    fixture.set_config({"expected_api_key": "AIza-valid-key-1234", "require_gcp_project": True})
+
+    cfg = V2Config.default()
+    cfg.agents.antigravity.enabled = False
+    cfg.agents.antigravity.cli_path = str(fixture.binary)
+    cfg.save()
+
+    controller = SimpleNamespace(
+        config=to_app_config(V2Config.load()),
+        agent_service=SimpleNamespace(agents={}),
+        session_handler=None,
+        im_client=None,
+        emit_agent_message=AsyncMock(),
+    )
+    assert controller.config.antigravity is None
+    service = AgentAuthService(controller)
+    monkeypatch.setattr(api, "restart_backend", lambda *_a, **_kw: {"ok": True})
+
+    # 1. Valid Gemini API key saved while disabled, OAuth logged out -> succeeds with gemini-api-key.
+    fixture.set_state(authenticated=False)
+    api.save_antigravity_auth({
+        "auth_mode": "gemini-api-key",
+        "api_key": "AIza-valid-key-1234",
+        "base_url": "https://relay.example.test/gemini",
+    })
+    res_ok = await service.test_web_auth("antigravity", model="gemini-4-neon")
+    assert res_ok["ok"] is True
+    assert res_ok["auth_mode"] == "gemini-api-key"
+    assert res_ok["inference_verified"] is True
+    assert V2Config.load().agents.antigravity.enabled is False
+
+    # 2. Invalid Gemini API key saved while disabled, ambient OAuth logged in -> fails invalid_credentials.
+    fixture.set_state(authenticated=True)
+    api.save_antigravity_auth({"auth_mode": "gemini-api-key", "api_key": "AIza-BROKEN-KEY"})
+    res_bad = await service.test_web_auth("antigravity", model="gemini-4-neon")
+    assert res_bad["ok"] is False
+    assert res_bad["auth_mode"] == "gemini-api-key"
+    assert res_bad["error"] == "invalid_credentials"
+
+    # 3. Valid Agent Platform saved while disabled, OAuth logged out -> succeeds with agent-platform.
+    fixture.set_state(authenticated=False)
+    api.save_antigravity_auth({
+        "auth_mode": "agent-platform",
+        "gcp_project": "my-gcp-project",
+        "gcp_location": "us-central1",
+    })
+    res_ap = await service.test_web_auth("antigravity", model="gemini-4-neon")
+    assert res_ap["ok"] is True
+    assert res_ap["auth_mode"] == "agent-platform"
+    assert res_ap["inference_verified"] is True
+    assert V2Config.load().agents.antigravity.enabled is False
+
+    # 4. Unreadable saved Antigravity config fails closed without spawning inference.
+    fixture.clear_logs()
+    from config import paths as config_paths
+    from core.backend_restart import NativeMigrationBlockedError
+
+    raw_corrupt = json.loads(config_paths.get_config_path().read_text(encoding="utf-8"))
+    raw_corrupt["agents"]["antigravity"] = "corrupt-antigravity-section"
+    config_paths.get_config_path().write_text(json.dumps(raw_corrupt), encoding="utf-8")
+    with pytest.raises(NativeMigrationBlockedError):
+        await service.test_web_auth("antigravity", model="gemini-4-neon")
+    assert fixture.invocations() == []
+
+    # 5. Unrelated section recovery warning does NOT block Antigravity test.
+    cfg = V2Config.default()
+    cfg.agents.antigravity.enabled = False
+    cfg.agents.antigravity.cli_path = str(fixture.binary)
+    cfg.agents.antigravity.auth_mode = "gemini-api-key"
+    cfg.agents.antigravity.api_key = "AIza-valid-key-1234"
+    cfg.save()
+    raw = json.loads(config_paths.get_config_path().read_text(encoding="utf-8"))
+    raw["slack"] = "corrupt-unrelated-section"
+    config_paths.get_config_path().write_text(json.dumps(raw), encoding="utf-8")
+    res_unrelated_warn = await service.test_web_auth("antigravity", model="gemini-4-neon")
+    assert res_unrelated_warn["ok"] is True
+    assert res_unrelated_warn["auth_mode"] == "gemini-api-key"
+
+    # 6. If persisted config read fails inside _test_web_auth_owned, fail closed with config_unavailable.
+    fixture.clear_logs()
+    monkeypatch.setattr(V2Config, "load", classmethod(lambda cls, **_kw: (_ for _ in ()).throw(OSError("disk unreadable"))))
+    res_read_err = await service._test_web_auth_owned("antigravity", model="gemini-4-neon")
+    assert res_read_err["ok"] is False
+    assert res_read_err["error"] == "config_unavailable"
+    assert fixture.invocations() == []
+
+
+@pytest.mark.asyncio
+async def test_antigravity_enterprise_terminal_fallback_is_truthful_and_preserves_saved_auth(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Enterprise terminal fallback states unverifiable account type and preserves prior saved auth."""
+    from config.v2_config import V2Config
+    from core.agent_auth_service import AgentAuthService
+
+    fixture = FakeAgyAuthFixture(tmp_path / "fake-agy")
+    fixture.set_config({"business_unsupported": True, "expected_api_key": "AIza-other-key"})
+    fixture.set_state(authenticated=False)
+
+    cfg = V2Config.default()
+    cfg.agents.antigravity.enabled = True
+    cfg.agents.antigravity.cli_path = str(fixture.binary)
+    cfg.agents.antigravity.auth_mode = "oauth-personal"
+    cfg.save()
+
+    service = AgentAuthService(api._WebControllerStub())
+    service._post_web_success_hook = lambda _backend: None
+    monkeypatch.setattr(api, "restart_backend", lambda *_a, **_kw: {"ok": True})
+
+    for prior_mode, setup_fn in (
+        ("oauth-personal", lambda: None),
+        ("gemini-api-key", lambda: api.save_antigravity_auth({"auth_mode": "gemini-api-key", "api_key": "AIza-invalid-old-key"})),
+    ):
+        fixture.set_state(authenticated=False)
+        setup_fn()
+        started = await service.start_web_setup("antigravity", force_reset=True, auth_method="oauth-business")
+        flow_id = started.flow_id
+        status = service.get_web_flow_status(flow_id)
+        for _ in range(100):
+            status = service.get_web_flow_status(flow_id)
+            if status.get("state") in {"failed", "success"}:
+                break
+            await asyncio.sleep(0.02)
+
+        assert status["state"] == "failed"
+        instructions = status.get("instructions") or ""
+        assert "cannot verify the terminal account type" in instructions
+        assert "has not changed your saved connection method" in instructions
+        assert "refresh" not in instructions.lower()
+        assert V2Config.load().agents.antigravity.auth_mode == prior_mode
+
+        # Refresh after terminal login does not silently adopt oauth-business or replace saved credentials.
+        fixture.set_state(authenticated=True)
+        refreshed = await api.get_antigravity_auth_async()
+        assert refreshed["auth_mode"] == prior_mode
+        assert V2Config.load().agents.antigravity.auth_mode == prior_mode
+
+        # Cancel also preserves saved auth mode.
+        await service.cancel_web_flow(flow_id)
+        assert V2Config.load().agents.antigravity.auth_mode == prior_mode
+
+
+@pytest.mark.asyncio
+async def test_antigravity_agent_platform_connection_maps_distinct_from_claude_external(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verified Antigravity Agent Platform maps to auth='agent_platform', distinct from Claude 'external'."""
+    from config.v2_config import V2Config
+    from vibe import internal_client
+
+    fixture = FakeAgyAuthFixture(tmp_path / "fake-agy")
+    fixture.set_state(authenticated=False)
+    fixture.set_config({"require_gcp_project": True})
+
+    cfg = V2Config.default()
+    cfg.agents.antigravity.enabled = True
+    cfg.agents.antigravity.cli_path = str(fixture.binary)
+    cfg.agents.antigravity.auth_mode = "agent-platform"
+    cfg.agents.antigravity.gcp_project = "my-gcp-project"
+    cfg.agents.antigravity.gcp_location = "us-central1"
+    cfg.save()
+
+    monkeypatch.setattr(
+        internal_client,
+        "backend_application",
+        AsyncMock(return_value={"status_code": 200, "body": {"ok": True, "state": "applied", "controller_pid": 42}}),
+    )
+
+    conn = await api.get_backend_connection("antigravity")
+    assert conn["ok"] is True
+    assert conn["auth"] == "agent_platform"
+    assert conn["ready"] is True
+    assert conn["entry_eligible"] is True

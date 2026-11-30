@@ -7,7 +7,6 @@ import json
 import logging
 import signal
 from asyncio.subprocess import Process
-from collections import deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -30,8 +29,6 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_PROTOCOL_VERSION = 1
 STREAM_BUFFER_LIMIT = 64 * 1024 * 1024  # 64 MiB per NDJSON frame
-_STDERR_TAIL_LINES = 64
-_STDERR_LINE_MAX_CHARS = 2000
 _EOF_REAP_GRACE_SECONDS = 0.5
 
 JSONRPC_METHOD_NOT_FOUND = -32601
@@ -108,15 +105,17 @@ class AcpClient:
         self._process_identity: PersistedProcessIdentity | None = None
         self._process_fingerprint: str | None = None
         self._request_id = 0
-        # Maps JSON-RPC request id -> Future resolving to (result, rpc_error, notify_barrier)
-        self._pending: dict[int | str, asyncio.Future[tuple[dict[str, Any], AcpRpcError | None, int]]] = {}
+        # Maps JSON-RPC request id -> (Future[(result, rpc_error, notify_barrier)], optional on_response)
+        self._pending: dict[
+            int | str,
+            tuple[asyncio.Future[tuple[dict[str, Any], AcpRpcError | None, int]], Callable[[], None] | None],
+        ] = {}
         self._write_lock = asyncio.Lock()
 
         self._reader_task: asyncio.Task[None] | None = None
         self._stderr_task: asyncio.Task[None] | None = None
         self._notify_task: asyncio.Task[None] | None = None
         self._server_request_tasks: set[asyncio.Task[None]] = set()
-        self._stderr_tail: deque[str] = deque(maxlen=_STDERR_TAIL_LINES)
 
         self._notification_cb: NotificationCallback | None = None
         self._server_request_cb: ServerRequestCallback | None = None
@@ -148,7 +147,6 @@ class AcpClient:
         if self._process is not None and self._process.returncode is None:
             raise AcpTransportError("ACP client is already running")
 
-        self._stderr_tail.clear()
         self._notify_enqueued = 0
         self._notify_completed = 0
         self._notify_stopped = False
@@ -422,12 +420,19 @@ class AcpClient:
         *,
         timeout: float | None = None,
         before_write: Callable[[], None] | None = None,
+        on_response: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         params: dict[str, Any] = {
             "sessionId": session_id,
             "prompt": [dict(block) for block in prompt],
         }
-        return await self.send_request("session/prompt", params, timeout=timeout, before_write=before_write)
+        return await self.send_request(
+            "session/prompt",
+            params,
+            timeout=timeout,
+            before_write=before_write,
+            on_response=on_response,
+        )
 
     async def session_cancel(self, session_id: str) -> None:
         await self.send_notification("session/cancel", {"sessionId": session_id})
@@ -456,6 +461,7 @@ class AcpClient:
         *,
         timeout: float | None = None,
         before_write: Callable[[], None] | None = None,
+        on_response: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         """Send a request; ``before_write`` may reject it under the write lock before any bytes."""
         if not self.is_alive:
@@ -470,7 +476,7 @@ class AcpClient:
         fut: asyncio.Future[tuple[dict[str, Any], AcpRpcError | None, int]] = (
             asyncio.get_running_loop().create_future()
         )
-        self._pending[req_id] = fut
+        self._pending[req_id] = (fut, on_response)
 
         try:
             await self._write_message(msg, before_write=before_write)
@@ -587,6 +593,7 @@ class AcpClient:
             if not cancelled:
                 if failure is None:
                     failure = await self._build_eof_error()
+                await self._wait_for_notifications(self._notify_enqueued)
                 self._fail_pending(failure)
 
     async def _build_eof_error(self) -> AcpTransportError:
@@ -596,26 +603,24 @@ class AcpClient:
                 await asyncio.wait_for(proc.wait(), timeout=_EOF_REAP_GRACE_SECONDS)
             except asyncio.TimeoutError:
                 pass
-        if proc is not None and proc.returncode is not None and self._stderr_task is not None:
-            try:
-                await asyncio.wait_for(asyncio.shield(self._stderr_task), timeout=_EOF_REAP_GRACE_SECONDS)
-            except asyncio.TimeoutError:
-                pass
 
         if proc is not None and proc.returncode is not None:
             detail = f"ACP server exited with code {proc.returncode}"
         else:
             detail = "ACP server stdout closed unexpectedly"
-        if self._stderr_tail:
-            detail = f"{detail}: {self._stderr_tail[-1]}"
         return AcpTransportError(detail)
 
     def _dispatch(self, msg: dict[str, Any]) -> None:
         # 1. Response to one of our outgoing requests
         if "id" in msg and ("result" in msg or "error" in msg):
-            fut = self._pending.pop(msg["id"], None)
-            if fut is None or fut.done():
+            entry = self._pending.pop(msg["id"], None)
+            if entry is None:
                 return
+            fut, on_response = entry
+            if fut.done():
+                return
+            if on_response is not None:
+                on_response()
             barrier = self._notify_enqueued
             if "error" in msg and msg["error"] is not None:
                 raw_error = msg["error"]
@@ -726,17 +731,13 @@ class AcpClient:
     async def _stderr_reader(self) -> None:
         assert self._process is not None and self._process.stderr is not None
         try:
-            while True:
-                line = await self._process.stderr.readline()
-                if not line:
-                    break
-                decoded = line.decode("utf-8", errors="replace").rstrip()
-                self._stderr_tail.append(decoded[:_STDERR_LINE_MAX_CHARS])
+            while await self._process.stderr.read(4096):
+                pass
         except asyncio.CancelledError:
             return
 
     def _fail_pending(self, error: Exception) -> None:
-        for fut in self._pending.values():
+        for fut, _ in self._pending.values():
             if not fut.done():
                 fut.set_exception(error)
         self._pending.clear()

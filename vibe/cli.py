@@ -14549,7 +14549,10 @@ def _doctor(*, deep: bool = False, language: str = "en"):
             label = display_name_for_backend(backend)
             if backend_config.enabled:
                 cli_path = backend_config.cli_path
-                detection = api.detect_cli(cli_path or backend, backend)
+                detection = api.detect_cli(
+                    cli_path or (api.default_cli_for_backend(backend) or backend),
+                    backend,
+                )
                 found_path = detection.get("path")
                 if detection.get("status") == "ok":
                     _add_doctor_item(
