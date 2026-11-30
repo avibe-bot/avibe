@@ -458,10 +458,10 @@ IDENTITY_PRODUCERS = {'ui-browser-checks', 'windows-control-ipc'}
     'vibe/ui_server.py', 'vibe/authorization.py', 'vibe/remote_access.py',
     'storage/resource_access_service.py', 'storage/remote_access_authorization_service.py',
     'vibe/account_session_revoke.py', 'vibe/device_metadata.py',
-    'storage/device_registry.py', 'storage/device_account_signout.py',
-    'vibe/declared_proxy.py', 'vibe/direct_ingress.py', 'vibe/network_position.py', 'vibe/instance_address.py',
+    'storage/device_registry.py', 'storage/device_account_signout.py', 'storage/device_activity.py',
+    'vibe/ui_compat.py', 'vibe/declared_proxy.py', 'vibe/direct_ingress.py', 'vibe/network_position.py', 'vibe/instance_address.py',
     'config/v2_config.py', 'storage/lock.py', 'storage/db.py', 'storage/models.py',
-    'vibe/runtime.py', 'config/atomic_io.py',
+    'vibe/runtime.py', 'config/atomic_io.py', 'core/agent_core/tools/windows_files.py',
 ])
 def test_interactive_admission_path_alone_requires_both_identity_producers(path):
     from scripts.ci_fast_pr import LINUX, selected
