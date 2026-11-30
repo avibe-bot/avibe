@@ -8663,6 +8663,7 @@ final class DirectPathAppTests: XCTestCase {
                 onScheduleDelivery?(admission)
                 return await app?.cancelPageSystemSchedule(request, admission: admission)
             },
+            deviceLinkAdmission: { [weak app] origin in app?.captureDeviceLinkAdmission(origin: origin) },
             deviceLinkEnabled: app.deviceChannelEnabled,
             didStartLoading: {},
             didFinishLoading: {},
