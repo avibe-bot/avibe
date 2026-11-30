@@ -392,13 +392,20 @@ PY
 
 gate_vibe_cmd() {
   # Runs the guest instance CLI with optional AVIBE_GATE_INSTANCE_ENV sourced.
+  # Aborts immediately if AVIBE_GATE_INSTANCE_ENV is set but missing, unreadable,
+  # or fails to source, so the command never falls through to the default home.
   if [ -n "${AVIBE_GATE_INSTANCE_ENV}" ]; then
+    if [ ! -f "${AVIBE_GATE_INSTANCE_ENV}" ] || [ ! -r "${AVIBE_GATE_INSTANCE_ENV}" ]; then
+      printf 'AVIBE_GATE_INSTANCE_ENV is missing or unreadable\n' >&2
+      return 1
+    fi
     # Run in a subshell so the instance env script cannot pollute gate shell variables.
     (
       # shellcheck disable=SC1090
-      . "${AVIBE_GATE_INSTANCE_ENV}"
+      . "${AVIBE_GATE_INSTANCE_ENV}" || exit 1
       "${AVIBE_GATE_VIBE_BIN}" "$@"
     )
+    return $?
   else
     "${AVIBE_GATE_VIBE_BIN}" "$@"
   fi

@@ -216,6 +216,16 @@ class TestVibeUiLogAndDirectStatus(unittest.TestCase):
         self.assertAlmostEqual(on_res["first_direct_elapsed_sec"], 5.0)
         self.assertAlmostEqual(on_res["first_target_elapsed_sec"], 5.0)
 
+    def test_historical_rendezvous_path_use_not_fresh_tunnel_fallback(self) -> None:
+        log = "\n".join(
+            [
+                "2026-11-30 21:46:35,200 - vibe.direct_rendezvous - INFO - [direct_rendezvous.py:208] - log_path_use - direct rendezvous path_use client=desktop age_min=30 path=none direct=0 tunnel=5 handover_asked=0",
+            ]
+        )
+        res = gate_parse.parse_vibe_ui_log(log, since_hms="21:46:34", client_filter="desktop")
+        self.assertFalse(res["tunnel_fallback_seen"])
+        self.assertIsNone(res["first_tunnel_elapsed_sec"])
+
     def test_client_filter_ignores_other_clients(self) -> None:
         log = "\n".join(
             [
@@ -515,6 +525,44 @@ class TestShellScriptsPureIntegration(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(proc.returncode, 2, msg=f"expected exit 2 for {cmd}, got {proc.returncode}")
+
+    def test_gate_vibe_cmd_aborts_on_missing_or_failing_instance_env(self) -> None:
+        lib_sh = GATE_DIR / "lib.sh"
+        # Missing AVIBE_GATE_INSTANCE_ENV must fail without running AVIBE_GATE_VIBE_BIN.
+        proc_missing = subprocess.run(
+            [
+                "bash",
+                "-c",
+                f'set -u; . "{lib_sh}"; '
+                'AVIBE_GATE_INSTANCE_ENV="/nonexistent/avibe-env.sh"; '
+                'AVIBE_GATE_VIBE_BIN="printf"; '
+                'gate_vibe_cmd "SHOULD_NOT_RUN"',
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(proc_missing.returncode, 0)
+        self.assertNotIn("SHOULD_NOT_RUN", proc_missing.stdout)
+
+        # Unsuccessful sourcing of AVIBE_GATE_INSTANCE_ENV must also abort before invoking vibe.
+        proc_fail = subprocess.run(
+            [
+                "bash",
+                "-c",
+                f'set -u; . "{lib_sh}"; '
+                'TMP_ENV="$(mktemp)"; trap "rm -f \\"$TMP_ENV\\"" EXIT; '
+                'printf "return 1\\n" > "$TMP_ENV"; '
+                'AVIBE_GATE_INSTANCE_ENV="$TMP_ENV"; '
+                'AVIBE_GATE_VIBE_BIN="printf"; '
+                'gate_vibe_cmd "SHOULD_NOT_RUN"',
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(proc_fail.returncode, 0)
+        self.assertNotIn("SHOULD_NOT_RUN", proc_fail.stdout)
 
 
 if __name__ == "__main__":

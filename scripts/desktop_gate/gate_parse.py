@@ -76,10 +76,6 @@ _SHORT_PATH_RE = re.compile(
 _RENDEZVOUS_OUTCOME_RE = re.compile(
     r"\bdirect rendezvous\b.*?\boutcome=(?P<outcome>[a-z_]+)\s+reason=(?P<reason>[a-z0-9_]+)"
 )
-_RENDEZVOUS_PATH_USE_RE = re.compile(
-    r"\brendezvous path_use\b.*?\bclient=(?P<client>[a-z0-9_-]+).*?\bpath=(?P<path>[a-z0-9_]+)"
-    r".*?\bdirect=(?P<direct>\d+)\s+tunnel=(?P<tunnel>\d+)"
-)
 _DIRECT_STATUS_STATE_RE = re.compile(r"^\s*State:\s*(\S+)", re.MULTILINE)
 _DIRECT_STATUS_REASON_RE = re.compile(r"^\s*Reason:\s*(\S+)", re.MULTILINE)
 _DIRECT_STATUS_TRANSPORT_RE = re.compile(r"^\s*Transport:\s*(\S+)", re.MULTILINE)
@@ -468,19 +464,6 @@ def parse_vibe_ui_log(
                 if first_tunnel_elapsed_sec is None:
                     first_tunnel_elapsed_sec = max(0.0, rel) if rel is not None else 0.0
             continue
-
-        m_pu = _RENDEZVOUS_PATH_USE_RE.search(line)
-        if m_pu:
-            want_client = client_filter or "desktop"
-            if (
-                after_mark
-                and m_pu.group("client") == want_client
-                and m_pu.group("path") == "none"
-                and int(m_pu.group("tunnel")) > 0
-            ):
-                tunnel_fallback_seen = True
-                if first_tunnel_elapsed_sec is None:
-                    first_tunnel_elapsed_sec = max(0.0, rel) if rel is not None else 0.0
 
     return {
         "event_count": len(path_events),

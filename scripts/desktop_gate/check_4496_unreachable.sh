@@ -117,8 +117,12 @@ if [ "${initial_kind}" != "remote" ]; then
 fi
 
 # Step 1: Stop guest instance and wait until unreachable.
+if ! gate_vibe_cmd stop >/dev/null 2>&1; then
+  gate_emit_result "4496_instance_stop_cmd" "false" "\"stop_failed\"" "\"stopped\"" "vibe stop command failed (check AVIBE_GATE_INSTANCE_ENV and AVIBE_GATE_VIBE_BIN)"
+  gate_print_summary "check_4496_unreachable"
+  exit 1
+fi
 INSTANCE_STOPPED=1
-gate_vibe_cmd stop >/dev/null 2>&1 || true
 if ! gate_wait_instance_unreachable "${AVIBE_GATE_INSTANCE_TIMEOUT_SEC}"; then
   gate_emit_result "4496_instance_stopped" "false" "\"still_reachable\"" "\"unreachable\"" "guest instance remained reachable after vibe stop"
   gate_print_summary "check_4496_unreachable"
