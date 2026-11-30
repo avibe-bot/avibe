@@ -1772,7 +1772,7 @@ class VibeyAgent(BaseAgent):
         A remote Turn without a usable snapshot, or a job whose Turn cannot be found, is
         handed over as unverifiable: owned, but never followed up.
         """
-        from core.caller_context import caller_context_from_platform_payload
+        from core.caller_context import RecordedRemoteCaller, caller_context_from_platform_payload
         from storage.resource_access_service import (
             RESOURCE_USER_CONTEXT_METADATA_KEY,
             ResourceAccessError,
@@ -1803,6 +1803,7 @@ class VibeyAgent(BaseAgent):
             message=SimpleNamespace(
                 platform=origin["platform"], user_id=origin["author_id"] or "", channel_id=None,
                 message_id=None, thread_id=None,
+                recorded_remote_caller=RecordedRemoteCaller.from_input(origin, metadata, origin["author_id"]),
             ),
         )
         if caller is None or not caller.is_remote:
@@ -1826,7 +1827,8 @@ class VibeyAgent(BaseAgent):
         """The response's durable Turn input; legacy responses use context order."""
         if turn_id is not None:
             row = conn.execute(
-                select(messages.c.platform, messages.c.author_id, messages.c.metadata_json)
+                select(messages.c.platform, messages.c.author_id, messages.c.metadata_json,
+                       messages.c.author, messages.c.source, messages.c.type)
                 .select_from(
                     session_turns.join(message_deliveries, message_deliveries.c.id == session_turns.c.initial_delivery_id)
                     .join(messages, messages.c.id == message_deliveries.c.message_id)
@@ -1864,7 +1866,8 @@ class VibeyAgent(BaseAgent):
                 .where(session_turns.c.id == turn_id)
             ).scalar() or latest
         row = conn.execute(
-            select(messages.c.platform, messages.c.author_id, messages.c.metadata_json).where(messages.c.id == initial_id)
+            select(messages.c.platform, messages.c.author_id, messages.c.metadata_json,
+                       messages.c.author, messages.c.source, messages.c.type).where(messages.c.id == initial_id)
         ).mappings().first()
         return dict(row) if row is not None else None
 

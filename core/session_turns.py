@@ -96,6 +96,7 @@ from core.runtime_activation import (
     RuntimeActivationResolution,
 )
 from modules.agents.catalog import display_name_for_backend
+from core.caller_context import RecordedRemoteCaller, permits_opencode_start
 from vibe.i18n import t as i18n_t
 
 if TYPE_CHECKING:
@@ -2615,6 +2616,7 @@ class SessionTurnManager:
         author_id = payload.get("author_id")
         if legacy_workbench and not author_id:
             author_id = delivery_store.legacy_admitted_user_id(metadata)
+        context.recorded_remote_caller = RecordedRemoteCaller.from_input(payload, metadata, author_id)
         if author_id:
             context.user_id = str(author_id)
         context.message_kind = normalize_message_kind(payload.get("message_kind"))
@@ -3949,6 +3951,22 @@ class SessionTurnManager:
                             str(delivery["state"]),
                             str(delivery.get("current_target_turn_id") or "") or None,
                         )
+                if delivery is not None and backend == "opencode":
+                    # A content replacement may interrupt an unrelated live turn
+                    # before the adapter is reached. Check the reserved input,
+                    # not the caller whose context happened to wake the queue.
+                    check = replace(context, platform_specific=dict(context.platform_specific or {}))
+                    self._hydrate_delivery_context(check, delivery)
+                    if not permits_opencode_start(check):
+                        reason = "opencode_owner_only"
+                        self._fail_denied_harness_reports(conn, delivery, reason)
+                        if not self._retire_delivery_not_written(conn, request.session_id, delivery_id, reason=reason):
+                            raise RuntimeError("replacement authorization retirement lost")
+                        scope = conn.scalar(select(agent_sessions.c.scope_id).where(agent_sessions.c.id == request.session_id))
+                        messages_service.append(conn, scope_id=scope, session_id=request.session_id, platform="avibe",
+                            author="agent", source="agent", message_type="notify",
+                            text=i18n_t("error.opencodeOwnerOnly", self._controller_language()))
+                        return DeliveryResult(delivery_id, None, "retired", reason=reason)
                 if control_in_progress:
                     joined = True
                     if request.content is None and current.get("control_mode") == "replace":

@@ -47,6 +47,63 @@ _RESOURCE_USER_CONTEXT_METADATA_KEY = "resource_user_context"
 
 
 @dataclass(frozen=True)
+class RecordedRemoteCaller:
+    """Host-read identity of this input, not a routing or transcript field."""
+
+    claims_json: str
+
+    @classmethod
+    def from_input(cls, record: Mapping[str, Any], metadata: Mapping[str, Any], author_id: object):
+        avibe = record.get("platform") == "avibe"
+        author = _clean(author_id)
+        raw = metadata.get(_RESOURCE_USER_CONTEXT_METADATA_KEY)
+        subject = raw.get("sub") if isinstance(raw, dict) else None
+        if avibe and author.startswith("remote:"):
+            # This input already declared a remote. Its own subject must match,
+            # even when another author's metadata appears in a routing overlay.
+            claims = raw if isinstance(subject, str) and subject.strip() and author == f"remote:{subject.strip()}" else {}
+        else:
+            harness = record.get("source") == "harness" and record.get("author") == "harness" and record.get("type") in {
+                "harness", "assistant", "annotation",
+            }
+            authorless = avibe and not author and record.get("source") == record.get("author") == record.get("type") == "user"
+            if not (harness or authorless) or _RESOURCE_USER_CONTEXT_METADATA_KEY not in metadata:
+                return None
+            if avibe and author == "scheduled":
+                # Previously represented, owners included. Freeze the same evidence.
+                claims = _harness_resource_context("", "avibe", author, metadata)
+            else:
+                from vibe.authorization import context_from_session_payload, instance_kind_is_unsupported
+
+                claims = {}
+                if isinstance(subject, str) and subject.strip() and not instance_kind_is_unsupported(raw.get("vibe_instance_kind")):
+                    actor = context_from_session_payload(raw)
+                    if actor.subject and actor.is_instance_owner:
+                        # On newly covered inputs do not replace the legacy local
+                        # owner with an identity tied to a potentially old binding.
+                        return None
+                    if actor.subject and actor.instance_role:
+                        claims = raw
+        return cls(json.dumps(claims or {}, separators=(",", ":"), sort_keys=True))
+
+
+def permits_opencode_start(message: object) -> bool:
+    """Native descendants need not share the parent binding. Admit only owners."""
+    caller = caller_context_from_platform_payload(getattr(message, "platform_specific", None), message=message)
+    if caller is None or not caller.is_remote:
+        return True
+    if not caller.resource_user_context:
+        return False
+    from storage.resource_access_service import ResourceAccessError, resource_user_context_from_metadata
+
+    try:
+        actor = resource_user_context_from_metadata({_RESOURCE_USER_CONTEXT_METADATA_KEY: caller.resource_user_context})
+        return bool(actor and actor.is_instance_owner)
+    except (ResourceAccessError, OSError):
+        return False
+
+
+@dataclass(frozen=True)
 class CallerContext:
     """Caller identity resolved from Avibe-owned execution context.
 
@@ -129,7 +186,7 @@ class CallerContext:
         return replace(self, run_id=None, source=None, turn_id=None, user_id=None, message_id=None)
 
     def to_env(self) -> dict[str, str]:
-        env = {AVIBE_SESSION_ID_ENV: self.session_id}
+        env = {AVIBE_SESSION_ID_ENV: self.session_id} if self.session_id else {}
         if self.run_id:
             env[AVIBE_RUN_ID_ENV] = self.run_id
         if self.source:
@@ -496,8 +553,6 @@ def caller_context_from_platform_payload(
         backend = _clean(target.get("agent_backend") or target.get("backend"))
         native_session_id = _clean(target.get("native_session_id"))
     session_id = session_id or _clean(payload.get("agent_session_id"))
-    if not session_id:
-        return None
     run_id = _clean(payload.get("task_execution_id"))
     turn_id = _clean(payload.get("turn_token"))
     source_kind = _clean(payload.get("source_kind"))
@@ -547,6 +602,16 @@ def caller_context_from_platform_payload(
         # the installation Owner authority to a deferred command.
         is_remote = True
         resource_user_context = harness_resource_context
+
+    recorded = getattr(message, "recorded_remote_caller", None)
+    if isinstance(recorded, RecordedRemoteCaller):
+        claims = json.loads(recorded.claims_json)
+        if platform == "avibe" and user_id.startswith("remote:") and user_id != f"remote:{claims.get('sub')}":
+            claims = {}
+        is_remote, resource_user_context = True, claims
+    if not session_id:
+        # A missing callback route is never an owner credential.
+        return CallerContext("", is_remote=True, resource_user_context={}) if is_remote else None
 
     return CallerContext(
         session_id=session_id,

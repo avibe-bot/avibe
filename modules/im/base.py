@@ -3,7 +3,9 @@
 import logging
 from abc import ABC, abstractmethod
 from typing import Optional, Callable, Dict, Any, List, Tuple, Literal, cast
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+
+from core.caller_context import RecordedRemoteCaller
 
 from core.delivery_target import MessageKind
 
@@ -53,6 +55,8 @@ class MessageContext:
     # files never widens the existing ordinary-text contract.
     is_original_human_attachment: Optional[bool] = None
     message_kind: MessageKind = "unknown"
+    # In-process only, populated from stored input before routing is restored.
+    recorded_remote_caller: Optional[RecordedRemoteCaller] = field(default=None, repr=False, compare=False)
 
 
 @dataclass
