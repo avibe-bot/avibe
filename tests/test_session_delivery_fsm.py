@@ -6678,6 +6678,36 @@ def _insert_queued_delivery_with_run(
             )
 
 
+@pytest.mark.parametrize("occupied", [False, True])
+def test_opencode_refusal_is_visible_once_and_does_not_interrupt(managers, occupied):
+    manager, _, engine, _, starts = managers
+    session = "ses_fsm"
+    with engine.begin() as conn:
+        conn.execute(update(agent_sessions).where(agent_sessions.c.id == session).values(agent_backend="opencode"))
+        if occupied:
+            queued = delivery_store.enqueue_queued(conn, scope_id=None, session_id=session, text="owner work")
+            row = delivery_store.get_delivery(conn, queued["id"])
+            delivery_store.claim_start_batch(conn, turn_id="original", session_id=session, backend="opencode",
+                                             deliveries=[row], dispatch_text="owner work")
+            turn = delivery_store.get_turn(conn, "original")
+            assert delivery_store.bind_native_start(conn, "original", expected_version=turn["version"],
+                        runtime_key="runtime", runtime_turn_id="native", native_turn_id="opencode:native:1")
+            assert delivery_store.materialize_start_acceptance(conn, turn_id="original", evidence={"kind":"start"})
+            prior = delivery_store.get_turn(conn, "original")
+    request = DeliveryRequest(session_id=session, priority="p0", content="new input", author_id="remote:requester",
+                              metadata={"resource_user_context": {}})
+    context = _context()
+    context.platform_specific["agent_session_target"]["agent_backend"] = "opencode"
+    asyncio.run(manager._admit_p0(request, "opencode", context))
+    assert starts == []
+    manager.controller.command_handler.handle_stop.assert_not_awaited()
+    with engine.connect() as conn:
+        if occupied:
+            assert delivery_store.get_turn(conn, "original") == prior
+        notices = list(conn.scalars(select(messages.c.content_text).where(messages.c.type == "notify")))
+        assert notices == ["OpenCode Agents on this Avibe can be used only by its owner. Choose another Agent."]
+
+
 @pytest.mark.parametrize(("denied_when", "cancel_requested"), [("fifo_claim", 0), ("native_start", 0), ("fifo_claim", 1)])
 def test_access_refused_report_handoff_owes_failure_instead_of_silent_cancellation(
     managers, monkeypatch, denied_when: str, cancel_requested: int,

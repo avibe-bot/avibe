@@ -204,6 +204,51 @@ def _admitted_task_context(tmp_path, role, *, target=None, watch=False, definiti
     return fresh
 
 
+@pytest.mark.parametrize("role,target,occupied", [
+    ("member", {}, False), ("editor", {"native_session_id": "existing"}, False),
+    ("damaged", {"native_session_id": "fork-copy"}, False), ("member", {"native_session_id": "busy"}, True),
+    ("owner", {"native_session_id": "owner-resume"}, False), (None, {}, False),
+])
+def test_permissions_026_opencode_start_checks_actor_before_touching_the_session(role, target, occupied, monkeypatch):
+    import asyncio
+    from unittest.mock import AsyncMock, Mock
+
+    from core.delivery_authority import DeliveryAuthority, LOCAL, REFUSED
+    from modules.agents.opencode import agent as opencode
+    from tests.test_agent_steering import _primary_request
+    from vibe.i18n import t
+
+    async def exercise():
+        request = _primary_request(backend="opencode")
+        request.context.platform_specific["agent_session_target"].update(target)
+        request.context.delivery_authority = (LOCAL if role is None else REFUSED if role == "damaged"
+                                              else DeliveryAuthority.from_claims(_snapshot(role)))
+        agent = object.__new__(opencode.OpenCodeAgent)
+        agent.controller = SimpleNamespace(config=SimpleNamespace(language="en"))
+        agent._session_manager = Mock()
+        agent._session_manager.get_session_lock.return_value = asyncio.Lock()
+        agent._process_message = AsyncMock()
+        previous = asyncio.get_running_loop().create_future()
+        agent._active_requests = {request.base_session_id: previous} if occupied else {}
+        notify = AsyncMock()
+        monkeypatch.setattr(opencode, "emit_backend_failure", notify)
+        try:
+            await agent.handle_message(request)
+            if role in (None, "owner"):
+                agent._process_message.assert_awaited_once_with(request)
+                notify.assert_not_awaited()
+            else:
+                agent._session_manager.get_session_lock.assert_not_called()
+                agent._process_message.assert_not_awaited()
+                assert not previous.done()
+                notice = t("error.opencodeOwnerOnly", "en")
+                notify.assert_awaited_once_with(agent.controller, request.context, "opencode", notice,
+                                                display_text=notice, request=request)
+        finally:
+            previous.cancel()
+    asyncio.run(exercise())
+
+
 def _backend_envs(context, directory):
     from core.handlers.session_handler import SessionHandler
     from modules.agents.antigravity.agent import AntigravityAgent

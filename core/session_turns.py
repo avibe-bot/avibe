@@ -2073,9 +2073,8 @@ class SessionTurnManager:
             admission="started" if state in {"claimed", "accepted"} else "",
         )
 
-    @classmethod
     def _claim_start_batch(
-        cls,
+        self,
         conn: Connection,
         *,
         owner: _RuntimeStartOwner,
@@ -2100,7 +2099,7 @@ class SessionTurnManager:
         ]
         if stale_retries:
             for delivery, reason in stale_retries:
-                cls._retire_delivery_not_written(
+                self._retire_delivery_not_written(
                     conn, session_id, str(delivery["id"]), reason=reason
                 )
             return None
@@ -2155,7 +2154,7 @@ class SessionTurnManager:
         ]
         if incompatible_resumes:
             for delivery in incompatible_resumes:
-                cls._retire_delivery_not_written(
+                self._retire_delivery_not_written(
                     conn, session_id, str(delivery["id"]), reason="backend_changed"
                 )
             return None
@@ -2163,12 +2162,12 @@ class SessionTurnManager:
         denied_remote = [
             (delivery, reason)
             for delivery in deliveries
-            if (reason := cls._remote_delivery_execution_denial(conn, delivery)) is not None
+            if (reason := self._start_denial(conn, delivery, backend)) is not None
         ]
         if denied_remote:
             for delivery, reason in denied_remote:
-                cls._fail_denied_harness_reports(conn, delivery, reason)
-                if not cls._retire_delivery_not_written(
+                self._fail_denied_harness_reports(conn, delivery, reason)
+                if not self._retire_delivery_not_written(
                     conn,
                     session_id,
                     str(delivery["id"]),
@@ -2180,15 +2179,17 @@ class SessionTurnManager:
                     delivery["id"],
                     reason,
                 )
+            if any(reason == "opencode_owner_only" for _, reason in denied_remote):
+                self._record_opencode_refusal(conn, session_id)
             return None
 
         unstartable = [
             delivery
             for delivery in deliveries
-            if not cls._delivery_agent_runs_can_start(conn, delivery)
+            if not self._delivery_agent_runs_can_start(conn, delivery)
         ]
         if unstartable:
-            cls._retire_unstartable_deliveries(conn, session_id, unstartable)
+            self._retire_unstartable_deliveries(conn, session_id, unstartable)
             return None
 
         run_ids = list(
@@ -2248,6 +2249,19 @@ class SessionTurnManager:
                     report_ids.append(row["id"])
         if report_ids:
             settle_agent_runs_for_turn_in_connection(conn, report_ids, ok=False, error=reason)
+
+    def _record_opencode_refusal(self, conn: Connection, session_id: str) -> None:
+        scope = conn.scalar(select(agent_sessions.c.scope_id).where(agent_sessions.c.id == session_id))
+        messages_service.append(conn, scope_id=scope, session_id=session_id, platform="avibe", author="agent",
+                                source="agent", message_type="notify",
+                                text=i18n_t("error.opencodeOwnerOnly", self._controller_language()))
+
+    def _start_denial(self, conn, delivery, backend, admitted=None):
+        if admitted is None:
+            admitted = delivery_store.execution_authority(conn, delivery)
+        if backend == "opencode" and not admitted.permits_opencode_start():
+            return "opencode_owner_only"
+        return self._remote_delivery_execution_denial(conn, delivery, admitted)
 
     @staticmethod
     def _remote_delivery_execution_denial(
@@ -3958,6 +3972,15 @@ class SessionTurnManager:
                             str(delivery["state"]),
                             str(delivery.get("current_target_turn_id") or "") or None,
                         )
+                    # A content replacement starts a new Turn. Refuse it before
+                    # taking the interrupt slot; ordinary Stop has no content.
+                    if backend == "opencode" and (reason := self._start_denial(conn, delivery, backend)):
+                        self._fail_denied_harness_reports(conn, delivery, reason)
+                        if not self._retire_delivery_not_written(conn, request.session_id, delivery_id, reason=reason):
+                            raise RuntimeError("replacement authorization retirement lost")
+                        if reason == "opencode_owner_only":
+                            self._record_opencode_refusal(conn, request.session_id)
+                        return DeliveryResult(delivery_id, None, "retired", reason=reason)
                 if control_in_progress:
                     joined = True
                     if request.content is None and current.get("control_mode") == "replace":
@@ -4637,7 +4660,8 @@ class SessionTurnManager:
                     if delivery_store.is_vibey_resume_payload(delivery_store.delivery_payload(row))
                 )
             admitted = delivery_store.turn_authority(conn, turn, deliveries)
-            denial = self._remote_delivery_execution_denial(conn, fresh_delivery, admitted)
+            start_backend = "opencode" if self._context_backend(resolved) == "opencode" else turn["backend"]
+            denial = self._start_denial(conn, fresh_delivery, start_backend, admitted)
             remote_authorization_denials = {str(row["id"]): denial for row in deliveries} if denial else {}
             run_ids = list(
                 dict.fromkeys(
@@ -4704,6 +4728,9 @@ class SessionTurnManager:
                 },
             )
             if terminal.get("changed"):
+                if denial == "opencode_owner_only":
+                    with self._sqlite_engine().begin() as conn:
+                        self._record_opencode_refusal(conn, str(turn["session_id"]))
                 self._publish_queue_update(str(turn["session_id"]))
                 await self._resume_post_terminal(str(turn["session_id"]))
             return False
