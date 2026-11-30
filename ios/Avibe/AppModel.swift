@@ -496,6 +496,7 @@ final class AppModel: ObservableObject {
             // instance now: it is open, in front, and nothing else asks.
             guard let self, UIApplication.shared.applicationState == .active else { return false }
             return self.openDeviceInstanceID == instanceID && self.pendingSystemSchedule == nil
+                && self.healthSync?.consentInProgress != true
         },
         manifestBody: { [weak self] in
             DeviceChannelManifest.body(
@@ -998,6 +999,10 @@ final class AppModel: ObservableObject {
             deviceRequests.register(SystemScheduleClaimHandler { [weak self] claim, reporter in
                 await self?.carryOutScheduleClaim(claim, reporter: reporter)
             })
+            deviceRequests.register(HealthRequestClaimHandler(
+                health: { [weak self] in self?.healthSync },
+                approval: { [weak self] claim, displayID in await self?.askHealthApproval(claim, displayID: displayID) }
+            ))
             // Health's device moves onto the link of its instance (#4510 D7):
             // each accepted manifest there names its grant and history.
             deviceRequests.onManifest = { [weak self] instanceID in
@@ -1091,6 +1096,37 @@ final class AppModel: ObservableObject {
                 }
             }
         }
+    }
+
+    /// How long the page has to give Health's signed approval, at most.
+    private static let healthApprovalSeconds: TimeInterval = 20
+
+    /// Health's signed approval of the decision the sheet showed
+    /// (`display_id`), from the page of the claim's instance (#4510 D7, part
+    /// b): the verified live primary document, the selected instance, the
+    /// settled account and the App in front (as the link methods), the same
+    /// document and navigation generation again when the answer is back, and a
+    /// deadline inside the request's lease. The answer is the page's: only
+    /// exactly `{approval, expires_at}` counts, and it goes nowhere but the
+    /// consent over the link.
+    private func askHealthApproval(_ claim: DeviceRequestClaim, displayID: String) async -> HealthPageApproval? {
+        guard let url = URL(string: claim.link.origin), let origin = WebOrigin(url: url, requiresHTTPS: false),
+              let request = HealthRequestClaim.request(from: claim),
+              let context = currentDeviceLinkContext(origin: origin),
+              context.accountID == claim.link.accountID, context.instanceID == claim.link.instanceID,
+              deviceLink.isCurrent(claim.link), let controller = runtimeController
+        else {
+            return nil
+        }
+        let budget = min(Self.healthApprovalSeconds, claim.leaseExpiresAt.timeIntervalSinceNow - 5)
+        guard budget >= 1 else { return nil }
+        let answer = await controller.askPageForHealthApproval(
+            origin: origin, navigationEpoch: context.document.navigationEpoch,
+            webViewIdentity: context.document.webViewIdentity, id: claim.id, metrics: request.metrics,
+            displayID: displayID, timeout: budget
+        )
+        guard currentDeviceLinkContext(origin: origin) == context, deviceLink.isCurrent(claim.link) else { return nil }
+        return HealthPageApproval.parse(answer, now: Date())
     }
 
     /// A confirming manifest sweep Health asked for, while it runs.

@@ -358,6 +358,10 @@ final class HealthSyncCoordinator: ObservableObject {
 
     func dismissNotice() { notice = nil }
 
+    /// A consent sheet is up or a connection is being made: no other decision
+    /// is put in front of the person meanwhile.
+    var consentInProgress: Bool { consent != nil || connecting != nil }
+
     /// The sheet of a claim over the device link is on screen: reported once.
     private var consentShown: (() -> Void)?
 

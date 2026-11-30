@@ -121,6 +121,10 @@ struct NativeShellMetadata: Equatable {
         if deviceLink {
             // `device.linkChallenge` and `device.linkRedeem` (#4510).
             capabilities["deviceLink"] = 1
+            // This App asks the page for Health's signed approval:
+            // `window.avibeDevice.healthApproval({id, metrics, display_id})`
+            // (#4510 D7, part b). The page exposes it only when this is set.
+            capabilities["deviceHealthApproval"] = 1
         }
         return capabilities
     }

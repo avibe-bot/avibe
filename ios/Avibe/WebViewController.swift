@@ -1032,6 +1032,52 @@ final class WebViewController: UIViewController {
         return systemScheduleNavigationEpoch
     }
 
+    /// The page's own half of Health's signed approval (#4510 D7, part b):
+    /// `window.avibeDevice.healthApproval({id, metrics, display_id})`, asked of
+    /// the live verified primary document of this instance, in its own world,
+    /// and answered within `timeout` or not at all. The document, its
+    /// navigation generation and the WebView must be the ones the caller
+    /// captured, before the call and again when it returns; anything else is
+    /// no answer. The result is the page's, untrusted: it is returned for the
+    /// caller to validate and is never logged.
+    func askPageForHealthApproval(
+        origin: WebOrigin, navigationEpoch: Int, webViewIdentity: UUID,
+        id: String, metrics: [String], displayID: String, timeout: TimeInterval
+    ) async -> Any? {
+        func stillTheDocument() -> Bool {
+            hasLivePrimaryDocument && primaryScheduleWebViewIdentity == webViewIdentity
+                && trustedPrimaryScheduleNavigationEpoch(origin: origin) == navigationEpoch
+        }
+        guard stillTheDocument(), let webView = retainedWebView, timeout > 0 else { return nil }
+        let answer: Any? = await withCheckedContinuation { continuation in
+            var finished = false
+            let finish: @MainActor (Any?) -> Void = { value in
+                guard !finished else { return }
+                finished = true
+                continuation.resume(returning: value)
+            }
+            Task { @MainActor in
+                let value = try? await webView.callAsyncJavaScript(
+                    """
+                    const api = window.avibeDevice;
+                    if (!api || typeof api.healthApproval !== 'function') { return null; }
+                    return await api.healthApproval({ id: id, metrics: metrics, display_id: displayID });
+                    """,
+                    arguments: ["id": id, "metrics": metrics, "displayID": displayID],
+                    in: nil, contentWorld: .page
+                )
+                finish(value)
+            }
+            // A page that never answers does not hold the caller's lease.
+            Task { @MainActor in
+                try? await Task.sleep(for: .seconds(timeout))
+                finish(nil)
+            }
+        }
+        guard stillTheDocument(), retainedWebView === webView else { return nil }
+        return answer
+    }
+
     func hasTrustedPrimaryScheduleSource(origin: WebOrigin) -> Bool {
         guard
             !isInvalidatedForAccountTransition,
