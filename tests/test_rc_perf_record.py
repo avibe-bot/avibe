@@ -1271,3 +1271,78 @@ def test_guest_seed_hmr_fixture_creates_renderable_home_and_resets_between_runs(
 
     guest_runner._seed_hmr_fixture(page_dir, "rc4-page-1")
     assert home_path.read_text(encoding="utf-8") == initial_home
+
+
+def test_partial_window_coverage_is_rejected_as_incomplete() -> None:
+    # Writer stopped after 1 s of a 60 s window -> must NOT return present=True over 1 s.
+    truncated = [
+        {"t": 100.0, "pid": 42, "opens_total": 10, "sql_count": 5, "sql_begin_immediate": 1, "mobile_begin_immediate": 0},
+        {"t": 101.0, "pid": 42, "opens_total": 12, "sql_count": 6, "sql_begin_immediate": 1, "mobile_begin_immediate": 0},
+    ]
+    res = guest_runner._summarize_role_telemetry(truncated, 100.0, 160.0)
+    assert res["present"] is False
+    assert res["opens_per_s"] is None
+    assert "partial_coverage" in str(res.get("coverage_error"))
+
+    # Process restarted mid-window (pid changed) -> rejected.
+    restarted = [
+        {"t": 100.0, "pid": 42, "opens_total": 10, "sql_count": 5, "sql_begin_immediate": 1, "mobile_begin_immediate": 0},
+        {"t": 160.0, "pid": 99, "opens_total": 12, "sql_count": 6, "sql_begin_immediate": 1, "mobile_begin_immediate": 0},
+    ]
+    res_pid = guest_runner._summarize_role_telemetry(restarted, 100.0, 160.0)
+    assert res_pid["present"] is False
+    assert res_pid.get("coverage_error") == "pid_changed"
+
+
+def test_unexplained_queries_preserve_unavailable_scan_count_and_warn() -> None:
+    hashes = perf.FROZEN_HARNESS_SHA256
+    target = {"type": "worktree", "slug": "rc-perf", "project": "avr-wt-rc-perf", "instance": "avibe-wt-rc-perf"}
+    prev = perf.build_perf_record(
+        rc_tag="gh-v3.5.0rc3",
+        guest_raw=_sample_guest_raw(full_scan_count=2),
+        target_info=target,
+        harness_hashes=hashes,
+        recorded_at="2026-11-29T12:00:00Z",
+    )
+    raw_failed_explain = _sample_guest_raw(full_scan_count=0)
+    raw_failed_explain["sql_explain"]["explained_query_count"] = 0
+    raw_failed_explain["sql_explain"]["unexplained_query_count"] = 1
+    curr = perf.build_perf_record(
+        rc_tag="gh-v3.5.0rc4",
+        guest_raw=raw_failed_explain,
+        target_info=target,
+        harness_hashes=hashes,
+        recorded_at="2026-11-30T12:00:00Z",
+    )
+    assert curr["sql"]["plan_status"] == "unavailable"
+    assert curr["metrics"]["full_scan_count"] is None
+    md = perf.format_markdown_comparison(curr, prev)
+    assert "| Growing-table full scans (SCAN / TEMP B-TREE) | n/a | 2 | n/a |" in md
+    assert "Warning: EXPLAIN QUERY PLAN unavailable for gh-v3.5.0rc4 (0 explained, 1 unexplained)" in md
+
+
+def test_failed_health_probes_surface_in_comparison_and_degrade_p95() -> None:
+    hashes = perf.FROZEN_HARNESS_SHA256
+    target = {"type": "worktree", "slug": "rc-perf", "project": "avr-wt-rc-perf", "instance": "avibe-wt-rc-perf"}
+    prev = perf.build_perf_record(
+        rc_tag="gh-v3.5.0rc3",
+        guest_raw=_sample_guest_raw(health_p95=4.2),
+        target_info=target,
+        harness_hashes=hashes,
+        recorded_at="2026-11-29T12:00:00Z",
+    )
+    # 1 fast 200 + 5 HTTP 503s (83% failure) -> must NOT look like an improved p95!
+    raw_bad = _sample_guest_raw(health_p95=1.1)
+    raw_bad["load"]["health"] = {"probe_hz": 2.0, "n": 1, "errors": 5, "p50_ms": 1.1, "p95_ms": 1.1, "max_ms": 1.1}
+    curr = perf.build_perf_record(
+        rc_tag="gh-v3.5.0rc4",
+        guest_raw=raw_bad,
+        target_info=target,
+        harness_hashes=hashes,
+        recorded_at="2026-11-30T12:00:00Z",
+    )
+    assert curr["metrics"]["health_p95_ms"] is None
+    md = perf.format_markdown_comparison(curr, prev)
+    assert "/health errors: `5/6`" in md
+    assert "| Local /health p95 | n/a | 4.20 ms | n/a |" in md
+    assert "Warning: Local /health probe failures for gh-v3.5.0rc4: 5/6 failed (p95 shown as n/a)." in md

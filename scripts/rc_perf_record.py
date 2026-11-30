@@ -260,9 +260,19 @@ def _build_window_section(raw_window: dict, *, require_sql_activity: bool = Fals
 
     reasons: list[str] = []
     if not ui_present:
-        reasons.append("ui_hook_error" if ui_hook_errors else "ui_missing")
+        if ui_hook_errors:
+            reasons.append("ui_hook_error")
+        elif ui_tel.get("coverage_error"):
+            reasons.append(f"ui_{ui_tel['coverage_error']}")
+        else:
+            reasons.append("ui_missing")
     if not ctrl_present:
-        reasons.append("controller_hook_error" if ctrl_hook_errors else "controller_missing")
+        if ctrl_hook_errors:
+            reasons.append("controller_hook_error")
+        elif ctrl_tel.get("coverage_error"):
+            reasons.append(f"controller_{ctrl_tel['coverage_error']}")
+        else:
+            reasons.append("controller_missing")
 
     ui_sql_count = _opt_int(ui_tel, "sql_count", ui_present)
     ctrl_sql_count = _opt_int(ctrl_tel, "sql_count", ctrl_present)
@@ -402,9 +412,26 @@ def build_perf_record(
     }
     load_sec["delivery"] = delivery
 
-    full_scan_count: int | None = (
-        int(explain_raw.get("full_scan_count", 0) or 0) if load_tel_complete else None
-    )
+    explained_count = int(explain_raw.get("explained_query_count", 0) or 0)
+    unexplained_count = int(explain_raw.get("unexplained_query_count", 0) or 0)
+    observed_full_scan_count = int(explain_raw.get("full_scan_count", 0) or 0)
+    if not load_tel_complete:
+        plan_status = "unavailable"
+        full_scan_count: int | None = None
+    elif unexplained_count > 0:
+        plan_status = "unavailable" if explained_count == 0 else "partial"
+        full_scan_count = None
+    else:
+        plan_status = "complete"
+        full_scan_count = observed_full_scan_count
+
+    load_health = load_sec["health"]
+    health_ok = int(load_health["n"])  # type: ignore[index]
+    health_errors = int(load_health["errors"])  # type: ignore[index]
+    health_total = health_ok + health_errors
+    health_degraded = health_errors > 0 and (health_ok == 0 or (health_errors / max(1, health_total)) >= 0.05)
+    published_health_p95 = None if health_degraded else load_health["p95_ms"]  # type: ignore[index]
+
     cycles = int(fixture_raw.get("cycles", DEFAULT_CYCLES) or DEFAULT_CYCLES)
     period_s = float(fixture_raw.get("period_s", DEFAULT_PERIOD) or DEFAULT_PERIOD)
     tabs = list(fixture_raw.get("tabs") or DEFAULT_TABS.split(","))
@@ -416,7 +443,7 @@ def build_perf_record(
 
     metrics: dict[str, object] = {
         "ui_cpu_pct_of_1_core": load_sec["ui_cpu_pct_of_1_core"],
-        "health_p95_ms": load_sec["health"]["p95_ms"],  # type: ignore[index]
+        "health_p95_ms": published_health_p95,
         "file_opens_per_s_idle": idle_sec["opens"]["total_per_s"],  # type: ignore[index]
         "file_opens_per_s_load": load_sec["opens"]["total_per_s"],  # type: ignore[index]
         "sqlite_begin_immediate_per_s_idle": idle_sec["sqlite"]["begin_immediate_per_s"],  # type: ignore[index]
@@ -460,9 +487,11 @@ def build_perf_record(
             "slowest": slowest_sql,
             "top_by_max_ms": top_sql,
             "growing_tables": list(explain_raw.get("growing_tables") or GROWING_TABLES),
-            "explained_query_count": int(explain_raw.get("explained_query_count", 0) or 0),
-            "unexplained_query_count": int(explain_raw.get("unexplained_query_count", 0) or 0),
+            "plan_status": plan_status,
+            "explained_query_count": explained_count,
+            "unexplained_query_count": unexplained_count,
             "full_scan_count": full_scan_count,
+            "observed_full_scan_count": observed_full_scan_count if load_tel_complete else None,
             "scan_query_count": int(explain_raw.get("scan_query_count", 0) or 0) if load_tel_complete else None,
             "temp_btree_query_count": (
                 int(explain_raw.get("temp_btree_query_count", 0) or 0) if load_tel_complete else None
@@ -499,6 +528,38 @@ def _incomplete_telemetry_details(record: dict) -> list[str]:
             if tp.get(role) is False:
                 details.append(f"{window}.{role}")
     return details
+
+
+def _record_quality_warnings(record: dict, fallback_label: str) -> list[str]:
+    warnings: list[str] = []
+    label = str(record.get("rc_tag") or fallback_label)
+    missing = _incomplete_telemetry_details(record)
+    if missing:
+        warnings.append(
+            f"Probe telemetry incomplete for {label} ({', '.join(missing)}); affected metrics shown as n/a."
+        )
+    sql_sec = record.get("sql")
+    if isinstance(sql_sec, dict):
+        unexplained = int(sql_sec.get("unexplained_query_count", 0) or 0)
+        explained = int(sql_sec.get("explained_query_count", 0) or 0)
+        if unexplained > 0:
+            status = str(sql_sec.get("plan_status") or ("unavailable" if explained == 0 else "partial"))
+            warnings.append(
+                f"EXPLAIN QUERY PLAN {status} for {label} "
+                f"({explained} explained, {unexplained} unexplained); full-scan count shown as n/a."
+            )
+    load_sec = record.get("load")
+    if isinstance(load_sec, dict):
+        health = load_sec.get("health")
+        if isinstance(health, dict):
+            h_err = int(health.get("errors", 0) or 0)
+            h_ok = int(health.get("n", 0) or 0)
+            if h_err > 0:
+                h_tot = h_ok + h_err
+                degraded = h_ok == 0 or (h_err / max(1, h_tot)) >= 0.05
+                suffix = "p95 shown as n/a" if degraded else "p95 excludes failed probes"
+                warnings.append(f"Local /health probe failures for {label}: {h_err}/{h_tot} failed ({suffix}).")
+    return warnings
 
 
 def compare_records(current: dict, previous: dict | None = None) -> ComparisonResult:
@@ -543,19 +604,9 @@ def compare_records(current: dict, previous: dict | None = None) -> ComparisonRe
         )
 
     warnings: list[str] = []
-    cur_missing = _incomplete_telemetry_details(current)
-    if cur_missing:
-        warnings.append(
-            f"Probe telemetry incomplete for {current.get('rc_tag', 'this RC')} "
-            f"({', '.join(cur_missing)}); affected metrics shown as n/a."
-        )
+    warnings.extend(_record_quality_warnings(current, "this RC"))
     if previous is not None:
-        prev_missing = _incomplete_telemetry_details(previous)
-        if prev_missing:
-            warnings.append(
-                f"Probe telemetry incomplete for {previous.get('rc_tag', 'previous RC')} "
-                f"({', '.join(prev_missing)}); affected metrics shown as n/a."
-            )
+        warnings.extend(_record_quality_warnings(previous, "previous RC"))
         cur_fix = current.get("fixture") if isinstance(current.get("fixture"), dict) else {}
         prev_fix = previous.get("fixture") if isinstance(previous.get("fixture"), dict) else {}
         cur_win = cur_fix.get("load_window_s")
@@ -683,8 +734,13 @@ def format_markdown_comparison(current: dict, previous: dict | None = None) -> s
         delivery_status = "unknown"
     desc = str(fixture.get("description") or "60s load, 3 remote tabs, 0 model tokens")
 
+    health_sec = (current.get("load") or {}).get("health") if isinstance(current.get("load"), dict) else {}
+    health_err = int(health_sec.get("errors", 0) or 0) if isinstance(health_sec, dict) else 0
+    health_ok = int(health_sec.get("n", 0) or 0) if isinstance(health_sec, dict) else 0
+    health_note = f"; /health errors: `{health_err}/{health_ok + health_err}`" if health_err > 0 else ""
+
     lines = [
-        f"RC perf record — {desc}; delivery check: `{delivery_status}`.",
+        f"RC perf record — {desc}; delivery check: `{delivery_status}`{health_note}.",
         "",
         f"| Metric | {cur_col} | {prev_col} | Change |",
         "| --- | ---: | ---: | ---: |",

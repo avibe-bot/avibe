@@ -327,7 +327,12 @@ def _load_role_telemetry(probe_out: Path, role: str, pid: int | None) -> list[di
     return _read_jsonl(files[0]) if files else []
 
 
-def _empty_telemetry_summary(wall_s: float, *, hook_errors: dict[str, str] | None = None) -> dict[str, object]:
+def _empty_telemetry_summary(
+    wall_s: float,
+    *,
+    hook_errors: dict[str, str] | None = None,
+    coverage_error: str | None = None,
+) -> dict[str, object]:
     summary: dict[str, object] = {
         "present": False,
         "wall_s": round(max(0.0, wall_s), 3),
@@ -352,18 +357,21 @@ def _empty_telemetry_summary(wall_s: float, *, hook_errors: dict[str, str] | Non
     }
     if hook_errors:
         summary["hook_errors"] = hook_errors
+    if coverage_error:
+        summary["coverage_error"] = coverage_error
     return summary
 
 
 def _summarize_role_telemetry(records: list[dict], t_start: float, t_end: float) -> dict[str, object]:
+    expected_span = max(0.0, t_end - t_start)
     if not records:
-        return _empty_telemetry_summary(t_end - t_start)
+        return _empty_telemetry_summary(expected_span)
 
     ordered = sorted(records, key=lambda r: float(r.get("t", 0.0)))
     before = [r for r in ordered if float(r.get("t", 0.0)) <= t_start]
     in_window = [r for r in ordered if t_start < float(r.get("t", 0.0)) <= t_end + 1.5]
     if not in_window:
-        return _empty_telemetry_summary(t_end - t_start)
+        return _empty_telemetry_summary(expected_span, coverage_error="no_samples_in_window")
 
     hook_errors: dict[str, str] = {}
     for rec in ordered:
@@ -379,11 +387,26 @@ def _summarize_role_telemetry(records: list[dict], t_start: float, t_end: float)
         base = in_window[0]
         end_rec = in_window[-1]
     else:
-        return _empty_telemetry_summary(t_end - t_start, hook_errors=hook_errors)
+        return _empty_telemetry_summary(expected_span, hook_errors=hook_errors, coverage_error="single_sample_only")
 
-    dt = float(end_rec.get("t", 0.0)) - float(base.get("t", 0.0))
+    base_t = float(base.get("t", 0.0))
+    end_t = float(end_rec.get("t", 0.0))
+    dt = end_t - base_t
     if dt <= 0.0:
-        return _empty_telemetry_summary(t_end - t_start, hook_errors=hook_errors)
+        return _empty_telemetry_summary(expected_span, hook_errors=hook_errors, coverage_error="zero_span")
+
+    if base.get("pid") is not None and end_rec.get("pid") is not None and base.get("pid") != end_rec.get("pid"):
+        return _empty_telemetry_summary(expected_span, hook_errors=hook_errors, coverage_error="pid_changed")
+
+    if expected_span > 0.0:
+        start_slack = max(5.0, expected_span * 0.15)
+        end_slack = max(3.0, expected_span * 0.10)
+        if abs(base_t - t_start) > start_slack or end_t < (t_end - end_slack) or dt < (expected_span * 0.85):
+            return _empty_telemetry_summary(
+                expected_span,
+                hook_errors=hook_errors,
+                coverage_error=f"partial_coverage_{dt:.1f}s_of_{expected_span:.1f}s",
+            )
 
     if hook_errors:
         return _empty_telemetry_summary(dt, hook_errors=hook_errors)
