@@ -99,6 +99,10 @@ final class VoiceCaptureInstanceClient: NSObject, WKNavigationDelegate {
         /// The client was closed before this request was made (its take is
         /// over): provably nothing was sent.
         case closed
+        /// The instance could not be reached, and the message POST was
+        /// provably never made: its document could not be loaded for it.
+        /// Only `postMessage` says so; every other request says `offline`.
+        case notSent
     }
 
     struct Status: Equatable {
@@ -291,7 +295,8 @@ final class VoiceCaptureInstanceClient: NSObject, WKNavigationDelegate {
             "POST", sessionPath + "/messages",
             json: messagePayload(
                 text, capture: capture, timing: timing, earlier: earlier, spokenAt: spokenAt
-            )
+            ),
+            unsent: .notSent
         )
         try Self.check(response)
         guard !draft.isEmpty else { return }
@@ -372,20 +377,27 @@ final class VoiceCaptureInstanceClient: NSObject, WKNavigationDelegate {
         _ method: String,
         _ path: String,
         json: [String: Any]? = nil,
-        deadline: TimeInterval = 15
+        deadline: TimeInterval = 15,
+        unsent: Failure? = nil
     ) async throws -> Response {
         let label = "\(method) \(path)"
         guard !closed else {
             gaveUp(label, "closed")
             throw Failure.closed
         }
-        try await ensureReady(for: label)
+        // `unsent`: what is thrown where the request was provably never
+        // made (no document to make it in), instead of `offline`.
+        do {
+            try await ensureReady(for: label)
+        } catch let failure as Failure where failure != .closed {
+            throw unsent ?? failure
+        }
         var bodyString: Any = NSNull()
         if let json {
             let data = try JSONSerialization.data(withJSONObject: json)
             bodyString = String(decoding: data, as: UTF8.self)
         }
-        let response = try await fetch(label, method, path, bodyString, deadline)
+        let response = try await fetch(label, method, path, bodyString, deadline, unsent: unsent)
         // The instance says there is no session: the copy may be older than
         // the account's. A take that is kept keeps its client, and the user
         // may have signed in since it was copied. So the session is copied
@@ -418,7 +430,9 @@ final class VoiceCaptureInstanceClient: NSObject, WKNavigationDelegate {
             guard try await readyAgain(for: label) else {
                 return response
             }
-            return try await fetch(label, method, path, bodyString, deadline)
+            // The first was refused: if this one is not made either,
+            // nothing arrived.
+            return try await fetch(label, method, path, bodyString, deadline, unsent: unsent)
         case .none:
             // The account has no session either: the instance's answer stands.
             return response
@@ -451,7 +465,8 @@ final class VoiceCaptureInstanceClient: NSObject, WKNavigationDelegate {
 
     /// One fetch in the instance document.
     private func fetch(
-        _ label: String, _ method: String, _ path: String, _ bodyString: Any, _ deadline: TimeInterval
+        _ label: String, _ method: String, _ path: String, _ bodyString: Any, _ deadline: TimeInterval,
+        unsent: Failure? = nil
     ) async throws -> Response {
         guard !closed else {
             gaveUp(label, "closed")
@@ -463,7 +478,7 @@ final class VoiceCaptureInstanceClient: NSObject, WKNavigationDelegate {
             WebOrigin(url: current, requiresHTTPS: false) == target.origin
         else {
             gaveUp(label, "nodoc")
-            throw Failure.offline
+            throw unsent ?? Failure.offline
         }
         let startedAt = Date()
         let raw: Any?

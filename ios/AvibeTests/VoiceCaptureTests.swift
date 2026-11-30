@@ -1087,6 +1087,28 @@ final class VoiceCaptureTests: XCTestCase {
         XCTAssertEqual(told, 0)
     }
 
+    /// A message POST whose document cannot be loaded was never made: the
+    /// client says so (`notSent`), not "unreachable", which for a POST
+    /// would mean it may have arrived.
+    func testAMessagePostWithNoDocumentSaysItWasNotSent() async throws {
+        let target = VoiceCaptureTarget(
+            accountID: "a", instanceID: "i",
+            origin: try XCTUnwrap(WebOrigin.parseConfigured("https://instance-one.invalid")),
+            storeIdentifier: UUID()
+        )
+        let client = VoiceCaptureInstanceClient(target: target)
+        defer { client.close() }
+        do {
+            try await client.postMessage("hello", to: "/api/sessions/ses_main", capture: nil)
+            XCTFail("nothing answers for that host")
+        } catch {
+            XCTAssertEqual(error as? Failure, .notSent)
+        }
+        XCTAssertTrue(
+            client.failures.contains { $0.contains("POST /api/sessions/ses_main/messages") }, "\(client.failures)"
+        )
+    }
+
     /// Avibe already in front at the press: a start that fails there is
     /// said in an alert, told by the failure being new since before the
     /// press's first start.
@@ -1506,6 +1528,56 @@ final class VoiceCaptureTests: XCTestCase {
         await retry?.value
         XCTAssertEqual(controller.unsentCount, 0)
         XCTAssertEqual(world.instance.transcribed, 1)
+        XCTAssertEqual(messages.delivered, ["hello"])
+    }
+
+    /// A POST that was never made (its document could not be loaded) on an
+    /// instance that takes no repeat: not "it may have arrived". Its marker
+    /// goes, the take is kept, and sending again delivers it once.
+    func testAPostThatWasNeverMadeIsKeptAndSentAgain() async {
+        let messages = FakeMessages()
+        let world = World()
+        world.instance.messages = messages
+        world.instance.postError = Failure.notSent
+        let controller = world.controller()
+        _ = await controller.toggle()
+        world.audio?.duration = 2
+        _ = await controller.toggle()
+        XCTAssertEqual(controller.unsentCount, 1, "kept, not dropped as may-have-arrived")
+        XCTAssertNotEqual(world.activities.first?.ended?.reason, .sendUnknown)
+        XCTAssertFalse(world.earlier.contains { $0.contains("sendUnknown") }, "\(world.earlier)")
+        XCTAssertEqual(VoiceCaptureOutbox(directory: world.outboxDirectory).entries().first?.posted, false)
+        XCTAssertEqual(world.audio?.discarded, false)
+
+        world.instance.postError = nil
+        await controller.retry()
+        XCTAssertEqual(controller.unsentCount, 0)
+        XCTAssertEqual(messages.delivered, ["hello"])
+        XCTAssertEqual(world.activities.first?.ended?.phase, .sent)
+    }
+
+    /// A repeat that was never made stays a repeat: the first POST's fate is
+    /// still unknown, so its marker stays and only the same words go again.
+    func testARepeatThatWasNeverMadeStaysARepeat() async {
+        let messages = FakeMessages()
+        let world = World()
+        world.instance.messages = messages
+        let controller = world.controller()
+        await keepATake(world, controller)
+        world.instance.statusResult = .success(.init(available: true, consent: .granted, dedupeWindow: 24 * 3600))
+        world.instance.postError = Failure.offline
+        await controller.sendKept(.byItself)
+        XCTAssertEqual(controller.unsentCount, 1)
+
+        world.instance.postError = Failure.notSent
+        await controller.retry()
+        XCTAssertEqual(controller.unsentCount, 1)
+        XCTAssertEqual(VoiceCaptureOutbox(directory: world.outboxDirectory).entries().first?.posted, true)
+
+        world.instance.postError = nil
+        await controller.retry()
+        XCTAssertEqual(controller.unsentCount, 0)
+        XCTAssertEqual(world.instance.transcribed, 1, "the same words, not a new transcription")
         XCTAssertEqual(messages.delivered, ["hello"])
     }
 
@@ -3242,6 +3314,8 @@ private final class FakeInstance: VoiceCaptureInstance {
         if holdPost {
             await withCheckedContinuation { held = $0 }
         }
+        // Never made (no document to make it in): nothing reached the instance.
+        if let postError, postError as? VoiceCaptureInstanceClient.Failure == .notSent { throw postError }
         // It reached the instance; its answer may still be lost (`postError`).
         messages?.receive(dictationID, text, to: sessionPath)
         if let postError { throw postError }
