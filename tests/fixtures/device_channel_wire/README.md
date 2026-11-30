@@ -23,8 +23,3 @@ commit the updated files alongside the change:
 ```bash
 AVIBE_UPDATE_DEVICE_CHANNEL_WIRE_FIXTURES=1 uv run pytest tests/test_device_channel_wire_fixtures.py
 ```
-
-## Pending after PR #4624
-
-`push_health_connect.json` (the decrypted `health.connect` alert envelope) depends on the
-Health command service in PR #4624 and will be added once that PR merges.

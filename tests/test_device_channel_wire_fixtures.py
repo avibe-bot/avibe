@@ -36,8 +36,7 @@ from config.v2_config import (
     V2Config,
 )
 from core import device_channel_release, inbox_events, web_push
-from core.handlers import device_health_transaction, device_schedule, devices
-from core.handlers.device_health_transaction import live_writer
+from core.handlers import device_health_service, device_health_transaction, device_schedule, devices
 from storage import (
     device_push_registry as pushes,
     device_request_store as queue,
@@ -237,7 +236,7 @@ def generate_wire_fixtures(monkeypatch, tmp_path: Path) -> dict[str, dict]:
         # Pin wall clock and monotonic elapsed checks so every timestamp and lease is deterministic.
         patch.setattr(time, "time", lambda: float(FIXED_NOW))
         patch.setattr(mobile_store, "_now", lambda: FIXED_ISO)
-        for mod in (devices, device_schedule, device_health_transaction, mobile_read_proof):
+        for mod in (devices, device_schedule, device_health_service, device_health_transaction, mobile_read_proof):
             if hasattr(mod, "suspend_elapsed"):
                 patch.setattr(mod, "suspend_elapsed", lambda: 1000.0)
 
@@ -352,7 +351,6 @@ def generate_wire_fixtures(monkeypatch, tmp_path: Path) -> dict[str, dict]:
             redeem_resp = native.post(routes.REDEEM_PATH, json=redeem_body)
             assert redeem_resp.status_code == 200, redeem_resp.text
             fixtures["redeem.json"] = _http_fixture("POST", routes.REDEEM_PATH, redeem_body, redeem_resp)
-            epoch_a = redeem_resp.json()["link_epoch"]
             auth_a = {"Authorization": "Bearer " + bearer_a}
 
             # 409 link_exists: rotation admission redeemed without the matching prior bearer.
@@ -683,13 +681,13 @@ def generate_wire_fixtures(monkeypatch, tmp_path: Path) -> dict[str, dict]:
             assert settle_reminder_cancel.status_code == 200 and settle_reminder_cancel.json() == {"state": "done"}
 
             # ------------------------------------------------------------------
-            # 4. Health: consent, days ACKs, result, granted manifest, connect/refresh
+            # 4. Health: push, consent, days ACKs, result, granted manifest, connect/refresh
             # ------------------------------------------------------------------
-            with live_writer() as w:
-                initial_connect, created = w.enqueue(
-                    phone_a.subject, phone_a.device_id, epoch_a, "health.connect", None, SESSION_ID
-                )
-                assert created and initial_connect is not None
+            pushed_payloads.clear()
+            initial_connect = devices.create_request(ctx, "health.connect", {}, device=phone_a.device_id)["request"]
+            assert initial_connect["notified"] is True and len(pushed_payloads) == 1
+            fixtures["push_health_connect.json"] = {"payload": pushed_payloads.pop()}
+
             initial_claim_resp = native.post(routes.CLAIM_PATH, headers=auth_a, json=poll_body)
             assert initial_claim_resp.status_code == 200, initial_claim_resp.text
             initial_claim = initial_claim_resp.json()["requests"][0]
@@ -746,11 +744,8 @@ def generate_wire_fixtures(monkeypatch, tmp_path: Path) -> dict[str, dict]:
             )
 
             # Expansion connect on Phone A: covers non-empty confirmed_metrics alongside metrics and display_id.
-            with live_writer() as w:
-                expand_req, created = w.enqueue(
-                    phone_a.subject, phone_a.device_id, epoch_a, "health.connect", None, SESSION_ID
-                )
-                assert created and expand_req is not None
+            devices.create_request(ctx, "health.connect", {}, device=phone_a.device_id)
+            pushed_payloads.clear()
             claim_connect_resp = native.post(routes.CLAIM_PATH, headers=auth_a, json=poll_body)
             assert claim_connect_resp.status_code == 200, claim_connect_resp.text
             fixtures["claim_health_connect.json"] = _http_fixture(
@@ -762,11 +757,7 @@ def generate_wire_fixtures(monkeypatch, tmp_path: Path) -> dict[str, dict]:
             stale_approval_a = issue_health_approval(phone_a, expand_claim, ["sleep"])
 
             # health.refresh claim on Phone A (excluding the in-flight connect lease).
-            with live_writer() as w:
-                refresh_req, created = w.enqueue(
-                    phone_a.subject, phone_a.device_id, epoch_a, "health.refresh", ["steps"], SESSION_ID
-                )
-                assert created and refresh_req is not None
+            devices.create_request(ctx, "health.refresh", {"metrics": ["steps"]})
             refresh_poll_body = {**poll_body, "exclude": [expand_claim["lease_token"]]}
             claim_refresh_resp = native.post(routes.CLAIM_PATH, headers=auth_a, json=refresh_poll_body)
             assert claim_refresh_resp.status_code == 200, claim_refresh_resp.text
@@ -782,7 +773,6 @@ def generate_wire_fixtures(monkeypatch, tmp_path: Path) -> dict[str, dict]:
             code_b = issue_link_code(phone_b, bearer_b)
             redeem_b = native.post(routes.REDEEM_PATH, json={"code": code_b, "credential": bearer_b})
             assert redeem_b.status_code == 200, redeem_b.text
-            epoch_b = redeem_b.json()["link_epoch"]
             auth_b = {"Authorization": "Bearer " + bearer_b}
             manifest_b = native.put(
                 routes.MANIFEST_PATH,
@@ -791,11 +781,7 @@ def generate_wire_fixtures(monkeypatch, tmp_path: Path) -> dict[str, dict]:
             )
             assert manifest_b.status_code == 200, manifest_b.text
 
-            with live_writer() as w:
-                replace_req, created = w.enqueue(
-                    phone_b.subject, phone_b.device_id, epoch_b, "health.connect", None, SESSION_ID
-                )
-                assert created and replace_req is not None
+            devices.create_request(ctx, "health.connect", {}, device=phone_b.device_id)
             claim_replaces_resp = native.post(routes.CLAIM_PATH, headers=auth_b, json=poll_body)
             assert claim_replaces_resp.status_code == 200, claim_replaces_resp.text
             fixtures["claim_health_connect_replaces.json"] = _http_fixture(
