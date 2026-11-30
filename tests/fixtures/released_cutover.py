@@ -68,17 +68,51 @@ def main(tree, home, role):
     from vibe import runtime
     assert Path(mobile_store.__file__).resolve().is_relative_to(tree)
     assert paths.get_sqlite_state_path().is_relative_to(home)
-    # These diagnostics are not lock ownership. No host process census.
-    runtime.process_start_token = lambda *_: 'test-process'
+    # Only diagnostics are stubbed: holder start identity and locks are real.
     runtime.process_create_time = lambda *_: 1
     runtime.get_process_command = lambda *_: 'test-child'
     mobile_store.publish_mobile_schedule_changed = lambda: None
+    guarded = {'recover-upload','v1-upgrade','main','private','empty','constructor-busy','main-after-ui'}
+    if role in guarded or role.startswith('pair-copy-'):
+        from storage import device_cutover as cut
+        from tests.fixtures.cutover_admission import admitted
+        if role in ('v1-upgrade','pair-copy-prepare'):
+            from storage.importer import ensure_sqlite_state
+            ensure_sqlite_state()
+        with runtime.ui_start_exclusion(timeout_seconds=0) as gate:
+            runtime.acquire_service_instance_lock()
+            predecessors = [(int(pid), start) for pid,start in zip(sys.argv[4::2],sys.argv[5::2],strict=True)]
+            if role == 'main-after-ui':
+                assert predecessors
+                from unittest.mock import patch
+                import pytest
+                with (patch.object(cut,'_connect',side_effect=AssertionError('opened before exit')),
+                      patch.object(cut,'_constructor',side_effect=AssertionError('entered before exit'))):
+                    with pytest.raises(cut.CutoverNotReady, match='predecessor has not exited'):
+                        with admitted(gate, predecessors):
+                            raise AssertionError('still-live UI admitted')
+                    with pytest.raises(cut.CutoverNotReady):
+                        cut.seal_schedule(None, guard=None)
+                    with pytest.raises(cut.CutoverNotReady):
+                        cut.verify_sealed_source(guard=None)
+                checkpoint('waiting-for-exit')
+            with admitted(gate, predecessors) as guard:
+                return exercise(home, 'main' if role == 'main-after-ui' else role, guard)
+    if role == 'listener':
+        runtime.register_ui_start()
+    return exercise(home, role)
+
+
+def exercise(home, role, guard=None):
+    from config import paths
+    from storage import mobile_store
+    from vibe import runtime
     if role in ('crash-DELETE','crash-WAL'):
         interrupted_upload(mobile_store.MobileStore(existing_only=True), home, role.split('-')[1])
     if role == 'recover-upload':
         from storage import device_cutover as cut
         runtime.acquire_service_instance_lock()
-        source = cut.verify_sealed_source()
+        source = cut.verify_sealed_source(guard=guard)
         ack = json.loads((home/'last-ack.json').read_text())
         assert ack == {'accepted_seq':21, 'received_at':'2026-11-18T10:00:00+00:00'}
         for path in (source.private, source.baseline/'private.sqlite3'):
@@ -102,29 +136,19 @@ def main(tree, home, role):
                 assert db.execute('PRAGMA user_version').fetchone() == (1,)
             return
         from storage import device_cutover as cut
-        from storage.db import get_cached_sqlite_engine
-        from storage.importer import ensure_sqlite_state
-        ensure_sqlite_state()
-        runtime.acquire_service_instance_lock()
-        with get_cached_sqlite_engine().begin() as reg:
-            reg.exec_driver_sql('BEGIN IMMEDIATE')
-            cut.seal_schedule(reg)
-        with cut.verify_sealed_source().mobile_store().transaction(read_only=True) as db:
+        from tests.fixtures.cutover_admission import seal_main
+        seal_main(guard, stamp=False)
+        with cut.verify_sealed_source(guard=guard).mobile_store().transaction(read_only=True) as db:
             row, = db.execute('SELECT day,item,device_seq FROM health_days JOIN devices ON device_id=id')
             assert (row[0], json.loads(row[1])['value'], row[2]) == ('2026-11-18', {'count':987654321}, 14)
         return
 
     if role.startswith('pair-copy-'):
         from storage import device_cutover as cut
-        from storage.db import get_cached_sqlite_engine
-        from storage.importer import ensure_sqlite_state
-        runtime.acquire_service_instance_lock()
+        from tests.fixtures.cutover_admission import seal_main
         if role == 'pair-copy-prepare':
-            ensure_sqlite_state()
             mobile_store.MobileStore()
-            with get_cached_sqlite_engine().begin() as reg:
-                reg.exec_driver_sql('BEGIN IMMEDIATE')
-                cut.seal_schedule(reg)
+            seal_main(guard, stamp=False)
             return
         if role == 'pair-copy-interrupt':
             connect = cut._connect
@@ -142,7 +166,7 @@ def main(tree, home, role):
             cut._backup = lambda *_: sys.exit('re-copied a published pair')
         else:
             raise AssertionError(role)
-        cut.verify_sealed_source()
+        cut.verify_sealed_source(guard=guard)
         return
 
     if role == 'resolve':
@@ -184,24 +208,18 @@ def main(tree, home, role):
         return
     if role in ('main', 'private', 'constructor-busy', 'empty'):
         from storage import device_cutover as cut
-        from storage.db import get_cached_sqlite_engine
-        runtime.acquire_service_instance_lock()
+        from tests.fixtures.cutover_admission import seal_main
         if role == 'constructor-busy':
             try:
-                with get_cached_sqlite_engine().begin() as db:
-                    db.exec_driver_sql('BEGIN IMMEDIATE')
-                    cut.seal_schedule(db)
+                seal_main(guard)
             except cut.CutoverNotReady as exc:
                 assert 'busy; retry' in str(exc)
                 return
             raise AssertionError('main sealed while the released constructor held its lock')
         if role == 'main':
-            with get_cached_sqlite_engine().begin() as db:
-                db.exec_driver_sql('BEGIN IMMEDIATE')
-                cut.seal_schedule(db)
-                db.exec_driver_sql("UPDATE alembic_version SET version_num='fixture_cut'")
+            seal_main(guard)
             os._exit(0)  # this test-owned service dies after the main COMMIT
-        source = cut.verify_sealed_source()
+        source = cut.verify_sealed_source(guard=guard)
         if role == 'empty':
             assert source.private is None and not (source.baseline / 'private.sqlite3').exists()
             return
@@ -215,7 +233,9 @@ def main(tree, home, role):
         device = store.active_device()
         payload = upload_payload(seq=22, day='2026-11-19', names=('steps',))
         payload['items'][0]['value']['count'] = 22
-        assert store.upload(device, payload)['accepted_seq'] == 22
+        ack = store.upload(device, payload)
+        assert ack['accepted_seq'] == 22
+        (home/'candidate-ack.json').write_text(json.dumps(ack))
         return
 
     from config.v2_config import V2Config
@@ -298,6 +318,8 @@ def main(tree, home, role):
             raise AssertionError('released waiter consumed a result across its format fence')
         return
 
+    if role == 'sequential':
+        return sequential(store, home)
     assert role == 'listener'
     from storage import system_schedule_service as schedule
     from storage.models import agent_sessions
@@ -318,15 +340,8 @@ def main(tree, home, role):
         return native.post('/api/system-schedule/claim', headers=csrf_headers(native), json=post)
     reply = claim()
     assert reply.status_code == 200 and reply.get_json()['claim']['request']['operationId'] == 'sample'
-    # Hold one harmless prepared read on a connection with no active snapshot.
-    # The ordinary rollback journal permits no cutover commit under an active reader.
-    reader = sqlite3.connect(store.path, isolation_level=None)
-    read = 'SELECT device_seq FROM devices WHERE revoked_at IS NULL'
-    assert reader.execute('PRAGMA journal_mode=WAL').fetchone() == ('wal',)
-    assert reader.execute(read).fetchone() == (20,)
-    checkpoint('main')
-
-    # The old listener is STILL the listener. Its shared registry is not sealed.
+    # Amendment 4: this admitted UI must actually exit before either seal.
+    # Do not strand a SQLite connection behind a released HTTP constructor.
     cookie = login(cfg, 'owner', 'owner')
     previous = remote_access.same_browser_session(cfg, cookie, 'owner')
     assert previous
@@ -337,19 +352,25 @@ def main(tree, home, role):
     target = next(d for d in listing(c)['mine'] if d['current'] and d['id'] != 'host')
     assert sign_out(c, target['id']+'/sign-out').status_code == 200
     assert remote_access.same_browser_session(cfg, replacement, 'owner') is None
-    try:
-        refused = claim()
-    except Exception as exc:
-        from sqlalchemy.exc import OperationalError
-        assert isinstance(exc, OperationalError) and 'no such table: system_schedule_attempts' in str(exc.orig)
-    else:
-        assert refused.status_code >= 400
     manifest = native.put(base+'manifest', headers=headers, json=heart_manifest(['steps']))
     assert manifest.status_code == 200
     ack = native.put(base+'health/days', headers=headers, json=upload_payload(seq=21,day='2026-11-18',names=('steps',)))
     assert ack.status_code == 200 and ack.get_json()['accepted_seq'] == 21
+    (home/'ui-ack.json').write_text(json.dumps(ack.get_json()))
+    checkpoint('admitted-ui')  # the candidate and the budgeted CLI are now parked
+    url = (home/'alert-url').read_text()
+    assert url == '/mobile/health/'+phone['request']
+    page = native.get(url)  # navigation only: no browser, JS, or network
+    assert page.status_code < 500
+
+
+def sequential(store, home):
+    from sqlalchemy.exc import OperationalError
+    from storage import mobile_store, system_schedule_service as schedule
+    from storage.db import get_cached_sqlite_engine
     from core import web_push
     from core.handlers import mobile_health
+    phone = json.loads((home / 'phone.json').read_text())
     from storage import remote_access_authorization_service as authorizations, web_push_service
     who = {'id':'inst_123','owner':'owner@test.invalid','owner_subject':'owner'}
     request = store.show_request(phone['request'])
@@ -363,24 +384,44 @@ def main(tree, home, role):
                      'keys':{'p256dh':'synthetic','auth':'synthetic'}})
     alerts = []
     def inert_sink(*, payload, **_):
+        (home/'alert-url').write_text(payload['url'])
+        checkpoint('budgeted')  # the released budget is committed, the sink is inert
+        try:
+            schedule.claim_next(instance_id='inst_123',device_id='fixture-phone')
+        except OperationalError as exc:
+            assert str(exc.orig) == 'no such table: system_schedule_attempts'
+        else:
+            raise AssertionError('released storage claim bound after main')
+        # No further constructor while this one sequential CLI holds its WAL reader.
         reader.execute('BEGIN')
         assert reader.execute(read).fetchone() == (21,)
-        checkpoint('private')  # released budget committed; no external send
-        assert reader.execute(read).fetchone() == (21,)  # previously admitted WAL snapshot only
+        checkpoint('private')
+        assert reader.execute(read).fetchone() == (21,)
         reader.commit()
         alerts.append(payload)
+    reader = sqlite3.connect(store.path, isolation_level=None)
+    read = 'SELECT device_seq FROM devices WHERE revoked_at IS NULL'
+    assert reader.execute('PRAGMA journal_mode=WAL').fetchone() == ('wal',)
+    assert reader.execute(read).fetchone() == (21,)
     web_push.send_web_push = inert_sink
     mobile_health.notify_phone(store, request, who, caller='fixture')
     alert, = alerts
     assert alert['operation'] == request['operation'] and alert['url'] == '/mobile/health/'+request['id']
     mobile_health.publish_request_card(request, 'fixture')  # already-admitted CLI, no new Agent turn
-    native.get(alert['url'])  # a navigation only, no browser, no JS or network
     with get_cached_sqlite_engine().connect() as reg:
         card = reg.exec_driver_sql('SELECT type FROM messages WHERE native_message_id=?',
                                    ('mobile:'+request['id']+':created',)).one()
         from storage.messages_service import NOTIFY_TYPE, INPUT_TURN_AUTHOR_TYPES
         assert card[0] == NOTIFY_TYPE and ('harness', card[0]) not in INPUT_TURN_AUTHOR_TYPES
         assert reg.exec_driver_sql('SELECT count(*) FROM agent_runs').scalar_one() == 0
+    try:
+        reader.execute(read).fetchone()
+    except sqlite3.OperationalError as exc:
+        assert str(exc) == 'no such table: devices'
+    else:
+        raise AssertionError('prepared released read rebound after the private seal')
+    finally:
+        reader.close()  # before any raw constructor close on this inode in this PID
     # Ordinary unreopened handles cannot bind new work after the cut.
     from core.mobile_health_contract import MobileError
     try:
@@ -389,8 +430,7 @@ def main(tree, home, role):
         assert exc.code == 'contract_unsupported'
     else:
         raise AssertionError('released constructor accepted sealed format')
-    for use, table in [(lambda: reader.execute(read).fetchone(), 'devices'),
-                       (lambda: store.revoke(device_id='fixture-no-such-device'), 'devices'),
+    for use, table in [(lambda: store.revoke(device_id='fixture-no-such-device'), 'devices'),
                        (lambda: store.show_request(phone['request']), 'requests'),
                        (lambda: store.take_push_budget('fixture-alert'), 'push_attempts')]:
         try:
@@ -399,7 +439,7 @@ def main(tree, home, role):
             assert 'no such table: '+table in str(exc)
         else:
             raise AssertionError('released statement bound to sealed names')
-    reader.close()
+    assert len(alerts) == 1
 
 
 if __name__ == '__main__':

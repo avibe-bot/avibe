@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import os
+import stat
 import threading
 import time
 from pathlib import Path
@@ -52,6 +53,8 @@ class _PathLockState:
         self.gate = threading.RLock()
         self.depth = 0
         self.handle = None
+        self.owner = None
+        self.generation = None
         self.users = 0
 
 
@@ -154,6 +157,10 @@ class MigrationFileLock:
                     handle_opener=self._handle_opener,
                     handle_validator=self._handle_validator,
                 )
+                state.owner = (os.getpid(), threading.current_thread())
+                state.generation = object()
+            elif state.owner != (os.getpid(), threading.current_thread()):
+                raise RuntimeError('cannot borrow an inherited file lock')
             elif self._handle_validator is not None and (
                 state.handle is None or not self._handle_validator(state.handle)
             ):
@@ -166,6 +173,19 @@ class MigrationFileLock:
         self._state = state
         self._entries += 1
 
+    def held_acquisition(self, path: Path) -> object | None:
+        """An opaque identity for this uninterrupted OS acquisition on its owning thread."""
+        state = self._state
+        if state is None or not self._entries or state.owner != (os.getpid(), threading.current_thread()):
+            return None
+        try:
+            info = path.lstat()
+            if stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and os.path.samestat(info, os.fstat(state.handle.fileno())):
+                return state.generation
+        except (OSError, ValueError):
+            pass
+        return None
+
     def release(self) -> None:
         state = self._state
         if state is None or self._entries == 0:
@@ -174,6 +194,8 @@ class MigrationFileLock:
                 self._adopted_handle = None
                 _release_file_lock(handle)
             return
+        if state.owner != (os.getpid(), threading.current_thread()):
+            raise RuntimeError('only the acquiring process and thread may release the lock')
         self._entries -= 1
         if self._entries == 0:
             self._state = None
@@ -181,6 +203,7 @@ class MigrationFileLock:
         try:
             if state.depth == 0 and state.handle is not None:
                 handle, state.handle = state.handle, None
+                state.owner = state.generation = None
                 _release_file_lock(handle)
         finally:
             state.gate.release()

@@ -179,6 +179,8 @@ ROOT_DIR = get_project_root()  # For backward compatibility
 MAIN_PATH = get_service_main_path()
 _SERVICE_LOCK = threading.Lock()
 _SERVICE_INSTANCE_LOCK_HANDLE = None
+_SERVICE_BORROW_MUTEX = threading.Lock()
+_SERVICE_BORROWS: set[object] = set()
 _SERVICE_INSTANCE_LOCK_OWNER_PID: int | None = None
 _PENDING_SQLITE_BACKUP_READINESS: tuple[Path, str, tuple[str, ...], datetime] | None = None
 _SERVICE_START_PROCESSES: dict[int, subprocess.Popen] = {}
@@ -655,7 +657,37 @@ def service_instance_still_starting(pid: int) -> bool:
     return record.get("pid") == pid and record.get("phase") in {SERVICE_PHASE_STARTING, SERVICE_PHASE_MIGRATING}
 
 
+@contextmanager
+def borrow_service_instance_lock():
+    """Keep the actual service acquisition alive across a synchronous storage handoff."""
+    token = object()
+    owner = (os.getpid(), threading.current_thread())
+    with _SERVICE_BORROW_MUTEX:
+        if not current_process_owns_service_instance():
+            raise RuntimeError('service lifetime lock is not held')
+        _SERVICE_BORROWS.add(token)
+    try:
+        yield token
+    finally:
+        if owner != (os.getpid(), threading.current_thread()):
+            raise RuntimeError('only the service borrower may end its scope')
+        with _SERVICE_BORROW_MUTEX:
+            _SERVICE_BORROWS.remove(token)
+
+
+def service_borrow_is_live(token: object) -> bool:
+    with _SERVICE_BORROW_MUTEX:
+        return token in _SERVICE_BORROWS and current_process_owns_service_instance()
+
+
 def release_service_instance_lock() -> None:
+    with _SERVICE_BORROW_MUTEX:
+        if _SERVICE_BORROWS:
+            raise RuntimeError('service lifetime lock is borrowed')
+        _release_service_instance_lock()
+
+
+def _release_service_instance_lock() -> None:
     global _SERVICE_INSTANCE_LOCK_HANDLE, _SERVICE_INSTANCE_LOCK_OWNER_PID, _PENDING_SQLITE_BACKUP_READINESS
     _PENDING_SQLITE_BACKUP_READINESS = None
     lock_file = _SERVICE_INSTANCE_LOCK_HANDLE
@@ -2778,8 +2810,8 @@ def ui_start_exclusion(*, timeout_seconds: float | None = None):
     """Serialize UI admission with offline maintenance, not the UI's lifetime."""
     from storage.lock import MigrationFileLock
 
-    with MigrationFileLock(paths.get_runtime_dir() / "ui-start.lock", timeout_seconds=timeout_seconds):
-        yield
+    with MigrationFileLock(paths.get_runtime_dir() / "ui-start.lock", timeout_seconds=timeout_seconds) as lease:
+        yield lease
 
 
 def register_ui_start() -> None:

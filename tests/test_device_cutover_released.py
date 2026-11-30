@@ -1,5 +1,5 @@
 """Released callers remain in their own interpreter across independent service commits."""
-from contextlib import contextmanager, closing
+from contextlib import contextmanager, closing, ExitStack
 from concurrent.futures import ThreadPoolExecutor
 import json
 import sqlite3
@@ -18,8 +18,8 @@ def args(tree, home, role):
 
 
 @contextmanager
-def held(tree, home, role):
-    with subprocess.Popen(args(tree,home,role), cwd=home, env=phone_env(home), stdin=subprocess.PIPE,
+def held(tree, home, role, *extra):
+    with subprocess.Popen([*args(tree,home,role), *extra], cwd=home, env=phone_env(home), stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, text=True) as child, ThreadPoolExecutor(max_workers=1) as io:
         def at(stage):
             def read():
@@ -30,6 +30,7 @@ def held(tree, home, role):
         def resume(stage):
             child.stdin.write(stage+'\n')
             child.stdin.flush()
+        at.pid = child.pid
         try:
             yield at, resume
             assert child.wait(timeout=90) == 0
@@ -47,10 +48,13 @@ def test_released_callers_across_the_two_seals(tmp_path, release):
     tree.mkdir()
     source(release, tree)
     run_phone(tree,home,'pair')
-    def service(stage):
-        subprocess.run(args(ROOT,home,stage), check=True, timeout=90, cwd=home, env=phone_env(home))
+    def service(stage, *predecessors):
+        subprocess.run([*args(ROOT,home,stage), *predecessors], check=True, timeout=90, cwd=home, env=phone_env(home))
 
     private_path = home/'instance/state/mobile/mobile.sqlite3'
+    with closing(sqlite3.connect(private_path)) as db:
+        original = db.execute('SELECT day,item,received_at FROM health_days ORDER BY day').fetchall()
+    assert len(original) == 1 and json.loads(original[0][1])['value']['count'] == 987654321
     for role in ('sender-no-commit', 'sender-commit'):
         with held(tree,home,role) as (at, resume):
             at('claimed')
@@ -61,23 +65,64 @@ def test_released_callers_across_the_two_seals(tmp_path, release):
             resume('claimed')
         assert (home/'queue.sqlite3').exists() == (role == 'sender-commit')
     disposition = 'state,callback_state,waiter_id,waiter_until,ended_at'
-    with held(tree,home,'waiter') as (parked, wake), held(tree,home,'listener') as (at, resume):
+    from vibe import runtime
+    with held(tree,home,'waiter') as (parked, wake), ExitStack() as cli, ExitStack() as handoff:
         parked('waiting')
         with closing(sqlite3.connect(private_path)) as db:
             waiting, = db.execute(f'SELECT {disposition} FROM requests WHERE waiter_id IS NOT NULL').fetchall()
-        at('main')
-        service('main')
-        resume('main')
+        with held(tree,home,'listener') as (ui, finish_ui):
+            ui('admitted-ui')
+            at, resume = cli.enter_context(held(tree,home,'sequential'))
+            at('budgeted')
+            token = runtime.process_start_token(ui.pid)
+            assert token
+            waiting_for, proceed = handoff.enter_context(held(ROOT,home,'main-after-ui',str(ui.pid),token))
+            waiting_for('waiting-for-exit')
+            from storage.lock import MigrationFileLock, MigrationLockTimeout
+            # Independent process, real disposable-home gate; not a self-reported flag.
+            with pytest.raises(MigrationLockTimeout):
+                with MigrationFileLock(home/'instance/runtime/ui-start.lock',timeout_seconds=0):
+                    pytest.fail('candidate left UI admission open')
+            main_start = runtime.process_start_token(waiting_for.pid)
+            assert main_start
+            with closing(sqlite3.connect(home/'instance/state/vibe.sqlite')) as db:
+                assert db.execute('SELECT count(*) FROM system_schedule_attempts').fetchone() == (1,)
+                assert db.execute("SELECT value_json FROM state_meta WHERE key='compatibility_epoch'").fetchone() == ('3',)
+                assert not db.execute("SELECT 1 FROM state_meta WHERE key='device.storage.cut.v1'").fetchone()
+                attempts = db.execute('SELECT * FROM system_schedule_attempts').fetchall()
+                sessions = db.execute('SELECT * FROM remote_device_sessions ORDER BY session_id').fetchall()
+                operations = db.execute('SELECT * FROM system_schedule_operations').fetchall()
+            with closing(sqlite3.connect(private_path)) as db:
+                frozen = db.execute('SELECT day,item,received_at FROM health_days ORDER BY day').fetchall()
+                budgets = db.execute('SELECT * FROM push_attempts').fetchall()
+            ack21 = json.loads((home/'ui-ack.json').read_text())
+            assert frozen[:1] == original and len(frozen) == 2 and frozen[1][2] == ack21['received_at']
+            assert len(budgets) == 1
+            finish_ui('admitted-ui')
+        # held() waited for this exact child. The SAME candidate, still holding
+        # admission, completes discovery and commits main, then dies before private.
+        proceed('waiting-for-exit')
+        handoff.close()
+        resume('budgeted')
         at('private')
-        service('private')
+        service('private',str(ui.pid),token,str(waiting_for.pid),main_start)  # fresh reconciliation
         service('resolve')
         resume('private')
         wake('waiting')
+    with closing(sqlite3.connect(home/'instance/state/vibe.sqlite')) as db:
+        assert db.execute('SELECT * FROM device_sealed_system_schedule_attempts').fetchall() == attempts
+        assert db.execute('SELECT * FROM device_sealed_system_schedule_operations').fetchall() == operations
+        assert db.execute('SELECT * FROM remote_device_sessions ORDER BY session_id').fetchall() == sessions
     # Not a success/notice projection. Prove exactly which immutable Run ID
     # is present for S1b to reconcile, without executing a turn.
     with closing(sqlite3.connect(home/'queue.sqlite3')) as queue:
         run, actor, destination = queue.execute('SELECT * FROM receipt').fetchone()
     with closing(sqlite3.connect(private_path)) as db:
+        ack22 = json.loads((home/'candidate-ack.json').read_text())
+        live = db.execute('SELECT day,item,received_at FROM device_private_health_days ORDER BY day').fetchall()
+        assert live[:-1] == frozen and live[-1][2] == ack22['received_at']
+        assert db.execute('SELECT synced_at FROM device_private_metric_sync').fetchall() == [(ack22['received_at'],)]
+        assert db.execute('SELECT * FROM device_private_push_attempts').fetchall() == budgets
         assert db.execute(f'SELECT {disposition} FROM device_private_requests WHERE waiter_id=?',
                           (waiting[2],)).fetchall() == [waiting]
         days = db.execute('SELECT day,item FROM device_private_health_days ORDER BY day').fetchall()
@@ -86,6 +131,11 @@ def test_released_callers_across_the_two_seals(tmp_path, release):
         assert db.execute("SELECT callback_run,callback_session FROM device_private_requests WHERE id=? AND callback_state='claimed'",
                           (actor.removeprefix('mobile:'),)).fetchone() == (run, destination)
         assert db.execute('SELECT device_seq FROM device_private_devices WHERE revoked_at IS NULL').fetchone() == (22,)
+    baseline, = private_path.parent.glob('baseline-*/private.sqlite3')
+    with closing(sqlite3.connect(baseline.as_uri()+'?mode=ro',uri=True)) as db:
+        assert db.execute('SELECT day,item,received_at FROM device_private_health_days ORDER BY day').fetchall() == frozen
+        assert db.execute('SELECT synced_at FROM device_private_metric_sync').fetchall() == [(ack21['received_at'],)]
+        assert db.execute('SELECT device_seq FROM device_private_devices').fetchall() == [(ack21['accepted_seq'],)]
     # A constructor already trying to create the old file must own the same
     # exclusion as the candidate. After an absent-root seal it cannot recreate it.
     home = tmp_path / 'empty-home'
