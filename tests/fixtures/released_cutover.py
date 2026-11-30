@@ -12,10 +12,19 @@ import sqlite3
 import sys
 from types import SimpleNamespace
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from cutover_observer import event, image, error  # noqa: E402
+
+HOME, ROLE = Path(sys.argv[2]), sys.argv[3]
+
 
 def checkpoint(name):
+    if ROLE in ('waiter','listener'):
+        event(HOME, ROLE, 'park-'+name)
     print('fixture:' + name, flush=True)
     assert input() == name
+    if ROLE in ('waiter','listener'):
+        event(HOME, ROLE, 'resume-'+name)
 
 
 def interrupted_upload(store, home, mode):
@@ -73,6 +82,32 @@ def main(tree, home, role):
     runtime.process_create_time = lambda *_: 1
     runtime.get_process_command = lambda *_: 'test-child'
     mobile_store.publish_mobile_schedule_changed = lambda: None
+    if role in ('waiter','listener','main','private'):
+        def profile(frame, kind, fn):
+            path = frame.f_code.co_filename
+            if kind in ('c_call','c_return') and fn is os.close and frame.f_code.co_name == '__init__' and path.endswith('/storage/mobile_store.py'):
+                event(home,role,'constructor-close-'+kind)
+            if kind in ('call','return') and path.endswith('/storage/device_cutover.py') and frame.f_code.co_name in ('_classify','_seal_private','_backup'):
+                event(home,role,frame.f_code.co_name+'-'+kind)
+        import threading
+        threading.setprofile(profile)  # include the released ASGI request threads
+        sys.setprofile(profile)
+    if role == 'fresh-candidate':
+        from storage import device_cutover as cut
+        with closing(sqlite3.connect(paths.get_sqlite_state_path().as_uri()+'?mode=ro', uri=True)) as reg:
+            reg.execute('BEGIN')
+            src = cut.open_paired_source(reg)
+            with closing(src.mobile_store().open_reader(timeout=0)) as db:
+                event(home,role,'independent',image=image(db))
+        return
+    if role == 'fresh-released':
+        try:
+            mobile_store.MobileStore(existing_only=True)
+        except Exception as exc:
+            event(home,role,'independent',**error(exc))
+        else:
+            event(home,role,'unexpectedly-opened')
+        return
     if role in ('crash-DELETE','crash-WAL'):
         interrupted_upload(mobile_store.MobileStore(existing_only=True), home, role.split('-')[1])
     if role == 'recover-upload':
@@ -215,7 +250,9 @@ def main(tree, home, role):
         device = store.active_device()
         payload = upload_payload(seq=22, day='2026-11-19', names=('steps',))
         payload['items'][0]['value']['count'] = 22
-        assert store.upload(device, payload)['accepted_seq'] == 22
+        ack22 = store.upload(device, payload)
+        event(home,role,'ack22',ack=ack22)
+        assert ack22['accepted_seq'] == 22
         return
 
     from config.v2_config import V2Config
@@ -292,7 +329,11 @@ def main(tree, home, role):
             '--to','2026-11-19','--refresh','--wait','120','--no-callback'])
         try:
             cli_mobile.execute(args)
-        except sqlite3.OperationalError as exc:
+        except Exception as exc:
+            event(home,role,'poll-exit',**error(exc))
+            checkpoint('waiter-terminal')
+            if not isinstance(exc, sqlite3.OperationalError):
+                raise
             assert 'no such table: requests' in str(exc)
         else:
             raise AssertionError('released waiter consumed a result across its format fence')
@@ -348,6 +389,7 @@ def main(tree, home, role):
     assert manifest.status_code == 200
     ack = native.put(base+'health/days', headers=headers, json=upload_payload(seq=21,day='2026-11-18',names=('steps',)))
     assert ack.status_code == 200 and ack.get_json()['accepted_seq'] == 21
+    event(home,role,'ack21',ack=ack.get_json())
     from core import web_push
     from core.handlers import mobile_health
     from storage import remote_access_authorization_service as authorizations, web_push_service
@@ -383,9 +425,16 @@ def main(tree, home, role):
         assert reg.exec_driver_sql('SELECT count(*) FROM agent_runs').scalar_one() == 0
     # Ordinary unreopened handles cannot bind new work after the cut.
     from core.mobile_health_contract import MobileError
+    event(home,role,'before-existing-only',in_transaction=reader.in_transaction)
     try:
         mobile_store.MobileStore(existing_only=True)
-    except MobileError as exc:
+    except Exception as exc:
+        event(home,role,'first-existing-only',**error(exc))
+        checkpoint('listener-terminal')
+        event(home,role,'original-reader-after-independent-probes',image=image(reader))
+        reader.rollback()
+        if not isinstance(exc, MobileError):
+            raise
         assert exc.code == 'contract_unsupported'
     else:
         raise AssertionError('released constructor accepted sealed format')

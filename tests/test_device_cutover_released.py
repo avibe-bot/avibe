@@ -2,6 +2,8 @@
 from contextlib import contextmanager, closing
 from concurrent.futures import ThreadPoolExecutor
 import json
+from pathlib import Path
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -63,6 +65,8 @@ def test_released_callers_across_the_two_seals(tmp_path, release):
     disposition = 'state,callback_state,waiter_id,waiter_until,ended_at'
     with held(tree,home,'waiter') as (parked, wake), held(tree,home,'listener') as (at, resume):
         parked('waiting')
+        from tests.fixtures.cutover_observer import build, event, image
+        event(home,'observer','runtime',build=build())
         with closing(sqlite3.connect(private_path)) as db:
             waiting, = db.execute(f'SELECT {disposition} FROM requests WHERE waiter_id IS NOT NULL').fetchall()
         at('main')
@@ -73,6 +77,28 @@ def test_released_callers_across_the_two_seals(tmp_path, release):
         service('resolve')
         resume('private')
         wake('waiting')
+        # Both actual caller outcomes are now pinned, with original handles
+        # still alive. Preserve the checkpoint before any further SQLite open.
+        at('listener-terminal')
+        parked('waiter-terminal')
+        event(home,'observer','both-pinned')
+        frozen = home/'first-observation'
+        frozen.mkdir(mode=0o700)
+        pair, = private_path.parent.glob('baseline-*')
+        for source_path in (private_path, pair/'private.sqlite3'):
+            for suffix in ('','-wal','-shm','-journal'):
+                part = Path(str(source_path)+suffix)
+                if part.is_file():
+                    shutil.copyfile(part, frozen/part.name)
+        inspection = home/'inspection-copy'
+        shutil.copytree(frozen, inspection)
+        for name in ('private.sqlite3', 'mobile.sqlite3'):
+            with closing(sqlite3.connect((inspection/name).as_uri()+'?mode=ro', uri=True)) as db:
+                event(home,'observer','frozen-'+name,image=image(db))
+        service('fresh-candidate')
+        subprocess.run(args(tree,home,'fresh-released'),check=True,cwd=home,env=phone_env(home),timeout=30)
+        resume('listener-terminal')
+        wake('waiter-terminal')
     # Not a success/notice projection. Prove exactly which immutable Run ID
     # is present for S1b to reconcile, without executing a turn.
     with closing(sqlite3.connect(home/'queue.sqlite3')) as queue:
