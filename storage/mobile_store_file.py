@@ -28,6 +28,21 @@ def _validate(info: os.stat_result, mode: int) -> None:
         raise MobileError('private_storage_unavailable', 503)
 
 
+def _require_existing_access(path: Path, info: os.stat_result) -> None:
+    # The released O_RDWR open preceded any chmod. Preserve its early refusal
+    # for locked/read-only or otherwise inaccessible stores, even at mode 0600.
+    _validate(info, 0o600)
+    effective = os.access in os.supports_effective_ids
+    if hasattr(os, 'geteuid') and (
+        info.st_uid != os.geteuid() or
+        (not effective and (os.getuid() != os.geteuid() or os.getgid() != os.getegid()))
+    ):
+        raise MobileError('private_storage_unavailable', 503)
+    if not os.access(path, os.R_OK | os.W_OK, effective_ids=effective,
+                     follow_symlinks=os.access not in os.supports_follow_symlinks):
+        raise MobileError('private_storage_unavailable', 503)
+
+
 def _ensure_mode(path: Path, info: os.stat_result, mode: int) -> None:
     _validate(info, mode)
     if _private_mode(info, mode):
@@ -45,7 +60,7 @@ if ((info.st_dev, info.st_ino) != (int(dev), int(ino)) or
     not (stat.S_ISDIR(info.st_mode) if mode == 0o700 else stat.S_ISREG(info.st_mode) and info.st_nlink == 1)):
     sys.exit(1)
 # Only the kernel reference to this checked inode, never the supplied name.
-# O_PATH also works for an owner repairing mode 000.
+# O_PATH also works under a restrictive umask on first creation.
 os.chmod(f'/proc/self/fd/{fd}', mode)
 ''', path, str(info.st_dev), str(info.st_ino), str(mode)], check=True, stderr=subprocess.DEVNULL)
     else:
@@ -124,6 +139,8 @@ def prepare_database(path: Path, parent: os.stat_result, *, existing_only: bool)
                 raise
             _create(path)
             info = path.lstat()
+        else:
+            _require_existing_access(path, info)
         _ensure_mode(path, info, 0o600)
     except (OSError, NotImplementedError, subprocess.SubprocessError):
         raise MobileError('private_storage_unavailable', 503) from None

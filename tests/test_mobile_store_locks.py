@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import os
+from pathlib import Path
 import sqlite3
 import stat
 import subprocess
@@ -127,3 +128,45 @@ def test_existing_store_refusals_and_private_mode_repair(tmp_path):
     path.mkdir()
     with pytest.raises(MobileError, match='private_storage_unavailable'):
         MobileStore(path)
+
+
+@pytest.mark.parametrize('restriction', ['locked', 'read_only', 'write_only', 'no_access', 'foreign_owner'])
+def test_existing_store_requires_owner_read_write_access(tmp_path, monkeypatch, restriction):
+    path = tmp_path / 'private' / 'mobile.sqlite3'
+    MobileStore(path)
+    original = path.stat()
+    try:
+        if restriction == 'locked':
+            if sys.platform != 'darwin':
+                pytest.skip('macOS Finder lock')
+            os.chflags(path, original.st_flags | stat.UF_IMMUTABLE)
+        elif restriction == 'foreign_owner':
+            if not hasattr(os, 'geteuid'):
+                pytest.skip('POSIX file ownership')
+            # Unprivileged CI cannot chown. Isolate ownership from access:
+            # the actual inode remains 0600 and accessible to this process.
+            lstat = Path.lstat
+
+            def metadata(candidate):
+                info = lstat(candidate)
+                if candidate == path:
+                    fields = list(info)
+                    fields[stat.ST_UID] += 1
+                    return os.stat_result(fields)
+                return info
+
+            monkeypatch.setattr(Path, 'lstat', metadata)
+        else:
+            if os.name != 'posix':
+                pytest.skip('POSIX permission bits')
+            path.chmod({'read_only': 0o400, 'write_only': 0o200, 'no_access': 0}[restriction])
+            if os.access(path, os.R_OK | os.W_OK):
+                pytest.skip('process can bypass mode bits')
+        before = path.stat()
+        with pytest.raises(MobileError, match='private_storage_unavailable') as caught:
+            MobileStore(path, existing_only=True)
+        assert caught.value.status == 503 and path.stat().st_mode == before.st_mode
+    finally:
+        if restriction == 'locked' and sys.platform == 'darwin':
+            os.chflags(path, original.st_flags)
+        path.chmod(stat.S_IMODE(original.st_mode))
