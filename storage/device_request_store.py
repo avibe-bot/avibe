@@ -9,10 +9,13 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
 import json
+import math
+import re
 import secrets
 import sqlite3
 
-from core.mobile_health_contract import MobileError
+from core import device_channel_contract as wire
+from core.mobile_health_contract import METRICS, MobileError, object_fields, text, timezone_name
 from storage.mobile_store import MobileStore
 
 PENDING = ("waiting_for_device", "waiting_for_user")
@@ -42,6 +45,9 @@ CREATE TABLE IF NOT EXISTS channel_epochs (epoch TEXT PRIMARY KEY, binding TEXT 
  subject TEXT NOT NULL, device TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS channel_identity (singleton INTEGER PRIMARY KEY CHECK(singleton=1), incarnation TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS chq_attempt ON channel_requests(epoch,item_id,operation,generation DESC);
+CREATE INDEX IF NOT EXISTS chq_item_history ON channel_requests(item_id,generation DESC);
+CREATE INDEX IF NOT EXISTS chq_item_undisposed ON channel_requests(item_id)
+ WHERE ended IS NULL OR continuation NOT IN ('sent','consumed','none');
 CREATE TABLE IF NOT EXISTS channel_items (
  id TEXT PRIMARY KEY, epoch TEXT NOT NULL, instance_id TEXT NOT NULL,
  subject TEXT NOT NULL, device_id TEXT NOT NULL, capability TEXT NOT NULL,
@@ -78,6 +84,7 @@ def install(store: MobileStore) -> str:
             db.execute('ALTER TABLE channel_items ADD COLUMN origin_request TEXT')
         db.execute("CREATE UNIQUE INDEX IF NOT EXISTS chi_origin ON channel_items(origin_intent) "
                    "WHERE origin_intent IS NOT NULL AND state IN ('pending','set','unknown','canceling')")
+        db.execute("CREATE INDEX IF NOT EXISTS chi_ensure ON channel_items(origin_intent) WHERE state!='absent'")
         db.execute('CREATE INDEX IF NOT EXISTS chq_collect ON channel_requests(collect_at,id) WHERE collect_at IS NOT NULL')
         db.execute("""CREATE TRIGGER IF NOT EXISTS chq_disposition AFTER UPDATE OF ended,continuation ON channel_requests
                     WHEN NEW.collect_at IS NULL AND NEW.ended IS NOT NULL AND NEW.continuation IN ('sent','consumed','none')
@@ -111,6 +118,187 @@ def _json(value) -> str:
     return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
 
 
+_HEX32 = re.compile('[0-9a-f]{32}')
+_DIGEST = re.compile('[0-9a-f]{64}')
+_REQUEST_ID = re.compile(r'dreq_[0-9a-f]{32}|ssr_(?:[A-Za-z0-9_-]{24}|[0-9a-f]{32})')
+_LEASE = re.compile(r'[A-Za-z0-9_-]{43}|ssl_[A-Za-z0-9_-]{32}')
+_TERMINAL = {'done', 'failed', 'declined', 'expired', 'canceled'}
+
+
+def _need(ok):
+    if not ok:
+        raise MobileError('private_storage_unavailable', 503)
+
+
+def _object(raw):
+    def unique(pairs):
+        fields = dict(pairs)
+        _need(len(fields) == len(pairs))
+        return fields
+
+    _need(isinstance(raw, str))  # never coerce SQLite BLOBs
+    value = json.loads(raw, object_pairs_hook=unique)
+    _need(isinstance(value, dict))
+    _json(value).encode()  # reject nonfinite numbers and unpaired surrogates
+    return value
+
+
+def _stamp(value):
+    _need(type(value) in (int, float) and math.isfinite(value) and value >= 0)
+    _instant(value)  # must also be representable on the wire
+
+
+def _schedule_args(args):
+    object_fields(args, {'title', 'fire_at', 'time_zone'})
+    text(args['title'])
+    timezone_name(args['time_zone'])
+    stamp = datetime.fromisoformat(text(args['fire_at']).replace('Z', '+00:00'))
+    _need(stamp.tzinfo and stamp.astimezone(timezone.utc).isoformat(timespec='milliseconds').replace('+00:00', 'Z') == args['fire_at'])
+
+
+def _decode_item(row, args):
+    text(row['id'])  # copied OS operation ids are not necessarily generated dreq_ ids
+    _need(row['capability'] in {'alarm', 'reminder'} and row['state'] in {'pending', 'set', 'canceling', 'unknown', 'absent'})
+    _schedule_args(args)
+    _stamp(row['updated'])
+    _need(type(row['last_removal']) is int and row['last_removal'] >= 0)
+    if row['origin_session'] is not None or row['origin_intent'] is not None:
+        text(row['origin_session'])
+        _need(_DIGEST.fullmatch(row['origin_intent']))
+    if row['origin_request'] is not None:
+        _need(row['origin_session'] is not None)
+        facts = _object(row['origin_request'])
+        object_fields(facts, {'id', 'operation', 'capability', 'device_id', 'device', 'state', 'notified', *args}, {'reason'})
+        _need(_REQUEST_ID.fullmatch(facts['id']) and (facts['id'].startswith('ssr_') or facts['id'] == row['id']))
+        _need((facts['operation'], facts['capability'], facts['device_id']) ==
+              (row['capability'] + '.create', row['capability'], row['device_id']))
+        _need(facts['state'] in _TERMINAL and type(facts['notified']) is bool and all(facts[k] == v for k, v in args.items()))
+        text(facts['device'])
+        if 'reason' in facts:
+            text(facts['reason'])
+
+
+def _decode_request(row, args):
+    _need(_REQUEST_ID.fullmatch(row['id']) and _HEX32.fullmatch(row['callback_run']))
+    op = row['operation']
+    _need(op in wire.SCHEDULE | wire.HEALTH and row['state'] in {*PENDING, *_TERMINAL})
+    _need((row['state'] in PENDING) == (row['ended'] is None))
+    text(row['device_name'])
+    for k in ('session_id', 'reason'):
+        if row[k] is not None:
+            text(row[k])
+    for k, pattern in [('lease_token', _LEASE), ('waiter', _HEX32), ('dedup', _DIGEST)]:
+        if row[k] is not None:
+            _need(pattern.fullmatch(row[k]))
+    _need(row['continuation'] in {'none', 'pending', 'claimed', 'sent', 'consumed'})
+    _need(row['session_id'] is not None or row['continuation'] in {'none', 'consumed'})
+    _need(row['removal_prior_state'] in {None, 'set', 'unknown'})
+    _need(type(row['generation']) is int and 1 <= row['generation'] < 2**31)
+    for k in ('notified', 'alert_reserved'):
+        _need(type(row[k]) is int and row[k] in (0, 1))
+    for k in ('created', 'deadline'):
+        _stamp(row[k])
+    for k in ('lease_until', 'ended', 'waiter_until', 'collect_at'):
+        if row[k] is not None:
+            _stamp(row[k])
+    if row['invocation_metadata'] is not None:  # nullable on pre-metadata rows
+        _object(row['invocation_metadata'])
+    if op in wire.SCHEDULE:
+        text(row['item_id'])
+        _need(row['grant_revision'] is None)
+        if op.endswith('.create'):
+            _need(row['generation'] == 1)
+            _schedule_args(args)
+            _need(row['id'].startswith('ssr_') or row['id'] == row['item_id'])
+        else:
+            _need(args == {'purpose': 'user'})
+    else:
+        _need(row['item_id'] is None and type(row['grant_revision']) is int and row['grant_revision'] >= 0)
+        keys = {'metrics', 'confirmed_metrics'} if op == 'health.connect' else {'metrics'}
+        object_fields(args, keys)
+        for k in keys:
+            _need(isinstance(args[k], list) and len(set(args[k])) == len(args[k]) and set(args[k]) <= set(METRICS))
+    if row['collect_at'] is not None:
+        _need(op in wire.SCHEDULE and row['ended'] is not None and row['continuation'] in {'none', 'consumed', 'sent'})
+    _need(row['state'] not in {'done', 'failed', 'declined'} or row['receipt'] is not None)
+    if row['receipt'] is not None:
+        _need(row['lease_token'] is not None)
+        saved = _object(row['receipt'])
+        if op in wire.SCHEDULE:
+            # Cancel args live on the item; native result also checks those under the same writer.
+            schedule = args if op.endswith('.create') else {'fire_at': saved.get('fireAt'), 'time_zone': saved.get('timeZone')}
+            _, state, _ = wire.schedule_outcome(row, schedule, saved)
+        else:
+            _, state, _ = wire.health_outcome(row, args, saved, recent_acked=True)
+        _need(row['state'] == state or (row['state'] == 'canceled' and op.endswith('.create')))
+
+
+def _in_scope(row, instance, subject, device_id):
+    for k, expected in [('instance_id', instance), ('subject', subject), ('device_id', device_id)]:
+        if text(row[k]) != expected and expected is not None:
+            return False
+    return True
+
+
+def decode_row(row: sqlite3.Row, *, instance=None, subject=None, device_id=None, epoch=None) -> sqlite3.Row | None:
+    """Validate a full request/item before use. Positive foreign scope reveals no other evidence."""
+    try:
+        if not _in_scope(row, instance, subject, device_id):
+            return None
+        _need(_HEX32.fullmatch(row['epoch']))
+        if epoch is not None:
+            _need(_HEX32.fullmatch(epoch))
+            if row['epoch'] != epoch:
+                return None
+        args = _object(row['args'])
+        if 'operation' in row.keys():
+            _decode_request(row, args)
+        else:
+            _decode_item(row, args)
+        return row
+    except (MobileError, ValueError, TypeError, IndexError, KeyError, OverflowError, OSError, RecursionError):
+        raise MobileError('private_storage_unavailable', 503) from None
+
+
+def _rows(db, sql, params, **scope):
+    try:
+        for raw in db.execute(sql, params):
+            row = decode_row(raw, **scope)
+            if row is not None:
+                yield row
+    except sqlite3.Error:
+        raise MobileError('private_storage_unavailable', 503) from None
+
+
+def _exact(db, table, key, scope):
+    # Fetch only scope first on a scoped lookup. sqlite3 eagerly materializes
+    # TEXT, so even selecting a foreign receipt with damaged UTF-8 can throw
+    # before decode_row would have a chance to suppress it. Both reads are on
+    # the caller's single transaction and are keyed by the immutable id.
+    identity = tuple(scope.get(k) for k in ('instance', 'subject', 'device_id'))
+    if any(v is not None for v in identity):
+        try:
+            row = db.execute(f'SELECT instance_id,subject,device_id FROM {table} WHERE id=?', (key,)).fetchone()
+            if row is None or not _in_scope(row, *identity):
+                return None
+        except (sqlite3.Error, MobileError):
+            raise MobileError('private_storage_unavailable', 503) from None
+    return next(_rows(db, f'SELECT * FROM {table} WHERE id=?', (key,), **scope), None)
+
+
+def find_request(db, request_id: str, **scope) -> sqlite3.Row | None:
+    """Exact immutable id first; absent and well-formed foreign rows both return None."""
+    return _exact(db, 'channel_requests', request_id, scope)
+
+
+def find_item(db, item_id: str, **scope) -> sqlite3.Row | None:
+    return _exact(db, 'channel_items', item_id, scope)
+
+
+def _scope(target):
+    return dict(instance=target.instance, subject=target.subject, device_id=target.device_id, epoch=target.epoch)
+
+
 def public(row) -> dict:
     schedule = {}
     if row['operation'] in {'alarm.create', 'reminder.create'}:
@@ -123,14 +311,24 @@ def public(row) -> dict:
             "notified": bool(row["notified"]), **({"reason": row["reason"]} if row["reason"] else {})}
 
 
-def lookup(db, epoch: str, request_id: str):
-    row = db.execute("SELECT * FROM channel_requests WHERE id=? AND epoch=?", (request_id, epoch)).fetchone()
+def lookup(db, epoch: str, request_id: str, **scope):
+    row = find_request(db, request_id, epoch=epoch, **scope)
     if row is None:
         raise MobileError("request_not_found", 404)
     return row
 
 
+def _related_item(db, row):
+    item = find_item(db, row['item_id'])
+    if item is not None:
+        _need(all(item[k] == row[k] for k in ('epoch', 'instance_id', 'subject', 'device_id')) and
+              item['capability'] == row['operation'].partition('.')[0])
+    return item
+
+
 def _end(db, row, state, reason, now, *, consume=False, os_identifier=None):
+    if row['item_id'] is not None:
+        _need(_related_item(db, row) is not None)
     db.execute("UPDATE channel_requests SET state=?,reason=?,ended=?,dedup=NULL,"
                "continuation=CASE WHEN ? THEN 'consumed' ELSE continuation END WHERE id=?",
                (state, reason, now, consume, row["id"]))
@@ -157,8 +355,8 @@ def _end(db, row, state, reason, now, *, consume=False, os_identifier=None):
 
 def expire(db, epoch, now, *, schedule_only=False):
     scope = " AND operation IN ('alarm.create','reminder.create','alarm.cancel','reminder.cancel')" if schedule_only else ''
-    rows = db.execute("SELECT * FROM channel_requests WHERE epoch=? AND state IN (?,?) AND deadline<=? "
-                      "AND (lease_token IS NULL OR item_id IS NULL)" + scope, (epoch, *PENDING, now)).fetchall()
+    rows = list(_rows(db, "SELECT * FROM channel_requests WHERE epoch=? AND state IN (?,?) AND deadline<=? "
+                      "AND (lease_token IS NULL OR item_id IS NULL)" + scope, (epoch, *PENDING, now)))
     for row in rows:
         _end(db, row, "expired", "deadline_elapsed", now)
     return len(rows)
@@ -187,13 +385,13 @@ def _create_decision(db, target, operation, args, session, now):
     identity = [target.binding, target.instance, target.subject, target.device_id, target.epoch, session, operation, args]
     dedup = hashlib.sha256(_json(identity).encode()).hexdigest() if session else None
     if managed:
-        match = db.execute("SELECT id,state,origin_request FROM channel_items WHERE origin_intent=? "
-                           "AND origin_session=? AND epoch=? AND instance_id=? AND subject=? AND device_id=? "
-                           "AND state IN ('pending','set','unknown','canceling')",
-                           (dedup, session, target.epoch, target.instance, target.subject, target.device_id)).fetchone()
+        match = next(_rows(db, "SELECT * FROM channel_items WHERE origin_intent=? AND state!='absent'", (dedup,)), None)
         if match:
-            old = db.execute('SELECT * FROM channel_requests WHERE epoch=? AND item_id=? AND operation=? AND session_id=?',
-                             (target.epoch, match['id'], operation, session)).fetchone()
+            _need(all(match[k] == v for k, v in _target_fields(target).items()) and match['origin_session'] == session and
+                  match['capability'] == operation.partition('.')[0] and json.loads(match['args']) == args)
+            old = _item_attempts(db, match).get(operation)
+            if old is not None:
+                _need(old['session_id'] == session and json.loads(old['args']) == args)
             if old is None:
                 # Never recreate just because the seven-day request history was collected.
                 if not match['origin_request']:
@@ -205,8 +403,12 @@ def _create_decision(db, target, operation, args, session, now):
             if match['state'] in ('unknown','canceling'):
                 old = {**dict(old), 'item_state': match['state']}
             return old, dedup, None
-    old = db.execute("SELECT * FROM channel_requests WHERE dedup=?", (dedup,)).fetchone()
+    old = next(_rows(db, 'SELECT * FROM channel_requests WHERE dedup=?', (dedup,)), None)
     if old:
+        _need(all(old[k] == v for k, v in _target_fields(target).items()) and old['operation'] == operation and
+              old['session_id'] == session and json.loads(old['args']) == args)
+        if managed:
+            _need(_related_item(db, old) is not None)
         return old, dedup, None
     deadline = now + (900 if operation == 'health.refresh' else 86400)
     if operation.endswith('.create'):
@@ -236,16 +438,33 @@ def create(db, target: Target, operation: str, args: dict, session: str | None, 
                     generation=1, metadata=metadata, dedup=dedup, waiter=waiter, waiter_until=waiter_until), True
 
 
+def _target_fields(target):
+    return dict(instance_id=target.instance, subject=target.subject, device_id=target.device_id, epoch=target.epoch)
+
+
+def _item_attempts(db, item):
+    # A create is generation 1; the latest removal is the highest generation.
+    # Read both by immutable item id, even for copied attempts, without scanning
+    # seven days of superseded attempts or filtering malformed verbs/epochs away.
+    latest = {}
+    sql = ('SELECT * FROM channel_requests WHERE item_id=? AND generation IN '
+           '(1,(SELECT MAX(generation) FROM channel_requests WHERE item_id=?))')
+    for row in _rows(db, sql, (item['id'], item['id'])):
+        _need(all(row[k] == item[k] for k in ('epoch', 'instance_id', 'subject', 'device_id')) and
+              row['operation'].partition('.')[0] == item['capability'])
+        op = row['operation']
+        if op not in latest or latest[op]['generation'] < row['generation']:
+            latest[op] = row
+    return latest
+
+
 def _cancel_decision(db, target, capability, item_id):
-    item = db.execute("SELECT * FROM channel_items WHERE id=? AND epoch=? AND capability=?",
-                      (item_id, target.epoch, capability)).fetchone()
-    if not item:
+    item = find_item(db, item_id, **_scope(target))
+    if not item or item['capability'] != capability:
         raise MobileError("item_not_found", 404)
-    create_row = db.execute("SELECT * FROM channel_requests WHERE epoch=? AND item_id=? AND operation=? LIMIT 1",
-                            (target.epoch, item_id, capability + ".create")).fetchone()
-    op = capability + '.cancel'
-    prev = db.execute("SELECT * FROM channel_requests WHERE epoch=? AND item_id=? AND operation=? "
-                      "ORDER BY generation DESC LIMIT 1", (target.epoch, item_id, op)).fetchone()
+    attempts = _item_attempts(db, item)
+    create_row = attempts.get(capability + '.create')
+    prev = attempts.get(capability + '.cancel')
     active_create = create_row if create_row and create_row['state'] in PENDING else None
     reuse = prev if prev and (prev['state'] in PENDING or prev['state'] == 'done') else None
     if item['state'] == 'absent' and not reuse and not (active_create and not active_create['lease_token']):
@@ -272,12 +491,15 @@ def cancel_item(db, target, capability, item_id, session, now, *, check=_direct,
 
 
 def withdraw(db, target, rid, session, now, *, check=_direct, metadata=None):
+    def read():
+        return lookup(db, target.epoch, rid, instance=target.instance, subject=target.subject, device_id=target.device_id)
+
     def decision():
-        row = lookup(db, target.epoch, rid)
+        row = read()
         if row['state'] in PENDING and row['operation'].endswith('.cancel') and row['lease_token']:
             raise MobileError('removal_in_flight', 409)
         return row
-    operation = check(lambda: lookup(db, target.epoch, rid))['operation']
+    operation = check(read)['operation']
     expire(db, target.epoch, now, schedule_only=not operation.startswith('health.'))
     row = check(decision)
     if row["state"] not in PENDING:
@@ -294,9 +516,9 @@ def withdraw(db, target, rid, session, now, *, check=_direct, metadata=None):
 def items(db, target, capability, now):
     expire(db, target.epoch, now, schedule_only=True)
     return [{"id": row["id"], "capability": capability, "device_id": target.device_id,
-             "state": row["state"], **json.loads(row["args"])} for row in db.execute(
-        "SELECT * FROM channel_items WHERE epoch=? AND capability=? AND state IN ('pending','set','canceling','unknown') "
-        "ORDER BY updated DESC,id", (target.epoch, capability))]
+             "state": row["state"], **json.loads(row["args"])} for row in _rows(db,
+        "SELECT * FROM channel_items WHERE epoch=? AND capability=? AND state!='absent' "
+        "ORDER BY updated DESC,id", (target.epoch, capability), **_scope(target))]
 
 
 def _instant(stamp: float) -> str:
@@ -306,18 +528,18 @@ def _instant(stamp: float) -> str:
 def claim(db, target, now, *, allow_create, exclude, request_id=None, allowed, schedule_only=False, first_lease=None):
     """allowed(row) rechecks current capability/grant and originating Session ACL, under registry lock."""
     expire(db, target.epoch, now, schedule_only=schedule_only)
-    params = [target.epoch, *PENDING]
-    sql = "SELECT * FROM channel_requests WHERE epoch=? AND state IN (?,?)"
+    # A request-id poll must classify that exact row even if its stored epoch/state
+    # would otherwise keep it out of the ready index.
     if request_id is not None:
-        sql += " AND id=?"
-        params.append(request_id)
-    if not allow_create:
-        sql += " AND operation IN ('alarm.cancel','reminder.cancel')"
-    if exclude:
-        sql += " AND (lease_token IS NULL OR lease_token NOT IN (" + ",".join("?" * len(exclude)) + "))"
-        params.extend(exclude)
-    sql += " ORDER BY (operation IN ('alarm.cancel','reminder.cancel')) DESC,(lease_token IS NOT NULL) DESC,created,id"
-    for row in db.execute(sql, params):
+        exact = find_request(db, request_id, **_scope(target))
+        candidates = (exact,) if exact is not None and exact['state'] in PENDING else ()
+    else:
+        sql = ('SELECT * FROM channel_requests WHERE epoch=? AND state IN (?,?) '
+               "ORDER BY (operation IN ('alarm.cancel','reminder.cancel')) DESC,(lease_token IS NOT NULL) DESC,created,id")
+        candidates = _rows(db, sql, (target.epoch, *PENDING), **_scope(target))
+    for row in candidates:
+        if (not allow_create and not row['operation'].endswith('.cancel')) or row['lease_token'] in exclude:
+            continue
         if row['item_id'] is None and row['grant_revision'] != target.grant_revision:
             continue
         if not allowed(row):
@@ -345,8 +567,8 @@ def leased(db, target, rid, token, now, *, schedule_only=False):
 
 
 def require_lease(db, target, rid, token):
-    row = lookup(db, target.epoch, rid)
-    if not isinstance(token, str) or not row["lease_token"] or not secrets.compare_digest(row["lease_token"], token):
+    row = lookup(db, target.epoch, rid, instance=target.instance, subject=target.subject, device_id=target.device_id)
+    if not isinstance(token, str) or not token.isascii() or not row["lease_token"] or not secrets.compare_digest(row["lease_token"], token):
         raise MobileError("claim_mismatch", 409)
     return row
 
@@ -363,19 +585,28 @@ def collection_due(db):
 
 
 def collect(db, now):
-    rows = db.execute('SELECT id,item_id,epoch FROM channel_requests WHERE collect_at IS NOT NULL AND collect_at<=? '
-                      'ORDER BY collect_at,id LIMIT 100', (now,)).fetchall()
+    rows = list(_rows(db, 'SELECT * FROM channel_requests WHERE collect_at IS NOT NULL AND collect_at<=? '
+                      'ORDER BY collect_at,id LIMIT 100', (now,)))
     for row in rows:
+        item = _related_item(db, row)  # already gone after positive retirement is fine
+        if (item is not None and item['origin_session'] is not None and item['state'] != 'absent'
+                and row['operation'].endswith('.create')):
+            # This delete will make the retained origin projection the only
+            # evidence for a future ensure. Do not remove its source first.
+            _need(item['origin_request'] is not None)
+            facts = json.loads(item['origin_request'])
+            _need(item['origin_session'] == row['session_id'] and facts['id'] == row['id'] and
+                  facts['state'] == row['state'] and facts.get('reason') == row['reason'])
         db.execute('DELETE FROM channel_requests WHERE id=?', (row['id'],))
-        db.execute("DELETE FROM channel_items WHERE epoch=? AND id=? AND state='absent' AND NOT EXISTS "
-                   '(SELECT 1 FROM channel_requests WHERE epoch=? AND item_id=?)',
-                   (row['epoch'],row['item_id'],row['epoch'],row['item_id']))
+        if item is not None and item['state'] == 'absent':
+            db.execute('DELETE FROM channel_items WHERE id=? AND NOT EXISTS '
+                       '(SELECT 1 FROM channel_requests WHERE item_id=?)', (item['id'], item['id']))
 
 
 def retire(db, epoch, now):
     # Never interpret a lost account proof as retirement. The caller holds a
     # main writer and has positive evidence for this exact former epoch.
-    rows = db.execute(_RETIRE_BATCH, (epoch,)).fetchall()
+    rows = list(_rows(db, _RETIRE_BATCH, (epoch,)))
     for row in rows:
         if row['ended'] is None:
             _end(db, row, 'canceled', 'link_revoked', now, consume=True)
@@ -385,9 +616,16 @@ def retire(db, epoch, now):
     if len(rows) < 100:
         # A retired management epoch cannot address OS items again. Forget
         # detached private labels only; never send an OS removal or delete by device.
-        removed = db.execute('DELETE FROM channel_items WHERE id IN (SELECT id FROM channel_items WHERE epoch=? LIMIT 100) '
-                             'AND epoch=?', (epoch,epoch)).rowcount
-        if removed < 100:
+        items = list(_rows(db, 'SELECT * FROM channel_items WHERE epoch=? LIMIT 100', (epoch,)))
+        for item in items:
+            # The epoch scan above must have disposed of all live attempts on this
+            # item. A broken epoch/verb could have hidden one from that scan.
+            remaining = next(_rows(db, "SELECT * FROM channel_requests WHERE item_id=? AND "
+                                   "(ended IS NULL OR continuation NOT IN ('sent','consumed','none')) LIMIT 1",
+                                   (item['id'],)), None)
+            _need(remaining is None)
+            db.execute('DELETE FROM channel_items WHERE id=?', (item['id'],))
+        if len(items) < 100:
             db.execute('DELETE FROM channel_epochs WHERE epoch=?', (epoch,))
 
 
@@ -408,16 +646,9 @@ def check_settlement(row, receipt):
     """Read-only: suitable for re-evaluation after tentative operation writes roll back."""
     encoded = _json(receipt)
     if row['receipt'] is not None:
-        # Historical receipts may use different JSON whitespace or key order.
-        # A decoding error is not evidence that a different receipt settled.
-        try:
-            saved = json.loads(row['receipt'])
-            if not isinstance(saved, dict):
-                raise ValueError
-            saved_encoded = _json(saved)
-        except (TypeError, ValueError, RecursionError):
-            raise MobileError('private_storage_unavailable', 503) from None
-        if saved_encoded != encoded:
+        # The row decoder already verified the saved receipt against this attempt.
+        # Compare its contents, not incidental JSON whitespace or key order.
+        if _json(json.loads(row['receipt'])) != encoded:
             raise MobileError("receipt_conflict", 409)
     elif not (row['state'] in PENDING or (row['state'] == 'canceled' and row['operation'].endswith('.create'))):
         raise MobileError('request_terminal', 410)
