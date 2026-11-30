@@ -187,13 +187,23 @@ struct HealthConsentJournal: Codable, Equatable {
     /// The grant current when it was written (nil: none).
     let priorGrant: String?
 
-    static func url(_ directory: URL) -> URL { directory.appendingPathComponent("consent-journal.json") }
+    /// Beside the sync directory, never inside it: a cleanup or a rolled-back
+    /// device removes that directory and must not take this record with it.
+    static func url(_ directory: URL) -> URL {
+        directory.deletingLastPathComponent().appendingPathComponent("\(directory.lastPathComponent)-consent-journal.json")
+    }
 
     func write(in directory: URL) throws {
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let url = Self.url(directory)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try JSONEncoder().encode(self).write(
-            to: Self.url(directory), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
+            to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
         )
+        // Never in a backup.
+        var excluded = url
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? excluded.setResourceValues(values)
     }
 
     static func read(in directory: URL) -> HealthConsentJournal? {

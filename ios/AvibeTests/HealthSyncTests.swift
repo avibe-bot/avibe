@@ -3958,7 +3958,8 @@ final class HealthSyncTests: XCTestCase {
     }
 
     /// A replacement whose new identity cannot be saved keeps the consent's
-    /// recovery record (the cleanup removed the old device and its journal).
+    /// recovery record (it lives beside the sync directory, which the cleanup
+    /// and the rollback remove).
     @MainActor
     func testAReplacementThatCannotSaveItsIdentityKeepsItsRecoveryRecord() async throws {
         let fixture = try coordinatorFixture(savedIdentity: true)
@@ -4456,6 +4457,7 @@ final class HealthSyncTests: XCTestCase {
         let path = try XCTUnwrap(mkdtemp(&template))
         let directory = URL(fileURLWithPath: String(cString: path), isDirectory: true)
         addTeardownBlock {
+            HealthConsentJournal.clear(in: directory)
             if FileManager.default.fileExists(atPath: directory.path) {
                 try FileManager.default.removeItem(at: directory)
             }

@@ -2654,11 +2654,6 @@ final class HealthSyncCoordinator: ObservableObject {
             connecting = attempt
             await cleanupTask?.value
             guard current(), hooks.isOpen(), !cleanupPending else { return .leave }
-            // The cleanup removed the journal with the old device: it is the
-            // recovery record of this consent until the new device stands.
-            try? HealthConsentJournal(
-                requestID: request.id, metrics: request.metrics, link: request.link, priorGrant: priorGrant
-            ).write(in: directory)
             do {
                 device = try makeLinkOnlyDevice(
                     request, target: target, binding: binding, confirmed: confirmed, grant: grantID
