@@ -115,6 +115,15 @@ extension HealthPageApproval {
 }
 
 extension HealthPageAnswer {
+    /// What the page's wrapper returned across the bridge: one bounded string
+    /// (the approval as JSON, or `source_changed`). Anything else is nothing.
+    static func parse(wire: Any?, now: Date) -> HealthPageAnswer? {
+        guard let text = wire as? String, text.utf8.count <= 1024 else { return nil }
+        if text == "source_changed" { return .sourceChanged }
+        guard let data = text.data(using: .utf8), let object = try? JSONSerialization.jsonObject(with: data) else { return nil }
+        return parse(object, now: now)
+    }
+
     /// The page's answer: the approval, or exactly `{error: "source_changed"}`
     /// (the signed approval endpoint's typed 409). Anything else is nothing.
     static func parse(_ answer: Any?, now: Date) -> HealthPageAnswer? {
@@ -158,11 +167,13 @@ final class HealthRequestClaimHandler: DeviceRequestHandling {
                 approval: { [approval] displayID in await approval(claim, displayID) },
                 consent: { page in
                     // Sent only while the proof, the lease and the request are all
-                    // still open.
-                    let now = Date()
-                    guard page.expiresAt > now, claim.leaseExpiresAt > now, claim.deadlineAt > now else { return .notSent }
-                    return await reporter.consent(claim, metrics: request.metrics, approval: page.approval)
-                }
+                    // still open (the loop checks again as it sends).
+                    await reporter.consent(
+                        claim, metrics: request.metrics, approval: page.approval,
+                        notAfter: min(page.expiresAt, claim.leaseExpiresAt, claim.deadlineAt)
+                    )
+                },
+                isOpen: { reporter.isOpen(claim) }
             ))
         case .healthRefresh:
             outcome = await health.refreshOnLink(request)

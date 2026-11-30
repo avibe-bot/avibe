@@ -293,8 +293,15 @@ final class DeviceRequestReporter {
     }
 
     /// Health's signed approval for the request, consumed by its instance.
-    func consent(_ claim: DeviceRequestClaim, metrics: [String], approval: String) async -> DeviceConsentOutcome {
-        await loop?.consent(claim, metrics: metrics, approval: approval) ?? .unavailable
+    func consent(
+        _ claim: DeviceRequestClaim, metrics: [String], approval: String, notAfter: Date
+    ) async -> DeviceConsentOutcome {
+        await loop?.consent(claim, metrics: metrics, approval: approval, notAfter: notAfter) ?? .notSent
+    }
+
+    /// The claim's own link and account are still the current, usable ones.
+    func isOpen(_ claim: DeviceRequestClaim) -> Bool {
+        loop?.isOpen(claim) ?? false
     }
 
     /// The request's receipt: kept until its instance has it. False when
@@ -602,30 +609,33 @@ final class DeviceRequestLoop {
     /// `POST /requests/consent {id, lease_token, metrics, approval}` over the
     /// claim's own link, under its floors and route. The approval never goes
     /// anywhere else and is never logged.
-    fileprivate func consent(_ claim: DeviceRequestClaim, metrics: [String], approval: String) async -> DeviceConsentOutcome {
+    fileprivate func isOpen(_ claim: DeviceRequestClaim) -> Bool {
+        accountID() == claim.link.accountID && links.isCurrent(claim.link)
+            && stopped[claim.link.instanceID]?.bearer != claim.link.bearer
+    }
+
+    fileprivate func consent(
+        _ claim: DeviceRequestClaim, metrics: [String], approval: String, notAfter: Date
+    ) async -> DeviceConsentOutcome {
         let link = claim.link
-        // Not sent unless the request can go now: the claim's own link and
-        // account, no retry floor, a route.
-        guard claim.operation == .healthConnect, accountID() == link.accountID, links.isCurrent(link),
-              stopped[link.instanceID]?.bearer != link.bearer
-        else {
-            return .notSent
-        }
+        // The last look before it goes out: the claim's own link and account,
+        // no retry floor, a route, and the proof, the lease and the request
+        // still open. Whatever fails here, nothing was sent.
+        guard claim.operation == .healthConnect, isOpen(claim), notAfter > now() else { return .notSent }
         if let wait = notBefore[link.instanceID]?.until, wait > now() { return .notSent }
         guard route(link.origin) != .unavailable else {
             backOff(link)
             return .notSent
         }
-        guard let response = await exchange(
+        let sent = await exchangeDetailed(
             link, method: "POST", path: .consent,
             body: ["id": claim.id, "lease_token": claim.leaseToken, "metrics": metrics, "approval": approval],
-            timeout: Self.shortTimeout
-        ) else {
-            return .unavailable
-        }
+            timeout: min(Self.shortTimeout, notAfter.timeIntervalSince(now()))
+        )
+        guard let response = sent.response else { return sent.sent ? .unavailable : .notSent }
         // An answer about a link or account that is no longer this claim's is
         // not applied to anything.
-        guard accountID() == link.accountID, links.isCurrentForConfirmation(link) else { return .unavailable }
+        guard isOpen(claim) else { return .unavailable }
         if (200..<300).contains(response.status) {
             guard let grant = response.body?["grant_id"] as? String, Self.isGrantID(grant) else {
                 // Not an answer to act on.
@@ -1055,12 +1065,21 @@ final class DeviceRequestLoop {
         _ link: DeviceLinkUse, method: String, path: DeviceChannelPath, body: [String: Any]?,
         timeout: TimeInterval, confirming: Bool = false
     ) async -> DeviceChannelResponse? {
-        guard confirming ? links.isCurrentForConfirmation(link) : links.isCurrent(link) else { return nil }
-        if let wait = notBefore[link.instanceID]?.until, wait > now() { return nil }
+        await exchangeDetailed(link, method: method, path: path, body: body, timeout: timeout, confirming: confirming).response
+    }
+
+    /// `exchange`, also saying whether anything was handed to the network:
+    /// false when it was refused before (no link, a floor, no route).
+    private func exchangeDetailed(
+        _ link: DeviceLinkUse, method: String, path: DeviceChannelPath, body: [String: Any]?,
+        timeout: TimeInterval, confirming: Bool = false
+    ) async -> (response: DeviceChannelResponse?, sent: Bool) {
+        guard confirming ? links.isCurrentForConfirmation(link) : links.isCurrent(link) else { return (nil, false) }
+        if let wait = notBefore[link.instanceID]?.until, wait > now() { return (nil, false) }
         let route = route(link.origin)
         guard route != .unavailable else {
             backOff(link)
-            return nil
+            return (nil, false)
         }
         let floor = notBefore[link.instanceID]?.version
         do {
@@ -1072,10 +1091,10 @@ final class DeviceRequestLoop {
                 failures[link.instanceID] = nil
                 notBefore[link.instanceID] = nil
             }
-            return response
+            return (response, true)
         } catch {
             if !Task.isCancelled { backOff(link) }
-            return nil
+            return (nil, true)
         }
     }
 

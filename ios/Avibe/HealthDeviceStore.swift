@@ -167,22 +167,42 @@ struct HealthSyncState: Codable {
     var channelReconcilePending: Bool?
     /// After adoption, the one fresh recent window, until it is queued.
     var channelFreshWindowOwed: Bool?
-    /// The scope the person approved for a consent sent over the link and not
-    /// yet answered (#4510 D7, part b): written before the consent goes out,
-    /// so a lost answer is reconciled by the next manifest naming the grant.
-    /// Never widened from what the instance reports.
-    var channelIntent: HealthChannelIntent?
+    /// The grant incarnation `confirmedMetrics` was established under (by
+    /// the adoption, or by an approved consent over the link). A grant named
+    /// by anything else (a retired grant, a consent whose reply was lost) is
+    /// a new incarnation whose scope is the next approval's alone.
+    var channelScopeGrant: String?
 }
 
-struct HealthChannelIntent: Codable, Equatable {
+/// The consent this phone approved and sent over the link, written before it
+/// goes out (#4510 D7, part b; device-channel.md, the consent row). It is a
+/// record, never evidence: nothing reads it to widen a scope or to adopt a
+/// grant. A reply that was lost is recovered by claiming the request again
+/// (an identical retry returns the same grant while it is current).
+struct HealthConsentJournal: Codable, Equatable {
     let requestID: String
     let metrics: [String]
-    /// The link (`deviceID#linkEpoch`) the consent goes over, and the grant
-    /// that was current when it was written (nil: none): only a manifest of
-    /// that same link naming a different grant is evidence the consent was
-    /// consumed.
+    /// The link (`deviceID#linkEpoch`) it went over.
     let link: String
+    /// The grant current when it was written (nil: none).
     let priorGrant: String?
+
+    static func url(_ directory: URL) -> URL { directory.appendingPathComponent("consent-journal.json") }
+
+    func write(in directory: URL) throws {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try JSONEncoder().encode(self).write(
+            to: Self.url(directory), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
+        )
+    }
+
+    static func read(in directory: URL) -> HealthConsentJournal? {
+        (try? Data(contentsOf: url(directory))).flatMap { try? JSONDecoder().decode(HealthConsentJournal.self, from: $0) }
+    }
+
+    static func clear(in directory: URL) {
+        try? FileManager.default.removeItem(at: url(directory))
+    }
 }
 
 /// Only health sync owns this directory; no payload is placed in app groups.

@@ -1210,7 +1210,7 @@ final class DeviceRequestsTests: XCTestCase {
                 ? DeviceChannelResponse(status: 200, body: ["grant_id": grant], retryAfter: nil) : Self.ordinary(request)
         }
         let claim = try connectClaim(loop)
-        let outcome = await loop.reporter.consent(claim, metrics: ["steps", "sleep"], approval: "approval-1")
+        let outcome = await loop.reporter.consent(claim, metrics: ["steps", "sleep"], approval: "approval-1", notAfter: .distantFuture)
         XCTAssertEqual(outcome, .granted(grantID: grant))
         let sent = try XCTUnwrap(channel.requests.first { $0.path == .consent })
         XCTAssertEqual(sent.origin, one)
@@ -1226,16 +1226,16 @@ final class DeviceRequestsTests: XCTestCase {
     func testAConsentIsOnlyForAHealthConnectOnItsOwnCurrentLink() async throws {
         let loop = makeLoop()
         let refresh = try XCTUnwrap(DeviceRequestClaim.parse(claimBody(operation: "health.refresh"), link: try use()))
-        let none = await loop.reporter.consent(refresh, metrics: ["steps"], approval: "a")
+        let none = await loop.reporter.consent(refresh, metrics: ["steps"], approval: "a", notAfter: .distantFuture)
         XCTAssertEqual(none, .notSent)
         // Another account, or a link replaced meanwhile: nothing is sent.
         let claim = try connectClaim(loop)
         account = "account-2"
-        let other = await loop.reporter.consent(claim, metrics: ["steps"], approval: "a")
+        let other = await loop.reporter.consent(claim, metrics: ["steps"], approval: "a", notAfter: .distantFuture)
         XCTAssertEqual(other, .notSent)
         account = "account-1"
         links.signedOut()
-        let ended = await loop.reporter.consent(claim, metrics: ["steps"], approval: "a")
+        let ended = await loop.reporter.consent(claim, metrics: ["steps"], approval: "a", notAfter: .distantFuture)
         XCTAssertEqual(ended, .notSent)
         XCTAssertTrue(channel.requests.filter { $0.path == .consent }.isEmpty)
     }
@@ -1248,7 +1248,7 @@ final class DeviceRequestsTests: XCTestCase {
                 request.path == .consent ? DeviceChannelResponse(status: status, body: body, retryAfter: nil) : Self.ordinary(request)
             }
             clock = clock.addingTimeInterval(7_200)
-            return await loop.reporter.consent(claim, metrics: ["steps"], approval: "a")
+            return await loop.reporter.consent(claim, metrics: ["steps"], approval: "a", notAfter: .distantFuture)
         }
         let typed: (String) -> [String: Any] = { ["ok": false, "code": $0] }
         let changed = await answer(409, typed("source_changed"))
@@ -1288,7 +1288,7 @@ final class DeviceRequestsTests: XCTestCase {
                 ? DeviceChannelResponse(status: 426, body: ["ok": false, "code": "contract_unsupported"], retryAfter: nil)
                 : Self.ordinary(request)
         }
-        let outcome = await loop.reporter.consent(claim, metrics: ["steps"], approval: "a")
+        let outcome = await loop.reporter.consent(claim, metrics: ["steps"], approval: "a", notAfter: .distantFuture)
         XCTAssertEqual(outcome, .notSent)
         XCTAssertTrue(loop.isStopped("instance-1"))
     }
@@ -1301,10 +1301,10 @@ final class DeviceRequestsTests: XCTestCase {
                 ? DeviceChannelResponse(status: 429, body: ["ok": false, "code": "throttled"], retryAfter: 600)
                 : Self.ordinary(request)
         }
-        let first = await loop.reporter.consent(claim, metrics: ["steps"], approval: "a")
+        let first = await loop.reporter.consent(claim, metrics: ["steps"], approval: "a", notAfter: .distantFuture)
         XCTAssertEqual(first, .notSent)
         let before = channel.requests.filter { $0.path == .consent }.count
-        let held = await loop.reporter.consent(claim, metrics: ["steps"], approval: "a")
+        let held = await loop.reporter.consent(claim, metrics: ["steps"], approval: "a", notAfter: .distantFuture)
         XCTAssertEqual(held, .notSent, "under the instance's floor nothing goes out")
         XCTAssertEqual(channel.requests.filter { $0.path == .consent }.count, before)
         // A reply that never came back after a send: the instance may have it.
@@ -1313,8 +1313,24 @@ final class DeviceRequestsTests: XCTestCase {
             if request.path == .consent { throw URLError(.timedOut) }
             return Self.ordinary(request)
         }
-        let lost = await loop.reporter.consent(claim, metrics: ["steps"], approval: "a")
+        let lost = await loop.reporter.consent(claim, metrics: ["steps"], approval: "a", notAfter: .distantFuture)
         XCTAssertEqual(lost, .unavailable)
+    }
+
+    func testAConsentIsNotSentWithoutARouteOrAfterItsDeadline() async throws {
+        let loop = makeLoop()
+        let claim = try connectClaim(loop)
+        let before = channel.requests.count
+        let late = await loop.reporter.consent(claim, metrics: ["steps"], approval: "a", notAfter: clock.addingTimeInterval(-1))
+        XCTAssertEqual(late, .notSent, "the proof, the lease or the request already ended")
+        route = .unavailable
+        let none = await loop.reporter.consent(claim, metrics: ["steps"], approval: "a", notAfter: .distantFuture)
+        XCTAssertEqual(none, .notSent, "no route: nothing went out")
+        XCTAssertEqual(channel.requests.count, before)
+        route = .normal
+        XCTAssertTrue(loop.reporter.isOpen(claim))
+        account = "account-2"
+        XCTAssertFalse(loop.reporter.isOpen(claim))
     }
 
     func testAReplyAboutALinkThatChangedMeanwhileIsNotApplied() async throws {
@@ -1328,7 +1344,7 @@ final class DeviceRequestsTests: XCTestCase {
             }
             return Self.ordinary(request)
         }
-        let outcome = await loop.reporter.consent(claim, metrics: ["steps"], approval: "a")
+        let outcome = await loop.reporter.consent(claim, metrics: ["steps"], approval: "a", notAfter: .distantFuture)
         XCTAssertEqual(outcome, .unavailable)
     }
 

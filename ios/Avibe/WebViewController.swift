@@ -1044,8 +1044,8 @@ final class WebViewController: UIViewController {
     /// captured, at the moment the call is handed to WebKit (the same actor
     /// turn as the check) and again when it returns; anything else is no
     /// answer. Only a small, bounded answer leaves the page (the wrapper
-    /// returns `{approval, expires_at}` of bounded text, `{error:
-    /// "source_changed"}`, or null); the caller validates it again. It is
+    /// returns one bounded string: the approval as JSON,
+    /// `source_changed`, or null); the caller validates it again. It is
     /// untrusted and never logged.
     func askPageForHealthApproval(
         origin: WebOrigin, navigationEpoch: Int, webViewIdentity: UUID,
@@ -1069,15 +1069,18 @@ final class WebViewController: UIViewController {
                 const api = window.avibeDevice;
                 if (!api || typeof api.healthApproval !== 'function') { return null; }
                 const answer = await api.healthApproval({ id: id, metrics: metrics, display_id: displayID });
-                if (!answer || typeof answer !== 'object') { return null; }
+                if (answer === null || typeof answer !== 'object') { return null; }
+                // Each property is read once, and only a bounded string leaves.
                 const keys = Object.keys(answer);
-                if (keys.length === 1 && keys[0] === 'error' && answer.error === 'source_changed') {
-                    return { error: 'source_changed' };
+                if (keys.length === 1 && keys[0] === 'error') {
+                    return answer.error === 'source_changed' ? 'source_changed' : null;
                 }
-                if (keys.length !== 2 || typeof answer.approval !== 'string'
-                    || typeof answer.expires_at !== 'string' || answer.approval.length > 512
-                    || answer.expires_at.length > 64) { return null; }
-                return { approval: answer.approval, expires_at: answer.expires_at };
+                if (keys.length !== 2 || !keys.includes('approval') || !keys.includes('expires_at')) { return null; }
+                const approval = answer.approval;
+                const expiresAt = answer.expires_at;
+                if (typeof approval !== 'string' || typeof expiresAt !== 'string'
+                    || approval.length > 512 || expiresAt.length > 64) { return null; }
+                return JSON.stringify({ approval: approval, expires_at: expiresAt });
                 """,
                 arguments: ["id": id, "metrics": metrics, "displayID": displayID],
                 in: nil, in: .page

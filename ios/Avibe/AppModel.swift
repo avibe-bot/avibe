@@ -1141,7 +1141,7 @@ final class AppModel: ObservableObject {
         guard currentDeviceLinkContext(origin: origin) == context, deviceLink.isCurrent(claim.link) else { return nil }
         let now = Date()
         guard now.timeIntervalSince(asked) <= budget, now < claim.leaseExpiresAt, now < claim.deadlineAt else { return nil }
-        return HealthPageAnswer.parse(answer, now: now)
+        return HealthPageAnswer.parse(wire: answer, now: now)
     }
 
     /// A confirming manifest sweep Health asked for, while it runs.
@@ -1451,6 +1451,9 @@ final class AppModel: ObservableObject {
                 message: "Confirm or cancel the system schedule already shown on this iPhone."
             ).jsonObject
         }
+        if systemScheduleCoordinator.requiresRecovery(request, context: context) {
+            return await recoverSystemSchedule(request, context: context).jsonObject
+        }
         // One decision at a time: not while a Health one is up (the channel's).
         if deviceChannelEnabled, healthSync?.consentInProgress == true {
             return systemScheduleReceipt(
@@ -1459,9 +1462,6 @@ final class AppModel: ObservableObject {
                 code: "confirmation_in_progress",
                 message: "Answer the Health request already shown on this iPhone."
             ).jsonObject
-        }
-        if systemScheduleCoordinator.requiresRecovery(request, context: context) {
-            return await recoverSystemSchedule(request, context: context).jsonObject
         }
         let now = systemScheduleNow()
         guard request.expiresAt > now else {

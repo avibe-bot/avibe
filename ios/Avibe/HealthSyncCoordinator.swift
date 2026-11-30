@@ -108,6 +108,8 @@ struct HealthLinkHooks {
     let approval: @MainActor (_ displayID: String) async -> HealthPageAnswer?
     /// Sent only if the request, its lease and the proof are all still open.
     let consent: @MainActor (_ approval: HealthPageApproval) async -> DeviceConsentOutcome
+    /// The claim's own link and account are still the current ones.
+    let isOpen: @MainActor () -> Bool
 }
 
 /// One live setup owns its deadline and every late callback. This is not a
@@ -2102,7 +2104,10 @@ final class HealthSyncCoordinator: ObservableObject {
     /// with a grant and the adoption's reconciliation done.
     private var channelAllowsWork: Bool {
         guard let state = store?.state, state.channelLink != nil else { return true }
+        // A grant with no scope approved under it (a link-only device whose
+        // consent's reply was lost) reads nothing until its next approval.
         return !channelHeld && state.channelGrant != nil && state.channelReconcilePending != true
+            && state.confirmedMetrics?.isEmpty != true
     }
 
     /// The one authority for Health's data on the device link, checked at
@@ -2210,34 +2215,11 @@ final class HealthSyncCoordinator: ObservableObject {
             let hadGrant = store.state.channelGrant != nil
             // Written first; nothing changes if it cannot be.
             if store.state.channelLink != link || store.state.channelGrant != grantID {
-                // A consent this phone approved and sent is reconciled only by a
-                // manifest of the very link it went over that names a grant other
-                // than the one current when it was written (its reply was lost): it
-                // then takes up exactly the scope that was approved, never one the
-                // instance reports. A manifest of another link ends the intent: a
-                // new link needs a fresh consent.
-                let intent = store.state.channelIntent
-                let staleBase = store.state.channelGrant == nil
-                let promote = intent.map { $0.link == link && grantID != nil && grantID != $0.priorGrant } ?? false
                 do {
                     try store.update {
                         $0.channelLink = link
                         $0.channelGrant = grantID
-                        if let intent = $0.channelIntent {
-                            if promote {
-                                // A retired grant's scope is no base for the new one.
-                                let before = staleBase ? [] : $0.confirmedMetrics ?? HealthQueryWindow.legacyMetrics
-                                let confirmed = HealthQueryWindow.metrics.filter {
-                                    before.contains($0) || intent.metrics.contains($0)
-                                }
-                                $0.backfillMetrics = Array(Set(($0.backfillMetrics ?? [])
-                                    + confirmed.filter { !before.contains($0) })).sorted()
-                                $0.confirmedMetrics = confirmed
-                            }
-                            if promote || intent.link != link { $0.channelIntent = nil }
-                        }
                     }
-                    if promote { reader.configure(metrics: confirmedMetrics) }
                 } catch {
                     // Not recorded: hold everything until a reply is.
                     channelHeld = true
@@ -2275,6 +2257,7 @@ final class HealthSyncCoordinator: ObservableObject {
             try store.update {
                 $0.channelLink = link
                 $0.channelGrant = grantID
+                $0.channelScopeGrant = grantID
                 $0.channelReconcilePending = true
                 $0.channelFreshWindowOwed = true
                 $0.suspended = false
@@ -2373,18 +2356,27 @@ final class HealthSyncCoordinator: ObservableObject {
         return body
     }
 
-    /// Health's device on this request's link, loaded: the store and the
+    /// One read of Health's device: its store and its identity. Throws when
+    /// either cannot be read, so an inconclusive read is never taken for an
+    /// absent device.
+    private func deviceSnapshot() throws -> (store: HealthDeviceStore, saved: HealthDeviceIdentity?) {
+        (try store ?? HealthDeviceStore(directory: directory), try credentials.load())
+    }
+
+    /// Health's device on this request's link in `snapshot`: the store and the
     /// identity (this account's, this instance's, this origin's, bound to this
     /// App's data store). nil when there is none.
-    private func linkedDevice(for request: HealthLinkRequest) -> (store: HealthDeviceStore, saved: HealthDeviceIdentity)? {
-        guard let store = store ?? (try? HealthDeviceStore(directory: directory)), !store.state.cleanupPending,
-              store.state.channelLink == request.link, let saved = (try? credentials.load()) ?? nil,
-              saved.accountID == request.accountID, saved.instanceID == request.instanceID,
-              saved.origin == request.origin, store.state.committedDeviceID == saved.deviceID, bindingMatches(saved)
+    private func linkedDevice(
+        for request: HealthLinkRequest, in snapshot: (store: HealthDeviceStore, saved: HealthDeviceIdentity?)
+    ) -> (store: HealthDeviceStore, saved: HealthDeviceIdentity)? {
+        guard !snapshot.store.state.cleanupPending, snapshot.store.state.channelLink == request.link,
+              let saved = snapshot.saved, saved.accountID == request.accountID,
+              saved.instanceID == request.instanceID, saved.origin == request.origin,
+              snapshot.store.state.committedDeviceID == saved.deviceID, bindingMatches(saved)
         else {
             return nil
         }
-        return (store, saved)
+        return (snapshot.store, saved)
     }
 
     /// The request's recent window queued, sent and acknowledged, or not yet.
@@ -2414,18 +2406,6 @@ final class HealthSyncCoordinator: ObservableObject {
             return .leave
         }
         return .receipt(Self.receipt(from: result))
-    }
-
-    /// The approved intent of this request cleared, if there is one. False
-    /// when it could not be (a write failed): the request is then left alone.
-    private func clearIntent(for requestID: String) -> Bool {
-        guard let store = store ?? (try? HealthDeviceStore(directory: directory)),
-              store.state.channelIntent?.requestID == requestID
-        else {
-            return true
-        }
-        do { try store.update { $0.channelIntent = nil } } catch { return false }
-        return true
     }
 
     /// A request that could not even queue its window reads failed, once.
@@ -2480,12 +2460,13 @@ final class HealthSyncCoordinator: ObservableObject {
 
     /// `health.connect` on the link. In order: the sheet (its `display_id`
     /// frozen), the system's Health authorization for the request, the
-    /// page's signed approval for exactly that frozen decision, the approved
-    /// intent written, the consent over the link, then (with its grant) the
-    /// recent window. Nothing is approved until the instance consumed the
-    /// approval; a refusal or an overtaken decision leaves no device behind
-    /// that this call made, and a device that was already there is never
-    /// replaced before the grant for the new one is in hand.
+    /// page's signed approval for exactly that frozen decision, the consent
+    /// journaled, the consent over the link, then (with its grant) the recent
+    /// window. Nothing is approved until the instance consumed the approval; a
+    /// refusal or an overtaken decision leaves no device behind that this call
+    /// made, and a device that was already there is never replaced before the
+    /// grant for the new one is in hand. A reply that is lost is recovered by
+    /// claiming the request again: no manifest ever takes up a scope.
     func connectOnLink(_ request: HealthLinkRequest, hooks: HealthLinkHooks) async -> HealthLinkOutcome {
         guard request.operation == .healthConnect, let displayID = request.displayID,
               connecting == nil, connectionAttempt == nil, consent == nil, !cleanupPending, !startupBindingUntrusted,
@@ -2496,8 +2477,16 @@ final class HealthSyncCoordinator: ObservableObject {
         else {
             return .leave
         }
+        // What is here, read once: an unreadable device decides nothing. A
+        // legacy device of this very instance that no link adopted is
+        // adoption's to settle first: no sheet, nothing replaces it here.
+        guard let early = try? deviceSnapshot() else { return .leave }
+        if let saved = early.saved, saved.accountID == request.accountID, saved.instanceID == request.instanceID,
+           early.store.state.channelLink == nil {
+            return .leave
+        }
         // A request this phone already carried out answers from its record.
-        if let kept = linkedDevice(for: request), kept.store.state.completed[request.id] != nil,
+        if let kept = linkedDevice(for: request, in: early), kept.store.state.completed[request.id] != nil,
            kept.store.state.channelGrant != nil {
             return await resumeOnLink(request, device: kept)
         }
@@ -2533,10 +2522,7 @@ final class HealthSyncCoordinator: ObservableObject {
         }
         timer.cancel()
         guard current(), !withdrawn else { return .leave }
-        // Declined: an older approval of this very request (its consent answer
-        // was lost) no longer stands.
         guard approved else {
-            guard clearIntent(for: request.id) else { return .leave }
             return .receipt(Self.failedReceipt(request.metrics, code: "user_declined"))
         }
         let frozen = sheet.displayID ?? displayID
@@ -2546,7 +2532,7 @@ final class HealthSyncCoordinator: ObservableObject {
             defer { reader.configure(metrics: confirmedMetrics) }
             try await reader.authorize()
         } catch {
-            guard current(), clearIntent(for: request.id) else { return .leave }
+            guard current() else { return .leave }
             failed()
             return .receipt(Self.failedReceipt(request.metrics, code: Self.phoneCode(error)))
         }
@@ -2563,67 +2549,66 @@ final class HealthSyncCoordinator: ObservableObject {
         case .sourceChanged:
             // The decision shown was overtaken before any approval was issued:
             // nothing was approved, and the exact request is claimed again.
-            guard clearIntent(for: request.id) else { return .leave }
             return .claimAgain
         }
         guard page.expiresAt > now(), request.expiresAt > now() else {
             failed()
             return .leave
         }
-        // A Health device that cannot be read is not a device that is not
-        // there: nothing is decided on an inconclusive read.
-        let existing: HealthDeviceIdentity?
-        do { existing = try credentials.load() } catch { return .leave }
-        // 4. The approved intent, durable before anything is sent. Health's
-        // device on this link is kept. With no Health device at all, a
-        // link-only one is made now (the store first, then the identity). A
-        // different device is left alone until the grant for this one is in
-        // hand: nothing is replaced on a consent that may be refused.
+        // 4. What is here, from one read of the store and one of the identity:
+        // an unreadable one decides nothing. Health's device on this link is
+        // kept. With no Health device at all, a link-only one is made now (the
+        // store first, then the identity). A different device is left alone
+        // until the grant for this one is in hand: nothing is replaced on a
+        // consent that may be refused.
+        let snapshot: (store: HealthDeviceStore, saved: HealthDeviceIdentity?)
+        do { snapshot = try deviceSnapshot() } catch { return .leave }
         var created = false
         var replacing = false
         var device: (store: HealthDeviceStore, saved: HealthDeviceIdentity)?
-        let intent: HealthChannelIntent
-        do {
-            if let kept = linkedDevice(for: request) {
-                intent = HealthChannelIntent(
-                    requestID: request.id, metrics: request.metrics, link: request.link,
-                    priorGrant: kept.store.state.channelGrant
-                )
-                try kept.store.update { $0.channelIntent = intent }
-                store = kept.store
-                device = kept
-            } else if existing != nil || store != nil
-                        || (try? HealthDeviceStore(directory: directory))?.state.committedDeviceID != nil {
-                intent = HealthChannelIntent(requestID: request.id, metrics: request.metrics, link: request.link, priorGrant: nil)
-                replacing = true
-            } else {
-                intent = HealthChannelIntent(requestID: request.id, metrics: request.metrics, link: request.link, priorGrant: nil)
-                device = try makeLinkOnlyDevice(request, target: target, binding: binding, intent: intent, confirmed: [], grant: nil)
+        if let kept = linkedDevice(for: request, in: snapshot) {
+            device = kept
+            store = kept.store
+        } else if snapshot.saved != nil || snapshot.store.state.committedDeviceID != nil {
+            replacing = true
+        } else {
+            do {
+                device = try makeLinkOnlyDevice(request, target: target, binding: binding, confirmed: [], grant: nil)
                 created = true
+            } catch {
+                failed()
+                return .leave
             }
+        }
+        let priorGrant = device?.store.state.channelGrant
+        // The consent's reply is applied only if this approval still owns the
+        // device: the same epoch, the claim's own link and account, and the
+        // device's link and grant as they were when it was journaled.
+        func ownsConsent() -> Bool {
+            guard current(), hooks.isOpen() else { return false }
+            guard let device else { return true }
+            return store === device.store && device.store.state.channelLink == request.link
+                && device.store.state.channelGrant == priorGrant
+        }
+        // What this call made is undone when the instance refuses it; false
+        // when that could not be completed (nothing is then claimed again).
+        func undo() async -> Bool {
+            HealthConsentJournal.clear(in: directory)
+            guard created else { return true }
+            await stopLocal(unregister: false, expectedEpoch: token)
+            return !cleanupPending
+        }
+        // 5. The consent journaled, then sent over the link while the proof,
+        // the lease and the request are all still open.
+        do {
+            try HealthConsentJournal(
+                requestID: request.id, metrics: request.metrics, link: request.link, priorGrant: priorGrant
+            ).write(in: directory)
         } catch {
-            if created { await stopLocal(unregister: false, expectedEpoch: token) }
+            _ = await undo()
             failed()
             return .leave
         }
-        // The consent's reply is applied only if this approval still owns the
-        // device: the same epoch, link, grant and intent as when it was written.
-        func ownsConsent() -> Bool {
-            guard current() else { return false }
-            guard let device else { return true }
-            return store === device.store && device.store.state.channelLink == request.link
-                && device.store.state.channelIntent == intent && device.store.state.channelGrant == intent.priorGrant
-        }
-        // What this call made is undone when the instance refuses it; false
-        // when the refusal could not be recorded (the intent then still stands,
-        // bound to its link and grant, and nothing is claimed again).
-        func undo() async -> Bool {
-            if created { await stopLocal(unregister: false, expectedEpoch: token); return true }
-            guard let device else { return true }
-            do { try device.store.update { $0.channelIntent = nil } } catch { return false }
-            return true
-        }
-        // 5. The consent over the link, while the proof is still open.
         guard page.expiresAt > now() else {
             _ = await undo()
             failed()
@@ -2642,19 +2627,17 @@ final class HealthSyncCoordinator: ObservableObject {
             failed()
             return .leave
         case .unavailable:
-            // Kept as approved, bound to its link: a lost answer is reconciled
-            // by the next manifest of that link that names a new grant.
+            // Journaled, and recovered by claiming the request again.
             return .leave
         }
         // 6. Granted: the approved scope, the grant and the request's record
-        // are one write; nothing is widened from what the instance reports,
-        // and a retired grant's scope is no base for the new one.
-        let before: [String]
-        if let device {
-            before = device.store.state.channelGrant == nil
-                ? [] : device.store.state.confirmedMetrics ?? HealthQueryWindow.legacyMetrics
-        } else {
-            before = []
+        // are one write; nothing is widened from what the instance reports. A
+        // scope belongs to the grant it was approved under: another
+        // incarnation's (a retired grant, a lost reply) is no base for this
+        // one, nor is its queued backfill.
+        var before: [String] = []
+        if let device, let grant = device.store.state.channelGrant, device.store.state.channelScopeGrant == grant {
+            before = device.store.state.confirmedMetrics ?? HealthQueryWindow.legacyMetrics
         }
         let confirmed = HealthQueryWindow.metrics.filter { before.contains($0) || request.metrics.contains($0) }
         let added = confirmed.filter { !before.contains($0) }
@@ -2664,13 +2647,12 @@ final class HealthSyncCoordinator: ObservableObject {
             token = beginCleanup(unregister: false)
             connecting = attempt
             await cleanupTask?.value
-            guard current(), !cleanupPending else { return .leave }
+            guard current(), hooks.isOpen(), !cleanupPending else { return .leave }
             do {
                 device = try makeLinkOnlyDevice(
-                    request, target: target, binding: binding, intent: nil, confirmed: confirmed, grant: grantID
+                    request, target: target, binding: binding, confirmed: confirmed, grant: grantID
                 )
             } catch {
-                await stopLocal(unregister: false, expectedEpoch: token)
                 failed()
                 return .leave
             }
@@ -2679,15 +2661,16 @@ final class HealthSyncCoordinator: ObservableObject {
         do {
             try device.store.update {
                 $0.confirmedMetrics = confirmed
-                $0.backfillMetrics = Array(Set(($0.backfillMetrics ?? []) + added)).sorted()
+                $0.backfillMetrics = Array(Set(($0.backfillMetrics ?? []).filter { confirmed.contains($0) } + added)).sorted()
                 $0.channelGrant = grantID
-                $0.channelIntent = nil
+                $0.channelScopeGrant = grantID
                 $0.suspended = false
                 $0.completed[request.id] = reservation(request)
             }
         } catch {
             return .leave
         }
+        HealthConsentJournal.clear(in: directory)
         store = device.store
         identity = device.saved
         authorizationPaused = false
@@ -2720,30 +2703,36 @@ final class HealthSyncCoordinator: ObservableObject {
     }
 
     /// A link-only device for this request's link: its store written first,
-    /// then its identity (so one is never left without the other's link).
+    /// then its identity (so one is never left without the other's link). Both
+    /// or neither: a failure part-way removes what was written.
     /// `grant` and `confirmed` are set when the grant is already in hand.
     private func makeLinkOnlyDevice(
-        _ request: HealthLinkRequest, target: HealthConnectionTarget, binding: UUID, intent: HealthChannelIntent?,
+        _ request: HealthLinkRequest, target: HealthConnectionTarget, binding: UUID,
         confirmed: [String], grant: String?
     ) throws -> (store: HealthDeviceStore, saved: HealthDeviceIdentity) {
         let installation = try credentials.installationID()
         let fresh = try HealthDeviceStore(directory: directory)
-        try fresh.update {
-            $0 = HealthSyncState()
-            $0.confirmedMetrics = confirmed
-            $0.committedDeviceID = request.deviceID
-            $0.channelLink = request.link
-            $0.channelGrant = grant
-            $0.channelIntent = intent
+        do {
+            try fresh.update {
+                $0 = HealthSyncState()
+                $0.confirmedMetrics = confirmed
+                $0.committedDeviceID = request.deviceID
+                $0.channelLink = request.link
+                $0.channelGrant = grant
+                $0.channelScopeGrant = grant
+            }
+            let saved = HealthDeviceIdentity.linkOnly(
+                installationID: installation, accountID: target.accountID, instanceID: target.instanceID,
+                instanceName: target.name, origin: target.origin, deviceID: request.deviceID,
+                websiteDataStoreID: binding
+            )
+            try credentials.save(saved)
+            store = fresh
+            return (fresh, saved)
+        } catch {
+            try? fresh.clear()
+            throw error
         }
-        store = fresh
-        let saved = HealthDeviceIdentity.linkOnly(
-            installationID: installation, accountID: target.accountID, instanceID: target.instanceID,
-            instanceName: target.name, origin: target.origin, deviceID: request.deviceID,
-            websiteDataStoreID: binding
-        )
-        try credentials.save(saved)
-        return (fresh, saved)
     }
 
     /// A connect this phone already took to its grant: its recent window's
