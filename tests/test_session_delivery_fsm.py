@@ -6770,6 +6770,8 @@ def _insert_queued_delivery_with_run(
     run_id: str | None = None,
     run_status: str = "queued",
     cancel_requested: int = 0,
+    input_metadata: dict | None = None,
+    run_type: str = "agent",
 ) -> None:
     with engine.begin() as conn:
         delivery_store.insert_delivery(
@@ -6785,6 +6787,7 @@ def _insert_queued_delivery_with_run(
                 author="user",
                 source="user",
                 text=text,
+                metadata=input_metadata,
             ),
             dispatch_text=text,
             now=now,
@@ -6793,7 +6796,7 @@ def _insert_queued_delivery_with_run(
             conn.execute(
                 agent_runs.insert().values(
                     id=run_id,
-                    run_type="agent",
+                    run_type=run_type,
                     status=run_status,
                     session_id="ses_fsm",
                     delivery_id=delivery_id,
@@ -6803,6 +6806,99 @@ def _insert_queued_delivery_with_run(
                     metadata_json="{}",
                 )
             )
+
+
+@pytest.mark.parametrize("order", [("local", "anonymous"), ("anonymous", "local")])
+def test_fifo_claim_keeps_local_and_anonymous_inputs_separate(managers, order):
+    from core.caller_context import permits_opencode_start
+
+    manager, _, engine, _, _ = managers
+    with engine.begin() as conn:
+        conn.execute(update(agent_sessions).where(agent_sessions.c.id == "ses_fsm").values(agent_backend="opencode"))
+    for n, name in enumerate(order):
+        _insert_queued_delivery_with_run(engine, delivery_id=name, text="receipt", now=f"2026-08-01T00:00:0{n}Z",
+            run_id=f"run-{name}", input_metadata={} if name == "local" else {"resource_user_context": None})
+    for name in order:
+        with manager._runtime_start_owner("ses_fsm", "opencode") as owner, engine.begin() as conn:
+            tid = manager._claim_fifo_batch_in_transaction(conn, owner=owner, session_id="ses_fsm", backend="opencode")
+            assert tid
+            rows = delivery_store.initial_deliveries_for_turn(conn, tid)
+            assert [row["id"] for row in rows] == [name]
+        ctx = _context()
+        manager._hydrate_delivery_context(ctx, rows[0])
+        assert permits_opencode_start(ctx) is (name == "local")
+        if name == "anonymous":
+            manager._settle_durable_prewrite_failure(tid, outcome=SETTLED_BY_NO_TERMINAL_RESULT,
+                failure_evidence={"retire_input": True, "reason": "opencode_owner_only"}, resume_successors=False)
+        else:
+            with engine.begin() as conn:
+                turn = delivery_store.get_turn(conn, tid)
+                assert delivery_store.bind_native_start(conn, tid, expected_version=turn["version"],
+                    runtime_key="capture", runtime_turn_id=tid, native_turn_id="local-receipt")
+                assert delivery_store.materialize_start_acceptance(conn, turn_id=tid, evidence={"kind": "capture"})
+            manager._terminalize_durable_turn(tid, "completed", settled_by="terminal_result",
+                evidence_kind="fixture", resume_successors=False)
+    with engine.connect() as conn:
+        assert delivery_store.get_delivery(conn, "local")["state"] == "accepted"
+        assert not conn.scalar(select(agent_runs.c.cancel_requested).where(agent_runs.c.id == "run-local"))
+        assert delivery_store.get_delivery(conn, "anonymous")["state"] == "retired"
+        assert conn.scalar(select(agent_runs.c.status).where(agent_runs.c.id == "run-anonymous")) == "failed"
+
+
+@pytest.mark.parametrize("run_type", ["task", "watch"])
+@pytest.mark.parametrize("first_result", ["rolled_back", "already_failed", "already_succeeded", "user_cancel"])
+def test_policy_retirement_owns_only_refused_input_and_preserves_run_outcome(managers, run_type, first_result):
+    from storage.background import SQLiteBackgroundTaskStore
+    from vibe.i18n import t
+
+    manager, _, engine, _, _ = managers
+    notice = t("error.opencodeOwnerOnly", "en")
+    for n, name in enumerate(("refused", "owner")):
+        _insert_queued_delivery_with_run(engine, delivery_id=name, text="receipt", now=f"2026-08-01T00:00:0{n}Z",
+            run_id=name, run_status="running", run_type=run_type,
+            input_metadata={"resource_user_context": None} if name == "refused" else {})
+    with engine.begin() as conn:
+        conn.execute(update(agent_sessions).where(agent_sessions.c.id == "ses_fsm").values(agent_backend="opencode"))
+        # Exercise settlement independently of the collector, including an existing
+        # claim made by a reader that did not separate the two inputs.
+        delivery_store.claim_start_batch(conn, turn_id="original", session_id="ses_fsm", backend="opencode",
+            deliveries=[delivery_store.get_delivery(conn, name) for name in ("refused", "owner")], dispatch_text="receipt")
+    store = SQLiteBackgroundTaskStore(Path(engine.url.database))
+
+    def write_result(conn, status):
+        store.record_run_output("refused", output_id="first-terminal", text="receipt", terminal_status=status,
+                                error="original failure" if status == "failed" else None, _conn=conn)
+
+    if first_result == "rolled_back":
+        with pytest.raises(OSError, match="terminal commit"):
+            with engine.begin() as conn:
+                write_result(conn, "failed")
+                raise OSError("terminal commit failed")
+    elif first_result == "user_cancel":
+        with engine.begin() as conn:
+            conn.execute(update(agent_runs).where(agent_runs.c.id == "refused").values(cancel_requested=1))
+    else:
+        with engine.begin() as conn:
+            write_result(conn, first_result.removeprefix("already_"))
+    with engine.connect() as conn:
+        before = conn.execute(select(agent_runs).where(agent_runs.c.id == "refused")).mappings().one()
+    result = manager._settle_durable_prewrite_failure("original", outcome=SETTLED_BY_NO_TERMINAL_RESULT,
+        failure_evidence={"retire_input": True, "reason": "opencode_owner_only"}, resume_successors=False)
+    assert result["changed"]
+    with engine.connect() as conn:
+        refused = conn.execute(select(agent_runs).where(agent_runs.c.id == "refused")).mappings().one()
+        owner = conn.execute(select(agent_runs).where(agent_runs.c.id == "owner")).mappings().one()
+        assert delivery_store.get_delivery(conn, "refused")["state"] == "retired"
+        assert delivery_store.get_delivery(conn, "owner")["state"] == "queued"
+        assert owner["status"] == "running" and not owner["cancel_requested"] and owner["error"] is None
+        if first_result == "rolled_back":
+            assert refused["status"] == "failed" and not refused["cancel_requested"] and refused["error"] == notice
+            assert json.loads(refused["metadata_json"])["owed_failure_notice"]["state"] == "pending"
+        elif first_result == "user_cancel":
+            assert refused["status"] == "canceled" and refused["cancel_requested"]
+            assert "owed_failure_notice" not in json.loads(refused["metadata_json"])
+        else:
+            assert dict(refused) == dict(before)
 
 
 @pytest.mark.parametrize(("denied_when", "cancel_requested"), [("fifo_claim", 0), ("native_start", 0), ("fifo_claim", 1)])

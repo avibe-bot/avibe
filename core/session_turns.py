@@ -2219,6 +2219,22 @@ class SessionTurnManager:
             attempt_id=attempt_id,
         )
 
+    def _fail_opencode_refused_runs(self, conn: Connection, delivery: dict[str, Any]) -> None:
+        """A policy refusal fails only live Runs attached to the refused input."""
+        from storage.background import TEARDOWN_CONDEMNED_RUN_STATUSES, settle_agent_runs_for_turn_in_connection
+
+        run_ids = list(conn.scalars(select(agent_runs.c.id).where(
+            agent_runs.c.session_id == delivery["session_id"],
+            agent_runs.c.delivery_id == delivery["id"],
+            agent_runs.c.status.in_(TEARDOWN_CONDEMNED_RUN_STATUSES),
+        )))
+        if run_ids:
+            # The guarded writer keeps real cancellations and records any owed
+            # Harness notice in this same transaction, before generic retirement.
+            settle_agent_runs_for_turn_in_connection(
+                conn, run_ids, ok=False, error=i18n_t("error.opencodeOwnerOnly", self._controller_language()),
+            )
+
     @staticmethod
     def _fail_denied_harness_reports(conn: Connection, delivery: dict[str, Any], reason: str) -> None:
         """An access refusal is a failed failure-report handoff, not a user cancel.
@@ -3949,7 +3965,7 @@ class SessionTurnManager:
                     self._hydrate_delivery_context(check, delivery)
                     if not permits_opencode_start(check):
                         reason = "opencode_owner_only"
-                        self._fail_denied_harness_reports(conn, delivery, reason)
+                        self._fail_opencode_refused_runs(conn, delivery)
                         if not self._retire_delivery_not_written(conn, request.session_id, delivery_id, reason=reason):
                             raise RuntimeError("replacement authorization retirement lost")
                         scope = conn.scalar(select(agent_sessions.c.scope_id).where(agent_sessions.c.id == request.session_id))
@@ -5537,6 +5553,14 @@ class SessionTurnManager:
                     elif outcome == "not_written":
                         for initial in initial_batch:
                             receipt = {"kind": evidence_kind, **(evidence or {})}
+                            retire_unwritten = str(initial["id"]) in forced_retire_ids
+                            if retire_unwritten_attempt_outcome == "opencode_owner_only":
+                                if retire_unwritten:
+                                    self._fail_opencode_refused_runs(conn, initial)
+                                else:
+                                    # The adapter classified only the leader. A sibling
+                                    # gets its own dispatch, not the leader's refusal.
+                                    receipt = {"kind": "unwritten_batch_sibling"}
                             if (
                                 evidence_kind == "definitive_prewrite_failure"
                                 and receipt.get("reason") == SETTLED_BY_NO_TERMINAL_RESULT
@@ -5546,7 +5570,6 @@ class SessionTurnManager:
                                 # Batch membership does not transfer one input's
                                 # exhausted retry budget to newer inputs.
                                 receipt["requires_explicit_retry"] = True
-                            retire_unwritten = str(initial["id"]) in forced_retire_ids
                             if retire_unwritten and settled_by == "remote_authorization_denied":
                                 reason = receipt["denials"].get(str(initial["id"]), settled_by)
                                 self._fail_denied_harness_reports(conn, initial, reason)
@@ -5982,16 +6005,21 @@ class SessionTurnManager:
         """
         retire_ids: set[str] | None = None
         retire_session_id = ""
+        retirement_outcome = "not_written"
         if (failure_evidence or {}).get("retire_input") is True:
-            # Its surface cannot retry it (``mark_prewrite_input_retired``).
             with self._sqlite_engine().connect() as conn:
-                turn = delivery_store.get_turn(conn, turn_id)
-                retire_session_id = str((turn or {}).get("session_id") or "")
-                retire_ids = {
-                    str(row["id"])
-                    for row in delivery_store.initial_deliveries_for_turn(conn, turn_id)
-                    if row["state"] == "claimed"
-                }
+                turn = delivery_store.get_turn(conn, turn_id) or {}
+                retire_session_id = str(turn.get("session_id") or "")
+                if turn.get("backend") == "opencode" and failure_evidence.get("reason") == "opencode_owner_only":
+                    # Take the leader from the durable Turn, not a routing overlay.
+                    retire_ids = {str(turn["initial_delivery_id"])}
+                    retirement_outcome = "opencode_owner_only"
+                else:
+                    retire_ids = {
+                        str(row["id"])
+                        for row in delivery_store.initial_deliveries_for_turn(conn, turn_id)
+                        if row["state"] == "claimed"
+                    }
         result = self._terminalize_durable_turn(
             turn_id,
             "not_written",
@@ -5999,7 +6027,7 @@ class SessionTurnManager:
             evidence_kind="definitive_prewrite_failure",
             evidence={"reason": outcome, **(failure_evidence or {})},
             retire_unwritten_delivery_ids=retire_ids,
-            retire_unwritten_attempt_outcome="not_written",
+            retire_unwritten_attempt_outcome=retirement_outcome,
             resume_successors=resume_successors,
         )
         if result.get("changed"):

@@ -777,7 +777,7 @@ def _delegated_authority_merge_identity(metadata: Mapping[str, Any]) -> str:
     # Compare raw authority, including absent/malformed values, before batching.
     # Execution IDs and unrelated metadata must not disable normal coalescing.
     return _canonical_json([
-        {"resource_user_context": value.get("resource_user_context")}
+        {"present": "resource_user_context" in value, "value": value.get("resource_user_context")}
         if isinstance(value, Mapping) else None
         for value in (metadata, nested)
     ])
