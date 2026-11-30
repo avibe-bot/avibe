@@ -2,7 +2,9 @@
 //! A launcher carries a registry key, never a URL, token or selected-instance default.
 use avibe_runtime_host::show_entry::{self as model, Entry, Instance, Show};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+#[cfg(target_os = "macos")]
+use serde_json::json;
+use serde_json::Value;
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -35,6 +37,7 @@ struct State {
 #[derive(Default)]
 pub(crate) struct Entries {
     state: Mutex<State>,
+    #[cfg(target_os = "macos")]
     install: tokio::sync::Mutex<()>,
 }
 
@@ -283,7 +286,7 @@ pub async fn desktop_show_install(webview: Webview, request: InstallRequest) -> 
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (webview, request);
+        let _ = (webview, request.session_id, request.reveal);
         Err("unsupported".into())
     }
 }
