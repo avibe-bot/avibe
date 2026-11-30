@@ -324,13 +324,13 @@ def test_push_discloses_only_to_exact_attested_native_target(flow, monkeypatch, 
     if fence == 'cancel_only':
         _, _, _, post = flow
         requests = []
-        def during_poll(_):
+        def during_poll(*_):
             response = devices.create_request(ctx,'alarm.create',{'title':'Wake up','at':(
                 datetime.now(timezone.utc)+timedelta(hours=1)).isoformat()},wait=10)
             requests.append(response['request'])
             with get_cached_sqlite_engine().begin() as db:
                 db.execute(registry.links.update().values(poll_id=None))
-        monkeypatch.setattr(device_schedule,'_poll_sleep',during_poll)
+        monkeypatch.setattr(device_schedule.device_poll_wake, 'wait', during_poll)
         monkeypatch.setattr(device_schedule,'_wait_sleep',lambda _:pytest.fail('cancel-only poll reserved create waiter'))
         assert post(routes.CLAIM_PATH,{'wait_seconds':5,'allow_create':False,'exclude':[]}).json() == {'requests':[]}
         req, = requests
@@ -428,7 +428,7 @@ def test_held_poll_releases_only_on_new_authority(flow, monkeypatch, wake, expec
     ctx, proof, provider, post = flow
     created = []
 
-    def on_sleep(_):
+    def on_sleep(*_):
         assert not created
         with get_cached_sqlite_engine().connect() as db:
             assert db.scalar(select(links.c.poll_id))
@@ -441,7 +441,7 @@ def test_held_poll_releases_only_on_new_authority(flow, monkeypatch, wake, expec
             with get_cached_sqlite_engine().begin() as db:
                 db.execute(links.update().values(revoked_at=1))
 
-    monkeypatch.setattr(device_schedule, '_poll_sleep', on_sleep)
+    monkeypatch.setattr(device_schedule.device_poll_wake, 'wait', on_sleep)
     response = post(routes.CLAIM_PATH, {'wait_seconds': 5, 'allow_create': True, 'exclude': []})
     assert response.status_code == expected, response.text
     with get_cached_sqlite_engine().connect() as db:

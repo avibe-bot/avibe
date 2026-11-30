@@ -337,7 +337,7 @@ def test_poll_detach_does_not_take_commit_guard_on_event_loop(monkeypatch, exit_
 
 def test_disconnect_notifies_worker_before_it_can_lease(flow, monkeypatch):
     ctx, _, _, _ = flow
-    disconnected, wake = Event(), Event()
+    disconnected = Event()
     class Request:
         async def receive(self):
             while not disconnected.is_set():
@@ -352,19 +352,18 @@ def test_disconnect_notifies_worker_before_it_can_lease(flow, monkeypatch):
         return original(token, data, **kw)
     monkeypatch.setattr(service,'claim_once',capture)
     assert post(routes.CLAIM_PATH,POLL).json() == {'requests':[]}
-    def sleeping(_):
+    real_wait = service.device_poll_wake.wait
+    def sleeping(*args):
         create(ctx)
         disconnected.set()
-        assert wake.wait(3)
-    monkeypatch.setattr(service,'_poll_sleep',sleeping)
+        real_wait(*args)
+    monkeypatch.setattr(service.device_poll_wake, 'wait', sleeping)
     async def run():
         task = asyncio.create_task(routes._attached_claim(Request(),original,seen[0],{**POLL,'wait_seconds':5}))
         while not disconnected.is_set():
             await asyncio.sleep(.001)
-        await asyncio.sleep(.01)
-        wake.set()
         with pytest.raises(MobileError, match='poll_detached'):
-            await task
+            await asyncio.wait_for(task, 2)
     asyncio.run(run())
     with MobileStore(existing_only=True).transaction(read_only=True) as db:
         assert db.execute('SELECT lease_token FROM channel_requests').fetchone()[0] is None
