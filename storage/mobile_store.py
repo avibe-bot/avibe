@@ -185,7 +185,51 @@ def has_health_history() -> bool | None:
         return None
 
 
+def install_mobile_schema(conn):
+    version = conn.execute("PRAGMA user_version").fetchone()[0]
+    if version > SCHEMA_VERSION:
+        raise MobileError("contract_unsupported", 426)
+    if version == 0:
+        # executescript commits implicitly; execute each schema statement
+        # under the migration lock and the same explicit transaction.
+        for statement in _SCHEMA.split(";"):
+            if statement.strip():
+                conn.execute(statement)
+        conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+    if version < 2:
+        for table in ("devices", "pairings", "requests"):
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN owner_subject TEXT")
+        conn.execute("PRAGMA user_version=2")
+    # Preserve released audit rows; schema v2 separately fences old binaries.
+    if not any(col[1] == "device_id" for col in conn.execute("PRAGMA table_info(accesses)")):
+        conn.execute("ALTER TABLE accesses ADD COLUMN device_id TEXT")
+    # Preserve the consent extension introduced before schema v2.
+    if not any(col[1] == "consent_device_id" for col in conn.execute("PRAGMA table_info(requests)")):
+        conn.execute("ALTER TABLE requests ADD COLUMN consent_device_id TEXT")
+    # The one owner whose health history the store holds; an owner change purges it.
+    conn.execute("CREATE TABLE IF NOT EXISTS history_owner ("
+                 "id INTEGER PRIMARY KEY CHECK(id=1), owner TEXT, owner_subject TEXT)")
+    history.install(conn)
+    # Private-store schema owns these indexes (not the shared state's Alembic schema).
+    # Null-subject candidates and exact provenance must not scan historical work.
+    for statement in (
+        "CREATE INDEX IF NOT EXISTS devices_owner_live ON devices(owner_subject,revoked_at)",
+        "CREATE INDEX IF NOT EXISTS devices_active ON devices(revoked_at,created_at DESC)",
+        "CREATE INDEX IF NOT EXISTS requests_owner_state ON requests(owner_subject,state)",
+        "CREATE INDEX IF NOT EXISTS requests_pending_legacy_expiry ON requests(expires_at) "
+        "WHERE owner_subject IS NULL AND state IN ('queued','claimed')",
+        "CREATE INDEX IF NOT EXISTS requests_device_owner ON requests(device_id,owner_subject)",
+        "CREATE INDEX IF NOT EXISTS requests_consent_owner ON requests(consent_device_id,owner_subject)",
+        "CREATE INDEX IF NOT EXISTS pairings_owner_expiry ON pairings(owner_subject,expires_at)",
+        "CREATE INDEX IF NOT EXISTS pairings_expiry ON pairings(expires_at)",
+        "CREATE INDEX IF NOT EXISTS pairings_request_owner ON pairings(request_id,owner_subject)",
+    ):
+        conn.execute(statement)
+
+
 class MobileStore:
+    connection_factory = sqlite3.Connection
+
     def __init__(self, path: Path | None = None, *, existing_only: bool = False):
         self.path = path or mobile_store_path()
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -210,50 +254,13 @@ class MobileStore:
             except OSError:
                 raise MobileError("private_storage_unavailable", 503) from None
             with self.transaction() as conn:
-                version = conn.execute("PRAGMA user_version").fetchone()[0]
-                if version > SCHEMA_VERSION:
-                    raise MobileError("contract_unsupported", 426)
-                if version == 0:
-                    # executescript commits implicitly; execute each schema statement
-                    # under the migration lock and the same explicit transaction.
-                    for statement in _SCHEMA.split(";"):
-                        if statement.strip():
-                            conn.execute(statement)
-                    conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
-                if version < 2:
-                    for table in ("devices", "pairings", "requests"):
-                        conn.execute(f"ALTER TABLE {table} ADD COLUMN owner_subject TEXT")
-                    conn.execute("PRAGMA user_version=2")
-                # Preserve released audit rows; schema v2 separately fences old binaries.
-                if not any(col[1] == "device_id" for col in conn.execute("PRAGMA table_info(accesses)")):
-                    conn.execute("ALTER TABLE accesses ADD COLUMN device_id TEXT")
-                # Preserve the consent extension introduced before schema v2.
-                if not any(col[1] == "consent_device_id" for col in conn.execute("PRAGMA table_info(requests)")):
-                    conn.execute("ALTER TABLE requests ADD COLUMN consent_device_id TEXT")
-                # The one owner whose health history the store holds; an owner change purges it.
-                conn.execute("CREATE TABLE IF NOT EXISTS history_owner ("
-                             "id INTEGER PRIMARY KEY CHECK(id=1), owner TEXT, owner_subject TEXT)")
-                history.install(conn)
-                # Private-store schema owns these indexes (not the shared state's Alembic schema).
-                # Null-subject candidates and exact provenance must not scan historical work.
-                for statement in (
-                    "CREATE INDEX IF NOT EXISTS devices_owner_live ON devices(owner_subject,revoked_at)",
-                    "CREATE INDEX IF NOT EXISTS devices_active ON devices(revoked_at,created_at DESC)",
-                    "CREATE INDEX IF NOT EXISTS requests_owner_state ON requests(owner_subject,state)",
-                    "CREATE INDEX IF NOT EXISTS requests_pending_legacy_expiry ON requests(expires_at) "
-                    "WHERE owner_subject IS NULL AND state IN ('queued','claimed')",
-                    "CREATE INDEX IF NOT EXISTS requests_device_owner ON requests(device_id,owner_subject)",
-                    "CREATE INDEX IF NOT EXISTS requests_consent_owner ON requests(consent_device_id,owner_subject)",
-                    "CREATE INDEX IF NOT EXISTS pairings_owner_expiry ON pairings(owner_subject,expires_at)",
-                    "CREATE INDEX IF NOT EXISTS pairings_expiry ON pairings(expires_at)",
-                    "CREATE INDEX IF NOT EXISTS pairings_request_owner ON pairings(request_id,owner_subject)",
-                ):
-                    conn.execute(statement)
+                install_mobile_schema(conn)
 
     @contextmanager
     def transaction(self, *, read_only: bool = False, exclusive: bool = False, timeout: float = 5,
                     before_commit=None, after_commit=None) -> Iterator[sqlite3.Connection]:
-        conn = sqlite3.connect(self.path.absolute().as_uri() + '?mode=rw', uri=True, timeout=timeout, isolation_level=None)
+        conn = sqlite3.connect(self.path.absolute().as_uri() + '?mode=rw', uri=True, timeout=timeout, isolation_level=None,
+                               factory=self.connection_factory)
         conn.row_factory = sqlite3.Row
         try:
             conn.execute("PRAGMA foreign_keys=ON")
