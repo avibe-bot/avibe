@@ -1437,9 +1437,17 @@ failed Tests, including unrecognized HTTP 200 responses, change neither. A later
 blocker wins. A Test never verifies other models, efforts, hosted tools, or token renewal.
 For Hub subscriptions, it acknowledges only the exact previously observed terminal renewal
 warning of that grant. An identical observation (even undated) stays acknowledged across
-reads and restarts. A different receipt, or a fresh positive after a bound explicit clear,
-is new evidence. Missing inventory is not a clear. The engine cannot distinguish two
-identical incidents without an observable transition. Its legacy `models.source.cooldown.network` and
+reads and restarts, including a replay after another acknowledged warning. A previously
+unseen receipt, or a positive after a bound explicit clear, is new evidence. Missing
+inventory is not a clear. On upgrade, older marks identify only the grant. If a bounded
+local engine read cannot identify a warning before the Test, verified inference may
+restore the Source but acknowledges no warning. The next bound positive can block it
+again. A matched undated warning, by contrast, is an identifiable receipt.
+
+A verified result reports inference, even if a bookkeeping write fails. A persisted
+renewal blocker is not cleared by listing; a failed recovery save emits no recovery
+history. The engine cannot distinguish consecutive identical incidents with no observable
+transition. The Test's legacy `models.source.cooldown.network` and
 `models.source.cooldown.timeout` error identities remain display-only results,
 not persisted cooldowns. It must not use the live backoff copy that promises
 a forthcoming retry. This distinction is explicit at the shared probe-result

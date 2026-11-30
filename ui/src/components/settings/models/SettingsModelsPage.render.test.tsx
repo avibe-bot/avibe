@@ -3389,7 +3389,7 @@ describe('SettingsModelsPage tools region', () => {
     renderPage([blocked]);
     const listSources = vi.mocked(modelsApi.listSources);
     vi.spyOn(modelsApi, 'probeSource').mockResolvedValue({
-      source_id: blocked.id, model_id: 'claude-opus-5-5', protocol: blocked.protocol,
+      source_id: blocked.id, model_id: 'claude-opus-5-5', protocol: 'anthropic',
       reachable: true, latency_ms: 88, error: null,
     });
 
@@ -3444,7 +3444,7 @@ describe('SettingsModelsPage tools region', () => {
     renderPage([blocked]);
     const listSources = vi.mocked(modelsApi.listSources);
     vi.spyOn(modelsApi, 'probeSource').mockResolvedValue({
-      source_id: blocked.id, model_id: 'gpt-5.6-luna', protocol: blocked.protocol,
+      source_id: blocked.id, model_id: 'gpt-5.6-luna', protocol: 'anthropic',
       reachable: true, latency_ms: 91, error: null,
     });
 
