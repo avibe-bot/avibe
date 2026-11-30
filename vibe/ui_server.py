@@ -2641,12 +2641,23 @@ def enforce_remote_access_cookie():
         return jsonify({"ok": False, "error": "remote_access_disabled"}), 503
     if not config.remote_access.vibe_cloud.session_secret:
         return jsonify({"ok": False, "error": "remote_access_session_secret_missing"}), 503
-    identity = remote_access.parse_session_identity(
-        config,
-        request.cookies.get(remote_access.SESSION_COOKIE_NAME),
-    )
-    if identity is not None:
-        resolution = remote_access.resolve_current_authorization(config, identity)
+    cookie = request.cookies.get(remote_access.SESSION_COOKIE_NAME)
+    stream_path = re.fullmatch(r"/show/([^/]+)/(?:__show/events|__events)/*", request.path)
+    if stream_path and request.method == "GET" and request.args.get("stream") == "1":
+        from vibe.show_live_authority import ShowAccessEnded, ShowFence
+
+        try:
+            fence = ShowFence.remote(stream_path[1], cookie, _effective_normalized_host())
+            g.show_stream_fence = fence
+            identity, resolution = fence.identity, fence.resolution
+        except ShowAccessEnded as exc:
+            identity, resolution = None, remote_access.AuthorizationResolution(exc.state)
+        except Exception:
+            identity, resolution = None, remote_access.AuthorizationResolution("unavailable")
+    else:
+        identity = remote_access.parse_session_identity(config, cookie)
+        resolution = remote_access.resolve_current_authorization(config, identity) if identity else None
+    if resolution is not None:
         if resolution.state == "revoked":
             if _is_ui_static_request():
                 g.remote_session_identity = identity
@@ -4351,35 +4362,26 @@ async def show_runtime_hmr_websocket(websocket: WebSocket, session_id: str):
         return
     remote_config = _load_remote_access_config()
     local_request = _websocket_is_local_request(websocket, remote_config)
-    remote_identity = None
-    remote_payload = None
-    remote_session_cookie = None
-    remote_request_host = None
-    authorization_context = None
+    from vibe.show_live_authority import ShowAccessEnded, ShowFence
+    from vibe.authorization import context_from_session_payload, instance_owner_context
+
+    fence = ShowFence(session_id)
+    authorization_context = instance_owner_context()
     if not local_request:
         from vibe import remote_access
 
-        remote_session_cookie = getattr(websocket, "cookies", {}).get(
-            remote_access.SESSION_COOKIE_NAME
-        )
-        remote_request_host = _websocket_normalized_host(websocket)
-        remote_identity, resolution = await _remote_access_websocket_authorization(
-            websocket,
-            remote_config,
-        )
-        if resolution is None or not resolution.current:
-            await _close_websocket_for_authorization(
-                websocket,
-                resolution.state if resolution is not None else "invalid_identity",
-                subprotocol="vite-hmr",
+        try:
+            fence = await asyncio.to_thread(
+                ShowFence.remote, session_id, websocket.cookies.get(remote_access.SESSION_COOKIE_NAME),
+                _websocket_normalized_host(websocket),
             )
+        except ShowAccessEnded as exc:
+            await _close_websocket_for_authorization(websocket, exc.state, subprotocol="vite-hmr")
             return
-        remote_payload = resolution.payload
-        from vibe.authorization import context_from_session_payload
-
-        authorization_context = context_from_session_payload(remote_payload)
-        # §3.2: HMR drives live mutation of the page, so it is an Editor surface.
-        # A Viewer may read /show but must not open HMR (nor POST/PUT/PATCH/DELETE).
+        except Exception:
+            await _close_websocket_for_authorization(websocket, "unavailable", subprotocol="vite-hmr")
+            return
+        authorization_context = context_from_session_payload(fence.resolution.payload)
         if not _show_page_mutation_allowed(authorization_context):
             await websocket.close(code=1008)
             return
@@ -4389,10 +4391,7 @@ async def show_runtime_hmr_websocket(websocket: WebSocket, session_id: str):
         try:
             page = store.require_access(
                 session_id,
-                user_context=_show_runtime_websocket_resource_context(
-                    websocket,
-                    payload=remote_payload,
-                ),
+                user_context=authorization_context,
             )
         except ShowPageError:
             await websocket.close(code=1008)
@@ -4410,78 +4409,47 @@ async def show_runtime_hmr_websocket(websocket: WebSocket, session_id: str):
         await websocket.close(code=1008)
         return
 
-    access_sub_id = None
-    access_queue = None
-    if authorization_context is not None:
-        from vibe.sse_broker import broker
+    await _serve_show_hmr(websocket, fence)
 
-        access_sub_id, access_queue = broker.subscribe()
-        if not _show_page_mutation_allowed(authorization_context):
-            broker.unsubscribe(access_sub_id)
-            await websocket.close(code=1008)
-            return
 
-    proxy_task = asyncio.create_task(_proxy_show_runtime_websocket(websocket, session_id))
-    revocation_task = (
-        asyncio.create_task(
-            _wait_for_show_page_access_loss(
-                access_queue,
-                authorization_context,
-                session_id,
-            )
-        )
-        if access_queue is not None and authorization_context is not None
-        else None
-    )
-    authorization_revision_task = (
-        asyncio.create_task(
-            _wait_for_remote_session_authorization_loss(
-                remote_config,
-                remote_identity,
-                remote_payload,
-                session_cookie=remote_session_cookie,
-                request_host=remote_request_host,
-            )
-        )
-        if remote_config is not None and remote_identity is not None and remote_payload is not None
-        else None
-    )
+async def _serve_show_hmr(websocket, fence, *, external_prefix=None):
+    from vibe.show_live_authority import ShowAccessEnded
+    from vibe.sse_broker import broker, SSE_BROKER_CLOSED_EVENT
+
+    sub_id, queue = broker.subscribe_authorization()
+
+    async def monitor():
+        while True:
+            try:
+                kind, _ = await asyncio.wait_for(queue.get(), _AUTHORIZATION_REVISION_RECHECK_SECONDS)
+                if kind == SSE_BROKER_CLOSED_EVENT:
+                    return
+            except asyncio.TimeoutError:
+                pass
+            await fence.check()
+
+    tasks = (asyncio.create_task(_proxy_show_runtime_websocket(websocket, fence.session_id, fence=fence,
+                                                               external_prefix=external_prefix)),
+             asyncio.create_task(monitor()))
+    code = None
     try:
-        waiters = {proxy_task}
-        if revocation_task is not None:
-            waiters.add(revocation_task)
-        if authorization_revision_task is not None:
-            waiters.add(authorization_revision_task)
-        done, _pending = await asyncio.wait(
-            waiters,
-            return_when=asyncio.FIRST_COMPLETED,
-        )
-        if proxy_task in done:
-            await proxy_task
-        elif authorization_revision_task is not None and authorization_revision_task in done:
-            outcome = await authorization_revision_task
-            logger.info("show_runtime.authorization_%s session=%s", outcome, session_id)
-            await websocket.close(code=_authorization_websocket_close_code(outcome))
-        else:
-            await revocation_task
-            logger.info("show_runtime.authorization_revoked session=%s", session_id)
-            await websocket.close(code=_AUTHORIZATION_REVOKED_WEBSOCKET_CLOSE_CODE)
+        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        for task in done:
+            await task
+        if tasks[1] in done:
+            code = 1001
+    except ShowAccessEnded as exc:
+        code = _authorization_websocket_close_code(exc.state)
     except Exception:
         logger.debug("Show runtime HMR websocket unavailable", exc_info=True)
-        await websocket.close(code=1011)
+        code = 1011
     finally:
-        tasks = (proxy_task, revocation_task, authorization_revision_task)
         for task in tasks:
-            if task is not None and not task.done():
-                task.cancel()
-        await asyncio.gather(
-            *(task for task in tasks if task is not None),
-            return_exceptions=True,
-        )
-        if access_sub_id is not None:
-            from vibe.sse_broker import broker
-
-            broker.unsubscribe(access_sub_id)
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        broker.unsubscribe(sub_id)
+    if code is not None:
+        await websocket.close(code=code)
 
 
 @app.websocket("/p/{share_id}/__vite_hmr")
@@ -4507,15 +4475,10 @@ async def public_show_runtime_hmr_websocket(websocket: WebSocket, share_id: str)
         await websocket.close(code=1008)
         return
 
-    try:
-        await _proxy_show_runtime_websocket(
-            websocket,
-            session_id,
-            external_prefix=f"/p/{quote(share_id, safe='')}",
-        )
-    except Exception:
-        logger.debug("Public show runtime HMR websocket unavailable", exc_info=True)
-        await websocket.close(code=1011)
+    from vibe.show_live_authority import ShowFence
+
+    await _serve_show_hmr(websocket, ShowFence(session_id, share_id=share_id),
+                          external_prefix=f"/p/{quote(share_id, safe='')}")
 
 
 async def _event_websocket(websocket: WebSocket, handler: Callable):
@@ -4808,25 +4771,6 @@ async def _wait_for_project_session_access_loss(
             return
 
 
-async def _wait_for_show_page_access_loss(
-    queue: Any,
-    context: Any,
-    session_id: str,
-) -> None:
-    """Close a Show Page socket when its independent ACL is revoked."""
-
-    from vibe.sse_broker import SSE_BROKER_CLOSED_EVENT
-
-    while True:
-        event_type, _payload = await queue.get()
-        if event_type == SSE_BROKER_CLOSED_EVENT:
-            return
-        if event_type != "authorization.changed":
-            continue
-        if not _show_page_mutation_allowed(context):
-            return
-
-
 def _show_page_resource_access_allowed(context: Any, session_id: str) -> bool:
     """§3.2 ``/show`` admission: the Instance Viewer role alone."""
 
@@ -4866,30 +4810,6 @@ async def _wait_for_remote_session_authorization_loss(
             return resolution.state
         if context_from_session_payload(resolution.payload) != initial_context:
             return "changed"
-
-
-def _show_runtime_websocket_resource_context(
-    websocket: Any,
-    *,
-    payload: Mapping[str, Any] | None = None,
-):
-    """Build the ACL context from the same signed session used by the socket gate."""
-
-    from storage import resource_access_service
-
-    config = _load_remote_access_config()
-    if config is None or _websocket_is_local_request(websocket, config):
-        return resource_access_service.ResourceUserContext(instance_role="owner")
-    if payload is None:
-        payload = _remote_access_websocket_session_payload(websocket, config)
-    if payload is None:
-        return resource_access_service.ResourceUserContext()
-    return _request_authorization_context(
-        resource_access_service.current_resource_context(
-            payload,
-            is_remote=True,
-        )
-    )
 
 
 def _show_runtime_hmr_origin_allowed(websocket: Any) -> bool:
@@ -5446,6 +5366,7 @@ async def _proxy_show_runtime_websocket(
     websocket: WebSocket,
     session_id: str,
     *,
+    fence,
     external_prefix: str | None = None,
 ) -> None:
     from core.show_runtime import (
@@ -5497,6 +5418,10 @@ async def _proxy_show_runtime_websocket(
             # Do not retire the shared process for an HTTP handshake rejection.
             if upstream.protocol != protocol:
                 raise RuntimeError("Show Runtime did not negotiate the requested WebSocket protocol")
+            if websocket.client_state is WebSocketState.CONNECTING:
+                if (await websocket.receive())["type"] != "websocket.connect":
+                    return
+            await fence.check()
             await websocket.accept(subprotocol=protocol)
 
             async def client_to_upstream():
@@ -5506,8 +5431,10 @@ async def _proxy_show_runtime_websocket(
                         if message["type"] == "websocket.disconnect":
                             return
                         if "text" in message:
+                            await fence.check()
                             await upstream.send_str(message["text"])
                         elif "bytes" in message:
+                            await fence.check()
                             await upstream.send_bytes(message["bytes"])
                 except WebSocketDisconnect:
                     return
@@ -5515,8 +5442,10 @@ async def _proxy_show_runtime_websocket(
             async def upstream_to_client():
                 async for message in upstream:
                     if message.type == WSMsgType.TEXT:
+                        await fence.check()
                         await websocket.send_text(message.data)
                     elif message.type == WSMsgType.BINARY:
+                        await fence.check()
                         await websocket.send_bytes(message.data)
                     elif message.type in {WSMsgType.CLOSE, WSMsgType.CLOSED, WSMsgType.ERROR}:
                         return
@@ -19823,176 +19752,98 @@ async def _show_events_stream(
     public: bool = False,
     public_share_id: str | None = None,
     remote: bool = False,
-    authorization_refresh_at: float | None = None,
     authorization_context: Any = None,
-    remote_session_identity: Mapping[str, Any] | None = None,
-    remote_session_payload: Mapping[str, Any] | None = None,
-    remote_session_cookie: str | None = None,
-    remote_request_host: str | None = None,
-    remote_config: V2Config | None = None,
+    fence=None,
 ):
-    import asyncio
-
-    from fastapi.responses import StreamingResponse
-
-    from core.show_pages import ShowPageStore
+    from vibe.event_websocket import EventStreamResponse
+    from vibe.show_live_authority import ShowAccessEnded, ShowFence
     from vibe.sse_broker import SSE_BROKER_CLOSED_EVENT, broker
 
-    def _event_visible(event_payload: dict[str, Any]) -> bool:
-        return event_payload.get("session_id") == session_id
+    if fence is None:
+        fence = ShowFence(session_id, share_id=public_share_id)
+        if remote or (public and not public_share_id):
+            fence.terminal = "unavailable"
+    if not public and not _show_page_resource_access_allowed(authorization_context, session_id):
+        fence.terminal = "revoked"
 
-    async def _authorization_state(page_store: ShowPageStore | None) -> str:
-        if public:
-            # Read the same persisted binding used by admission. Mutations can
-            # originate in the controller/CLI, outside this process's broker.
-            page = page_store.get(session_id) if page_store is not None else None
-            return (
-                "current"
-                if page is not None
-                and page.visibility == VISIBILITY_PUBLIC
-                and public_share_id is not None
-                and page.share_id == public_share_id
-                else "revoked"
-            )
-        if remote_session_payload is None:
-            return "current"
-        identity = remote_session_identity or remote_session_payload
-        if remote_config is None:
-            return "invalid_identity"
-        return await _remote_stream_authorization_state(
-            remote_config,
-            identity,
-            remote_session_payload,
-            session_cookie=remote_session_cookie,
-            request_host=remote_request_host,
-        )
+    def format_event(payload):
+        return _sse_frame("show.event", _show_event_response_payload(
+            payload, public=public, public_share_id=public_share_id, remote=remote,
+        ))
 
     async def generate():
-        sub_id, queue = broker.subscribe()
+        sub_id, queue = broker.subscribe_show(session_id)
         replayed_ids: set[str] = set()
-        page_store = None
         try:
-            page_store = ShowPageStore(read_only=True) if public else None
+            await fence.check()
+            yield ": show events connected\n\n"
             store = _show_session_event_store()
             try:
                 cursor = after_id
-                state = await _authorization_state(page_store)
-                if state != "current":
-                    yield _remote_authorization_sse_frame(state)
-                    return
-                yield ": show events connected\n\n"
-                if not public and not _show_page_resource_access_allowed(
-                    authorization_context,
-                    session_id,
-                ):
-                    if remote_session_payload is not None:
-                        yield _remote_authorization_sse_frame("revoked")
-                    return
                 while True:
-                    state = await _authorization_state(page_store)
-                    if state != "current":
-                        yield _remote_authorization_sse_frame(state)
-                        return
                     batch = store.list(session_id, after_id=cursor, limit=500)
-                    events = batch["events"]
-                    if not events:
-                        break
-                    for event_payload in events:
-                        if public:
-                            state = await _authorization_state(page_store)
-                            if state != "current":
-                                yield _remote_authorization_sse_frame(state)
-                                return
-                        if isinstance(event_payload.get("id"), str):
-                            replayed_ids.add(event_payload["id"])
-                        yield _sse_frame(
-                            "show.event",
-                            _show_event_response_payload(
-                                event_payload,
-                                public=public,
-                                public_share_id=public_share_id,
-                                remote=remote,
-                            ),
-                        )
+                    for payload in batch["events"]:
+                        if isinstance(payload.get("id"), str):
+                            replayed_ids.add(payload["id"])
+                        frame = format_event(payload)
+                        await fence.check()
+                        yield frame
                     cursor = batch.get("next_after_id")
-                    if not cursor:
+                    if not batch["events"] or not cursor:
                         break
             finally:
                 store.close()
-
             while True:
-                state = await _authorization_state(page_store)
-                if state != "current":
-                    yield _remote_authorization_sse_frame(state)
-                    return
                 try:
-                    event_type, payload = await asyncio.wait_for(queue.get(), timeout=15.0)
-                    if event_type == SSE_BROKER_CLOSED_EVENT:
-                        return
-                    state = await _authorization_state(page_store)
-                    if state != "current":
-                        yield _remote_authorization_sse_frame(state)
-                        return
-                    decoded = json.loads(payload)
-                    event_payload = decoded.get("data") if isinstance(decoded, dict) else None
-                    if event_type == "authorization.changed" and not public:
-                        if not _show_page_resource_access_allowed(
-                            authorization_context,
-                            session_id,
-                        ):
-                            if remote_session_payload is not None:
-                                yield _remote_authorization_sse_frame("revoked")
-                            return
-                    elif event_type == "show.event" and isinstance(event_payload, dict) and _event_visible(event_payload):
-                        event_id = event_payload.get("id")
-                        if isinstance(event_id, str) and event_id in replayed_ids:
-                            continue
-                        if isinstance(event_id, str):
-                            replayed_ids.add(event_id)
-                        yield _sse_frame(
-                            "show.event",
-                            _show_event_response_payload(
-                                event_payload,
-                                public=public,
-                                public_share_id=public_share_id,
-                                remote=remote,
-                            ),
-                        )
-                    elif (
-                        event_type == "show.dispatch"
-                        and isinstance(event_payload, dict)
-                        and _event_visible(event_payload)
-                    ):
-                        yield _sse_frame(
-                            "show.dispatch",
-                            _show_dispatch_response_payload(
-                                event_payload,
-                                public=public,
-                            ),
-                        )
+                    kind, raw = await asyncio.wait_for(queue.get(), timeout=15.0)
                 except asyncio.TimeoutError:
-                    state = await _authorization_state(page_store)
-                    if state != "current":
-                        yield _remote_authorization_sse_frame(state)
+                    frame = ": ping\n\n"
+                else:
+                    if kind == SSE_BROKER_CLOSED_EVENT:
                         return
-                    yield ": ping\n\n"
-        except asyncio.CancelledError:
-            raise
+                    if kind in {"authorization.changed", "authorization.session-revoked"}:
+                        await fence.check()
+                        continue
+                    payload = json.loads(raw)["data"]
+                    if payload.get("session_id") != session_id:
+                        continue
+                    if kind == "show.event":
+                        event_id = payload.get("id")
+                        if isinstance(event_id, str):
+                            if event_id in replayed_ids:
+                                continue
+                            replayed_ids.add(event_id)
+                        frame = format_event(payload)
+                    elif kind == "show.dispatch":
+                        frame = _sse_frame(kind, _show_dispatch_response_payload(payload, public=public))
+                    else:
+                        continue
+                await fence.check()
+                yield frame
+        except ShowAccessEnded as exc:
+            response.websocket_close_code = _authorization_websocket_close_code(exc.state)
+            yield _remote_authorization_sse_frame(exc.state)
         finally:
             broker.unsubscribe(sub_id)
-            if page_store is not None:
-                page_store.close()
 
     def _sse_frame(event_type: str, data: Any) -> str:
         event_id = data.get("id") if isinstance(data, dict) else None
         prefix = f"id: {event_id}\n" if isinstance(event_id, str) and event_id else ""
         return f"{prefix}event: {event_type}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
-    return StreamingResponse(
-        generate(),
+    async def check_accept():
+        try:
+            await fence.check()
+        except ShowAccessEnded as exc:
+            return _authorization_websocket_close_code(exc.state)
+        return None
+
+    response = EventStreamResponse(
+        generate(), check_accept=check_accept,
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
+    return response
 
 
 async def _show_events_response(
@@ -20004,14 +19855,6 @@ async def _show_events_response(
     # Resolve the projection before the SSE generator loses request context.
     authorization_context = None if public else getattr(g, "authorization_context", None)
     remote = not public and _is_remote_show_page_request()
-    remote_session_payload = None if public else getattr(g, "remote_session_payload", None)
-    remote_session_cookie = None
-    remote_request_host = None
-    if remote_session_payload is not None:
-        from vibe import remote_access
-
-        remote_session_cookie = request.cookies.get(remote_access.SESSION_COOKIE_NAME)
-        remote_request_host = _effective_normalized_host()
     if request.method == "GET":
         if request.args.get("stream") == "1":
             return await _show_events_stream(
@@ -20021,17 +19864,7 @@ async def _show_events_response(
                 public_share_id=public_share_id,
                 remote=remote,
                 authorization_context=authorization_context,
-                remote_session_identity=(
-                    None if public else getattr(g, "remote_session_identity", None)
-                ),
-                remote_session_payload=remote_session_payload,
-                remote_session_cookie=remote_session_cookie,
-                remote_request_host=remote_request_host,
-                remote_config=(
-                    None
-                    if remote_session_payload is None
-                    else _load_remote_access_config()
-                ),
+                fence=getattr(g, "show_stream_fence", None) if not public else None,
             )
         store = _show_session_event_store()
         try:

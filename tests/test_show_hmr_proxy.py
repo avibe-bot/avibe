@@ -195,6 +195,64 @@ def test_hmr_missing_workspace_never_contacts_runtime(page, public):
     assert not paths.get_show_page_dir("ses123").exists()
 
 
+@pytest.mark.parametrize(('change', 'direction'), [
+    ('rotate', 'client'), ('private', 'upstream'), ('offline', 'idle'), ('delete', 'connect'),
+])
+def test_hmr_honors_current_share_at_each_handoff_and_at_idle(page, change, direction):
+    from core.show_pages import ShowPageStore
+    from storage.models import show_pages
+
+    async def run():
+        release, entered = asyncio.Event(), asyncio.Event()
+        received = []
+
+        async def serve(request):
+            ws = web.WebSocketResponse(protocols=['vite-hmr'])
+            entered.set()
+            if direction == 'connect':
+                await release.wait()
+            await ws.prepare(request)
+            if direction == 'upstream':
+                await release.wait()
+                await ws.send_str('later-update')
+            async for message in ws:
+                received.append(message.data)
+            return ws
+
+        async with upstream_server(serve) as url:
+            set_show_runtime_manager_for_tests(Runtime(url))
+            browser = Browser(f'/p/{page}/__vite_hmr')
+            task = asyncio.create_task(route(browser, page, True))
+            try:
+                await asyncio.wait_for(entered.wait(), 2)
+                if direction != 'connect':
+                    assert (await browser.receive())['type'] == 'websocket.accept'
+                store = ShowPageStore()
+                try:
+                    if change == 'rotate':
+                        store.rotate_share('ses123')
+                    elif change == 'offline':
+                        store.set_offline('ses123', True)
+                    elif change == 'private':
+                        store.update_visibility('ses123', 'private')
+                    else:
+                        with store.engine.begin() as conn:
+                            conn.execute(show_pages.delete().where(show_pages.c.session_id == 'ses123'))
+                finally:
+                    store.close()
+                if direction == 'client':
+                    browser.incoming.put_nowait({'type': 'websocket.receive', 'bytes': b'later-change'})
+                release.set()
+                assert await browser.receive() == {'type': 'websocket.close', 'code': 4403, 'reason': ''}
+                await asyncio.wait_for(task, 2)
+                assert received == []
+            finally:
+                release.set()
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+    asyncio.run(run())
+
+
 def test_hmr_target_never_starts_runtime(monkeypatch, tmp_path):
     manager = ShowRuntimeManager(workspace_root=tmp_path / "show", runtime_dir=tmp_path / "runtime")
     calls = []

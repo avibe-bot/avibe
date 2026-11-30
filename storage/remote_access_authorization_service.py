@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import secrets
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from typing import Any, Callable, Iterator, Mapping
 
 from sqlalchemy import and_, delete, or_, select, update
@@ -99,9 +99,9 @@ def load_reference_record(
     instance_id: str,
     subject: str,
     now: int,
+    connection=None,
 ) -> dict[str, Any] | None:
-    engine = get_cached_sqlite_engine()
-    with engine.connect() as conn:
+    with (nullcontext(connection) if connection is not None else get_cached_sqlite_engine().connect()) as conn:
         row = conn.execute(
             select(remote_access_authorizations)
             .where(remote_access_authorizations.c.id == reference)
@@ -139,9 +139,9 @@ def load_scoped(
     subject: str,
     scope_kind: str,
     scope_ref: str,
+    connection=None,
 ) -> dict[str, Any] | None:
-    engine = get_cached_sqlite_engine()
-    with engine.connect() as conn:
+    with (nullcontext(connection) if connection is not None else get_cached_sqlite_engine().connect()) as conn:
         row = conn.execute(
             select(remote_access_authorizations)
             .where(remote_access_authorizations.c.instance_id == instance_id)
@@ -339,33 +339,55 @@ def revoke_browser_session(session_id: str, *, expires_at: int, now: int) -> boo
 
 def browser_session_is_revoked(session_id: str, *, now: int, binding: str = "",
                                subject: str = "", auth_time: int = 0) -> bool:
-    from storage.device_registry import fenced
-
-    engine = get_cached_sqlite_engine()
     try:
-        with engine.connect() as conn:
-            raw = conn.execute(
-                select(state_meta.c.value_json).where(
-                    state_meta.c.key == REVOKED_BROWSER_SESSION_KEY_PREFIX + session_id
-                )
-            ).scalar_one_or_none()
-            if binding and subject and fenced(conn, binding, subject, session_id, auth_time, now):
-                return True
+        with get_cached_sqlite_engine().connect() as conn:
+            return _session_revoked(conn, session_id, now, binding, subject, auth_time, strict=False)
     except OperationalError as exc:
         # Fresh storage before bootstrap predates every revocation. A missing
         # registry table on a populated DB is NOT permission to bypass a fence.
         if "no such table: state_meta" in str(exc).lower():
             return False
         raise
+
+
+def _session_revoked(conn, session_id, now, binding, subject, auth_time, *, strict):
+    from storage.device_registry import fenced
+
+    raw = conn.scalar(select(state_meta.c.value_json).where(
+        state_meta.c.key == REVOKED_BROWSER_SESSION_KEY_PREFIX + session_id
+    ))
+    if binding and subject and fenced(conn, binding, subject, session_id, auth_time, now):
+        return True
     if raw is None:
         return False
     try:
         expires_at = json.loads(raw)
+        if type(expires_at) is not int:
+            raise ValueError("invalid session revocation")
     except (TypeError, ValueError):
-        return True
-    if not isinstance(expires_at, int) or isinstance(expires_at, bool):
+        if strict:
+            raise
         return True
     return expires_at > now
+
+
+def live_authority_rows(conn, identity: Mapping[str, Any], now: int):
+    """The canonical session, binding and claims inputs in the caller's read snapshot."""
+    instance, subject = identity['instance_id'], identity['sub']
+    revoked = _session_revoked(conn, identity['browser_session_id'], now, identity['_device_binding'],
+                               subject, identity['auth_time'], strict=True)
+    binding = _load_binding_state_from_connection(conn)
+    if binding and binding['state'] == INSTANCE_BINDING_STATE_INVALID:
+        raise ValueError('invalid instance binding')
+    reference = identity.get('authorization_ref')
+    record = None
+    if reference:
+        record = load_reference_record(reference=reference, instance_id=instance, subject=subject,
+                                       now=now, connection=conn)
+    if not reference or (not record and 'vibe_instance_role' in identity):
+        record = load_scoped(instance_id=instance, subject=subject, scope_kind='instance',
+                             scope_ref=instance, connection=conn)
+    return revoked, binding, record
 
 
 def delete_for_instance(instance_id: str) -> int:
