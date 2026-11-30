@@ -2090,6 +2090,13 @@ def test_workbench_and_show_sse_end_after_revision_change(monkeypatch, tmp_path)
         ),
     )
 
+    from vibe.show_live_authority import ShowFence
+    from tests.test_ui_show_pages import _create_show_page
+    from tests.ui_server_test_helpers import permissions_backend_unreachable
+    permissions_backend_unreachable(monkeypatch)
+    _create_show_page('ses123', 'private')
+    fence = ShowFence.remote('ses123', cookie, 'alex.avibe.bot')
+
     async def exercise() -> None:
         with app.test_request_context(
             "/api/events",
@@ -2121,11 +2128,7 @@ def test_workbench_and_show_sse_end_after_revision_change(monkeypatch, tmp_path)
             "ses123",
             after_id="show_evt_resume",
             authorization_context=context,
-            remote_session_identity=identity,
-            remote_session_payload=payload,
-            remote_session_cookie=cookie,
-            remote_request_host="alex.avibe.bot",
-            remote_config=config,
+            fence=fence,
         )
         show_iterator = show_response.body_iterator.__aiter__()
         try:

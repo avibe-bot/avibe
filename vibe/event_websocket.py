@@ -8,6 +8,16 @@ from starlette.responses import Response, StreamingResponse
 from starlette.websockets import WebSocketState
 
 
+class EventStreamResponse(StreamingResponse):
+    """A stream owner may report why a successfully admitted stream ended."""
+
+    websocket_close_code = 1000
+
+    def __init__(self, *args, check_accept, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.check_accept = check_accept
+
+
 async def stream_event_response(
     websocket: WebSocket,
     response_factory: Callable[[], Awaitable[Response]],
@@ -29,11 +39,17 @@ async def stream_event_response(
             return
         try:
             # Preserve cookie renewal performed by the shared HTTP hooks.
-            await websocket.accept(headers=[
-                (key, value) for key, value in response.raw_headers if key.lower() == b"set-cookie"
-            ])
+            headers = [(key, value) for key, value in response.raw_headers if key.lower() == b"set-cookie"]
+            if isinstance(response, EventStreamResponse):
+                denial = await response.check_accept()
+                if denial is not None:
+                    close_code = denial
+                    return
+            await websocket.accept(headers=headers)
             async for chunk in response.body_iterator:
                 await websocket.send_text(chunk if isinstance(chunk, str) else chunk.decode("utf-8"))
+            if isinstance(response, EventStreamResponse):
+                close_code = response.websocket_close_code
         finally:
             with anyio.CancelScope(shield=True):
                 await response.body_iterator.aclose()
