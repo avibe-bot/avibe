@@ -27,7 +27,7 @@ from storage import device_private_namespace as ns
 from storage.backups import _fsync_directory, _fsync_file
 from storage.compatibility import advance_compatibility_epoch, read_compatibility_epoch
 from storage.device_cutover_predecessor import released_shape
-from storage.lock import MigrationFileLock, migration_lock_path_for
+from storage.lock import MigrationFileLock, MigrationLockTimeout, migration_lock_path_for
 from storage.mobile_store import MobileStore, install_mobile_schema
 from vibe.runtime import current_process_owns_service_instance
 
@@ -56,6 +56,21 @@ def _not_ready():
         yield
     except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, RecursionError):
         raise CutoverNotReady('device storage cut not verified') from None
+
+
+@contextmanager
+def _retry_on_contention():
+    try:
+        yield
+    except MigrationLockTimeout:
+        raise CutoverNotReady('Device storage lock is busy; retry the cutover.') from None
+    except sqlite3.OperationalError as exc:
+        code = getattr(exc, 'sqlite_errorcode', None)
+        if ((code is not None and code & 0xff in (5, 6)) or  # SQLITE_BUSY / SQLITE_LOCKED
+                (code is None and str(exc).split(':', 1)[0] in (  # Python 3.10
+                    'database is locked', 'database table is locked', 'database schema is locked'))):
+            raise CutoverNotReady('Device storage is busy; retry the cutover.') from None
+        raise
 
 
 def _owner():
@@ -124,13 +139,17 @@ def _sidecars(path):
 
 
 def _released_file(path):
+    try:
+        identity = _check_file(path, private=True)
+    except FileNotFoundError:
+        identity = None
     for sidecar in _sidecars(path):
-        if os.path.lexists(sidecar):
-            _require(os.path.lexists(path))
-            _check_file(sidecar)
-    if os.path.lexists(path):
-        return _check_file(path)
-    return None
+        try:
+            _check_file(sidecar, private=True)
+        except FileNotFoundError:
+            continue
+        _input(identity is not None)
+    return identity
 
 
 def _input(ok):
@@ -138,25 +157,37 @@ def _input(ok):
         raise CutoverNotReady(_INPUT_ERROR)
 
 
-def _classify(path, registry, *, cut=None):
-    """Under constructor lock; no initializer, salvage or write on a refusal."""
+def _classify(path, registry, *, expected=None, cut=None, sealed=False):
+    """Service/constructor exclusion. SQLite alone recovers the existing file.
+
+    Check path identities before any recovery-capable open. The first real
+    transaction rolls back hot journals and sees committed WAL frames; neither
+    sidecar presence nor WAL mode calls for a forced checkpoint or deletion.
+    """
+    identity = _released_file(path)
+    _input(expected is None or identity == expected)
+    if identity is None or path.stat().st_size == 0:
+        _input(expected is None and not sealed and not _registered(registry)
+               and not any(os.path.lexists(p) for p in _sidecars(path)))
+        return None
     try:
-        identity = _released_file(path)
-        if identity is None or path.stat().st_size == 0:
-            _input(not _registered(registry) and not any(os.path.lexists(p) for p in _sidecars(path)))
-            return None
-        _check_file(path, private=True)
-        with closing(_connect(path, 'ro')) as db:
-            db.execute('BEGIN')
-            if cut and PRIVATE_SEAL in _names(db):
-                _check_private(db, cut)  # private commit before main phase receipt
+        with closing(_connect(path, 'rw')) as db:
+            db.execute('BEGIN EXCLUSIVE')
+            if sealed or (cut and PRIVATE_SEAL in _names(db)):
+                _check_private(db, cut)
             else:
                 _input(released_shape(db))
-        return identity
-    except (OSError, sqlite3.DatabaseError, CutoverNotReady):
-        raise CutoverNotReady(_INPUT_ERROR) from None
+    except sqlite3.DatabaseError as exc:
+        # Do not prescribe a restore for contention, disk full or I/O errors.
+        code = getattr(exc, 'sqlite_errorcode', None)
+        if ((code is not None and code & 0xff in (11, 26)) or  # SQLITE_CORRUPT / SQLITE_NOTADB
+                str(exc) in ('database disk image is malformed', 'file is not a database')):
+            raise CutoverNotReady(_INPUT_ERROR) from None
+        raise
+    return identity
 
 
+@_retry_on_contention()
 def seal_schedule(conn: Connection) -> None:
     """S3 revision body; Alembic alone owns backup, explicit BEGIN, stamp and COMMIT."""
     _owner()
@@ -166,10 +197,6 @@ def seal_schedule(conn: Connection) -> None:
     path = _legacy_path()
     with _constructor(path):
         identity = _classify(path, db)
-        if identity is not None:
-            # Busy before either seal: fail the revision without changing either store.
-            with closing(_connect(path, 'rw')) as private:
-                private.execute('BEGIN EXCLUSIVE')
         for table in MAIN_TABLES:
             db.execute(f'ALTER TABLE {table} RENAME TO {PREFIX}{table}')
         _record(db, {'cut': secrets.token_hex(16), 'phase': 'main', 'file': identity,
@@ -480,6 +507,7 @@ def open_paired_source(registry: sqlite3.Connection | Connection) -> SealedSourc
         return SealedSource(cut, main, old if file is not None else None, baseline, tuple(file) if file else None)
 
 
+@_retry_on_contention()
 def verify_sealed_source() -> SealedSource:
     """Finish or recover the seals before S1b. No lookup by PID or stale phase alone."""
     _owner()
@@ -495,17 +523,15 @@ def verify_sealed_source() -> SealedSource:
         pair = path.parent / ('baseline-' + cut)
         with _constructor(path):
             present = os.path.lexists(path) and not stat.S_ISDIR(path.lstat().st_mode)
-            if present and record['phase'] == 'main':
-                identity = _classify(path, db, cut=cut)
+            if present:
+                _input(record['phase'] == 'main' or record['file'] is not None)
+                identity = _classify(path, db, expected=record['file'], cut=cut, sealed=record['phase'] != 'main')
                 if identity is None:
                     # Only a zero-byte, unregistered, sidecar-free first open.
                     # Keep it untouched in preflight, remove only here after recheck.
-                    _input(record['file'] is None)
                     path.unlink()
                     present = False
             if present:
-                identity = _released_file(path)
-                _require(record['file'] in (None, identity))
                 if record['phase'] == 'main':
                     # Pin even a file first created in the crash interval before
                     # its irreversible commit. Never turn a lost file into empty.
@@ -514,21 +540,21 @@ def verify_sealed_source() -> SealedSource:
                         _record(db, record)
                         db.commit()
                         db.execute('BEGIN IMMEDIATE')
+                    _require(_released_file(path) == identity)
                     _seal_private(path, cut)
                 else:
                     _require(record['file'] == identity)
-                    with closing(_connect(path, 'ro')) as private:
-                        _check_private(private, cut)
             else:
-                _require(record['file'] is None)
+                _input(record['file'] is None)
                 if record['phase'] == 'main':
-                    _require(not _registered(db))
+                    _input(not _registered(db))
                 _require(record['phase'] == 'main' or os.path.lexists(path))
                 _require(not any(os.path.lexists(p) for p in _sidecars(path)))
                 witness = _absent(path, cut)
                 new = path.with_name('device-v1.sqlite3')
                 if witness is not None:
-                    _require(record['phase'] == 'paired' and _check_file(new, private=True) == witness)
+                    _require(record['phase'] == 'paired')
+                    _classify(new, db, expected=witness, cut=cut, sealed=True)
                 elif os.path.lexists(new):
                     _require(record['phase'] == 'paired' and not _registered(db))
                     _witness_lazy_file(new, path, cut)

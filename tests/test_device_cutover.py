@@ -61,7 +61,7 @@ def test_postseal_baseline_and_channel_writer(sealed_source):
 
 def test_no_service_or_busy_before_seals(service):
     old = MobileStore()
-    with old.transaction(), pytest.raises(sqlite3.OperationalError, match='locked'):
+    with old.transaction(), pytest.raises(cut.CutoverNotReady, match='busy; retry'):
         main_seal()
     runtime.release_service_instance_lock()
     with pytest.raises(cut.CutoverNotReady):
@@ -69,6 +69,65 @@ def test_no_service_or_busy_before_seals(service):
     with closing(sqlite3.connect(paths.get_sqlite_state_path())) as db:
         assert db.execute('SELECT count(*) FROM system_schedule_attempts').fetchone() == (0,)
         assert db.execute("SELECT value_json FROM state_meta WHERE key='compatibility_epoch'").fetchone() == ('3',)
+
+
+def test_busy_after_main_retries_without_replacing_private(service):
+    old = MobileStore()
+    main_seal()
+    with old.transaction(), pytest.raises(cut.CutoverNotReady, match='busy; retry'):
+        cut.verify_sealed_source()
+    assert cut.verify_sealed_source().private == old.path
+
+
+@pytest.mark.parametrize('after_main', [False, True])
+def test_leftover_shm_without_wal_is_not_a_corruption_signal(service, after_main):
+    path = MobileStore().path
+    if after_main:
+        main_seal()
+    shm = path.with_name(path.name+'-shm')
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute('PRAGMA journal_mode=WAL').fetchone()[0] == 'wal'
+        db.execute('SELECT count(*) FROM requests').fetchone()
+        index = shm.read_bytes()
+    # SQLite closed its final handle cleanly. Model only a leftover index;
+    # never unlink live sidecars or put a different WAL beside the database.
+    assert not path.with_name(path.name+'-wal').exists() and not shm.exists()
+    shm.touch(mode=0o600, exist_ok=False)
+    shm.write_bytes(index)
+    if not after_main:
+        main_seal()
+    assert cut.verify_sealed_source().private == path
+
+
+@pytest.mark.parametrize('after_main', [False, True])
+def test_sidecar_must_be_a_private_file_before_any_recovery_open(service, monkeypatch, after_main):
+    path = MobileStore().path
+    if after_main:
+        main_seal()
+    journal = path.with_name(path.name+'-journal')
+    journal.mkdir(mode=0o700)  # not a SQLite sidecar; preserve it untouched
+    connect = cut._connect
+    def guard(candidate, mode):
+        assert candidate != path, 'opened SQLite before checking its sidecars'
+        return connect(candidate, mode)
+    monkeypatch.setattr(cut, '_connect', guard)
+    with pytest.raises(cut.CutoverNotReady):
+        (cut.verify_sealed_source if after_main else main_seal)()
+    assert journal.is_dir()
+
+
+def test_recovery_never_opens_a_replacement_for_the_witnessed_file(service, monkeypatch):
+    path = MobileStore().path
+    main_seal()
+    path.rename(path.with_name('original'))
+    MobileStore()
+    connect = cut._connect
+    def guard(candidate, mode):
+        assert candidate != path, 'opened private replacement before checking its identity'
+        return connect(candidate, mode)
+    monkeypatch.setattr(cut, '_connect', guard)
+    with pytest.raises(cut.CutoverNotReady):
+        cut.verify_sealed_source()
 
 
 @pytest.mark.parametrize('late_private', [False, True])

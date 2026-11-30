@@ -111,6 +111,32 @@ def test_original_private_v1_days_survive(tmp_path, release):
         subprocess.run(args(root,home,role), check=True, timeout=90, cwd=home, env=phone_env(home))
 
 
+@pytest.mark.parametrize('after_main', [False, True], ids=['before-main','after-main'])
+@pytest.mark.parametrize('mode', ['DELETE','WAL'])
+def test_recover_interrupted_private_upload(tmp_path, after_main, mode):
+    home, tree = tmp_path/'home', tmp_path/'released'
+    home.mkdir(mode=0o700)
+    tree.mkdir()
+    run_phone(source('gh-v3.2.10rc4',tree), home, 'pair')
+    def service(phase):
+        subprocess.run(args(ROOT,home,phase), check=True, timeout=90, cwd=home, env=phone_env(home))
+    with held(tree,home,'crash-'+mode) as (at, resume):
+        at('writer-ready')
+        if after_main:
+            service('main')
+        resume('writer-ready')
+    # No SQLite open after death until the candidate's own cutover entry.
+    root = home/'instance/state/mobile'
+    if mode == 'DELETE':
+        with (root/'mobile.sqlite3-journal').open('rb') as journal:
+            assert journal.read(8) == bytes.fromhex('d9d505f920a163d7')
+    else:
+        assert (root/'mobile.sqlite3-wal').stat().st_size > 32 and (root/'mobile.sqlite3-shm').is_file()
+    if not after_main:
+        service('main')
+    service('recover-upload')
+
+
 def test_pair_staging_survives_process_death_without_duplicate_backups(tmp_path):
     home = tmp_path/'home'
     home.mkdir(mode=0o700)

@@ -18,6 +18,42 @@ def checkpoint(name):
     assert input() == name
 
 
+def interrupted_upload(store, home, mode):
+    """Real tagged upload transactions, in an isolated child that will not close SQLite."""
+    from storage import mobile_store
+    from tests.test_mobile_health import upload_payload
+    device = store.active_device()
+    checkpoint('writer-ready')  # parent may commit main while this old handle survives
+    db = sqlite3.connect(store.path.as_uri()+'?mode=rw', uri=True, isolation_level=None)
+    db.row_factory = sqlite3.Row
+    assert db.execute('PRAGMA journal_mode='+mode).fetchone()[0] == mode.lower()
+    db.execute('PRAGMA wal_autocheckpoint=0')
+    db.execute('PRAGMA cache_size=2')
+    def upload(seq, day):
+        payload = upload_payload(seq=seq, day=day, names=('steps',))
+        payload['items'][0]['value'] = {'count':seq}
+        return store.upload(device, payload, _writer=db)
+    base_image = store.path.read_bytes() if mode == 'WAL' else None
+    mobile_store._now = lambda: '2026-11-18T10:00:00+00:00'
+    db.execute('BEGIN IMMEDIATE')
+    ack = upload(21, '2026-11-18')
+    db.commit()
+    (home/'last-ack.json').write_text(json.dumps(ack))
+    wal = store.path.with_name(store.path.name+'-wal')
+    if mode == 'WAL':
+        assert store.path.read_bytes() == base_image  # the committed ACK is in WAL only
+        committed_bytes = wal.stat().st_size
+    mobile_store._now = lambda: '2026-11-19T11:00:00+00:00'
+    db.execute('BEGIN IMMEDIATE')
+    upload(22, '2026-11-18')  # overwrite an existing day
+    upload(23, '2026-11-19')  # and insert a new one; neither may survive
+    for _ in range(20):  # spill dirty pages, not merely an unused journal header
+        db.execute("INSERT INTO accesses(at,caller,operation,metrics) VALUES('0','spill','test',zeroblob(8192))")
+    if mode == 'WAL':
+        assert wal.stat().st_size > committed_bytes  # uncommitted frames exist too
+    os._exit(0)
+
+
 def main(tree, home, role):
     assert Path.home() == Path.cwd() == home and Path(os.environ['AVIBE_HOME']) == home / 'instance'
     sys.path.insert(0, str(tree))
@@ -37,6 +73,24 @@ def main(tree, home, role):
     runtime.process_create_time = lambda *_: 1
     runtime.get_process_command = lambda *_: 'test-child'
     mobile_store.publish_mobile_schedule_changed = lambda: None
+    if role in ('crash-DELETE','crash-WAL'):
+        interrupted_upload(mobile_store.MobileStore(existing_only=True), home, role.split('-')[1])
+    if role == 'recover-upload':
+        from storage import device_cutover as cut
+        runtime.acquire_service_instance_lock()
+        source = cut.verify_sealed_source()
+        ack = json.loads((home/'last-ack.json').read_text())
+        assert ack == {'accepted_seq':21, 'received_at':'2026-11-18T10:00:00+00:00'}
+        for path in (source.private, source.baseline/'private.sqlite3'):
+            with closing(sqlite3.connect(path.as_uri()+'?mode=ro', uri=True)) as db:
+                assert db.execute('SELECT device_seq FROM device_private_devices').fetchall() == [(ack['accepted_seq'],)]
+                assert db.execute('SELECT metric,synced_at FROM device_private_metric_sync').fetchall() == [('steps',ack['received_at'])]
+                days = db.execute('SELECT day,item,received_at FROM device_private_health_days ORDER BY day').fetchall()
+                assert [(d,json.loads(i)['value']) for d,i,_ in days] == [('2026-11-17',{'count':987654321}),
+                                                                           ('2026-11-18',{'count':21})]
+                assert days[-1][2] == ack['received_at']
+                assert not db.execute("SELECT 1 FROM device_private_accesses WHERE caller='spill'").fetchone()
+        return
     if role in ('v1-producer', 'v1-upgrade'):
         from tests.test_mobile_health import device_for, pair_device, upload_payload
         if role == 'v1-producer':
@@ -133,12 +187,12 @@ def main(tree, home, role):
         from storage.db import get_cached_sqlite_engine
         runtime.acquire_service_instance_lock()
         if role == 'constructor-busy':
-            from storage.lock import MigrationLockTimeout
             try:
                 with get_cached_sqlite_engine().begin() as db:
                     db.exec_driver_sql('BEGIN IMMEDIATE')
                     cut.seal_schedule(db)
-            except MigrationLockTimeout:
+            except cut.CutoverNotReady as exc:
+                assert 'busy; retry' in str(exc)
                 return
             raise AssertionError('main sealed while the released constructor held its lock')
         if role == 'main':
