@@ -126,12 +126,8 @@ def require_idle_cutoff(last_seen, now):
 _UNSPECIFIED = object()
 
 
-def read_links(conn, predicate, now, *, expected_epoch=_UNSPECIFIED, witness=False):
-    """Classify on the caller's physical snapshot; never decode an unclassified epoch.
-
-    An exact lookup is keyed by the credential or device, not its expected epoch.
-    The witness scan alone may discard non-usable rows before its ordered LIMIT.
-    """
+def link_state(now, expected_epoch=_UNSPECIFIED):
+    """SQL classification; callers can match a state without decoding link evidence."""
     c = links.c
     epoch_ok = literal_column('(' + USABLE_EPOCH_SQL + ')')
     from storage.models import state_meta
@@ -144,9 +140,18 @@ def read_links(conn, predicate, now, *, expected_epoch=_UNSPECIFIED, witness=Fal
             ended = or_(ended, and_(epoch_ok, c.epoch != expected_epoch))
         else:
             invalid = True
-    state = case((ended, 'ended'), (invalid, 'indeterminate'),
-                 (c.last_seen <= now - IDLE, 'idle-expired'), else_='usable').label('link_state')
-    classified = select(*c, state).where(predicate)
+    return case((ended, 'ended'), (invalid, 'indeterminate'),
+                (c.last_seen <= now - IDLE, 'idle-expired'), else_='usable').label('link_state')
+
+
+def read_links(conn, predicate, now, *, expected_epoch=_UNSPECIFIED, witness=False):
+    """Classify on the caller's physical snapshot; never decode an unclassified epoch.
+
+    An exact lookup is keyed by the credential or device, not its expected epoch.
+    The witness scan alone may discard non-usable rows before its ordered LIMIT.
+    """
+    c = links.c
+    classified = select(*c, link_state(now, expected_epoch)).where(predicate)
     if witness:
         classified = classified.with_hint(links, 'INDEXED BY ix_dcl_proof_witness', dialect_name='sqlite').where(
             c.revoked_at.is_(None), c.credential_hash.is_not(None), c.last_seen > now-IDLE)

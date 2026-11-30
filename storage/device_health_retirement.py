@@ -13,6 +13,7 @@ import sqlite3
 import time
 
 from sqlalchemy import select
+from sqlalchemy.exc import StatementError
 
 from config.v2_config import config_file_lock
 from core import device_channel_release
@@ -41,6 +42,9 @@ def cleanup_due(reg):
     return reg.scalar(select(state_meta.c.key).where(_cleanup_scope()).limit(1)) is not None
 
 
+_DESCRIPTOR_ERRORS = (KeyError, TypeError, ValueError, OverflowError, RecursionError)
+
+
 def record_end(reg, match, now, classified):
     """Capture a *published grant* before the link fence removes its identity."""
     if not device_channel_release.SHIPS_V1:
@@ -66,16 +70,26 @@ def record_end(reg, match, now, classified):
             g = sources.published_grant(slot)
             if g.device not in candidates or key != sources._slot_key(links.Owner(g.binding, g.instance, g.owner, g.pairing)):
                 continue
-        except (UnicodeError, ValueError, KeyError, TypeError, RecursionError):
+            exact = (match & (c.instance_id == g.instance) & (c.binding == g.binding) & (c.pairing_epoch == g.pairing)
+                     & (c.subject == g.account) & (c.device_id == g.device) & (c.epoch == g.epoch)
+                     & (c.grant_id == g.id) & (c.grant_revision == g.revision) & (c.health_device_id == g.mobile))
+            if reg.scalar(select(links.link_state(now)).where(exact)) not in ('usable', 'ended', 'idle-expired'):
+                continue
+            cleanup_key, identity = _CLEANUP + g.id, g.identity
+        except _DESCRIPTOR_ERRORS:
             continue
-        exact = (match & (c.instance_id == g.instance) & (c.binding == g.binding) & (c.pairing_epoch == g.pairing)
-                 & (c.subject == g.account) & (c.device_id == g.device) & (c.epoch == g.epoch)
-                 & (c.grant_id == g.id) & (c.grant_revision == g.revision) & (c.health_device_id == g.mobile))
-        verified = links.read_links(reg, exact, now)
-        if not verified or verified[0]['link_state'] == 'indeterminate':
-            continue
-        reg.execute(state_meta.insert().prefix_with('OR IGNORE').values(key=_CLEANUP + g.id,
-                    value_json=g.identity, updated_at=datetime.fromtimestamp(now, timezone.utc).isoformat()))
+        except (StatementError, sqlite3.InterfaceError, sqlite3.ProgrammingError) as exc:
+            # SQLAlchemy wraps both bind failures and actual database errors.
+            # Only an unrepresentable input is grounds to skip this descriptor.
+            cause = exc.orig if isinstance(exc, StatementError) else exc
+            if isinstance(cause, _DESCRIPTOR_ERRORS) or (isinstance(cause, (sqlite3.InterfaceError, sqlite3.ProgrammingError))
+                    and 'binding parameter' in str(cause).lower()):
+                continue
+            raise
+        # Derivation above is read-only. A rejected descriptor leaves nothing
+        # to roll back; a journal write or real database failure stays fatal.
+        reg.execute(state_meta.insert().prefix_with('OR IGNORE').values(key=cleanup_key,
+                    value_json=identity, updated_at=datetime.fromtimestamp(now, timezone.utc).isoformat()))
 
 
 def end_idle(target):

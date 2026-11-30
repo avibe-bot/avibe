@@ -188,8 +188,9 @@ def test_a_displayed_offer_does_not_block_the_first_connect_after_health_off(pho
     assert new != rid and phone.claim()['id'] == new
 
 
-@pytest.mark.parametrize('damage', ['descriptor', 'epoch'])
+@pytest.mark.parametrize('damage', ['descriptor', 'epoch', 'revision', 'text'])
 def test_credential_end_keeps_its_fence_with_an_unreadable_source(phones, damage):
+    import json
     import time
     from storage import device_health_source as sources, device_registry
     from storage.models import state_meta
@@ -206,8 +207,14 @@ def test_credential_end_keeps_its_fence_with_an_unreadable_source(phones, damage
             assert reg.exec_driver_sql("UPDATE device_channel_links SET epoch=CAST(x'ff' AS TEXT) "
                                        "WHERE device_id=? AND grant_id IS NOT NULL", (phone.device,)).rowcount == 1
         else:
-            assert reg.execute(state_meta.update().where(state_meta.c.key.startswith(sources.SLOT_PREFIX))
-                               .values(value_json='not a descriptor')).rowcount == 1
+            where = state_meta.c.key.startswith(sources.SLOT_PREFIX)
+            raw = 'not a descriptor'
+            if damage in ('revision', 'text'):
+                slot, = reg.scalars(select(state_meta.c.value_json).where(where))
+                slot = json.loads(slot)
+                slot['grant'].update({'revision': 1 << 63} if damage == 'revision' else {'account': '\ud800'})
+                raw = json.dumps(slot)
+            assert reg.execute(state_meta.update().where(where).values(value_json=raw)).rowcount == 1
     device_registry.sign_out(phone.viewer[0],'owner',owner=True,caller=None,device_id=phone.device,
                              now=now,lifetime=3600)
     with get_cached_sqlite_engine().connect() as reg:
@@ -220,6 +227,57 @@ def test_credential_end_keeps_its_fence_with_an_unreadable_source(phones, damage
             links.known_code(reg,code,now)
         assert not retire.cleanup_due(reg)
     assert values(store) == before
+    if damage in ('revision', 'text'):
+        with pytest.raises(ValueError):
+            sources.published_grant(slot)
+
+
+@pytest.mark.parametrize('fault', ['parameter', 'database'])
+def test_cleanup_lookup_distinguishes_bind_failure_from_database_failure(phones, fault):
+    import time
+    from sqlalchemy import event
+    from sqlalchemy.exc import OperationalError
+    from storage import device_registry
+    store, add = phones
+    phone = add('owner', 'lookup-fault').enroll()
+    grant = connect(phone, invocation(), ['steps'])
+    days = values(store)
+    assert days
+    _, code = phone.admission(rotate=True)
+    now = int(time.time())
+    engine = get_cached_sqlite_engine()
+    hits = []
+    def fault_lookup(_conn, _cursor, sql, params, _context, _many):
+        if sql.lstrip().upper().startswith('SELECT') and grant in params:
+            hits.append(True)
+            if fault == 'parameter':
+                return sql, tuple(object() if arg == grant else arg for arg in params)
+            return 'SELECT id FROM missing_fixture_table', ()
+        return sql, params
+    event.listen(engine, 'before_cursor_execute', fault_lookup, retval=True)
+    try:
+        def sign_out():
+            device_registry.sign_out(phone.viewer[0], 'owner', owner=True, caller=None, device_id=phone.device,
+                                     now=now, lifetime=3600)
+        if fault == 'database':
+            with pytest.raises(OperationalError, match='no such table'):
+                sign_out()
+        else:
+            sign_out()
+    finally:
+        event.remove(engine, 'before_cursor_execute', fault_lookup)
+    assert hits == [True]
+    with engine.connect() as reg:
+        if fault == 'database':  # Sign-out was not acknowledged; the whole writer rolled back.
+            assert links.known_device(reg, phone.token, now)['grant_id'] == grant
+            assert links.known_code(reg, code, now)['digest']
+        else:
+            with pytest.raises(MobileError, match='link_revoked'):
+                links.known_device(reg, phone.token, now)
+            with pytest.raises(MobileError, match='device_unauthorized'):
+                links.known_code(reg, code, now)
+        assert not retire.cleanup_due(reg)
+    assert values(store) == days
 
 
 def test_settings_can_withdraw_before_private_activation(phones):

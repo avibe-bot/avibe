@@ -96,10 +96,11 @@ def take_displacement(reg, owner, link):
 
 def published_grant(value):
     grant = data.Grant(**value['grant'])
-    if (not all(isinstance(v,str) and v for v in (grant.instance,grant.binding,grant.pairing,
+    if (not all(isinstance(v,str) and v.encode('utf-8') for v in (grant.instance,grant.binding,grant.pairing,
                 grant.owner,grant.account,grant.device)) or not re.fullmatch('mdev_[a-f0-9]{32}',grant.mobile)
             or not registry.usable_epoch(grant.epoch) or not registry.usable_epoch(grant.id)
-            or not valid_digest(grant.proposal_digest) or type(grant.revision) is not int or grant.revision < 1):
+            or not valid_digest(grant.proposal_digest) or type(grant.revision) is not int
+            or not 1 <= grant.revision < (1 << 63)):
         raise ValueError
     if value['replay'] is not None and (not isinstance(value['replay'], list) or len(value['replay']) != 2
             or not all(re.fullmatch('[a-f0-9]{64}',v) for v in value['replay'])):
