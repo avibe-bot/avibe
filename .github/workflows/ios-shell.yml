@@ -243,11 +243,28 @@ jobs:
           retention-days: 90
           overwrite: true
 
-      # The fixture's hold-to-talk page (HoldTouchUITests): the App follows a
-      # press only with the microphone allowed.
-      - name: Allow the fixture the simulator's microphone
+      # The simulator can be shut down by the time the AvibeTests run ends
+      # (master 149ce662: `Unable to lookup in current state: Shutdown` here).
+      # Boot it again, so the grant and the install below apply.
+      - name: Boot the simulator for the fixture
         if: ${{ always() && !cancelled() && steps.sheet-fixture-build.outcome == 'success' }}
-        run: xcrun simctl privacy "$SIMULATOR_ID" grant microphone bot.avibe.ios.sheet-fixture
+        run: |
+          set -euo pipefail
+          echo "Before: $(xcrun simctl list devices | grep "$SIMULATOR_ID" || echo 'not listed')"
+          xcrun simctl boot "$SIMULATOR_ID" 2>/dev/null || true
+          xcrun simctl bootstatus "$SIMULATOR_ID" -b
+
+      # The fixture's hold-to-talk page (HoldTouchUITests): the App follows a
+      # press only with the microphone allowed. Without the grant the system
+      # asks during each test, so the fixture tests do not run without it.
+      - name: Allow the fixture the simulator's microphone
+        id: fixture-microphone
+        if: ${{ always() && !cancelled() && steps.sheet-fixture-build.outcome == 'success' }}
+        run: |
+          xcrun simctl privacy "$SIMULATOR_ID" grant microphone bot.avibe.ios.sheet-fixture || {
+            echo "::error::Could not grant the sheet fixture the simulator's microphone; the fixture tests are not run."
+            exit 1
+          }
 
       # TurnLiveActivityLayoutUITests draws the real App's Turn card: install
       # the simulator build next to the fixture.
@@ -256,7 +273,7 @@ jobs:
         run: xcrun simctl install "$SIMULATOR_ID" "$RUNNER_TEMP/AvibeDerivedData/Build/Products/Debug-iphonesimulator/Avibe.app"
 
       - name: Run sheet gesture XCUITest fixture
-        if: ${{ always() && !cancelled() && steps.sheet-fixture-build.outcome == 'success' }}
+        if: ${{ always() && !cancelled() && steps.sheet-fixture-build.outcome == 'success' && steps.fixture-microphone.outcome == 'success' }}
         run: |
           set -euo pipefail
           xcodebuild \
