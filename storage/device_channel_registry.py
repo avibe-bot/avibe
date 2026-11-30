@@ -328,8 +328,14 @@ def precheck_redeem(conn, code_value, candidate, prior, now, *, adoption=False):
     code = known_code(conn, code_value, now)
     candidate_digest = digest(candidate)
     challenge = base64.urlsafe_b64encode(bytes.fromhex(candidate_digest)).decode().rstrip('=')
+    if not isinstance(code['challenge'], str) or not TOKEN.fullmatch(code['challenge']):
+        raise MobileError('registry_unavailable', 503)
     if not secrets.compare_digest(challenge, code['challenge']):
         raise MobileError('device_unauthorized', 401)
+    reservation = conn.execute(select(digests.c.state, digests.c.admission_hash).where(
+        digests.c.digest == candidate_digest)).first()
+    if reservation != ('open', code['digest']):
+        raise MobileError('admission_closed', 409)
     expected = code['prior_digest']
     if expected is not None:
         if prior is None or not secrets.compare_digest(digest(prior), expected):
@@ -344,8 +350,11 @@ def precheck_redeem(conn, code_value, candidate, prior, now, *, adoption=False):
             raise MobileError('link_changed', 409)
     elif prior is not None:
         # Only an explicitly admitted adoption may continue past this check.
-        if not adoption or not conn.scalar(select(digests.c.adoption_id).where(
-                digests.c.digest == digest(prior), digests.c.state == 'adoptable')):
+        from storage.models import device_health_links as provenance
+        if not adoption or not conn.scalar(select(digests.c.adoption_id).join(provenance,
+                provenance.c.mobile_id == digests.c.adoption_id).where(digests.c.digest == digest(prior),
+                digests.c.state == 'adoptable', provenance.c.binding == code['binding'],
+                provenance.c.subject == code['subject'], provenance.c.device_id == code['device_id'])):
             raise MobileError('device_unauthorized', 401)
     return code, candidate_digest
 
@@ -372,9 +381,7 @@ def _install_link(conn, owner, code, candidate_digest, now):
         old = None
     if (old['epoch'] if old else None, old['credential_hash'] if old else None) != (code['epoch'], code['prior_digest']):
         raise MobileError('link_changed', 409)
-    reservation = conn.execute(select(digests).where(digests.c.digest == candidate_digest)).mappings().first()
-    if not reservation or reservation['state'] != 'open' or reservation['admission_hash'] != code['digest']:
-        raise MobileError('admission_closed', 409)
+    # precheck_redeem checked the challenge-bound reservation on this same writer.
     active = old is not None
     if active:
         require_pairing(old, owner)

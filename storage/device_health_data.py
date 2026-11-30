@@ -47,6 +47,8 @@ class Grant:
 
 def install(db):
     # Created only by the release-gated workflow, never by a legacy store open.
+    # An existing queue incarnation need not pass through queue.install again.
+    queue.install_mixed_queue_objects(db)
     db.execute('''CREATE TABLE IF NOT EXISTS channel_health_proposals (
         id TEXT PRIMARY KEY, identity TEXT NOT NULL, metrics TEXT NOT NULL,
         previous_mobile TEXT, mode TEXT NOT NULL, request_id TEXT, applied INTEGER NOT NULL DEFAULT 0)''')
@@ -101,7 +103,7 @@ def touch_source(db, grant, now):
         raise unavailable()
 
 
-def activate(db, grant, link, now):
+def activate(db, grant, link, now, *, on_applied=None):
     """Called only AFTER the registry accepted and rechecked this exact incarnation."""
     p = db.execute('SELECT * FROM channel_health_proposals WHERE id=? AND identity=?',
                    (grant.id, grant.identity)).fetchone()
@@ -147,6 +149,8 @@ def activate(db, grant, link, now):
         # offers before any claim/enqueue can filter on the published revision.
         reconcile_connects(db,target(link),now,confirmed=names,seq_floor=device['device_seq'])
         db.execute('UPDATE channel_health_proposals SET applied=1 WHERE id=? AND identity=?', (grant.id, grant.identity))
+        if on_applied:
+            on_applied()
     return device
 
 
@@ -178,6 +182,18 @@ def attempt(db, req):
     if not row or type(row['seq_floor']) is not int or row['seq_floor'] < 0:
         raise unavailable()
     return row
+
+
+def applied_additions(db, req, args):
+    """The proposal applied to this attempt, independent of today's grant or device."""
+    gid = attempt(db, req)['grant_id']
+    if gid is None:
+        return []  # a failed connect need not have reached consent
+    proposal = db.execute('SELECT metrics FROM channel_health_proposals WHERE id=? AND request_id=? AND applied=1',
+                          (gid, req['id'])).fetchone()
+    if proposal is None:
+        raise unavailable()
+    return sorted(set(stored_metrics(proposal['metrics'])) - set(args['confirmed_metrics']))
 
 
 def display(db, req, generation):
@@ -257,7 +273,7 @@ def previously_synced(db, grant, names):
         'SELECT metric FROM metric_sync WHERE device_id=? AND synced_at IS NOT NULL', (grant.mobile,))}
 
 
-def covers(db, req, grant, device):
+def covered_metrics(db, req, grant, device):
     a = attempt(db, req)
     if a['grant_id'] != grant.id:
         return False
@@ -281,4 +297,4 @@ def covers(db, req, grant, device):
         if type(scope) is not int or not 0 < scope < 1 << len(METRICS) or type(seq) is not int or seq < 1:
             raise unavailable()
         covered |= scope & mask == mask and seq > a['seq_floor']
-    return covered
+    return sorted(required) if covered else None

@@ -48,6 +48,33 @@ def create(ctx):
     return devices.create_request(ctx,'alarm.create',{'title':'Wake up','at':(datetime.now(timezone.utc)+timedelta(hours=1)).isoformat()})['request']
 
 
+@pytest.mark.parametrize('first_state,winner', [
+    ('overdue', 'second'), ('sticky_overdue', 'first'), ('ready', 'first'),
+    ('cancel_pending', 'cancel'), ('excluded', 'second'),
+])
+def test_first_general_claim_preserves_schedule_order(flow, first_state, winner):
+    from storage.mobile_store import MobileStore
+    ctx, _, _, post = flow
+    poll = dict(wait_seconds=0, allow_create=True, exclude=[])
+    first = create(ctx)['id']
+    second = devices.create_request(ctx, 'alarm.create', {'title':'Second', 'at':(
+        datetime.now(timezone.utc)+timedelta(hours=1)).isoformat()})['request']['id']
+    ids = {'first': first, 'second': second}
+    if first_state in {'sticky_overdue','excluded','cancel_pending'}:
+        held, = post(routes.CLAIM_PATH, {**poll,'request_id':first}).json()['requests']
+        if first_state == 'excluded':
+            poll['exclude'] = [held['lease_token']]
+        if first_state == 'cancel_pending':
+            ids['cancel'] = devices.cancel_item(ctx,'alarm',first)['request']['id']
+    if first_state in {'overdue', 'sticky_overdue'}:
+        with MobileStore(existing_only=True).transaction() as db:
+            db.execute('UPDATE channel_requests SET deadline=0 WHERE id=?',(first,))
+    selected, = post(routes.CLAIM_PATH, poll).json()['requests']
+    assert selected['id'] == ids[winner]
+    if first_state == 'sticky_overdue':
+        assert selected['lease_token'] == held['lease_token']
+
+
 @pytest.mark.parametrize('witness,target', [('phone','second'), ('second','phone')])
 @pytest.mark.parametrize('boundary', ['witness','bearer','generation','bystander','candidates'])
 def test_release_uses_provider_witness_and_only_decision_targets(channel, monkeypatch, witness, target, boundary):

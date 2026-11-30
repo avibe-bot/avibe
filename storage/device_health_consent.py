@@ -100,7 +100,11 @@ class _HealthWriter:
         if not store.read_owner_settled(private,owner.subject):
             raise MobileError('instance_eligibility_unavailable', 503)
         self.reg, self.private, self.store, self.owner, self.now = reg, private, store, owner, now
-        self.published = False
+        self.published = self.work_changed = False
+        self.delivery_deadline = self.service_link = None
+
+    def _changed(self):
+        self.work_changed = True
 
     def _check_unpublished(self):
         if self.published:
@@ -121,6 +125,7 @@ class _HealthWriter:
     def _native(self, token):
         link = registry.known_device(self.reg,token,self.now)
         registry.require_pairing(link,self.owner)
+        sources.validate_grant_fields(link)
         return link
 
     def _same(self, src, link):
@@ -128,13 +133,14 @@ class _HealthWriter:
             src.grant.account,src.grant.device,src.grant.epoch)
 
     def _active(self, src):
-        return data.activate(self.private, src.grant, src.link, self.now) if src.grant else None
+        return data.activate(self.private, src.grant, src.link, self.now, on_applied=self._changed) if src.grant else None
 
     def _reconcile_displacement(self, link):
         self._check_unpublished()
         target = data.target(link)
         if sources.take_displacement(self.reg,self.owner,link):
             data.reconcile_connects(self.private,target,self.now,confirmed=[],seq_floor=0)
+            self._changed()
         return target
 
     def enqueue(self, account, device, epoch, operation, requested, session, **kwargs):
@@ -161,6 +167,7 @@ class _HealthWriter:
         target = self._reconcile_displacement(link)
         req, created = queue.create(self.private,target,operation,args,session,self.now,**kwargs)
         if created:
+            self._changed()
             data.remember(self.private,req,src.grant if mine else None,current if mine else None)
         return req, created
 
@@ -174,6 +181,13 @@ class _HealthWriter:
         link = self._native(token)
         if link['grant_id'] is not None:
             self._recover_link(link, link['grant_id'])
+        return self._reconcile_displacement(link)
+
+    def reconcile_work(self, link):
+        """Recovery can apply a published grant, but cannot claim native contact."""
+        if link['grant_id'] is not None:
+            grant = sources.exact(self.reg, self.owner, link, link['grant_id'], self.now)
+            data.activate(self.private, grant, link, self.now, on_applied=self._changed)
         return self._reconcile_displacement(link)
 
     def display_connect(self, token, claim):
@@ -281,7 +295,7 @@ class _HealthWriter:
         """Native traffic only; service reads/enqueue use _active without a heartbeat."""
         self._check_unpublished()
         grant = sources.exact(self.reg,self.owner,link,grant_id,self.now)
-        device = data.activate(self.private,grant,link,self.now)
+        device = data.activate(self.private,grant,link,self.now,on_applied=self._changed)
         data.touch_source(self.private,grant,self.now)
         match = sources._link_key(self.owner,link) & (registry.links.c.grant_id == grant.id)
         if self.reg.execute(registry.links.update().where(match).values(last_seen=int(self.now))).rowcount != 1:
@@ -301,11 +315,17 @@ class _HealthWriter:
         return {**ack,'grant_id':grant.id}
 
     def recent_acked(self, token, rid, lease):
+        return bool(self.recent_scope(token, rid, lease))
+
+    def recent_scope(self, token, rid, lease):
+        """Scope covered by one accepted recent window, or no success evidence."""
         link = self._native(token)
+        if link['grant_id'] is None:
+            return None
         grant, _, device = self._recover_link(link,link['grant_id'])
         req = queue.require_lease(self.private,data.target(link),rid,lease)
         if req['created'] > self.now:
             raise MobileError('instance_eligibility_unavailable', 503)
         return (req['operation'] in {'health.connect','health.refresh'} and req['state'] in queue.PENDING and
                 req['grant_revision'] == grant.revision and self.now < req['deadline'] and
-                data.covers(self.private,req,grant,device))
+                data.covered_metrics(self.private,req,grant,device))

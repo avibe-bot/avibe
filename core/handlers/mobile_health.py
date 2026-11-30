@@ -12,6 +12,13 @@ from storage.mobile_store import MobileStore, mobile_store_path, publish_mobile_
 logger = logging.getLogger(__name__)
 
 
+class LiveOwnerUnavailable(MobileError):
+    """Typed permissions-backend outage. Same public refusal as released Health."""
+
+    def __init__(self):
+        super().__init__('instance_eligibility_unavailable', 503, details={'reason': 'cloud_unavailable'})
+
+
 def live_owner(config=None):
     """Fetch owner authority without opening private Health storage."""
     from config.v2_config import V2Config
@@ -25,8 +32,16 @@ def live_owner(config=None):
         if reset_in_progress() or cloud.runtime_credentials() is None:
             raise owner_unavailable("cloud_unavailable")
         result = permissions.get_current_permissions(config)
+    except permissions.PermissionsUnavailableError:
+        raise LiveOwnerUnavailable() from None
+    except permissions.PermissionsBackendError as exc:
+        if permissions.is_backend_unavailable_status(exc.status):
+            raise LiveOwnerUnavailable() from None
+        raise owner_unavailable('cloud_unavailable') from None
     except (permissions.PermissionsError, FileNotFoundError, OSError, ValueError):
         raise owner_unavailable("cloud_unavailable") from None
+    if result.source == 'cache':  # permissions returns cached data only for an unavailable backend
+        raise LiveOwnerUnavailable()
     if result.source != "live":
         raise owner_unavailable("cloud_unavailable")
     instance = result.projection["instance"]

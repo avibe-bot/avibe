@@ -128,10 +128,14 @@ def scoped_link(reg, owner, account, device, now, *, epoch=None):
         raise MobileError('instance_eligibility_unavailable', 503)
     if row['link_state'] == 'usable':
         registry.require_pairing(row,owner)
-        if type(row['grant_revision']) is not int or row['grant_revision'] < 0 or (
-                row['grant_id'] is not None and not registry.usable_epoch(row['grant_id'])):
-            raise MobileError('registry_unavailable', 503)
+        validate_grant_fields(row)
     return row
+
+
+def validate_grant_fields(row):
+    if type(row['grant_revision']) is not int or row['grant_revision'] < 0 or (
+            row['grant_id'] is not None and not registry.usable_epoch(row['grant_id'])):
+        raise MobileError('registry_unavailable', 503)
 
 
 def _association(reg, owner, account, device, mobile):

@@ -598,29 +598,49 @@ def _claim_scan(token, data, *, detached, poll, until):
     """One admitted scan: return a wire reply, or (None, next wall-clock deadline)."""
     if detached.is_set():
         raise MobileError('poll_detached', 409)
+    from core.handlers import device_native_delivery as native
+    from core.handlers.mobile_health import LiveOwnerUnavailable
+    fallback = False
+    options = {k: data[k] for k in ('allow_create', 'exclude', 'request_id') if k in data}
+    selected = native.hint(token, claim=options)
+    if selected and selected.operation in wire.HEALTH:
+        try:
+            return native.health_scan(token, options, selected, detached=detached, poll=poll, until=until)
+        except LiveOwnerUnavailable:
+            if 'request_id' in data:
+                raise
+            fallback = True  # one fresh schedule-only pass; never spend the failed GET's hint
     admission = Admission()
     with _release(token=token, attachment=detached, admission=admission) as (db, private, owner, now, row):
-        if poll is not None and (row['poll_id'] != poll.id or row['epoch'] != poll.epoch):
+        if _superseded(poll, row):
             return {'requests': []}, None  # superseded; even this empty reply needs admission
-        claimed = queue.claim(private, _target(row), now, schedule_only=True, allow_create=data['allow_create'],
-                              exclude=data['exclude'], request_id=data.get('request_id'),
-                              allowed=lambda req: _deliverable(db, owner, row, req), first_lease=admission.first_lease)
-        if detached.is_set():
-            # Abort the private transaction even when disconnect arrived during selection.
+        target = _target(row)
+        claimed = queue.claim(private, target, now, schedule_only=True, **options, first_lease=admission.first_lease,
+                              select_head=None if fallback else lambda rows: native.mixed_head(
+                                  db, private, row, target, now, rows, exact='request_id' in options),
+                              allowed=lambda req: (fallback or selected is not None and selected.matches(db,target,req))
+                              and _deliverable(db, owner, row, req))
+        return _scan_reply(db, private, now, claimed, detached, poll, until)
+
+
+def _superseded(poll, row):
+    return poll is not None and (row['poll_id'] != poll.id or row['epoch'] != poll.epoch)
+
+
+def _scan_reply(db, private, now, claimed, detached, poll, until):
+    if detached.is_set():
+        raise MobileError('poll_detached', 409)
+    remaining = until - time.monotonic()
+    if claimed['requests'] or remaining <= 0 or poll is None:
+        return claimed, None
+    deadline = queue.next_deadline(private, poll.epoch)
+    if not poll.presenting:
+        if not detached.attach(_poll_path(poll.id)):
             raise MobileError('poll_detached', 409)
-        remaining = until - time.monotonic()
-        if claimed['requests'] or remaining <= 0 or poll is None:
-            return claimed, None
-        # A sticky schedule lease is already reclaimable (unless excluded);
-        # only an unleased request has a server-enforced expiry.
-        deadline = queue.schedule_deadline(private, poll.epoch)
-        if not poll.presenting:
-            if not detached.attach(_poll_path(poll.id)):
-                raise MobileError('poll_detached', 409)
-            db.execute(links.links.update().where(poll.target, links.links.c.poll_id == poll.id).values(
-                poll_until=now + remaining + 1))
-            poll.presenting = True
-        return None, deadline if isinstance(deadline, (float, int)) and deadline > now else None
+        db.execute(links.links.update().where(poll.target, links.links.c.poll_id == poll.id).values(
+            poll_until=now + remaining + 1))
+        poll.presenting = True
+    return None, deadline if isinstance(deadline, (float, int)) and deadline > now else None
 
 
 def claim_once(token, data, *, detached=None):
@@ -689,6 +709,10 @@ def _deliverable(db, owner, row, request):
             (request['epoch'], request['instance_id'], request['subject'], request['device_id']) !=
             (row['epoch'], owner.instance, row['subject'], row['device_id'])):
         return False
+    return _schedule_allowed(db, row, request)
+
+
+def _schedule_allowed(db, row, request):
     if request['operation'].endswith('.create') and not request['lease_token']:
         manifest = json.loads(row['manifest']) if row['manifest'] else {}
         if not _on(db, row) or request['operation'].split('.')[0] not in manifest.get('capabilities', {}):
@@ -736,12 +760,17 @@ def progress(token, data):
     _lease_input(data['lease_token'])
     if data['phase'] != 'waiting_for_user':
         raise MobileError('invalid_payload')
+    from core.handlers import device_native_delivery as native
+    selected = native.hint(token, request_id=data['id'])
+    if selected and selected.operation in wire.HEALTH:
+        return native.health_status_update(token, data, selected, progress=True)
     with _release(token=token, existing_queue=True) as (_, private, _, now, row):
         queue.expire(private, _target(row), now, schedule_only=True)
         def progress_target():
             req = queue.require_lease(private, _target(row), data['id'], data['lease_token'])
             if req['operation'] not in wire.SCHEDULE:
-                raise MobileError('request_not_found', 404)
+                # The earlier hint is not proof of invisibility or of this operation.
+                raise MobileError('instance_eligibility_unavailable', 503)
             return req
         req = checked(progress_target)
         if req['state'] == 'waiting_for_device':
@@ -754,14 +783,23 @@ def result(token, data):
     object_fields(data, {'id','lease_token','operation','item_id','generation','receipt'})
     text(data['id']); integer(data['generation'],1,2**31-1)
     _lease_input(data['lease_token'])
-    text(data['item_id'])
-    if not isinstance(data['operation'], str) or data['operation'] not in wire.SCHEDULE:
+    if not isinstance(data['operation'], str) or data['operation'] not in wire.SCHEDULE | wire.HEALTH:
         raise MobileError('invalid_operation')
-    receipt = wire.parse_schedule_receipt(data['receipt'])
-    if (receipt['requestId'], receipt['operationId'], receipt['kind']) != (
-            data['id'], data['item_id'], data['operation'].partition('.')[0]):
-        raise MobileError('receipt_mismatch', 409)
-    data = {**data, 'receipt':receipt}
+    if data['operation'] in wire.SCHEDULE:
+        text(data['item_id'])
+        receipt = wire.parse_schedule_receipt(data['receipt'])
+        if (receipt['requestId'], receipt['operationId'], receipt['kind']) != (
+                data['id'], data['item_id'], data['operation'].partition('.')[0]):
+            raise MobileError('receipt_mismatch', 409)
+        data = {**data, 'receipt':receipt}
+    else:
+        wire.parse_health_receipt(data['receipt'], data['lease_token'])
+        if data['item_id'] is not None:
+            raise MobileError('invalid_payload')
+    from core.handlers import device_native_delivery as native
+    selected = native.hint(token, request_id=data['id'])
+    if selected and selected.operation in wire.HEALTH:
+        return native.health_status_update(token, data, selected, progress=False)
     with _release(token=token, existing_queue=True) as (_, private, _, now, row):
         queue.expire(private, _target(row), now, schedule_only=True)
         req, receipt, state, reason = checked(lambda: _result_evidence(private, row, data))
@@ -772,7 +810,9 @@ def result(token, data):
 
 def _result_evidence(private, row, data):
     req = queue.require_lease(private, _target(row), data['id'], data['lease_token'])
-    if req['operation'] not in wire.SCHEDULE or (req['operation'], req['item_id'], req['generation']) != (
+    if req['operation'] not in wire.SCHEDULE:
+        raise MobileError('instance_eligibility_unavailable', 503)
+    if (req['operation'], req['item_id'], req['generation']) != (
             data['operation'], data['item_id'], data['generation']):
         raise MobileError('receipt_mismatch', 409)
     item = queue.find_item(private, req['item_id'], instance=row['instance_id'], subject=row['subject'],
