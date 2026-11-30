@@ -31,6 +31,9 @@ struct WebViewContainer: UIViewControllerRepresentable {
     let directStatus: DirectStatusProvider?
     let directHandover: DirectHandoverProvider?
     let directPreference: DirectPreferenceProvider?
+    let directPageDiagnostics: DirectPageDiagnosticsProvider?
+    let initialLoadReason: () -> DirectPathUse.PageLoadReason
+    let onInstancePageLoad: ((DirectPathUse.PageLoadReason, Bool) -> Void)?
     let directLoadGate: DirectLoadGateProvider?
     let directInstanceLoad: DirectInstanceLoadNote?
     let pushOpenedAck: (String, WebOrigin) -> Bool
@@ -79,6 +82,9 @@ struct WebViewContainer: UIViewControllerRepresentable {
         directStatus: DirectStatusProvider? = nil,
         directHandover: DirectHandoverProvider? = nil,
         directPreference: DirectPreferenceProvider? = nil,
+        directPageDiagnostics: DirectPageDiagnosticsProvider? = nil,
+        initialLoadReason: @escaping () -> DirectPathUse.PageLoadReason = { .first },
+        onInstancePageLoad: ((DirectPathUse.PageLoadReason, Bool) -> Void)? = nil,
         liveActivity: @escaping LiveActivityAction = { _, _ in throw NativeBridgeError.unsupported },
         healthConnect: @escaping HealthConnectAction = { _, _, _, _ in "failed" },
         directLoadGate: DirectLoadGateProvider? = nil,
@@ -128,6 +134,9 @@ struct WebViewContainer: UIViewControllerRepresentable {
         self.directStatus = directStatus
         self.directHandover = directHandover
         self.directPreference = directPreference
+        self.directPageDiagnostics = directPageDiagnostics
+        self.initialLoadReason = initialLoadReason
+        self.onInstancePageLoad = onInstancePageLoad
         self.liveActivity = liveActivity
         self.healthConnect = healthConnect
         self.directLoadGate = directLoadGate
@@ -177,6 +186,9 @@ struct WebViewContainer: UIViewControllerRepresentable {
             directStatus: directStatus,
             directHandover: directHandover,
             directPreference: directPreference,
+            directPageDiagnostics: directPageDiagnostics,
+            initialLoadReason: initialLoadReason,
+            onInstancePageLoad: onInstancePageLoad,
             liveActivity: liveActivity,
             healthConnect: healthConnect,
             directLoadGate: directLoadGate,

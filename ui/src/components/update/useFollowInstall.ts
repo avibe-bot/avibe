@@ -3,6 +3,7 @@
 // started it.
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useApi, type VersionInfo } from '../../context/ApiContext';
+import { reportNativePageReloadReason } from '../../lib/native';
 import { installRunning, normalizeVersion, RECONNECT_LIMIT_MS } from './versions';
 
 export { RECONNECT_LIMIT_MS };
@@ -109,6 +110,7 @@ export function useFollowInstall(info: VersionInfo | null, onRead: (info: Versio
   });
   // The version the followed install started from, kept until a read shows it ended.
   const started = useRef<string | null>(null);
+  const reloadReported = useRef(false);
   useEffect(() => {
     if (running && started.current === null) started.current = latest.current.info?.current ?? null;
   }, [running]);
@@ -120,6 +122,10 @@ export function useFollowInstall(info: VersionInfo | null, onRead: (info: Versio
     // Also when no install was seen on the way: it may have started and ended between two reads.
     const from = started.current ?? loaded.current;
     if (from && normalizeVersion(fresh.current) !== normalizeVersion(from)) {
+      if (!reloadReported.current) {
+        reloadReported.current = true;
+        reportNativePageReloadReason('upgrade_reload');
+      }
       window.location.reload();
       return;
     }

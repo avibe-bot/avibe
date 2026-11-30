@@ -1580,10 +1580,29 @@ def _note_remote_path_use(identity: dict[str, Any], *, owner: bool) -> None:
     """
     direct = _is_direct_ingress_request()
     g.remote_request_via = "direct" if direct else "other"
+    session_key = (str(identity.get("sub")), str(identity.get("browser_session_id")))
+    client = direct_path_use.client_from_user_agent(request.headers.get("User-Agent"))
+    if client is None and not direct_path_use.counts.has_client(session_key):
+        binding = identity.get("_device_binding")
+        sub = identity.get("sub")
+        sid = identity.get("browser_session_id")
+        if binding and sub and sid:
+            from sqlalchemy.exc import SQLAlchemyError
+            from storage import device_registry
+
+            try:
+                client = direct_path_use.client_from_session_kind(
+                    device_registry.session_kind(binding, sub, sid)
+                )
+            except (OSError, SQLAlchemyError):
+                pass
+        if client is None:
+            client = "web"
     direct_path_use.counts.note(
-        (str(identity.get("sub")), str(identity.get("browser_session_id"))),
+        session_key,
         direct=direct,
         owner=owner,
+        client=client,
         page=(direct_path_use.page_sample(request.headers.getlist("x-avibe-page"))
               if request.path.startswith("/api/") else None),
     )
@@ -10559,6 +10578,10 @@ def device_self_description():
     status = device_registry.describe_self(binding, subject, caller, report, int(time.time()))
     if status != 200:
         return jsonify({'error': {404:'device_not_found', 409:'installation_mismatch', 429:'device_report_rate_limited'}[status]}), status
+    direct_path_use.counts.note_client(
+        (str(subject), str(caller)),
+        direct_path_use.client_from_session_kind(report.get("kind")),
+    )
     return jsonify({'ok': True})
 
 

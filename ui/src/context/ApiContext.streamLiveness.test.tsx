@@ -1839,4 +1839,58 @@ describe('ApiProvider workbench stream liveness', () => {
     setVisibility('visible');
     expect(FakeEventSource.instances).toHaveLength(2);
   });
+
+  it('reports each live stream reconnect cycle with its reason when pageDiagnostics is available', async () => {
+    const shell = installDirectShell({ direct: 2, pageDiagnostics: 1 });
+    await mountDirectPage();
+    await shell.answer(0, 0);
+    emitHandshake(1);
+    emitControllerLeg(true);
+    emitHeartbeat();
+
+    const reconnectCalls = () =>
+      shell.call.mock.calls
+        .filter(([method]) => method === 'page.streamReconnect')
+        .map(([, params]) => params);
+
+    // Initial connect is not a reconnect.
+    expect(reconnectCalls()).toEqual([]);
+
+    // 1) Error -> reconnecting -> connected
+    FakeEventSource.latest().onerror?.(new Event('error'));
+    await vi.advanceTimersByTimeAsync(WORKBENCH_EVENT_RETRY_INITIAL_MS);
+    emitHandshake(2);
+    emitControllerLeg(true);
+    emitHeartbeat();
+    expect(reconnectCalls()).toEqual([{ reason: 'error' }]);
+
+    // 2) Heartbeat liveness timeout -> reconnecting -> connected
+    await vi.advanceTimersByTimeAsync(STALE_AFTER_MS);
+    await vi.advanceTimersByTimeAsync(WORKBENCH_EVENT_RETRY_INITIAL_MS);
+    emitHandshake(3);
+    emitControllerLeg(true);
+    emitHeartbeat();
+    expect(reconnectCalls()).toEqual([{ reason: 'error' }, { reason: 'liveness' }]);
+
+    // 3) Native shell closure (link_ended) -> reconnecting -> connected
+    shell.emit({ preferred: 'tunnel', sequence: 1, closure: 1 });
+    emitHandshake(4);
+    emitControllerLeg(true);
+    emitHeartbeat();
+    expect(reconnectCalls()).toEqual([
+      { reason: 'error' },
+      { reason: 'liveness' },
+      { reason: 'link_ended' },
+    ]);
+
+    // 4) Controller leg drop/recovery -> other
+    emitControllerLeg(false);
+    emitControllerLeg(true);
+    expect(reconnectCalls()).toEqual([
+      { reason: 'error' },
+      { reason: 'liveness' },
+      { reason: 'link_ended' },
+      { reason: 'other' },
+    ]);
+  });
 });
