@@ -22,7 +22,8 @@ POLL = {'wait_seconds': 25, 'allow_create': True, 'exclude': []}
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(sys.platform == 'win32', reason='Unix-domain controller event bridge')
-async def test_command_in_another_process_wakes_an_empty_scan(flow, tmp_path, monkeypatch):
+@pytest.mark.parametrize('ordering', ['before_wait', 'parked'])
+async def test_command_in_another_process_wakes_an_empty_scan(flow, tmp_path, monkeypatch, ordering):
     post = flow[3]
     private = mobile_store_path().resolve()
     main = Path(get_cached_sqlite_engine().url.database).resolve()
@@ -32,13 +33,16 @@ async def test_command_in_another_process_wakes_an_empty_scan(flow, tmp_path, mo
     real_wait = service.device_poll_wake.wait
     enqueued = []
 
-    def enqueue_between_scan_and_wait(previous, attachment, timeout):
+    def enqueue():
         assert not enqueued
         child = subprocess.run([sys.executable, '-m', 'tests.device_schedule_output_worker',
                                 str(private), str(main), 'enqueue', '', ''],
                                capture_output=True, text=True, timeout=15)
         assert child.returncode == 0, child.stderr
         enqueued.append(json.loads(child.stdout)['request']['id'])
+
+    def enqueue_between_scan_and_wait(previous, attachment, timeout):
+        enqueue()
         # Even delivery before wait() must not be lost. The timer must not
         # be what makes this pass, and the controller cannot share UI memory.
         asyncio.run_coroutine_threadsafe(received.wait(), loop).result(timeout=5)
@@ -53,10 +57,28 @@ async def test_command_in_another_process_wakes_an_empty_scan(flow, tmp_path, mo
             received.set()
         return publish(event, data)
     monkeypatch.setattr(inbox_bridge.broker, 'publish', observe)
-    monkeypatch.setattr(service.device_poll_wake, 'wait', enqueue_between_scan_and_wait)
     async with _live_bridge(monkeypatch):
-        response = await asyncio.to_thread(post, CLAIM_PATH, POLL)
-    assert [r['id'] for r in response.json()['requests']] == enqueued and enqueued
+        if ordering == 'before_wait':
+            monkeypatch.setattr(service.device_poll_wake, 'wait', enqueue_between_scan_and_wait)
+            response = await asyncio.to_thread(post, CLAIM_PATH, POLL)
+        else:
+            parked = asyncio.Event()
+            condition = service.device_poll_wake._condition
+            wait = condition.wait
+            def park(timeout):
+                # Still holding the condition lock: the bridge cannot notify
+                # until wait() has installed the sleeper and released that lock.
+                loop.call_soon_threadsafe(parked.set)
+                assert wait(timeout), 'parked poll timed out instead of being notified'
+                return True
+            monkeypatch.setattr(condition, 'wait', park)
+            poll = asyncio.create_task(asyncio.to_thread(post, CLAIM_PATH, POLL))
+            await asyncio.wait_for(parked.wait(), timeout=10)
+            async with asyncio.timeout(service._POLL_FALLBACK_SECONDS):
+                await asyncio.to_thread(enqueue)
+                response = await poll
+    lease, = response.json()['requests']
+    assert [lease['id']] == enqueued and lease['lease_token']
 
 
 @pytest.mark.parametrize('reason', ['lost_hint', 'expiry'])
