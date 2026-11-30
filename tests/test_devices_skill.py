@@ -63,15 +63,16 @@ def test_devices_skill_commands_parse_and_stay_thin():
         assert capability in {"alarm", "reminder", "health"}
 
 
-def test_every_device_command_runs_at_the_editor_floor():
-    """Starting an Agent turn needs Editor, so the Skill's first step can never be refused.
+def test_device_commands_keep_the_floors_of_the_commands_they_replace():
+    """Editor as `vibe schedule` had, none for Health as `vibe mobile` had: no stricter floor (owner, 11-30).
 
     A leaf missing from the floor table is admitted as Owner only, which would
-    turn away the Editor Sessions the contract lets list and cancel items.
+    turn away the Editor Sessions that could use `vibe schedule`.
     """
     paths = [path for path, _parser in _leaves(cli.build_parser()) if path[:1] == ("device",)]
     assert ("device", "list") in paths and ("device", "health", "read") in paths
-    assert {cli._CLI_COMMAND_FLOORS.get(path) for path in paths} == {"editor"}
+    floors = {path: cli._CLI_COMMAND_FLOORS.get(path, "missing") for path in paths}
+    assert floors == {path: None if path[:2] == ("device", "health") else "editor" for path in paths}
 
 
 def _leaves(parser, path=()):

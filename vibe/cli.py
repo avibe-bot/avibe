@@ -22024,10 +22024,11 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("mcp-add",): "owner",
     ("mcp-discover",): "owner",
 }
-# Every `vibe device` leaf runs at the Editor floor (docs/plans/device-channel.md,
-# "Service consumed by the CLI"): only the owner's devices are listed, and starting an
-# Agent turn already needs Editor, so no Session that can call it is turned away.
-_CLI_COMMAND_FLOORS.update(dict.fromkeys(_device_leaf_paths(), "editor"))
+# `vibe device` keeps the floors of the commands it replaces (#4510): Editor, as `vibe schedule` had,
+# and none for Health, as `vibe mobile` had (the Health gate in vibe/cli_device.py decides there).
+_CLI_COMMAND_FLOORS.update(
+    {path: None if path[:2] == ("device", "health") else "editor" for path in _device_leaf_paths()}
+)
 
 #: Argv-level entry points the supervisor, the installer and the launch-at-login
 #: LaunchAgent use. They are not parser leaves, and they are Owner work: an
