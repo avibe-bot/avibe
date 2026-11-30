@@ -617,7 +617,6 @@ show_session_events = Table(
     Column("message_id", String, ForeignKey("messages.id", ondelete="SET NULL"), nullable=True),
     Column("delivery_id", String, nullable=True),
     Column("created_at", String, nullable=False),
-    Index("ix_show_session_events_replay", "session_id", "created_at", "id"),
     Index("ix_show_session_events_session_created", "session_id", "created_at"),
     Index("ix_show_session_events_type_created", "event_type", "created_at"),
 )
@@ -919,7 +918,6 @@ messages = Table(
     Index("ix_messages_session_created_id", "session_id", "created_at", "id"),
     Index("ix_messages_session_type_created_id", "session_id", "type", "created_at", "id"),
     Index("ix_messages_platform_session_created_id", "platform", "session_id", "created_at", "id"),
-    Index("ix_messages_unread_all_platforms", "type", "author", "read_at", "session_id"),
     Index("ix_messages_unread_session", "platform", "type", "author", "read_at", "session_id"),
     Index(
         "ix_messages_mark_read",
@@ -1964,9 +1962,6 @@ vault_audit = Table(
     Column("delivery", Text, nullable=True),
     Column("request_id", String, nullable=True),
     Column("grant_id", String, nullable=True),
-    Index("ix_vault_audit_ts_id", "ts", "id"),
-    Index("ix_vault_audit_secret_ts_id", "secret_name", "ts", "id"),
-    Index("ix_vault_audit_tombstone", "secret_name", "event", "ts", "id"),
     Index("ix_vault_audit_ts", "ts"),
     Index("ix_vault_audit_secret_ts", "secret_name", "ts"),
 )

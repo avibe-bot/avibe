@@ -1386,8 +1386,9 @@ def test_show_event_store_lists_after_cursor(isolated_state):
             plans = [[r[-1] for r in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params)] for sql, params in pages]
         assert len(plans) == 2
         for plan in plans:
-            assert any("SEARCH show_session_events USING INDEX ix_show_session_events_replay" in step for step in plan), plan
-            assert not any("TEMP B-TREE" in step for step in plan), plan
+            # Use the shipped (session_id, created_at) index. Sorting equal-ts
+            # ties is cheap; do not add a write-maintained index to remove it.
+            assert any("SEARCH show_session_events USING INDEX ix_show_session_events_session_created" in step for step in plan), plan
         assert any("created_at" in step.split("(", 1)[-1] for step in plans[1]), plans[1]
     finally:
         store.close()

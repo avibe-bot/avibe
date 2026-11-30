@@ -8185,9 +8185,13 @@ def list_audit(
         if secret_name is not None:
             query = query.where(vault_audit.c.secret_name == secret_name)
         if cursor is not None:
-            # Row-value comparison lets SQLite seek directly to the previous
-            # batch's composite key, including when many rows share its ts.
-            query = query.where(tuple_(vault_audit.c.ts, vault_audit.c.id) < cursor)
+            cursor_ts, cursor_id = cursor
+            query = query.where(
+                or_(
+                    vault_audit.c.ts < cursor_ts,
+                    and_(vault_audit.c.ts == cursor_ts, vault_audit.c.id < cursor_id),
+                )
+            )
         batch = [dict(row) for row in conn.execute(query.limit(batch_size)).mappings()]
         if not batch:
             break

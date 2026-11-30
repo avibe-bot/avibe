@@ -2744,13 +2744,18 @@ def test_unread_second_type_seeks_pending_rows_without_analyze(isolated_state, m
         _seed_titled_session(conn, scope, "s", "s")
         for kind in ("result", "error", "output"):
             _insert_msg(conn, scope, "s", "agent", kind, "2026-05-30T10:00:00Z", read=False, msg_type=kind)
+        from storage.models import messages
+        conn.execute(messages.update().where(messages.c.content_text == "error").values(platform="legacy"))
         statements = []
         event.listen(conn, "before_cursor_execute", lambda _, __, sql, params, *args: statements.append((sql, params)))
-        assert messages_service.unread_counts_by_session(conn, platform=platform, scope_ids=[scope] if scoped else None) == {"s": 2}
+        expected = 2 if platform is None else 1
+        assert messages_service.unread_counts_by_session(conn, platform=platform, scope_ids=[scope] if scoped else None) == {"s": expected}
         for sql, params in list(statements):
             steps = [row[-1] for row in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params)]
             assert any("SEARCH messages" in step and "type=? AND author=? AND read_at=?" in step for step in steps), steps
             if scoped:
                 assert any("SEARCH messages" in step and "session_id=?" in step for step in steps), steps
-            assert not any("SCAN " in step or "TEMP B-TREE" in step for step in steps), steps
+            assert not any("SCAN messages" in step or "SCAN agent_sessions" in step or "TEMP B-TREE" in step for step in steps), steps
+            if platform is None:
+                assert any("platform>?" in step for step in steps), steps
     engine.dispose()

@@ -17,7 +17,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any, Iterable, Mapping, Optional
 
-from sqlalchemy import and_, bindparam, case, delete, func, literal, or_, select, update
+from sqlalchemy import and_, bindparam, case, delete, func, literal, or_, select, text, update
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import DatabaseError
 
@@ -1520,6 +1520,22 @@ def unread_message_predicates() -> tuple[Any, ...]:
     return (*catalog, workspace)
 
 
+def _unread_platform_filter(platform: str | None):
+    if platform is not None:
+        return messages.c.platform == platform
+    # The unread index begins with platform. Discover its actual keys (including
+    # legacy platforms) by seeking the next one, not by reading every message
+    # for SELECT DISTINCT. Keep discovery and counting in the same statement.
+    return messages.c.platform.in_(text("""
+        WITH RECURSIVE platforms(p) AS (
+            SELECT min(platform) FROM messages
+            UNION ALL
+            SELECT (SELECT min(platform) FROM messages WHERE platform > p)
+            FROM platforms WHERE p IS NOT NULL
+        ) SELECT p FROM platforms WHERE p IS NOT NULL
+    """))
+
+
 def _session_not_excluded():
     # Keep unplaced and legacy orphan messages. Probe the Session of an unread
     # row by primary key rather than rebuilding every excluded Session id.
@@ -1556,11 +1572,9 @@ def unread_counts(
 
     query = (
         select(messages.c.scope_id, func.count())
-        .where(messages.c.scope_id.is_not(None), _session_not_excluded())
+        .where(messages.c.scope_id.is_not(None), _session_not_excluded(), _unread_platform_filter(platform))
         .group_by(messages.c.scope_id)
     )
-    if platform is not None:
-        query = query.where(messages.c.platform == platform)
     if allowed_scope_ids is not None:
         query = query.where(messages.c.scope_id.in_(allowed_scope_ids))
     hidden = _hidden_ids(hidden_session_ids)
@@ -1595,13 +1609,11 @@ def unread_counts_by_session(
 
     query = (
         select(messages.c.session_id, func.count())
-        .where(messages.c.session_id.is_not(None), _session_not_excluded())
-        .group_by(messages.c.session_id)
+        .where(messages.c.session_id.is_not(None), _session_not_excluded(), _unread_platform_filter(platform))
+        .group_by(messages.c.platform, messages.c.session_id)
     )
     if only_session:
         query = query.where(messages.c.session_id == only_session)
-    if platform is not None:
-        query = query.where(messages.c.platform == platform)
     if allowed_scope_ids is not None:
         query = query.where(
             messages.c.session_id.in_(select(agent_sessions.c.id).where(
