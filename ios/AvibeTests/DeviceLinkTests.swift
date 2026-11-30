@@ -500,6 +500,21 @@ final class DeviceLinkTests: XCTestCase {
         XCTAssertNil(store.records.first?.candidate)
     }
 
+    /// The link was rotated or replaced between the code and the redeem: its
+    /// own reason (the page starts one fresh attempt), nothing installed. Any
+    /// other 409 is still "ineligible".
+    func testALinkChangedBetweenCodeAndRedeemIsNamed() async throws {
+        for (code, reason) in [("link_changed", "link_changed"), ("something_else", "ineligible")] {
+            store.state = DeviceLinkState()
+            let coordinator = makeCoordinator()
+            let (attempt, _) = try await challenge(coordinator, context())
+            channel.respond = { _ in DeviceChannelResponse(status: 409, body: ["ok": false, "code": code], retryAfter: nil) }
+            let body = try answer(await coordinator.redeem(context(), attempt: attempt, code: self.code, isCurrent: isLive))
+            XCTAssertEqual(body["reason"] as? String, reason, code)
+            XCTAssertNil(store.records.first?.candidate, code)
+        }
+    }
+
     func testAdoptionCarriesTheHealthBearer() async throws {
         let coordinator = makeCoordinator()
         let (attempt, _) = try await challenge(coordinator, context())

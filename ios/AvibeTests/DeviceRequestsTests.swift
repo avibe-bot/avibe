@@ -374,6 +374,25 @@ final class DeviceRequestsTests: XCTestCase {
         XCTAssertEqual(try results.load().count, 1, "the one not yet sent is kept")
     }
 
+    /// A typed refusal of the request itself on progress says nothing is
+    /// wrong with the link: no backoff, so the next claim is not delayed.
+    func testATypedProgressRefusalDoesNotBackTheLinkOff() async throws {
+        let loop = makeLoop()
+        let claim = try XCTUnwrap(DeviceRequestClaim.parse(claimBody(), link: try use()))
+        for (status, body) in [
+            (404, ["ok": false, "code": "request_not_found"]), (409, ["ok": false, "code": "claim_mismatch"]),
+            (410, ["ok": false, "code": "request_terminal"]),
+        ] as [(Int, [String: Any])] {
+            channel.respond = { _ in DeviceChannelResponse(status: status, body: body, retryAfter: nil) }
+            await loop.reporter.presented(claim)
+            XCTAssertEqual(loop.failureCount(of: "instance-1"), 0, "\(status)")
+        }
+        // Anything that is not that typed answer still backs the link off.
+        channel.respond = { _ in DeviceChannelResponse(status: 500, body: nil, retryAfter: nil) }
+        await loop.reporter.presented(claim)
+        XCTAssertEqual(loop.failureCount(of: "instance-1"), 1)
+    }
+
     func testAKeptReceiptsLeaseIsNotClaimedAgain() async throws {
         let handler = RecordingHandler()
         let loop = makeLoop(handler: handler)
@@ -555,6 +574,9 @@ final class DeviceRequestsTests: XCTestCase {
         for (status, body) in [
             (202, nil), (200, ["html": true]), (404, nil), (409, nil), (200, ["state": "waiting_for_device"]),
             (409, ["ok": false, "code": "temporary"]), (404, ["ok": false, "code": "receipt_conflict"]),
+            // Only the typed pairs settle: not a bare 410, nor a code at another status.
+            (410, nil), (410, ["ok": false, "code": "receipt_conflict"]), (409, ["ok": false, "code": "request_terminal"]),
+            (410, ["code": "request_terminal"]),
         ] as [(Int, [String: Any]?)] {
             channel.respond = { _ in DeviceChannelResponse(status: status, body: body, retryAfter: nil) }
             _ = await DeviceRequestReporterProbe.settle(loop, claim, ["state": "scheduled"])
@@ -565,6 +587,10 @@ final class DeviceRequestsTests: XCTestCase {
         for (status, body) in [
             (200, ["state": "done"]), (404, ["ok": false, "code": "request_not_found"]),
             (409, ["ok": false, "code": "receipt_conflict"]),
+            // Over with no receipt kept, or under a lease that is no longer the request's: never acceptable.
+            (410, ["ok": false, "code": "request_terminal"]), (409, ["ok": false, "code": "claim_mismatch"]),
+            // A late receipt for a create canceled meanwhile is taken as evidence: an ordinary accepted result.
+            (200, ["state": "canceled"]),
         ] as [(Int, [String: Any])] {
             channel.respond = { _ in DeviceChannelResponse(status: status, body: body, retryAfter: nil) }
             _ = await DeviceRequestReporterProbe.settle(loop, claim, ["state": "scheduled"])
