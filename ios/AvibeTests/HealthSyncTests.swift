@@ -3653,7 +3653,7 @@ final class HealthSyncTests: XCTestCase {
         XCTAssertTrue(fixture.coordinator.isOnLink)
         XCTAssertEqual(fixture.coordinator.currentGrantID, Self.linkGrant)
         let upload = try XCTUnwrap(fixture.uploader.uploads.first)
-        XCTAssertEqual(fixture.uploader.payload(upload)["grant_id"] as? String, Self.linkGrant)
+        XCTAssertEqual(upload.grant, Self.linkGrant, "the window was read and stamped under the grant")
         XCTAssertTrue(fixture.client.calls.isEmpty, "nothing went to the legacy paths")
     }
 
@@ -5147,6 +5147,8 @@ final class HealthFakeUploader: HealthUploading {
         let id: String
         let file: URL
         let sequence: NSNumber
+        /// The grant the body carried when it was sent (the file is gone once it is acknowledged).
+        var grant: String? = nil
     }
     var onComplete: (@MainActor (String, Result<[String: Any], Error>) async -> Void)?
     var autoAcknowledge = false
@@ -5158,7 +5160,7 @@ final class HealthFakeUploader: HealthUploading {
         guard let sequence = payload?["device_seq"] as? NSNumber else {
             throw HealthSyncError.code("invalid_payload")
         }
-        let upload = Upload(id: id, file: file, sequence: sequence)
+        let upload = Upload(id: id, file: file, sequence: sequence, grant: payload?["grant_id"] as? String)
         uploads.append(upload)
         if autoAcknowledge {
             await acknowledge(upload)
