@@ -135,27 +135,50 @@ def test_rotation_preflight_pins_snapshot_and_writer_rechecks(channel,monkeypatc
             assert known(db,token,int(time.time()))['device_id'] == 'phone'
 
 
-@pytest.mark.parametrize('bulk',[False,True])
-def test_settings_signout_busy_acquisition_is_not_acknowledged(install,monkeypatch,bulk):
+@pytest.mark.parametrize('failure', ['checkout', 'open', 'busy'])
+@pytest.mark.parametrize('entry', ['single', 'bulk', 'schedule'])
+def test_settings_writer_entry_failure_is_not_acknowledged(install,monkeypatch,entry,failure):
+    from contextlib import contextmanager
+    import sqlite3
+    from types import SimpleNamespace
+    from sqlalchemy.exc import TimeoutError as PoolTimeout
     from storage.db import get_cached_sqlite_engine
+    from tests.ui_server_test_helpers import csrf_headers
     pair_health_install(install,monkeypatch)
     owner, _, _ = phone(install,'owner-a')
     _, _, target = phone(install,'owner-b')
     browser = client(owner)
     monkeypatch.setattr(device_channel_release,'SHIPS_V1',True)
-    acquire = registry.begin_registry_write
     attempts = []
-    def contend(conn):
-        with write(get_cached_sqlite_engine()) as holder:
+    @contextmanager
+    def enter():
+        attempts.append(True)
+        if failure == 'checkout':
+            raise PoolTimeout('checkout detail must stay private')
+        if failure == 'open':
+            raise sqlite3.OperationalError('open detail must stay private')
+        with write(get_cached_sqlite_engine()) as holder, get_cached_sqlite_engine().begin() as conn:
             assert holder.connection.driver_connection is not conn.connection.driver_connection
             conn.exec_driver_sql('PRAGMA busy_timeout=0')
-            attempts.append(True)
-            acquire(conn)
-    monkeypatch.setattr(registry,'begin_registry_write',contend)
-    response = sign_out(browser,'sign-out-others' if bulk else target+'/sign-out')
+            yield conn  # real competing writer: the boundary's BEGIN IMMEDIATE fails
+    monkeypatch.setattr(registry,'get_cached_sqlite_engine',lambda: SimpleNamespace(begin=enter))
+    if entry == 'schedule':
+        response = browser.put('/api/devices/'+target+'/schedule', json={'on':False}, base_url=ORIGIN,
+                               headers=csrf_headers(browser,ORIGIN))
+    else:
+        response = sign_out(browser,'sign-out-others' if entry == 'bulk' else target+'/sign-out')
     assert attempts == [True] and response.status_code == 503
     assert response.get_json() == {'error':'instance_eligibility_unavailable'}
     assert any(r['id']==target for r in browser.get('/api/devices',base_url=ORIGIN).get_json()['mine'])
+
+
+def test_settings_writer_leaves_operation_errors_unchanged(engine):
+    import sqlite3
+    error = sqlite3.OperationalError('operation, not checkout')
+    with pytest.raises(sqlite3.OperationalError) as raised, registry.settings_writer() as conn:
+        assert conn.connection.driver_connection.in_transaction
+        raise error
+    assert raised.value is error
 
 
 @pytest.mark.parametrize('cancel',[False, True])

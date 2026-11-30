@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
@@ -12,11 +13,12 @@ import sqlite3
 import math
 from sqlalchemy import and_, case, func, literal_column, or_, select
 from sqlalchemy.dialects import sqlite
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 from sqlalchemy.dialects.sqlite import insert
 
 from core.mobile_health_contract import ChannelRegistryUnavailable, MobileError
 from storage import device_registry
+from storage.db import get_cached_sqlite_engine
 from storage.models import (
     device_channel_codes as codes, device_channel_links as links, device_channel_digests as digests,
     device_channel_observations as observations, remote_device_sessions as sessions,
@@ -212,12 +214,16 @@ def known_code(conn, raw, now, kind='link'):
     return row
 
 
-def begin_registry_write(conn):
-    """Settings channel-backed operations: no admission exists without the writer."""
-    try:
-        conn.exec_driver_sql('BEGIN IMMEDIATE')
-    except (DBAPIError, sqlite3.DatabaseError):
-        raise ChannelRegistryUnavailable() from None
+@contextmanager
+def settings_writer():
+    """Translate only acquisition errors; the operation owns its errors and disposition."""
+    with ExitStack() as transaction:
+        try:
+            conn = transaction.enter_context(get_cached_sqlite_engine().begin())
+            conn.exec_driver_sql('BEGIN IMMEDIATE')
+        except (SQLAlchemyError, sqlite3.Error, OSError):
+            raise ChannelRegistryUnavailable() from None
+        yield conn
 
 
 def known_device(conn, credential, now):

@@ -10517,12 +10517,15 @@ def device_function(device_id):
         return jsonify({'error':'invalid_device_function'}),400
     kind = 'unlinkedHealth' if request.path.startswith('/api/devices/unlinked-health/') else request.path.split('/')[4]
     try:
-        with get_cached_sqlite_engine().begin() as conn:
+        channel_writer = request.method != 'GET' and device_channel_release.SHIPS_V1
+        if channel_writer:
+            from storage.device_channel_registry import settings_writer
+            transaction = settings_writer()
+        else:
+            transaction = get_cached_sqlite_engine().begin()
+        with transaction as conn:
             now = int(time.time())
-            if request.method != 'GET' and device_channel_release.SHIPS_V1:
-                from storage.device_channel_registry import begin_registry_write
-                begin_registry_write(conn)
-            else:
+            if not channel_writer:
                 conn.exec_driver_sql('BEGIN' if request.method=='GET' else 'BEGIN IMMEDIATE')
             if request.method=='GET':
                 rows,_,_ = device_catalog.snapshot(conn,viewer,*scope,now,health_identity=health_identity)
