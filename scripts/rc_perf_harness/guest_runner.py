@@ -751,6 +751,26 @@ def _verify_hmr_participation(workload_payload: dict, viewers_payload: dict) -> 
     return checks
 
 
+def _seed_hmr_fixture(page_dir: Path, page_label: str) -> None:
+    """Write a deterministic, renderable src/pages/Home.tsx imported by index.tsx.
+
+    Frozen workload.py appends comments to src/pages/Home.tsx every 5th cycle.
+    Re-seeding Home.tsx and wiring index.tsx to re-export it guarantees that the
+    first and every subsequent RC run start from identical bytes and exercise
+    real Vite HMR invalidation on the displayed landing route.
+    """
+    pages_dir = page_dir / "src" / "pages"
+    pages_dir.mkdir(parents=True, exist_ok=True)
+    safe_label = json.dumps(page_label)
+    (pages_dir / "Home.tsx").write_text(
+        f"export default function Home() {{\n"
+        f"  return <main data-rc-perf-page={safe_label}>RC Perf Fixture {page_label}</main>\n"
+        f"}}\n",
+        encoding="utf-8",
+    )
+    (pages_dir / "index.tsx").write_text('export { default } from "./Home"\n', encoding="utf-8")
+
+
 def _require_frozen_port(port: int) -> None:
     if port != DEFAULT_UI_PORT:
         raise ValueError(
@@ -821,18 +841,23 @@ def _cmd_setup(args: argparse.Namespace) -> int:
 
     # Reuse existing 3 Show pages if already created on disk.
     reuse_pages = False
+    existing_pages: list[str] = []
     if PAGES_PATH.is_file():
         try:
-            existing_pages = json.loads(PAGES_PATH.read_text(encoding="utf-8")).get("pages") or []
-            if len(existing_pages) == 3 and all(
-                (Path("/home/avibe/.avibe/show") / sid / "src/pages/Home.tsx").is_file()
-                for sid in existing_pages
+            raw_pages = json.loads(PAGES_PATH.read_text(encoding="utf-8")).get("pages") or []
+            if len(raw_pages) == 3 and all(
+                (Path("/home/avibe/.avibe/show") / str(sid) / "src" / "App.tsx").is_file()
+                for sid in raw_pages
             ):
+                existing_pages = [str(sid) for sid in raw_pages]
                 reuse_pages = True
         except Exception:
             reuse_pages = False
 
-    if not reuse_pages:
+    if reuse_pages:
+        for idx, sid in enumerate(existing_pages, start=1):
+            _seed_hmr_fixture(Path("/home/avibe/.avibe/show") / sid, f"rc4-page-{idx}")
+    else:
         def _local(method: str, path: str, body: dict | None = None) -> tuple[int, str]:
             conn = http.client.HTTPConnection("127.0.0.1", args.port, timeout=120)
             headers = {
@@ -875,6 +900,7 @@ def _cmd_setup(args: argparse.Namespace) -> int:
             if proc.returncode != 0:
                 print(f"vibe show path failed for {sid}: {(proc.stdout + proc.stderr)[:300]}", file=sys.stderr)
                 return 1
+            _seed_hmr_fixture(Path("/home/avibe/.avibe/show") / sid, f"rc4-page-{idx}")
             pages.append(sid)
         PAGES_PATH.write_text(json.dumps({"project_id": project_id, "pages": pages}), encoding="utf-8")
 

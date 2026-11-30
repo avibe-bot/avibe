@@ -197,6 +197,11 @@ def _install_probe() -> None:
                         }
                     )
 
+    def _record_hook_error(key: str, reason: str) -> None:
+        with lock:
+            hook_errors: dict[str, str] = state["hook_errors"]  # type: ignore[assignment]
+            hook_errors[key] = reason[:200]
+
     def _patch_v2_config(mod: object) -> None:
         cls = getattr(mod, "V2Config", None)
         if cls is not None and "load" in cls.__dict__:
@@ -208,6 +213,8 @@ def _install_probe() -> None:
                 return orig_load(klass, *a, **kw)
 
             cls.load = classmethod(load)
+        else:
+            _record_hook_error("config.v2_config.V2Config.load", "hook not applied: missing attribute")
 
         orig_mig = getattr(mod, "_migrate_config_payload_on_load", None)
         if orig_mig is not None:
@@ -218,12 +225,18 @@ def _install_probe() -> None:
                 return orig_mig(*a, **kw)
 
             setattr(mod, "_migrate_config_payload_on_load", mig)
+        else:
+            _record_hook_error(
+                "config.v2_config._migrate_config_payload_on_load",
+                "hook not applied: missing attribute",
+            )
 
     def _patch_storage_db(mod: object) -> None:
         from sqlalchemy import event as sa_event
 
         orig_create = getattr(mod, "create_sqlite_engine", None)
         if orig_create is None:
+            _record_hook_error("storage.db.create_sqlite_engine", "hook not applied: missing attribute")
             return
 
         def wrapped_create(*a, **kw):  # noqa: ANN002, ANN003
@@ -267,9 +280,11 @@ def _install_probe() -> None:
     def _patch_mobile_store(mod: object) -> None:
         cls = getattr(mod, "MobileStore", None)
         if cls is None:
+            _record_hook_error("storage.mobile_store.MobileStore", "hook not applied: missing class")
             return
         orig_tx = getattr(cls, "transaction", None)
         if orig_tx is None:
+            _record_hook_error("storage.mobile_store.MobileStore.transaction", "hook not applied: missing attribute")
             return
 
         @contextlib.contextmanager

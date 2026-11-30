@@ -1161,6 +1161,32 @@ def test_record_cleans_up_on_push_measure_sigterm_and_warns_on_cleanup_failures(
     assert "Temporary hold left in place" in err_d
     assert "hold:user.avibe-regression.hold.owner=" not in events_d
 
+    # Case E: drop-in removal raises RegressionError (e.g. command timeout) -> loud warning AND temp hold retained.
+    events_e: list[str] = []
+
+    class DropinRmTimeoutRunner:
+        def __init__(self, *, dry_run: bool = False) -> None:
+            self.dry_run = dry_run
+
+        def run(self, command, **kwargs):
+            joined = " ".join(command)
+            if "config set" in joined:
+                events_e.append("hold:" + " ".join(c for c in command if "hold.owner=" in c))
+            elif "guest_runner.py measure" in joined:
+                raise reg.RegressionError("measure failed")
+            elif "rm -f /etc/systemd/system" in joined:
+                events_e.append("rm_dropin_timeout")
+                raise reg.RegressionError("Command timed out after 30 seconds")
+            return subprocess.CompletedProcess(list(command), 0, "", "")
+
+    capsys.readouterr()
+    monkeypatch.setattr(reg, "Runner", DropinRmTimeoutRunner)
+    assert perf.main(["record", "--rc-tag", "gh-v3.5.0rc4", "--slug", "rc-perf", "--out", str(tmp_path / "e.json")]) == 1
+    err_e = capsys.readouterr().err
+    assert "WARNING: Cleanup failed" in err_e
+    assert "Temporary hold left in place" in err_e
+    assert "hold:user.avibe-regression.hold.owner=" not in events_e
+
 
 def test_guest_measure_terminates_children_on_sigterm(
     tmp_path: Path,
@@ -1224,3 +1250,24 @@ def test_guest_measure_terminates_children_on_sigterm(
     assert exc_info.value.code == 128 + int(signal.SIGTERM)
     assert ("workload", int(signal.SIGTERM)) in terminated
     assert ("viewers", int(signal.SIGTERM)) in terminated
+
+
+def test_guest_seed_hmr_fixture_creates_renderable_home_and_resets_between_runs(tmp_path: Path) -> None:
+    page_dir = tmp_path / "show_ses1"
+    (page_dir / "src" / "pages").mkdir(parents=True)
+    (page_dir / "src" / "pages" / "index.tsx").write_text("export default function Old() { return null }\n")
+
+    guest_runner._seed_hmr_fixture(page_dir, "rc4-page-1")
+    home_path = page_dir / "src" / "pages" / "Home.tsx"
+    index_path = page_dir / "src" / "pages" / "index.tsx"
+    initial_home = home_path.read_text(encoding="utf-8")
+    assert "export default function Home()" in initial_home
+    assert 'export { default } from "./Home"' in index_path.read_text(encoding="utf-8")
+
+    # Simulate frozen workload.py appending HMR edits during a run, then re-seed for next RC.
+    with home_path.open("a", encoding="utf-8") as fh:
+        fh.write("\n// rc4 hmr edit 4\n")
+    assert "// rc4 hmr edit 4" in home_path.read_text(encoding="utf-8")
+
+    guest_runner._seed_hmr_fixture(page_dir, "rc4-page-1")
+    assert home_path.read_text(encoding="utf-8") == initial_home

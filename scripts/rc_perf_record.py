@@ -1026,80 +1026,99 @@ def _cmd_record(args: argparse.Namespace) -> int:
                 # Ignore termination signals during cleanup so drop-in removal and hold release complete.
                 for sig in watched_sigs:
                     signal.signal(sig, signal.SIG_IGN)
-                dropin_clean = True
+                needs_probe_cleanup = probe_installed and not args.keep_probe
+                dropin_clean = not needs_probe_cleanup
                 try:
-                    if probe_installed and not args.keep_probe:
-                        res_rm = _incus_exec(
-                            runner,
-                            args.remote,
-                            target,
-                            ["rm", "-f", SYSTEMD_DROPIN_PATH],
-                            check=False,
-                            timeout=30.0,
-                        )
-                        if res_rm.returncode != 0:
+                    if needs_probe_cleanup:
+                        try:
+                            res_rm = _incus_exec(
+                                runner,
+                                args.remote,
+                                target,
+                                ["rm", "-f", SYSTEMD_DROPIN_PATH],
+                                check=False,
+                                timeout=30.0,
+                            )
+                            if res_rm.returncode != 0:
+                                print(
+                                    f"WARNING: Failed to remove probe drop-in {SYSTEMD_DROPIN_PATH} on "
+                                    f"{target.project}/{target.instance} (exit {res_rm.returncode}); "
+                                    "retaining temporary hold so the instrumented service is not reused silently.",
+                                    file=sys.stderr,
+                                )
+                            res_reload = _incus_exec(
+                                runner,
+                                args.remote,
+                                target,
+                                ["systemctl", "daemon-reload"],
+                                check=False,
+                                timeout=30.0,
+                            )
+                            if res_reload.returncode != 0:
+                                print(
+                                    f"WARNING: systemctl daemon-reload failed during cleanup on "
+                                    f"{target.project}/{target.instance} (exit {res_reload.returncode}).",
+                                    file=sys.stderr,
+                                )
+                            res_restart = _incus_exec(
+                                runner,
+                                args.remote,
+                                target,
+                                ["systemctl", "restart", reg.SERVICE_NAME],
+                                check=False,
+                                timeout=90.0,
+                            )
+                            if res_restart.returncode != 0:
+                                print(
+                                    f"WARNING: Failed to restart {reg.SERVICE_NAME} during cleanup on "
+                                    f"{target.project}/{target.instance} (exit {res_restart.returncode}).",
+                                    file=sys.stderr,
+                                )
+                            elif not args.dry_run:
+                                try:
+                                    _wait_guest_health(runner, args.remote, target, int(args.ui_port))
+                                except Exception as exc:
+                                    print(
+                                        f"WARNING: {reg.SERVICE_NAME} did not pass /health after cleanup on "
+                                        f"{target.project}/{target.instance}: {exc}",
+                                        file=sys.stderr,
+                                    )
+                            dropin_clean = (
+                                res_rm.returncode == 0
+                                and res_reload.returncode == 0
+                                and res_restart.returncode == 0
+                            )
+                        except (reg.RegressionError, OSError) as exc:
                             dropin_clean = False
                             print(
-                                f"WARNING: Failed to remove probe drop-in {SYSTEMD_DROPIN_PATH} on "
-                                f"{target.project}/{target.instance} (exit {res_rm.returncode}); "
+                                f"WARNING: Cleanup failed on {target.project}/{target.instance}: {exc}; "
                                 "retaining temporary hold so the instrumented service is not reused silently.",
                                 file=sys.stderr,
                             )
-                        res_reload = _incus_exec(
-                            runner,
-                            args.remote,
-                            target,
-                            ["systemctl", "daemon-reload"],
-                            check=False,
-                            timeout=30.0,
-                        )
-                        if res_reload.returncode != 0:
-                            dropin_clean = False
-                            print(
-                                f"WARNING: systemctl daemon-reload failed during cleanup on "
-                                f"{target.project}/{target.instance} (exit {res_reload.returncode}).",
-                                file=sys.stderr,
-                            )
-                        res_restart = _incus_exec(
-                            runner,
-                            args.remote,
-                            target,
-                            ["systemctl", "restart", reg.SERVICE_NAME],
-                            check=False,
-                            timeout=90.0,
-                        )
-                        if res_restart.returncode != 0:
-                            dropin_clean = False
-                            print(
-                                f"WARNING: Failed to restart {reg.SERVICE_NAME} during cleanup on "
-                                f"{target.project}/{target.instance} (exit {res_restart.returncode}).",
-                                file=sys.stderr,
-                            )
-                        elif not args.dry_run:
-                            try:
-                                _wait_guest_health(runner, args.remote, target, int(args.ui_port))
-                            except Exception as exc:
-                                print(
-                                    f"WARNING: {reg.SERVICE_NAME} did not pass /health after cleanup on "
-                                    f"{target.project}/{target.instance}: {exc}",
-                                    file=sys.stderr,
-                                )
                 finally:
                     if established_temp_hold:
                         if not dropin_clean:
                             print(
                                 f"WARNING: Temporary hold left in place on {target.project}/{target.instance} "
-                                f"because probe drop-in {SYSTEMD_DROPIN_PATH} could not be removed.",
+                                f"because probe drop-in {SYSTEMD_DROPIN_PATH} cleanup did not complete.",
                                 file=sys.stderr,
                             )
                         else:
-                            res_rel = _set_instance_hold_values(
-                                runner, args.remote, target, ("", "", ""), check=False
-                            )
-                            if res_rel.returncode != 0:
+                            try:
+                                res_rel = _set_instance_hold_values(
+                                    runner, args.remote, target, ("", "", ""), check=False
+                                )
+                                if res_rel.returncode != 0:
+                                    print(
+                                        f"WARNING: Failed to release temporary hold on "
+                                        f"{target.project}/{target.instance} (exit {res_rel.returncode}); "
+                                        "release manually with scripts/incus_regression.py release.",
+                                        file=sys.stderr,
+                                    )
+                            except (reg.RegressionError, OSError) as exc:
                                 print(
                                     f"WARNING: Failed to release temporary hold on "
-                                    f"{target.project}/{target.instance} (exit {res_rel.returncode}); "
+                                    f"{target.project}/{target.instance}: {exc}; "
                                     "release manually with scripts/incus_regression.py release.",
                                     file=sys.stderr,
                                 )
