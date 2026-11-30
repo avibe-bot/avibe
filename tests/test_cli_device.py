@@ -30,6 +30,14 @@ class FakeService:
     def invocation(self):
         return "ctx"
 
+    def run_with_output(self, write, command, *args, **kwargs):
+        # The real wrapper settles an owed callback only once ``write`` has returned.
+        self.outputs = getattr(self, "outputs", 0)
+        response = command(*args, **kwargs)
+        write(response)
+        self.outputs += 1
+        return "not for printing"
+
     def __getattr__(self, name):
         def call(*args, **kwargs):
             self.calls.append((name, args[1:], kwargs))
@@ -276,3 +284,26 @@ def test_a_refused_account_gets_the_health_refusal_before_parsing(monkeypatch, c
     assert exit_info.value.code == 1
     assert (body["code"], body["error"], body["next"]) == (
         authority.HEALTH_AUTHORITY_REQUIRED, authority.HEALTH_AUTHORITY_MESSAGE, authority.HEALTH_AUTHORITY_NEXT)
+
+
+@pytest.mark.parametrize(
+    ("line", "answer", "owes_output"),
+    [
+        ("vibe device alarm create --title 'Wake up' --at 2026-12-01T07:00", "create_request", True),
+        ("vibe device reminder cancel dreq_1 --wait 30", "cancel_item", True),
+        ("vibe device request wait dreq_1", "wait_request", True),
+        ("vibe device health connect", "create_request", True),
+        ("vibe device request show dreq_1", "show_request", False),
+        ("vibe device alarm list", "list_items", False),
+    ],
+)
+def test_calls_that_may_owe_a_callback_write_their_output_through_the_service(monkeypatch, capsys, line, answer,
+                                                                                owes_output):
+    """The service settles a callback only when the command's own output was written (#4570)."""
+
+    shape = {"list_items": {"items": []}}.get(answer) or request(
+        capability="alarm", operation="alarm.create", state="done", notified=True)
+    service = FakeService(**{answer: shape})
+    code, body, out = run(monkeypatch, capsys, line, service)
+    assert code == 0 and body["ok"] and "not for printing" not in out.out
+    assert getattr(service, "outputs", 0) == (1 if owes_output else 0)

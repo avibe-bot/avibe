@@ -66,8 +66,25 @@ class Capability:
     #: ``next`` for errors only this capability raises, over ``ERROR_NEXT``; an
     #: ``"<code>:<reason>"`` key applies to one reason only.
     error_next: dict[str, str] = field(default_factory=dict)
-    #: ``run(service, ctx, args) -> (kind, body)``: one verb against the service.
+    #: ``run(service, ctx, args) -> Call``: one verb against the service.
     run: Callable | None = None
+
+
+@dataclass(frozen=True)
+class Call:
+    """One service call and how its result is shown.
+
+    ``owes_output``: a call that may leave a callback owed (create, cancel, wait) runs through
+    ``devices.run_with_output``, which settles that callback only once this output is written.
+    ``finish`` turns the service's answer into the body shown; it runs before the write.
+    """
+
+    kind: str
+    fn: Callable
+    args: tuple = ()
+    kwargs: dict = field(default_factory=dict)
+    owes_output: bool = False
+    finish: Callable | None = None
 
 
 # --- alarm and reminder -----------------------------------------------------------
@@ -161,12 +178,12 @@ def _run_timed(noun: str):
             fields = {"title": args.title, "at": args.at}
             if args.time_zone:
                 fields["time_zone"] = args.time_zone
-            return "device_request", service.create_request(
-                ctx, f"{noun}.create", fields, device=args.device, wait=args.wait
-            )
+            return Call("device_request", service.create_request, (ctx, f"{noun}.create", fields),
+                        {"device": args.device, "wait": args.wait}, owes_output=True)
         if args.device_verb == "list":
-            return "device_items", service.list_items(ctx, noun, device=args.device)
-        return "device_request", service.cancel_item(ctx, noun, args.request_id, wait=args.wait)
+            return Call("device_items", service.list_items, (ctx, noun), {"device": args.device})
+        return Call("device_request", service.cancel_item, (ctx, noun, args.request_id), {"wait": args.wait},
+                    owes_output=True)
 
     return run
 
@@ -395,21 +412,28 @@ def max_age_seconds(value: str | None) -> float | None:
 def _run_health(service, ctx, args):
     verb = args.device_verb
     if verb == "status":
-        return "health", service.health_status(ctx)
+        return Call("health", service.health_status, (ctx,))
     if verb == "connect":
-        return "device_request", service.create_request(ctx, "health.connect", {}, device=args.device, wait=args.wait)
+        return Call("device_request", service.create_request, (ctx, "health.connect", {}),
+                    {"device": args.device, "wait": args.wait}, owes_output=True)
     if verb == "disconnect":
-        return "health", service.erase_health(ctx) if args.erase else service.disconnect_health(ctx, device=args.device)
+        if args.erase:
+            return Call("health", service.erase_health, (ctx,))
+        return Call("health", service.disconnect_health, (ctx,), {"device": args.device})
     names = health_metrics(args.metric)
     window = health_window(args)
     max_age = max_age_seconds(args.max_age)
-    refresh = None
-    if args.refresh:
-        refresh = service.create_request(ctx, "health.refresh", {"metrics": names}, wait=args.wait)["request"]
-    body = service.health_read(ctx, names, **window, by=args.by, max_age=max_age)
-    if refresh is not None and refresh.get("state") != "done":
-        body = {**body, "refresh": refresh}
-    return "health", body
+
+    def read(refresh=None):
+        body = service.health_read(ctx, names, **window, by=args.by, max_age=max_age)
+        request = (refresh or {}).get("request")
+        return {**body, "refresh": request} if request and request.get("state") != "done" else body
+
+    if not args.refresh:
+        return Call("health", read)
+    # The stored data is read after the refresh settles or returns, and shown in the same output.
+    return Call("health", service.create_request, (ctx, "health.refresh", {"metrics": names}), {"wait": args.wait},
+                owes_output=True, finish=read)
 
 
 HEALTH = Capability(
@@ -768,21 +792,26 @@ def dispatch_health_cli(argv: list[str]) -> int:
         return 1
 
 
-def cmd_device(args) -> int:
+def emit(payload: dict) -> None:
+    """Write one envelope and flush it: for a call that owes output, this write is the acknowledgement."""
+
     from vibe.cli import _json_text
 
-    payload = execute(args)
     stream = sys.stdout if payload["ok"] else sys.stderr
-    print(_json_text(payload, stream=stream), file=stream)
-    return 0 if payload["ok"] else 1
+    print(_json_text(payload, stream=stream), file=stream, flush=True)
 
 
-def execute(args) -> dict:
-    """One ``vibe device`` command as its output envelope, ``next`` included."""
+def cmd_device(args) -> int:
+    return execute(args, emit)
+
+
+def execute(args, write: Callable[[dict], None]) -> int:
+    """Run one ``vibe device`` command and write its envelope, ``next`` included, exactly once."""
 
     refused = refuse_combination(args)
     if refused is not None:
-        return refused
+        write(refused)
+        return 1
     capability = _BY_NAME.get(args.device_command)
     try:
         service = _service()
@@ -790,15 +819,28 @@ def execute(args) -> dict:
         # The service itself leaves Health out of `list` and refuses Health requests for a caller
         # the Health gate refuses; Health commands run that gate here first.
         if args.device_command == "list":
-            return success_payload("device_list", present_devices(service.list_devices(ctx)))
-        if args.device_command == "request":
-            call = {"show": service.show_request, "cancel": service.cancel_request}.get(args.device_verb)
-            body = call(ctx, args.request_id) if call else service.wait_request(ctx, args.request_id, args.wait)
-            kind = "device_request"
+            call = Call("device_list", service.list_devices, (ctx,))
+        elif args.device_command == "request":
+            if args.device_verb == "wait":
+                call = Call("device_request", service.wait_request, (ctx, args.request_id, args.wait),
+                            owes_output=True)
+            else:
+                verb = service.show_request if args.device_verb == "show" else service.cancel_request
+                call = Call("device_request", verb, (ctx, args.request_id))
         else:
             if capability is HEALTH:
                 _health_gate()()
-            kind, body = capability.run(service, ctx, args)
+            call = capability.run(service, ctx, args)
+
+        def shown(response: dict) -> dict:
+            body = call.finish(response) if call.finish else response
+            return success_payload(call.kind, present(call.kind, body))
+
+        if call.owes_output:
+            service.run_with_output(lambda response: write(shown(response)), call.fn, *call.args, **call.kwargs)
+        else:
+            write(shown(call.fn(*call.args, **call.kwargs)))
+        return 0
     except Exception as error:  # noqa: BLE001 - only coded refusals become output
         code = getattr(error, "code", None)
         if not isinstance(code, str):
@@ -806,14 +848,14 @@ def execute(args) -> dict:
         # A fixed-sentence refusal shows nothing else, so it cannot hint at what exists.
         details = {} if code in ERROR_SENTENCE else dict(getattr(error, "details", None) or {})
         details.setdefault("request_id", getattr(args, "request_id", None))
-        return error_payload(
+        write(error_payload(
             code,
             next_for_error(capability, code, details),
             error=ERROR_SENTENCE.get(code),
             reason=details.get("reason"),
             candidates=details.get("candidates"),
-        )
-    return success_payload(kind, present(kind, body))
+        ))
+        return 1
 
 
 def present(kind: str, body: dict) -> dict:
@@ -826,6 +868,8 @@ def present(kind: str, body: dict) -> dict:
         return {**body, "items": [_with_local_time(item) for item in body.get("items", [])]}
     if kind == "health":
         return present_health(body)
+    if kind == "device_list":
+        return present_devices(body)
     return body
 
 
