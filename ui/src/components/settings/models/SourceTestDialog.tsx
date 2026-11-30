@@ -168,14 +168,14 @@ export const SourceTestDialog: React.FC<{
           {status.kind === 'unconfirmed' && <p role="alert" className="text-sm text-destructive-ink">{t('settings.models.sourceTest.requestFailed')}</p>}
           {providerResponseText !== null && (
             /* ui/design: models/source-detail/test-response-failed */
-            <div className="flex min-w-0 flex-col gap-1.5 rounded-lg border border-edge bg-surface-2/40 p-2.5">
+            <div className="flex min-w-0 flex-col gap-1.5 pt-0.5">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-[11.5px] font-semibold text-muted">{t('settings.models.sourceTest.providerResponse')}</span>
                 <CopyButton value={providerResponseText} variant="ghost" size="2xs" className="shrink-0" />
               </div>
               <pre
                 data-provider-response
-                className="max-h-36 min-w-0 overflow-y-auto whitespace-pre-wrap break-words [overflow-wrap:anywhere] rounded-md border border-border bg-background/70 px-2.5 py-2 font-mono text-[11.5px] leading-relaxed text-foreground"
+                className="max-h-36 min-w-0 overflow-y-auto whitespace-pre-wrap break-words [overflow-wrap:anywhere] rounded-lg border border-border bg-background/70 px-3 py-2 font-mono text-[11.5px] leading-relaxed text-foreground"
               >
                 {providerResponseText}
               </pre>
