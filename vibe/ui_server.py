@@ -15781,6 +15781,22 @@ _VOICE_MIC_RESULTS = {
 _VOICE_CONTEXT_STATES = {"running", "suspended", "interrupted", "closed", "other"}
 _VOICE_TRACK_STATES = {"none", "ended", "live", "live_muted", "live_disabled", "live_muted_disabled"}
 _VOICE_AUDIO_SESSION_STATES = {"active", "interrupted", "inactive"}
+_VOICE_HOLD_WHY = {"other", "bluetooth", "unknown"}
+_VOICE_HOLD_ROUTES = {
+    "Speaker",
+    "Receiver",
+    "Headphones",
+    "BluetoothA2DPOutput",
+    "BluetoothHFP",
+    "BluetoothLE",
+    "AirPlay",
+    "CarAudio",
+    "USBAudio",
+    "LineOut",
+    "HDMIOutput",
+    "none",
+    "unknown",
+}
 _VOICE_INPUT_PORTS = {
     "MicrophoneBuiltIn",
     "MicrophoneWired",
@@ -15808,6 +15824,9 @@ _VOICE_CAPTURE_ATTEMPT_ENUMS = {
     # A hold the iOS App recognised itself: whether its microphone opened at touch-down
     # ("early"), was only prepared then ("quiet"), or opened at recognition ("late").
     "hold": {"early", "quiet", "late"},
+    # Why the App deferred a hold's microphone until recognition, and the output port when it began.
+    "holdWhy": _VOICE_HOLD_WHY,
+    "holdRoute": _VOICE_HOLD_ROUTES,
     # The App's input before and after its engine's configuration changed under the take.
     "holdCfgFrom": _VOICE_INPUT_PORTS,
     "holdCfgTo": _VOICE_INPUT_PORTS,
