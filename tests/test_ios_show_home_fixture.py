@@ -6,7 +6,7 @@ import subprocess
 
 import pytest
 
-from ios.scripts.show_home_fixture import PREFIX
+from ios.scripts.show_home_fixture import PREFIX, FixtureDiagnostics
 from scripts.ci_native_pr_tests import fixture_env
 
 
@@ -24,6 +24,7 @@ def test_unselected_fixture_does_not_start_anything(tmp_path, monkeypatch):
     assert not list(tmp_path.iterdir())
 
 
+@pytest.mark.parametrize("probe_result", ["ok", "timeout", "exception"])
 @pytest.mark.parametrize("failure,shutdown_error,delete_error,stop_error", [
     (failure, None, None, False)
     for failure in (None, "certificate", "create", "boot", "bootstatus", "trust", "spawn", "readiness", "consumer", "interrupt")
@@ -39,9 +40,15 @@ def test_unselected_fixture_does_not_start_anything(tmp_path, monkeypatch):
     (None, None, None, True),
 ])
 def test_selected_fixture_owns_lifecycle_and_cleans_every_exit(
-    tmp_path, monkeypatch, capsys, failure, shutdown_error, delete_error, stop_error,
+    tmp_path, monkeypatch, capsys, failure, shutdown_error, delete_error, stop_error, probe_result,
 ):
     calls, files, cleanup_failures = [], [], []
+    def probe(self, command):
+        assert command == ["xcrun", "simctl", "list", "devices", "--json"]
+        if probe_result == "exception":
+            raise OSError("probe failed")
+        return {"status": probe_result, "data": b'{"devices": {"runtime": []}}'}
+    monkeypatch.setattr(FixtureDiagnostics, "probe", probe)
     primary = (subprocess.TimeoutExpired(["xcrun", "simctl", "bootstatus", OWNED, "-b"], 180)
                if failure == "bootstatus" else RuntimeError(f"{failure} failure"))
     if failure == "interrupt":
@@ -243,3 +250,150 @@ def test_inline_prepares_companion_on_fixture_destination(tmp_path, monkeypatch,
     monkeypatch.setattr(subprocess, "run", prepare)
     monkeypatch.setattr(native, "execute_tests", consume)
     native.main()
+
+
+def test_diagnostic_probe_caps_output_and_timeout_without_raw_details(tmp_path, monkeypatch):
+    from ios.scripts import show_home_fixture as home
+
+    class Output:
+        def fileno(self):
+            return 4
+        def close(self):
+            pass
+    class Process:
+        stdout = Output()
+        killed = False
+        def poll(self):
+            return None if not self.killed else -9
+        def kill(self):
+            self.killed = True
+        def wait(self, timeout):
+            assert timeout <= 1
+            return -9
+    class Reader:
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            pass
+        def register(self, *args):
+            pass
+        def select(self, timeout):
+            assert 0 < timeout <= 4
+            return [object()]
+    monkeypatch.setattr(home.selectors, "DefaultSelector", Reader)
+    monkeypatch.setattr(home.os, "read", lambda *_: b"private-data" * 400)
+    diagnostic = FixtureDiagnostics(SOURCE, tmp_path)
+    child = Process()
+    monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: child)
+    assert diagnostic.probe(["ps"]) == {"status": "output_limit"}
+    assert child.killed
+    child = Process()
+    monkeypatch.setattr(Reader, "select", lambda *_: [])
+    assert diagnostic.probe(["ps"]) == {"status": "timeout"}
+    assert child.killed
+
+
+def test_diagnostic_readback_distinguishes_absent_present_unknown(tmp_path, monkeypatch, capsys):
+    for data, expected in [
+        ({"devices": {"runtime": [{"udid": SOURCE, "state": "Booted"}]}}, "deleted"),
+        ({"devices": {"runtime": [{"udid": OWNED, "state": "Shutdown"}]}}, "still_present"),
+        ({"unexpected": "private-data"}, "unknown"),
+    ]:
+        diagnostic = FixtureDiagnostics(SOURCE, tmp_path)
+        diagnostic.owned = OWNED
+        monkeypatch.setattr(diagnostic, "probe", lambda *_: {"status": "ok", "data": json.dumps(data)})
+        diagnostic.finish()
+        output = capsys.readouterr().out
+        assert f'"outcome": "{expected}"' in output
+        assert SOURCE not in output and OWNED not in output and "private-data" not in output
+
+
+def test_slow_diagnostic_samples_only_roles_counts_and_never_repeats_simctl(tmp_path, monkeypatch, capsys):
+    import threading
+
+    diagnostic = FixtureDiagnostics(SOURCE, tmp_path)
+    diagnostic.owned = OWNED
+    calls = []
+    def probe(command):
+        calls.append(command)
+        if command[0] == "xcrun":
+            return {"status": "timeout"}
+        if command[0] == "ps":
+            return {"status": "ok", "data": b'/unrelated/private-name\n/usr/bin/simctl\n/usr/bin/simctl\n'}
+        return {"status": "ok", "data": b'Pages free: 123.\nPages active: 456.\n'}
+    monkeypatch.setattr(diagnostic, "probe", probe)
+    for _ in range(2):
+        diagnostic.snapshot("trust", threading.Event())
+    assert sum(command[0] == "xcrun" for command in calls) == 1
+    output = capsys.readouterr().out
+    assert '"simctl": 2' in output and '"Pages free": 123' in output
+    assert "private-name" not in output and SOURCE not in output and OWNED not in output
+    monkeypatch.setattr(diagnostic, "probe", lambda *_: (_ for _ in ()).throw(RuntimeError("private-data")))
+    diagnostic.snapshot("trust", threading.Event())
+    assert "private-data" not in capsys.readouterr().out
+
+
+def test_diagnostic_limits_slow_samples_and_does_not_probe_active_list(tmp_path, monkeypatch, capsys):
+    from ios.scripts import show_home_fixture as home
+
+    class SlowEvent:
+        def wait(self, timeout):
+            assert timeout == 10
+            return False
+        def is_set(self):
+            return False
+        def set(self):
+            pass
+    class Worker:
+        def __init__(self, target, daemon):
+            self.target = target
+        def start(self):
+            self.target()
+        def is_alive(self):
+            return False
+        def join(self, timeout):
+            assert timeout <= 5
+    monkeypatch.setattr(home.threading, "Thread", Worker)
+    monkeypatch.setattr(home.threading, "Event", SlowEvent)
+    diagnostic = FixtureDiagnostics(SOURCE, tmp_path)
+    calls = []
+    def probe(command):
+        calls.append(command)
+        return {"status": "timeout"}
+    monkeypatch.setattr(diagnostic, "probe", probe)
+    for phase in ("list", "create", "boot", "bootstatus", "trust", "shutdown", "delete"):
+        assert diagnostic.call(phase, lambda: "unchanged") == "unchanged"
+    assert diagnostic.samples == 2
+    assert [command[0] for command in calls] == ["ps", "vm_stat", "ps", "vm_stat"]
+    diagnostic.owned = OWNED
+    diagnostic.finish()
+    assert calls[-1] == ["xcrun", "simctl", "list", "devices", "--json"]
+    assert sum(command[0] == "xcrun" for command in calls) == 1
+    output = capsys.readouterr().out
+    assert '"probe": "active_list"' in output and '"outcome": "unknown"' in output
+
+
+def test_phase_cancels_observer_without_waiting_or_changing_primary(tmp_path, monkeypatch, capsys):
+    from ios.scripts import show_home_fixture as home
+
+    workers = []
+    class Worker:
+        def __init__(self, target, daemon):
+            self.target = target
+            workers.append(self)
+        def start(self):
+            pass
+        def is_alive(self):
+            return False
+        def join(self, **kwargs):
+            pytest.fail("A phase must not wait for diagnostic work")
+    monkeypatch.setattr(home.threading, "Thread", Worker)
+    diagnostic = FixtureDiagnostics(SOURCE, tmp_path)
+    failure = subprocess.TimeoutExpired(["private-command"], 30)
+    with pytest.raises(subprocess.TimeoutExpired) as caught:
+        diagnostic.call("trust", lambda: (_ for _ in ()).throw(failure))
+    assert caught.value is failure
+    workers[0].target()  # cancelled event returns without sampling
+    assert diagnostic.samples == 0
+    output = capsys.readouterr().out
+    assert '"outcome": "TimeoutExpired"' in output and "private-command" not in output
