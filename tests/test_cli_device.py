@@ -65,7 +65,9 @@ def test_success_and_error_use_the_standard_envelope(monkeypatch, capsys):
         {"id": "dev_1", "name": "My iPhone"}, {"id": "dev_2", "name": "Work iPhone"}]))
 
     code, body, out = run(monkeypatch, capsys, "vibe device alarm list", service)
-    assert (code, body, out.err) == (0, {"schema_version": 1, "ok": True, "kind": "device_items", "items": []}, "")
+    assert (code, out.err) == (0, "")
+    assert {key: body[key] for key in ("schema_version", "ok", "kind", "items")} == {
+        "schema_version": 1, "ok": True, "kind": "device_items", "items": []}
 
     code, body, out = run(monkeypatch, capsys, "vibe device alarm create --title 'Wake up' --at 2026-12-01T07:00",
                           service)
@@ -504,3 +506,16 @@ def test_terminal_texts_claim_no_more_about_the_phone_than_the_service_knows():
                         assert not any(claim in claims for claim in CLAIMS_SET), (where, text)
                     if "unknown" in possible and reason in (None, "link_revoked"):
                         assert f"vibe device {capability.name} list" in text, (where, text)
+
+
+def test_item_lists_are_paged_like_every_other_list(monkeypatch, capsys):
+    items = [{"id": f"dreq_{index:032x}", "capability": "alarm", "state": "set", "fire_at": "2099-01-01T00:00:00Z",
+              "time_zone": "UTC"} for index in range(25)]
+    service = FakeService(list_items={"items": items})
+    _code, first, _ = run(monkeypatch, capsys, "vibe device alarm list", service)
+    assert len(first["items"]) == 20 and first["pagination"]["has_more"]
+    assert first["pagination"]["next_command"] == "vibe device alarm list --page 2"
+    _code, second, _ = run(monkeypatch, capsys, "vibe device alarm list --page 2", service)
+    assert [item["id"] for item in second["items"]] == [item["id"] for item in items[20:]]
+    _code, bad, _ = run(monkeypatch, capsys, "vibe device alarm list --page 0", service)
+    assert bad["code"] == "invalid_page"

@@ -11,10 +11,14 @@ from storage import device_health_owner_checks, device_health_registry, mobile_r
 from storage.db import get_cached_sqlite_engine
 from tests.test_mobile_health import clock, mobile_http, store, upload_payload  # noqa: F401
 from tests.test_mobile_health_owner_subject import SUBJECT, counts, link_device, new_pair, subject_identity
-from vibe import cli, cli_mobile, permissions, runtime
+from vibe import cli, permissions, runtime
 from vibe.account_session_revoke import pairing_epoch
 from vibe.binding_admission import reset_intent_path
 from vibe.remote_access import device_binding
+
+# vibe/cli_mobile.py is removed by #4510 (`vibe device health` replaces `vibe mobile`). The cases below that
+# still call it are ported when slice C's Health service is on master; until then they fail, and only they.
+cli_mobile = None
 
 
 def sweep():

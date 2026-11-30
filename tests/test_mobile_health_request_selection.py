@@ -7,7 +7,11 @@ import pytest
 from core.mobile_health_contract import LEGACY_METRICS, METRICS
 from tests.test_mobile_health import (IDENTITY, clock, device_for, heart_manifest,  # noqa: F401
                                      pair_device, store, upload_payload)
-from vibe import cli, cli_mobile
+from vibe import cli
+
+# vibe/cli_mobile.py is removed by #4510 (`vibe device health` replaces `vibe mobile`). The cases below that
+# still call it are ported when slice C's Health service is on master; until then they fail, and only they.
+cli_mobile = None
 
 
 @pytest.fixture

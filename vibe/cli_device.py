@@ -132,6 +132,8 @@ def _timed_item(noun: str, *, example: str, at_help: str, title_help: str):
             error_help_command=f"vibe device {noun} list --help",
         )
         _add_device(listing)
+        listing.add_argument("--page", type=int, help="Page number to return. Defaults to 1.")
+        listing.add_argument("--limit", type=int, help="Rows per page. Defaults to 20; values above 100 read 100.")
 
         cancel = verbs.add_parser(
             "cancel",
@@ -242,11 +244,28 @@ def _run_timed(noun: str):
             return Call("device_request", service.create_request, (ctx, f"{noun}.create", fields),
                         {"device": args.device, "wait": args.wait}, owes_output=True)
         if args.device_verb == "list":
-            return Call("device_items", service.list_items, (ctx, noun), {"device": args.device})
+            return Call("device_items", service.list_items, (ctx, noun), {"device": args.device},
+                        finish=lambda body: page_items(body, args, f"vibe device {noun} list"))
         return Call("device_request", service.cancel_item, (ctx, noun, args.request_id), {"wait": args.wait},
                     owes_output=True)
 
     return run
+
+
+def page_items(body: dict, args, command: str) -> dict:
+    """One page of an item list, newest first as the service orders it, with the standard pagination facts."""
+
+    from storage.pagination import MAX_PAGE_LIMIT, make_page_request, page_sequence, pagination_payload
+
+    limit = None if args.limit is None else min(args.limit, MAX_PAGE_LIMIT)
+    try:
+        request = make_page_request(page=args.page, limit=limit)
+    except ValueError:
+        raise InputError("invalid_page") from None
+    result = page_sequence(body.get("items", []), request)
+    parts = [command, *(["--device", args.device] if args.device else []), "--page", str(result.next_page)]
+    next_command = " ".join(parts) if result.has_more else None
+    return {**body, "items": result.items, "pagination": pagination_payload(result, next_command=next_command)}
 
 
 def _execution_unknown(noun: str) -> str:
@@ -677,6 +696,7 @@ ERROR_NEXT = {
     "private_storage_unavailable": _UNAVAILABLE,
     "service_unavailable": "Avibe is not running, so this command did nothing. Tell the user.",
     "invalid_wait": f"Use --wait between 0 and {MAX_WAIT:g} seconds.",
+    "invalid_page": "Use --page 1 or more and --limit between 1 and 100.",
     "link_revoked": (
         "This iPhone's connection to Avibe has ended, so this command did nothing. Tell the user, and ask before "
         "using another linked phone; to use that iPhone again, they sign in to this instance in Avibe there, then "

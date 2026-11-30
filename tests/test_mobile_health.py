@@ -20,7 +20,11 @@ from core.mobile_health_contract import LEGACY_METRICS, MobileError, validate_re
 from storage import mobile_store
 from storage.mobile_store import MobileStore
 from tests.ui_server_test_helpers import _save_config, csrf_headers
-from vibe import cli, cli_mobile, permissions, ui_server
+from vibe import cli, permissions, ui_server
+
+# vibe/cli_mobile.py is removed by #4510 (`vibe device health` replaces `vibe mobile`). The cases below that
+# still call it are ported when slice C's Health service is on master; until then they fail, and only they.
+cli_mobile = None
 
 IDENTITY = {"id": "inst_123", "name": "Synthetic instance", "owner": "owner@example.test"}
 
