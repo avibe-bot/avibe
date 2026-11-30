@@ -14,6 +14,8 @@ from typing import Any, Callable
 
 import requests
 from prometheus_client.parser import text_string_to_metric_families
+from urllib3.connection import HTTPSConnection
+from urllib3.connectionpool import HTTPSConnectionPool
 
 
 logger = logging.getLogger(__name__)
@@ -28,6 +30,9 @@ REQUEST_PATH_WINDOW_SECONDS = 180
 REQUEST_PATH_MAX_SAMPLES = 48
 REQUEST_PATH_MIN_SAMPLES = 12
 REQUEST_PATH_HIGH_CONFIDENCE_SAMPLES = 30
+# Fixed post-write wait for actionable failed attempts. A shortened socket
+# timeout can report poor public quality but never proves this wait elapsed.
+RECOVERY_RESPONSE_TIMEOUT_MS = 3000
 REQUEST_BASELINE_RETENTION_SAMPLES = 2 * 24 * 60
 
 
@@ -56,6 +61,68 @@ class RequestPathSample:
     sampled_at: float
     latency_ms: tuple[float, ...]
     successes: tuple[bool, ...]
+    # Shared monotonic launch tick for the two independent probe workers.
+    window_start: float | None = None
+    window_end: float | None = None
+    blind_ms: float = 0.0
+    diagnostic_only: bool = False
+    # Timed inside the instrumented HTTPS connection, never derived from total GET time.
+    response_ms: tuple[float, ...] = ()
+
+
+def fast_origin(sample: RequestPathSample | None, now: float) -> bool:
+    return bool(sample and sample.window_start is not None
+                and 0 <= now - sample.window_start <= 2 * SAMPLE_INTERVAL_SECONDS
+                and sample.successes and all(sample.successes) and sample.latency_ms
+                and max(sample.latency_ms) < 250)
+
+
+class MatchedRouteWindow:
+    """Recovery-only evidence. Public quality reporting does not need a control."""
+
+    def __init__(self) -> None:
+        self.samples: deque[tuple[RequestPathSample, RequestPathSample]] = deque(maxlen=REQUEST_PATH_MAX_SAMPLES)
+        self.context: object = None
+
+    def observe(
+        self, context: object, public: RequestPathSample | None, origin: RequestPathSample | None, *, now: float,
+    ) -> bool:
+        if context != self.context:
+            self.samples.clear()
+            self.context = context
+        if not (public and not public.diagnostic_only and public.successes and len(public.response_ms) == len(public.successes)
+                and all(ok or waited >= RECOVERY_RESPONSE_TIMEOUT_MS for ok, waited in zip(public.successes, public.response_ms))
+                and origin and fast_origin(origin, now) and public.window_start == origin.window_start
+                and public.window_end is not None and origin.window_end is not None
+                and origin.window_end >= public.window_end and origin.blind_ms < 350):
+            self.samples.clear()
+            return False
+        # Explain away the entire observed origin delay and the largest unsampled
+        # interval before comparing to the *full* historical public baseline.
+        allowance = max(origin.latency_ms) + origin.blind_ms
+        adjusted = RequestPathSample(public.sampled_at, tuple(max(0, x - allowance) for x in public.response_ms),
+                                     public.successes, public.window_start)
+        self.samples.append((public, adjusted))
+        while self.samples and now - self.samples[0][0].window_start > REQUEST_PATH_WINDOW_SECONDS:
+            self.samples.popleft()
+        return True
+
+    def recovery_path(self, *, baseline: float | None, profile: str) -> dict[str, Any] | None:
+        # Demand a sustained aggregate and corroboration in two distinct recent
+        # windows. One bad batch must not keep driving attempts after recovery.
+        recent_samples = list(self.samples)[-2:]
+        if len(recent_samples) < 2:
+            return None
+        for _, sample in recent_samples:
+            recent = summarize_request_path_samples([sample], baseline_p95_ms=baseline)
+            if not recent or not request_path_needs_recovery({**recent, 'confidence': 'high'}, profile=profile):
+                return None
+        public, adjusted = zip(*self.samples)
+        if not request_path_needs_recovery(summarize_request_path_samples(adjusted, baseline_p95_ms=baseline), profile=profile):
+            return None
+        # Candidate comparisons remain public-to-public. The control discounts
+        # admission only, never the reference used for the make-before-break trial.
+        return summarize_request_path_samples(public, baseline_p95_ms=baseline)
 
 
 def parse_metrics(
@@ -155,6 +222,54 @@ def _ready_connections(response: requests.Response) -> int | None:
     return value
 
 
+class _HealthResponseTimeout(Exception):
+    """Only emitted after the HTTPS health request was successfully written."""
+
+
+class _HealthConnection(HTTPSConnection):
+    def request(self, method, url, *args, **kwargs):
+        self._health_sent_at = None
+        super().request(method, url, *args, **kwargs)
+        if method == 'GET' and url == '/health':
+            self._health_sent_at = time.perf_counter()
+
+    def getresponse(self):
+        try:
+            response = super().getresponse()
+        except TimeoutError as exc:
+            if self._health_sent_at is not None:
+                raise _HealthResponseTimeout(1000 * (time.perf_counter() - self._health_sent_at)) from exc
+            raise
+        if self._health_sent_at is not None:
+            response._avibe_health_response_ms = 1000 * (time.perf_counter() - self._health_sent_at)
+        return response
+
+
+class _HealthPool(HTTPSConnectionPool):
+    ConnectionCls = _HealthConnection
+
+
+class HealthProbeAdapter(requests.adapters.HTTPAdapter):
+    """Observe the response phase on this session's standard HTTPS pools only."""
+
+    @staticmethod
+    def _instrument(manager):
+        classes = manager.pool_classes_by_scheme
+        if classes.get('https') is HTTPSConnectionPool and HTTPSConnectionPool.ConnectionCls is HTTPSConnection:
+            # Never change the process-wide pool table or replace special (e.g.
+            # SOCKS) transports. Unsupported transports simply lack a witness.
+            manager.pool_classes_by_scheme = {**classes, 'https': _HealthPool}
+
+    def init_poolmanager(self, *args, **kwargs):
+        super().init_poolmanager(*args, **kwargs)
+        self._instrument(self.poolmanager)
+
+    def proxy_manager_for(self, proxy, **kwargs):
+        manager = super().proxy_manager_for(proxy, **kwargs)
+        self._instrument(manager)
+        return manager
+
+
 def probe_request_path(
     session: requests.Session,
     url: str,
@@ -167,6 +282,8 @@ def probe_request_path(
 
     latency_values: list[float] = []
     successes: list[bool] = []
+    diagnostic_only = False
+    response_ms = []
     for _ in range(max(1, attempts)):
         started_at = time.perf_counter()
         success = False
@@ -178,15 +295,25 @@ def probe_request_path(
                 headers={"Accept": "application/json", "Cache-Control": "no-cache"},
             )
             success = 200 <= response.status_code < 300
+            diagnostic_only |= not success
+            observed = getattr(getattr(response, 'raw', None), '_avibe_health_response_ms', None)
+            if observed is not None:
+                response_ms.append(observed)
             response.close()
+        except _HealthResponseTimeout as exc:
+            response_ms.append(exc.args[0])
         except requests.RequestException:
-            pass
+            # Even Requests' ReadTimeout can mean a pre-request TLS handshake
+            # timeout. Unknown phases, DNS, proxy and setup errors are diagnostic.
+            diagnostic_only = True
         latency_values.append(round((time.perf_counter() - started_at) * 1000, 1))
         successes.append(success)
     return RequestPathSample(
         sampled_at=now if now is not None else time.time(),
         latency_ms=tuple(latency_values),
         successes=tuple(successes),
+        diagnostic_only=diagnostic_only,
+        response_ms=tuple(response_ms),
     )
 
 
@@ -198,6 +325,8 @@ class BackgroundRequestPathProbe:
     queue more workers behind it. Only the worker uses the persistent session;
     shutdown defers its close until outstanding IO has finished.
     """
+
+    _label = 'public'
 
     def __init__(self, session_factory: Callable[[], requests.Session], *, attempts: int = 3, timeout: float = 3.5):
         self._session = session_factory()
@@ -213,26 +342,45 @@ class BackgroundRequestPathProbe:
         self._samples: list[RequestPathSample] = []
         self._reported = False
 
-    def _run(self, url: str) -> None:
+    def _run(self, url) -> None:
         try:
-            for _ in range(self._attempts):
-                if self._closed:
-                    break
-                remaining = self._budget - (time.monotonic() - self._started_at)
-                if remaining <= 0:
-                    break
-                sample = probe_request_path(self._session, url, attempts=1, timeout=min(self._timeout, remaining))
-                with self._lock:
-                    if time.monotonic() - self._started_at >= self._budget:
-                        break
-                    self._samples.append(sample)
+            self._measure(url)
         except Exception:
-            logger.debug("Tunnel request-path probe failed", exc_info=True)
+            logger.debug('Tunnel %s probe failed', self._label, exc_info=True)
         finally:
             with self._lock:
                 self._finished_at = time.monotonic()
                 if self._closed:
                     self._session.close()
+
+    def _measure(self, url: str) -> None:
+        for index in range(self._attempts):
+            remaining = self._budget - (time.monotonic() - self._started_at)
+            if self._closed or remaining <= 0:
+                break
+            # Reserve scheduling/return time for *observed* read timeouts. A
+            # batch that only exhausts its outer DNS-inclusive budget is unknown.
+            attempt_timeout = min(self._timeout, 0.9 * remaining / (self._attempts - index))
+            sample = probe_request_path(self._session, url, attempts=1, timeout=attempt_timeout)
+            with self._lock:
+                if time.monotonic() - self._started_at >= self._budget:
+                    break
+                self._samples.append(sample)
+
+    def _collect(self, elapsed: float) -> RequestPathSample:
+        latencies = [sample.latency_ms[0] for sample in self._samples]
+        successes = [sample.successes[0] for sample in self._samples]
+        missing = self._attempts - len(successes)
+        return RequestPathSample(time.time(), tuple(latencies + [self._timeout * 1000] * missing),
+                                 tuple(successes + [False] * missing), self._window_start,
+                                 self._started_at + min(elapsed, self._budget),
+                                 diagnostic_only=bool(missing) or any(sample.diagnostic_only for sample in self._samples),
+                                 response_ms=tuple(v for sample in self._samples for v in sample.response_ms))
+
+    def pending(self, tick: float) -> bool:
+        with self._lock:
+            return (self._thread is not None and self._window_start == tick and self._finished_at is None
+                    and time.monotonic() < self._started_at + self._budget)
 
     def close(self) -> None:
         """Defer session cleanup to an outstanding worker; never join DNS."""
@@ -241,7 +389,7 @@ class BackgroundRequestPathProbe:
             if self._thread is None or self._finished_at is not None:
                 self._session.close()
 
-    def poll(self, context: object, url: str | None) -> RequestPathSample | None:
+    def poll(self, context: object, url: str | None, *, window_start: float | None = None) -> RequestPathSample | None:
         """Collect this identity's result and start its next window without waiting.
 
         Passing no URL invalidates any outstanding evidence (e.g. while a
@@ -259,19 +407,12 @@ class BackgroundRequestPathProbe:
                 elapsed = (self._finished_at if self._finished_at is not None else now) - self._started_at
                 if not self._reported and (self._finished_at is not None or elapsed >= self._budget):
                     timed_out = elapsed >= self._budget
-                    latencies = [sample.latency_ms[0] for sample in self._samples]
-                    successes = [sample.successes[0] for sample in self._samples]
-                    missing = self._attempts - len(successes)
-                    result = RequestPathSample(
-                        sampled_at=time.time(),
-                        latency_ms=tuple(latencies + [self._timeout * 1000] * missing),
-                        successes=tuple(successes + [False] * missing),
-                    )
+                    result = self._collect(elapsed)
                     logger.info(
-                        "Tunnel public health probe duration_seconds=%.3f result=%s successes=%d attempts=%d",
-                        min(elapsed, self._budget),
-                        "timeout" if timed_out else ("success" if all(result.successes) else "failed"),
-                        sum(result.successes), self._attempts,
+                        "Tunnel %s health probe duration_seconds=%.3f result=%s successes=%d attempts=%d",
+                        self._label, min(elapsed, self._budget),
+                        "timeout" if timed_out else ("success" if result.successes and all(result.successes) else "failed"),
+                        sum(result.successes), len(result.successes),
                     )
                     self._reported = True
                 if not self._thread.is_alive():
@@ -279,14 +420,52 @@ class BackgroundRequestPathProbe:
             if self._thread is None and url is not None:
                 self._context = context
                 self._started_at = now
+                self._window_start = window_start
                 self._finished_at = None
                 self._samples = []
                 self._reported = False
                 self._thread = threading.Thread(
-                    target=self._run, args=(url,), name="vibe-tunnel-public-probe", daemon=True,
+                    target=self._run, args=(url,), name=f"vibe-tunnel-{self._label}-probe", daemon=True,
                 )
                 self._thread.start()
         return result
+
+
+class BackgroundOriginControl(BackgroundRequestPathProbe):
+    """Cover a suspect public window, including its tail; never wait on the monitor."""
+
+    _label = 'origin'
+
+    def __init__(self, factory, public: BackgroundRequestPathProbe):
+        super().__init__(factory)
+        self._public = public
+        self._budget = public._budget + 0.75  # allow a final control after public timeout
+
+    def _measure(self, target) -> None:
+        url, host, cover = target()
+        self._session.headers.update({'Host': host, 'X-Forwarded-Proto': 'https'})
+        previous_end = self._window_start
+        for _ in range(60):  # independent hard bound even if the clock misbehaves
+            begin = time.monotonic()
+            remaining = self._budget - (begin - self._started_at)
+            if self._closed or remaining <= 0:
+                return
+            final = not cover or not self._public.pending(self._window_start)
+            sample = probe_request_path(self._session, url, attempts=1, timeout=min(0.5, remaining))
+            end = time.monotonic()
+            with self._lock:
+                self._samples.append(RequestPathSample(sample.sampled_at, sample.latency_ms, sample.successes,
+                                                       begin, end, 1000 * (begin - previous_end)))
+            if final or not sample.successes[0] or sample.latency_ms[0] >= 250:
+                return
+            previous_end = end
+            time.sleep(.2)
+
+    def _collect(self, elapsed: float) -> RequestPathSample:
+        samples = self._samples if self._finished_at is not None and elapsed < self._budget else []
+        return RequestPathSample(time.time(), tuple(s.latency_ms[0] for s in samples),
+                                 tuple(s.successes[0] for s in samples), self._window_start,
+                                 samples[-1].window_end if samples else None, max((s.blind_ms for s in samples), default=0))
 
 
 def rtt_stats(values: tuple[float, ...] | list[float]) -> dict[str, float] | None:
@@ -418,7 +597,7 @@ def route_unavailable(snapshot: dict[str, Any]) -> bool:
     is treated as an outage alongside zero ready connections.
     """
 
-    if int(snapshot.get("ha_connections") or 0) == 0:
+    if snapshot.get("ha_connections") == 0:
         return True
     request_path = snapshot.get("request_path")
     return (
@@ -544,6 +723,7 @@ class QualityEvaluator:
         self._last_snapshot: dict[str, Any] | None = None
         self._latency_bad_samples = 0
         self._partial_samples = 0
+        self._confirmed_partial_samples = 0
         self._error_windows = 0
         self._loss_windows = 0
         self._metrics_failures = 0
@@ -719,6 +899,7 @@ class QualityEvaluator:
         request_path = self._request_path(request_path_sample, protocol=protocol, now=current_time)
 
         if sample is None:
+            self._confirmed_partial_samples = 0
             self._metrics_failures += 1
             state = "unknown" if self._metrics_failures >= 3 else previous_state
             if state not in {"healthy", "degraded", "recovering"}:
@@ -758,6 +939,8 @@ class QualityEvaluator:
 
         self._latency_bad_samples = self._latency_bad_samples + 1 if connector_grade in {"poor", "critical"} else 0
         self._partial_samples = self._partial_samples + 1 if sample.ha_connections < 4 else 0
+        self._confirmed_partial_samples = (self._confirmed_partial_samples + 1
+                                           if sample.registered_connections is not None and sample.registered_connections < 4 else 0)
         self._error_windows = self._error_windows + 1 if errors_per_minute >= 3 else 0
         self._loss_windows = self._loss_windows + 1 if loss_per_minute >= 10 else 0
 
@@ -828,6 +1011,33 @@ class QualityEvaluator:
         self._last_snapshot = snapshot
         return snapshot
 
+    def automatic_decision(self, snapshot, sample, matched: MatchedRouteWindow, profile):
+        """Build an action baseline from attributable signals, never the display projection."""
+        baseline = (snapshot.get('request_path') or {}).get('baseline_p95_ms')
+        path = matched.recovery_path(baseline=baseline, profile=profile)
+        evidence = {
+            **snapshot, 'request_path': path,
+            # Fallback dialing gauges or stale counts do not prove an outage.
+            'ha_connections': sample.registered_connections if sample else None,
+            # Request errors can predate the control. Never attribute them to
+            # transport, even when another signal independently warrants a trial.
+            'request_errors_per_minute': None,
+        }
+        # Diagnostic state can be degraded solely by a busy origin. Each
+        # actionable transport signal must mature by its own policy instead.
+        sensitive = profile == 'low_latency'
+        if route_unavailable(evidence) or self._confirmed_partial_samples >= (1 if sensitive else 4):
+            trigger = 'availability'
+        elif sample and self._loss_windows >= (1 if sensitive else 2):
+            trigger = 'errors'
+        elif path and evidence.get('protocol') in {'quic', 'http2'}:
+            trigger = 'tail_latency'
+        elif sample and (sensitive or self._latency_bad_samples >= 12):
+            trigger = self._rtt_trigger(evidence, profile)
+        else:
+            trigger = None
+        return trigger, evidence
+
     def recovery_trigger(
         self,
         snapshot: dict[str, Any] | None = None,
@@ -842,12 +1052,17 @@ class QualityEvaluator:
             return None
         if state not in {"healthy", "degraded"}:
             return None
-        if int(current.get("ha_connections") or 0) < 4 or route_unavailable(current):
+        connections = current.get('ha_connections')
+        if (connections is not None and connections < 4) or route_unavailable(current):
             return "availability"
         if float(current.get("request_errors_per_minute") or 0) >= 3 or float(current.get("packet_loss_per_minute") or 0) >= 10:
             return "errors"
         if request_path_needs_recovery(current.get("request_path"), profile=profile):
             return "tail_latency"
+        return self._rtt_trigger(current, profile)
+
+    @staticmethod
+    def _rtt_trigger(current: dict[str, Any], profile: str) -> str | None:
         rtt = current.get("rtt_ms")
         if not isinstance(rtt, dict):
             return None

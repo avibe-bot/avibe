@@ -130,6 +130,10 @@ final class DirectPathUse: @unchecked Sendable {
         case otherDocuments = "other_documents"
     }
 
+    typealias PageLoadReason = DirectPageLoadReason
+    typealias PageReloadReason = DirectPageReloadReason
+    typealias StreamReconnectReason = DirectStreamReconnectReason
+
     /// Why committed direct connections were closed for a path that was
     /// gone: the transport's own cause for the loss (`DirectLossCause`, the
     /// same words), or the App leaving the foreground.
@@ -283,6 +287,11 @@ final class DirectPathUse: @unchecked Sendable {
     }
 
     private struct Entry {
+        struct PageLoadKey: Hashable {
+            let reason: PageLoadReason
+            let foreground: Bool
+        }
+
         var direct = 0
         var tunnel = 0
         var raced = 0
@@ -302,6 +311,13 @@ final class DirectPathUse: @unchecked Sendable {
         var tunnelMs: [Int] = []
         var handoverRules: [HandoverRule: Int] = [:]
         var retiredRules: [RetiredRule: Int] = [:]
+        var pageLoads = 0
+        var pageLoadsForeground = 0
+        var pageLoadsBackground = 0
+        var pageLoadCounts: [PageLoadKey: Int] = [:]
+        var pageReloadCounts: [PageReloadReason: Int] = [:]
+        var streamReconnects = 0
+        var streamReconnectCounts: [StreamReconnectReason: Int] = [:]
     }
 
     private struct GuardKey: Hashable {
@@ -470,6 +486,36 @@ final class DirectPathUse: @unchecked Sendable {
         update(scope, path) { entry in
             entry.retired += 1
             entry.retiredRules[rule, default: 0] += 1
+        }
+    }
+
+    /// One full load of the instance's page in the primary WebView, by reason
+    /// and whether the App was in the foreground when it started.
+    func pageLoad(_ reason: PageLoadReason, foreground: Bool, scope: Scope, path: Path) {
+        update(scope, path) { entry in
+            entry.pageLoads += 1
+            if foreground {
+                entry.pageLoadsForeground += 1
+            } else {
+                entry.pageLoadsBackground += 1
+            }
+            entry.pageLoadCounts[Entry.PageLoadKey(reason: reason, foreground: foreground), default: 0] += 1
+        }
+    }
+
+    /// One page-initiated reload or login redirect reported over the bridge
+    /// before the load starts.
+    func pageReload(_ reason: PageReloadReason, scope: Scope, path: Path) {
+        update(scope, path) { entry in
+            entry.pageReloadCounts[reason, default: 0] += 1
+        }
+    }
+
+    /// One live `/api/events` stream reconnect cycle reported by the page.
+    func streamReconnect(_ reason: StreamReconnectReason, scope: Scope, path: Path) {
+        update(scope, path) { entry in
+            entry.streamReconnects += 1
+            entry.streamReconnectCounts[reason, default: 0] += 1
         }
     }
 
@@ -681,6 +727,38 @@ final class DirectPathUse: @unchecked Sendable {
             ",\"app\":\"" + $0.replacingOccurrences(of: "\\", with: "\\\\")
                 .replacingOccurrences(of: "\"", with: "\\\"") + "\""
         } ?? ""
-        return "{" + words + numbers.map { ",\"\($0.0)\":\(bounded($0.1))" }.joined() + build + "}"
+        var optionalCounts: [(String, Int)] = []
+        if entry.pageLoads > 0 {
+            optionalCounts.append(("page_loads", entry.pageLoads))
+        }
+        if entry.pageLoadsForeground > 0 {
+            optionalCounts.append(("load_fg", entry.pageLoadsForeground))
+        }
+        if entry.pageLoadsBackground > 0 {
+            optionalCounts.append(("load_bg", entry.pageLoadsBackground))
+        }
+        for reason in PageLoadReason.allCases {
+            if let fg = entry.pageLoadCounts[Entry.PageLoadKey(reason: reason, foreground: true)], fg > 0 {
+                optionalCounts.append(("load_\(reason.rawValue)_fg", fg))
+            }
+            if let bg = entry.pageLoadCounts[Entry.PageLoadKey(reason: reason, foreground: false)], bg > 0 {
+                optionalCounts.append(("load_\(reason.rawValue)_bg", bg))
+            }
+        }
+        for reason in PageReloadReason.allCases {
+            if let count = entry.pageReloadCounts[reason], count > 0 {
+                optionalCounts.append(("page_\(reason.rawValue)", count))
+            }
+        }
+        if entry.streamReconnects > 0 {
+            optionalCounts.append(("stream_reconnects", entry.streamReconnects))
+        }
+        for reason in StreamReconnectReason.allCases {
+            if let count = entry.streamReconnectCounts[reason], count > 0 {
+                optionalCounts.append(("stream_\(reason.rawValue)", count))
+            }
+        }
+        let extras = optionalCounts.map { ",\"\($0.0)\":\(bounded($0.1))" }.joined()
+        return "{" + words + numbers.map { ",\"\($0.0)\":\(bounded($0.1))" }.joined() + build + extras + "}"
     }
 }

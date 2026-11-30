@@ -340,6 +340,15 @@ final class AppModel: ObservableObject {
     /// Where the next open of this runtime starts: a reopen after this
     /// device's path choice changed, at the page that changed it.
     private var runtimeStartURL: (runtime: MobileRuntimeContext, identity: Int, url: URL)?
+    /// Whether this process has started its first runtime open yet (`first`
+    /// vs `other` page-load reason).
+    private var hasOpenedFirstRuntime = false
+    /// The page-load reason for the next newly created `WebViewController`.
+    private var runtimeInitialLoadReason: (
+        runtime: MobileRuntimeContext,
+        identity: Int,
+        reason: DirectPathUse.PageLoadReason
+    )?
 
     private let defaults: UserDefaults
     private let controlPlane: MobileControlPlaneConfiguration
@@ -769,6 +778,35 @@ final class AppModel: ObservableObject {
         )
     }
 
+    /// Answers `page.reloadReason` and `page.streamReconnect` for the
+    /// runtime's pages; `nil` without a direct transport.
+    var directPageDiagnosticsProvider: DirectPageDiagnosticsProvider? {
+        guard directPathController != nil else {
+            return nil
+        }
+        return DirectPageDiagnosticsProvider(
+            pageReloadReason: { [weak self] origin, reason in
+                self?.directPathController?.recordPageReloadReason(reason, for: origin)
+            },
+            streamReconnect: { [weak self] origin, reason in
+                self?.directPathController?.recordStreamReconnect(reason, for: origin)
+            }
+        )
+    }
+
+    /// Records every full WebView load of `runtime`'s instance page in the
+    /// same per-minute `DirectPathUse` bucket; `nil` without a direct transport.
+    func directPageLoadRecorder(
+        for runtime: MobileRuntimeContext
+    ) -> ((DirectPathUse.PageLoadReason, Bool) -> Void)? {
+        guard directPathController != nil, let origin = WebOrigin(url: runtime.instance.url) else {
+            return nil
+        }
+        return { [weak self] reason, foreground in
+            self?.directPathController?.recordPageLoad(reason, foreground: foreground, for: origin)
+        }
+    }
+
     /// The path controller's 「仅直连和中继」, once it provides it.
     private var directOnlyControl: DirectOnlyControlling? {
         let controller: AnyObject? = directPathController
@@ -1001,6 +1039,7 @@ final class AppModel: ObservableObject {
             deviceRequests.register(HealthRequestClaimHandler(
                 health: { [weak self] in self?.healthSync },
                 canPresent: { [weak self] instanceID in self?.canPresentHealthDecision(instanceID: instanceID) ?? false },
+                isInFront: { UIApplication.shared.applicationState == .active },
                 approval: { [weak self] claim, displayID in await self?.askHealthApproval(claim, displayID: displayID) }
             ))
             // Health's device moves onto the link of its instance (#4510 D7):
@@ -2561,7 +2600,7 @@ final class AppModel: ObservableObject {
             changed = true
         }
         if changed {
-            return openRuntime(attempt.runtime)
+            return openRuntime(attempt.runtime, loadReason: .user)
         }
         return retryRuntimeOpenAsBefore(attempt)
     }
@@ -2575,7 +2614,7 @@ final class AppModel: ObservableObject {
             holdRetryWhilePortMayBeForeign(.open, of: attempt)
             return false
         }
-        return openRuntime(attempt.runtime)
+        return openRuntime(attempt.runtime, loadReason: .user)
     }
 
     func dismissRuntimeOpenNotice() {
@@ -2631,7 +2670,7 @@ final class AppModel: ObservableObject {
             return false
         }
         runtimeLoadsLiveOnce = attempt.runtime
-        return openRuntime(attempt.runtime)
+        return openRuntime(attempt.runtime, loadReason: .user)
     }
 
     /// Retry from the offline row: the instance opens again (its cached page
@@ -2655,7 +2694,7 @@ final class AppModel: ObservableObject {
             holdRetryWhilePortMayBeForeign(.offlineCachedPage, of: attempt)
             return false
         }
-        guard openRuntime(attempt.runtime) else {
+        guard openRuntime(attempt.runtime, loadReason: .user) else {
             return false
         }
         let runtime = attempt.runtime
@@ -3058,6 +3097,21 @@ final class AppModel: ObservableObject {
                 self.runtimeStartURL = (runtime, self.runtimeIdentity, url)
             }
         }
+    }
+
+    /// The page-load reason for the newly created controller of `runtime`, once.
+    func takeRuntimeInitialLoadReason(
+        for runtime: MobileRuntimeContext
+    ) -> DirectPathUse.PageLoadReason {
+        guard
+            let pending = runtimeInitialLoadReason,
+            pending.runtime == runtime,
+            pending.identity == runtimeIdentity
+        else {
+            return .other
+        }
+        runtimeInitialLoadReason = nil
+        return pending.reason
     }
 
     /// The URL the new controller of `runtime` starts at, once.
@@ -3661,14 +3715,17 @@ final class AppModel: ObservableObject {
                self.runtimeOpenAttempt == nil,
                self.sessionConfirmation == nil
             {
-                self.openRuntime(runtime)
+                self.openRuntime(runtime, loadReason: atTheReturn ? .return : nil)
                 self.settleListedAvailability(runtime, checked: checked)
             }
         }
     }
 
     @discardableResult
-    private func openRuntime(_ runtime: MobileRuntimeContext) -> Bool {
+    private func openRuntime(
+        _ runtime: MobileRuntimeContext,
+        loadReason: DirectPathUse.PageLoadReason? = nil
+    ) -> Bool {
         // The open path asks `keepsSelectedRuntime`: a push update the open
         // itself starts (or any selection-keeping request) does not end it;
         // a reset, a sign-out, an account change, or any other operation
@@ -3715,6 +3772,14 @@ final class AppModel: ObservableObject {
             for: runtime,
             phase: directPathController == nil ? .connecting : .preparingRoute
         )
+        let resolvedLoadReason: DirectPathUse.PageLoadReason
+        if !hasOpenedFirstRuntime {
+            hasOpenedFirstRuntime = true
+            resolvedLoadReason = loadReason ?? .first
+        } else {
+            resolvedLoadReason = loadReason ?? .other
+        }
+        runtimeInitialLoadReason = (runtime, identity, resolvedLoadReason)
         guard let directPathController else {
             route = .browser(runtime)
             return true
@@ -4569,6 +4634,7 @@ final class AppModel: ObservableObject {
         runtimePageCache.removeAll()
         runtimeLoadsLiveOnce = nil
         runtimeStartURL = nil
+        runtimeInitialLoadReason = nil
         // Any account invalidation ends a route-prepare or held open; neither
         // may leave the Native loading surface behind without an attempt.
         retireRuntimeOpenForAccountTransition()

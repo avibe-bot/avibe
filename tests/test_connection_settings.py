@@ -551,7 +551,8 @@ def test_pin_outage_survives_ordinary_candidates_without_stealing_the_lane(rig, 
         rig.clock[0] = at * 1.0004  # Ordinary 4 ms of jitter per 10 s monitor tick.
         records['candidate'] = candidate if busy else None
         cr.observe_pins(window, rig.cfg, active=rig.active, pid_state=pid_state,
-                        sample=SimpleNamespace(registered_connections=count) if sampled else None, interval_seconds=10)
+                        sample=SimpleNamespace(registered_connections=count) if sampled else None,
+                        interval_seconds=10, allow_trial=not busy)
         return cs.journal.load(rig.cfg).get('pinAttempt')
 
     for at in range(0, 170, 10):

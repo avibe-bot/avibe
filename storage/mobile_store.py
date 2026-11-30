@@ -115,7 +115,7 @@ def _json(value) -> str:
 
 
 def mobile_store_path() -> Path:
-    return paths.get_state_dir() / "mobile" / "mobile.sqlite3"
+    return paths.get_mobile_sqlite_path()
 
 
 def open_mobile_reader(path: Path, *, timeout: float = 5, source=None) -> sqlite3.Connection:

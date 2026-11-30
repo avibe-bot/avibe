@@ -140,7 +140,7 @@ struct DeviceRequestClaim {
             let id = validRequestIdentifier(object["id"], for: operation),
             object["instance_id"] as? String == link.instanceID,
             object["device_id"] as? String == link.deviceID,
-            integer(object["link_epoch"]) == link.linkEpoch,
+            LinkEpoch.valid(object["link_epoch"]) == link.linkEpoch,
             let generation = integer(object["generation"]),
             let leaseToken = object["lease_token"] as? String,
             (1...256).contains(leaseToken.utf8.count),
@@ -183,7 +183,7 @@ struct DeviceRequestClaim {
 struct DeviceLeaseKey: Hashable {
     let accountID: String
     let instanceID: String
-    let linkEpoch: Int
+    let linkEpoch: String
     let token: String
 }
 
@@ -203,7 +203,7 @@ protocol DeviceRequestHandling: AnyObject {
 struct DeviceResultEntry: Codable, Equatable {
     let accountID: String
     let instanceID: String
-    let linkEpoch: Int
+    let linkEpoch: String
     let id: String
     let operation: String
     let itemID: String?
@@ -211,6 +211,38 @@ struct DeviceResultEntry: Codable, Equatable {
     let leaseToken: String
     /// The receipt, as JSON.
     let receipt: Data
+
+    private enum CodingKeys: String, CodingKey {
+        case accountID, instanceID, linkEpoch, id, operation, itemID, generation, leaseToken, receipt
+    }
+
+    init(
+        accountID: String, instanceID: String, linkEpoch: String, id: String, operation: String,
+        itemID: String?, generation: Int, leaseToken: String, receipt: Data
+    ) {
+        self.accountID = accountID
+        self.instanceID = instanceID
+        self.linkEpoch = linkEpoch
+        self.id = id
+        self.operation = operation
+        self.itemID = itemID
+        self.generation = generation
+        self.leaseToken = leaseToken
+        self.receipt = receipt
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        accountID = try c.decode(String.self, forKey: .accountID)
+        instanceID = try c.decode(String.self, forKey: .instanceID)
+        linkEpoch = try LinkEpoch.decode(c, .linkEpoch)
+        id = try c.decode(String.self, forKey: .id)
+        operation = try c.decode(String.self, forKey: .operation)
+        itemID = try c.decodeIfPresent(String.self, forKey: .itemID)
+        generation = try c.decode(Int.self, forKey: .generation)
+        leaseToken = try c.decode(String.self, forKey: .leaseToken)
+        receipt = try c.decode(Data.self, forKey: .receipt)
+    }
 
     var leaseKey: DeviceLeaseKey {
         DeviceLeaseKey(accountID: accountID, instanceID: instanceID, linkEpoch: linkEpoch, token: leaseToken)
@@ -332,10 +364,13 @@ enum DeviceConsentOutcome: Equatable {
     /// Another definite refusal (the request is over or invisible, the
     /// approval unusable): nothing was consumed for this attempt.
     case refused
-    /// Definitely not applied: nothing was sent (a floor, no route, the link
-    /// or account not current), or the instance answered with a link-level
-    /// refusal or a retry floor (401/403/426/429/503) that consumed nothing.
+    /// Definitely not applied, and not to be sent again: nothing was sent
+    /// (the link or account not current, the proof or request ended), or the
+    /// instance refused the link (401/403/426).
     case notSent
+    /// Not applied for now, and may be sent again: nothing was sent under a
+    /// retry floor or without a route, or the instance answered 429/503.
+    case notSentYet
     /// Sent, and no answer to act on (a lost reply, a reply that is not a
     /// grant, a link or account that changed meanwhile): the instance may or
     /// may not have consumed the approval.
@@ -638,17 +673,19 @@ final class DeviceRequestLoop {
         // no retry floor, a route, and the proof, the lease and the request
         // still open. Whatever fails here, nothing was sent.
         guard claim.operation == .healthConnect, isOpen(claim), notAfter > now() else { return .notSent }
-        if let wait = notBefore[link.instanceID]?.until, wait > now() { return .notSent }
+        if let wait = notBefore[link.instanceID]?.until, wait > now() { return .notSentYet }
         guard route(link.origin) != .unavailable else {
             backOff(link)
-            return .notSent
+            return .notSentYet
         }
         let sent = await exchangeDetailed(
             link, method: "POST", path: .consent,
             body: ["id": claim.id, "lease_token": claim.leaseToken, "metrics": metrics, "approval": approval],
             timeout: min(Self.shortTimeout, notAfter.timeIntervalSince(now()))
         )
-        guard let response = sent.response else { return sent.sent ? .unavailable : .notSent }
+        guard let response = sent.response else {
+            return sent.sent ? .unavailable : (sent.transient ? .notSentYet : .notSent)
+        }
         // An answer about a link or account that is no longer this claim's is
         // not applied to anything.
         guard isOpen(claim) else { return .unavailable }
@@ -665,7 +702,10 @@ final class DeviceRequestLoop {
         case 409 where typed && response.errorCode == "source_changed": return .sourceChanged
         case 409 where typed && response.errorCode == "link_changed": return .linkChanged
         case 404, 409, 410, 413, 422: return typed ? .refused : .unavailable
-        case 401, 403, 426, 429, 503:
+        case 429, 503:
+            handleFailure(link, response)
+            return .notSentYet
+        case 401, 403, 426:
             handleFailure(link, response)
             return .notSent
         default:
@@ -1014,7 +1054,7 @@ final class DeviceRequestLoop {
               links.isCurrentForConfirmation(link),
               (response["device_channel"] as? NSNumber)?.intValue == 1,
               response["device_id"] as? String == link.deviceID,
-              DeviceRequestClaim.integer(response["link_epoch"]) == link.linkEpoch
+              LinkEpoch.valid(response["link_epoch"]) == link.linkEpoch
         else {
             // A 2xx that is not this link's answer is no success: the backoff
             // keeps growing from where it was. A superseded reply leaves the
@@ -1099,13 +1139,14 @@ final class DeviceRequestLoop {
     private func exchangeDetailed(
         _ link: DeviceLinkUse, method: String, path: DeviceChannelPath, body: [String: Any]?,
         timeout: TimeInterval, confirming: Bool = false
-    ) async -> (response: DeviceChannelResponse?, sent: Bool) {
-        guard confirming ? links.isCurrentForConfirmation(link) : links.isCurrent(link) else { return (nil, false) }
-        if let wait = notBefore[link.instanceID]?.until, wait > now() { return (nil, false) }
+    ) async -> (response: DeviceChannelResponse?, sent: Bool, transient: Bool) {
+        guard confirming ? links.isCurrentForConfirmation(link) : links.isCurrent(link) else { return (nil, false, false) }
+        // Not sent for now (a floor, no route): it may be sent again later.
+        if let wait = notBefore[link.instanceID]?.until, wait > now() { return (nil, false, true) }
         let route = route(link.origin)
         guard route != .unavailable else {
             backOff(link)
-            return (nil, false)
+            return (nil, false, true)
         }
         let floor = notBefore[link.instanceID]?.version
         do {
@@ -1117,10 +1158,10 @@ final class DeviceRequestLoop {
                 failures[link.instanceID] = nil
                 notBefore[link.instanceID] = nil
             }
-            return (response, true)
+            return (response, true, false)
         } catch {
             if !Task.isCancelled { backOff(link) }
-            return (nil, true)
+            return (nil, true, false)
         }
     }
 
