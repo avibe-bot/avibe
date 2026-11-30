@@ -23,6 +23,13 @@ PROOFS = {
 EXTRA = frozenset().union(*PROOFS.values())
 IDENTITY = re.compile(r'auth|sign.?in|log.?in|log.?out|sign.?out|admission|onboard|pairing|binding|passkey|credential|remote.?access|device.?(?:claim|trust)|access.?token', re.I)
 SHARED = re.compile(r'(^|/)([^/]*\.lock|package-lock\.json|pnpm-lock\.yaml|requirements[^/]*\.txt|pyproject\.toml|package\.json|cargo\.toml|go\.mod|go\.sum|package\.resolved|tsconfig[^/]*\.json|vite\.config\.[^/]+|conftest\.py|\.pre-commit-config\.yaml|dockerfile[^/]*)$', re.I)
+LEGACY_SENSITIVE_REQUEST = '.github/request-sensitive-checks.md'
+SENSITIVE_REQUEST_MARKER = re.compile(r'\.github/sensitive-requests/(?!\.)[^/\\\r\n]+\.md')
+
+
+def is_sensitive_request_marker(path: str) -> bool:
+    """Match either the legacy shared marker or a single-level per-PR request file."""
+    return path == LEGACY_SENSITIVE_REQUEST or SENSITIVE_REQUEST_MARKER.fullmatch(path) is not None
 
 
 def native_path_receipt(merge: str, paths: tuple[str, ...]) -> str:
@@ -76,7 +83,7 @@ def selected(scope: Scope) -> tuple[set[str], set[str]]:
 def _standard_portfolio(paths: tuple[str, ...]) -> tuple[set[str], set[str]]:
     # The allowlist controls admission only. Once admitted, evaluate the old
     # producer policy over the entire diff, not just the admitted files.
-    if '.github/request-sensitive-checks.md' in paths:
+    if any(is_sensitive_request_marker(p) for p in paths):
         return set(PROOFS), set(LINUX | EXTRA)
     named = set().union(*(matched_proofs(p) for p in paths))
     desktop = any(p.startswith('desktop/') or p in {
@@ -92,7 +99,7 @@ def _standard_portfolio(paths: tuple[str, ...]) -> tuple[set[str], set[str]]:
     groups = set().union(*(path_groups(p) for p in paths))
     if desktop:
         groups.add('desktop')
-    if 'engine-publication' in named:
+    if named & {'engine-publication', 'manifest-guard'}:
         groups.add('shared')
     if 'ios-app' in named:
         groups.add('ios')

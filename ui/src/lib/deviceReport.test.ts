@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const apiFetch = vi.fn(async (_input: string, _init: RequestInit) => new Response('{"ok":true}', { status: 200 }));
 
-import { nativeDeviceLabel, reportNativeDevice } from './deviceReport';
+import { nativeDeviceLabel, reportNativeDevice, reportNativeDeviceV1 } from './deviceReport';
 
 const described = {
   kind: 'iphone_app',
@@ -244,5 +244,72 @@ describe('the device report', () => {
 
     expect(apiFetch).not.toHaveBeenCalled();
     await expect(nativeDeviceLabel()).resolves.toBe('iPhone App');
+  });
+
+  describe('reportNativeDeviceV1', () => {
+    it('describes without health_binding, strips any ticket, and confirms 200 {ok:true}', async () => {
+      const ticket = 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA-';
+      const call = installShell({ ...described, health_binding_ticket: ticket });
+
+      await expect(reportNativeDeviceV1(apiFetch)).resolves.toBe(true);
+
+      expect(call).toHaveBeenCalledTimes(1);
+      expect(call).toHaveBeenCalledWith('device.describe', {});
+      expect(apiFetch).toHaveBeenCalledTimes(1);
+      expect(apiFetch).toHaveBeenCalledWith('/api/devices/self', {
+        method: 'POST',
+        credentials: 'same-origin',
+        cache: 'no-store',
+        redirect: 'manual',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(described),
+      });
+      await expect(nativeDeviceLabel()).resolves.toBe('iPhone 16 Pro');
+    });
+
+    it.each([
+      ['200 {ok:false}', () => new Response('{"ok":false}', { status: 200 })],
+      ['200 empty object', () => new Response('{}', { status: 200 })],
+      ['200 non-JSON', () => new Response('ok', { status: 200 })],
+      ['403 remote_session_required', () => new Response('{"error":"remote_session_required"}', { status: 403 })],
+      ['404 device_not_found', () => new Response('{"error":"device_not_found"}', { status: 404 })],
+      ['409 installation_mismatch', () => new Response('{"error":"installation_mismatch"}', { status: 409 })],
+      ['429 device_report_rate_limited', () => new Response('{"error":"device_report_rate_limited"}', { status: 429 })],
+      ['503 unavailable', () => new Response('{"error":"unavailable"}', { status: 503 })],
+    ])('requires actual 200 {ok:true} and returns false on %s', async (_name, makeResponse) => {
+      installShell(described);
+      apiFetch.mockResolvedValueOnce(makeResponse());
+
+      await expect(reportNativeDeviceV1(apiFetch)).resolves.toBe(false);
+    });
+
+    it('returns false on redirected 200, network failure, aborted signal, or missing installation_id', async () => {
+      installShell(described);
+      const redirected = new Response('{"ok":true}', { status: 200 });
+      Object.defineProperty(redirected, 'redirected', { value: true });
+      apiFetch.mockResolvedValueOnce(redirected);
+      await expect(reportNativeDeviceV1(apiFetch)).resolves.toBe(false);
+
+      apiFetch.mockRejectedValueOnce(new Error('offline'));
+      await expect(reportNativeDeviceV1(apiFetch)).resolves.toBe(false);
+
+      const aborted = new AbortController();
+      aborted.abort();
+      await expect(reportNativeDeviceV1(apiFetch, aborted.signal)).resolves.toBe(false);
+
+      // An aborted signal also unblocks a silent/never-settling device.describe bridge call.
+      vi.unstubAllGlobals();
+      const hanging = new AbortController();
+      const call = installShell(described);
+      call.mockImplementationOnce(() => new Promise(() => undefined));
+      const pending = reportNativeDeviceV1(apiFetch, hanging.signal);
+      hanging.abort();
+      await expect(pending).resolves.toBe(false);
+
+      vi.unstubAllGlobals();
+      const { installation_id: _missing, ...withoutID } = described;
+      installShell(withoutID);
+      await expect(reportNativeDeviceV1(apiFetch)).resolves.toBe(false);
+    });
   });
 });

@@ -156,7 +156,11 @@ class TestRecordParser(unittest.TestCase):
         self.assertFalse(res_origin["signed_in"])
 
     def test_malformed_and_missing_records(self) -> None:
-        malformed = gate_parse.parse_record_file(FIXTURES_DIR / "record_malformed.json")
+        # Written at run time: a tracked invalid .json would fail the repo-wide manifest guard.
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = Path(tmp) / "record_malformed.json"
+            bad.write_bytes(b'{ "schema_version": 1, "broken":\n')
+            malformed = gate_parse.parse_record_file(bad)
         self.assertTrue(malformed["exists"])
         self.assertFalse(malformed["valid"])
         self.assertEqual(malformed["error"], "invalid_json")
