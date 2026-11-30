@@ -564,8 +564,8 @@ ERROR_NEXT = {
     "session_not_found": "Run this from the conversation that asked for it; this Session cannot use it.",
     "instance_access_forbidden": "Only the owner's own Agents can use the owner's devices. Tell the user.",
     "instance_eligibility_unavailable": (
-        "Avibe cannot verify the instance owner right now, so nothing was sent; stored data is kept. "
-        "Try again in a minute."
+        "Avibe could not check its devices just now, so nothing was sent and nothing was changed. Try again in a "
+        "minute; this is a passing problem, not that no device can do it."
     ),
     "registry_unavailable": _UNAVAILABLE,
     "private_storage_unavailable": _UNAVAILABLE,
