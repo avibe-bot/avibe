@@ -3533,12 +3533,14 @@ final class HealthSyncTests: XCTestCase {
 
     private func linkRequest(
         _ operation: DeviceRequestOperation = .healthConnect, id: String = "dreq_0123456789abcdef0123456789abcdef",
-        metrics: [String] = ["steps", "sleep"], replaces: String? = nil, origin: String, lasts: TimeInterval = 600
+        metrics: [String] = ["steps", "sleep"], replaces: String? = nil, origin: String, lasts: TimeInterval = 600,
+        confirmed: [String] = []
     ) -> HealthLinkRequest {
         HealthLinkRequest(
             id: id, operation: operation, leaseToken: "lease-1", metrics: metrics,
             displayID: operation == .healthConnect ? Self.linkDisplay : nil, replacesName: replaces,
-            expiresAt: Date().addingTimeInterval(lasts), accountID: "account-1", instanceID: "instance-1", origin: origin, deviceID: "dev_1", link: "dev_1#3"
+            expiresAt: Date().addingTimeInterval(lasts), accountID: "account-1", instanceID: "instance-1", origin: origin, deviceID: "dev_1", link: "dev_1#3",
+            confirmedMetrics: confirmed
         )
     }
 
@@ -3642,7 +3644,6 @@ final class HealthSyncTests: XCTestCase {
         XCTAssertEqual(state.channelGrant, Self.linkGrant)
         XCTAssertEqual(state.confirmedMetrics, ["steps", "sleep"])
         XCTAssertNil(HealthConsentJournal.read(in: fixture.directory), "the journal is cleared once the grant is in hand")
-        XCTAssertEqual(state.channelScopeGrant, Self.linkGrant)
         XCTAssertNil(state.channelReconcilePending)
         XCTAssertNil(state.channelFreshWindowOwed)
         XCTAssertEqual(state.committedDeviceID, "dev_1")
@@ -3915,6 +3916,29 @@ final class HealthSyncTests: XCTestCase {
             try HealthDeviceStore(directory: fixture.directory).state.confirmedMetrics,
             ["steps", "activity", "workouts", "sleep", "heart_rate"]
         )
+    }
+
+    /// Local agreement does not establish that the instance still recognizes
+    /// the scope: a claim that confirms nothing leaves only what is approved.
+    @MainActor
+    func testTheRetainedScopeIsBoundedByWhatTheClaimConfirms() async throws {
+        let fixture = try coordinatorFixture(savedIdentity: true)
+        fixture.coordinator.accountIDProvider = { "account-1" }
+        fixture.uploader.autoAcknowledge = true
+        await fixture.coordinator.channelManifest(
+            accountID: "account-1", instanceID: "instance-1", origin: fixture.origin.serialized, link: "dev_1#3",
+            grantID: Self.linkGrant, history: nil
+        )
+        try await eventually { fixture.coordinator.linkedDevice?.deviceID == "device-1" }
+        try await eventually { (try? HealthDeviceStore(directory: fixture.directory).state.channelFreshWindowOwed) == nil }
+        // The instance retired the grant and re-issued one for this approval; no manifest came between.
+        answerManifests(fixture, grant: Self.secondGrant)
+        let (outcome, _) = try await runConnect(
+            fixture, linkRequest(metrics: ["steps"], origin: fixture.origin.serialized, confirmed: []),
+            linkHooks(LinkProbe(), consent: .granted(grantID: Self.secondGrant))
+        )
+        XCTAssertEqual(receipt(outcome)?["outcome"] as? String, "succeeded")
+        XCTAssertEqual(try HealthDeviceStore(directory: fixture.directory).state.confirmedMetrics, ["steps"])
     }
 
     /// An existing device is never replaced when its second read fails after a
@@ -4249,7 +4273,11 @@ final class HealthSyncTests: XCTestCase {
         answerManifests(fixture, grant: Self.secondGrant)
         let probe = LinkProbe()
         let (outcome, _) = try await runConnect(
-            fixture, linkRequest(metrics: ["steps", "heart_rate"], origin: fixture.origin.serialized),
+            fixture,
+            linkRequest(
+                metrics: ["steps", "heart_rate"], origin: fixture.origin.serialized,
+                confirmed: ["steps", "activity", "workouts", "sleep"]
+            ),
             linkHooks(probe, consent: .granted(grantID: Self.secondGrant))
         )
         XCTAssertEqual(receipt(outcome)?["outcome"] as? String, "succeeded")

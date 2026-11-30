@@ -2283,7 +2283,6 @@ final class HealthSyncCoordinator: ObservableObject {
             try store.update {
                 $0.channelLink = link
                 $0.channelGrant = grantID
-                $0.channelScopeGrant = grantID
                 $0.channelReconcilePending = true
                 $0.channelFreshWindowOwed = true
                 $0.suspended = false
@@ -2685,13 +2684,13 @@ final class HealthSyncCoordinator: ObservableObject {
         // scope belongs to the grant it was approved under: another
         // incarnation's is no base for this one beyond what the instance still
         // confirms, nor is its queued backfill.
-        // What the instance still confirms for this phone is the most of the old
-        // scope that can stand under a grant this phone did not approve (a lost
-        // expansion's reply); after a retirement it confirms nothing.
+        // The most of the old scope that can stand is what the instance still
+        // confirms for this phone (the claim's `confirmed_metrics`): a grant
+        // retired or re-issued meanwhile, cached locally or not, confirms none.
         var before: [String] = []
-        if let device, let grant = device.store.state.channelGrant {
+        if let device, device.store.state.channelGrant != nil {
             let old = device.store.state.confirmedMetrics ?? HealthQueryWindow.legacyMetrics
-            before = device.store.state.channelScopeGrant == grant ? old : old.filter { request.confirmedMetrics.contains($0) }
+            before = old.filter { request.confirmedMetrics.contains($0) }
         }
         let confirmed = HealthQueryWindow.metrics.filter { before.contains($0) || request.metrics.contains($0) }
         let added = confirmed.filter { !before.contains($0) }
@@ -2717,7 +2716,6 @@ final class HealthSyncCoordinator: ObservableObject {
                 $0.confirmedMetrics = confirmed
                 $0.backfillMetrics = Array(Set(($0.backfillMetrics ?? []).filter { confirmed.contains($0) } + added)).sorted()
                 $0.channelGrant = grantID
-                $0.channelScopeGrant = grantID
                 $0.suspended = false
                 $0.completed[request.id] = reservation(request)
             }
@@ -2776,7 +2774,6 @@ final class HealthSyncCoordinator: ObservableObject {
                 $0.committedDeviceID = request.deviceID
                 $0.channelLink = request.link
                 $0.channelGrant = grant
-                $0.channelScopeGrant = grant
             }
             let saved = HealthDeviceIdentity.linkOnly(
                 installationID: installation, accountID: target.accountID, instanceID: target.instanceID,

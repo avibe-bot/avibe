@@ -167,11 +167,6 @@ struct HealthSyncState: Codable {
     var channelReconcilePending: Bool?
     /// After adoption, the one fresh recent window, until it is queued.
     var channelFreshWindowOwed: Bool?
-    /// The grant incarnation `confirmedMetrics` was established under (by
-    /// the adoption, or by an approved consent over the link). A grant named
-    /// by anything else (a retired grant, a consent whose reply was lost) is
-    /// a new incarnation whose scope is the next approval's alone.
-    var channelScopeGrant: String?
 }
 
 /// The consent this phone approved and sent over the link, written before it
