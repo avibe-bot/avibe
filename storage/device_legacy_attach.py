@@ -108,11 +108,11 @@ def publish(reg, db, owner, row, now):
     db.execute('INSERT INTO channel_legacy_publications VALUES(?,?)', (t.epoch, cut))
 
 
-def cancel_target(reg, db, owner, item, capability):
+def staged_target(reg, db, owner, item):
     cut = _get(reg, ROOT + 'cut')
     if cut is not None:
-        candidate = db.execute("SELECT device FROM channel_legacy_items WHERE id=? AND cut=? AND instance=? AND binding=? "
-                               "AND kind=? AND outcome='staged'", (item, cut, owner.instance, owner.binding, capability)).fetchone()
+        candidate = db.execute("SELECT device,kind FROM channel_legacy_items WHERE id=? AND cut=? AND instance=? AND binding=? "
+                               "AND outcome='staged'", (item, cut, owner.instance, owner.binding)).fetchone()
         if candidate:
-            return candidate[0]
+            return tuple(candidate)
     return None

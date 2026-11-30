@@ -541,8 +541,20 @@ def list_items(ctx, capability, *, device=None):
         return {'items':items}
 
 
-def _stored_schedule(private, db, owner, now, request_id):
+def _stored_schedule(private, db, owner, now, request_id, *, show=False):
     text(request_id)
+    if show and queue.find_request(private, request_id, instance=owner.instance) is None:
+        target = legacy.staged_target(db, private, owner, request_id)
+        if target:
+            device, kind = target
+            for candidate in _rows(db, owner, now):
+                if candidate['device_id'] == device:
+                    legacy.publish(db, private, owner, _used(candidate), now)
+            row = checked(lambda: _item_target(private, db, owner, now, device, kind, request_id))
+            t = _target(row)
+            item = queue.find_item(private, request_id, **queue._scope(t))
+            if item is not None and item['legacy_identifier'] is not None:
+                return row, queue.retained_create(item, t)
     row = checked(lambda: _stored_target(private, db, owner, now, request_id))
     queue.expire(private, _target(row), now, schedule_only=True)
     return row, queue.lookup(private, row['epoch'], request_id)
@@ -571,7 +583,7 @@ def _stored_target(private, db, owner, now, request_id):
 
 def show_request(ctx, request_id):
     from core.handlers.device_health_commands import stored
-    with stored(ctx,request_id) as (_, _, _, _, _, request):
+    with stored(ctx,request_id,show=True) as (_, _, _, _, _, request):
         return {'request': queue.public(request)}
 
 
@@ -615,7 +627,8 @@ def _cancel_command(receipt, ctx, capability, item_id, device, until):
 def _cancel_schedule(stack, ctx, capability, item_id, device, until, receipt):
     text(item_id)
     with _release(ctx=ctx, existing_queue=True, receipt=receipt) as (db, private, owner, now, _):
-        target = device or legacy.cancel_target(db, private, owner, item_id, capability)
+        staged = None if device else legacy.staged_target(db, private, owner, item_id)
+        target = device or (staged[0] if staged and staged[1] == capability else None)
         if target is not None:
             for candidate in _rows(db, owner, now):
                 if candidate['device_id'] == target:

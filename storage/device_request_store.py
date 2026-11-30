@@ -220,7 +220,7 @@ def _schedule_args(args):
 
 def _decode_item(row, args):
     text(row['id'])  # copied OS operation ids are not necessarily generated dreq_ ids
-    _need(row['capability'] in {'alarm', 'reminder'} and row['state'] in {'pending', 'set', 'canceling', 'unknown', 'absent'})
+    _need(row['capability'] in {'alarm', 'reminder'} and row['state'] in {'pending', 'set', 'canceling', 'unknown', 'absent', 'unmanaged'})
     _schedule_args(args)
     _stamp(row['updated'])
     _need(type(row['last_removal']) is int and row['last_removal'] >= 0)
@@ -402,6 +402,8 @@ def _end(db, row, state, reason, now, *, consume=False, os_identifier=None):
         if state == 'expired' or (state == 'canceled' and not row['lease_token']):
             # No durable admission: expiry/withdrawal cannot alter known OS state.
             item_state = 'set' if row['removal_prior_state'] == 'set' else 'unknown'
+        elif state == 'failed' and reason == 'item_not_managed':
+            item_state = 'unmanaged'  # exact negative ledger answer, not proof of removal from the OS
         else:
             item_state = 'absent' if state == 'done' else 'unknown'
     else:
@@ -462,6 +464,16 @@ def request_dedup(target, operation, args, session):
     return hashlib.sha256(_json(identity).encode()).hexdigest()
 
 
+def retained_create(item, target):
+    """The terminal request witness stays private; a managed legacy item has one actionable public ID."""
+    _need(item['origin_request'] is not None)
+    facts = json.loads(item['origin_request'])
+    return dict(id=item['id'] if item['legacy_identifier'] is not None else facts['id'],
+                operation=facts['operation'], device_id=target.device_id, device_name=facts['device'], state=facts['state'],
+                reason=facts.get('reason'), notified=facts['notified'], args=item['args'], session_id=item['origin_session'],
+                continuation='none', waiter=None)
+
+
 def _create_decision(db, target, operation, args, session, now):
     managed = operation.endswith('.create') and session is not None
     dedup = request_dedup(target, operation, args, session)
@@ -476,14 +488,9 @@ def _create_decision(db, target, operation, args, session, now):
                 _need(old['session_id'] == session and json.loads(old['args']) == args)
             if old is None:
                 # Never recreate just because the seven-day request history was collected.
-                if not match['origin_request']:
-                    raise MobileError('private_storage_unavailable', 503)
-                facts = json.loads(match['origin_request'])
-                old = dict(id=facts['id'], operation=operation, device_id=target.device_id, device_name=facts['device'],
-                           state=facts['state'], reason=facts.get('reason'), notified=facts['notified'], args=_json(args),
-                           session_id=session, continuation='none', waiter=None)
-            if match['state'] in ('unknown','canceling'):
-                old = {**dict(old), 'item_state': match['state']}
+                old = retained_create(match, target)
+            if match['state'] in ('unknown','canceling','unmanaged'):
+                old = {**dict(old), 'item_state': 'unknown' if match['state'] == 'unmanaged' else match['state']}
             return old, dedup, None
     old = next(_rows(db, 'SELECT * FROM channel_requests WHERE dedup=?', (dedup,)), None)
     if old:
@@ -547,6 +554,10 @@ def _cancel_decision(db, target, capability, item_id):
     attempts = _item_attempts(db, item)
     create_row = attempts.get(capability + '.create')
     prev = attempts.get(capability + '.cancel')
+    if item['state'] == 'unmanaged':
+        if prev and prev['state'] == 'failed' and prev['reason'] == 'item_not_managed':
+            return item, None, prev, prev  # existing failed request even if its reply was lost
+        raise MobileError('item_not_found', 404)  # history collected, but still do not enqueue
     active_create = create_row if create_row and create_row['state'] in PENDING else None
     reuse = prev if prev and (prev['state'] in PENDING or prev['state'] == 'done') else None
     if item['state'] == 'absent' and not reuse and not (active_create and not active_create['lease_token']):
@@ -600,7 +611,7 @@ def items(db, target, capability, now):
     expire(db, target, now, schedule_only=True)
     return [{"id": row["id"], "capability": capability, "device_id": target.device_id,
              "state": row["state"], **json.loads(row["args"])} for row in _rows(db,
-        "SELECT * FROM channel_items WHERE epoch=? AND capability=? AND state!='absent' "
+        "SELECT * FROM channel_items WHERE epoch=? AND capability=? AND state NOT IN ('absent','unmanaged') "
         "ORDER BY updated DESC,id", (target.epoch, capability), **_scope(target))]
 
 

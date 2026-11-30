@@ -97,11 +97,11 @@ def alert_release(ctx, rid, prepared):
 
 
 @contextmanager
-def stored(ctx, rid, *, receipt=None):
+def stored(ctx, rid, *, receipt=None, show=False):
     hinted = request_hint(ctx,rid)
     if hinted not in wire.HEALTH:
         with schedule._release(ctx=ctx,existing_queue=True,receipt=receipt) as (reg,private,owner,now,_):
-            row, req = schedule._stored_schedule(private,reg,owner,now,rid)
+            row, req = schedule._stored_schedule(private,reg,owner,now,rid,show=show)
             yield reg, private, owner, now, row, req
         return
     with health.admitted(ctx), tx.live_writer(receipt=receipt) as w:

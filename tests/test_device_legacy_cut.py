@@ -103,10 +103,23 @@ def test_released_items_first_committed_link(tmp_path, monkeypatch, release):
             args = json.loads(private.execute("SELECT args FROM channel_items WHERE id='b'").fetchone()[0])
             for item, generation in [('a',2),('b',1)]:
                 result,new = queue.create(private,target,'alarm.create',args,'source',now)
-                assert not new and result['id'] == ids[item]
-                canceled,new = queue.cancel_item(private,target,'alarm',item,'source',now)
+                assert not new and result['id'] == item
+                original = queue.find_item(private,item,**queue._scope(target))
+                assert json.loads(original['origin_request'])['id'] == ids[item]
+                from core.handlers import device_schedule
+                _, shown = device_schedule._stored_schedule(private,reg,OWNER,now,item,show=True)
+                assert queue.public(shown)['id'] == item and shown['state']=='done'
+                canceled,new = queue.cancel_item(private,target,'alarm',result['id'],'source',now)
                 assert new and canceled['item_id']==item and canceled['generation']==generation
-                queue._end(private,canceled,'done',None,now)
+                claim, = queue.claim(private,target,now,allow_create=False,exclude=[],allowed=lambda _:True)['requests']
+                payload = {k:claim[k] for k in ('id','item_id','generation','operation','lease_token')}
+                payload['receipt'] = dict(contract=1, requestId=canceled['id'],operationId=item,kind='alarm',
+                    state='failed' if item=='a' else 'cancelled', systemIdentifier=None,fireAt=None,timeZone=None,
+                    authorization='authorized',error={'code':'item_not_found','message':'missing'} if item=='a' else None)
+                attempt,receipt,state,reason = device_schedule._result_evidence(private,row,payload)
+                queue.settle(private,attempt,receipt=receipt,state=state,reason=reason,now=now)
+            uncertain,new = queue.create(private,target,'alarm.create',args,'source',now)
+            assert not new and uncertain['item_state']=='unknown' and uncertain['id']=='a'
             assert not queue.items(private,target,'alarm',now)
             req,new = queue.create(private,target,'alarm.create',{**args,'title':'Unrelated'},'source',now)
             assert new and req['state'] in queue.PENDING
