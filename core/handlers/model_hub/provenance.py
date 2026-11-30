@@ -281,6 +281,14 @@ TURN_OUTCOME_RENDERING_AUTHORITY: dict[str, TurnOutcomeRenderingRule] = {
         connection_failure_key="modelHub.launch.last_connection_failure",
         passthrough_model_key="modelHub.launch.passthrough_model_unlisted",
     ),
+    "turn.refused": TurnOutcomeRenderingRule(
+        outcome="exhausted", discriminator="request_refused",
+        copy_keys=(("default", "modelHub.launch.request_refused"),),
+    ),
+    "turn.streamed_refusal": TurnOutcomeRenderingRule(
+        outcome="failed_terminal", discriminator="request_refused",
+        copy_keys=(("default", "modelHub.launch.request_refused"),),
+    ),
     "turn.request_nonfallback": TurnOutcomeRenderingRule(
         outcome="failed_terminal",
         discriminator="request_nonfallback",
@@ -361,6 +369,7 @@ class TurnOutcomeProjectionInput:
     last_upstream_failure: TurnUpstreamFailure | None = None
     # Display-only inventory context; never a verdict about why upstream failed.
     passthrough_model: str | None = None
+    refused_sources: tuple[str, ...] = ()
 
 
 def turn_outcome_failing_source_id(projection: TurnOutcomeProjectionInput) -> str | None:
@@ -438,6 +447,7 @@ def produce_turn_outcome(
     stream_started: bool = False,
     source_transition_persisted: bool | None = None,
     upstream_detail: str | None = None,
+    refused_sources: tuple[str, ...] = (),
     last_upstream_failure: TurnUpstreamFailure | None = None,
 ) -> TurnOutcomeProjectionInput:
     """Produce complete terminal facts from one authoritative matrix row."""
@@ -510,8 +520,9 @@ def produce_turn_outcome(
             if "upstream_detail" in variants and upstream_detail
             else None
         ),
+        refused_sources=refused_sources,
         last_upstream_failure=(
-            last_upstream_failure if rule.upstream_failure_key is not None else None
+            last_upstream_failure if rule.upstream_failure_key is not None or refused_sources else None
         ),
         # Names the hop that failed last, so a mapped target or a later fallback
         # hop is attributed exactly; a connection failure is no upstream answer.
@@ -724,6 +735,8 @@ def render_turn_outcome_copy(
         # safe upstream text remain in provenance for the existing failure details.
         return i18n_t(rule.passthrough_model_key, language, model=projection.passthrough_model)
     params = dict(copy.params)
+    if projection.refused_sources:
+        params["source"] = i18n_t("modelHub.hostedTools.listSeparator", language).join(projection.refused_sources)
     blockers = params.get("blockers", ())
     if isinstance(blockers, tuple):
         blocker_separator = i18n_t("modelHub.blockerSeparator", language)

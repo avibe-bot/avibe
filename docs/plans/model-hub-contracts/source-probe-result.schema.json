@@ -2,7 +2,7 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "$id": "model-hub/source-probe-result.schema.json",
   "title": "SourceProbeResult",
-  "description": "One explicitly selected Hub Source/model invocation. It does not claim provider-wide health and cannot fall back to another Source.",
+  "description": "One explicitly selected saved Hub API-key or subscription Source/model invocation. It does not claim provider-wide health and cannot fall back to another Source.",
   "type": "object",
   "additionalProperties": false,
   "required": ["source_id", "model_id", "protocol", "reachable", "latency_ms", "error"],

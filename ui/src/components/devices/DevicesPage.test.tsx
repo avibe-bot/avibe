@@ -473,13 +473,69 @@ describe('DevicesPage · devices', () => {
     await waitFor(() => expect(screen.queryByRole('button', { name: '清空健康数据' })).toBeNull());
   });
 
-  it('never offers Clear Health data to a member', async () => {
-    vi.spyOn(devicesApi, 'devices').mockResolvedValue(snapshot([iphone], { healthHistory: true }));
-    mount('/settings/remote-access', 'member');
+  it.each(['member', 'guest'] as const)('offers Clear Health data to a signed-in %s when healthHistory is reported, and clears after confirmation', async (who) => {
+    toasts.show.mockClear();
+    let cleared = false;
+    vi.spyOn(devicesApi, 'devices').mockImplementation(async () => (
+      snapshot([{ ...chrome, self: true }], { healthHistory: !cleared })
+    ));
+    const clear = vi.spyOn(devicesApi, 'clearHealth').mockImplementation(async () => { cleared = true; });
+    mount('/settings/remote-access', who);
 
-    await screen.findByText('iPhone');
+    fireEvent.click(await screen.findByRole('button', { name: '清空健康数据' }));
+    expect(clear).not.toHaveBeenCalled();
+    expect(screen.getByText(said('这台 Avibe 上的健康数据会全部删除，所有手机也会断开健康连接。删除后不能恢复。'))).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: '清空' }));
+    await waitFor(() => expect(clear).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(toasts.show).toHaveBeenCalledExactlyOnceWith('已清空健康数据', 'success'));
+    await waitFor(() => expect(screen.queryByRole('button', { name: '清空健康数据' })).toBeNull());
+  });
+
+  it('offers Clear Health data to a member in device detail and UnlinkedHealthPanel when healthHistory is reported (including null)', async () => {
+    toasts.show.mockClear();
+    const clear = vi.spyOn(devicesApi, 'clearHealth').mockResolvedValue();
+
+    // 1. Device detail with an active changeable Health function when health_history is null (read failed, clear still allowed).
+    vi.spyOn(devicesApi, 'devices').mockResolvedValue(snapshot([iphone], { healthHistory: null }));
+    const detailView = mount('/settings/remote-access', 'member');
+    fireEvent.click(await screen.findByText('iPhone'));
+    fireEvent.click(await screen.findByRole('button', { name: '清空健康数据' }));
+    fireEvent.click(screen.getByRole('button', { name: '清空' }));
+    await waitFor(() => expect(clear).toHaveBeenCalledTimes(1));
+    detailView.unmount();
+
+    // 2. UnlinkedHealthPanel footer when health_history is null.
+    vi.spyOn(devicesApi, 'devices').mockResolvedValue(
+      snapshot([chrome], { healthHistory: null, unlinkedHealth: [{ id: 'pairing-9', device: 'iPhone 13', data: ['sleep'] }] }),
+    );
+    const unlinkedView = mount('/settings/remote-access', 'member');
+    fireEvent.click(await screen.findByRole('button', { name: '清空健康数据' }));
+    fireEvent.click(screen.getByRole('button', { name: '清空' }));
+    await waitFor(() => expect(clear).toHaveBeenCalledTimes(2));
+    unlinkedView.unmount();
+
+    // 3. Standalone no-phone card stays hidden when health_history is null (unknown history).
+    vi.spyOn(devicesApi, 'devices').mockResolvedValue(snapshot([chrome], { healthHistory: null }));
+    mount('/settings/remote-access', 'member');
+    await screen.findByText('Chrome');
     expect(screen.queryByRole('button', { name: '清空健康数据' })).toBeNull();
+  });
+
+  it('hides Clear Health data in device detail and UnlinkedHealthPanel when health_history is omitted', async () => {
+    vi.spyOn(devicesApi, 'devices').mockResolvedValue(
+      snapshot([macbook, iphone], { unlinkedHealth: [{ id: 'pairing-9', device: 'iPhone 13', data: ['sleep'] }] }),
+    );
+    mount();
+
+    await screen.findByText('iPhone 13');
+    // UnlinkedHealthPanel renders its disconnect row, but no Clear Health footer without health_history.
+    expect(screen.getByRole('button', { name: '断开' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: '清空健康数据' })).toBeNull();
+
+    // Device detail with active Health also omits Clear Health when health_history is omitted.
     fireEvent.click(screen.getByText('iPhone'));
+    expect(await screen.findByRole('switch', { name: '健康' })).toBeTruthy();
     expect(screen.queryByRole('button', { name: '清空健康数据' })).toBeNull();
   });
 

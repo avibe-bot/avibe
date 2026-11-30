@@ -575,6 +575,7 @@ export type ResolutionReason =
   | 'manual'
   // Non-self-healing causes mirror the source-state detail vocabulary.
   | 'credential_expired'
+  | 'request_refused'
   | 'credential_revoked'
   | 'balance_exhausted'
   | 'account_banned'
@@ -730,7 +731,8 @@ export type TurnProvenance = {
 export type ProbeErrorKey =
   | SourceDetailKey
   | 'models.source.backoff.connection_failed'
-  | 'models.probe.native_cli_unavailable';
+  | 'models.probe.native_cli_unavailable'
+  | 'models.probe.request_refused';
 
 /** POST /api/models/agents/<backend>/probe — hub mode only, same reason as the
  *  chain route: there is no `src_*` identity to report in direct mode. */

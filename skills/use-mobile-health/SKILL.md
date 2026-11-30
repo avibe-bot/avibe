@@ -6,10 +6,10 @@ requires: mobile-device
 
 # Mobile health
 
-Use the local CLI. Health commands refuse a non-owner Web or App identity,
-including when an Agent acts with that identity. Reading puts values into the
-current model context and conversation, where others with Session access can
-see them. Read only the metrics and dates relevant to the user's question.
+Use the local CLI. Everyone who uses this instance and its Agents may read.
+Reading puts values into the current model context and conversation, where
+others with Session access can see them. Read only the metrics and dates
+relevant to the user's question.
 
 ```bash
 vibe mobile health status

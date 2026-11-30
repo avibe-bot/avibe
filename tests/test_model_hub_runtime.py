@@ -5871,7 +5871,7 @@ def test_adapter_enforces_origin_and_returns_raw_outcomes(tmp_path: Path) -> Non
         assert free_text_outcome.error_code is None
         assert "account_banned" not in (free_text_outcome.redacted_message or "")
         assert "upstream-secret" not in (free_text_outcome.redacted_message or "")
-        assert classify_outcome(free_text_outcome).reason == "credential_revoked"
+        assert classify_outcome(free_text_outcome).reason == "request_refused"
         redirected = await adapter.invoke("src_fixture123", "redirected", {}, False, "codex")
         redirect_outcome = await redirected.outcome()
         assert redirect_outcome.kind is RawOutcomeKind.HTTP_ERROR
