@@ -20,6 +20,7 @@ import type { VaultRequest } from '@/context/ApiContext';
 import { isReviewableVaultRequest } from '@/lib/vaultPendingRequests';
 import { WorkbenchProjectsContext, type WorkbenchProjectsTree } from '@/context/WorkbenchProjectsContext';
 import { unreadByCategory } from '@/lib/notificationPreferences';
+import { MacShowAppActionsContext } from '@/lib/macShowApp';
 import { DesktopNotificationActionsContext } from '@/context/DesktopNotificationActionsContext';
 
 import type { DesignTheme, FrameRoute } from '../frame';
@@ -168,6 +169,7 @@ export function DesignShell({
   return (
     <MemoryRouter initialEntries={[route]}>
       <FixturesContext.Provider value={fixtures}>
+      <MacShowAppActionsContext.Provider value={fixtures.desktopShowEntry ? { supported: true, install: async () => {}, status: async () => false } : undefined}>
       <DesktopNotificationActionsContext.Provider value={desktopNotifications}>
       <ToastProvider initial={initialToasts}>
         <ApiProvider>
@@ -199,6 +201,7 @@ export function DesignShell({
         </ApiProvider>
       </ToastProvider>
       </DesktopNotificationActionsContext.Provider>
+      </MacShowAppActionsContext.Provider>
       </FixturesContext.Provider>
     </MemoryRouter>
   );

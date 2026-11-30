@@ -227,6 +227,7 @@ async def test_cache_facts_round_trip_and_latest_audits_restore_without_entering
     from dataclasses import replace
     from core.agent_core.ai.provider import ModelRequest
     from core.agent_core.harness.cache_metrics import CacheTracker
+    from core.agent_core.harness.projection import project
     from tests.agent_core.fakes import ENDPOINT
 
     store = backend.store
@@ -238,11 +239,15 @@ async def test_cache_facts_round_trip_and_latest_audits_restore_without_entering
     tracker.finish(cache, message)
     response = await store.append_response(SESSION, message, final=True, cache=cache)
     loaded = await store.load(SESSION)
-    expected_inline = cache if isinstance(backend, _Fake) else {key: value for key, value in cache.items() if key != "prefix"}
+    # Only SQLite compacts the reusable comparison baseline out of historical rows.
+    expected_inline = cache if isinstance(backend, _Fake) else {
+        key: value for key, value in cache.items() if key not in {"prefix", "route_hashes", "tool_hashes"}
+    }
     assert loaded[-1].payload["cache"] == expected_inline
     backend.fork("child", SESSION, response)
     inherited = await store.load("child")
     assert inherited[-1].payload["cache"] == expected_inline
+    assert project(inherited).messages == (user("hello"), message)
     later = tracker.begin(request, loaded, now=200)
     tracker.finish(later, message)
     await store.append_audit(SESSION, "attempt", {

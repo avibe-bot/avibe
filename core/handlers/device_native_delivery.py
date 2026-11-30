@@ -91,12 +91,15 @@ def health_status_update(token, data, selected, *, progress):
     with live_writer(token=token) as w:
         row = w._native(token)
         target = schedule._target(row)
-        req = queue.require_lease(w.private, target, data['id'], data['lease_token'])
+        if progress:
+            req = queue.require_lease(w.private, target, data['id'], data['lease_token'])
+        else:
+            req = queue.lookup(w.private, request_id=data['id'], **queue._scope(target))
         if not selected.matches(w.reg, target, req):
             raise MobileError('instance_eligibility_unavailable', 503)
-        if not progress and (req['operation'], req['item_id'], req['generation']) != (
-                data['operation'], data['item_id'], data['generation']):
-            raise MobileError('receipt_mismatch', 409)
+        if not progress:
+            # Reconciliation below can reoffer or end this row but has not committed yet.
+            queue.require_result_lease(req, data)
         if not progress and req['receipt'] is not None:
             saved = json.loads(req['receipt'])
             args = json.loads(req['args'])

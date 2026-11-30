@@ -137,6 +137,28 @@ def test_conflicting_success_after_failure_checks_only_this_connects_approval(de
         assert reply.json()['code'] == expected
 
 
+def test_old_health_offer_cannot_settle_or_disclose_the_replacement(delivery, phones):
+    _, phone, native = delivery
+    winner = phone.claim(phone.enqueue())
+    old = phone.claim(phone.enqueue(session='origin'))
+    phone.consume(winner, ['steps'], phone.approve(winner, ['steps']))
+    fresh = phone.claim(old['id'])
+    assert fresh['lease_token'] != old['lease_token']
+    failure = {'outcome': 'failed', 'error': {'code': 'internal'}}
+    def submit(claim, caller=phone):
+        reply = native.post(routes.RESULT_PATH, headers=bearer(caller), json=result(claim, failure))
+        return reply.status_code, reply.json()
+
+    assert submit(old) == (409, {'ok': False, 'code': 'claim_mismatch'})
+    assert submit(fresh) == (200, {'state': 'failed'})
+    assert submit(old) == (410, {'ok': False, 'code': 'request_terminal'})
+    assert submit({**old, 'generation': 2}) == (409, {'ok': False, 'code': 'claim_mismatch'})
+    assert submit(fresh) == (200, {'state': 'failed'})
+    _, add = phones
+    other = add('owner', 'other').enroll()
+    assert submit(old, other) == (404, {'ok': False, 'code': 'request_not_found'})
+
+
 def test_adoption_uses_indexed_prior_and_returns_existing_history(phones, monkeypatch):
     store, add = phones
     enable_channel(monkeypatch)
@@ -284,7 +306,7 @@ def test_parked_poll_observes_only_committed_enqueue(delivery, monkeypatch):
 
 @pytest.mark.parametrize('archived', [False, True])
 def test_restart_reconciles_covered_sibling_before_its_deadline(delivery, archived):
-    store, p, _ = delivery
+    store, p, native = delivery
     first = p.enqueue()
     sibling = p.enqueue(session='origin')
     winner, = schedule.claim_once(p.token, {**POLL, 'request_id':first})['requests']
@@ -294,11 +316,17 @@ def test_restart_reconciles_covered_sibling_before_its_deadline(delivery, archiv
     with store.transaction(read_only=True) as db:
         before = queue.lookup(db,p.epoch,sibling)
         assert before['deadline'] > time.time() and before['state'] == 'waiting_for_device'
+    stale = {**result(winner, {'outcome': 'failed', 'error': {'code': 'internal'}}), 'id': sibling}
+    pending = native.post(routes.RESULT_PATH, headers=bearer(p), json=stale)
+    assert (pending.status_code, pending.json()) == (409, {'ok': False, 'code': 'claim_mismatch'})
+    # Only the recovery writer may commit the sibling's cancellation here.
     if archived:
         with get_cached_sqlite_engine().begin() as db:
             db.execute(agent_sessions.update().where(agent_sessions.c.id == 'origin').values(status='archived'))
     tasks = scheduled_tasks.TaskExecutionStore()
     assert recovery.recover(tasks)[1] is not archived and not recovery.recover(tasks)[1]
+    closed = native.post(routes.RESULT_PATH, headers=bearer(p), json=stale)
+    assert (closed.status_code, closed.json()) == (410, {'ok': False, 'code': 'request_terminal'})
     with store.transaction(read_only=True) as db:
         after = queue.lookup(db,p.epoch,sibling)
         assert (after['operation'], after['state'], after['reason'], after['receipt'], after['callback_run'], after['continuation']) == (

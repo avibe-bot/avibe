@@ -655,11 +655,27 @@ def leased(db, target, rid, token, now, *, schedule_only=False):
     return require_lease(db, target, rid, token)
 
 
+def _matches_lease(row, token):
+    return (isinstance(token, str) and token.isascii() and row['lease_token'] is not None
+            and secrets.compare_digest(row['lease_token'], token))
+
+
 def require_lease(db, target, rid, token):
-    row = lookup(db, target.epoch, rid, instance=target.instance, subject=target.subject, device_id=target.device_id)
-    if not isinstance(token, str) or not token.isascii() or not row["lease_token"] or not secrets.compare_digest(row["lease_token"], token):
-        raise MobileError("claim_mismatch", 409)
+    row = lookup(db, request_id=rid, **_scope(target))
+    if not _matches_lease(row, token):
+        raise MobileError('claim_mismatch', 409)
     return row
+
+
+def require_result_lease(row, data):
+    """Only a committed, scoped row can tell the phone to discard a stale receipt."""
+    same_attempt = all(row[k] == data[k] for k in ('id', 'operation', 'item_id', 'generation'))
+    if not _matches_lease(row, data['lease_token']):
+        if same_attempt and row['state'] in _TERMINAL:
+            raise MobileError('request_terminal', 410)
+        raise MobileError('claim_mismatch', 409)
+    if not same_attempt:
+        raise MobileError('receipt_mismatch', 409)
 
 
 def due_health(db, target, now):

@@ -39,6 +39,9 @@ BOUNDARIES = {
         'config/v2_config.py', 'storage/lock.py', 'vibe/runtime.py', 'config/atomic_io.py',
         'core/agent_core/tools/windows_files.py', 'storage/models.py', 'storage/db.py',
     }),
+    # The manifest guard parses every tracked JSON/YAML file, so these inputs
+    # must run the named manifest job even when no other shared path is touched.
+    'manifest-guard': frozenset({'scripts/ci_manifest_guard.py', 'tests/test_ci_manifest_guard.py'}),
     'vault-policy': frozenset({'storage/vault_policy.py', 'storage/vault_service.py', 'storage/vault_protected.py', 'storage/vault_protected_hd.py', 'storage/vault_crypto.py', 'vibe/avault_authorization.py'}),
     'vault-window-macos': frozenset({'desktop/src-tauri/src/macos_vault_window.rs'}),
     'sign-context': frozenset({'storage/vault_signatures.py', 'storage/vault_signing_input.py', 'storage/vault_bitcoin.py', 'storage/vault_hd.py', 'storage/vault_solana.py'}),
@@ -62,6 +65,8 @@ def matched_proofs(path: str) -> set[str]:
     if path == 'patches/model-hub-engine-channel.json':
         result.add('engine-publication')
     p = PurePosixPath(path)
+    if path.startswith('scripts/desktop_gate/tests/fixtures/') and p.suffix in {'.json', '.yaml', '.yml'}:
+        result.add('manifest-guard')  # Scanned by the guard, including a removed or renamed old path.
     if p.parent.as_posix() == 'storage/alembic/versions' and p.suffix == '.py':
         result.add('migration')
     return result

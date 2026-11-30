@@ -1,2 +1,2 @@
-Run sensitive-proof: this cutover changes the released Health store initializer and readers and fences its on-disk format.
-Run sensitive-proof: Health reads, withdrawal and erasure share a consent boundary across the device registry and the private Health store.
+Run sensitive-proof: verify Health store lock retention and preserve Windows file admission across supported runtimes.
+Run sensitive-proof for #4641: verify the guarded device storage cutover and preservation of released Health history.

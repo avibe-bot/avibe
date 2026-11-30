@@ -86,6 +86,7 @@ from core.agent_core.ai.provider import (
     ThinkingDelta,
 )
 from core.agent_core.cancel import CancelToken
+from core.agent_core.harness.cache_detail import BASELINE_FIELDS
 from core.agent_core.harness.cache_metrics import CacheTracker
 from core.agent_core.harness.context import (
     CLEAR_SOFT_RATIO,
@@ -1131,7 +1132,7 @@ class Agent:
                             if usage is not None:
                                 payload["usage"] = usage
                             if cache is not None:
-                                facts = {k: v for k, v in cache.items() if k not in ("prefix", "thread_attempts")}
+                                facts = {k: v for k, v in cache.items() if k not in BASELINE_FIELDS and k != "thread_attempts"}
                                 facts.update(
                                     successful_wires=[],
                                     thread_attempts=[wire_attempt],
