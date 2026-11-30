@@ -3898,8 +3898,9 @@ final class HealthSyncTests: XCTestCase {
         let probe = LinkProbe()
         let started = ContinuousClock.now
         let (outcome, _) = try await runConnect(
+            // Past the proof's 120 s, inside the request's 600 s: it could still be asked again.
             fixture, linkRequest(origin: fixture.origin.serialized),
-            linkHooks(probe, retryFloor: { Date().addingTimeInterval(600) }, answers: [.notSentYet])
+            linkHooks(probe, retryFloor: { Date().addingTimeInterval(200) }, answers: [.notSentYet])
         )
         XCTAssertLessThan(ContinuousClock.now - started, .seconds(5), "no wait for a floor past the proof")
         XCTAssertTrue(isLeave(outcome))
