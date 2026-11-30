@@ -502,18 +502,23 @@ def _cancel_command(receipt, ctx, capability, item_id, device, until):
 def _cancel_schedule(stack, ctx, capability, item_id, device, until, receipt):
     text(item_id)
     with _release(ctx=ctx, existing_queue=True, receipt=receipt) as (db, private, owner, now, _):
-        item = private.execute('SELECT * FROM channel_items WHERE id=? AND capability=?', (item_id, capability)).fetchone()
-        if item is not None:
-            for row in _rows(db, owner, now):
-                if device is not None and device != row['device_id']:
-                    continue
-                if (item['epoch'], item['device_id'], item['instance_id'], item['subject']) == (
-                        row['epoch'], row['device_id'], owner.instance, owner.subject):
-                    req, _ = queue.cancel_item(private, _target(_used(row)), capability, item_id, ctx.session_id, now)
-                    public = queue.public(req)
-                    receipt.stage({'request':public})
-                    return public, _reserve_wait(stack, private, row, req, ctx, until)
-        raise MobileError('item_not_found', 404)
+        row = checked(lambda: _item_target(private, db, owner, now, device, capability, item_id))
+        req, _ = queue.cancel_item(private, _target(row), capability, item_id, ctx.session_id, now)
+        public = AcceptedReceipt.facts(queue.public(req))
+        receipt.stage({'request':public})
+        return public, _reserve_wait(stack, private, row, req, ctx, until)
+
+
+def _item_target(private, db, owner, now, device, capability, item_id):
+    item = private.execute('SELECT * FROM channel_items WHERE id=? AND capability=?', (item_id, capability)).fetchone()
+    if item is not None:
+        for row in _rows(db, owner, now):
+            if device is not None and device != row['device_id']:
+                continue
+            if (item['epoch'], item['device_id'], item['instance_id'], item['subject']) == (
+                    row['epoch'], row['device_id'], owner.instance, owner.subject):
+                return _used(row)
+    raise MobileError('item_not_found', 404)
 
 
 def claim_once(token, data, *, detached=None):

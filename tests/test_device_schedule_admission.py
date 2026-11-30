@@ -114,6 +114,40 @@ def test_age_after_candidate_scan_rolls_back_first_lease(flow, monkeypatch):
         assert db.execute('SELECT lease_token FROM channel_requests').fetchone()[0] is None
 
 
+@pytest.mark.parametrize('case', ['absent', 'conflict', 'malformed'])
+def test_result_refusal_rederived_without_tentative_expiry(flow, monkeypatch, case):
+    ctx, proof, _, post = flow
+    request = create(ctx)
+    claim, = post(routes.CLAIM_PATH, POLL).json()['requests']
+    payload = {k: claim[k] for k in ('id', 'item_id', 'generation', 'lease_token', 'operation')}
+    payload['receipt'] = dict(contract=1, requestId=request['id'], operationId=claim['item_id'], kind='alarm',
+        state='scheduled', systemIdentifier='fixture', fireAt=claim['args']['fire_at'], timeZone='UTC',
+        authorization='authorized', error=None)
+    if case == 'conflict':
+        assert post(routes.RESULT_PATH, payload).json() == {'state':'done'}
+        payload['receipt']['systemIdentifier'] = 'different'
+    elif case == 'absent':
+        payload['id'] = 'invisible'
+    else:
+        payload['receipt'] = {}
+    pending = create(ctx)
+    with MobileStore(existing_only=True).transaction() as db:
+        db.execute('UPDATE channel_requests SET deadline=0 WHERE id=?', (pending['id'],))
+    states = []
+    original = service._result_evidence
+    def observe(private, *args):
+        states.append(private.execute('SELECT state FROM channel_requests WHERE id=?', (pending['id'],)).fetchone()[0])
+        if len(states) == 2:
+            proof.age_seconds = 180
+        return original(private, *args)
+    monkeypatch.setattr(service, '_result_evidence', observe)
+    response = post(routes.RESULT_PATH, payload)
+    assert states == ['expired', 'waiting_for_device']
+    assert (response.status_code, response.json()) == (503, {'ok':False,'code':'instance_eligibility_unavailable'})
+    with MobileStore(existing_only=True).transaction(read_only=True) as db:
+        assert db.execute('SELECT state FROM channel_requests WHERE id=?', (pending['id'],)).fetchone()[0] == 'waiting_for_device'
+
+
 def test_manifest_fences_first_claim_not_sticky_or_removal(flow):
     ctx, _, _, post = flow
     first = create(ctx)
