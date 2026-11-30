@@ -247,6 +247,7 @@ from .opaque_provenance import OpaqueProvenanceRegistry, filter_opaque_history
 from .fast_mode import FAST_SPEED, FastModeCatalog, FastTierObservations, load_fast_mode_catalog
 from .request import ModelHubRequest, without_opaque_history
 from .reasoning_tiers import catalog_wire_efforts, rederive_persisted_tiers, resolve_reasoning_tiers
+from .source_probe import provider_response
 from .stream_wire import ProtocolSSEState, ProtocolUsageReport
 from .resolver import (
     BackendName,
@@ -9801,6 +9802,7 @@ class ModelHubService:
         backend: str,
         *,
         output_tokens: int = 1,
+        source_probe: bool = False,
     ) -> ModelHubRequest:
         # A probe enters the same translation seam as a live backend turn, so
         # its payload must be shaped in the backend's client protocol.
@@ -9828,9 +9830,9 @@ class ModelHubService:
                 "max_tokens": output_tokens,
                 "messages": [{"role": "user", "content": "ping"}],
             }
-        return ModelHubRequest(payload, protocol=request_protocol)
+        return ModelHubRequest(payload, protocol=request_protocol, source_probe=source_probe)
 
-    async def probe_source(self, source_id: str, payload: object) -> dict:
+    async def probe_source(self, source_id: str, payload: object, *, language: str = "en") -> dict:
         """Test one listed model on a saved Hub Source, independently of Agent route/health."""
         if not isinstance(payload, dict) or set(payload) != {"model"}:
             raise ModelHubError("discovery_failed")
@@ -9863,18 +9865,30 @@ class ModelHubService:
                 async for _chunk in handle.stream:
                     pass
 
-        source, outcome, elapsed_ms = await self._user_test_call(
-            source_id,
-            model_id,
-            selected,
-            # Both Hub credential kinds admit OpenCode; like Vibey, it uses
-            # the explicit request protocol rather than forcing a client shape.
-            lambda source: self._probe_request(source, model_id, "opencode", output_tokens=128),
-            stream=False,
-            origin="opencode",
-            consume=drain,
-            timeout=_SOURCE_PROBE_TIMEOUT_SECONDS,
-        )
+        started = time.monotonic()
+        try:
+            source, outcome, elapsed_ms = await self._user_test_call(
+                source_id,
+                model_id,
+                selected,
+                # OpenCode respects the explicitly selected Source protocol for both credential kinds.
+                lambda source: self._probe_request(source, model_id, "opencode", output_tokens=128, source_probe=True),
+                stream=False,
+                origin="opencode",
+                consume=drain,
+                timeout=_SOURCE_PROBE_TIMEOUT_SECONDS,
+                language=language,
+            )
+        except ModelHubError as exc:
+            if exc.code in {"engine_down", "engine_withdrawn"}:
+                # Keep the existing request-level refusal; this was not a model failure.
+                exc.data["provider_response"] = {
+                    "reached": False, "http_status": None, "stage": "engine", "error_type": None,
+                    "error_message": None, "reply_excerpt": None, "body": None, "body_format": None, "truncated": False,
+                    "local_error": exc.local_error_detail or i18n_t("modelHub.errors.engine_down", language),
+                    "elapsed_ms": max(0, round((time.monotonic() - started) * 1000)),
+                }
+            raise
         succeeded = outcome.kind is RawOutcomeKind.SUCCESS
         return {
             "source_id": source.id,
@@ -9882,6 +9896,7 @@ class ModelHubService:
             "protocol": source.protocol,
             "reachable": succeeded,
             "latency_ms": elapsed_ms,
+            "provider_response": provider_response(outcome, elapsed_ms, language),
             "error": None if succeeded else self._test_call_failure(outcome),
         }
 
@@ -9904,6 +9919,7 @@ class ModelHubService:
         origin: str,
         consume: Callable[[InvokeHandle], Awaitable[None]],
         timeout: float,
+        language: str = "en",
     ) -> UserTestCall:
         """One call a user asked for, on exactly this Source and model: no Agent route, no failover.
 
@@ -9981,11 +9997,16 @@ class ModelHubService:
                 finally:
                     release_owner()
             if admitted_at is None:
-                raise ModelHubError("engine_down", status=503)
+                early = await handle.outcome() if getattr(handle, "outcome_available", False) else None
+                raise ModelHubError(
+                    "engine_down", status=503, local_error_detail=format_os_errno(early.os_errno) if early else None,
+                )
             await consume(handle)
             outcome = await self._engine_call(handle.outcome())
 
         async def settle_attempt() -> None:
+            nonlocal outcome
+            display = getattr(handle, "probe_display", None) if outcome is not None else None
             try:
                 if source is not None and outcome is not None:
                     # The explicit test is the retry a cooldown waits for.
@@ -10002,20 +10023,30 @@ class ModelHubService:
                     )
             finally:
                 try:
-                    if handle is not None:
+                    if handle is not None and display is None:
                         await handle.close_stream()
                 finally:
-                    if handle is not None or cancelled_observed is not None:
-                        await self._meter_call(
-                            source_id=source_id, model_id=model_id, outcome=outcome,
-                            observed=handle.observed if handle is not None else cancelled_observed,
-                        )
+                    try:
+                        if handle is not None or cancelled_observed is not None:
+                            await self._meter_call(
+                                source_id=source_id, model_id=model_id, outcome=outcome,
+                                observed=handle.observed if handle is not None else cancelled_observed,
+                            )
+                        if display is not None:
+                            # The wire verdict, elapsed time, verification and billed usage
+                            # are final before reading the private display spool.
+                            outcome = replace(outcome, probe_text=await display())
+                    finally:
+                        if display is not None:
+                            await handle.close_stream()
 
         try:
             await asyncio.wait_for(invoke_selected(), timeout=timeout)
         except asyncio.TimeoutError:
             if admitted_at is None:
-                raise ModelHubError("engine_down", status=503) from None
+                raise ModelHubError(
+                    "engine_down", status=503, local_error_detail=i18n_t("modelHub.errors.source_timeout", language),
+                ) from None
             outcome = RawCallOutcome(
                 kind=RawOutcomeKind.TIMEOUT,
                 http_status=None,
