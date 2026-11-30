@@ -1,0 +1,2090 @@
+{
+ "about": "What lark-oapi 1.7.5 did, recorded on 2026-11-30 from the tests that ran the adapter's own Feishu client beside it, before the adapter dropped the SDK. Regenerate only from that release.",
+ "codec": {
+  "answers_sha256": {
+   "[200, null]": "40ddcd91add68b0dab71d60617d23d5dc7179916cc9955cbc5c27e14e99c7dab",
+   "[200, {\"toast\": {\"type\": \"info\", \"content\": \"已收到\"}}]": "01e32cb9d2ea8c6c5bc0ad189b6204bb9334dc203c6e5c91499669aa94985bbb",
+   "[200, {}]": "f141cdd058b51ed2624d3810a34a749c7109a4fc898177c71d1ee7655b7c2f70",
+   "[500, null]": "46eb11edbdadee82fb5452125e433999fd21c65c8aed45badc40f0ad1c301130"
+  },
+  "ping_hex": "0800100018f681801020002a0c0a0474797065120470696e67",
+  "random_frames_sha256": "e21b8a6f6f40a0b854ce2d665fb844de9ea277d72a17d1da714cf33fb81d3ea9",
+  "required_headers": {
+   "": [],
+   "080710081809": [],
+   "08071008180920012a00": [
+    [
+     "",
+     ""
+    ]
+   ],
+   "08071008180920012a060a0474797065": [
+    [
+     "type",
+     ""
+    ]
+   ],
+   "08071008180920012a0e8a00047479706512056576656e74": [
+    [
+     "",
+     "event"
+    ]
+   ],
+   "880007100818092001": []
+  },
+  "unusual": {
+   "a field no schema has inside a header": {
+    "fields": [
+     7,
+     8,
+     9,
+     1,
+     [
+      [
+       "type",
+       "event"
+      ]
+     ]
+    ],
+    "written_hex": "08071008180920012a0f0a047479706512056576656e741801"
+   },
+   "a fixed32 and a fixed64 no schema has": {
+    "fields": [
+     7,
+     8,
+     9,
+     1,
+     []
+    ],
+    "written_hex": "08071008180920018d010102030491010000000000000000"
+   },
+   "a group inside a group": {
+    "fields": [
+     7,
+     8,
+     9,
+     1,
+     []
+    ],
+    "written_hex": "0807100818092001a301ab010801ac01a401"
+   },
+   "a group no schema has": {
+    "fields": [
+     7,
+     8,
+     9,
+     1,
+     []
+    ],
+    "written_hex": "0807100818092001a3010805a401"
+   },
+   "a header under a tag written longer than need be": {
+    "fields": [
+     7,
+     8,
+     9,
+     1,
+     []
+    ],
+    "written_hex": "0807100818092001aa000d0a047479706512056576656e74"
+   },
+   "a known field twice": {
+    "fields": [
+     7,
+     8,
+     10,
+     1,
+     []
+    ],
+    "written_hex": "08071008180a2001"
+   },
+   "a known field under a tag written longer than need be": {
+    "fields": [
+     7,
+     8,
+     9,
+     1,
+     []
+    ],
+    "written_hex": "0807100818092001880007"
+   },
+   "a known field with the wrong wire type": {
+    "fields": [
+     7,
+     8,
+     9,
+     1,
+     []
+    ],
+    "written_hex": "08071008180920011a0178"
+   },
+   "a varint and a bytes field no schema has": {
+    "fields": [
+     7,
+     8,
+     9,
+     1,
+     []
+    ],
+    "written_hex": "0807100818092001782a8201036e6577"
+   },
+   "a varint no schema has, written longer than need be": {
+    "fields": [
+     7,
+     8,
+     9,
+     1,
+     []
+    ],
+    "written_hex": "080710081809200178aa8000"
+   },
+   "an empty payload": {
+    "fields": [
+     7,
+     8,
+     9,
+     1,
+     []
+    ],
+    "written_hex": "08071008180920014200"
+   },
+   "method above 32 bits": {
+    "fields": [
+     7,
+     8,
+     9,
+     1,
+     []
+    ],
+    "written_hex": "0807100818092001"
+   },
+   "service as minus one in five bytes": {
+    "fields": [
+     7,
+     8,
+     -1,
+     1,
+     []
+    ],
+    "written_hex": "0807100818ffffffffffffffffff012001"
+   },
+   "service as minus one in ten bytes": {
+    "fields": [
+     7,
+     8,
+     -1,
+     1,
+     []
+    ],
+    "written_hex": "0807100818ffffffffffffffffff012001"
+   }
+  }
+ },
+ "events": {
+  "a button click": {
+   "answer": "{}",
+   "failed": false,
+   "seen": [
+    [
+     "card",
+     {
+      "action": {
+       "checked": null,
+       "form_value": null,
+       "input_value": null,
+       "name": null,
+       "option": null,
+       "options": null,
+       "tag": "button",
+       "timezone": null,
+       "value": {
+        "key": "stop",
+        "thread_id": ""
+       }
+      },
+      "context": {
+       "open_chat_id": "oc_chat",
+       "open_message_id": "om_card",
+       "preview_token": null,
+       "url": null
+      },
+      "delivery_type": null,
+      "host": "im_message",
+      "operator": {
+       "open_id": "ou_user",
+       "tenant_key": "tenant",
+       "union_id": "on_user",
+       "user_id": "u1"
+      },
+      "token": "c-token"
+     }
+    ]
+   ]
+  },
+  "a click with a null event": {
+   "answer": "{}",
+   "failed": false,
+   "seen": [
+    [
+     "card",
+     {}
+    ]
+   ]
+  },
+  "a click with a null value": {
+   "answer": "{}",
+   "failed": false,
+   "seen": [
+    [
+     "card",
+     {
+      "action": {
+       "checked": null,
+       "form_value": null,
+       "input_value": null,
+       "name": null,
+       "option": null,
+       "options": null,
+       "tag": "button",
+       "timezone": null,
+       "value": null
+      },
+      "context": {
+       "open_chat_id": "oc_chat",
+       "open_message_id": "om_card",
+       "preview_token": null,
+       "url": null
+      },
+      "delivery_type": null,
+      "host": "im_message",
+      "operator": {
+       "open_id": "ou_user",
+       "tenant_key": "tenant",
+       "union_id": "on_user",
+       "user_id": "u1"
+      },
+      "token": "c-token"
+     }
+    ]
+   ]
+  },
+  "a click with an empty event": {
+   "answer": "{}",
+   "failed": false,
+   "seen": [
+    [
+     "card",
+     {
+      "action": null,
+      "context": null,
+      "delivery_type": null,
+      "host": null,
+      "operator": null,
+      "token": null
+     }
+    ]
+   ]
+  },
+  "a click with fields the SDK does not know": {
+   "answer": "{}",
+   "failed": false,
+   "seen": [
+    [
+     "card",
+     {
+      "action": {
+       "checked": null,
+       "form_value": null,
+       "input_value": "typed",
+       "name": null,
+       "option": null,
+       "options": null,
+       "tag": "button",
+       "timezone": null,
+       "value": {
+        "key": "stop",
+        "thread_id": ""
+       }
+      },
+      "context": {
+       "open_chat_id": "oc_chat",
+       "open_message_id": "om_card",
+       "preview_token": null,
+       "url": null
+      },
+      "delivery_type": null,
+      "host": "im_message",
+      "operator": {
+       "open_id": "ou_user",
+       "tenant_key": "tenant",
+       "union_id": "on_user",
+       "user_id": "u1"
+      },
+      "token": "c-token"
+     }
+    ]
+   ]
+  },
+  "a direct message": {
+   "answer": null,
+   "failed": false,
+   "seen": [
+    [
+     "message",
+     "evt_1",
+     {
+      "message": {
+       "chat_id": "oc_chat",
+       "chat_type": "p2p",
+       "content": "{\"text\": \"hello\"}",
+       "create_time": "1609073151345",
+       "lark_agent_context": null,
+       "mentions": null,
+       "message_id": "om_message",
+       "message_type": "text",
+       "parent_id": null,
+       "root_id": null,
+       "thread_id": null,
+       "update_time": null,
+       "user_agent": null
+      },
+      "sender": {
+       "sender_id": {
+        "open_id": "ou_user",
+        "union_id": "on_user",
+        "user_id": "u1"
+       },
+       "sender_type": "user",
+       "tenant_key": "tenant"
+      }
+     }
+    ]
+   ]
+  },
+  "a file": {
+   "answer": null,
+   "failed": false,
+   "seen": [
+    [
+     "message",
+     "evt_1",
+     {
+      "message": {
+       "chat_id": "oc_chat",
+       "chat_type": "p2p",
+       "content": "{\"file_key\":\"file_v3\",\"file_name\":\"a.pdf\"}",
+       "create_time": "1609073151345",
+       "lark_agent_context": null,
+       "mentions": null,
+       "message_id": "om_message",
+       "message_type": "file",
+       "parent_id": null,
+       "root_id": null,
+       "thread_id": null,
+       "update_time": null,
+       "user_agent": null
+      },
+      "sender": {
+       "sender_id": {
+        "open_id": "ou_user",
+        "union_id": "on_user",
+        "user_id": "u1"
+       },
+       "sender_type": "user",
+       "tenant_key": "tenant"
+      }
+     }
+    ]
+   ]
+  },
+  "a form submission": {
+   "answer": "{}",
+   "failed": false,
+   "seen": [
+    [
+     "card",
+     {
+      "action": {
+       "checked": null,
+       "form_value": {
+        "cwd": "/tmp",
+        "nested": {
+         "a": [
+          1,
+          2
+         ]
+        }
+       },
+       "input_value": null,
+       "name": "submit",
+       "option": null,
+       "options": null,
+       "tag": "button",
+       "timezone": null,
+       "value": {
+        "key": "stop",
+        "thread_id": ""
+       }
+      },
+      "context": {
+       "open_chat_id": "oc_chat",
+       "open_message_id": "om_card",
+       "preview_token": null,
+       "url": null
+      },
+      "delivery_type": null,
+      "host": "im_message",
+      "operator": {
+       "open_id": "ou_user",
+       "tenant_key": "tenant",
+       "union_id": "on_user",
+       "user_id": "u1"
+      },
+      "token": "c-token"
+     }
+    ]
+   ]
+  },
+  "a group message that mentions the bot": {
+   "answer": null,
+   "failed": false,
+   "seen": [
+    [
+     "message",
+     "evt_1",
+     {
+      "message": {
+       "chat_id": "oc_chat",
+       "chat_type": "group",
+       "content": "{\"text\":\"@_user_1 hello\"}",
+       "create_time": "1609073151345",
+       "lark_agent_context": null,
+       "mentions": [
+        {
+         "id": {
+          "open_id": "ou_bot",
+          "union_id": "on_bot",
+          "user_id": ""
+         },
+         "key": "@_user_1",
+         "mentioned_type": "bot",
+         "name": "Avibe",
+         "tenant_key": "tenant"
+        }
+       ],
+       "message_id": "om_message",
+       "message_type": "text",
+       "parent_id": null,
+       "root_id": null,
+       "thread_id": null,
+       "update_time": null,
+       "user_agent": "Mozilla/5.0"
+      },
+      "sender": {
+       "sender_id": {
+        "open_id": "ou_user",
+        "union_id": "on_user",
+        "user_id": "u1"
+       },
+       "sender_type": "user",
+       "tenant_key": "tenant"
+      }
+     }
+    ]
+   ]
+  },
+  "a message event with a null event": {
+   "answer": null,
+   "failed": false,
+   "seen": []
+  },
+  "a message event with an empty event": {
+   "answer": null,
+   "failed": false,
+   "seen": [
+    [
+     "message",
+     "evt_1",
+     {
+      "message": null,
+      "sender": null
+     }
+    ]
+   ]
+  },
+  "a message event without an event": {
+   "answer": null,
+   "failed": false,
+   "seen": []
+  },
+  "a message whose schema is another version": {
+   "answer": null,
+   "failed": false,
+   "seen": [
+    [
+     "message",
+     "evt_1",
+     {
+      "message": {
+       "chat_id": "oc_chat",
+       "chat_type": "p2p",
+       "content": "{\"text\": \"hello\"}",
+       "create_time": "1609073151345",
+       "lark_agent_context": null,
+       "mentions": null,
+       "message_id": "om_message",
+       "message_type": "text",
+       "parent_id": null,
+       "root_id": null,
+       "thread_id": null,
+       "update_time": null,
+       "user_agent": null
+      },
+      "sender": {
+       "sender_id": {
+        "open_id": "ou_user",
+        "union_id": "on_user",
+        "user_id": "u1"
+       },
+       "sender_type": "user",
+       "tenant_key": "tenant"
+      }
+     }
+    ]
+   ]
+  },
+  "a message with a null mention": {
+   "answer": null,
+   "failed": false,
+   "seen": [
+    [
+     "message",
+     "evt_1",
+     {
+      "message": {
+       "chat_id": "oc_chat",
+       "chat_type": "p2p",
+       "content": "{\"text\": \"hello\"}",
+       "create_time": "1609073151345",
+       "lark_agent_context": null,
+       "mentions": [
+        null,
+        {
+         "id": {
+          "open_id": "ou_bot",
+          "union_id": "on_bot",
+          "user_id": ""
+         },
+         "key": "@_user_1",
+         "mentioned_type": "bot",
+         "name": "Avibe",
+         "tenant_key": "tenant"
+        }
+       ],
+       "message_id": "om_message",
+       "message_type": "text",
+       "parent_id": null,
+       "root_id": null,
+       "thread_id": null,
+       "update_time": null,
+       "user_agent": null
+      },
+      "sender": {
+       "sender_id": {
+        "open_id": "ou_user",
+        "union_id": "on_user",
+        "user_id": "u1"
+       },
+       "sender_type": "user",
+       "tenant_key": "tenant"
+      }
+     }
+    ]
+   ]
+  },
+  "a message with a null sender id": {
+   "answer": null,
+   "failed": false,
+   "seen": [
+    [
+     "message",
+     "evt_1",
+     {
+      "message": {
+       "chat_id": "oc_chat",
+       "chat_type": "p2p",
+       "content": "{\"text\": \"hello\"}",
+       "create_time": "1609073151345",
+       "lark_agent_context": null,
+       "mentions": null,
+       "message_id": "om_message",
+       "message_type": "text",
+       "parent_id": null,
+       "root_id": null,
+       "thread_id": null,
+       "update_time": null,
+       "user_agent": null
+      },
+      "sender": {
+       "sender_id": null,
+       "sender_type": "user",
+       "tenant_key": null
+      }
+     }
+    ]
+   ]
+  },
+  "a message with an agent context": {
+   "answer": null,
+   "failed": false,
+   "seen": [
+    [
+     "message",
+     "evt_1",
+     {
+      "message": {
+       "chat_id": "oc_chat",
+       "chat_type": "p2p",
+       "content": "{\"text\": \"hello\"}",
+       "create_time": "1609073151345",
+       "lark_agent_context": {
+        "active_chat_id": "oc_other"
+       },
+       "mentions": null,
+       "message_id": "om_message",
+       "message_type": "text",
+       "parent_id": null,
+       "root_id": null,
+       "thread_id": null,
+       "update_time": null,
+       "user_agent": null
+      },
+      "sender": {
+       "sender_id": {
+        "open_id": "ou_user",
+        "union_id": "on_user",
+        "user_id": "u1"
+       },
+       "sender_type": "user",
+       "tenant_key": "tenant"
+      }
+     }
+    ]
+   ]
+  },
+  "a message with explicit nulls": {
+   "answer": null,
+   "failed": false,
+   "seen": [
+    [
+     "message",
+     "evt_1",
+     {
+      "message": {
+       "chat_id": "oc_chat",
+       "chat_type": "p2p",
+       "content": "{\"text\": \"hello\"}",
+       "create_time": "1609073151345",
+       "lark_agent_context": null,
+       "mentions": null,
+       "message_id": "om_message",
+       "message_type": "text",
+       "parent_id": null,
+       "root_id": null,
+       "thread_id": null,
+       "update_time": null,
+       "user_agent": null
+      },
+      "sender": {
+       "sender_id": {
+        "open_id": "ou_user",
+        "union_id": "on_user",
+        "user_id": "u1"
+       },
+       "sender_type": "user",
+       "tenant_key": "tenant"
+      }
+     }
+    ]
+   ]
+  },
+  "a message with fields the SDK does not know": {
+   "answer": null,
+   "failed": false,
+   "seen": [
+    [
+     "message",
+     "evt_1",
+     {
+      "message": {
+       "chat_id": "oc_chat",
+       "chat_type": "p2p",
+       "content": "{\"text\": \"hello\"}",
+       "create_time": "1609073151345",
+       "lark_agent_context": null,
+       "mentions": null,
+       "message_id": "om_message",
+       "message_type": "text",
+       "parent_id": null,
+       "root_id": null,
+       "thread_id": null,
+       "update_time": "1",
+       "user_agent": null
+      },
+      "sender": {
+       "sender_id": {
+        "open_id": "ou_user",
+        "union_id": "on_user",
+        "user_id": "u1"
+       },
+       "sender_type": "user",
+       "tenant_key": "tenant"
+      }
+     }
+    ]
+   ]
+  },
+  "a message without a sender": {
+   "answer": null,
+   "failed": false,
+   "seen": [
+    [
+     "message",
+     "evt_1",
+     {
+      "message": {
+       "chat_id": "oc_chat",
+       "chat_type": "p2p",
+       "content": "{\"text\": \"hello\"}",
+       "create_time": "1609073151345",
+       "lark_agent_context": null,
+       "mentions": null,
+       "message_id": "om_message",
+       "message_type": "text",
+       "parent_id": null,
+       "root_id": null,
+       "thread_id": null,
+       "update_time": null,
+       "user_agent": null
+      },
+      "sender": null
+     }
+    ]
+   ]
+  },
+  "a message without an event id": {
+   "answer": null,
+   "failed": false,
+   "seen": [
+    [
+     "message",
+     null,
+     {
+      "message": {
+       "chat_id": "oc_chat",
+       "chat_type": "p2p",
+       "content": "{\"text\": \"hello\"}",
+       "create_time": "1609073151345",
+       "lark_agent_context": null,
+       "mentions": null,
+       "message_id": "om_message",
+       "message_type": "text",
+       "parent_id": null,
+       "root_id": null,
+       "thread_id": null,
+       "update_time": null,
+       "user_agent": null
+      },
+      "sender": {
+       "sender_id": {
+        "open_id": "ou_user",
+        "union_id": "on_user",
+        "user_id": "u1"
+       },
+       "sender_type": "user",
+       "tenant_key": "tenant"
+      }
+     }
+    ]
+   ]
+  },
+  "a multi-select change": {
+   "answer": "{}",
+   "failed": false,
+   "seen": [
+    [
+     "card",
+     {
+      "action": {
+       "checked": true,
+       "form_value": null,
+       "input_value": null,
+       "name": null,
+       "option": null,
+       "options": [
+        "a",
+        "b"
+       ],
+       "tag": "multi_select_static",
+       "timezone": null,
+       "value": {
+        "key": "stop",
+        "thread_id": ""
+       }
+      },
+      "context": {
+       "open_chat_id": "oc_chat",
+       "open_message_id": "om_card",
+       "preview_token": null,
+       "url": null
+      },
+      "delivery_type": null,
+      "host": "im_message",
+      "operator": {
+       "open_id": "ou_user",
+       "tenant_key": "tenant",
+       "union_id": "on_user",
+       "user_id": "u1"
+      },
+      "token": "c-token"
+     }
+    ]
+   ]
+  },
+  "a reaction added": {
+   "answer": null,
+   "failed": false,
+   "seen": [
+    [
+     "reaction",
+     "evt_created",
+     "im.message.reaction.created_v1"
+    ]
+   ]
+  },
+  "a reaction removed": {
+   "answer": null,
+   "failed": false,
+   "seen": [
+    [
+     "reaction",
+     "evt_deleted",
+     "im.message.reaction.deleted_v1"
+    ]
+   ]
+  },
+  "a reaction with a null event": {
+   "answer": null,
+   "failed": false,
+   "seen": [
+    [
+     "reaction",
+     "evt_created",
+     "im.message.reaction.created_v1"
+    ]
+   ]
+  },
+  "a reaction with fields the SDK does not know": {
+   "answer": null,
+   "failed": false,
+   "seen": [
+    [
+     "reaction",
+     "evt_created",
+     "im.message.reaction.created_v1"
+    ]
+   ]
+  },
+  "a reaction without an event": {
+   "answer": null,
+   "failed": false,
+   "seen": [
+    [
+     "reaction",
+     "evt_deleted",
+     "im.message.reaction.deleted_v1"
+    ]
+   ]
+  },
+  "a reply in a thread": {
+   "answer": null,
+   "failed": false,
+   "seen": [
+    [
+     "message",
+     "evt_1",
+     {
+      "message": {
+       "chat_id": "oc_chat",
+       "chat_type": "p2p",
+       "content": "{\"text\": \"hello\"}",
+       "create_time": "1609073151345",
+       "lark_agent_context": null,
+       "mentions": null,
+       "message_id": "om_message",
+       "message_type": "text",
+       "parent_id": "om_parent",
+       "root_id": "om_root",
+       "thread_id": "omt_thread",
+       "update_time": null,
+       "user_agent": null
+      },
+      "sender": {
+       "sender_id": {
+        "open_id": "ou_user",
+        "union_id": "on_user",
+        "user_id": "u1"
+       },
+       "sender_type": "user",
+       "tenant_key": "tenant"
+      }
+     }
+    ]
+   ]
+  },
+  "a rich-text post": {
+   "answer": null,
+   "failed": false,
+   "seen": [
+    [
+     "message",
+     "evt_1",
+     {
+      "message": {
+       "chat_id": "oc_chat",
+       "chat_type": "p2p",
+       "content": "{\"title\": \"t\", \"content\": [[{\"tag\": \"text\", \"text\": \"\\u6b63\\u6587\"}, {\"tag\": \"img\", \"image_key\": \"k\"}]]}",
+       "create_time": "1609073151345",
+       "lark_agent_context": null,
+       "mentions": null,
+       "message_id": "om_message",
+       "message_type": "post",
+       "parent_id": null,
+       "root_id": null,
+       "thread_id": null,
+       "update_time": null,
+       "user_agent": null
+      },
+      "sender": {
+       "sender_id": {
+        "open_id": "ou_user",
+        "union_id": "on_user",
+        "user_id": "u1"
+       },
+       "sender_type": "user",
+       "tenant_key": "tenant"
+      }
+     }
+    ]
+   ]
+  },
+  "a select change": {
+   "answer": "{}",
+   "failed": false,
+   "seen": [
+    [
+     "card",
+     {
+      "action": {
+       "checked": null,
+       "form_value": null,
+       "input_value": null,
+       "name": null,
+       "option": "claude",
+       "options": null,
+       "tag": "select_static",
+       "timezone": null,
+       "value": {}
+      },
+      "context": {
+       "open_chat_id": "oc_chat",
+       "open_message_id": "om_card",
+       "preview_token": null,
+       "url": null
+      },
+      "delivery_type": null,
+      "host": "im_message",
+      "operator": {
+       "open_id": "ou_user",
+       "tenant_key": "tenant",
+       "union_id": "on_user",
+       "user_id": "u1"
+      },
+      "token": "c-token"
+     }
+    ]
+   ]
+  },
+  "an image": {
+   "answer": null,
+   "failed": false,
+   "seen": [
+    [
+     "message",
+     "evt_1",
+     {
+      "message": {
+       "chat_id": "oc_chat",
+       "chat_type": "p2p",
+       "content": "{\"image_key\":\"img_v3\"}",
+       "create_time": "1609073151345",
+       "lark_agent_context": null,
+       "mentions": null,
+       "message_id": "om_message",
+       "message_type": "image",
+       "parent_id": null,
+       "root_id": null,
+       "thread_id": null,
+       "update_time": null,
+       "user_agent": null
+      },
+      "sender": {
+       "sender_id": {
+        "open_id": "ou_user",
+        "union_id": "on_user",
+        "user_id": "u1"
+       },
+       "sender_type": "user",
+       "tenant_key": "tenant"
+      }
+     }
+    ]
+   ]
+  }
+ },
+ "message_calls": {
+  "readings": {
+   "add a reaction": {
+    "a null envelope": [
+     "reply",
+     [
+      false,
+      null,
+      null
+     ]
+    ],
+    "a redirect": [
+     "reply",
+     [
+      false,
+      123,
+      "moved"
+     ]
+    ],
+    "an envelope that is a list": [
+     "raised"
+    ],
+    "an envelope that is a string": [
+     "raised"
+    ],
+    "rate limited": [
+     "reply",
+     [
+      false,
+      99991400,
+      "request trigger frequency limit"
+     ]
+    ],
+    "refused by Feishu": [
+     "reply",
+     [
+      false,
+      230002,
+      "Bot/User can NOT be out of the chat."
+     ]
+    ],
+    "refused without data": [
+     "reply",
+     [
+      false,
+      230001,
+      "Your request contains an invalid request parameter."
+     ]
+    ],
+    "success": [
+     "reply",
+     [
+      true,
+      0,
+      "success"
+     ]
+    ],
+    "success with an empty data object": [
+     "reply",
+     [
+      true,
+      0,
+      "success"
+     ]
+    ],
+    "success with data that is a list": [
+     "raised"
+    ],
+    "success with null data": [
+     "reply",
+     [
+      true,
+      0,
+      "success"
+     ]
+    ],
+    "success without data": [
+     "reply",
+     [
+      true,
+      0,
+      "success"
+     ]
+    ]
+   },
+   "an id that is not a plain segment": {
+    "a null envelope": [
+     "reply",
+     [
+      false,
+      null,
+      null
+     ]
+    ],
+    "a redirect": [
+     "reply",
+     [
+      false,
+      123,
+      "moved"
+     ]
+    ],
+    "an envelope that is a list": [
+     "raised"
+    ],
+    "an envelope that is a string": [
+     "raised"
+    ],
+    "rate limited": [
+     "reply",
+     [
+      false,
+      99991400,
+      "request trigger frequency limit"
+     ]
+    ],
+    "refused by Feishu": [
+     "reply",
+     [
+      false,
+      230002,
+      "Bot/User can NOT be out of the chat."
+     ]
+    ],
+    "refused without data": [
+     "reply",
+     [
+      false,
+      230001,
+      "Your request contains an invalid request parameter."
+     ]
+    ],
+    "success": [
+     "reply",
+     [
+      true,
+      0,
+      "success"
+     ]
+    ],
+    "success with an empty data object": [
+     "reply",
+     [
+      true,
+      0,
+      "success"
+     ]
+    ],
+    "success with data that is a list": [
+     "reply",
+     [
+      true,
+      0,
+      "success"
+     ]
+    ],
+    "success with null data": [
+     "reply",
+     [
+      true,
+      0,
+      "success"
+     ]
+    ],
+    "success without data": [
+     "reply",
+     [
+      true,
+      0,
+      "success"
+     ]
+    ]
+   },
+   "create a file message": {
+    "a null envelope": [
+     "reply",
+     [
+      false,
+      null,
+      null
+     ]
+    ],
+    "a redirect": [
+     "reply",
+     [
+      false,
+      123,
+      "moved"
+     ]
+    ],
+    "an envelope that is a list": [
+     "raised"
+    ],
+    "an envelope that is a string": [
+     "raised"
+    ],
+    "rate limited": [
+     "reply",
+     [
+      false,
+      99991400,
+      "request trigger frequency limit"
+     ]
+    ],
+    "refused by Feishu": [
+     "reply",
+     [
+      false,
+      230002,
+      "Bot/User can NOT be out of the chat."
+     ]
+    ],
+    "refused without data": [
+     "reply",
+     [
+      false,
+      230001,
+      "Your request contains an invalid request parameter."
+     ]
+    ],
+    "success": [
+     "reply",
+     [
+      true,
+      0,
+      "success"
+     ],
+     "om_new"
+    ],
+    "success with an empty data object": [
+     "reply",
+     [
+      true,
+      0,
+      "success"
+     ],
+     null
+    ],
+    "success with data that is a list": [
+     "raised"
+    ],
+    "success with null data": [
+     "raised"
+    ],
+    "success without data": [
+     "raised"
+    ]
+   },
+   "create for a user": {
+    "a null envelope": [
+     "reply",
+     [
+      false,
+      null,
+      null
+     ]
+    ],
+    "a redirect": [
+     "reply",
+     [
+      false,
+      123,
+      "moved"
+     ]
+    ],
+    "an envelope that is a list": [
+     "raised"
+    ],
+    "an envelope that is a string": [
+     "raised"
+    ],
+    "rate limited": [
+     "reply",
+     [
+      false,
+      99991400,
+      "request trigger frequency limit"
+     ]
+    ],
+    "refused by Feishu": [
+     "reply",
+     [
+      false,
+      230002,
+      "Bot/User can NOT be out of the chat."
+     ]
+    ],
+    "refused without data": [
+     "reply",
+     [
+      false,
+      230001,
+      "Your request contains an invalid request parameter."
+     ]
+    ],
+    "success": [
+     "reply",
+     [
+      true,
+      0,
+      "success"
+     ],
+     "om_new"
+    ],
+    "success with an empty data object": [
+     "reply",
+     [
+      true,
+      0,
+      "success"
+     ],
+     null
+    ],
+    "success with data that is a list": [
+     "raised"
+    ],
+    "success with null data": [
+     "raised"
+    ],
+    "success without data": [
+     "raised"
+    ]
+   },
+   "create in a chat": {
+    "a null envelope": [
+     "reply",
+     [
+      false,
+      null,
+      null
+     ]
+    ],
+    "a redirect": [
+     "reply",
+     [
+      false,
+      123,
+      "moved"
+     ]
+    ],
+    "an envelope that is a list": [
+     "raised"
+    ],
+    "an envelope that is a string": [
+     "raised"
+    ],
+    "rate limited": [
+     "reply",
+     [
+      false,
+      99991400,
+      "request trigger frequency limit"
+     ]
+    ],
+    "refused by Feishu": [
+     "reply",
+     [
+      false,
+      230002,
+      "Bot/User can NOT be out of the chat."
+     ]
+    ],
+    "refused without data": [
+     "reply",
+     [
+      false,
+      230001,
+      "Your request contains an invalid request parameter."
+     ]
+    ],
+    "success": [
+     "reply",
+     [
+      true,
+      0,
+      "success"
+     ],
+     "om_new"
+    ],
+    "success with an empty data object": [
+     "reply",
+     [
+      true,
+      0,
+      "success"
+     ],
+     null
+    ],
+    "success with data that is a list": [
+     "raised"
+    ],
+    "success with null data": [
+     "raised"
+    ],
+    "success without data": [
+     "raised"
+    ]
+   },
+   "create without a chat id": {
+    "a null envelope": [
+     "reply",
+     [
+      false,
+      null,
+      null
+     ]
+    ],
+    "a redirect": [
+     "reply",
+     [
+      false,
+      123,
+      "moved"
+     ]
+    ],
+    "an envelope that is a list": [
+     "raised"
+    ],
+    "an envelope that is a string": [
+     "raised"
+    ],
+    "rate limited": [
+     "reply",
+     [
+      false,
+      99991400,
+      "request trigger frequency limit"
+     ]
+    ],
+    "refused by Feishu": [
+     "reply",
+     [
+      false,
+      230002,
+      "Bot/User can NOT be out of the chat."
+     ]
+    ],
+    "refused without data": [
+     "reply",
+     [
+      false,
+      230001,
+      "Your request contains an invalid request parameter."
+     ]
+    ],
+    "success": [
+     "reply",
+     [
+      true,
+      0,
+      "success"
+     ],
+     "om_new"
+    ],
+    "success with an empty data object": [
+     "reply",
+     [
+      true,
+      0,
+      "success"
+     ],
+     null
+    ],
+    "success with data that is a list": [
+     "raised"
+    ],
+    "success with null data": [
+     "raised"
+    ],
+    "success without data": [
+     "raised"
+    ]
+   },
+   "delete a message": {
+    "a null envelope": [
+     "reply",
+     [
+      false,
+      null,
+      null
+     ]
+    ],
+    "a redirect": [
+     "reply",
+     [
+      false,
+      123,
+      "moved"
+     ]
+    ],
+    "an envelope that is a list": [
+     "raised"
+    ],
+    "an envelope that is a string": [
+     "raised"
+    ],
+    "rate limited": [
+     "reply",
+     [
+      false,
+      99991400,
+      "request trigger frequency limit"
+     ]
+    ],
+    "refused by Feishu": [
+     "reply",
+     [
+      false,
+      230002,
+      "Bot/User can NOT be out of the chat."
+     ]
+    ],
+    "refused without data": [
+     "reply",
+     [
+      false,
+      230001,
+      "Your request contains an invalid request parameter."
+     ]
+    ],
+    "success": [
+     "reply",
+     [
+      true,
+      0,
+      "success"
+     ]
+    ],
+    "success with an empty data object": [
+     "reply",
+     [
+      true,
+      0,
+      "success"
+     ]
+    ],
+    "success with data that is a list": [
+     "reply",
+     [
+      true,
+      0,
+      "success"
+     ]
+    ],
+    "success with null data": [
+     "reply",
+     [
+      true,
+      0,
+      "success"
+     ]
+    ],
+    "success without data": [
+     "reply",
+     [
+      true,
+      0,
+      "success"
+     ]
+    ]
+   },
+   "patch a card": {
+    "a null envelope": [
+     "reply",
+     [
+      false,
+      null,
+      null
+     ]
+    ],
+    "a redirect": [
+     "reply",
+     [
+      false,
+      123,
+      "moved"
+     ]
+    ],
+    "an envelope that is a list": [
+     "raised"
+    ],
+    "an envelope that is a string": [
+     "raised"
+    ],
+    "rate limited": [
+     "reply",
+     [
+      false,
+      99991400,
+      "request trigger frequency limit"
+     ]
+    ],
+    "refused by Feishu": [
+     "reply",
+     [
+      false,
+      230002,
+      "Bot/User can NOT be out of the chat."
+     ]
+    ],
+    "refused without data": [
+     "reply",
+     [
+      false,
+      230001,
+      "Your request contains an invalid request parameter."
+     ]
+    ],
+    "success": [
+     "reply",
+     [
+      true,
+      0,
+      "success"
+     ]
+    ],
+    "success with an empty data object": [
+     "reply",
+     [
+      true,
+      0,
+      "success"
+     ]
+    ],
+    "success with data that is a list": [
+     "reply",
+     [
+      true,
+      0,
+      "success"
+     ]
+    ],
+    "success with null data": [
+     "reply",
+     [
+      true,
+      0,
+      "success"
+     ]
+    ],
+    "success without data": [
+     "reply",
+     [
+      true,
+      0,
+      "success"
+     ]
+    ]
+   },
+   "reply in a thread": {
+    "a null envelope": [
+     "reply",
+     [
+      false,
+      null,
+      null
+     ]
+    ],
+    "a redirect": [
+     "reply",
+     [
+      false,
+      123,
+      "moved"
+     ]
+    ],
+    "an envelope that is a list": [
+     "raised"
+    ],
+    "an envelope that is a string": [
+     "raised"
+    ],
+    "rate limited": [
+     "reply",
+     [
+      false,
+      99991400,
+      "request trigger frequency limit"
+     ]
+    ],
+    "refused by Feishu": [
+     "reply",
+     [
+      false,
+      230002,
+      "Bot/User can NOT be out of the chat."
+     ]
+    ],
+    "refused without data": [
+     "reply",
+     [
+      false,
+      230001,
+      "Your request contains an invalid request parameter."
+     ]
+    ],
+    "success": [
+     "reply",
+     [
+      true,
+      0,
+      "success"
+     ],
+     "om_new"
+    ],
+    "success with an empty data object": [
+     "reply",
+     [
+      true,
+      0,
+      "success"
+     ],
+     null
+    ],
+    "success with data that is a list": [
+     "raised"
+    ],
+    "success with null data": [
+     "raised"
+    ],
+    "success without data": [
+     "raised"
+    ]
+   },
+   "reply with an image": {
+    "a null envelope": [
+     "reply",
+     [
+      false,
+      null,
+      null
+     ]
+    ],
+    "a redirect": [
+     "reply",
+     [
+      false,
+      123,
+      "moved"
+     ]
+    ],
+    "an envelope that is a list": [
+     "raised"
+    ],
+    "an envelope that is a string": [
+     "raised"
+    ],
+    "rate limited": [
+     "reply",
+     [
+      false,
+      99991400,
+      "request trigger frequency limit"
+     ]
+    ],
+    "refused by Feishu": [
+     "reply",
+     [
+      false,
+      230002,
+      "Bot/User can NOT be out of the chat."
+     ]
+    ],
+    "refused without data": [
+     "reply",
+     [
+      false,
+      230001,
+      "Your request contains an invalid request parameter."
+     ]
+    ],
+    "success": [
+     "reply",
+     [
+      true,
+      0,
+      "success"
+     ],
+     "om_new"
+    ],
+    "success with an empty data object": [
+     "reply",
+     [
+      true,
+      0,
+      "success"
+     ],
+     null
+    ],
+    "success with data that is a list": [
+     "raised"
+    ],
+    "success with null data": [
+     "raised"
+    ],
+    "success without data": [
+     "raised"
+    ]
+   }
+  },
+  "requests": {
+   "add a reaction": {
+    "authorization": "Bearer t-stub",
+    "body": {
+     "reaction_type": {
+      "emoji_type": "OnIt"
+     }
+    },
+    "json_content_type": true,
+    "method": "POST",
+    "path": "/open-apis/im/v1/messages/om_seen/reactions",
+    "query": []
+   },
+   "an id that is not a plain segment": {
+    "authorization": "Bearer t-stub",
+    "body": {
+     "content": "{\"schema\": \"2.0\", \"body\": {\"elements\": [{\"tag\": \"markdown\", \"content\": \"\\u4f60\\u597d \\\"quoted\\\" \\\\ \\u00e9\"}]}}"
+    },
+    "json_content_type": true,
+    "method": "PATCH",
+    "path": "/open-apis/im/v1/messages/om%2F1%3Fx%3D1%23y%20z",
+    "query": []
+   },
+   "create a file message": {
+    "authorization": "Bearer t-stub",
+    "body": {
+     "content": "{\"file_key\": \"file_v3_1\"}",
+     "msg_type": "file",
+     "receive_id": "oc_chat"
+    },
+    "json_content_type": true,
+    "method": "POST",
+    "path": "/open-apis/im/v1/messages",
+    "query": [
+     [
+      "receive_id_type",
+      "chat_id"
+     ]
+    ]
+   },
+   "create for a user": {
+    "authorization": "Bearer t-stub",
+    "body": {
+     "content": "{\"schema\": \"2.0\", \"body\": {\"elements\": [{\"tag\": \"markdown\", \"content\": \"\\u4f60\\u597d \\\"quoted\\\" \\\\ \\u00e9\"}]}}",
+     "msg_type": "interactive",
+     "receive_id": "ou_user"
+    },
+    "json_content_type": true,
+    "method": "POST",
+    "path": "/open-apis/im/v1/messages",
+    "query": [
+     [
+      "receive_id_type",
+      "open_id"
+     ]
+    ]
+   },
+   "create in a chat": {
+    "authorization": "Bearer t-stub",
+    "body": {
+     "content": "{\"schema\": \"2.0\", \"body\": {\"elements\": [{\"tag\": \"markdown\", \"content\": \"\\u4f60\\u597d \\\"quoted\\\" \\\\ \\u00e9\"}]}}",
+     "msg_type": "interactive",
+     "receive_id": "oc_chat"
+    },
+    "json_content_type": true,
+    "method": "POST",
+    "path": "/open-apis/im/v1/messages",
+    "query": [
+     [
+      "receive_id_type",
+      "chat_id"
+     ]
+    ]
+   },
+   "create without a chat id": {
+    "authorization": "Bearer t-stub",
+    "body": {
+     "content": "{\"schema\": \"2.0\", \"body\": {\"elements\": [{\"tag\": \"markdown\", \"content\": \"\\u4f60\\u597d \\\"quoted\\\" \\\\ \\u00e9\"}]}}",
+     "msg_type": "interactive"
+    },
+    "json_content_type": true,
+    "method": "POST",
+    "path": "/open-apis/im/v1/messages",
+    "query": [
+     [
+      "receive_id_type",
+      "chat_id"
+     ]
+    ]
+   },
+   "delete a message": {
+    "authorization": "Bearer t-stub",
+    "body": null,
+    "json_content_type": false,
+    "method": "DELETE",
+    "path": "/open-apis/im/v1/messages/om_gone",
+    "query": []
+   },
+   "patch a card": {
+    "authorization": "Bearer t-stub",
+    "body": {
+     "content": "{\"schema\": \"2.0\", \"body\": {\"elements\": [{\"tag\": \"markdown\", \"content\": \"\\u4f60\\u597d \\\"quoted\\\" \\\\ \\u00e9\"}]}}"
+    },
+    "json_content_type": true,
+    "method": "PATCH",
+    "path": "/open-apis/im/v1/messages/om_card",
+    "query": []
+   },
+   "reply in a thread": {
+    "authorization": "Bearer t-stub",
+    "body": {
+     "content": "{\"schema\": \"2.0\", \"body\": {\"elements\": [{\"tag\": \"markdown\", \"content\": \"\\u4f60\\u597d \\\"quoted\\\" \\\\ \\u00e9\"}]}}",
+     "msg_type": "interactive",
+     "reply_in_thread": true
+    },
+    "json_content_type": true,
+    "method": "POST",
+    "path": "/open-apis/im/v1/messages/om_parent/reply",
+    "query": []
+   },
+   "reply with an image": {
+    "authorization": "Bearer t-stub",
+    "body": {
+     "content": "{\"image_key\": \"img_v3_1\"}",
+     "msg_type": "image",
+     "reply_in_thread": true
+    },
+    "json_content_type": true,
+    "method": "POST",
+    "path": "/open-apis/im/v1/messages/om_parent/reply",
+    "query": []
+   }
+  }
+ },
+ "script": {
+  "answers": [
+   "086410c80118f681801020012a0d0a047479706512056576656e742a100a0a6d6573736167655f696412026d312a080a0373756d1201312a080a037365711201302a140a0874726163655f6964120874726163652d6d312a0b0a0662697a5f7274120130420d7b22636f6465223a203230307d",
+   "086410c80118f681801020012a0d0a047479706512056576656e742a100a0a6d6573736167655f696412026d322a080a0373756d1201312a080a037365711201302a140a0874726163655f6964120874726163652d6d322a0b0a0662697a5f7274120130421d7b22636f6465223a203230302c202264617461223a20226533303d227d",
+   "086410c80118f681801020012a0d0a047479706512056576656e742a100a0a6d6573736167655f696412026d332a080a0373756d1201342a080a037365711201302a140a0874726163655f6964120874726163652d6d332a0b0a0662697a5f7274120130420d7b22636f6465223a203230307d",
+   "086410c80118f681801020012a0d0a047479706512056576656e742a100a0a6d6573736167655f696412026d342a080a0373756d1201312a080a037365711201302a140a0874726163655f6964120874726163652d6d34420d7b22636f6465223a203530307d",
+   "086410c80118f681801020012a0d0a047479706512056576656e742a100a0a6d6573736167655f696412026d352a080a0373756d1201312a080a037365711201302a140a0874726163655f6964120874726163652d6d352a0b0a0662697a5f7274120130420d7b22636f6465223a203230307d",
+   "086410c80118f681801020012a0d0a047479706512056576656e742a100a0a6d6573736167655f696412026d362a080a0373756d1201312a080a037365711201302a140a0874726163655f6964120874726163652d6d362a0b0a0662697a5f7274120130420d7b22636f6465223a203230307d"
+  ],
+  "answers, read": [
+   [
+    "m1",
+    "0",
+    {
+     "code": 200
+    }
+   ],
+   [
+    "m2",
+    "0",
+    {
+     "code": 200,
+     "data": "e30="
+    }
+   ],
+   [
+    "m3",
+    "0",
+    {
+     "code": 200
+    }
+   ],
+   [
+    "m4",
+    "0",
+    {
+     "code": 500
+    }
+   ],
+   [
+    "m5",
+    "0",
+    {
+     "code": 200
+    }
+   ],
+   [
+    "m6",
+    "0",
+    {
+     "code": 200
+    }
+   ]
+  ],
+  "clicks": [
+   {
+    "action": {
+     "checked": null,
+     "form_value": null,
+     "input_value": null,
+     "name": null,
+     "option": null,
+     "options": null,
+     "tag": "button",
+     "timezone": null,
+     "value": {
+      "key": "stop",
+      "thread_id": ""
+     }
+    },
+    "context": {
+     "open_chat_id": "oc_chat",
+     "open_message_id": "om_card",
+     "preview_token": null,
+     "url": null
+    },
+    "delivery_type": null,
+    "host": "im_message",
+    "operator": {
+     "open_id": "ou_user",
+     "tenant_key": "tenant",
+     "union_id": "on_user",
+     "user_id": "u1"
+    },
+    "token": "c-token"
+   }
+  ],
+  "endpoint request": [
+   {
+    "body": {
+     "AppID": "cli_app",
+     "AppSecret": "socket-secret"
+    },
+    "locale": "zh"
+   }
+  ],
+  "first ping": "0800100018f681801020002a0c0a0474797065120470696e67",
+  "frames Feishu received in all": 7,
+  "messages count": 2,
+  "messages_sha256": "1a95f6e417a5e1e0b2ff4d723730a57dba54de19650dae534e200c007e484d77"
+ }
+}
