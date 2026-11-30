@@ -67,7 +67,7 @@ def test_devices_skill_commands_parse_and_stay_thin():
 
 
 def test_device_commands_keep_the_floors_of_the_commands_they_replace():
-    """Editor as `vibe schedule` had, none for Health as `vibe mobile` had: no stricter floor (owner, 11-30).
+    """Editor as `vibe schedule` had, none for Health and requests as `vibe mobile` had: no stricter floor.
 
     A leaf missing from the floor table is admitted as Owner only, which would
     turn away the Editor Sessions that could use `vibe schedule`.
@@ -75,7 +75,8 @@ def test_device_commands_keep_the_floors_of_the_commands_they_replace():
     paths = [path for path, _parser in _leaves(cli.build_parser()) if path[:1] == ("device",)]
     assert ("device", "list") in paths and ("device", "health", "read") in paths
     floors = {path: cli._CLI_COMMAND_FLOORS.get(path, "missing") for path in paths}
-    assert floors == {path: None if path[:2] == ("device", "health") else "editor" for path in paths}
+    # `request` follows either kind; the service admits it by the request's own kind.
+    assert floors == {path: None if path[1] in ("health", "request") else "editor" for path in paths}
 
 
 def _leaves(parser, path=()):

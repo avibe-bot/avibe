@@ -22024,10 +22024,12 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("mcp-add",): "owner",
     ("mcp-discover",): "owner",
 }
-# `vibe device` keeps the floors of the commands it replaces (#4510): Editor, as `vibe schedule` had,
-# and none for Health, as `vibe mobile` had (the Health gate in vibe/cli_device.py decides there).
+# `vibe device` keeps the floors of the commands it replaces (#4510): Editor, as `vibe schedule` had; none
+# for Health, as `vibe mobile` had (the Health gate in vibe/cli_device.py decides there); and none for
+# `request`, which follows either kind: the service admits a request by its own kind (Editor for alarms and
+# reminders, the Health gate for Health), as `vibe mobile requests` had no floor.
 _CLI_COMMAND_FLOORS.update(
-    {path: None if path[:2] == ("device", "health") else "editor" for path in _device_leaf_paths()}
+    {path: None if path[1:2] in (("health",), ("request",)) else "editor" for path in _device_leaf_paths()}
 )
 
 #: Argv-level entry points the supervisor, the installer and the launch-at-login
