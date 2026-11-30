@@ -14,6 +14,7 @@ import { showDockId } from '../../context/dockDoc';
 import { useToast } from '../../context/ToastContext';
 import {
   hasNativeShare,
+  hasNativeShowHomeScreen,
   hasNativeShareExport,
   isNativeShell,
   nativeSharePresent,
@@ -27,6 +28,7 @@ import { copyHref, type ShowPageLinkInfo, type ShowPagePayload } from '../../lib
 import { lazyPage } from '../../lib/lazyPage';
 import { cn, copyTextToClipboard } from '../../lib/utils';
 import { useShowPageInventory, type ShowPage } from '../useShowPages';
+import { ShowPageIOSHomeEntry } from './ShowPageIOSHomeEntry';
 import { ShowPageSystemEntryGuide, type ShowPageSystemEntryMode } from './ShowPageSystemEntryGuide';
 
 // The public-sharing settings draw only inside the open share popover, and only for someone who
@@ -158,7 +160,8 @@ export const ShowPageShareControl: React.FC<{
   const safariBrowser = isRealSafari();
   const iosSafari = isRealMobileSafari();
   const systemEntryUnavailable = nativeShell && payload?.url_available === false;
-  const showSystemEntry = Boolean(payload && !offline && (link || systemEntryUnavailable));
+  const iosHomeEntry = hasNativeShowHomeScreen();
+  const showSystemEntry = Boolean(payload && !offline && (iosHomeEntry || link || systemEntryUnavailable));
   const systemEntryMode: ShowPageSystemEntryMode = systemEntryUnavailable
     ? 'unavailable'
     : nativeShell
@@ -527,8 +530,14 @@ export const ShowPageShareControl: React.FC<{
           </p>
         ) : null}
 
-        {showSystemEntry ? (
-          <ShowPageSystemEntryGuide
+        {showSystemEntry && payload ? (
+          iosHomeEntry ? <ShowPageIOSHomeEntry
+            key={sessionId}
+            payload={payload}
+            access={access}
+            onOpenBrowser={openInBrowser}
+            onCopyLink={copyLink}
+          /> : <ShowPageSystemEntryGuide
             mode={systemEntryMode}
             link={link}
             onOpenBrowser={openInBrowser}

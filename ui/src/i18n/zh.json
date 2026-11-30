@@ -5963,6 +5963,8 @@
       "pinToDock": "固定到应用栏",
       "pinToDockCaption": "作为应用从应用栏打开",
       "pinnedConfirm": "已固定 —「{{title}}」已在你的应用栏中",
+      "addToHomeBodyInApp": "在打开的页面中点分享，选择“添加到主屏幕”。",
+      "homeScreenOpenFailed": "未能打开页面。请尝试在浏览器中打开或复制链接。",
       "addToHomeTitle": "添加到主屏幕",
       "addToHomeBodySafari": "打开此 Show Page，然后通过「分享」→「添加到主屏幕」。",
       "addToDockTitle": "添加到程序坞",
