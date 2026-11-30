@@ -467,30 +467,6 @@ final class DeviceRequestLoop {
     /// When each receipt answered with a pending state is sent again, and
     /// how many times it was.
     private var resultRetry: [DeviceLeaseKey: (at: Date, count: Int)] = [:]
-
-    /// The lease of each request as this loop last saw it offered, newest
-    /// last (bounded). Lease tokens are opaque and never ordered: which lease
-    /// supersedes which is only what the instance's offers showed, in the
-    /// order they arrived here.
-    private struct RequestKey: Hashable {
-        let accountID: String
-        let instanceID: String
-        let linkEpoch: String
-        let id: String
-    }
-    private var offeredLease: [RequestKey: String] = [:]
-    private var offeredOrder: [RequestKey] = []
-    private static let offeredLimit = 256
-
-    private func noteOffered(_ claim: DeviceRequestClaim) {
-        let key = RequestKey(
-            accountID: claim.link.accountID, instanceID: claim.link.instanceID, linkEpoch: claim.link.linkEpoch, id: claim.id
-        )
-        if offeredLease.updateValue(claim.leaseToken, forKey: key) == nil {
-            offeredOrder.append(key)
-            if offeredOrder.count > Self.offeredLimit { offeredLease[offeredOrder.removeFirst()] = nil }
-        }
-    }
     var pendingResultRetries: Int { resultRetry.count }
     /// Transient failures counted for an instance's backoff (tests).
     func failureCount(of instanceID: String) -> Int { failures[instanceID] ?? 0 }
@@ -853,7 +829,6 @@ final class DeviceRequestLoop {
         for object in requests {
             let parsed = DeviceRequestClaim.parse(object, link: link)
             if let claim = parsed, handlers[claim.operation] != nil {
-                noteOffered(claim)
                 claims.append(claim)
             } else if let claim = parsed {
                 // Nothing here carries it out: left to its lease, not asked
@@ -942,20 +917,10 @@ final class DeviceRequestLoop {
         )
         do {
             var entries = try results.load()
-            // One receipt per request on a link: a claim of the same request under a
-            // newer lease replaces the one a lease mismatch kept. An older claim
-            // that finishes late (an offer of a newer lease was seen since) never
-            // replaces a receipt of another lease: that one stays.
-            func sameRequest(_ other: DeviceResultEntry) -> Bool {
-                other.accountID == entry.accountID && other.instanceID == entry.instanceID
-                    && other.linkEpoch == entry.linkEpoch && other.id == entry.id
-            }
-            let key = RequestKey(accountID: entry.accountID, instanceID: entry.instanceID, linkEpoch: entry.linkEpoch, id: entry.id)
-            if let latest = offeredLease[key], latest != entry.leaseToken,
-               entries.contains(where: { sameRequest($0) && $0.leaseToken != entry.leaseToken }) {
-                return true
-            }
-            entries.removeAll(where: sameRequest)
+            // A receipt of the same lease is replaced; a receipt of another lease of
+            // the request stays: which lease is newer is the instance's to say, in
+            // its answer to each (see `flushOnce`), never this App's guess.
+            entries.removeAll { $0.leaseKey == entry.leaseKey && $0.id == entry.id }
             entries.append(entry)
             try results.save(entries)
         } catch {
@@ -1010,6 +975,22 @@ final class DeviceRequestLoop {
                 case .settled:
                     finished.append(entry)
                     resultRetry[entry.leaseKey] = nil
+                case .mismatch:
+                    // This lease is not the request's: the instance's word. Another
+                    // receipt of the request, kept under another lease (and not
+                    // itself settled just now), stands for it, so this one can never
+                    // be accepted and is dropped; alone, it is kept on its floor.
+                    let others = ((try? results.load()) ?? []).filter {
+                        $0.id == entry.id && $0.accountID == entry.accountID && $0.instanceID == entry.instanceID
+                            && $0.linkEpoch == entry.linkEpoch && $0.leaseToken != entry.leaseToken && !finished.contains($0)
+                    }
+                    if !others.isEmpty {
+                        finished.append(entry)
+                        resultRetry[entry.leaseKey] = nil
+                        break
+                    }
+                    let count = (resultRetry[entry.leaseKey]?.count ?? 0) + 1
+                    resultRetry[entry.leaseKey] = (now().addingTimeInterval(min(60, pow(2, Double(min(count - 1, 6))))), count)
                 case .pending:
                     let count = (resultRetry[entry.leaseKey]?.count ?? 0) + 1
                     resultRetry[entry.leaseKey] = (now().addingTimeInterval(min(60, pow(2, Double(min(count - 1, 6))))), count)
@@ -1038,12 +1019,13 @@ final class DeviceRequestLoop {
         links.pruneEnded(keeping: keeping)
     }
 
-    private enum ResultAnswer { case settled, pending, kept }
+    private enum ResultAnswer { case settled, pending, mismatch, kept }
 
     /// `.settled` when the instance settled it (a terminal `{state}`) or
     /// refused it for good in the protocol's own words (typed 404
-    /// invisible, 409 conflict); `.pending` when it accepted it and is still
-    /// at work; `.kept` for anything else.
+    /// invisible, 409 conflict, 410 over); `.pending` when it accepted it and
+    /// is still at work; `.mismatch` for a lease mismatch; `.kept` for
+    /// anything else.
     private func sendResult(_ link: DeviceLinkUse, body: [String: Any]) async -> ResultAnswer {
         guard let response = await exchange(link, method: "POST", path: .result, body: body, timeout: Self.shortTimeout)
         else {
@@ -1063,12 +1045,11 @@ final class DeviceRequestLoop {
         }
         let typed = (response.body?["ok"] as? NSNumber).map { CFGetTypeID($0) == CFBooleanGetTypeID() && !$0.boolValue } == true
         if typed, let code = response.errorCode, Self.resultRefusals[response.status]?.contains(code) == true { return .settled }
-        // A lease mismatch: the receipt is kept as it is (never re-keyed, the
-        // effect never repeated) and sent again on its own per-receipt floor,
-        // with no hold on the link; a later claim of the same request settles
-        // it under that claim's lease, or the instance's own final answer ends
-        // it once the request's deadline has passed.
-        if typed, response.status == 409, response.errorCode == "claim_mismatch" { return .pending }
+        // A lease mismatch (a typed 409 claim_mismatch): it settles nothing. The
+        // receipt is kept as it is (never re-keyed, the effect never repeated)
+        // on its own per-receipt floor, with no hold on the link; `flushOnce`
+        // decides whether another lease's receipt of the request makes it moot.
+        if typed, response.status == 409, response.errorCode == "claim_mismatch" { return .mismatch }
         handleFailure(link, response)
         return .kept
     }
