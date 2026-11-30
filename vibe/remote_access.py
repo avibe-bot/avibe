@@ -4479,7 +4479,7 @@ def _quality_monitor_loop(
                                                or max(request_path_sample.latency_ms, default=0) >= 250))
             automatic = loaded is not None and loaded.remote_access.vibe_cloud.enabled and _automatic_recovery_enabled(loaded)
             profile = _configured_optimization_profile(loaded) if automatic else 'balanced'
-            cover = bool(automatic and (suspect or _QUALITY_EVALUATOR.recovery_trigger(profile=profile)))
+            cover = bool(probe_allowed and automatic and (suspect or _QUALITY_EVALUATOR.recovery_trigger(profile=profile)))
             def target(generation=context[:3], cfg=loaded, url=public_health_url, cover=cover):
                 return origin_target.resolve(generation, cfg, url, cover)
             origin_sample = origin_probe.poll(context, target if probe_allowed else None, window_start=tick)

@@ -2058,14 +2058,11 @@ def test_ra_tq_034_restart_tick_does_not_evaluate_the_exited_connector(monkeypat
         type("Clock", (), {"monotonic": staticmethod(lambda: clock["now"]), "sleep": staticmethod(sleep), "time": staticmethod(time.time)}),
     )
     monkeypatch.setattr(remote_access, "_public_health_url", lambda loaded: None)
-    # Outage evidence left by the exited connector would fire availability recovery.
-    monkeypatch.setattr(remote_access._QUALITY_EVALUATOR, "recovery_trigger", lambda snapshot, profile: "availability")
-    optimized_while_running = []
-    monkeypatch.setattr(
-        remote_access,
-        "optimize_route",
-        lambda **kwargs: optimized_while_running.append(remote_access._is_cloudflared_pid(remote_access._read_pid())),
-    )
+    def unexpected_evaluation(*args, **kwargs):
+        pytest.fail("dead-process supervision must not evaluate or optimize a live route")
+
+    monkeypatch.setattr(remote_access._QUALITY_EVALUATOR, "recovery_trigger", unexpected_evaluation)
+    monkeypatch.setattr(remote_access, "optimize_route", unexpected_evaluation)
     try:
         remote_access.start()
         _wait_connector_exit()
@@ -2077,7 +2074,6 @@ def test_ra_tq_034_restart_tick_does_not_evaluate_the_exited_connector(monkeypat
             remote_access._quality_monitor_loop(interval, remote_access._quality_state_path())
 
         assert remote_access._is_cloudflared_pid(remote_access._read_pid())
-        assert optimized_while_running == [False]
     finally:
         remote_access.stop()
 
