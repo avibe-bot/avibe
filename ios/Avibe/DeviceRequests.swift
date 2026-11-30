@@ -355,6 +355,9 @@ final class DeviceRequestLoop {
     static let maxWait: TimeInterval = 3_600
     /// How long a lease handed back (or unreadable) is left out of claims.
     static let heldBackSeconds: TimeInterval = 30
+    /// Minimum time left on a Health connect request for it to come back
+    /// after a hold-back with room to ask the page for approval.
+    static let healthReturnMarginSeconds: TimeInterval = heldBackSeconds + HealthRequestClaim.approvalHeadroomSeconds
     /// The terminal result states (contract L46): a receipt answered with
     /// one of them is settled.
     static let resultStates: Set<String> = ["done", "declined", "failed", "expired", "canceled"]

@@ -2531,13 +2531,14 @@ final class HealthSyncCoordinator: ObservableObject {
             epoch == token && targetProvider?() == target && currentAccountID == target.accountID
         }
         // The failure the person is told about, after they allowed.
-        // Outcomes that leave an open request on an open link for the loop to
-        // offer again after its hold-back say so; final outcomes keep the
-        // shared string.
-        func failed(willAskAgain: Bool) {
-            notice = willAskAgain && hooks.isOpen() && request.expiresAt > now() && !cleanupPending
-                ? "health.connection_failed_will_ask_again"
-                : "health.connection_failed"
+        // Outcomes that leave an open request on an open link with enough
+        // lifetime left for the loop's hold-back and a new page approval say
+        // so; final outcomes keep the shared string.
+        func failed(willAskAgain: Bool, at moment: Date? = nil) {
+            let now = moment ?? self.now()
+            let canReturn = willAskAgain && hooks.isOpen() && !cleanupPending
+                && request.expiresAt > now.addingTimeInterval(DeviceRequestLoop.healthReturnMarginSeconds)
+            notice = canReturn ? "health.connection_failed_will_ask_again" : "health.connection_failed"
         }
         // 1. The sheet. The decision it shows is the one the approval is for.
         // It withdraws itself when the request ends (its deadline), or at
@@ -2628,7 +2629,7 @@ final class HealthSyncCoordinator: ObservableObject {
         }
         let moment = now()
         guard page.expiresAt > moment, request.expiresAt > moment else {
-            failed(willAskAgain: request.expiresAt > moment)
+            failed(willAskAgain: true, at: moment)
             return .leave
         }
         // 4. What is here, from one read of the store and one of the identity:

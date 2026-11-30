@@ -4316,6 +4316,61 @@ final class HealthSyncTests: XCTestCase {
         saveFailed.credentials.saveError = HealthSyncError.code("credential_unavailable")
         _ = try await runConnect(saveFailed, linkRequest(origin: saveFailed.origin.serialized), linkHooks(LinkProbe()))
         XCTAssertEqual(saveFailed.coordinator.notice, "health.connection_failed_will_ask_again", "local save failure before consent")
+        // Consent journal write failure before consent on an open request: will ask again.
+        let journalFailed = try coordinatorFixture()
+        journalFailed.coordinator.accountIDProvider = { "account-1" }
+        let journalBlocker = HealthConsentJournal.url(journalFailed.directory)
+        try FileManager.default.createDirectory(at: journalBlocker, withIntermediateDirectories: true)
+        try Data("block".utf8).write(to: journalBlocker.appendingPathComponent("sentinel"))
+        let journalProbe = LinkProbe()
+        let (journalOutcome, _) = try await runConnect(
+            journalFailed, linkRequest(origin: journalFailed.origin.serialized), linkHooks(journalProbe)
+        )
+        XCTAssertTrue(isLeave(journalOutcome))
+        XCTAssertTrue(journalProbe.consents.isEmpty, "failed before consent was sent")
+        XCTAssertEqual(journalFailed.coordinator.notice, "health.connection_failed_will_ask_again", "journal write failure before consent")
+        // Replacement device save failure after grant on an open request: will ask again.
+        let replaceFailed = try coordinatorFixture(savedIdentity: true)
+        replaceFailed.coordinator.accountIDProvider = { "account-1" }
+        elsewhere(replaceFailed)
+        let replaceProbe = LinkProbe()
+        let (replaceOutcome, _) = try await runConnect(
+            replaceFailed, linkRequest(origin: replaceFailed.origin.serialized),
+            linkHooks(replaceProbe, whileConsenting: {
+                replaceFailed.credentials.saveError = HealthSyncError.code("credential_unavailable")
+            })
+        )
+        XCTAssertTrue(isLeave(replaceOutcome))
+        XCTAssertEqual(replaceProbe.consents.count, 1)
+        XCTAssertEqual(replaceFailed.coordinator.notice, "health.connection_failed_will_ask_again", "replace-path device save failure")
+        // Within the hold-back + approval margin (~10 s before deadline): final, will not return.
+        var nearDeadlineClock = Date()
+        let nearDeadline = try coordinatorFixture(now: { nearDeadlineClock })
+        nearDeadline.coordinator.accountIDProvider = { "account-1" }
+        let nearDeadlineRequest = linkRequest(origin: nearDeadline.origin.serialized, lasts: 600)
+        _ = try await runConnect(
+            nearDeadline, nearDeadlineRequest,
+            linkHooks(
+                LinkProbe(), approval: nil,
+                whileAsked: { nearDeadlineClock = nearDeadlineRequest.expiresAt.addingTimeInterval(-10) }
+            )
+        )
+        XCTAssertEqual(nearDeadline.coordinator.notice, "health.connection_failed", "10 s before deadline cannot return after hold-back")
+        var nearProofClock = Date()
+        let nearProof = try coordinatorFixture(now: { nearProofClock })
+        nearProof.coordinator.accountIDProvider = { "account-1" }
+        let nearProofRequest = linkRequest(origin: nearProof.origin.serialized, lasts: 600)
+        _ = try await runConnect(
+            nearProof, nearProofRequest,
+            linkHooks(
+                LinkProbe(),
+                approval: .approval(HealthPageApproval(
+                    approval: "approval-1", expiresAt: nearProofRequest.expiresAt.addingTimeInterval(-20)
+                )),
+                whileAsked: { nearProofClock = nearProofRequest.expiresAt.addingTimeInterval(-10) }
+            )
+        )
+        XCTAssertEqual(nearProof.coordinator.notice, "health.connection_failed", "expired proof 10 s before deadline cannot return")
         // Request deadline passed after Allow: final, will not return.
         var clock = Date()
         let expiredRequest = try coordinatorFixture(now: { clock })
