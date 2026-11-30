@@ -39,6 +39,8 @@
 		100000000000000000000164 /* DirectMeasureTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000164 /* DirectMeasureTests.swift */; };
 		1D0000000000000000000002 /* DeviceLinkTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2D0000000000000000000002 /* DeviceLinkTests.swift */; };
 		1D0000000000000000000004 /* DeviceRequestsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2D0000000000000000000004 /* DeviceRequestsTests.swift */; };
+		3F00000000000000000000A1 /* DeviceChannelWireContractTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3F00000000000000000000A3 /* DeviceChannelWireContractTests.swift */; };
+		3F00000000000000000000A2 /* device_channel_wire in Resources */ = {isa = PBXBuildFile; fileRef = 3F00000000000000000000A4 /* device_channel_wire */; };
 		1D0000000000000000000006 /* SystemScheduleClaimsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2D0000000000000000000006 /* SystemScheduleClaimsTests.swift */; };
 		100000000000000000000166 /* DirectPathUseTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000166 /* DirectPathUseTests.swift */; };
 		100000000000000000000168 /* DirectProbationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000168 /* DirectProbationTests.swift */; };
@@ -275,6 +277,8 @@
 		200000000000000000000164 /* DirectMeasureTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DirectMeasureTests.swift; sourceTree = "<group>"; };
 		2D0000000000000000000002 /* DeviceLinkTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceLinkTests.swift; sourceTree = "<group>"; };
 		2D0000000000000000000004 /* DeviceRequestsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceRequestsTests.swift; sourceTree = "<group>"; };
+		3F00000000000000000000A3 /* DeviceChannelWireContractTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceChannelWireContractTests.swift; sourceTree = "<group>"; };
+		3F00000000000000000000A4 /* device_channel_wire */ = {isa = PBXFileReference; lastKnownFileType = folder; path = "../tests/fixtures/device_channel_wire"; sourceTree = "<group>"; };
 		2D0000000000000000000006 /* SystemScheduleClaimsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SystemScheduleClaimsTests.swift; sourceTree = "<group>"; };
 		200000000000000000000166 /* DirectPathUseTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DirectPathUseTests.swift; sourceTree = "<group>"; };
 		200000000000000000000168 /* DirectProbationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DirectProbationTests.swift; sourceTree = "<group>"; };
@@ -487,6 +491,7 @@
 				A15A00000000000000000006 /* contract_vectors.json */,
 				2E00000000000000000000A7 /* system_schedule_contract_vectors.json */,
 				200000000000000000000169 /* direct_probation_cases.json */,
+				3F00000000000000000000A4 /* device_channel_wire */,
 				700000000000000000000009 /* AvibeSheetFixture */,
 				70000000000000000000000A /* AvibeSheetFixtureTests */,
 				700000000000000000000004 /* AvibeTests */,
@@ -607,6 +612,7 @@
 				200000000000000000000164 /* DirectMeasureTests.swift */,
 				2D0000000000000000000002 /* DeviceLinkTests.swift */,
 				2D0000000000000000000004 /* DeviceRequestsTests.swift */,
+				3F00000000000000000000A3 /* DeviceChannelWireContractTests.swift */,
 				2D0000000000000000000006 /* SystemScheduleClaimsTests.swift */,
 				200000000000000000000166 /* DirectPathUseTests.swift */,
 				200000000000000000000168 /* DirectProbationTests.swift */,
@@ -947,6 +953,7 @@
 				A15B00000000000000000019 /* contract_vectors.json in Resources */,
 				1E00000000000000000000A7 /* system_schedule_contract_vectors.json in Resources */,
 				100000000000000000000169 /* direct_probation_cases.json in Resources */,
+				3F00000000000000000000A2 /* device_channel_wire in Resources */,
 				1000000000000000000000AC /* instance-webpush-receiver.json in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -1211,6 +1218,7 @@
 				100000000000000000000164 /* DirectMeasureTests.swift in Sources */,
 				1D0000000000000000000002 /* DeviceLinkTests.swift in Sources */,
 				1D0000000000000000000004 /* DeviceRequestsTests.swift in Sources */,
+				3F00000000000000000000A1 /* DeviceChannelWireContractTests.swift in Sources */,
 				1D0000000000000000000006 /* SystemScheduleClaimsTests.swift in Sources */,
 				100000000000000000000166 /* DirectPathUseTests.swift in Sources */,
 				100000000000000000000168 /* DirectProbationTests.swift in Sources */,

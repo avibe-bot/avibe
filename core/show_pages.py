@@ -26,7 +26,7 @@ from core.show_runtime_failures import (
     ShowRuntimeFailureClass,
     ShowRuntimeRecoveryAction,
 )
-from storage.db import create_sqlite_engine
+from storage.db import get_cached_sqlite_engine, create_sqlite_engine
 from storage.importer import ensure_sqlite_state, resolve_primary_platform_from_config
 from storage.models import agent_sessions, show_page_access_entries, show_pages
 from storage.pagination import PageRequest, PageResult, page_sequence
@@ -770,12 +770,13 @@ class ShowPageStore:
                 from storage.migrations import run_migrations
 
                 run_migrations(self.db_path)
-        self.engine = (
-            create_sqlite_engine(self.db_path, read_only=True) if read_only else create_sqlite_engine(self.db_path)
-        )
+        self._owns_engine = db_path is not None
+        factory = create_sqlite_engine if self._owns_engine else get_cached_sqlite_engine
+        self.engine = factory(self.db_path, read_only=read_only)
 
     def close(self) -> None:
-        self.engine.dispose()
+        if self._owns_engine:
+            self.engine.dispose()
 
     def get(self, session_id: str) -> ShowPage | None:
         session_id = validate_session_id(session_id)

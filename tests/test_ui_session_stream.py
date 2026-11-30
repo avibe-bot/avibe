@@ -2456,6 +2456,70 @@ def test_patch_session_pin_persists_and_broadcasts(isolated_state, tmp_path, mon
     assert get_response.get_json()["pinned"] is True
 
 
+def test_request_stores_borrow_one_pool_without_holding_connections(isolated_state):
+    from core.show_pages import ShowPageStore
+    from core.vibe_agents import VibeAgentStore
+    from storage.db import get_cached_sqlite_engine
+    from vibe import api, ui_server
+
+    engine = get_cached_sqlite_engine()
+    pool = engine.pool
+    assert ui_server._projects_engine() is api._vault_engine() is engine
+    checked_out = pool.checkedout()
+    with ui_server._harness_store() as harness:
+        assert harness.engine is engine
+        assert pool.checkedout() == checked_out
+    for store in (ShowPageStore(), ui_server._show_session_event_store(), VibeAgentStore(track_changes=False)):
+        try:
+            assert store.engine is engine
+            assert pool.checkedout() == checked_out
+        finally:
+            store.close()
+    assert engine.pool is pool  # closing a borrower cannot dispose another request's pool
+
+
+def test_patch_yields_the_asgi_loop_while_waiting_for_the_sqlite_writer(isolated_state, monkeypatch, record_property):
+    import asyncio
+    import threading
+    from time import monotonic
+
+    from config import paths
+    from vibe import ui_server
+
+    _, session_id = _make_session(isolated_state)
+
+    async def exercise():
+        loop = asyncio.get_running_loop()
+        from storage import agent_session_rows
+
+        reserve = agent_session_rows.reserve_write_lock
+        latency = []
+        lock = sqlite3.connect(paths.get_sqlite_state_path(), check_same_thread=False)
+        lock.execute("BEGIN IMMEDIATE")
+        release = threading.Timer(0.3, lock.rollback)
+
+        def contended_reservation(conn):
+            started = monotonic()
+            loop.call_soon_threadsafe(lambda: latency.append(monotonic() - started))
+            release.start()
+            return reserve(conn)
+
+        monkeypatch.setattr(agent_session_rows, "reserve_write_lock", contended_reservation)
+        try:
+            with ui_server.app.test_request_context("/", method="PATCH", json={"title": "renamed"}):
+                result = await ui_server.sessions_update(session_id)
+                await asyncio.sleep(0)  # let a delayed heartbeat report the pre-fix stall
+                assert json.loads(result.body)["title"] == "renamed"
+                record_property("heartbeat_ms", latency[0] * 1000)
+                assert latency[0] < 0.2, f"ASGI heartbeat latencies: {latency}"
+        finally:
+            if release.ident is not None:
+                release.join()
+            lock.close()
+
+    asyncio.run(exercise())
+
+
 def test_patch_session_rejects_non_boolean_pin(isolated_state, tmp_path):
     from vibe.ui_server import app
 
