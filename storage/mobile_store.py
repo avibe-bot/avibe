@@ -251,15 +251,27 @@ class MobileStore:
                     conn.execute(statement)
 
     @contextmanager
-    def transaction(self, *, read_only: bool = False, timeout: float = 5) -> Iterator[sqlite3.Connection]:
+    def transaction(self, *, read_only: bool = False, exclusive: bool = False, timeout: float = 5,
+                    before_commit=None, after_commit=None) -> Iterator[sqlite3.Connection]:
         conn = sqlite3.connect(self.path.absolute().as_uri() + '?mode=rw', uri=True, timeout=timeout, isolation_level=None)
         conn.row_factory = sqlite3.Row
         try:
             conn.execute("PRAGMA foreign_keys=ON")
             conn.execute("PRAGMA secure_delete=ON")
-            conn.execute("BEGIN" if read_only else "BEGIN IMMEDIATE")
+            conn.execute('BEGIN EXCLUSIVE' if exclusive else 'BEGIN' if read_only else 'BEGIN IMMEDIATE')
             yield conn
-            conn.commit()
+            if before_commit is not None:
+                before_commit()
+            try:
+                conn.commit()
+            except Exception:
+                if after_commit is not None:
+                    # The command reached COMMIT but did not get its confirmation.
+                    # Rollback/close cannot prove that the first commit did not land.
+                    raise MobileError('execution_unknown', 503) from None
+                raise
+            if after_commit is not None:
+                after_commit()  # commit was confirmed; close/outer teardown is not a second commit
         except BaseException:
             conn.rollback()
             raise

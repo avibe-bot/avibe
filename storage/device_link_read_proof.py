@@ -16,16 +16,13 @@ import time
 
 from config.v2_config import V2Config, config_file_lock
 from storage import mobile_read_proof as proof
-from storage.device_channel_registry import IDLE, active_link_locked
+from storage import device_channel_registry as registry
+from storage.device_channel_registry import active_link_locked, active_link_idle_cutoff_locked
 
 
-_WITNESS = '''SELECT subject,device_id,epoch FROM device_channel_links
-    WHERE binding=? AND instance_id=? AND pairing_epoch=? AND revoked_at IS NULL
-    AND credential_hash IS NOT NULL AND last_seen>? ORDER BY last_seen DESC LIMIT 1'''
-
-
-def _sql(conn, stmt, args):
-    return (getattr(conn, 'exec_driver_sql', None) or conn.execute)(stmt, args)
+def _pool_scope(scope):
+    c = registry.links.c
+    return (c.binding == scope[2]) & (c.instance_id == scope[0]) & (c.pairing_epoch == scope[1])
 
 
 def _active(reg, scope, subject, device, epoch):
@@ -34,10 +31,8 @@ def _active(reg, scope, subject, device, epoch):
 
 
 def _select(reg, scope):
-    row = _sql(reg, _WITNESS, (scope[2], scope[0], scope[1], int(time.time()) - IDLE)).fetchone()
-    if row and _active(reg, scope, *row):
-        return tuple(row)
-    return None
+    rows = registry.read_links(reg, _pool_scope(scope), int(time.time()), witness=True)
+    return next(((r['subject'], r['device_id'], r['epoch']) for r in rows), None)
 
 
 @proof._optional
@@ -53,11 +48,11 @@ def has_witness():
 def _grant(reg, scope, subject, mid):
     # A separate phone may be the scheduling witness. Pin the actual producing
     # phone's management epoch AND the grant id/revision; subject alone is not consent.
-    row = _sql(reg, 'SELECT device_id,epoch,grant_id,grant_revision FROM device_channel_links '
-               'WHERE health_device_id=? AND grant_id IS NOT NULL', (mid,)).fetchone()
-    if row and _active(reg, scope, subject, row[0], row[1]):
-        return list(row)
-    return None
+    c = registry.links.c
+    rows = registry.read_links(reg, _pool_scope(scope) & (c.subject == subject) & (c.health_device_id == mid)
+                               & c.grant_id.is_not(None) & c.credential_hash.is_not(None), time.time())
+    return next(([r[k] for k in ('device_id','epoch','grant_id','grant_revision')] for r in rows
+                 if r['link_state'] == 'usable'), None)
 
 
 def well_formed(record):
@@ -81,6 +76,13 @@ def well_formed(record):
 
 def _text(value):
     return isinstance(value, str) and bool(value) and value == value.strip()
+
+
+def witness_idle_cutoff(reg, record):
+    instance, pairing, binding = record['scope']
+    device, epoch = record['witness']
+    return active_link_idle_cutoff_locked(reg, instance_id=instance, binding=binding,
+        pairing_epoch=pairing, owner_subject=record['subject'], device_id=device, epoch=epoch, now=time.time())
 
 
 def base_admits(reg, record):

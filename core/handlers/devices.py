@@ -41,6 +41,15 @@ def _enabled():
 
 
 @contextmanager
+def _preflight_read():
+    # SQLite does not pin a physical snapshot for SELECT on a plain connection.
+    # Release it before any Cloud I/O; the live writer rechecks independently.
+    with get_cached_sqlite_engine().connect() as db:
+        db.exec_driver_sql('BEGIN')
+        yield db
+
+
+@contextmanager
 def _scope_write(expected):
     with config_file_lock(), get_cached_sqlite_engine().begin() as db:
         db.exec_driver_sql('BEGIN IMMEDIATE')
@@ -73,6 +82,61 @@ def _live_transaction():
         yield db, owner, int(time.time())
 
 
+def run_with_output(write, command, *args, **kwargs):
+    """CLI adapter: write(response) renders and flushes once; do not print the return value."""
+    _enabled()
+    from core.handlers.device_schedule_admission import run_with_output as deliver
+    return deliver(write, command, *args, **kwargs)
+
+
+def invocation():
+    _enabled()
+    from core.handlers import device_schedule
+    return device_schedule.invocation()
+
+
+def create_request(ctx, operation, args, *, device=None, wait=0):
+    _enabled()
+    from core.handlers import device_schedule
+    return device_schedule.create_request(ctx, operation, args, device=device, wait=wait)
+
+
+def list_devices(ctx):
+    _enabled()
+    from core.handlers.device_discovery import list_devices as discover
+    return discover(ctx)
+
+
+def list_items(ctx, capability, *, device=None):
+    _enabled()
+    from core.handlers import device_schedule
+    return device_schedule.list_items(ctx, capability, device=device)
+
+
+def show_request(ctx, request_id):
+    _enabled()
+    from core.handlers import device_schedule
+    return device_schedule.show_request(ctx, request_id)
+
+
+def wait_request(ctx, request_id, seconds):
+    _enabled()
+    from core.handlers import device_schedule
+    return device_schedule.wait_request(ctx, request_id, seconds)
+
+
+def cancel_request(ctx, request_id):
+    _enabled()
+    from core.handlers import device_schedule
+    return device_schedule.cancel_request(ctx, request_id)
+
+
+def cancel_item(ctx, capability, item_id, *, device=None, wait=0):
+    _enabled()
+    from core.handlers import device_schedule
+    return device_schedule.cancel_item(ctx, capability, item_id, device=device, wait=wait)
+
+
 def issue_link(viewer, instance, data):
     _enabled()
     object_fields(data, {'challenge'}, {'mode'})
@@ -84,7 +148,7 @@ def issue_link(viewer, instance, data):
     expected = _scope(V2Config.load())
     if (instance, binding) != expected[:2]:
         raise MobileError('instance_not_eligible', 403)
-    with get_cached_sqlite_engine().connect() as db:
+    with _preflight_read() as db:
         registry.issuer(db, binding, subject, sid, int(time.time()))
     with _live_transaction() as (db, owner, now):
         if expected != (owner.instance, owner.binding, owner.pairing_epoch):
@@ -96,7 +160,7 @@ def redeem_link(data, prior):
     _enabled()
     object_fields(data, {'code', 'credential'})
     registry.digest(data['credential'])
-    with get_cached_sqlite_engine().connect() as db:
+    with _preflight_read() as db:
         registry.precheck_redeem(db, data['code'], data['credential'], prior, int(time.time()))
     with _live_transaction() as (db, owner, now):
         return registry.redeem(db, owner, data['code'], data['credential'], prior, now)
@@ -110,7 +174,7 @@ def _existing_store():
 
 def report_manifest(token, data):
     _enabled()
-    with get_cached_sqlite_engine().connect() as db:
+    with _preflight_read() as db:
         registry.known_device(db, token, int(time.time()))
     manifest = wire.manifest(data)
     with _live_transaction() as (db, owner, now):
@@ -120,7 +184,9 @@ def report_manifest(token, data):
                   'accepted_at': datetime.fromtimestamp(now, timezone.utc).isoformat()}
         if row['grant_id']:
             result.update(grant_id=row['grant_id'], history=_history(row))
-        db.execute(registry.links.update().where(registry.links.c.credential_hash == row['credential_hash']).values(
+        db.execute(registry.links.update().where(registry.scoped(registry.links, owner, row['device_id']),
+            registry.links.c.epoch == row['epoch'], registry.links.c.pairing_epoch == owner.pairing_epoch,
+            registry.links.c.credential_hash == row['credential_hash']).values(
             manifest=json.dumps(manifest, separators=(',', ':')), last_seen=now))
         return result
 
