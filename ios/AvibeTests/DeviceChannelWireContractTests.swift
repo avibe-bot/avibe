@@ -67,8 +67,7 @@ final class DeviceChannelWireContractTests: XCTestCase {
         return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any], name)
     }
 
-    /// What this test says about each file; `deferred` ones are parsed where
-    /// their parser is (named), not here.
+    /// What this test parses; `deferred` ones are not parsed here (see there).
     private static let covered: Set<String> = [
         "redeem_reply", "manifest_ungranted", "manifest_granted",
         "claim_alarm_create", "claim_alarm_cancel", "claim_reminder_create", "claim_reminder_cancel",
@@ -78,17 +77,24 @@ final class DeviceChannelWireContractTests: XCTestCase {
         "error_request_not_found", "error_receipt_conflict",
     ]
 
-    /// The upload ACK is read inside Health's synchronizer, which has no
-    /// entry point of its own; the push payloads belong to the push
-    /// extension's parser (#4628).
-    private static func isDeferred(_ name: String) -> Bool {
-        name.hasPrefix("upload_ack") || name.hasPrefix("push_")
-    }
+    /// Files this test does not parse, each named with why. No covering test
+    /// in this PR for any of them: the upload ACK readers sit inline in
+    /// Health's synchronizer (HealthSyncCoordinator's upload-completion
+    /// methods, tied to its on-disk outbox) with no entry point, and the
+    /// push payloads are read by the push extension's parser that #4628 adds.
+    private static let deferred: [String: String] = [
+        "health_days_ack": "Health upload ACK reader has no entry point",
+        "health_days_history_ack": "Health upload ACK reader has no entry point",
+        "error_409_grant_retired": "answered to Health's synchronizer, which has no entry point",
+        "push_alarm_create": "push parser is added by #4628",
+        "push_alarm_cancel": "push parser is added by #4628",
+        "push_health_connect": "push parser is added by #4628",
+    ]
 
     func testEveryFixtureHasAnExpectation() throws {
         let names = try FileManager.default.contentsOfDirectory(atPath: Self.directory.path)
             .filter { $0.hasSuffix(".json") }.map { String($0.dropLast(5)) }
-        XCTAssertEqual(Set(names).subtracting(Self.covered).filter { !Self.isDeferred($0) }, [], "no expectation for these files")
+        XCTAssertEqual(Set(names).subtracting(Self.covered).subtracting(Self.deferred.keys), [], "no expectation for these files")
         XCTAssertEqual(Self.covered.subtracting(names), [], "expected files that are not there")
         for name in names { _ = try Self.fixture(name) }
     }
