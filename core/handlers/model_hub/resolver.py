@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
-from typing import Literal, Mapping
+from typing import Collection, Literal, Mapping
 
 from config.v2_config import (
     MODEL_HUB_BACKENDS,
@@ -69,6 +69,10 @@ class ExactHopInspection:
     recovery: Literal["eligible", "in_flight"] | None = None
     cooldown: bool = False
     cooldown_reason: str | None = None
+
+    def excluded_by(self, sources: Collection[str], hops: Collection[tuple[str, str]]) -> bool:
+        """A Source refusal covers the Source; a local incompatibility covers only its exact model."""
+        return self.source_id in sources or (self.source_id, self.model_id) in hops
 
     @property
     def temporary_blocker(self) -> bool:
@@ -540,6 +544,7 @@ def resolve_model_hub_turn(
     unavailable_source_ids: frozenset[str] = frozenset(),
     supply_channel: Literal["hub"] | None = None,
     excluded_runnable_sources: frozenset[str] = frozenset(),
+    excluded_runnable_hops: frozenset[tuple[str, str]] = frozenset(),
     live_recovery: Mapping[str, SourceRecoveryAnnotation] | None = None,
 ) -> ModelHubTurnResolution:
     """Annotate the effective route without changing its membership or tier."""
@@ -581,10 +586,13 @@ def resolve_model_hub_turn(
         )
         for hop in route.hops
     )
-    # A request's exhaustion view excludes hops it has already learned will
-    # refuse it. Keep current blockers, even one that appeared after a refusal.
-    if excluded_runnable_sources:
-        inspected_hops = tuple(hop for hop in inspected_hops if not (hop.runnable and hop.source_id in excluded_runnable_sources))
+    # Exclude only otherwise runnable hops ruled out for this request. A real
+    # blocker is still material, even on a hop previously refused or skipped.
+    if excluded_runnable_sources or excluded_runnable_hops:
+        inspected_hops = tuple(
+            hop for hop in inspected_hops
+            if not (hop.runnable and hop.excluded_by(excluded_runnable_sources, excluded_runnable_hops))
+        )
     route_reason = (
         inspect_exact_hop(
             config,

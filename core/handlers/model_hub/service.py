@@ -11248,6 +11248,7 @@ class ModelHubService:
         model_id: str,
         config: ModelHubConfig | None = None,
         refused_source_ids: frozenset[str] = frozenset(),
+        unsupported_hops: frozenset[tuple[str, str]] = frozenset(),
     ) -> tuple[ModelHubConfig, ModelHubTurnResolution]:
         """Inspect the complete effective chain used by the next turn.
 
@@ -11266,6 +11267,7 @@ class ModelHubService:
                 backend,
             ),
             excluded_runnable_sources=refused_source_ids,
+            excluded_runnable_hops=unsupported_hops,
             live_recovery=self.recovery_annotations(config),
         )
         return config, resolution
@@ -11733,8 +11735,7 @@ class ModelHubService:
                 pinned_hop = _pinned_hop(request, backend)
                 candidates = [
                     hop for hop in resolution.candidate_hops
-                    if hop.source_id not in excluded_source_ids
-                    and (hop.source_id, hop.model_id) not in (excluded_hops or ())
+                    if not hop.excluded_by(excluded_source_ids, excluded_hops or ())
                     and (pinned_hop is None or (hop.source_id, hop.model_id) == pinned_hop)
                 ]
                 candidate = next(
@@ -12266,8 +12267,7 @@ class ModelHubService:
                 inspection = next(
                     (
                         hop for hop in resolution.candidate_hops
-                        if hop.source_id not in globally_blocked_source_ids
-                        and (hop.source_id, hop.model_id) not in unsupported_hops
+                        if not hop.excluded_by(globally_blocked_source_ids, unsupported_hops)
                         and (pinned_hop is None or (hop.source_id, hop.model_id) == pinned_hop)
                     ),
                     None,
@@ -12669,7 +12669,7 @@ class ModelHubService:
             )
         final_config, final_resolution = self._inspect_terminal_chain(
             backend=cast(BackendName, backend), model_id=model_id,
-            refused_source_ids=frozenset(refused_sources),
+            refused_source_ids=frozenset(refused_sources), unsupported_hops=frozenset(unsupported_hops),
         )
         if only_refusals and refused_sources and not any(not hop.runnable for hop in final_resolution.inspected_hops):
             raise ModelHubError(
