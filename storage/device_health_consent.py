@@ -122,7 +122,7 @@ class _HealthWriter:
         self._check_unpublished()
         target = data.target(link)
         if sources.take_displacement(self.reg,self.owner,link):
-            data.reoffer_displaced(self.private,target,self.now)
+            data.reconcile_connects(self.private,target,self.now,confirmed=[],seq_floor=0)
         return target
 
     def enqueue(self, account, device, epoch, operation, requested, session, **kwargs):

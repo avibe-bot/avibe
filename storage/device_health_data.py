@@ -131,11 +131,15 @@ def activate(db, grant, link, now):
                                      device_id=grant.device,epoch=grant.epoch)
             if req is not None and req['state'] in queue.PENDING:
                 bind_attempt(db,req,grant)
-        db.execute('UPDATE channel_health_proposals SET applied=1 WHERE id=? AND identity=?', (grant.id, grant.identity))
         device = _device(db, grant)
     if not device or set(stored_metrics(device['metrics'])) != set(names) or (
             type(device['device_seq']) is not int or device['device_seq'] < 0):
         raise unavailable()
+    if not p['applied']:
+        # The winner was bound first and keeps its lease. Reconcile the other
+        # offers before any claim/enqueue can filter on the published revision.
+        reconcile_connects(db,target(link),now,confirmed=names,seq_floor=device['device_seq'])
+        db.execute('UPDATE channel_health_proposals SET applied=1 WHERE id=? AND identity=?', (grant.id, grant.identity))
     return device
 
 
@@ -189,21 +193,26 @@ def display(db, req, generation):
     return lease
 
 
-def reoffer_displaced(db, target, now):
-    """Apply a proved displacement, never an arbitrary revision mismatch."""
-    args = wire.health_args('health.connect', {}, [])
+def reconcile_connects(db, target, now, *, confirmed, seq_floor):
+    """Advance only unspent offers across a proved, single-revision transition."""
+    args = wire.health_args('health.connect', {}, confirmed)
     for req in queue.pending_connects_at_revision(db,target,target.grant_revision-1):
         if req['created'] > now:
             raise MobileError('instance_eligibility_unavailable', 503)
         if req['deadline'] <= now or attempt(db,req)['grant_id'] is not None:
             continue  # expired or already waiting for evidence under the old grant
+        if not args['metrics']:
+            # Another request covered the entire offer. This request had no
+            # consent or receipt of its own; its continuation remains owed.
+            queue._end(db,req,'canceled',wire.ALREADY_CONNECTED,now)
+            continue
         # Preserve the invocation, deadline and callback. The old lease cannot
         # speak for a different offer; normal admission issues its successor.
         dedup = queue.request_dedup(target,req['operation'],args,req['session_id'])
         queue.update_request(db,req,"args=?,dedup=?,grant_revision=?,state='waiting_for_device',"
                              'lease_token=NULL,lease_until=NULL',(encode(args),dedup,target.grant_revision))
-        db.execute('UPDATE channel_health_attempts SET seq_floor=0,displayed=NULL,display_lease=NULL WHERE '+_ATTEMPT,
-                   attempt_key(req))
+        db.execute('UPDATE channel_health_attempts SET seq_floor=?,displayed=NULL,display_lease=NULL WHERE '+_ATTEMPT,
+                   (seq_floor,*attempt_key(req)))
 
 
 def bind_attempt(db, req, grant):

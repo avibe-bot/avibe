@@ -56,10 +56,10 @@ class Phone:
             req, _ = w.enqueue(self.ctx.subject,self.device,self.epoch,op,requested,session)
             return req['id'] if req else None
 
-    def claim(self, rid=None):
+    def claim(self, rid=None, *, exclude=()):
         with live_writer() as w:
             target = w.prepare_claim_target(self.token)
-            claim, = queue.claim(w.private,target,w.now,allow_create=True,exclude=[],request_id=rid,
+            claim, = queue.claim(w.private,target,w.now,allow_create=True,exclude=exclude,request_id=rid,
                                  allowed=lambda req: True)['requests']
             return w.display_connect(self.token,claim) if claim['operation'] == 'health.connect' else claim
 
@@ -122,6 +122,77 @@ def test_first_poll_after_publication_recovers_the_exact_leased_request(phones, 
     recovered = p.claim(original['id'] if exact else None)
     assert recovered == original
     assert p.consume(recovered,['steps'],proof) == gid
+
+
+@pytest.mark.parametrize('displayed', [False, True], ids=['undisplayed-next', 'displayed-exact'])
+def test_publication_reoffers_unapproved_same_phone_connect(phones, displayed):
+    store, add = phones
+    p = add('member','siblings').enroll()
+    winner = p.claim(p.enqueue(session='first'))
+    with live_writer() as w:
+        before, created = w.enqueue(p.ctx.subject,p.device,p.epoch,'health.connect',None,'second',
+                                    waiter=secrets.token_hex(16),waiter_until=w.now+60)
+        assert created
+        rid = before['id']
+    old = p.claim(rid) if displayed else None
+    proof = p.approve(winner,['steps'])
+    gid = p.consume(winner,['steps'],proof)
+    # The poll itself must repair the entire committed transition. No manifest,
+    # consent replay, enqueue or upload has observed the publication yet.
+    fresh = p.claim(rid if displayed else None,exclude=[winner['lease_token']])
+    assert fresh['id'] == rid and fresh['session_id'] == 'second'
+    assert fresh['args'] == wire.health_args('health.connect',{},['steps'])
+    with store.transaction(read_only=True) as db:
+        after = queue.lookup(db,p.epoch,rid)
+        for key in ('operation','session_id','created','deadline','callback_run','continuation','waiter','waiter_until'):
+            assert after[key] == before[key]
+    assert p.enqueue(session='second') == rid
+    assert p.consume(winner,['steps'],proof) == gid
+    p.upload(gid,9,['steps'])
+    assert p.acked(winner) and not p.acked(fresh)
+    new_proof = p.approve(fresh,['sleep'])
+    if old:
+        assert old['lease_token'] != fresh['lease_token']
+        with pytest.raises(MobileError,match='claim_mismatch'):
+            p.consume(old,['sleep'],new_proof)
+    waiting = p.claim(p.enqueue(session='third'))
+    expanded = p.consume(fresh,['sleep'],new_proof)
+    third = p.claim(waiting['id'])
+    assert third['lease_token'] != waiting['lease_token']
+    assert third['args'] == wire.health_args('health.connect',{},['steps','sleep'])
+    p.upload(expanded,10,['sleep'])
+    assert p.acked(fresh) and not p.acked(third) and not p.acked(winner)
+
+
+def test_fully_covered_sibling_cancels_without_receipt_or_operation_change(phones):
+    store, add = phones
+    p = add('member','covered').enroll()
+    winner = p.claim(p.enqueue(session='first'))
+    with live_writer() as w:
+        before, _ = w.enqueue(p.ctx.subject,p.device,p.epoch,'health.connect',None,'second',
+                              waiter=secrets.token_hex(16),waiter_until=w.now+60)
+    old = p.claim(before['id'])
+    names = list(METRICS)
+    proof = p.approve(winner,names)
+    gid = p.consume(winner,names,proof)
+    with live_writer() as w:
+        target = w.prepare_claim_target(p.token)
+        assert not queue.claim(w.private,target,w.now,allow_create=True,exclude=[],request_id=old['id'],
+                               allowed=lambda req: True)['requests']
+    with store.transaction(read_only=True) as db:
+        row = queue.lookup(db,p.epoch,old['id'])
+        assert wire.callback_facts(row) == dict(id=old['id'],operation='health.connect',state='canceled',
+                                               reason='already_connected')
+        for key in ('operation','session_id','deadline','callback_run','continuation','waiter','waiter_until'):
+            assert row[key] == before[key]
+        assert row['receipt'] is row['dedup'] is None
+        assert 'reason' not in wire.callback_facts({**dict(row),'operation':'alarm.create'})
+    assert not p.acked(old) and p.consume(winner,names,proof) == gid
+    refresh = p.claim(p.enqueue(session='second'))
+    assert refresh['id'] != old['id'] and refresh['operation'] == 'health.refresh'
+    p.upload(gid,1,names)
+    assert p.acked(winner) and p.acked(refresh) and not p.acked(old)
+    assert p.enqueue(session='second') is None
 
 
 def test_partial_connect_requires_one_ack_of_the_approved_additions(phones):
