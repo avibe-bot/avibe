@@ -952,6 +952,10 @@ final class DirectPathAppTests: XCTestCase {
         let cancel = await app.presentDeviceRequestInFront(requestNotice(.alarmCancel, "dreq_00000000000000000000000000000044"))
         XCTAssertFalse(cancel)
         XCTAssertTrue(exactClaims(channel, for: "dreq_00000000000000000000000000000044").isEmpty)
+
+        // The decision still up is answered, so nothing of the test is left holding the App.
+        app.confirmSystemSchedule(id: try XCTUnwrap(app.systemScheduleConfirmation).id)
+        try await eventually { self.receipts(channel, for: first).last?["state"] as? String == "scheduled" }
     }
 
     /// A tap on a removal's notification claims exactly its ID and the
