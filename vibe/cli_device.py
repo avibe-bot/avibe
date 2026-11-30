@@ -1,4 +1,4 @@
-"""``vibe device``: the user's devices and what each can do.
+"""``vibe device``: the devices linked to this instance and what each can do.
 
 Agent-facing text lives here and only here: help, output shapes, state names and
 the ``next`` line. The service behind it (``core.handlers.devices``) owns storage,
@@ -208,7 +208,7 @@ ALARM = Capability(
     name="alarm",
     summary="Alarms that ring at a time",
     description=_para(
-        "Alarms in the Clock app on the user's device. An alarm rings at a time; the user confirms each one."
+        "Alarms in the Clock app on a linked device. An alarm rings at a time; the user confirms each one."
     ),
     epilog=_text(
         """
@@ -236,7 +236,7 @@ REMINDER = Capability(
     name="reminder",
     summary="Reminders: something to do, shown at a time",
     description=_para(
-        "Reminders in the Reminders app on the user's device: something to do, shown at a time. "
+        "Reminders in the Reminders app on a linked device: something to do, shown at a time. "
         "The user confirms each one."
     ),
     epilog=_text(
@@ -439,7 +439,7 @@ def _run_health(service, ctx, args):
 HEALTH = Capability(
     name="health",
     summary="Health data synced from the iPhone",
-    description=_para("Health data synced from the user's iPhone to this instance: " + ", ".join(HEALTH_METRICS) + "."),
+    description=_para("Health data synced from a linked iPhone to this instance: " + ", ".join(HEALTH_METRICS) + "."),
     epilog=_text(
         """
         Reads use data already on this instance and do not wake the phone unless
@@ -529,26 +529,22 @@ REASON_NEXT = {
 
 _UNAVAILABLE = "Avibe could not do this just now, so nothing was sent. Try once more; if it fails again, tell the user."
 
-#: Health refused for a non-owner Web or App identity (Product wording, 11-30), raised by
-#: ``core.mobile_health_authority.require_health_command_authority`` with no details. Every Health
-#: command and ``request`` on a Health request run that gate first; the answer does not differ by
-#: whether Health is connected.
+#: The Health gate (#4559) refuses only an invalid or unbound remote identity (owner, 11-30: a
+#: member's Agent uses Health exactly as the owner's). Raised with no details; the answer does not
+#: differ by whether Health is connected. Sentence from Product (11-30, final).
 HEALTH_REFUSED = "health_owner_session_required"
 
-#: Codes whose output also carries a fixed ``error`` sentence for the user.
-ERROR_SENTENCE = {HEALTH_REFUSED: "Health commands are not available with this account on this instance."}
+#: Codes whose output also carries a fixed ``error`` sentence for the user, and nothing else.
+ERROR_SENTENCE = {HEALTH_REFUSED: "Sign in to this Avibe again to use Health."}
 
 ERROR_NEXT = {
     **LINK_NEXT,
     # Targeting an iPhone whose old App cannot take requests (device_discovery.refuse_unlinked).
     "app_update_required": "Tell the user to update the Avibe App on that iPhone, then ask again.",
-    HEALTH_REFUSED: (
-        "Tell the user plainly that Health on this Avibe is used from its owner's account. "
-        "Do not suggest a workaround."
-    ),
+    HEALTH_REFUSED: "Health was not used. Tell the user to sign in to this Avibe again to use Health.",
     "device_required": "Several devices can do this: {candidates}. Ask the user which one, then add --device ID.",
     "device_unavailable": (
-        "No device of the user can do this now (none linked, switched off in Settings > Devices, or not this "
+        "No linked device can do this now (none linked, switched off in Settings > Devices, or not this "
         "kind). Run `vibe device list` and tell the user what it shows; do not pick another device yourself."
     ),
     "request_not_found": (
@@ -714,8 +710,8 @@ _LIST_EPILOG = _text(
 def add_device_parser(subparsers) -> None:
     root = subparsers.add_parser(
         "device",
-        help="The user's devices: alarms, reminders, health data",
-        description="The user's devices and what each can do, as in Settings > Devices.",
+        help="Devices linked to this instance: alarms, reminders, health data",
+        description="The devices linked to this instance and what each can do, as in Settings > Devices.",
         epilog=_ROOT_EPILOG,
         formatter_class=argparse.RawDescriptionHelpFormatter,
         error_help_command="vibe device --help",
@@ -726,7 +722,10 @@ def add_device_parser(subparsers) -> None:
     commands.add_parser(
         "list",
         help="Devices and the state of each capability; start here",
-        description="The user's devices and the state of each capability.",
+        description=_para(
+            "The devices linked to this instance and the state of each capability. Anyone signed in here can "
+            "link a phone, so a listed iPhone may not belong to the person you are talking to."
+        ),
         epilog=_LIST_EPILOG,
         formatter_class=argparse.RawDescriptionHelpFormatter,
         error_help_command="vibe device list --help",
@@ -794,7 +793,7 @@ def dispatch_health_cli(argv: list[str]) -> int:
     except Exception as error:  # noqa: BLE001 - only the gate's refusal is answered here
         if getattr(error, "code", None) != HEALTH_REFUSED:
             raise
-        payload = error_payload(HEALTH_REFUSED, ERROR_NEXT[HEALTH_REFUSED], error=ERROR_SENTENCE[HEALTH_REFUSED])
+        payload = error_payload(HEALTH_REFUSED, ERROR_NEXT[HEALTH_REFUSED], error=ERROR_SENTENCE.get(HEALTH_REFUSED))
         print(_json_text(payload, stream=sys.stderr), file=sys.stderr)
         return 1
 
@@ -850,8 +849,8 @@ def execute(args, write: Callable[[dict], None]) -> int:
         code = getattr(error, "code", None)
         if not isinstance(code, str):
             raise
-        # A fixed-sentence refusal shows nothing else, so it cannot hint at what exists.
-        details = {} if code in ERROR_SENTENCE else dict(getattr(error, "details", None) or {})
+        # The Health refusal shows nothing else, so it cannot hint at what exists.
+        details = {} if code in ERROR_SENTENCE or code == HEALTH_REFUSED else dict(getattr(error, "details", None) or {})
         details.setdefault("request_id", getattr(args, "request_id", None))
         write(error_payload(
             code,

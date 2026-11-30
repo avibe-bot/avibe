@@ -1,17 +1,19 @@
 ---
 name: use-devices
-description: Use the user's devices for alarms, reminders, health data and connecting a device. For work an Agent does later, use use-avibe-harness.
+description: Use the devices linked to this Avibe for alarms, reminders, health data and connecting a device. For work an Agent does later, use use-avibe-harness.
 ---
 
-# Use the user's devices
+# Use linked devices
 
 ```bash
 vibe device list
 ```
 
-1. Start there: it lists the user's devices and what each can do. Never guess
-   a device or a capability. If a command answers `device_required`, ask the
-   user which device and rerun it with `--device ID`.
+1. Start there: it lists the devices linked to this instance and what each
+   can do. Several people's phones may appear; do not assume one belongs to
+   the person you are talking to, and never guess a device or a capability.
+   If a command answers `device_required`, ask which device and rerun it with
+   `--device ID`.
 2. `vibe device alarm --help` (or `reminder`, `health`) is the reference for
    that capability: its commands, examples, and what its output means.
 3. Say it is done only when the request's `state` is `done`. Otherwise say

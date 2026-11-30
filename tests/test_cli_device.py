@@ -244,14 +244,15 @@ def test_removed_commands_fail_with_one_line_naming_vibe_device(monkeypatch, cap
     assert body["code"] == "command_removed" and replacement in body["next"]
 
 
-def test_health_requests_refused_by_the_service_show_products_sentence_only(monkeypatch, capsys):
+def test_health_requests_refused_by_the_service_show_the_refusal_only(monkeypatch, capsys):
     service = FakeService(cancel_request=Refusal(cli_device.HEALTH_REFUSED))
     _code, body, _ = run(monkeypatch, capsys, "vibe device request cancel dreq_1", service)
-    assert body["error"] == "Health commands are not available with this account on this instance."
+    assert body["code"] == cli_device.HEALTH_REFUSED and body["next"] == cli_device.ERROR_NEXT[cli_device.HEALTH_REFUSED]
+    assert body["error"] == "Sign in to this Avibe again to use Health."
     assert set(body) == {"schema_version", "ok", "kind", "code", "error", "next"}
 
 def test_a_refused_account_gets_the_health_refusal_before_parsing(monkeypatch, capsys):
-    """Even a malformed Health command answers only Product's sentence to a refused account."""
+    """Even a malformed Health command gets only the refusal, and the service is never reached."""
 
     from core import mobile_health_authority as authority
 
@@ -266,8 +267,8 @@ def test_a_refused_account_gets_the_health_refusal_before_parsing(monkeypatch, c
             cli.main()
         body = json.loads(capsys.readouterr().err)
         assert exit_info.value.code == 1 and set(body) == {"schema_version", "ok", "kind", "code", "error", "next"}
-        assert (body["code"], body["error"], body["next"]) == (
-            authority.HEALTH_AUTHORITY_REQUIRED, authority.HEALTH_AUTHORITY_MESSAGE, authority.HEALTH_AUTHORITY_NEXT)
+        assert body["error"] == "Sign in to this Avibe again to use Health."
+        assert (body["code"], body["next"]) == (cli_device.HEALTH_REFUSED, cli_device.ERROR_NEXT[cli_device.HEALTH_REFUSED])
 
 
 @pytest.mark.parametrize(
