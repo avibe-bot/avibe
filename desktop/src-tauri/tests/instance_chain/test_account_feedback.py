@@ -2640,8 +2640,11 @@ def test_show_entry_multibyte_basename_install_status_and_reveal_keep_receipt_ta
               for p in application.rglob("*") if p.is_file()}
     # A changed title must not recompute the destination of an existing receipt.
     f["policy"]["show_title"] = "Renamed fixture Show"
+    start = len(f["history"])
     assert invoke("desktop_show_install", reveal=True) == {"installed": True}
-    revealed = f["wait"]("show_entry_reveal")
+    # The reveal runs before the IPC promise completes; js() already consumes
+    # its event while waiting for that completion, retaining it in history.
+    revealed = next(event for event in f["history"][start:] if event["event"] == "show_entry_reveal")
     assert Path(revealed["application"]) == application
     assert invoke("desktop_show_status") == {"installed": True}
     assert json.loads(records[0].read_text())["application"] == str(application)
