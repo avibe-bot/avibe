@@ -1,7 +1,6 @@
 """Bound large diagnostic captures independently of the whole-response protocol observer."""
 from __future__ import annotations
 
-import codecs
 import json
 import mmap
 from dataclasses import dataclass, field
@@ -9,31 +8,41 @@ from typing import BinaryIO
 
 import ijson
 
-from vibe.model_hub_runtime.probe_body import BODY_BYTES, PROBE_READ_BYTES
-from vibe.model_hub_runtime.probe_privacy import REDACTED, private_field, private_text
+from vibe.model_hub_runtime.probe_body import BODY_BYTES, PROBE_READ_BYTES, _USAGE_CONTAINERS, _USAGE_NUMBERS
+from vibe.model_hub_runtime.probe_privacy import REDACTED, header_member, http_header, private_field, private_text
 
 _CHUNK = 64 * 1024
 
 
-def _long_text(data, start: int, end: int, secrets: tuple[str, ...]) -> bytes:
-    # Never release a prefix based only on that prefix. Check the complete logical
-    # value. Ambiguous escapes/encodings in an oversized scalar fail closed; the
-    # common case (ordinary prose) can be checked with bounded overlapping windows.
+def _long_text(data, start, end, secrets, *, quoted=False) -> bytes:
     if not secrets or any(len(s) > _CHUNK for s in secrets):
         return REDACTED.encode()
-    overlap = max(256, *(len(s) for s in secrets))
     tail = ''
-    decoder = codecs.getincrementaldecoder('utf-8')()
-    for pos in range(start, end, _CHUNK):
-        chunk = data[pos:min(end, pos + _CHUNK)]
-        try:
-            text = tail + decoder.decode(chunk, final=pos+len(chunk) == end)
-        except UnicodeError:
+    overlap = max(256, *(len(s) for s in secrets))
+    prefix = bytearray()
+    while start < end:
+        stop = min(end, start + _CHUNK)
+        # Decode whole UTF-8 characters / JSON escapes; an escaped surrogate
+        # pair occupies at most 12 bytes. Check the full decoded logical value.
+        for back in range(13):
+            part = data[start:stop-back]
+            try:
+                text = json.loads(b'"' + part + b'"') if quoted else part.decode('utf-8')
+                encoded = text.encode('utf-8')
+                break
+            except (UnicodeError, ValueError):
+                if stop == end:
+                    return REDACTED.encode()
+        else:
             return REDACTED.encode()
-        if any(c in text for c in ('\\', '%', '&')) or private_text(text, secrets):
+        start = stop-back
+        checked = tail + text
+        if private_text(checked, secrets):
             return REDACTED.encode()
-        tail = text[-overlap:]
-    return data[start:min(end, start + BODY_BYTES)].decode('utf-8', errors='ignore').encode()
+        tail = checked[-overlap:]
+        # Keep a full character beyond the public limit as overflow evidence.
+        prefix.extend(encoded[:BODY_BYTES + 4 - len(prefix)])
+    return prefix.decode('utf-8', errors='ignore').encode()
 
 
 @dataclass
@@ -44,26 +53,35 @@ class _Frame:
     saved: bool
     key: str = ''
     private: bool = False
+    usage: bool = False
+    before: int = 0
+    lost: bool = False
     keys: set = field(default_factory=set)
 
 
-def _large_json(data, secrets: tuple[str, ...]) -> bytes:
+def _large_json(data, secrets: tuple[str, ...], model: str) -> tuple[bytes, bool]:
     # Shorten huge string tokens *before* handing them to the JSON parser. Retain
     # a bounded tree, but consume every event: late header names/roles still hide
     # their whole record, including values that appeared before the display cut.
     root = {}
     stack: list[_Frame] = []
     retained = 0
+    lost = False
 
     @ijson.coroutine
     def collect():
-        nonlocal retained
+        nonlocal retained, lost
         while True:
             event, value = yield
             if event in ('end_map', 'end_array'):
                 f = stack.pop()
                 if f.saved and (f.private or {'model', 'input'} <= f.keys and 'output' not in f.keys):
                     f.parent[f.slot] = REDACTED
+                    retained = f.before + 32
+                elif f.lost and stack:
+                    stack[-1].lost = True
+                elif f.lost:
+                    lost = True
                 continue
             frame = stack[-1] if stack else None
             if event == 'map_key':
@@ -76,13 +94,23 @@ def _large_json(data, secrets: tuple[str, ...]) -> bytes:
             parent = frame.value if frame else root
             slot = len(parent) if isinstance(parent, list) else (frame.key if frame else 'root')
             if frame and isinstance(value, str):
-                if isinstance(parent, list) and slot == 0 and private_field(value):
+                if isinstance(parent, list) and slot == 0 and (private_field(value) or http_header(value)):
                     frame.private = True
-                if isinstance(slot, str) and (slot.lower() in {'name', 'key', 'field', 'header', 'headername', 'header_name'} and private_field(value)
-                                               or slot == 'role' and value in ('user', 'system', 'developer')):
+                if header_member(slot, value) or slot == 'role' and value in ('user', 'system', 'developer'):
                     frame.private = True
-            saved = (not frame or frame.saved) and retained < PROBE_READ_BYTES
+            usage = bool(frame and frame.usage)
+            masked = isinstance(slot, str) and private_field(slot) and not (usage and (
+                slot in _USAGE_CONTAINERS and event == 'start_map' or slot in _USAGE_NUMBERS and type(value) is int
+            ))
+            keep = not frame or frame.saved and not frame.private
+            before = retained
+            saved = keep and retained < PROBE_READ_BYTES
+            if keep and not saved and frame:
+                frame.lost = True
             obj = {} if event == 'start_map' else [] if event == 'start_array' else value
+            selected_model = len(stack) == 1 and slot in ('model', 'modelVersion') and obj == model
+            if masked or (isinstance(obj, str) and private_text(obj, secrets, allow_model_spelling=selected_model)):
+                obj = REDACTED
             if saved:
                 if isinstance(parent, list):
                     parent.append(obj)
@@ -92,7 +120,9 @@ def _large_json(data, secrets: tuple[str, ...]) -> bytes:
             if event in ('start_map', 'start_array'):
                 if len(stack) > 64:
                     raise ValueError('diagnostic nesting limit')
-                stack.append(_Frame(obj, parent, slot, saved))
+                stack.append(_Frame({} if event == 'start_map' and masked else [] if masked else obj,
+                                    parent, slot, saved and not masked, before=before,
+                                    usage=bool(slot in ('usage', 'usageMetadata') or usage and slot in _USAGE_CONTAINERS)))
 
     sink = ijson.basic_parse_coro(collect(), use_float=True)
     def send(start, end):
@@ -110,20 +140,20 @@ def _large_json(data, secrets: tuple[str, ...]) -> bytes:
                 if (closing-first) % 2 == 0:
                     break
             if closing == -1:
-                return b'"[redacted]"'
+                return b'"[redacted]"', False
             pos = closing + 1
             if closing-opening > BODY_BYTES:
                 send(last, opening)
-                sink.send(json.dumps(_long_text(data, opening+1, closing, secrets).decode(), ensure_ascii=False).encode())
+                sink.send(json.dumps(_long_text(data, opening+1, closing, secrets, quoted=True).decode(), ensure_ascii=False).encode())
                 last = pos
         send(last, len(data))
         sink.close()
-        return json.dumps(root.get('root'), ensure_ascii=False, allow_nan=False).encode()
+        return json.dumps(root.get('root'), ensure_ascii=False, allow_nan=False).encode(), lost
     except (ijson.JSONError, ValueError, UnicodeError, OverflowError, RecursionError):
-        return b'"[redacted]"'
+        return b'"[redacted]"', False
 
 
-def diagnostic_input(reader: BinaryIO, size: int, secrets: tuple[str, ...]) -> tuple[bytes, bool]:
+def diagnostic_input(reader: BinaryIO, size: int, secrets: tuple[str, ...], model: str = '') -> tuple[bytes, bool]:
     if size <= PROBE_READ_BYTES:
         return reader.read(), False
     # Large bodies are already in the invocation's private spool. Mapping it
@@ -133,5 +163,5 @@ def diagnostic_input(reader: BinaryIO, size: int, secrets: tuple[str, ...]) -> t
         while start < len(data) and data[start] in b' \r\n\t':
             start += 1
         if data[start:start+1] in (b'{', b'[', b'"'):
-            return _large_json(data, secrets), True
-        return _long_text(data, 0, len(data), secrets), True
+            return _large_json(data, secrets, model)
+        return _long_text(data, 0, len(data), secrets), False

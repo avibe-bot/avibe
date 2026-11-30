@@ -6,7 +6,7 @@ from collections.abc import Iterable
 from dataclasses import replace
 
 from core.handlers.model_hub.adapter import ProbeText
-from vibe.model_hub_runtime.probe_privacy import REDACTED, decoded, header_record, private_field, private_text
+from vibe.model_hub_runtime.probe_privacy import REDACTED, decoded, header_record, http_header, private_field, private_text
 
 BODY_BYTES = 256 * 1024
 # Input escape expansion is not a call limit. Larger spools are read by the bounded
@@ -59,13 +59,13 @@ def _scrub(value, secrets: tuple[str, ...], *, model: str, depth: int = 0, usage
                 result[key] = _scrub(item, secrets, model=model, depth=depth+1, usage=True)
             elif private_field(key):
                 result[key] = REDACTED
-            elif depth == 0 and key in ('model', 'modelVersion') and item == model and not any(s and s in model for s in secrets):
-                result[key] = item
+            elif depth == 0 and key in ('model', 'modelVersion') and item == model:
+                result[key] = REDACTED if private_text(model, secrets, allow_model_spelling=True) else item
             else:
                 result[key] = _scrub(item, secrets, model=model, depth=depth+1, usage=key in ('usage', 'usageMetadata'))
         return result
     if isinstance(value, list):
-        if value and private_field(value[0]):
+        if value and (private_field(value[0]) or http_header(value[0])):
             return REDACTED
         return [_scrub(item, secrets, model=model, depth=depth+1) for item in value]
     if isinstance(value, str):

@@ -371,7 +371,7 @@ def test_probe_refuses_native_cli_subscription_before_runtime_work(tmp_path):
     *((protocol, None) for protocol in MODEL_PROTOCOLS),
     ("anthropic", "anthropic"), ("openai_responses", "openai"),
 ])
-def test_source_probe_crosses_real_adapter_and_http_transport(tmp_path, protocol, vendor):
+def test_source_probe_crosses_real_adapter_and_http_transport(tmp_path, protocol, vendor, monkeypatch):
     from aiohttp import web
 
     from core.handlers.model_hub.rpc import dispatch_model_hub_rpc
@@ -554,7 +554,7 @@ def test_source_probe_crosses_real_adapter_and_http_transport(tmp_path, protocol
                     ("fixture-token" if vendor else "fixture-key", "[redacted]"),
                     ("pong " * 4000, ("pong " * 4000)[:120]),
                     ("pong " * 60000, ("pong " * 60000)[:120]),
-                    ("pong " * 320000, ("pong " * 320000)[:120]),
+                    ("pong\n" * 320000, "pong"),
                 ]:
                     refusal = {"type": "message", "content": [{"type": "text", "text": text}],
                                "usage": {"input_tokens": 2, "output_tokens": 4}}
@@ -567,6 +567,36 @@ def test_source_probe_crosses_real_adapter_and_http_transport(tmp_path, protocol
                         assert response["stage"] == "success"
                         assert service._meter_call.call_args.kwargs["outcome"].usage is not None
                 if vendor:
+                    # Freeze and meter before local rendering. Hold *only* display
+                    # past the 100ms wire deadline, after the transport has finished.
+                    import threading
+                    from vibe.model_hub_runtime import client as runtime_client
+
+                    entered, release = asyncio.Event(), threading.Event()
+                    loop = asyncio.get_running_loop()
+                    render = runtime_client.project_probe_text
+
+                    def slow_display(*args):
+                        loop.call_soon_threadsafe(entered.set)
+                        assert release.wait(3)
+                        return render(*args)
+
+                    with monkeypatch.context() as patch:
+                        patch.setattr(runtime_client, 'project_probe_text', slow_display)
+                        patch.setattr(service_module, '_SOURCE_PROBE_TIMEOUT_SECONDS', 0.1)
+                        refusal = {'type': 'message', 'content': [{'type': 'text', 'text': 'pong'}],
+                                   'usage': {'input_tokens': 2, 'output_tokens': 4}}
+                        service._meter_call.reset_mock()
+                        task = asyncio.create_task(service.probe_source(source.id, {'model': model_id}))
+                        try:
+                            await asyncio.wait_for(entered.wait(), 2)
+                            service._meter_call.assert_awaited_once()
+                            assert service._meter_call.call_args.kwargs['outcome'].usage is not None
+                            with pytest.raises(asyncio.TimeoutError):
+                                await asyncio.wait_for(asyncio.shield(task), 0.15)
+                        finally:
+                            release.set()
+                        assert (await task)['reachable']
                     # With custody unavailable the engine may still explain why it didn't dial:
                     # carry only its closed local credential code, never fields from that body.
                     (runtime_store.auth_dir / "fixture.json").unlink()

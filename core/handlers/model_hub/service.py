@@ -10005,6 +10005,8 @@ class ModelHubService:
             outcome = await self._engine_call(handle.outcome())
 
         async def settle_attempt() -> None:
+            nonlocal outcome
+            display = getattr(handle, "probe_display", None) if outcome is not None else None
             try:
                 if source is not None and outcome is not None:
                     # The explicit test is the retry a cooldown waits for.
@@ -10021,14 +10023,22 @@ class ModelHubService:
                     )
             finally:
                 try:
-                    if handle is not None:
+                    if handle is not None and display is None:
                         await handle.close_stream()
                 finally:
-                    if handle is not None or cancelled_observed is not None:
-                        await self._meter_call(
-                            source_id=source_id, model_id=model_id, outcome=outcome,
-                            observed=handle.observed if handle is not None else cancelled_observed,
-                        )
+                    try:
+                        if handle is not None or cancelled_observed is not None:
+                            await self._meter_call(
+                                source_id=source_id, model_id=model_id, outcome=outcome,
+                                observed=handle.observed if handle is not None else cancelled_observed,
+                            )
+                        if display is not None:
+                            # The wire verdict, elapsed time, verification and billed usage
+                            # are final before reading the private display spool.
+                            outcome = replace(outcome, probe_text=await display())
+                    finally:
+                        if display is not None:
+                            await handle.close_stream()
 
         try:
             await asyncio.wait_for(invoke_selected(), timeout=timeout)

@@ -464,6 +464,7 @@ class EngineInvokeHandle:
         self._stream_closed = False
         self.engine_release: str | None = None
         self._withdrawn = False
+        self.probe_display: Callable[[], Awaitable[ProbeText]] | None = None
 
     def withdraw(self) -> Awaitable[None]:
         """Publish the local terminal result BEFORE async stream cleanup.
@@ -504,6 +505,7 @@ class EngineInvokeHandle:
                 if self._stream_closer is not None:
                     await self._stream_closer()
                 self._stream_closed = True
+                self.probe_display = None
 
     async def outcome(self) -> RawCallOutcome:
         result = await asyncio.shield(self._outcome)
@@ -774,7 +776,7 @@ class EngineClient:
         # and then fails has already been billed for those input tokens.
         wire_state: ProtocolSSEState | None = None
 
-        def ended(outcome: RawCallOutcome) -> EngineInvokeHandle:
+        def ended(outcome: RawCallOutcome, spool: _StreamPrelude | None = None) -> EngineInvokeHandle:
             """Finish a call whose body never becomes the gateway's to forward.
 
             The sole exit for that population, so the tokens the wire reported are
@@ -797,31 +799,34 @@ class EngineClient:
                     response_received_at=response_received_at,
                     claude_rate_limit_headers=claude_rate_limit_headers,
                 )
-            return completed_handle(outcome)
+            nonlocal ownership_transferred
+            handle = completed_handle(outcome)
+            if spool is not None and probe_secrets is not None:
+                # The handle owns the spool; rendering is local settlement, not wire I/O.
+                async def show():
+                    if outcome.kind is RawOutcomeKind.NETWORK_ERROR and outcome.upstream_detail:
+                        reasons = _ENGINE_TRANSPORT_FAILURE.findall(outcome.upstream_detail)
+                        return ProbeText(error_message=reasons[-1] if reasons else None)
+                    async with handle._close_lock:
+                        if handle._stream_closed:
+                            return ProbeText()
+                        return await run_owned_in_thread(project, spool, outcome)
 
-        display_secrets = (*probe_secrets, self.connection.gateway_token, self.connection.management_key) if probe_secrets else ()
+                async def release():
+                    spool.close()
 
-        async def diagnostic(prelude: _StreamPrelude) -> tuple[bytes, bool]:
-            if probe_secrets is None:
-                return b"", False
-            def project():
-                try:
-                    return diagnostic_input(prelude.reader(), prelude.stored_bytes, display_secrets)
-                except (OSError, UnicodeError, ValueError, RecursionError, OverflowError):
-                    # Display failure cannot synthesize a different invocation verdict.
-                    return b"", False
-            return await run_owned_in_thread(project)
+                handle.probe_display = show
+                handle._stream_closer = release
+                ownership_transferred = True
+            return handle
 
-        async def with_probe_text(outcome: RawCallOutcome, capture: tuple[bytes, bool]) -> RawCallOutcome:
-            if probe_secrets is None:
-                return outcome
-            if outcome.kind is RawOutcomeKind.NETWORK_ERROR and outcome.upstream_detail:
-                reasons = _ENGINE_TRANSPORT_FAILURE.findall(outcome.upstream_detail)
-                return replace(outcome, probe_text=ProbeText(error_message=reasons[-1] if reasons else None))
-            payload, shortened = capture
-            return replace(outcome, probe_text=await run_owned_in_thread(
-                project_probe_text, payload, request_protocol, outcome, display_secrets, shortened,
-            ))
+        def project(spool, outcome):
+            secrets = (*probe_secrets, self.connection.gateway_token, self.connection.management_key) if probe_secrets else ()
+            try:
+                payload, shortened = diagnostic_input(spool.reader(), spool.stored_bytes, secrets, outcome.model_id)
+                return project_probe_text(payload, request_protocol, outcome, secrets, shortened)
+            except (OSError, UnicodeError, ValueError, RecursionError, OverflowError):
+                return ProbeText()
 
         def cut(status: int) -> EngineInvokeHandle:
             # A local cut, like a transport failure: nothing past the bound was read or observed.
@@ -857,7 +862,7 @@ class EngineClient:
                     retry_after = None
                 if source.vendor == "anthropic":
                     claude_rate_limit_headers = _allowed_claude_rate_limit_headers(response.headers)
-                error_body = _StreamPrelude()
+                error_body = prelude = _StreamPrelude()
                 try:
                     await asyncio.wait_for(
                         _read_response_into(response.content, error_body, max_bytes=bound),
@@ -870,18 +875,14 @@ class EngineClient:
                         machine_error_codes=UPSTREAM_DIAGNOSTIC_CODES,
                         deadline=time.monotonic() + _LOCAL_PROJECTION_TIMEOUT_SECONDS,
                     )
-                    diagnostic_payload = await diagnostic(error_body)
                     payload = await error_body.prefix_async(_ERROR_OBSERVATION_BYTES)
                 except (asyncio.TimeoutError, aiohttp.ClientError):
                     payload = b""
-                    diagnostic_payload = (b"", False)
                     observed_payload = ProtocolObservation()
                 except _ResponseTooLarge:
                     response.close()
                     await session.close()
                     return cut(response.status)
-                finally:
-                    error_body.close()
                 if retry_after is None:
                     retry_after = _upstream_reset_advice(
                         payload, observed_payload.error_envelope_paths or (("error",),),
@@ -935,7 +936,7 @@ class EngineClient:
                 assert outcome is not None
                 response.close()
                 await session.close()
-                return ended(await with_probe_text(outcome, diagnostic_payload))
+                return ended(outcome, error_body)
 
             first_read_timeout = (
                 None
@@ -988,7 +989,7 @@ class EngineClient:
                 response.close()
                 await session.close()
                 if probe_secrets is not None:
-                    outcome = await with_probe_text(outcome, await diagnostic(buffered_body))
+                    return ended(outcome, buffered_body)
                 ownership_transferred = True
                 if outcome.kind != RawOutcomeKind.SUCCESS:
                     buffered_body.close()
