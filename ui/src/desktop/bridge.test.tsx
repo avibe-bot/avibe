@@ -198,6 +198,54 @@ it('re-arms automatic return_home after sign-in when refused as stale_generation
   expect(screen.queryByText(en.desktopAccount.errors.request)).toBeNull();
 });
 
+it('re-arms automatic return_home when a newer broadcast overtakes the stale reply', async () => {
+  window.history.replaceState(null, '', '/account/index.html?view=account');
+  vi.stubGlobal('__AVIBE_DESKTOP_CLIENT_VERSION__', 1);
+  const verifying: DesktopClientState = {
+    ...state(2, 2),
+    account: { status: 'verifying', identity: null, email: 'user@example.test', gate: null, methods: [] },
+  };
+  const signedIn = (generation: number, revision: number): DesktopClientState => ({
+    ...state(generation, revision),
+    account: { status: 'signed_in', identity: { id: 'user-1', email: 'user@example.test' }, email: null, gate: null, methods: [] },
+  });
+  vi.stubGlobal('__AVIBE_DESKTOP_CLIENT_STATE__', verifying);
+  let resolveFirstReturn!: (value: unknown) => void;
+  let firstReturnId = '';
+  let returnHomeCalls = 0;
+  const invoke = vi.fn(async (command: string, args: { request?: DesktopClientRequest }) => {
+    if (command === 'desktop_account_recovery') return { state: 'unavailable' };
+    if (command !== 'desktop_client_request') return { state: 'no_published_binding' };
+    const request = args.request!;
+    if (request.action.type === 'verify_otp') return { version: 1, request_id: request.request_id, ok: true, state: signedIn(3, 3) };
+    if (request.action.type === 'return_home') {
+      returnHomeCalls += 1;
+      if (returnHomeCalls === 1) {
+        firstReturnId = request.request_id;
+        return new Promise((resolve) => { resolveFirstReturn = resolve; });
+      }
+      return { version: 1, request_id: request.request_id, ok: true, state: signedIn(5, 6) };
+    }
+    return { version: 1, request_id: request.request_id, ok: true, state: verifying };
+  });
+  vi.stubGlobal('__TAURI_INTERNALS__', { invoke });
+  const i18n = createInstance(); await i18n.init({ lng: 'en', resources: { en: { translation: en } } });
+  render(<I18nextProvider i18n={i18n}><AccountApp /></I18nextProvider>);
+  fireEvent.change(document.querySelector('#mobile-login-code')!, { target: { value: '123456' } });
+  await waitFor(() => expect(resolveFirstReturn).toBeTypeOf('function'));
+  await act(async () => {
+    window.dispatchEvent(new CustomEvent(DESKTOP_CLIENT_STATE_EVENT, { detail: signedIn(5, 5) }));
+    resolveFirstReturn({ version: 1, request_id: firstReturnId, ok: false, state: signedIn(4, 4), error: { code: 'stale_generation' } });
+  });
+  await waitFor(() => {
+    const returns = invoke.mock.calls.filter(([cmd, args]) => cmd === 'desktop_client_request' && args.request?.action.type === 'return_home');
+    expect(returns).toHaveLength(2);
+    expect(returns.map(([, args]) => args.request!.expected_generation)).toEqual([3, 5]);
+  });
+  expect(screen.queryByRole('alert')).toBeNull();
+  expect(screen.queryByText(en.desktopAccount.errors.request)).toBeNull();
+});
+
 it('shows no instance-row error when select_instance is refused as stale_generation, while a real error still shows', async () => {
   window.history.replaceState(null, '', '/account/index.html?view=instances');
   vi.stubGlobal('__AVIBE_DESKTOP_CLIENT_VERSION__', 1);

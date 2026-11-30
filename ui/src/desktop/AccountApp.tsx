@@ -195,7 +195,7 @@ export function AccountApp() {
   // The in-app authenticator setup's code; the sign-in steps keep their own (DesktopSignIn).
   const [code, setCode] = useState('');
   const [busy, setBusy] = useState(false);
-  const [completedSignIn, setCompletedSignIn] = useState<number | null>(null);
+  const [completedSignIn, setCompletedSignIn] = useState<{ generation: number; accountId?: string | null; retryAfter?: boolean } | null>(null);
   const [localUpgrade, setLocalUpgrade] = useState<'running' | 'failed' | undefined>();
   // When the last action was one sent to the selected instance's updater: the time of that click.
   const [instanceAction, setInstanceAction] = useState<number | null>(null);
@@ -245,6 +245,7 @@ export function AccountApp() {
   const act = useCallback(async (action: DesktopClientAction): Promise<boolean> => {
     if (requestBusy.current) return false;
     setInstanceAction(action.type.startsWith('instance_update_') ? Date.now() : null);
+    setCompletedSignIn(null);
     requestBusy.current = true;
     setBusy(true);
     const ticket = epoch.current;
@@ -276,7 +277,7 @@ export function AccountApp() {
         recoveryProtection.current = reply.result.recoveryCodes?.length ? { generation: reply.state.generation } : null;
         setMaterial({ generation: reply.state.generation, result: reply.result });
         if (!reply.result.recoveryCodes?.length && reply.state.account.status === 'signed_in') {
-          setCompletedSignIn(reply.state.generation);
+          setCompletedSignIn({ generation: reply.state.generation });
         }
       }
       return true;
@@ -304,12 +305,21 @@ export function AccountApp() {
     if (['verify_otp', 'sign_in_password', 'sign_in_with_provider', 'sign_in_with_passkey',
       'verify_second_factor', 'verify_passkey'].includes(action.type)
       && reply && 'ok' in reply && reply.ok && reply.state.account.status === 'signed_in') {
-      setCompletedSignIn(reply.state.generation);
+      setCompletedSignIn({ generation: reply.state.generation });
     }
     return reply;
   }, [send]);
   useEffect(() => {
-    if (completedSignIn === null || completedSignIn !== state?.generation || claimDocument
+    if (completedSignIn === null || !state) return;
+    if (completedSignIn.retryAfter && state.account.status !== 'signed_in') {
+      setCompletedSignIn(null);
+      return;
+    }
+    const generationMatches = completedSignIn.retryAfter
+      ? state.generation > completedSignIn.generation
+        && (state.account.identity?.id ?? null) === completedSignIn.accountId
+      : completedSignIn.generation === state.generation;
+    if (!generationMatches || claimDocument
       || popover || view === 'updates' || view === 'sign-out' || view === 'setup-complete' || view === 'add'
       || busy || recoveryProtection.current || claimCodesShown.current || awaitingRecoveryAcknowledgement
       || state.account.status !== 'signed_in' || state.consent || state.connection.pending
@@ -321,11 +331,13 @@ export function AccountApp() {
     const ticket = epoch.current;
     void pending.then((reply) => {
       if (ticket !== epoch.current) return;
-      if (reply && 'ok' in reply && !reply.ok && reply.error.code === 'stale_generation'
+      if (reply === null) {
+        setCompletedSignIn({ generation: state.generation, accountId: state.account.identity?.id ?? null, retryAfter: true });
+      } else if ('ok' in reply && !reply.ok && reply.error.code === 'stale_generation'
         && reply.state.account.status === 'signed_in'
         && reply.state.generation > state.generation
-        && (!state.account.identity?.id || reply.state.account.identity?.id === state.account.identity.id)) {
-        setCompletedSignIn(reply.state.generation);
+        && reply.state.account.identity?.id === state.account.identity?.id) {
+        setCompletedSignIn({ generation: reply.state.generation });
       }
     });
   }, [completedSignIn, state, claimDocument, popover, view, busy, awaitingRecoveryAcknowledgement, leave]);
@@ -466,7 +478,7 @@ export function AccountApp() {
       if (claimDocument) setView('claim');
       else if (state.account.status === 'signed_in' && !errorMessage) {
         setView('account');
-        setCompletedSignIn(state.generation);
+        setCompletedSignIn({ generation: state.generation });
       }
       else setView('account');
     }}>{failure}</RecoveryCodesView>;
