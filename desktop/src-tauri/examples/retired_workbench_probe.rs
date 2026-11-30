@@ -60,8 +60,11 @@
 //! AppKit sends a typed key. The page counts the keys it hears on its window,
 //! with nothing in it focused. The same window without the step must hear
 //! none: that is the app before the step, and what shows this case can tell
-//! the difference. The key is sent to the window itself, so which window is
-//! key on a desktop is not part of this.
+//! the difference. A Show window also gets its native title bar, the shell's
+//! own, before the step; with the step before the title bar its page had the
+//! keyboard by name and heard nothing, which is printed for the record. The
+//! key is sent to the window itself, so which window is key on a desktop is
+//! not part of this.
 //!
 //! WebKit throttles timers in a hidden page, nearly to nothing within seconds,
 //! so silence alone proves nothing; the weak reference and the stream decide.
@@ -373,11 +376,13 @@ enum Kind {
     WithoutStep,
     /// The shell's step: Terminal, Editor, Files.
     App,
-    /// The step, then the Show window's native title bar, which sets the
-    /// window's style mask: the shell's order for a Show.
+    /// The Show window's native title bar, which sets the window's style
+    /// mask, then the step: the shell's order for a Show.
     Show,
-    /// The title bar, then the step: not the shell's order; for the record.
-    ShowStepLast,
+    /// The step, then the title bar: not the shell's order; for the record.
+    /// A page that had the keyboard before the style mask was set hears
+    /// nothing afterwards.
+    ShowStepFirst,
 }
 
 /// Builds a window as `app_windows.rs` builds an app window, from this thread
@@ -390,8 +395,8 @@ fn typed_key_reaches_page(app: &AppHandle, label: &str, kind: Kind, address: Soc
     let what = match kind {
         Kind::WithoutStep => "an app window without the shell's step",
         Kind::App => "an app window as the shell builds it",
-        Kind::Show => "a Show window as the shell builds it (the step, then its title bar)",
-        Kind::ShowStepLast => "a Show window with its title bar first and the step after",
+        Kind::Show => "a Show window as the shell builds it (its title bar, then the step)",
+        Kind::ShowStepFirst => "a Show window with the step first and its title bar after",
     };
     let window = WebviewWindowBuilder::new(app, label, WebviewUrl::External("about:blank".parse().unwrap()))
         .title("Avibe")
@@ -418,12 +423,12 @@ fn typed_key_reaches_page(app: &AppHandle, label: &str, kind: Kind, address: Soc
         Kind::WithoutStep => {}
         Kind::App => give_to_page(&window),
         Kind::Show => {
-            give_to_page(&window);
             title_bar();
+            give_to_page(&window);
         }
-        Kind::ShowStepLast => {
-            title_bar();
+        Kind::ShowStepFirst => {
             give_to_page(&window);
+            title_bar();
         }
     }
     let started = now();
@@ -921,21 +926,19 @@ fn main() {
                     // A typed key, in the shell's order of calls.
                     let without = typed_key_reaches_page(&handle, "typed-without", Kind::WithoutStep, address, &seen);
                     let with = typed_key_reaches_page(&handle, "typed-with", Kind::App, address, &seen);
-                    // The two orders for a Show window are read before anything is judged.
                     let show = typed_key_reaches_page(&handle, "typed-show", Kind::Show, address, &seen);
-                    let show_step_last =
-                        typed_key_reaches_page(&handle, "typed-show-last", Kind::ShowStepLast, address, &seen);
-                    println!("a Show window hears the typed key: {show} in the shell's order, {show_step_last} with the step after the title bar");
+                    // For the record: the order the shell must not use.
+                    typed_key_reaches_page(&handle, "typed-show-first", Kind::ShowStepFirst, address, &seen);
                     assert!(
                         !without,
                         "a window without the shell's step heard the typed key: this case no longer tells the step apart"
                     );
                     assert!(
-                        with,
-                        "a key typed into a new app window did not reach its page: the page is not the one \
-                         that gets the keys once the window is navigated and brought forward"
+                        with && show,
+                        "a key typed into a new window did not reach its page (app window: {with}, Show window: {show}): \
+                         the page is not the one that gets the keys once the window is navigated and brought forward"
                     );
-                    println!("item 5: a key typed into a new app window reaches its page, and does not without the shell's step");
+                    println!("item 5: a key typed into a new app window or Show window reaches its page, and does not without the shell's step");
                 }
 
                 println!("retired workbench probe passed");
