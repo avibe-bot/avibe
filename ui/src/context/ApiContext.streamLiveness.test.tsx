@@ -507,6 +507,8 @@ describe('ApiProvider workbench stream liveness', () => {
     mountConnectedStream();
     expect(localStore.noteLocalStoreStreamState).toHaveBeenLastCalledWith(true);
     awayAndBack({ awayMs: 5_000 });
+    // Separate later network return (outside the foreground wake-coalesce window).
+    vi.advanceTimersByTime(1_000);
     networkBack();
     emitControllerLeg(false);
     expect(localStore.noteLocalStoreStreamState).toHaveBeenLastCalledWith(false);

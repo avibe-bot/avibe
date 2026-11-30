@@ -1,4 +1,5 @@
 import { isRetiredAddressResponse, noteRetiredAddressResponse } from './addressRetired';
+import { buildInFlightGetKey, invalidateInFlightGets, runSingleFlightGet } from './inFlightGets';
 import { reportRemoteAuthorizationState } from './remoteAuth';
 import { inputTerminalHint } from './inputSource';
 import { pageRequestsReleased } from './pageConnections';
@@ -245,27 +246,58 @@ export async function apiFetch(
     headers.set('Accept', 'application/json');
   }
 
-  let csrfToken = '';
-  if (MUTATING_METHODS.has(method)) {
-    csrfToken = await ensureCsrfToken(init.signal ?? undefined);
-    headers.set(CSRF_HEADER_NAME, csrfToken);
+  const isDeduplicableGet =
+    method === 'GET'
+    && !(typeof Request !== 'undefined' && input instanceof Request)
+    && init.body == null
+    && !init.keepalive;
+
+  if (isDeduplicableGet) {
+    const key = buildInFlightGetKey(input as string | URL, nextInit, headers);
+    return runSingleFlightGet(key, input as string | URL, init.signal ?? undefined, async (sharedSignal) => {
+      const requestHeaders = new Headers(headers);
+      const fetchInit: RequestInit = { ...nextInit, headers: requestHeaders };
+      if (sharedSignal) {
+        fetchInit.signal = sharedSignal;
+      } else {
+        delete fetchInit.signal;
+      }
+
+      // Why the page has not moved onto the App's direct path (lib/pageReport)
+      // rides the page's own session read and no other request. With it that
+      // read is same-origin by contract: the instance always answers it itself,
+      // and a redirect to another origin, which never gave this page an answer
+      // it could use, is now an error instead of carrying the header along.
+      if (fetchInit.mode === undefined && isOwnSessionRead(input)) {
+        // The word is taken when the read can leave, not when it was asked for:
+        // a session read made during a return's hold (lib/native) then says how
+        // long that hold was. The request itself waits for the same holds.
+        await pageRequestsReleased();
+        if (sharedSignal?.aborted) {
+          throw sharedSignal.reason ?? new DOMException('request aborted', 'AbortError');
+        }
+        const report = takePageReport();
+        if (report !== null) {
+          requestHeaders.set(PAGE_REPORT_HEADER, report);
+          fetchInit.mode = 'same-origin';
+        }
+      }
+
+      const response = await fetch(input, fetchInit);
+      if (isRetiredAddressResponse(response)) noteRetiredAddressResponse();
+      if (response.status === 401 || response.status === 403 || response.status === 503) {
+        void maybeReportRemoteAuthorizationResponse(response.clone());
+      }
+      return response;
+    });
   }
 
-  // Why the page has not moved onto the App's direct path (lib/pageReport)
-  // rides the page's own session read and no other request. With it that
-  // read is same-origin by contract: the instance always answers it itself,
-  // and a redirect to another origin, which never gave this page an answer
-  // it could use, is now an error instead of carrying the header along.
-  if (method === 'GET' && nextInit.mode === undefined && isOwnSessionRead(input)) {
-    // The word is taken when the read can leave, not when it was asked for:
-    // a session read made during a return's hold (lib/native) then says how
-    // long that hold was. The request itself waits for the same holds.
-    await pageRequestsReleased();
-    const report = takePageReport();
-    if (report !== null) {
-      headers.set(PAGE_REPORT_HEADER, report);
-      nextInit.mode = 'same-origin';
-    }
+  let csrfToken = '';
+  if (MUTATING_METHODS.has(method)) {
+    // Any GET started after a mutation begins must not join a pre-mutation GET.
+    invalidateInFlightGets();
+    csrfToken = await ensureCsrfToken(init.signal ?? undefined);
+    headers.set(CSRF_HEADER_NAME, csrfToken);
   }
 
   nextInit.headers = headers;
@@ -284,6 +316,9 @@ export async function apiFetch(
     csrfToken = readCookie(CSRF_COOKIE_NAME) || recoveredToken;
     headers.set(CSRF_HEADER_NAME, csrfToken);
     response = await fetch(input, { ...nextInit, headers });
+  }
+  if (MUTATING_METHODS.has(method)) {
+    invalidateInFlightGets();
   }
   // Global remote-access auth recovery. The AuthGuard validates the session
   // once and then stops re-running on ordinary navigation (so it doesn't

@@ -10,6 +10,7 @@ import { useToast } from './ToastContext';
 import type { PickerAgentCatalog } from '../components/settings/models/types';
 import type { AgentBackendId, NativeCliBackend, WebOAuthBackend } from '../lib/agentBackends';
 import { apiFetch, recoverRemoteAuthFromSessionProbe, withApiDeadline } from '../lib/apiFetch';
+import { invalidateInFlightGets } from '../lib/inFlightGets';
 import { accessDigestChanged, isAccessDigestChange, recordAccessDigest } from '../lib/accessDigest';
 import { isAuthorizationSensitiveReadPath } from '../lib/authorizationCache';
 import { clearLocalSnapshots, forgetLocalSnapshots } from '../lib/localSnapshots';
@@ -3089,6 +3090,7 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const openWorkbenchEventsRef = useRef<() => void>(() => {});
   const syncSessionDraftsRef = useRef<() => void>(() => {});
   const stopWorkbenchEventsRef = useRef<() => void>(() => {});
+  const lastWakeGapAtRef = useRef(-Infinity);
   const sessionArchivedHandlersRef = useRef(new Set<(sessionId: string) => void>());
   const sessionDraftPersistence = useMemo(() => new SessionDraftPersistence(), []);
 
@@ -3267,6 +3269,7 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const clearReadCache = () => {
     readCacheRef.current.clear();
+    invalidateInFlightGets();
   };
 
   const clearReadCacheMatching = (predicate: (path: string) => boolean) => {
@@ -3275,6 +3278,7 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         readCacheRef.current.delete(path);
       }
     }
+    invalidateInFlightGets((path) => predicate(path));
   };
 
   const clearSessionReadCache = (sessionId: string) => {
@@ -3439,6 +3443,7 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     eventHeartbeatAtRef.current = null;
     eventHeartbeatClockAtRef.current = null;
     clearWorkbenchHeartbeatWatchdog();
+    invalidateInFlightGets();
   };
 
   /**
@@ -3474,14 +3479,18 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
    * timeouts. The handshake says a stream that is open can also reach handlers.
    * Neither survives suspension: a backgrounded tab can have its socket dropped
    * and be resumed with the connection still reported `OPEN` and no `error` ever
-   * delivered, so only a recent heartbeat distinguishes a quiet stream from that
-   * zombie.
+   * delivered, so only a fresh heartbeat — or, before the first heartbeat has
+   * come due, the server's freshly declared cadence clock (`eventHeartbeatClockAtRef`)
+   * with the watchdog armed — distinguishes a live socket from a zombie. Gap
+   * coverage (`streamCoveredGap`) still requires an actual heartbeat inside the
+   * gap (`eventHeartbeatAtRef`), so a brief return before the first heartbeat
+   * still catches consumers up once without force-recycling a healthy stream.
    */
   const isWorkbenchBrowserLegLive = () =>
     eventSourceRef.current?.readyState === EventSource.OPEN &&
     workbenchEventHandshake() !== null &&
     isWorkbenchHeartbeatFresh(
-      eventHeartbeatAtRef.current,
+      eventHeartbeatAtRef.current ?? eventHeartbeatClockAtRef.current,
       eventHeartbeatIntervalRef.current,
       Date.now(),
     );
@@ -4019,6 +4028,12 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     // replacement's later `connected` is a second catch-up in exactly the case
     // that already paid for two.
     if (!survivedTheGap) {
+      lastWakeGapAtRef.current = Date.now();
+      invalidateInFlightGets(
+        awaySince !== null
+          ? (_path, startedAt) => startedAt < awaySince
+          : undefined,
+      );
       announceStreamGap();
     }
   };
@@ -4255,8 +4270,23 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   useEffect(() => {
+    // Coalesce overlapping wake signals from a single foreground return
+    // (`visibilitychange` / `focus` / `pageshow` / `online` arriving in one
+    // burst) into one stream check and one gap catch-up.
+    const WAKE_COALESCE_MS = 250;
+    const resetWakeCoalesce = () => {
+      lastWakeGapAtRef.current = -Infinity;
+      invalidateInFlightGets();
+    };
     const wakeIfVisible: PageReactivationListener = (awaySince) => {
       if (document.visibilityState !== 'visible') return;
+      const now = Date.now();
+      const lastWakeGapAt = lastWakeGapAtRef.current;
+      const sameWakeBurst =
+        now >= lastWakeGapAt
+        && now - lastWakeGapAt < WAKE_COALESCE_MS
+        && (awaySince === null || awaySince < lastWakeGapAt);
+      if (sameWakeBurst) return;
       resumeWorkbenchEventsRef.current(awaySince);
       syncSessionDraftsRef.current();
     };
@@ -4266,6 +4296,7 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const wakeFromNetwork = () => wakeIfVisible(null);
     const stopReactivation = onPageReactivated(wakeIfVisible);
     window.addEventListener('online', wakeFromNetwork);
+    window.addEventListener('offline', resetWakeCoalesce);
     const stopDirectClosures = onNativeDirectClosure(() => rebuildWorkbenchEventsRef.current());
     // One object for the provider's life; named here for the clean-up.
     const handover = directHandoverRef.current;
@@ -4326,6 +4357,7 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       handover.retryTimer = null;
       handover.disposed = true;
       window.removeEventListener('online', wakeFromNetwork);
+      window.removeEventListener('offline', resetWakeCoalesce);
       stopWorkbenchEventsRef.current();
     };
   }, []);
