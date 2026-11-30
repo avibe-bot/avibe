@@ -337,7 +337,7 @@ def _start_runtime_processes(
             config.ui.setup_port,
             wait_for_ready=False,
             start_info=ui_start,
-            )
+        )
     else:
         ui_pid = preserved_ui_pid
 

@@ -216,6 +216,81 @@ def test_active_job_waits_for_known_retiree_not_a_respawning_source(monkeypatch,
         runtime.release_service_instance_lock()
 
 
+@pytest.mark.parametrize('paired,ready', [(False, True), (False, False), (True, True)])
+def test_service_only_restart_promotes_only_when_owed_and_never_races_ui(monkeypatch, paired, ready):
+    from core import device_channel_release
+    from core.services import settings
+    from vibe import desktop_backends, install_generations, restart_supervisor as supervisor
+
+    # Drive one real restart job, substituting only the OS start/stop and
+    # readiness observations. No port, live UI, installed runtime or host scan.
+    events = []
+    monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
+    monkeypatch.setattr(handoff, 'cut_state', lambda: 'paired' if paired else 'main')
+    g = handoff.processes.Generation(71, 'released', 'ui')
+    monkeypatch.setattr(handoff, 'stopped_generations', lambda: events.append('select') or {g})
+    def exited(target):
+        assert target == g and 'full-stop' in events and 'service-start' not in events
+        events.append('exit-check')
+        return events.count('exit-check') == 2
+    monkeypatch.setattr(handoff.processes.Generation, 'exited', exited)
+    def stop(*, stop_ui, **_):
+        events.append('full-stop' if stop_ui else 'service-stop')
+        return True, {}, 0, None, True, 0
+    monkeypatch.setattr(supervisor, '_stop_runtime_for_restart', stop)
+    monkeypatch.setattr(supervisor, '_wait_for_service_lock_release', lambda: True)
+    monkeypatch.setattr(supervisor, '_read_recorded_pid', lambda: None)
+    monkeypatch.setattr(supervisor, '_carry_desktop_identity', lambda: 'test')
+    monkeypatch.setattr(supervisor, 'desktop_caller_provenance', frozenset)
+    monkeypatch.setattr(runtime, 'desktop_provenance_refusal', lambda **_: None)
+    monkeypatch.setattr(runtime, 'claim_desktop_runtime_start', lambda **_: None)
+    monkeypatch.setattr(desktop_backends, 'reap_abandoned_desktop_backend_installs', lambda *_: True)
+    monkeypatch.setattr(install_generations, 'collect_install_generations', lambda *_: None)
+    config = SimpleNamespace(ui=SimpleNamespace(setup_port=1))
+    monkeypatch.setattr(settings, 'load_config', lambda **_: config)
+    monkeypatch.setattr(runtime, 'effective_ui_bind_host', lambda _: '127.0.0.1')
+    monkeypatch.setattr(runtime, 'start_service', lambda **_: events.append('service-start') or 222)
+    monkeypatch.setattr(runtime, 'start_ui', lambda *_, **__: events.append('ui-start') or 333)
+    monkeypatch.setattr(runtime, 'claim_ready_service', lambda *_, **__: None)
+    monkeypatch.setattr(runtime, 'pid_alive', lambda pid: pid in (222, 333))
+    monkeypatch.setattr(runtime, 'service_pid_recorded', lambda pid: pid == 222)
+    monkeypatch.setattr(runtime, 'wait_for_service_ready', lambda pid, **_: events.append('ready-check') or
+                        (pid if ready else None))
+    paths.get_logs_dir().mkdir(parents=True, exist_ok=True)
+    rc = supervisor._run_restart_job(job_id='device-test', delay_seconds=0, vibe_path=None,
+                                     trigger='test', scope='service')
+    job = runtime.read_json(runtime.get_restart_status_path())
+    assert job['scope'] == ('service' if paired else 'all')
+    assert (rc == 0) is ready
+    if paired:
+        assert events == ['service-stop', 'service-start', 'ready-check']
+    else:
+        assert events == ['select', 'full-stop', 'exit-check', 'exit-check', 'service-start', 'ready-check',
+                          *(['ui-start', 'ready-check'] if ready else [])]
+
+
+def test_local_wait_status_expires_with_its_writer_and_never_enters_shared_status(monkeypatch):
+    from core import device_channel_release
+    from vibe import cli
+
+    paths.get_runtime_dir().mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
+    # Stub service resolution, not the shared renderer: no machine-wide inventory.
+    resolved = SimpleNamespace(owner_pid=None, extra_pids=[], running=False, state='stopped')
+    monkeypatch.setattr(runtime, 'resolve_service_state', lambda **_: resolved)
+    monkeypatch.setattr(runtime, 'service_start_failure', lambda: None)
+    monkeypatch.setattr(cli, '_render_status', runtime.render_status)
+    shown = []
+    monkeypatch.setattr(cli, '_print_cli_payload', lambda _kind, **data: shown.append(data))
+    handoff._status('waiting_for_previous_ui', handoff.processes.Generation(71, 'retiring-P', 'ui'))
+    assert 'device_upgrade' not in json.loads(runtime.render_status())
+    assert cli.cmd_status() == 0
+    assert shown[-1]['device_upgrade']['start'] == 'retiring-P'
+    monkeypatch.setattr(runtime, 'process_start_token', lambda _pid: 'different-writer')
+    assert cli.cmd_status() == 0
+    assert 'device_upgrade' not in shown[-1]
+
+
 def test_off_fresh_interpreter_never_imports_handoff_or_reads_handoff_status(tmp_path):
     # Stop the real service entry at config load; stop the real supervisor at
     # its normal operations. This checks runtime behavior, not source spelling.

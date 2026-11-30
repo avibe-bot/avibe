@@ -105,6 +105,13 @@ def local_status() -> dict | None:
         'coverage_unknown', 'waiting_for_admission', 'sealing',
     }:
         return None
+    # A dead startup/supervisor cannot still be waiting or sealing. Keep an
+    # explicit refusal: it is the last attempt's outcome, not an active wait.
+    pid, start = entry.get('writer_pid'), entry.get('writer_start')
+    if type(pid) is not int or pid <= 0 or not isinstance(start, str) or not start:
+        return None
+    if entry['reason'] != 'coverage_unknown' and runtime.process_start_token(pid) != start:
+        return None
     return entry
 
 
