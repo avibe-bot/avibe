@@ -232,7 +232,34 @@ def test_recovery_is_not_an_unpair_but_a_valid_clear_retires_state(paired, monke
     sent.assert_not_called()
 
 
+def test_unrelated_catalog_migration_warning_does_not_block_a_committed_signout(paired, monkeypatch):
+    cfg, _, enroll, stop, read = paired
+    cfg.save()
+    target = enroll('A', A)
+    enroll('B', B)
+    stop(target)
+    path = paths.get_config_path()
+    payload = json.loads(path.read_bytes())
+    # A legacy checked OpenCode model, without a catalog or unambiguous routing evidence.
+    agent = payload['model_hub']['agents']['opencode']
+    agent.pop('models', None)
+    agent['menu'] = {'view': 'featured', 'checked': ['old-model']}
+    path.write_text(json.dumps(payload))
+    projected = v2_config.V2Config.load()
+    assert any('legacy OpenCode' in warning for warning in projected.load_warnings)
+    assert not projected.whole_config_recovery and projected.recovered_sections == ('model_hub',)
+    sent = Mock(return_value=204)
+    monkeypatch.setattr(worker, 'dispatch', sent)
+    hint = worker._BindingHint()
+    assert worker._account_delay(hint) == 0
+    assert worker.run_once(v2_config.V2Config.load, hint)
+    sent.assert_called_once_with(cfg.remote_access.vibe_cloud.runtime_credentials(), A)
+    assert read()[0]['account_results'][0]['status'] == 'accepted'
+
+
 def test_unparseable_number_cannot_block_fence_expiry(paired, monkeypatch):
+    if not hasattr(sys, 'set_int_max_str_digits'):
+        pytest.skip('interpreter has no int digit limit')
     cfg, clock, enroll, stop, _ = paired
     cfg.save()
     target = enroll('A', A)
@@ -242,14 +269,19 @@ def test_unparseable_number_cannot_block_fence_expiry(paired, monkeypatch):
     assert worker.run_once(lambda: cfg)
     with get_cached_sqlite_engine().begin() as conn:
         conn.execute(jobs.update().values(forget_at=clock[0]+1))
-    paths.get_config_path().write_text('{"number":' + '9' * 10000 + '}')
-    with pytest.raises(ValueError):
-        v2_config.V2Config.load()
-    hint = worker._BindingHint()
-    assert worker._account_delay(hint) == 1  # Unknown binding still schedules the TTL.
-    clock[0] += 1
-    assert worker._account_delay(hint) == 0
-    assert not worker.run_once(v2_config.V2Config.load, hint)
+    paths.get_config_path().write_text('{"number":' + '9' * 700 + '}')
+    previous = sys.get_int_max_str_digits()
+    sys.set_int_max_str_digits(640)
+    try:
+        with pytest.raises(ValueError):
+            v2_config.V2Config.load()
+        hint = worker._BindingHint()
+        assert worker._account_delay(hint) == 1  # Unknown binding still schedules the TTL.
+        clock[0] += 1
+        assert worker._account_delay(hint) == 0
+        assert not worker.run_once(v2_config.V2Config.load, hint)
+    finally:
+        sys.set_int_max_str_digits(previous)
     assert _scalar(select(jobs.c.digest)) is None and _scalar(select(refs.c.sid)) == 'B'
 
 

@@ -164,10 +164,11 @@ def _drop_roles_left_behind():
 
 
 def _proven_config(config):
-    from config.v2_config import config_recovery_refusal
-    # A recovered section is not a publication of an empty binding. A valid
-    # unpair, on the other hand, has no recovery refusal and must retire rows.
-    return config if config is not None and not config_recovery_refusal(config, 'remote_access') else None
+    # This reader needs the published binding, not permission to rewrite the
+    # whole config. Recovery in another section does not obscure remote_access.
+    if config is None or config.whole_config_recovery or 'remote_access' in config.recovered_sections:
+        return None
+    return config
 
 
 def _load_proven_config(load_config):
