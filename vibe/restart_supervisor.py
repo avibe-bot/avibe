@@ -18,6 +18,7 @@ from typing import NamedTuple
 import psutil
 
 from config import paths
+from core import device_channel_release
 from core.process_isolation import isolated_subprocess_kwargs
 from vibe import internal_client, macos_session_diagnostics, runtime
 from vibe.desktop_runtime import (
@@ -290,6 +291,7 @@ def _start_runtime_processes(
     *,
     service_start: runtime.ProcessStartInfo | None = None,
     ui_start: runtime.ProcessStartInfo | None = None,
+    defer_ui_until_service_ready: bool = False,
 ) -> StartedRuntime:
     """Start the service, and the UI when this job owns it.
 
@@ -321,6 +323,14 @@ def _start_runtime_processes(
         start_info=service_start,
     )
     if start_ui:
+        if defer_ui_until_service_ready:
+            # The candidate holds UI admission across both commits. Do not
+            # launch a UI that might win that lock or wait for itself behind it.
+            from vibe.device_cutover_handoff import service_ready_before_ui
+
+            ready_pid = service_ready_before_ui(service_pid)
+            runtime.claim_ready_service(ready_pid, started_pid=service_pid)
+            service_pid = ready_pid
         bind_host = runtime.effective_ui_bind_host(config)
         ui_pid = runtime.start_ui(
             bind_host,
@@ -479,6 +489,17 @@ def _run_restart_job(
         # has been stopped yet, and nothing is. The ids it acts for are read
         # before the carry below rewrites its environment, and each stop asks
         # them again of the processes it is about to signal.
+        handoff = None
+        if device_channel_release.SHIPS_V1:
+            from vibe import device_cutover_handoff
+
+            try:
+                if device_cutover_handoff.cut_state() != 'paired':
+                    handoff = device_cutover_handoff
+                    restart_ui = True
+                    payload['scope'] = 'all'
+            except Exception as exc:
+                return fail(f'device storage startup check failed: {exc}', 3, started_at=restart_started_at)
         provenance = desktop_caller_provenance()
         refusal = runtime.desktop_provenance_refusal(include_ui=restart_ui, runtime_ids=provenance)
         if refusal is not None:
@@ -487,6 +508,8 @@ def _run_restart_job(
         write("stopping UI and service" if restart_ui else "stopping service (Web UI kept running)")
         stop_runtime_started_at = time.monotonic()
         try:
+            if handoff is not None:
+                stopped_generations = handoff.stopped_generations()
             ui_stopped, ui_timings, stop_ui_seconds, ui_pid, stopped, stop_service_seconds = _stop_runtime_for_restart(
                 stop_ui=restart_ui,
                 runtime_ids=provenance,
@@ -521,6 +544,11 @@ def _run_restart_job(
                     started_at=restart_started_at,
                 )
 
+        if handoff is not None:
+            try:
+                handoff.wait_for_stopped(stopped_generations)
+            except Exception as exc:
+                return fail(f'previous device process exit not established: {exc}', 2, started_at=restart_started_at)
         wait_lock_release_started_at = time.monotonic()
         if not _wait_for_service_lock_release():
             mark_duration("wait_service_lock_release_seconds", wait_lock_release_started_at)
@@ -540,7 +568,9 @@ def _run_restart_job(
             return fail(f"restart refused: {exc}", 3, started_at=restart_started_at)
 
         try:
-            started = _start_runtime_processes(start_ui=restart_ui, service_start=service_start, ui_start=ui_start)
+            start_options = {'defer_ui_until_service_ready': True} if handoff is not None else {}
+            started = _start_runtime_processes(start_ui=restart_ui, service_start=service_start, ui_start=ui_start,
+                                               **start_options)
             new_pid, ui_pid = started.service_pid, started.ui_pid
         except runtime.DesktopRuntimeClaimRefused as exc:
             return refuse_start(exc)

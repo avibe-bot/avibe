@@ -6,8 +6,10 @@ import signal
 import sys
 import logging
 import time
+from contextlib import nullcontext
 from typing import Any
 
+from core import device_channel_release
 from core.warm_gc_baseline import observe_service_startup
 from config.paths import ensure_data_dirs, get_logs_dir
 from vibe.logging_config import (
@@ -189,50 +191,54 @@ def main():
     try:
         # Before anything opens files, and inherited by every Agent and worker.
         raise_open_file_limit()
+        if device_channel_release.SHIPS_V1:
+            from vibe import device_cutover_handoff
+
+            previous = device_cutover_handoff.previous_service()
         acquire_service_instance_lock()
         lock_acquired = True
         # Only this start's own failure may be reported for it.
         clear_service_start_failure()
 
-        # Load configuration
-        config = load_config()
+        # Only the candidate service owns this region. In a shipping build the
+        # guard covers the outer migration commit, not just the revision body.
+        with device_cutover_handoff.storage_start(previous) if device_channel_release.SHIPS_V1 else nullcontext():
+            config = load_config()
+            setup_logging(config.runtime.log_level)
+            logger = logging.getLogger(__name__)
 
-        # Setup logging
-        setup_logging(config.runtime.log_level)
-        logger = logging.getLogger(__name__)
+            from core.managed_skills import (
+                BUILTIN_SKILLS_ROOT_ENV,
+                BUILTIN_SKILLS_SNAPSHOT_ENV,
+                prepare_builtin_skills,
+            )
 
-        from core.managed_skills import (
-            BUILTIN_SKILLS_ROOT_ENV,
-            BUILTIN_SKILLS_SNAPSHOT_ENV,
-            prepare_builtin_skills,
-        )
+            try:
+                prepare_builtin_skills()
+            except Exception:
+                os.environ.pop(BUILTIN_SKILLS_SNAPSHOT_ENV, None)
+                os.environ[BUILTIN_SKILLS_ROOT_ENV] = ""
+                logger.warning("Avibe built-in Skills are unavailable", exc_info=True)
 
-        try:
-            prepare_builtin_skills()
-        except Exception:
-            os.environ.pop(BUILTIN_SKILLS_SNAPSHOT_ENV, None)
-            os.environ[BUILTIN_SKILLS_ROOT_ENV] = ""
-            logger.warning("Avibe built-in Skills are unavailable", exc_info=True)
+            logger.info("Starting vibe-remote service...")
+            logger.info(f"Working directory: {config.runtime.default_cwd}")
+            logger.info(
+                "Shutdown intent diagnostics enabled=%s env=%s",
+                shutdown_intent_required(),
+                os.environ.get("VIBE_REQUIRE_SHUTDOWN_INTENT"),
+            )
+            macos_session_diagnostics = start_macos_session_diagnostics(logger)
+            if sys.platform != "darwin":
+                from core.process_diagnostics import log_process_snapshot
 
-        logger.info("Starting vibe-remote service...")
-        logger.info(f"Working directory: {config.runtime.default_cwd}")
-        logger.info(
-            "Shutdown intent diagnostics enabled=%s env=%s",
-            shutdown_intent_required(),
-            os.environ.get("VIBE_REQUIRE_SHUTDOWN_INTENT"),
-        )
-        macos_session_diagnostics = start_macos_session_diagnostics(logger)
-        if sys.platform != "darwin":
-            from core.process_diagnostics import log_process_snapshot
-
-            log_process_snapshot(logger, "service-start")
-        sqlite_started_at = time.monotonic()
-        try:
-            report = prepare_sqlite_state(config)
-            # The controller never attests proxy policy from its own launch environment.
-        except Exception as exc:
-            _record_database_disk_full(exc, logger)
-            raise
+                log_process_snapshot(logger, "service-start")
+            sqlite_started_at = time.monotonic()
+            try:
+                report = prepare_sqlite_state(config)
+                # The controller never attests proxy policy from its own launch environment.
+            except Exception as exc:
+                _record_database_disk_full(exc, logger)
+                raise
         logger.info(
             "SQLite state ready: imported=%s db_path=%s backup_path=%s",
             report.imported,

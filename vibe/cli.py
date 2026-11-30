@@ -16486,7 +16486,15 @@ def cmd_stop(*, expect_runtime_id: str | None = None):
 
 
 def cmd_status():
-    _print_cli_payload("service_status", **json.loads(_render_status()))
+    from core import device_channel_release
+
+    payload = json.loads(_render_status())
+    if device_channel_release.SHIPS_V1:
+        from vibe.device_cutover_handoff import local_status
+
+        if (handoff := local_status()) is not None:
+            payload['device_upgrade'] = handoff
+    _print_cli_payload("service_status", **payload)
     return 0
 
 
