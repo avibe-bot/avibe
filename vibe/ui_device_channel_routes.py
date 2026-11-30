@@ -116,13 +116,13 @@ async def _attached_claim(request, operation, token, data):
     async def disconnect():
         while (await request.receive())['type'] != 'http.disconnect':
             pass
-        detached.set()
+        await asyncio.to_thread(detached.set)
 
     listener = asyncio.create_task(disconnect())
     try:
         return await asyncio.to_thread(operation, token, data, detached=detached)
     finally:
-        detached.set()
+        await asyncio.to_thread(detached.set)
         listener.cancel()
         await asyncio.gather(listener, return_exceptions=True)
 

@@ -298,6 +298,43 @@ def test_manifest_fences_first_claim_not_sticky_or_removal(flow):
     assert removal['item_id'] == first['id']
 
 
+@pytest.mark.parametrize('exit_path', ['disconnect', 'cancel'])
+def test_poll_detach_does_not_take_commit_guard_on_event_loop(monkeypatch, exit_path):
+    from threading import get_ident
+    on_loop = get_ident()
+    started, disconnected, release = Event(), Event(), Event()
+    callers = []
+    original = service.PollAttachment.set
+    def detach(self):
+        callers.append(get_ident())
+        disconnected.set()
+        original(self)
+    monkeypatch.setattr(service.PollAttachment, 'set', detach)
+    class Request:
+        async def receive(self):
+            if exit_path == 'cancel':
+                await asyncio.Future()
+            await asyncio.to_thread(started.wait, 2)
+            return {'type':'http.disconnect'}
+    def work(_token, _data, *, detached):
+        with detached.guard:
+            started.set()
+            assert release.wait(3)
+    async def exercise():
+        task = asyncio.create_task(routes._attached_claim(Request(), work, None, {}))
+        assert await asyncio.to_thread(started.wait, 2)
+        if exit_path == 'cancel':
+            task.cancel()
+        try:
+            assert await asyncio.to_thread(disconnected.wait, 2)
+            assert all(t != on_loop for t in callers)
+        finally:
+            release.set()
+            await asyncio.gather(task, return_exceptions=True)
+        assert all(t != on_loop for t in callers)
+    asyncio.run(exercise())
+
+
 def test_disconnect_notifies_worker_before_it_can_lease(flow, monkeypatch):
     ctx, _, _, _ = flow
     disconnected, wake = Event(), Event()
