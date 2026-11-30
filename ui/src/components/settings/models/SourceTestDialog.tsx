@@ -1,10 +1,13 @@
 import * as React from 'react';
+import type { TFunction } from 'i18next';
 import { CheckCircle2, CircleX, FlaskConical, LoaderCircle } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 
 import { Button } from '@/components/ui/button';
 import { Combobox } from '@/components/ui/combobox';
+import { CopyButton } from '@/components/ui/copy-button';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogTitle } from '@/components/ui/dialog';
+import type { TranslationKey } from '@/i18n/types';
 import { cn } from '@/lib/utils';
 import { Field } from './dialogFields';
 import { apiFailure, modelsApi } from './modelsApi';
@@ -12,9 +15,45 @@ import { createContinuationSettlement, type TrackSourceMutation } from './mutati
 import { foldRegionRead } from './regionRead';
 import { serverText } from './serverCopy';
 import { selectTestModel } from './testModelPreference';
-import type { Source, SourceProbeResult } from './types';
+import type { Source, SourceProbeProviderResponse, SourceProbeResult, SourceProbeStage } from './types';
 
 type TestStatus = { kind: 'result'; result: SourceProbeResult; stillCooling: boolean } | { kind: 'unconfirmed' } | null;
+
+const UNREACHED_STAGE_KEY: Partial<Record<SourceProbeStage, TranslationKey>> = {
+  network: 'settings.models.sourceTest.unreached.network',
+  timeout: 'settings.models.sourceTest.unreached.timeout',
+  credential: 'settings.models.sourceTest.unreached.credential',
+  engine: 'settings.models.sourceTest.unreached.engine',
+};
+
+function formatProviderResponse(response: SourceProbeProviderResponse, t: TFunction): string {
+  const status = response.http_status !== null && response.http_status !== undefined
+    ? String(response.http_status)
+    : null;
+  const errorType = response.error_type?.trim() || null;
+  const errorMessage = response.error_message?.trim() || null;
+  const replyExcerpt = response.reply_excerpt?.trim() || null;
+  const localError = response.local_error?.trim() || null;
+
+  if (!response.reached) {
+    const lead = t(UNREACHED_STAGE_KEY[response.stage] ?? 'settings.models.sourceTest.unreached.generic') as string;
+    return localError ? `${lead}\n${localError}` : lead;
+  }
+
+  if (response.stage === 'success' && !errorType && !errorMessage) {
+    if (status && replyExcerpt) return `${status} · ${replyExcerpt}`;
+    if (status) return localError ? `${status} · ${localError}` : status;
+    if (replyExcerpt) return replyExcerpt;
+    return localError ?? (t('settings.models.sourceTest.unreached.generic') as string);
+  }
+
+  const head = [status, errorType].filter(Boolean).join(' ');
+  const detail = errorMessage ?? localError;
+  if (head && detail) return `${head} · ${detail}`;
+  if (head) return head;
+  if (detail) return detail;
+  return t('settings.models.sourceTest.unreached.generic') as string;
+}
 
 export const SourceTestDialog: React.FC<{
   source: Source;
@@ -85,6 +124,9 @@ export const SourceTestDialog: React.FC<{
   };
   const result = status?.kind === 'result' ? status.result : null;
   const stillCooling = status?.kind === 'result' && status.stillCooling;
+  const providerResponseText = result?.provider_response
+    ? formatProviderResponse(result.provider_response, t)
+    : null;
   return (
     <Dialog open onOpenChange={(open) => { if (!open) onClose(); }}>
       <DialogContent closeLabel={t('common.close')}>
@@ -100,16 +142,33 @@ export const SourceTestDialog: React.FC<{
             onValueChange={(value) => { setSelection(value); setStatus(null); }} />}
         </Field>
         {options.length === 0 && <p className="text-sm text-muted">{t('settings.models.sourceTest.empty')}</p>}
-        {result && <p role="status" className={cn('min-w-0 break-words text-sm', result.reachable ? 'model-hub-ink-mint' : 'text-destructive-ink')}>
-          {result.reachable ? <CheckCircle2 aria-hidden className="mr-1.5 inline size-4 align-[-3px]" /> : <CircleX aria-hidden className="mr-1.5 inline size-4 align-[-3px]" />}
-          {result.reachable
-            ? t('settings.models.sourceTest.success', { model: result.model_id, ms: result.latency_ms })
-            : t('settings.models.sourceTest.failure', {
-              model: result.model_id,
-              reason: serverText(t, result.error, 'settings.models.sourceTest.unknown'),
-            })}
-          {result.reachable && stillCooling && ` ${t('settings.models.sourceTest.stillUnavailable')}`}
-        </p>}
+        {result && <div className="flex min-w-0 flex-col gap-2">
+          <p role="status" className={cn('min-w-0 break-words text-sm', result.reachable ? 'model-hub-ink-mint' : 'text-destructive-ink')}>
+            {result.reachable ? <CheckCircle2 aria-hidden className="mr-1.5 inline size-4 align-[-3px]" /> : <CircleX aria-hidden className="mr-1.5 inline size-4 align-[-3px]" />}
+            {result.reachable
+              ? t('settings.models.sourceTest.success', { model: result.model_id, ms: result.latency_ms })
+              : t('settings.models.sourceTest.failure', {
+                model: result.model_id,
+                reason: serverText(t, result.error, 'settings.models.sourceTest.unknown'),
+              })}
+            {result.reachable && stillCooling && ` ${t('settings.models.sourceTest.stillUnavailable')}`}
+          </p>
+          {providerResponseText !== null && (
+            /* ui/design: models/source-detail/test-response-failed */
+            <div className="flex min-w-0 flex-col gap-1.5 rounded-lg border border-edge bg-surface-2/40 p-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11.5px] font-semibold text-muted">{t('settings.models.sourceTest.providerResponse')}</span>
+                <CopyButton value={providerResponseText} variant="ghost" size="2xs" className="shrink-0" />
+              </div>
+              <pre
+                data-provider-response
+                className="max-h-36 min-w-0 overflow-y-auto whitespace-pre-wrap break-words [overflow-wrap:anywhere] rounded-md border border-border bg-background/70 px-2.5 py-2 font-mono text-[11.5px] leading-relaxed text-foreground"
+              >
+                {providerResponseText}
+              </pre>
+            </div>
+          )}
+        </div>}
         {status?.kind === 'unconfirmed' && <p role="alert" className="text-sm text-destructive-ink">{t('settings.models.sourceTest.requestFailed')}</p>}
         <DialogFooter>
           <Button variant="outline" onClick={onClose}>{t('common.close')}</Button>

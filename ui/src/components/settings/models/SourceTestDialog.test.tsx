@@ -3,6 +3,7 @@ import { cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { I18nextProvider } from 'react-i18next';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { ToastProvider } from '@/context/ToastProvider';
 import i18n from '@/i18n';
 import { modelsApi } from './modelsApi';
 import type {
@@ -42,17 +43,40 @@ const settlement = {
   gone: vi.fn().mockResolvedValue(null),
 } as unknown as SourceMutationSettlement;
 const track: TrackSourceMutation = (work) => work(source, settlement);
-const view = (current = source) => <I18nextProvider i18n={i18n}>
-  <SourceTestDialog source={current} onClose={vi.fn()} trackMutation={track} />
-</I18nextProvider>;
+const view = (current = source, trackMutation: TrackSourceMutation = track) => <ToastProvider><I18nextProvider i18n={i18n}>
+  <SourceTestDialog source={current} onClose={vi.fn()} trackMutation={trackMutation} />
+</I18nextProvider></ToastProvider>;
+
+let clipboardWrite: ReturnType<typeof vi.fn>;
+let execCommandSpy: ReturnType<typeof vi.fn>;
+let originalClipboard: PropertyDescriptor | undefined;
+let originalExecCommand: typeof document.execCommand | undefined;
 
 beforeEach(async () => {
   vi.mocked(settlement.unread).mockReset().mockResolvedValue(landing());
   await i18n.changeLanguage('en');
   vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
   Element.prototype.scrollIntoView = vi.fn();
+  // Isolate both native and fallback clipboard paths so tests never touch the host clipboard.
+  clipboardWrite = vi.fn().mockResolvedValue(undefined);
+  originalClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+  Object.defineProperty(navigator, 'clipboard', {
+    configurable: true,
+    value: { writeText: clipboardWrite },
+  });
+  originalExecCommand = document.execCommand;
+  execCommandSpy = vi.fn(() => false);
+  document.execCommand = execCommandSpy as unknown as typeof document.execCommand;
 });
-afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
+afterEach(() => {
+  cleanup();
+  if (originalClipboard) Object.defineProperty(navigator, 'clipboard', originalClipboard);
+  else delete (navigator as { clipboard?: unknown }).clipboard;
+  if (originalExecCommand) document.execCommand = originalExecCommand;
+  else delete (document as { execCommand?: unknown }).execCommand;
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
 
 describe('SourceTestDialog', () => {
   it('does no work until the user starts and invokes only the chosen source/model', async () => {
@@ -265,10 +289,150 @@ describe('SourceTestDialog', () => {
     const target: Source = kind === 'subscription'
       ? { ...source, kind: 'subscription', vendor: 'openai', display_name: 'ChatGPT Pro', billing: 'monthly', base_url: null }
       : source;
-    render(<I18nextProvider i18n={locale}>
+    render(<ToastProvider><I18nextProvider i18n={locale}>
       <SourceTestDialog source={target} onClose={vi.fn()} trackMutation={track} />
-    </I18nextProvider>);
+    </I18nextProvider></ToastProvider>);
     expect(screen.getByText(locale.t(shown as never))).toBeTruthy();
     expect(screen.queryByText(locale.t(hidden as never))).toBeNull();
+  });
+
+  it('omits the provider response block when older servers omit provider_response', async () => {
+    vi.spyOn(modelsApi, 'probeSource').mockResolvedValue(answer());
+    render(view());
+    await userEvent.click(screen.getByRole('button', { name: 'Run test' }));
+    await screen.findByRole('status');
+    expect(screen.queryByText('Provider response')).toBeNull();
+    expect(document.querySelector('[data-provider-response]')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Copy' })).toBeNull();
+  });
+
+  it.each(['api_key', 'subscription'] as const)('shows and copies the provider response on a passing %s test', async (kind) => {
+    const target: Source = kind === 'subscription'
+      ? { ...source, kind: 'subscription', vendor: 'openai', display_name: 'ChatGPT Pro', billing: 'monthly', base_url: null }
+      : source;
+    vi.mocked(settlement.unread).mockResolvedValue(landing([target]));
+    vi.spyOn(modelsApi, 'probeSource').mockResolvedValue(answer({
+      reachable: true,
+      latency_ms: 340,
+      provider_response: {
+        reached: true,
+        http_status: 200,
+        stage: 'success',
+        error_type: null,
+        error_message: null,
+        reply_excerpt: 'Pong!',
+        local_error: null,
+        elapsed_ms: 340,
+      },
+    }));
+    const trackTarget: TrackSourceMutation = (work) => work(target, settlement);
+    render(view(target, trackTarget));
+    await userEvent.click(screen.getByRole('button', { name: 'Run test' }));
+    await screen.findByText(/responded successfully/);
+    expect(screen.getByText('Provider response')).toBeTruthy();
+    const box = document.querySelector('[data-provider-response]');
+    expect(box?.textContent).toBe('200 · Pong!');
+
+    await userEvent.click(screen.getByRole('button', { name: 'Copy' }));
+    await waitFor(() => expect(clipboardWrite).toHaveBeenCalledWith('200 · Pong!'));
+    expect(execCommandSpy).not.toHaveBeenCalled();
+    expect(await screen.findByRole('button', { name: 'Copied' })).toBeTruthy();
+  });
+
+  it('shows HTTP status, provider error type, and message on provider failure and copies verbatim', async () => {
+    vi.spyOn(modelsApi, 'probeSource').mockResolvedValue(answer({
+      reachable: false,
+      latency_ms: 225,
+      error: 'models.source.cooldown.server_error',
+      provider_response: {
+        reached: true,
+        http_status: 403,
+        stage: 'provider',
+        error_type: 'forbidden',
+        error_message: 'Request not allowed',
+        reply_excerpt: null,
+        local_error: null,
+        elapsed_ms: 225,
+      },
+    }));
+    render(view());
+    await userEvent.click(screen.getByRole('button', { name: 'Run test' }));
+    expect((await screen.findByRole('status')).textContent).toContain('did not pass this test');
+    const box = document.querySelector('[data-provider-response]');
+    expect(box?.textContent).toBe('403 forbidden · Request not allowed');
+
+    await userEvent.click(screen.getByRole('button', { name: 'Copy' }));
+    await waitFor(() => expect(clipboardWrite).toHaveBeenCalledWith('403 forbidden · Request not allowed'));
+  });
+
+  it.each([
+    {
+      label: 'success with empty reply_excerpt',
+      reachable: true,
+      provider_response: {
+        reached: true, http_status: 200, stage: 'success' as const,
+        error_type: null, error_message: null, reply_excerpt: null, local_error: null, elapsed_ms: 190,
+      },
+      expected: '200',
+    },
+    {
+      label: 'provider error without error_type',
+      reachable: false,
+      provider_response: {
+        reached: true, http_status: 500, stage: 'provider' as const,
+        error_type: null, error_message: 'Internal server error', reply_excerpt: null, local_error: null, elapsed_ms: 150,
+      },
+      expected: '500 · Internal server error',
+    },
+    {
+      label: 'parse error after HTTP response',
+      reachable: false,
+      provider_response: {
+        reached: true, http_status: 200, stage: 'parse' as const,
+        error_type: null, error_message: null, reply_excerpt: null, local_error: 'Invalid JSON response', elapsed_ms: 110,
+      },
+      expected: '200 · Invalid JSON response',
+    },
+  ])('formats $label in the provider response box', async ({ reachable, provider_response, expected }) => {
+    vi.spyOn(modelsApi, 'probeSource').mockResolvedValue(answer({
+      reachable,
+      error: reachable ? null : 'models.source.cooldown.server_error',
+      provider_response,
+    }));
+    render(view());
+    await userEvent.click(screen.getByRole('button', { name: 'Run test' }));
+    await screen.findByRole('status');
+    expect(document.querySelector('[data-provider-response]')?.textContent).toBe(expected);
+  });
+
+  it.each((['en', 'zh'] as const).flatMap((lng) => [
+    { lng, stage: 'network' as const, local_error: 'Connection refused', leadKey: 'settings.models.sourceTest.unreached.network' },
+    { lng, stage: 'timeout' as const, local_error: 'Timed out after 30s', leadKey: 'settings.models.sourceTest.unreached.timeout' },
+    { lng, stage: 'credential' as const, local_error: 'Credential missing', leadKey: 'settings.models.sourceTest.unreached.credential' },
+    { lng, stage: 'engine' as const, local_error: null, leadKey: 'settings.models.sourceTest.unreached.engine' },
+  ]))('explains unreached $stage failure with low-level text in $lng', async ({ lng, stage, local_error, leadKey }) => {
+    await i18n.changeLanguage(lng);
+    vi.spyOn(modelsApi, 'probeSource').mockResolvedValue(answer({
+      reachable: false,
+      latency_ms: 6,
+      error: 'models.source.backoff.connection_failed',
+      provider_response: {
+        reached: false,
+        http_status: null,
+        stage,
+        error_type: null,
+        error_message: null,
+        reply_excerpt: null,
+        local_error,
+        elapsed_ms: 6,
+      },
+    }));
+    render(view());
+    await userEvent.click(screen.getByRole('button', { name: i18n.t('settings.models.sourceTest.run') }));
+    await screen.findByRole('status');
+    expect(screen.getByText(i18n.t('settings.models.sourceTest.providerResponse'))).toBeTruthy();
+    const lead = i18n.t(leadKey as never);
+    const expected = local_error ? `${lead}\n${local_error}` : lead;
+    expect(document.querySelector('[data-provider-response]')?.textContent).toBe(expected);
   });
 });

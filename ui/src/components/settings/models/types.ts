@@ -1436,6 +1436,25 @@ export type ApiKeySourceObservation = {
   protocol?: ModelProtocol;
 };
 
+export type SourceProbeStage = 'success' | 'credential' | 'network' | 'timeout' | 'provider' | 'parse' | 'engine';
+
+export type SourceProbeProviderResponse = {
+  /** Whether an upstream model HTTP response was observed (not the legacy `reachable` pass flag). */
+  reached: boolean;
+  /** Observed upstream HTTP status, or null when no provider response was observed. */
+  http_status: number | null;
+  stage: SourceProbeStage;
+  /** Bounded, sanitized provider error type, or null. */
+  error_type: string | null;
+  /** Bounded, sanitized provider error message, or null. */
+  error_message: string | null;
+  /** Bounded first line of visible reply on success, or null. */
+  reply_excerpt: string | null;
+  /** Safe low-level diagnostic when no provider result is available, or null. */
+  local_error: string | null;
+  elapsed_ms: number;
+};
+
 export type SourceProbeResult = {
   source_id: string;
   model_id: string;
@@ -1443,6 +1462,8 @@ export type SourceProbeResult = {
   reachable: boolean;
   latency_ms: number;
   error: string | null;
+  /** Additive provider-response block; absent on older servers. */
+  provider_response?: SourceProbeProviderResponse | null;
 };
 
 /** POST /api/models/sources — the UI always uses save-first configuration. */
