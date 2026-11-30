@@ -479,6 +479,26 @@ def test_unrelated_paths_do_not_admit_identity_by_name(path):
     assert selected(scope(path)) == (set(), LINUX)
 
 
+@pytest.mark.parametrize('paths', [
+    ('scripts/ci_manifest_guard.py',),
+    ('tests/test_ci_manifest_guard.py',),
+    ('scripts/desktop_gate/tests/fixtures/record_malformed.json',),
+    ('scripts/desktop_gate/tests/fixtures/record_malformed.json', 'scripts/desktop_gate/tests/test_gate_parse.py'),
+    ('scripts/desktop_gate/tests/fixtures/new_case.yaml',),
+])
+def test_manifest_guard_inputs_run_the_named_manifest_job_only(paths):
+    from scripts.ci_fast_pr import LINUX, selected
+
+    assert selected(scope(*paths)) == ({'shared'}, LINUX | {'manifest-consistency'})
+    assert 'manifest-consistency' in workflow()['jobs']['sensitive-proof']['needs']
+
+
+def test_text_fixtures_beside_desktop_gate_do_not_run_the_manifest_job():
+    from scripts.ci_fast_pr import LINUX, selected
+
+    assert selected(scope('scripts/desktop_gate/tests/fixtures/xattr_quarantine.txt')) == (set(), LINUX)
+
+
 def test_admission_unions_with_other_named_proofs():
     from scripts.ci_fast_pr import LINUX, selected
 
