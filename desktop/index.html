@@ -12,27 +12,27 @@
   </head>
   <body>
     <div class="window-drag-region" data-tauri-drag-region></div>
-    <main class="stage" role="main">
-      <section class="card" aria-labelledby="title">
+    <main class="desktop-bootstrap" role="main">
+      <section class="desktop-bootstrap__card" aria-labelledby="title">
         <!--
           The product mark, reused from the application icon set so the bootstrap
           window and the Dock icon can never show two different logos.
         -->
-        <img class="mark" src="/src-tauri/icons/128x128.png" alt="" width="56" height="56" />
+        <img class="desktop-bootstrap__mark" src="/src-tauri/icons/128x128.png" alt="" width="56" height="56" />
 
-        <h1 class="title" id="title">Avibe</h1>
+        <h1 class="desktop-bootstrap__title" id="title">Avibe</h1>
 
-        <p class="message" id="message" role="status" aria-live="polite"></p>
+        <p class="desktop-bootstrap__message" id="message" role="status" aria-live="polite"></p>
 
-        <p class="hint" id="hint" aria-live="polite" hidden></p>
+        <p class="desktop-bootstrap__hint" id="hint" aria-live="polite" hidden></p>
 
-        <div class="track" id="track" aria-hidden="true"><span class="bar"></span></div>
+        <div class="desktop-bootstrap__track" id="track" aria-hidden="true"><span class="desktop-bootstrap__bar"></span></div>
 
-        <p class="origin"><code id="origin"></code></p>
+        <p class="desktop-bootstrap__origin" id="origin-row" hidden><code id="origin"></code></p>
 
-        <div class="actions" id="actions" hidden>
-          <button class="retry" id="retry" type="button"></button>
-          <button class="help" id="help" type="button"></button>
+        <div class="desktop-bootstrap__actions" id="actions" hidden>
+          <button class="desktop-bootstrap__retry" id="retry" type="button"></button>
+          <button class="desktop-bootstrap__help" id="help" type="button"></button>
         </div>
       </section>
     </main>
