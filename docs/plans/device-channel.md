@@ -115,3 +115,10 @@ Main registry holds opaque link/consent/code digests, generation and authorizati
 | Never-linked instance | Files, network, wakeups or prompt bloat | Cheap registry-only refusal, no extra catalog line or periodic work. | Empty-home list + malformed/unknown code/token → no private open, Cloud call or job. |
 
 Validate with hermetic ASGI/SQLite integration, fake native relay and interoperable Swift/Python fixtures. V1 hardware checks cover notification tap → authenticated exact-ID claim → native confirmation, foreground delivery latency and recent Health upload latency. Direct confirmation from a notification action is a **later release** gate, not part of v1.
+
+## Wire facts fixed by generated fixtures
+
+- `POST /api/device/v1/requests/result` answers `410 {"ok":false,"code":"request_terminal"}` for a request already terminal with no saved receipt, and `410` joins the fixed error-status list.
+- `POST /api/device/v1/requests/progress` answers `200 {"state":"<current state>"}` with the request's current state.
+- `409 {"ok":false,"code":"link_changed"}` is emitted only by `POST /api/device/v1/redeem`.
+- Generated wire fixtures under `tests/fixtures/device_channel_wire/` are the source of truth for concrete request, response, error, and decrypted push shapes.

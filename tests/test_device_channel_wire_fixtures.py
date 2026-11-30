@@ -234,7 +234,8 @@ def generate_wire_fixtures(monkeypatch, tmp_path: Path) -> dict[str, dict]:
         patch.setattr(inbox_events, "is_controller_process", lambda: True)
 
         # Pin wall clock and monotonic elapsed checks so every timestamp and lease is deterministic.
-        patch.setattr(time, "time", lambda: float(FIXED_NOW))
+        clock = [FIXED_NOW]
+        patch.setattr(time, "time", lambda: float(clock[0]))
         patch.setattr(mobile_store, "_now", lambda: FIXED_ISO)
         for mod in (devices, device_schedule, device_health_service, device_health_transaction, mobile_read_proof):
             if hasattr(mod, "suspend_elapsed"):
@@ -764,6 +765,7 @@ def generate_wire_fixtures(monkeypatch, tmp_path: Path) -> dict[str, dict]:
             fixtures["claim_health_refresh.json"] = _http_fixture(
                 "POST", routes.CLAIM_PATH, refresh_poll_body, claim_refresh_resp
             )
+            refresh_claim = claim_refresh_resp.json()["requests"][0]
 
             # Second phone (Phone B): connect claim includes replaces_device_name.
             phone_b = _login_phone(
@@ -831,6 +833,28 @@ def generate_wire_fixtures(monkeypatch, tmp_path: Path) -> dict[str, dict]:
             )
             fixtures["error_409_grant_retired.json"] = _http_fixture(
                 "PUT", routes.DAYS_PATH, retired_upload_body, grant_retired_resp
+            )
+
+            # 410 request_terminal: advance past health.refresh's 15-minute deadline so
+            # claim expires it without a receipt, then post a result for that attempt.
+            clock[0] = FIXED_NOW + 901
+            expire_poll = native.post(routes.CLAIM_PATH, headers=auth_a, json=poll_body)
+            assert expire_poll.status_code == 200, expire_poll.text
+            terminal_result_body = {
+                "id": refresh_claim["id"],
+                "operation": refresh_claim["operation"],
+                "item_id": refresh_claim["item_id"],
+                "generation": refresh_claim["generation"],
+                "lease_token": refresh_claim["lease_token"],
+                "receipt": {"outcome": "succeeded", "result": {"metrics": {"steps": "ok"}}},
+            }
+            terminal_result_resp = native.post(routes.RESULT_PATH, headers=auth_a, json=terminal_result_body)
+            assert (terminal_result_resp.status_code, terminal_result_resp.json()) == (
+                410,
+                {"ok": False, "code": "request_terminal"},
+            )
+            fixtures["error_410_request_terminal_result.json"] = _http_fixture(
+                "POST", routes.RESULT_PATH, terminal_result_body, terminal_result_resp
             )
 
             # ------------------------------------------------------------------
