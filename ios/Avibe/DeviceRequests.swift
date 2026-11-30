@@ -409,10 +409,12 @@ final class DeviceRequestLoop {
     static let pendingStates: Set<String> = ["waiting_for_device", "waiting_for_user"]
     /// The result endpoint's definitive refusals, by status: the request is
     /// invisible to this link, a different receipt already settled it, it is
-    /// already over with no receipt kept (410), or the lease the receipt was
-    /// made under is no longer the request's (409). None can ever be accepted.
+    /// or it is already over with no receipt kept (410). None can ever be
+    /// accepted. (A typed `409 claim_mismatch` is not here: it proves only
+    /// that the lease the receipt was made under is not the request's now,
+    /// not that the request is settled; see `sendResult`.)
     static let resultRefusals: [Int: Set<String>] = [
-        404: ["request_not_found"], 409: ["receipt_conflict", "claim_mismatch"], 410: ["request_terminal"],
+        404: ["request_not_found"], 409: ["receipt_conflict"], 410: ["request_terminal"],
     ]
     /// Progress refusals that say only that the request is not (or no longer)
     /// this lease's to report on: nothing is wrong with the link.
@@ -916,7 +918,12 @@ final class DeviceRequestLoop {
         )
         do {
             var entries = try results.load()
-            entries.removeAll { $0.leaseKey == entry.leaseKey && $0.id == entry.id }
+            // One receipt per request on a link: a claim of the same request under a
+            // newer lease replaces the one a lease mismatch kept.
+            entries.removeAll {
+                $0.accountID == entry.accountID && $0.instanceID == entry.instanceID
+                    && $0.linkEpoch == entry.linkEpoch && $0.id == entry.id
+            }
             entries.append(entry)
             try results.save(entries)
         } catch {
@@ -1019,6 +1026,12 @@ final class DeviceRequestLoop {
         }
         let typed = (response.body?["ok"] as? NSNumber).map { CFGetTypeID($0) == CFBooleanGetTypeID() && !$0.boolValue } == true
         if typed, let code = response.errorCode, Self.resultRefusals[response.status]?.contains(code) == true { return .settled }
+        // A lease mismatch: the receipt is kept as it is (never re-keyed, the
+        // effect never repeated) and sent again on its own per-receipt floor,
+        // with no hold on the link; a later claim of the same request settles
+        // it under that claim's lease, or the instance's own final answer ends
+        // it once the request's deadline has passed.
+        if typed, response.status == 409, response.errorCode == "claim_mismatch" { return .pending }
         handleFailure(link, response)
         return .kept
     }
