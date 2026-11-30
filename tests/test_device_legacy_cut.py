@@ -36,7 +36,7 @@ def sealed_fixture(home):
         db.backup(frozen)
         for (name,) in frozen.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").fetchall():
             frozen.execute(f'ALTER TABLE {name} RENAME TO device_private_{name}')
-    return SimpleNamespace(cut='fixture-cut',baseline=home,main=main,private=store.path,mobile_store=lambda **kw: store)
+    return SimpleNamespace(cut='fixture-cut',baseline=home,main=main,private=store.path,existing_store=lambda: store,mobile_store=lambda **kw: store)
 
 
 def released_home(tmp_path, release, monkeypatch, probe):

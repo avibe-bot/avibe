@@ -16,7 +16,10 @@ def _owns_health(row, viewer, owner_email, identity):
                 and (viewer[1] is None or viewer[1] == subject))
 
 
-def snapshot(conn, viewer, instance, owner_email, now, *, paths=None, health_identity=None, paired_store=None):
+_RELEASED_STORE = object()
+
+
+def snapshot(conn, viewer, instance, owner_email, now, *, paths=None, health_identity=None, paired_store=_RELEASED_STORE):
     binding, subject, owner, caller = viewer
     gates.live_caller(conn, viewer, now)
     listed = device_registry.list_devices(binding, subject, owner=owner, caller=caller, now=now, paths=paths, conn=conn)
@@ -52,9 +55,12 @@ def snapshot(conn, viewer, instance, owner_email, now, *, paths=None, health_ide
     health_scope = health_identity if health_identity is not None else (
         {"id": instance, "owner": owner_email} if instance and owner_email else {}
     )
-    if owner and health_scope and (paired_store is not None or mobile_store_path().exists()):
-        store = paired_store if paired_store is not None else MobileStore()
-        with store.transaction(read_only=paired_store is not None) as mobile:
+    store = paired_store
+    if owner and health_scope:
+        if store is _RELEASED_STORE:
+            store = MobileStore() if mobile_store_path().exists() else None
+    if owner and health_scope and store is not None:
+        with store.transaction(read_only=paired_store is not _RELEASED_STORE) as mobile:
             for mid, func, legacy in mobile_registry.scoped_rows(mobile, health_scope["id"], health_scope["owner"], health_scope.get("owner_subject")):
                 link = (
                     conn.execute(select(health).where(health.c.mobile_id == mid, health.c.binding == binding))
@@ -78,7 +84,8 @@ def snapshot(conn, viewer, instance, owner_email, now, *, paths=None, health_ide
                     if func.get("syncedAt", "") > existing.get("syncedAt", ""):
                         existing["syncedAt"] = func["syncedAt"]
     if owner and health_scope.get('owner_subject') and health_scope.get('id') == instance:
-        _published_health(conn, rows, active_ids, viewer, instance, owner_email, health_scope, now, paired_store=paired_store)
+        _published_health(conn, rows, active_ids, viewer, instance, owner_email, health_scope, now,
+                          paired_store=None if paired_store is _RELEASED_STORE else paired_store)
     return rows, active_ids, unlinked
 
 

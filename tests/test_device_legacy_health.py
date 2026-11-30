@@ -28,7 +28,8 @@ def test_index_exact_private_commit_not_a_reservation(phones, tmp_path, disposit
                                                      remove_pairing=True, codes_only=disposition=='code_only')
     def evidence():
         with store.transaction(read_only=True) as db:
-            return ([tuple(r) for r in db.execute('SELECT metrics,device_seq FROM devices')],
+            return ([tuple(r) for r in db.execute('SELECT id,owner_subject,owner,metrics,device_seq FROM devices ORDER BY id')],
+                    [tuple(r) for r in db.execute('SELECT id,owner_subject,owner FROM requests ORDER BY id')],
                     [tuple(r) for r in db.execute('SELECT * FROM health_days')], mobile_health_history.progress(db,mid))
     before = evidence()
     sealed = sealed_fixture(tmp_path)

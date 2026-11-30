@@ -10333,10 +10333,10 @@ async def device_list():
 
         list_viewer = viewer
 
-        def snapshot(conn, health_identity, *, paired_store=None):
+        def snapshot(conn, health_identity, **storage):
             now = int(time.time())
             snap = device_catalog.snapshot(conn, list_viewer, *scope, now, paths=paths, health_identity=health_identity,
-                                           paired_store=paired_store)
+                                           **storage)
             sign_outs = recent(conn, _device_issuer_scope(list_viewer) or binding, subject, list_viewer[2], now)
             return *snap, sign_outs, list_viewer[2]
 
@@ -10346,16 +10346,18 @@ async def device_list():
                 return snapshot(conn, health_identity)
 
         def paired_catalog(reg, identity):
-            from storage.device_legacy_provider import serving_store
+            from storage.device_legacy_provider import catalog_store
             try:
-                store = serving_store(reg)
-                with store.transaction(read_only=True) as private:
-                    history = private.execute('SELECT 1 FROM health_days LIMIT 1').fetchone() is not None
-                return *snapshot(reg, identity or {}, paired_store=store), {'health_history': history}
+                with catalog_store(reg) as store:
+                    history = False
+                    if store is not None:
+                        with store.transaction(read_only=True) as private:
+                            history = private.execute('SELECT 1 FROM health_days LIMIT 1').fetchone() is not None
+                    return *snapshot(reg, identity or {}, paired_store=store), {'health_history': history}
             except ChannelRegistryUnavailable:
                 raise  # never widen authorization on a registry failure
             except (MobileError, sqlite3.Error, OSError):
-                return *snapshot(reg, {}), {'health_history': None}
+                return *snapshot(reg, identity or {}, paired_store=None), {'health_history': None}
 
         try:
             with _device_health_access(viewer) as (context, conn, identity):

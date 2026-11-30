@@ -93,7 +93,7 @@ def _command_scope():
 
 
 @contextmanager
-def _release(*, ctx=None, token=None, existing_queue=False, registry_write=False, registry_only=False, prepared=False, selected=None, callback=False, attachment=None, admission=None, receipt=None):
+def _release(*, ctx=None, token=None, existing_queue=False, registry_write=False, registry_only=False, prepared=False, selected=None, callback=False, attachment=None, admission=None, receipt=None, open_source=None, first_work=None):
     from core.handlers.devices import _enabled, _scope
     _enabled()
     auth = _caller(ctx) if token is None else None
@@ -117,13 +117,23 @@ def _release(*, ctx=None, token=None, existing_queue=False, registry_write=False
                     from core.handlers.device_discovery import refuse_unlinked
                     refuse_unlinked(db, binding, auth.subject, selected)
                 raise MobileError('device_unavailable', 409)
-        initialize = not registry_only and not existing_queue and _incarnation(db) is None
+        initialize = (not registry_only and not existing_queue and _incarnation(db) is None and
+                      (open_source is None or first_work is not None))
     if initialize:
         # Establish the independent witness BEFORE admitting any request. A crash
         # after private initialization but before the registry commit admits no work.
-        with _release(ctx=ctx, token=token, registry_only=True, registry_write=True) as (registry, _, _, stamp, _):
+        with _release(ctx=ctx, token=token, registry_only=True, registry_write=True,
+                      open_source=open_source) as (registry, _, owner, stamp, _):
             if _incarnation(registry) is None:
-                identity = queue.install(MobileStore())
+                if open_source is None:
+                    store = MobileStore()
+                else:
+                    # Only an admitted create may materialize a sealed queue; reads,
+                    # linking, a bad target and an invalid request are not work.
+                    cap, args = first_work
+                    _select_args(registry,owner,stamp,selected,cap,args,auth)
+                    store = open_source(registry).mobile_store(create=True)
+                identity = queue.install(store)
                 registry.execute(state_meta.insert().values(key=_QUEUE_KEY, value_json=json.dumps(identity),
                                                            updated_at=queue._instant(stamp)))
     if not prepared and not mobile_read_proof.prepare_schedule_proof():
@@ -167,7 +177,7 @@ def _release(*, ctx=None, token=None, existing_queue=False, registry_write=False
         marker = _incarnation(db)
         if marker is None:
             raise MobileError('private_storage_unavailable', 503)
-        store = MobileStore(existing_only=True)
+        store = open_source(db).mobile_store() if open_source is not None else MobileStore(existing_only=True)
         with (ExitStack() as commit_guard, admission.bind(),
               store.transaction(exclusive=True, before_commit=receipt.attempting_commit if receipt else None,
                                 after_commit=receipt.committed if receipt else None) as private):
@@ -486,7 +496,7 @@ def _create_schedule(stack, ctx, operation, args, device, until, receipt):
     if operation not in {'alarm.create','reminder.create'}:
         raise MobileError('invalid_operation')
     cap = operation.split('.')[0]
-    with _release(ctx=ctx, selected=device, receipt=receipt) as (db, private, owner, now, _):
+    with _release(ctx=ctx, selected=device, receipt=receipt, first_work=(cap,args)) as (db, private, owner, now, _):
         row, canonical = checked(lambda: _select_args(db, owner, now, device, cap, args, ctx.authority))
         legacy.publish(db, private, owner, row, now)
         request, _ = queue.create(private, _target(row), operation, canonical, ctx.session_id, now, check=_check_for(row), metadata=metadata_with_resource_user_context(None, ctx.authority))

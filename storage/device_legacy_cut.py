@@ -28,6 +28,7 @@ class VerifiedSource(Protocol):
     private: Path | None
     baseline: Path
 
+    def existing_store(self) -> MobileStore | None: ...
     def mobile_store(self, *, create: bool = False) -> MobileStore: ...
 
 
