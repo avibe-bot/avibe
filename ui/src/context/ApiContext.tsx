@@ -44,8 +44,10 @@ import {
   nativeDirectPreference,
   onNativeDirectClosure,
   onNativeDirectPreference,
+  reportNativeStreamReconnect,
   subscribeNativeDirectBaseline,
   type NativeDirectPathKind,
+  type NativeStreamReconnectReason,
 } from '../lib/native';
 import { holdPageRequests, installPageFetchCounting, pageConnectionsHeldBy, pageConnectionsQuiet } from '../lib/pageConnections';
 import { setPageWhyReader, type PageWhy } from '../lib/pageReport';
@@ -3043,6 +3045,8 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   // until the next return, which may never come while the tab stays open.
   const eventHeartbeatWatchdogRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const eventConnectionStateRef = useRef<WorkbenchEventConnectionState>('reconnecting');
+  const eventStreamHasConnectedRef = useRef(false);
+  const eventStreamReconnectReasonRef = useRef<NativeStreamReconnectReason | null>(null);
   const eventReconnectLoopRef = useRef<WorkbenchEventReconnectLoop | null>(null);
   const resumeWorkbenchEventsRef = useRef<PageReactivationListener>(() => {});
   const rebuildWorkbenchEventsRef = useRef<() => void>(() => {});
@@ -3404,7 +3408,15 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const setWorkbenchEventConnectionState = (state: WorkbenchEventConnectionState) => {
     if (eventConnectionStateRef.current === state) return;
+    const previous = eventConnectionStateRef.current;
     eventConnectionStateRef.current = state;
+    if (state === 'connected') {
+      if (eventStreamHasConnectedRef.current && previous === 'reconnecting') {
+        reportNativeStreamReconnect(eventStreamReconnectReasonRef.current ?? 'other');
+        eventStreamReconnectReasonRef.current = null;
+      }
+      eventStreamHasConnectedRef.current = true;
+    }
     // Every path that loses the stream (an error, a failed heartbeat, a stop, a
     // controller leg going down) passes here; the local store must know at once.
     noteLocalStoreStreamState(state === 'connected');
@@ -3493,7 +3505,15 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
    * consumers recover through the reconnect's `connected`, so a path that
    * skipped any of these steps would strand them.
    */
-  const failWorkbenchEventStream = () => {
+  const noteStreamReconnectReason = (reason: NativeStreamReconnectReason, { overwrite = false } = {}) => {
+    if (!eventStreamHasConnectedRef.current) return;
+    if (overwrite || eventStreamReconnectReasonRef.current === null) {
+      eventStreamReconnectReasonRef.current = reason;
+    }
+  };
+
+  const failWorkbenchEventStream = (reason: NativeStreamReconnectReason = 'other') => {
+    noteStreamReconnectReason(reason, { overwrite: reason === 'link_ended' });
     closeActiveWorkbenchEventSource();
     setWorkbenchEventConnectionState('reconnecting');
     dispatchToWorkbenchHandlers((handlers) => handlers.onEventBridgeStatus?.({ connected: false }));
@@ -3528,7 +3548,7 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         armWorkbenchHeartbeatWatchdog();
         return;
       }
-      failWorkbenchEventStream();
+      failWorkbenchEventStream('liveness');
     }, Math.max(0, staleAt - Date.now()));
   };
 
@@ -3603,6 +3623,7 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     try {
       source = createWorkbenchEventSource('/api/events');
     } catch (err) {
+      noteStreamReconnectReason('error');
       setWorkbenchEventConnectionState('reconnecting');
       getWorkbenchEventReconnectLoop().failed();
       const event = err instanceof Event ? err : new Event('error');
@@ -3934,7 +3955,7 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
     source.onerror = (err) => {
       if (eventSourceRef.current !== source) return;
-      failWorkbenchEventStream();
+      failWorkbenchEventStream('error');
       // EventSource does not expose a failed response's status or JSON body.
       // Probe through apiFetch, then inspect the successful /api/session form;
       // both 401s and a 200 `authenticated: false` enter the shared login recovery.
@@ -3962,6 +3983,8 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     closeActiveWorkbenchEventSource();
     eventReconnectLoopRef.current?.stop();
     eventReconnectLoopRef.current = null;
+    eventStreamHasConnectedRef.current = false;
+    eventStreamReconnectReasonRef.current = null;
     setWorkbenchEventConnectionState('reconnecting');
   };
   stopWorkbenchEventsRef.current = stopWorkbenchEventSource;
@@ -4002,6 +4025,9 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     // The indicator belongs to whoever opens a stream: openWorkbenchEventSource
     // marks it reconnecting on every attempt. Announcing it here instead made a
     // wake that keeps a live stream flash "reconnecting" over a healthy one.
+    if (!isWorkbenchBrowserLegLive()) {
+      noteStreamReconnectReason('liveness');
+    }
     getWorkbenchEventReconnectLoop().wake();
     // Timers are not trustworthy across a hidden period -- throttled, frozen,
     // or fired while hidden and declined -- so re-establish the watch on a
@@ -4037,12 +4063,12 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
    * fails by itself and is never sent again. A change of the preferred path
    * alone does not come here.
    */
-  const rebuildWorkbenchEventsAfterClosure = () => {
+  const rebuildWorkbenchEventsAfterClosure = (reason: NativeStreamReconnectReason = 'link_ended') => {
     if (eventHandlersRef.current.size === 0) return;
-    failWorkbenchEventStream();
+    failWorkbenchEventStream(reason);
     getWorkbenchEventReconnectLoop().wake();
   };
-  rebuildWorkbenchEventsRef.current = rebuildWorkbenchEventsAfterClosure;
+  rebuildWorkbenchEventsRef.current = () => rebuildWorkbenchEventsAfterClosure('link_ended');
 
   /**
    * The App's direct path became usable while this page's live stream still
@@ -4156,6 +4182,7 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       state.awaitingVerdict = true;
       state.closedNothing = false;
       state.asking = true;
+      noteStreamReconnectReason('other');
       closeActiveWorkbenchEventSource();
       setWorkbenchEventConnectionState('reconnecting');
       // No new request may reuse a public connection while the shell decides
@@ -4171,7 +4198,7 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       state.closedNothing = result !== null && result.skipped === undefined && result.closed === 0 && result.kept === 0;
       // Opened again at once, and its handshake announces the gap, as after a
       // closure.
-      rebuildWorkbenchEventsAfterClosure();
+      rebuildWorkbenchEventsAfterClosure('other');
       // The shell could not move everything (it skipped, kept a busy
       // connection, or did not answer): the stream may have landed on a public
       // connection again. Armed for the next resume or change, still no sooner

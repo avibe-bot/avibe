@@ -446,4 +446,72 @@ final class DirectPathUseTests: XCTestCase {
         XCTAssertEqual(DirectPathUse.median([]), 0)
         XCTAssertEqual(DirectPathUse.median([9, 1, 5, 7]), 5)
     }
+
+    func testPageLoadsReloadReasonsAndStreamReconnectsAreCountedPerMinuteAndOmittedWhenZero() throws {
+        let clock = DirectPathUseTestClock()
+        let use = DirectPathUse(seconds: { clock.now }, app: "57.1")
+        let other = DirectPathUse.Scope(store: scope.store, host: "instance-two.example")
+
+        // A quiet minute with only a connection carries none of the new keys.
+        use.connection(Connection(carrier: .direct, plan: .raced, readyMs: 12), scope: scope, path: .lan)
+        clock.now += 60
+        let quiet = try object(XCTUnwrap(use.pending(for: scope).first))
+        XCTAssertNil(quiet["page_loads"])
+        XCTAssertNil(quiet["stream_reconnects"])
+        use.answered(use.pending(for: scope))
+
+        // A minute with page loads (fg and bg), page-initiated reload reasons,
+        // and live-stream reconnects records every reason in its own bounded key.
+        use.pageLoad(.first, foreground: true, scope: scope, path: .lan)
+        use.pageLoad(.processEnded, foreground: false, scope: scope, path: .lan)
+        use.pageLoad(.cutWhileLoading, foreground: true, scope: scope, path: .lan)
+        use.pageLoad(.staleReplacement, foreground: true, scope: scope, path: .lan)
+        use.pageLoad(.return, foreground: true, scope: scope, path: .lan)
+        use.pageLoad(.user, foreground: true, scope: scope, path: .lan)
+        use.pageLoad(.other, foreground: false, scope: scope, path: .lan)
+        use.pageReload(.upgradeReload, scope: scope, path: .lan)
+        use.pageReload(.loginRedirect, scope: scope, path: .lan)
+        use.pageReload(.errorReload, scope: scope, path: .lan)
+        use.streamReconnect(.linkEnded, scope: scope, path: .lan)
+        use.streamReconnect(.error, scope: scope, path: .lan)
+        use.streamReconnect(.liveness, scope: scope, path: .lan)
+        use.streamReconnect(.other, scope: scope, path: .lan)
+        use.pageLoad(.first, foreground: true, scope: other, path: .none)
+
+        // Still running: nothing pending yet.
+        XCTAssertEqual(use.pending(for: scope), [])
+
+        clock.now += 60
+        let report = try XCTUnwrap(use.pending(for: scope).first)
+        let decoded = try object(report)
+        XCTAssertEqual(decoded["page_loads"] as? Int, 7)
+        XCTAssertEqual(decoded["load_fg"] as? Int, 5)
+        XCTAssertEqual(decoded["load_bg"] as? Int, 2)
+        XCTAssertEqual(decoded["load_first_fg"] as? Int, 1)
+        XCTAssertNil(decoded["load_first_bg"])
+        XCTAssertEqual(decoded["load_process_ended_bg"] as? Int, 1)
+        XCTAssertNil(decoded["load_process_ended_fg"])
+        XCTAssertEqual(decoded["load_cut_while_loading_fg"] as? Int, 1)
+        XCTAssertEqual(decoded["load_stale_replacement_fg"] as? Int, 1)
+        XCTAssertEqual(decoded["load_return_fg"] as? Int, 1)
+        XCTAssertEqual(decoded["load_user_fg"] as? Int, 1)
+        XCTAssertEqual(decoded["load_other_bg"] as? Int, 1)
+        XCTAssertEqual(decoded["page_upgrade_reload"] as? Int, 1)
+        XCTAssertEqual(decoded["page_login_redirect"] as? Int, 1)
+        XCTAssertEqual(decoded["page_error_reload"] as? Int, 1)
+        XCTAssertEqual(decoded["stream_reconnects"] as? Int, 4)
+        XCTAssertEqual(decoded["stream_link_ended"] as? Int, 1)
+        XCTAssertEqual(decoded["stream_error"] as? Int, 1)
+        XCTAssertEqual(decoded["stream_liveness"] as? Int, 1)
+        XCTAssertEqual(decoded["stream_other"] as? Int, 1)
+
+        // Scope isolation and account change clear.
+        let theirs = try object(XCTUnwrap(use.pending(for: other).first))
+        XCTAssertEqual(theirs["page_loads"] as? Int, 1)
+        XCTAssertEqual(theirs["load_first_fg"] as? Int, 1)
+        XCTAssertNil(theirs["stream_reconnects"])
+        use.removeAll()
+        XCTAssertEqual(use.pending(for: scope), [])
+        XCTAssertEqual(use.pending(for: other), [])
+    }
 }
