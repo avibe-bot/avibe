@@ -30,6 +30,26 @@ owns protected departure, login continuation and consent. Recovery codes remain
 visible until explicitly acknowledged; subsequent continuation targets only the
 latest valid click. Failed exact-resource retirement blocks further delivery.
 
+## Window retirement settlement
+
+Every retirement entry point registers the exact AppWindow object before
+waiting: confirmed user close, candidate discard, observed destruction,
+invalidation and parent replacement. Registration is idempotent by object
+identity; labels only locate the native handle and never identify a result.
+An invalidation batch is registered synchronously under the registry lock.
+Waiters clone the registered objects, release that lock, and join each object's
+single cleanup owner. Parent replacement includes already-retiring objects
+belonging to the exact parent/physical receipt.
+
+The existing cleanup lock and cached result live with that object. A detached
+task publishes the result even if a waiting caller is cancelled. Failed work
+remains discoverable and is not retried. Success removes only that object's
+record and matching live/document indices; an old completion cannot remove a
+successor that reused its label. A destroyed or physical-only window without
+an observed WebView cleanup remains a failure, not evidence of erased data.
+User cancellation still starts no retirement. Store erasure, authentication
+and process-exit policy are unchanged.
+
 ## Evidence and provenance
 
 The implementation was validated at
