@@ -30,6 +30,7 @@ mod instance_credentials;
 mod instance_downloads;
 mod instance_passkeys;
 pub mod instance_store;
+mod mic_authorization;
 mod native_frame;
 mod notifications;
 mod pet;
@@ -2068,6 +2069,7 @@ fn build_main_window(
         .initialization_script(show_share::marker())
         .initialization_script(app_lock::MARKER)
         .initialization_script(app_lock::VOICE_MARKER)
+        .initialization_script(mic_authorization::marker_script())
         .initialization_script(window_return::DESKTOP_FOCUS_MARKER)
         .initialization_script(format!(
             "if (window.self === window.top) Object.defineProperty(window, '__AVIBE_DESKTOP_VERSION__', {{ value: {} }});",
@@ -2160,6 +2162,7 @@ fn build_main_child(
             .initialization_script(show_share::marker())
             .initialization_script(app_lock::MARKER)
             .initialization_script(app_lock::VOICE_MARKER)
+            .initialization_script(mic_authorization::marker_script())
             .initialization_script(window_return::DESKTOP_FOCUS_MARKER)
             .initialization_script(format!(
         "if (window.self === window.top) Object.defineProperty(window, '__AVIBE_DESKTOP_VERSION__', {{ value: {} }});",
