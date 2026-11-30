@@ -41,9 +41,11 @@ def link(engine, sid, now, *, owner=OWNER):
         return links.redeem(reg,owner,code,raw,None,now)
 
 
-@pytest.mark.parametrize('path', ['renew','sign_out','reinstall','promotion_after_seal'])
+@pytest.mark.parametrize('path', ['renew','sign_out','reinstall','promotion_after_seal','keep_installation','claim-after-return','pruned-return'])
 def test_first_epoch_only_after_proved_continuity(tmp_path, monkeypatch, seal_home, path):
     opts = ['--session-only'] if path=='promotion_after_seal' else []
+    if path in ('claim-after-return','pruned-return'):
+        opts = ['--'+path]
     released_home(tmp_path,'v3.2.9',monkeypatch,'released_schedule_items.py',*opts)
     source = seal_home()
     monkeypatch.setattr(device_channel_release,'SHIPS_V1',True)
@@ -59,6 +61,9 @@ def test_first_epoch_only_after_proved_continuity(tmp_path, monkeypatch, seal_ho
         with write(engine) as reg:
             device_registry.revoke_sid(reg,'signed',now+4000,now)
         signin('returning',now,installation='first')
+    elif path == 'keep_installation':
+        signin('sibling',now,installation='first')
+        device_registry.sign_out(OWNER.binding,OWNER.subject,owner=True,caller='signed',device_id=None,now=now,lifetime=4000)
     elif path=='reinstall':
         signin('returning',now,installation='replacement')
     if path=='renew':
@@ -69,17 +74,38 @@ def test_first_epoch_only_after_proved_continuity(tmp_path, monkeypatch, seal_ho
         foreign = link(engine,'other',now,owner=other)
         with write(engine) as reg:
             assert attach._get(reg,attach._key('epoch',foreign['link_epoch'])) is None
-    actual=link(engine,'signed' if path=='promotion_after_seal' else 'returning',now)
+    sid = ('signed' if path in ('promotion_after_seal','keep_installation','claim-after-return') else
+           'returned' if path=='pruned-return' else 'returning')
+    actual=link(engine,sid,now)
+    inherited = path in ('renew','keep_installation','claim-after-return','pruned-return')
     with write(engine) as reg:
-        assert bool(attach._get(reg,attach._key('epoch',actual['link_epoch']))) is (path=='renew')
+        assert bool(attach._get(reg,attach._key('epoch',actual['link_epoch']))) is inherited
+        if inherited:
+            from storage import device_request_store as queue
+            row, = links.read_links(reg, links.links.c.epoch == actual['link_epoch'], now)
+            target = schedule._target(row)
+            with source.mobile_store().transaction() as private:
+                attach.publish(reg, private, OWNER, row, now)
+                assert {i['id'] for i in queue.items(private,target,'alarm',now)} == {'a','b'}
+                if path == 'pruned-return':
+                    cancel,_ = queue.cancel_item(private,target,'alarm','a','source',now)
+                    claim, = queue.claim(private,target,now,allow_create=False,exclude=[],allowed=lambda _:True)['requests']
+                    payload = {k:claim[k] for k in ('id','item_id','generation','operation','lease_token')}
+                    payload['receipt'] = dict(contract=1,requestId=cancel['id'],operationId='a',kind='alarm',state='failed',
+                        systemIdentifier=None,fireAt=None,timeZone=None,authorization='authorized',error={'code':'item_not_found','message':'missing'})
+                    req,receipt,state,reason = schedule._result_evidence(private,row,payload)
+                    assert reason == 'item_not_managed'
+                    queue.settle(private,req,receipt=receipt,state=state,reason=reason,now=now)
+                    assert [i['id'] for i in queue.items(private,target,'alarm',now)] == ['b']
     with source.mobile_store().transaction(read_only=True) as db:
         assert db.execute("SELECT outcome FROM channel_legacy_items WHERE id='a'").fetchone()[0] == (
             'quarantine' if path=='promotion_after_seal' else 'staged')
 
 
-@pytest.mark.parametrize('first', ['create','cancel','show'])
+@pytest.mark.parametrize('first', ['create','cancel','show','mixed','quarantine','empty'])
 def test_first_foreground_operation_serializes_publication(tmp_path, monkeypatch, seal_home, first):
-    released_home(tmp_path,'v3.2.9',monkeypatch)
+    opts = {'mixed':['--mixed'], 'quarantine':['--session-only'], 'empty':['--empty']}.get(first, [])
+    released_home(tmp_path,'v3.2.9',monkeypatch,'released_schedule_items.py',*opts)
     from config.v2_config import V2Config
     V2Config.default().save()  # configuration of the disposable predecessor, never the desktop's
     src = seal_home()
@@ -87,6 +113,8 @@ def test_first_foreground_operation_serializes_publication(tmp_path, monkeypatch
     monkeypatch.setattr(device_channel_release,'SHIPS_V1',True)
     monkeypatch.setattr(inbox_events,'is_controller_process',lambda: True)
     attach.prepare(src, engine, now)
+    if first == 'quarantine':
+        describe('signed','first',now)
     linked=link(engine,'signed',now)
     did=linked['device_id']
     with write(engine) as reg:
@@ -103,7 +131,49 @@ def test_first_foreground_operation_serializes_publication(tmp_path, monkeypatch
     monkeypatch.setattr(schedule,'_release',partial(schedule._release,open_source=device_cutover.open_paired_source))
     monkeypatch.setattr(device_health_commands,'request_hint',partial(device_health_commands.request_hint,open_source=device_cutover.open_paired_source))
     ctx=schedule.Invocation('source',AuthorizationContext(instance_role='owner'))
+    if first in ('empty','quarantine'):
+        def uninitialized():
+            with engine.connect() as reg:
+                assert schedule._incarnation(reg) is None
+            store = src.existing_store()
+            assert (store is None) is (first == 'empty')
+            if store:
+                with store.transaction(read_only=True) as db:
+                    assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='channel_identity'").fetchone()
+        uninitialized()
+        assert schedule.list_items(ctx,'alarm',device=did) == {'items':[]}
+        for action,reason in [(lambda:schedule.show_request(ctx,'a'),'request_not_found'),
+                              (lambda:schedule.cancel_item(ctx,'alarm','a'),'item_not_found')]:
+            with pytest.raises(MobileError,match=reason) as exc:
+                action()
+            assert exc.value.status == 404
+        with pytest.raises(MobileError,match='fire_time_in_past'):
+            devices.create_request(ctx,'alarm.create',dict(at='2020-01-01T00:00:00Z',title='Not admitted'),device=did)
+        uninitialized()
+        manifest = src.baseline/'manifest'
+        missing = manifest.with_name('held-manifest')
+        manifest.rename(missing)
+        try:
+            with pytest.raises(MobileError,match='private_storage_unavailable'):
+                schedule.list_items(ctx,'alarm',device=did)
+        finally:
+            missing.rename(manifest)
+        uninitialized()
+        return
     store=src.mobile_store()
+    if first == 'mixed':
+        with store.transaction() as db:
+            assert db.execute("SELECT outcome FROM channel_legacy_items WHERE id='bad-seal'").fetchone()[0]=='quarantine'
+            db.execute("UPDATE channel_legacy_items SET args='{}' WHERE id='bad-publication'")
+        listed = schedule.list_items(ctx,'alarm')['items']
+        assert {i['id']:i['title'] for i in listed} == {'a':'Buy eggs\nand\tmilk','b':'Shared'}
+        with pytest.raises(MobileError):
+            devices.create_request(ctx,'alarm.create',dict(title='Buy eggs\nand\tmilk',at=listed[0]['fire_at']),device=did)
+        for key in ('a','b'):
+            assert schedule.cancel_item(ctx,'alarm',key)['request']['operation']=='alarm.cancel'
+        with store.transaction(read_only=True) as db:
+            assert db.execute("SELECT publication FROM channel_legacy_items WHERE id='bad-publication'").fetchone()[0]=='quarantine'
+        return
     with store.transaction(read_only=True) as db:
         args=json.loads(db.execute("SELECT args FROM channel_legacy_items WHERE id='a'").fetchone()[0])
     def command():

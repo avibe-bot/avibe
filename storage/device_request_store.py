@@ -222,7 +222,15 @@ def _schedule_args(args):
 def _decode_item(row, args):
     text(row['id'])  # copied OS operation ids are not necessarily generated dreq_ ids
     _need(row['capability'] in {'alarm', 'reminder'} and row['state'] in {'pending', 'set', 'canceling', 'unknown', 'absent', 'unmanaged'})
-    _schedule_args(args)
+    if row['legacy_identifier'] is not None:
+        from storage import device_legacy_schedule_evidence as evidence
+        try:
+            evidence.identifier(row['legacy_identifier'], 'systemIdentifier')
+            evidence.schedule_args(args)
+        except evidence.BAD_VALUE:
+            raise MobileError('private_storage_unavailable', 503) from None
+    else:
+        _schedule_args(args)
     _stamp(row['updated'])
     _need(type(row['last_removal']) is int and row['last_removal'] >= 0)
     if row['origin_session'] is not None or row['origin_intent'] is not None:
@@ -465,14 +473,21 @@ def request_dedup(target, operation, args, session):
     return hashlib.sha256(_json(identity).encode()).hexdigest()
 
 
+def with_item_state(request, item):
+    """One public projection for a create and its independently changing item."""
+    if item and item['state'] in ('unknown', 'canceling', 'unmanaged'):
+        return {**dict(request), 'item_state': 'unknown' if item['state'] == 'unmanaged' else item['state']}
+    return request
+
+
 def retained_create(item, target):
     """The terminal request witness stays private; a managed legacy item has one actionable public ID."""
     _need(item['origin_request'] is not None)
     facts = json.loads(item['origin_request'])
-    return dict(id=item['id'] if item['legacy_identifier'] is not None else facts['id'],
+    return with_item_state(dict(id=item['id'] if item['legacy_identifier'] is not None else facts['id'],
                 operation=facts['operation'], device_id=target.device_id, device_name=facts['device'], state=facts['state'],
                 reason=facts.get('reason'), notified=facts['notified'], args=item['args'], session_id=item['origin_session'],
-                continuation='none', waiter=None)
+                continuation='none', waiter=None), item)
 
 
 def _create_decision(db, target, operation, args, session, now):
@@ -490,9 +505,7 @@ def _create_decision(db, target, operation, args, session, now):
             if old is None:
                 # Never recreate just because the seven-day request history was collected.
                 old = retained_create(match, target)
-            if match['state'] in ('unknown','canceling','unmanaged'):
-                old = {**dict(old), 'item_state': 'unknown' if match['state'] == 'unmanaged' else match['state']}
-            return old, dedup, None
+            return with_item_state(old, match), dedup, None
     old = next(_rows(db, 'SELECT * FROM channel_requests WHERE dedup=?', (dedup,)), None)
     if old:
         _need(all(old[k] == v for k, v in _target_fields(target).items()) and old['operation'] == operation and
@@ -500,12 +513,16 @@ def _create_decision(db, target, operation, args, session, now):
         if managed:
             _need(_related_item(db, old) is not None)
         return old, dedup, None
+    return None, dedup, new_deadline(operation, args, now)
+
+
+def new_deadline(operation, args, now):
     deadline = now + (900 if operation == 'health.refresh' else 86400)
     if operation.endswith('.create'):
         deadline = min(deadline, datetime.fromisoformat(args['fire_at'].replace('Z', '+00:00')).timestamp())
         if deadline <= now:
             raise MobileError('fire_time_in_past', 409)
-    return None, dedup, deadline
+    return deadline
 
 
 def create(db, target: Target, operation: str, args: dict, session: str | None, now: float,

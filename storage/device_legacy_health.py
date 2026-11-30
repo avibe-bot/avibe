@@ -10,7 +10,7 @@ from sqlalchemy import select
 
 from storage import device_channel_registry as links, device_health_source as sources, device_request_store as queue
 from storage.device_legacy_cut import readonly, require
-from storage.models import device_health_links as associations, remote_device_sessions as sessions, state_meta
+from storage.models import device_health_links as associations, state_meta
 
 
 if TYPE_CHECKING:
@@ -52,10 +52,8 @@ def index_health(source: SealedSource, reg, owner: links.Owner) -> bool:
         if (not assoc or (assoc['binding'], assoc['subject'], assoc['device_id']) != scope or not assoc['linked_at'] or
                 assoc['cleanup_pending'] == 1 or links.device_registry.binding_retired(reg, owner.binding)):
             return False
-        if not reg.scalar(select(sessions.c.session_id).where(
-                sessions.c.binding == owner.binding, sessions.c.subject == owner.subject, sessions.c.device_id == device,
-                sessions.c.kind == 'iphone_app', sessions.c.identity_source == 'installation', sessions.c.expires_at > now).limit(1)):
-            return False
+        # A browser can expire while the enrolled installation is away. A live
+        # signed issuer/SID is required on redeem, not to index the frozen pair.
         require(sources.valid_digest(old['credential_hash']))
         if assoc['code_hash'] and (historical['code_hash'] != assoc['code_hash'] or frozen.execute(
                 'SELECT 1 FROM device_private_pairings WHERE code_hash=?', (assoc['code_hash'],)).fetchone()):

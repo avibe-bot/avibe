@@ -6,7 +6,7 @@ from pathlib import Path
 import sys
 
 
-def main(tree, home, *, promote=True):
+def main(tree, home, *, promote=True, scenario=''):
     assert Path.cwd() == Path.home() == home and Path(os.environ['AVIBE_HOME']) == home / 'instance'
     sys.path.insert(0, str(tree))
 
@@ -25,7 +25,7 @@ def main(tree, home, *, promote=True):
     engine = get_cached_sqlite_engine()
     now = datetime.now(timezone.utc)
     stamp = int(now.timestamp())
-    sid = 'signed'
+    sid = 'before-signout' if scenario == 'claim-after-return' else 'signed'
     identity = dict(browser_session_id=sid, sub='subject', auth_time=stamp, email='owner@example.invalid', exp=stamp+2000)
     registry.record_session('binding', identity, 'owner', dict(kind='iphone_app'), expires_at=stamp+4000, now=stamp, fresh=True)
     with engine.begin() as db:
@@ -37,8 +37,31 @@ def main(tree, home, *, promote=True):
     intent = dict(kind='alarm', title='Shared', time_zone='UTC', fire_at=(now+timedelta(days=1)).isoformat())
     outputs = {}
     # Nobody has reported an installation yet: one first claim must be promoted by the real registry writer.
-    for key in ('a','b','unregistered','late','removing','open'):
-        service.create_operation(**session, **intent, operation_id=key, now=now)
+    def return_phone():
+        nonlocal sid, viewer
+        with engine.begin() as db:
+            registry.revoke_sid(db, sid, stamp+4000, stamp)
+        sid = 'returned' if sid == 'signed' else 'signed'
+        registry.record_session('binding', {**identity, 'browser_session_id':sid}, 'owner', dict(kind='iphone_app'),
+                                expires_at=stamp+4000, now=stamp, fresh=True)
+        assert registry.describe_self('binding','subject',sid,dict(installation_id='first',kind='iphone_app',
+                                      display_name='Shared name',schedule_alias='ledger'),stamp) == 200
+        viewer = ('binding', 'subject', True, sid)
+
+    if scenario == 'empty':
+        assert registry.describe_self('binding','subject',sid,dict(installation_id='first',kind='iphone_app',
+                                      display_name='Shared name',schedule_alias='ledger'),stamp) == 200
+        return
+    keys = ['a','b','unregistered','late','removing','open']
+    if scenario == 'mixed':
+        keys[2:2] = ['bad-seal', 'bad-publication']
+    for key in keys:
+        item = {**intent, 'title':'Buy eggs\nand\tmilk'} if key == 'a' and scenario == 'mixed' else intent
+        service.create_operation(**session, **item, operation_id=key, now=now)
+        if scenario == 'claim-after-return' and key == 'a':
+            assert registry.describe_self('binding','subject',sid,dict(installation_id='first',kind='iphone_app',
+                                          display_name='Shared name',schedule_alias='ledger'),stamp) == 200
+            return_phone()
         if key == 'open':
             break
         c = service.claim_next(**phone, device_viewer=None if key=='unregistered' else viewer)
@@ -48,7 +71,8 @@ def main(tree, home, *, promote=True):
             service.cancel_operation(**session, operation_id=key, now=now)
         receipt = dict(contract=1, requestId=request['requestId'], operationId=key, kind='alarm', state='scheduled',
                        systemIdentifier='os-'+key, fireAt=request['fireAt'], timeZone='UTC', authorization='authorized', error=None)
-        service.record_receipt(**phone, lease_token=c['leaseToken'], receipt=receipt)
+        if key != 'late' or scenario != 'notice':
+            service.record_receipt(**phone, lease_token=c['leaseToken'], receipt=receipt)
         outputs[key] = request['requestId']
         if key == 'a' and promote:
             assert registry.describe_self('binding','subject',sid,dict(installation_id='first',kind='iphone_app',
@@ -61,8 +85,20 @@ def main(tree, home, *, promote=True):
     assert service.claim_next(**phone,device_viewer=viewer,allow_create=False)['request']['operationId']=='removing'
     # The unissued removal must not wipe out a confirmed set or reset its counter.
     service.cancel_operation(**session,operation_id='a',now=now)
+    if scenario == 'notice':
+        service.cancel_operation(**session, operation_id='unregistered', now=now)
+    if scenario == 'mixed':
+        with engine.begin() as db:
+            db.exec_driver_sql("UPDATE system_schedule_attempts SET receipt_json='{' WHERE operation_id='bad-seal'")
+    if scenario == 'pruned-return':
+        from storage import device_activity
+        return_phone()
+        device_activity.prune(engine, stamp + 91*86400)
+        with engine.connect() as db:
+            assert not db.exec_driver_sql("SELECT 1 FROM device_activity_events WHERE kind='signedOut'").first()
     (home/'ids.json').write_text(json.dumps(outputs))
 
 
 if __name__ == '__main__':
-    main(*(Path(s).resolve() for s in sys.argv[1:3]), promote='--session-only' not in sys.argv[3:])
+    main(*(Path(s).resolve() for s in sys.argv[1:3]), promote='--session-only' not in sys.argv[3:],
+         scenario=next((s[2:] for s in sys.argv[3:] if s != '--session-only'), ''))

@@ -11,6 +11,21 @@ from storage.models import agent_sessions, agent_runs, messages
 from tests.fixtures.device_legacy_upgrade import seal_home  # noqa: F401
 
 
+def test_schedule_notice_facts_do_not_require_attachment(tmp_path, monkeypatch, seal_home):
+    from tests.test_device_legacy_cut import released_home
+    from storage.device_legacy_cut import readonly, ATTEMPTS
+    released_home(tmp_path,'v3.2.9',monkeypatch,'released_schedule_items.py','--notice')
+    src = seal_home()
+    # Neither classification nor publication has run. Only the frozen timeline can tell us why.
+    facts = {n.request:n.reason for n in notices._schedules(src)}
+    with readonly(src.main) as main:
+        def attempt(key, action):
+            return main.execute(f'SELECT * FROM {ATTEMPTS} WHERE operation_id=? AND action=?',(key,action)).fetchone()
+        late = attempt('late','create')
+        assert late['claim_state']=='claimed' and late['receipt_json'] is None and late['request_id'] not in facts
+        assert facts[attempt('unregistered','cancel')['request_id']]=='schedule_remove_unissued_last_set'
+
+
 def test_notice_debt_is_exact_and_crash_safe(seal_home,monkeypatch):
     from storage import mobile_store
     monkeypatch.setattr(mobile_store,'publish_mobile_schedule_changed',lambda:None)

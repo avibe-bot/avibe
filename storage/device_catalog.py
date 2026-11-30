@@ -96,7 +96,7 @@ def _published_health(conn, rows, active, viewer, instance, owner_email, identit
         return
     from config.v2_config import V2Config
     from core.handlers.devices import _scope
-    from core.mobile_health_contract import MobileError
+    from core.mobile_health_contract import ChannelRegistryUnavailable, MobileError
     from storage import device_health_retirement as retire, device_health_source as sources
     try:
         scope = _scope(V2Config.load())
@@ -112,13 +112,20 @@ def _published_health(conn, rows, active, viewer, instance, owner_email, identit
             from storage.models import state_meta
             if conn.scalar(select(state_meta.c.key).where(state_meta.c.key == 'device.health.disconnect.'+legacy['mobile'])):
                 return
-            with paired_store.transaction(read_only=True) as private:
-                import time
-                proved = sources.legacy_device(conn, private, owner, legacy, time.time(), allow_ended=True)
+            from storage.device_cutover import CutoverNotReady
+            import sqlite3
+            import time
+            try:
+                with paired_store.transaction(read_only=True) as private:
+                    proved = sources.legacy_device(conn, private, owner, legacy, time.time(), allow_ended=True)
+            except (sqlite3.Error, OSError, CutoverNotReady):
+                proved = None  # only this optional private read failed; keep ordinary data and history
             if proved is not None:
                 for function in rows[legacy['device']]['functions']:
                     if function['kind'] == 'health':
                         function['legacy_health_awaiting_adoption'] = True
+    except ChannelRegistryUnavailable:
+        raise
     except MobileError:
         return  # no new Settings authority on unavailable evidence
     row = rows.get(grant.device) if grant else None

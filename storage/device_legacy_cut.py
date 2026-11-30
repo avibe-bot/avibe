@@ -8,14 +8,13 @@ from __future__ import annotations
 
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
-from datetime import datetime
 import json
 from pathlib import Path
 import sqlite3
 from typing import TYPE_CHECKING, Iterator
 
 from core.mobile_health_contract import MobileError
-from storage.system_schedule_service import _canonical_receipt, SystemScheduleServiceError
+from storage import device_legacy_schedule_evidence as evidence
 
 OPS = 'device_sealed_system_schedule_operations'
 ATTEMPTS = 'device_sealed_system_schedule_attempts'
@@ -62,41 +61,27 @@ class Classification:
     item: Item | None = None
 
 
-def _receipt(row, op):
-    if row['receipt_json'] is None:
-        return None
-    try:
-        value = _canonical_receipt(json.loads(row['receipt_json'])).payload
-    except (TypeError, ValueError, SystemScheduleServiceError) as exc:
-        raise MobileError('private_storage_unavailable', 503) from exc
-    require(row['lease_token'] and row['claim_state'] == 'settled' and
-            (value['requestId'], value['operationId'], value['kind']) ==
-            (row['request_id'], op['operation_id'], op['kind']) and
-            row['device_id'] == op['bound_device_id'])
-    return value
-
-
 def classify(db, witnesses, op) -> Classification:
-    """A readable lack of proof is a decision, not a failed scan. Do not advance clocks."""
+    """Bad values are an item-local disposition. SQL, schema and I/O errors still escape."""
+    try:
+        return _classify(db, witnesses, op)
+    except evidence.BAD_VALUE:
+        return Classification('quarantine')
+
+
+def _classify(db, witnesses, op):
     key = op['operation_id']
-    attempts = list(db.execute(f'SELECT * FROM {ATTEMPTS} WHERE operation_id=? ORDER BY action,generation', (key,)))
-    create = [a for a in attempts if a['action'] == 'create']
-    removes = [a for a in attempts if a['action'] == 'cancel']
-    require(len(create) == 1 and len(removes) + 1 == len(attempts) and create[0]['generation'] == 1)
-    create, = create
-    uncertain = False
-    removed = False
-    for a in attempts:
-        require(a['instance_id'] == op['instance_id'] and type(a['generation']) is int and a['generation'] >= 1 and
-                a['claim_state'] in ('pending', 'claimed', 'settled') and
-                (a['claim_state'] != 'claimed' or a['lease_token']))
-        receipt = _receipt(a, op)
-        if a['lease_token'] and not receipt:
-            uncertain = True
-        if a['action'] == 'cancel' and receipt and receipt['state'] == 'cancelled':
-            removed = True
+    for name in ('operation_id', 'session_id', 'instance_id'):
+        evidence.identifier(op[name], name)
+    evidence.released._kind(op['kind'])
+    args = {k: op[k] for k in ('title', 'fire_at', 'time_zone')}
+    evidence.schedule_args(args)
+    attempts = evidence.timeline(db, ATTEMPTS, op)
+    create, receipt = next(pair for pair in attempts if pair[0]['action'] == 'create')
+    removes = [(a, r) for a, r in attempts if a['action'] == 'cancel']
+    removed = any(r and r['state'] == 'cancelled' for _, r in removes)
+    uncertain = any(a['lease_token'] and not r for a, r in attempts)
     proof = witnesses.execute('SELECT * FROM device_schedule_links WHERE operation_id=?', (key,)).fetchone()
-    receipt = _receipt(create, op)
     if uncertain or (receipt and receipt['state'] == 'scheduled' and create['terminal_state'] == 'cancelled'):
         return Classification('quarantine')
     if not create['lease_token']:
@@ -106,7 +91,7 @@ def classify(db, witnesses, op) -> Classification:
     if not receipt or receipt['state'] != 'scheduled':
         # Some failed native outcomes still carry an OS identifier; never claim absence.
         return Classification('quarantine' if not receipt or receipt['systemIdentifier'] else 'not_set')
-    require(create['terminal_state'] == 'scheduled' and receipt['fireAt'] == op['fire_at'] and
+    evidence.expect(create['terminal_state'] == 'scheduled' and receipt['fireAt'] == op['fire_at'] and
             receipt['timeZone'] == op['time_zone'])
     if not proof or proof['schedule_probe_binding'] or not proof['registry_activity_id']:
         return Classification('quarantine')
@@ -114,22 +99,21 @@ def classify(db, witnesses, op) -> Classification:
     witness = witnesses.execute("SELECT 1 FROM remote_device_sessions WHERE binding=? AND subject=? AND device_id=? "
                                 "AND identity_source='installation' AND kind='iphone_app' AND schedule_alias=? LIMIT 1",
                                 (*scope, op['bound_device_id'])).fetchone()
-    detached = witnesses.execute("SELECT 1 FROM device_activity_events WHERE binding=? AND subject=? AND device_id=? "
-                                 "AND kind='signedOut' AND at>=? LIMIT 1",
-                                 (*scope, int(datetime.fromisoformat(create['created_at']).timestamp()))).fetchone()
-    if not witness or detached:
+    if not witness:
         return Classification('quarantine')
-    return Classification('staged', Item(key, op['kind'], json.dumps({k: op[k] for k in ('title','fire_at','time_zone')}),
+    # Releases promote the first claim to this installation. The pruned activity feed
+    # is neither a detach ledger nor evidence that the OS still has the item.
+    since = evidence.released._parse_instant(create['created_at'], field='created_at')
+    return Classification('staged', Item(key, op['kind'], json.dumps(args),
                                         op['session_id'], create['request_id'], op['instance_id'], *scope,
                                         op['bound_device_id'], receipt['systemIdentifier'],
-                                        max((a['generation'] for a in removes), default=0),
-                                        int(datetime.fromisoformat(create['created_at']).timestamp())))
+                                        max((a['generation'] for a, _ in removes), default=0), int(since.timestamp())))
 
 
 _SCHEMA = '''CREATE TABLE IF NOT EXISTS channel_legacy_items (
  cut TEXT NOT NULL, id TEXT PRIMARY KEY, outcome TEXT NOT NULL,
  kind TEXT, args TEXT, session TEXT, request TEXT, instance TEXT, binding TEXT, subject TEXT,
- device TEXT, alias TEXT, identifier TEXT, removal INTEGER, since INTEGER
+ device TEXT, alias TEXT, identifier TEXT, removal INTEGER, since INTEGER, publication TEXT
 )'''
 
 

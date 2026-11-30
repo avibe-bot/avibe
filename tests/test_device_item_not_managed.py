@@ -26,6 +26,22 @@ def test_exact_v1_cancel_not_managed(flow, code,reason,listed):
     assert bool(devices.list_items(ctx,'alarm')['items']) is listed
     ensured = devices.create_request(ctx,'alarm.create',dict(title=original['title'],at=original['fire_at']))['request']
     assert ensured['id']==original['id'] and ensured['item_state']=='unknown'
+    assert devices.show_request(ctx,original['id'])['request']['item_state']=='unknown'
+    if not listed:
+        from core.handlers.device_schedule_admission import run_with_output
+        from storage.mobile_store import MobileStore
+        output = []
+        def flushed(value):
+            with MobileStore(existing_only=True).transaction(read_only=True) as private:
+                row = private.execute('SELECT waiter,continuation FROM channel_requests WHERE id=?',(original['id'],)).fetchone()
+                assert row['waiter'] and row['continuation']=='pending'
+            output.append(value['request'])
+        run_with_output(flushed, devices.create_request, ctx, 'alarm.create',
+                        dict(title=original['title'],at=original['fire_at']), wait=2)
+        assert output == [ensured]
+        with MobileStore(existing_only=True).transaction(read_only=True) as private:
+            assert tuple(private.execute('SELECT waiter,continuation FROM channel_requests WHERE id=?',
+                         (original['id'],)).fetchone())==(None,'consumed')
     retry = devices.cancel_item(ctx,'alarm',original['id'])['request']
     if listed:
         assert retry['id']!=cancel['id']

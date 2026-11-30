@@ -3,18 +3,20 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sqlite3
 
 from sqlalchemy import select
 from sqlalchemy.dialects.sqlite import insert
 
-from storage import device_channel_registry as registry, device_request_store as queue
+from storage import device_channel_registry as registry, device_request_store as queue, device_legacy_schedule_evidence as evidence
+from core.mobile_health_contract import MobileError
 from typing import TYPE_CHECKING
 
-from storage.device_legacy_cut import require, stage_items
+from storage.device_legacy_cut import OPS, require, stage_items
 
 if TYPE_CHECKING:
     from storage.device_cutover import SealedSource
-from storage.models import device_activity_events as events, state_meta
+from storage.models import state_meta
 
 ROOT = 'device.legacy.schedule.v1:'
 
@@ -43,14 +45,17 @@ def prepare(source: SealedSource, engine, now):
         groups = db.execute("SELECT binding,instance,subject,device,alias,count(*),min(since) FROM channel_legacy_items "
                             "WHERE cut=? AND outcome='staged' GROUP BY binding,instance,subject,device,alias",
                             (source.cut,)).fetchall()
-    if groups:
-        identity = queue.install(store)
+    if not groups:
         with engine.begin() as reg:
-            reg.exec_driver_sql('BEGIN IMMEDIATE')
-            _record(reg, 'device_channel_queue_incarnation_v1', identity, now)
-            _record(reg, ROOT + 'cut', source.cut, now)
-            for binding, instance, subject, device, alias, count, since in groups:
-                _record(reg, _key('target', binding, instance, subject, device, alias), [source.cut, count, since], now)
+            _record(reg, ROOT + 'no-targets', source.cut, now)
+        return
+    identity = queue.install(store)
+    with engine.begin() as reg:
+        reg.exec_driver_sql('BEGIN IMMEDIATE')
+        _record(reg, 'device_channel_queue_incarnation_v1', identity, now)
+        _record(reg, ROOT + 'cut', source.cut, now)
+        for binding, instance, subject, device, alias, count, since in groups:
+            _record(reg, _key('target', binding, instance, subject, device, alias), [source.cut, count, since], now)
 
 
 def bind_first_link(reg, owner, installation, epoch, now):
@@ -64,9 +69,8 @@ def bind_first_link(reg, owner, installation, epoch, now):
         return
     if _get(reg, _key('detached', owner.binding, subject, device)) is not None:
         return
-    cut, count, since = stage
-    if subject != owner.subject or reg.scalar(select(events.c.id).where(events.c.binding == owner.binding,
-            events.c.subject == subject, events.c.device_id == device, events.c.kind == 'signedOut', events.c.at >= since).limit(1)):
+    cut, count, _since = stage
+    if subject != owner.subject:
         return
     _record(reg, key + ':first', epoch, now)
     _record(reg, _key('epoch', epoch), [cut, count, alias, owner.pairing_epoch, owner.subject], now)
@@ -96,21 +100,57 @@ def publish(reg, db, owner, row, now):
     for item in db.execute("SELECT * FROM channel_legacy_items WHERE cut=? AND binding=? AND instance=? AND subject=? "
                            "AND device=? AND alias=? AND outcome='staged' ORDER BY id",
                            (cut, t.binding, t.instance, t.subject, t.device_id, alias)):
-        args = json.loads(item['args'])
-        op = item['kind'] + '.create'
-        summary = {**args, 'id':item['request'], 'operation':op, 'capability':item['kind'], 'device_id':t.device_id,
-                   'device':t.name, 'state':'done', 'notified':False}
-        intent = queue.request_dedup(t, op, args, item['session'])
-        db.execute("INSERT INTO channel_items(id,epoch,device_id,instance_id,subject,capability,args,state,updated,last_removal,"
-                   "origin_session,origin_intent,origin_request,legacy_identifier) VALUES(?,?,?,?,?,?,?,'set',?,?,?,?,?,?)",
-                   (item['id'],t.epoch,t.device_id,t.instance,t.subject,item['kind'],queue._json(args),now,item['removal'],
-                    item['session'],intent,queue._json(summary),item['identifier']))
-        decoded = queue.find_item(db, item['id'], **queue._scope(t))
-        require(decoded and decoded['legacy_identifier'] == item['identifier'] and decoded['last_removal'] == item['removal'])
         matched += 1
+        # Decode the proposed item, not a query returning storage errors disguised as a bad row.
+        # Losing the group, a table or the store still fails the whole transaction.
+        try:
+            args = queue._object(item['args'])
+            op = evidence.released._kind(item['kind']) + '.create'
+            summary = {**args, 'id':item['request'], 'operation':op, 'capability':item['kind'], 'device_id':t.device_id,
+                       'device':t.name, 'state':'done', 'notified':False}
+            candidate = dict(id=item['id'], epoch=t.epoch, device_id=t.device_id, instance_id=t.instance, subject=t.subject,
+                             capability=item['kind'], args=queue._json(args), state='set', updated=now, last_removal=item['removal'],
+                             origin_session=item['session'], origin_intent=queue.request_dedup(t, op, args, item['session']),
+                             origin_request=queue._json(summary), legacy_identifier=item['identifier'])
+            evidence.identifier(item['identifier'], 'systemIdentifier')
+            queue.decode_row(candidate, **queue._scope(t))
+        except (MobileError, *evidence.BAD_VALUE):
+            candidate = None
+        if candidate is None or db.execute('SELECT 1 FROM channel_items WHERE id=?', (item['id'],)).fetchone():
+            db.execute('UPDATE channel_legacy_items SET publication=? WHERE id=?', ('quarantine', item['id']))
+            continue
+        db.execute(f"INSERT INTO channel_items ({','.join(candidate)}) VALUES ({','.join(':'+k for k in candidate)})", candidate)
     require(matched == count)
     db.execute('INSERT OR IGNORE INTO channel_epochs VALUES(?,?,?,?,?)', (t.epoch,t.binding,t.instance,t.subject,t.device_id))
     db.execute('INSERT INTO channel_legacy_publications VALUES(?,?)', (t.epoch, cut))
+
+
+def require_empty_queue(reg, source, *, initializing=False):
+    """Marker absence alone is never an empty answer: check both paired sides."""
+    has_ops = reg.exec_driver_sql(f'SELECT 1 FROM {OPS} LIMIT 1').first() is not None
+    store = source.existing_store()
+    require(not has_ops or (store is not None and _get(reg, ROOT + 'no-targets') == source.cut))
+    require(_get(reg, ROOT + 'cut') is None)
+    if store is not None:
+        with store.transaction(read_only=True) as private:
+            has_queue = private.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name GLOB 'channel_*' "
+                                        "AND name NOT GLOB 'channel_legacy_*' LIMIT 1").fetchone()
+            if has_queue:
+                # Recover a private-only install after an interrupted first create. Never
+                # expose an empty answer or adopt an incarnation containing admitted work.
+                require(initializing)
+                identity = private.execute('SELECT incarnation FROM channel_identity WHERE singleton=1').fetchone()
+                require(identity)
+                queue.require_incarnation(private, identity[0])
+                for table in ('channel_epochs', 'channel_items', 'channel_requests', 'channel_pushes'):
+                    require(not private.execute(f'SELECT 1 FROM {table} LIMIT 1').fetchone())
+            if has_ops:
+                try:
+                    row = private.execute('SELECT outcome FROM channel_legacy_items WHERE cut=? LIMIT 1', (source.cut,)).fetchone()
+                    require(row and not private.execute("SELECT 1 FROM channel_legacy_items WHERE cut=? AND outcome='staged' LIMIT 1",
+                                                        (source.cut,)).fetchone())
+                except sqlite3.Error as exc:
+                    raise MobileError('private_storage_unavailable', 503) from exc
 
 
 def staged_target(reg, db, owner, item):

@@ -19,6 +19,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from core.mobile_health_contract import MobileError
 
+from storage import device_legacy_schedule_evidence as evidence
 from storage.device_cut_notice_text import TEXT
 from storage.device_legacy_cut import ATTEMPTS, OPS, readonly, require
 from storage.models import agent_sessions, messages, state_meta
@@ -40,28 +41,34 @@ class Notice:
 
 def _schedules(source):
     with readonly(source.main) as main:
-        for a in main.execute(f'SELECT a.*,o.kind,o.session_id FROM {ATTEMPTS} a JOIN {OPS} o USING(operation_id) '
-                              "WHERE a.claim_state IN ('pending','claimed') OR (a.action='create' AND a.terminal_state='cancelled' "
-                              "AND a.receipt_json IS NOT NULL)"):
-            if a['action'] == 'create':
-                if a['claim_state'] == 'settled':
-                    if json.loads(a['receipt_json'])['state'] != 'scheduled' or main.execute(
-                            f"SELECT 1 FROM {ATTEMPTS} WHERE operation_id=? AND action='cancel' AND receipt_json IS NOT NULL "
-                            "AND json_extract(receipt_json,'$.state')='cancelled'", (a['operation_id'],)).fetchone():
-                        continue  # not left uncertain by the cut
-                reason = 'schedule_create_unconfirmed' if a['lease_token'] else 'schedule_create_unissued'
-            elif a['lease_token']:
-                reason = 'schedule_remove_unconfirmed'
-            else:
-                reason = 'schedule_remove_unissued'
-                with source.mobile_store().transaction(read_only=True) as private:
-                    row = private.execute('SELECT outcome FROM channel_legacy_items WHERE id=? AND cut=?',
-                                          (a['operation_id'],source.cut)).fetchone()
-                    require(row)
-                    if row[0] == 'staged':
-                        reason += '_last_set'
-            require(re.fullmatch(r'ssr_(?:[A-Za-z0-9_-]{24}|[0-9a-f]{32})',a['request_id']) and a['kind'] in ('alarm','reminder'))
-            yield Notice(a['request_id'],a['kind'],a['session_id'],reason)
+        for op in main.execute(f'SELECT * FROM {OPS} o WHERE EXISTS (SELECT 1 FROM {ATTEMPTS} a '
+                               "WHERE a.operation_id=o.operation_id AND (claim_state IN ('pending','claimed') OR "
+                               "(action='create' AND terminal_state='cancelled' AND receipt_json IS NOT NULL)))"):
+            try:
+                evidence.released._kind(op['kind'])
+                evidence.identifier(op['session_id'], 'session_id')
+                timeline = evidence.timeline(main, ATTEMPTS, op)
+            except evidence.BAD_VALUE:
+                continue  # no reliable recipient/fact for this item; leave siblings independent
+            create, scheduled = next(p for p in timeline if p[0]['action'] == 'create')
+            removals = [(a, r) for a, r in timeline if a['action'] == 'cancel']
+            removed = any(r and r['state'] == 'cancelled' for _, r in removals)
+            last_set = (scheduled and scheduled['state'] == 'scheduled' and create['terminal_state'] == 'scheduled'
+                        and (scheduled['fireAt'], scheduled['timeZone']) == (op['fire_at'], op['time_zone']))
+            for a, receipt in timeline:
+                if a['action'] == 'create':
+                    if removed or (a['claim_state'] == 'settled' and not (
+                            a['terminal_state'] == 'cancelled' and receipt and receipt['state'] == 'scheduled')):
+                        continue
+                    reason = 'schedule_create_unconfirmed' if a['lease_token'] else 'schedule_create_unissued'
+                elif a['claim_state'] == 'settled' or removed:
+                    continue
+                elif a['lease_token']:
+                    reason = 'schedule_remove_unconfirmed'
+                else:
+                    attempted = any(prev['generation'] < a['generation'] and prev['lease_token'] for prev, _ in removals)
+                    reason = 'schedule_remove_unissued_last_set' if last_set and not attempted else 'schedule_remove_unissued'
+                yield Notice(a['request_id'], op['kind'], op['session_id'], reason)
 
 
 def _health(source, now):
