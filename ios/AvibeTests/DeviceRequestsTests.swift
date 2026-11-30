@@ -1303,6 +1303,7 @@ final class DeviceRequestsTests: XCTestCase {
         }
         let first = await loop.reporter.consent(claim, metrics: ["steps"], approval: "a", notAfter: .distantFuture)
         XCTAssertEqual(first, .notSent)
+        XCTAssertEqual(loop.reporter.retryFloor(for: claim), clock.addingTimeInterval(600))
         let before = channel.requests.filter { $0.path == .consent }.count
         let held = await loop.reporter.consent(claim, metrics: ["steps"], approval: "a", notAfter: .distantFuture)
         XCTAssertEqual(held, .notSent, "under the instance's floor nothing goes out")

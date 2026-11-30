@@ -485,6 +485,22 @@
         }
       }
     },
+    "health.connection_failed_will_ask_again" : {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn't finish connecting. Avibe will ask again shortly."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "没能完成连接，稍后会再问你。"
+          }
+        }
+      }
+    },
     "health.cleanup_failed" : {
       "localizations": {
         "en": {

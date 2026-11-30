@@ -304,6 +304,11 @@ final class DeviceRequestReporter {
         loop?.isOpen(claim) ?? false
     }
 
+    /// The claim's instance retry floor, if one currently delays claims.
+    func retryFloor(for claim: DeviceRequestClaim) -> Date? {
+        loop?.retryFloor(for: claim)
+    }
+
     /// The request's receipt: kept until its instance has it. False when
     /// it could not be kept (the handler then keeps its own record).
     @discardableResult
@@ -355,6 +360,13 @@ final class DeviceRequestLoop {
     static let maxWait: TimeInterval = 3_600
     /// How long a lease handed back (or unreadable) is left out of claims.
     static let heldBackSeconds: TimeInterval = 30
+    /// Earliest deadline a Health connect request must outlive to return
+    /// after its hold-back and any instance retry floor with room to ask the
+    /// page for approval.
+    static func healthReturnCutoff(now: Date, retryFloor: Date?) -> Date {
+        let earliestClaim = max(now.addingTimeInterval(heldBackSeconds), retryFloor ?? .distantPast)
+        return earliestClaim.addingTimeInterval(HealthRequestClaim.approvalHeadroomSeconds)
+    }
     /// The terminal result states (contract L46): a receipt answered with
     /// one of them is settled.
     static let resultStates: Set<String> = ["done", "declined", "failed", "expired", "canceled"]
@@ -612,6 +624,10 @@ final class DeviceRequestLoop {
     fileprivate func isOpen(_ claim: DeviceRequestClaim) -> Bool {
         accountID() == claim.link.accountID && links.isCurrent(claim.link)
             && stopped[claim.link.instanceID]?.bearer != claim.link.bearer
+    }
+
+    fileprivate func retryFloor(for claim: DeviceRequestClaim) -> Date? {
+        notBefore[claim.link.instanceID]?.until
     }
 
     fileprivate func consent(
