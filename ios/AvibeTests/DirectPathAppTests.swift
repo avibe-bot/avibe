@@ -5862,6 +5862,52 @@ final class DirectPathAppTests: XCTestCase {
         XCTAssertEqual(store.preference(accountID: "account-1", origin: instance.serialized), reverted)
     }
 
+    /// 「仅直连和中继」 and the open runs out of time before its first load
+    /// while the device has a network: back to automatic, dated
+    /// (`reverted.from` direct), and opened again, automatic (never locked
+    /// out, #4460's rule B, for a timeout; the failed load is
+    /// `testAFailedOpenNeverLocksTheUserOutAndRetryTriesEveryWayIn`). Without
+    /// a network nothing is changed and the open ends at the list (state
+    /// table row 12): no rule fires without a way to the instance.
+    /// Protects the timeout's own wiring in `expireRuntimeOpenAttemptIfNeeded`
+    /// (`fallBackFromListener`, network-gated): the rules and clock tests
+    /// below the model, and the failure path, do not reach it.
+    @MainActor
+    func testDirectOnlyGoesBackToAutomaticWhenItsOpenRunsOutOfTime() async throws {
+        let network = StandInNetworkPath()
+        let timing = RuntimeOpenManualTiming()
+        let transport = StandInDirectTransport()
+        let app = try await makeApp(
+            directTransport: transport,
+            runtimeOpenTiming: timing,
+            networkPath: network
+        )
+        let store = DirectPathPreferenceStore(defaults: try XCTUnwrap(appDefaults))
+        store.set(DirectPathPreference(mode: .direct), accountID: "account-1", origin: instance.serialized)
+
+        // Out of time, without a network: unchanged, and to the list.
+        network.isSatisfied = false
+        _ = try await select("instance-1", in: app)
+        timing.advance(by: .seconds(60))
+        XCTAssertEqual(app.lastRuntimeOpenTermination?.reason, .timedOut)
+        XCTAssertEqual(app.route, .onboarding(.instances))
+        XCTAssertEqual(store.preference(accountID: "account-1", origin: instance.serialized).mode, .direct)
+
+        // Out of time, with a network: automatic, dated, opened again.
+        network.isSatisfied = true
+        _ = try await select("instance-1", in: app)
+        let timedOut = try XCTUnwrap(app.runtimeOpenAttempt).id
+        timing.advance(by: .seconds(60))
+        let reverted = store.preference(accountID: "account-1", origin: instance.serialized)
+        XCTAssertEqual(reverted.mode, .automatic)
+        XCTAssertEqual(reverted.reverted?.reason, .unreachable)
+        XCTAssertEqual(reverted.reverted?.from, .direct)
+        XCTAssertEqual(app.lastRuntimeOpenTermination?.reason, .replaced)
+        XCTAssertGreaterThan(try XCTUnwrap(app.runtimeOpenAttempt).id, timedOut)
+        _ = try await waitForBrowser("instance-1", in: app)
+        XCTAssertEqual(try XCTUnwrap(app.directPreferenceProvider).read(instance), reverted)
+    }
+
     /// 「仅直连和中继」 with the path controller that enforces it: the page may
     /// choose it, the answer says it takes effect now (`pendingRelaunch`
     /// false), the choice is kept, and the instance opens again where the
