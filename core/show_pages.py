@@ -21,6 +21,7 @@ from sqlalchemy.exc import IntegrityError
 from config import paths
 from config.v2_config import V2Config, config_file_lock
 from core.avibe_cloud import avibe_cloud_connect_guidance, base_public_url
+from core.live_database_files import require_non_database_file
 from core.show_router import default_show_router
 from core.show_runtime_failures import (
     ShowRuntimeFailureClass,
@@ -1840,6 +1841,7 @@ def _read_workspace_file_safely(path: Path, limit: int, *, cap: bool = False) ->
     """
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
+        require_non_database_file(path)
         fd = os.open(path, flags)
     except OSError:
         return None

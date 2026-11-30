@@ -96,3 +96,9 @@ def require_non_database_file(path: str | Path, *, dir_fd: int | None = None) ->
         raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), os.fspath(path)) from exc
     if store is not None:
         raise LiveDatabaseRead(store, selected)
+
+
+def read_non_database_bytes(path: str | Path) -> bytes:
+    selected = Path(path)
+    require_non_database_file(selected)
+    return selected.read_bytes()

@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Sequence
 
+from core.live_database_files import require_non_database_file
 from core.agent_core.harness.context import escape
 
 #: What each directory may hold, in order: the first readable one is that directory's file.
@@ -74,6 +75,7 @@ def _read(path: str) -> Optional[tuple[str, int, Optional[str]]]:
     try:
         if not os.path.isfile(path):
             return None
+        require_non_database_file(path)
         with open(path, "rb") as handle:
             size = os.fstat(handle.fileno()).st_size
             data = handle.read(len(_BOM) + LIMIT + 4)
@@ -103,6 +105,7 @@ def _git_paths(cwd: str) -> Optional[tuple[str, str]]:
         marker = os.path.join(directory, ".git")
         try:
             if os.path.isfile(marker):
+                require_non_database_file(marker)
                 with open(marker, encoding="utf-8", errors="replace") as handle:
                     content = handle.read(_GIT_LINE).strip()
                 if content.startswith("gitdir: "):
@@ -111,6 +114,7 @@ def _git_paths(cwd: str) -> Optional[tuple[str, str]]:
                         return None
                     common = os.path.join(git_dir, "commondir")
                     if os.path.exists(common):
+                        require_non_database_file(common)
                         with open(common, encoding="utf-8", errors="replace") as handle:
                             return directory, os.path.normpath(os.path.join(git_dir, handle.read(_GIT_LINE).strip()))
                     return directory, git_dir

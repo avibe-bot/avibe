@@ -16,6 +16,7 @@ from typing import Any, Callable, Sequence, TypeVar
 import yaml
 
 from config import paths
+from core.live_database_files import require_non_database_file
 from core.prompt_registry import RenderedPromptBlock, join_prompt_blocks, render_prompt_block
 
 try:
@@ -404,6 +405,7 @@ def _open_regular_file(path: str | Path, *, dir_fd: int | None = None) -> tuple[
         if before_path is not None and not stat.S_ISREG(before_path.st_mode):
             raise OSError(errno.EINVAL, "Skill file is not a regular file", raw_path)
 
+    require_non_database_file(raw_path, dir_fd=dir_fd)
     try:
         fd = os.open(raw_path, _regular_open_flags(), dir_fd=dir_fd)
     except (TypeError, NotImplementedError):

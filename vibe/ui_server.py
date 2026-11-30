@@ -56,6 +56,7 @@ from vibe.ui_compat import (
 
 from config import paths
 from config.v2_config import CONFIG_LOCK, V2Config
+from core.live_database_files import require_non_database_file
 from core.computer_use import (
     ComputerUseStatus,
     desktop_computer_use_shell_is_live,
@@ -15377,6 +15378,10 @@ def _registered_media_response(
     from core.media_types import is_inline_safe_type, resolve_media_row_type
 
     mime_type = resolve_media_row_type(row.get("content_type"), str(candidate))
+    try:
+        require_non_database_file(candidate)
+    except OSError:
+        return jsonify({"error": "not_found"}), 404
     response = send_file(candidate, mimetype=mime_type)
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Referrer-Policy"] = "no-referrer"
@@ -19039,6 +19044,10 @@ def _show_page_file_response(root: Path, asset_path: str):
     if not candidate.exists() or not candidate.is_file():
         return _show_page_file_not_found_response()
     mime_type, _ = mimetypes.guess_type(str(candidate))
+    try:
+        require_non_database_file(candidate)
+    except OSError:
+        return _show_page_file_not_found_response()
     response = send_file(candidate, mimetype=mime_type or "application/octet-stream")
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Referrer-Policy"] = "no-referrer"

@@ -5,6 +5,7 @@ long connection (``feishu_ws``) and are read by ``feishu_events``.
 """
 
 import asyncio
+from core.live_database_files import read_non_database_bytes
 from modules.agents.catalog import NATIVE_CLI_BACKENDS, display_name_for_backend
 import io
 import json
@@ -1096,13 +1097,12 @@ class FeishuBot(BaseIMClient):
     ) -> str:
         """Upload a local file to Feishu chat/thread."""
         try:
+            file_bytes = await asyncio.to_thread(read_non_database_bytes, file_path)
             token = await self._get_tenant_token()
             if not token:
                 raise RuntimeError("Failed to obtain tenant token for file upload")
 
             filename = os.path.basename(file_path)
-            with open(file_path, "rb") as f:
-                file_bytes = f.read()
 
             url = f"{self.config.api_base_url}/open-apis/im/v1/files"
             form = aiohttp.FormData()
@@ -1147,13 +1147,12 @@ class FeishuBot(BaseIMClient):
     ) -> str:
         """Upload a local image to Feishu as an image message."""
         try:
+            image_bytes = await asyncio.to_thread(read_non_database_bytes, file_path)
             token = await self._get_tenant_token()
             if not token:
                 raise RuntimeError("Failed to obtain tenant token for image upload")
 
             filename = os.path.basename(file_path)
-            with open(file_path, "rb") as f:
-                image_bytes = f.read()
 
             url = f"{self.config.api_base_url}/open-apis/im/v1/images"
             form = aiohttp.FormData()

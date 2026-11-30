@@ -1,4 +1,5 @@
 import asyncio
+from core.live_database_files import require_non_database_file
 from modules.agents.catalog import NATIVE_CLI_BACKENDS, display_name_for_backend
 import hashlib
 import json
@@ -1148,6 +1149,7 @@ class SlackBot(BaseIMClient):
         filename = os.path.basename(file_path)
         display_title = title or filename
 
+        await asyncio.to_thread(require_non_database_file, file_path)
         result = await self.web_client.files_upload_v2(
             channel=context.channel_id,
             thread_ts=context.thread_id,
