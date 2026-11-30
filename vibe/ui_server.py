@@ -10407,6 +10407,19 @@ async def device_health_clear(starlette_request: FastAPIRequest):
         viewer = _device_viewer()
 
         def clear():
+            if device_channel_release.SHIPS_V1:
+                from storage import device_health_retirement as retire
+                from storage.device_channel_registry import settings_writer
+                from core.handlers.device_health_transaction import changed
+                with _device_health_access(viewer, clearing=True) as (context, reg, _), admitted_health_command(context):
+                    if reg is None:
+                        with settings_writer() as reg:
+                            intent = retire.begin_erase(reg,caller='devices')
+                    else:
+                        intent = retire.begin_erase(reg,caller='devices')
+                retire.finish_erase(intent)
+                changed()
+                return {'ok':True, 'purged':True}
             with _device_health_access(viewer, clearing=True) as (context, _, _), admitted_health_command(context):
                 path = existing_mobile_store_path()
                 if path is None:
@@ -10451,12 +10464,15 @@ def device_function(device_id):
     kind = 'unlinkedHealth' if request.path.startswith('/api/devices/unlinked-health/') else request.path.split('/')[4]
     try:
         channel_writer = request.method != 'GET' and device_channel_release.SHIPS_V1
+        from contextlib import nullcontext
+        from config.v2_config import config_file_lock
+        channel_health = channel_writer and kind in ('health','unlinkedHealth')
         if channel_writer:
             from storage.device_channel_registry import settings_writer
             transaction = settings_writer()
         else:
             transaction = get_cached_sqlite_engine().begin()
-        with transaction as conn:
+        with (config_file_lock() if channel_health else nullcontext()), transaction as conn:
             now = int(time.time())
             if not channel_writer:
                 conn.exec_driver_sql('BEGIN' if request.method=='GET' else 'BEGIN IMMEDIATE')
@@ -10468,6 +10484,18 @@ def device_function(device_id):
                 result = {'function':feature}
             else:
                 result = device_catalog.change(conn,viewer,*scope,device_id,kind,request.json['on'] if request.method=='PUT' else False,now,health_identity=health_identity)
+                if channel_health:
+                    from storage import device_health_retirement as retire
+                    obligation = retire.pending_withdrawal(conn)
+        if channel_health:
+            from core.handlers.device_health_transaction import changed
+            from core.mobile_health_contract import MobileError
+            try:
+                retire.finish_withdrawal(obligation)
+            except MobileError as exc:
+                raise DeviceError(exc.code, exc.status) from None
+            finally:
+                changed()
         return jsonify(result)
     except DeviceError as exc:
         return jsonify({'error':exc.code}),exc.status

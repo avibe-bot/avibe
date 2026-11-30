@@ -67,7 +67,7 @@ def main(tree: Path, home: Path, phase: str):
         identity_path.write_text(json.dumps(phone))
         return
 
-    assert phase == 'resume' and mobile_store.mobile_store_path().is_file()
+    assert phase in {'resume','legacy-read','channel-read'} and mobile_store.mobile_store_path().is_file()
     from core import device_channel_release
     from core.handlers.mobile_health import current_identity
     from storage.db import get_cached_sqlite_engine
@@ -84,6 +84,33 @@ def main(tree: Path, home: Path, phase: str):
         association = db.execute(select(device_health_links).where(
             device_health_links.c.mobile_id == phone['device_id'])).mappings().one()
         assert association['subject'] == 'owner' and association['linked_at'] and not association['cleanup_pending']
+    if phase in {'legacy-read','channel-read'}:
+        store = mobile_store.MobileStore(existing_only=True)
+        def audits():
+            with store.transaction(read_only=True) as db:
+                return [tuple(r) for r in db.execute("SELECT at,caller,session_id,metrics,from_day,to_day,device_id,grouping "
+                    "FROM accesses WHERE operation='health.read' ORDER BY id")]
+        before = audits()
+        if phase == 'legacy-read':
+            from vibe import cli, cli_mobile
+            result = cli_mobile.execute(cli.build_parser().parse_args(['mobile','health','read','--metric','steps',
+                    '--from','2026-11-17','--to','2026-11-18','--max-age','1h']))
+            assert result.pop('kind') == 'mobile_health'
+        else:
+            from core.handlers import devices, mobile_health
+            from storage import device_health_source as sources
+            device_channel_release.SHIPS_V1 = True
+            # Model the explicit cutover's exact legacy index. Neither this
+            # index nor a native credential is created by the read itself.
+            with devices._live_transaction() as (reg, who, now, _):
+                mobile_health.reconcile_live_owner(store,owner,store.active_device(),True,reg,who.binding)
+                with store.transaction() as private:
+                    sources.index_legacy(reg,private,who,now)
+            result = devices.health_read(devices.invocation(),['steps'],start='2026-11-17',end='2026-11-18',max_age=3600)
+        assert audits()[:-1] == before and len(audits()) == len(before)+1
+        assert result['metrics']['steps']['items'][0]['value']['count'] == 987654321
+        (home / 'observed.json').write_text(json.dumps([result,audits()[-1]]))
+        return
     issued = native.post(mobile + 'binding-ticket', json={}, headers=headers)
     assert issued.status_code == 200 and issued.get_json()['health_binding_ticket']
     manifest = native.put(mobile + 'manifest', headers=headers, json=heart_manifest(['steps']))
