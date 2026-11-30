@@ -123,6 +123,7 @@ def _install_probe() -> None:
         "sql_total_ms": 0.0,
         "sql_begin_immediate": 0,
         "mobile_begin_immediate": 0,
+        "hook_errors": {},
     }
     known_query_ids: set[str] = set()
     pending_new_queries: dict[str, str] = {}
@@ -305,8 +306,10 @@ def _install_probe() -> None:
                 real_exec(module)
                 try:
                     targets[name](module)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    with lock:
+                        hook_errors: dict[str, str] = state["hook_errors"]  # type: ignore[assignment]
+                        hook_errors[name] = repr(exc)[:200]
 
             spec.loader.exec_module = exec_module  # type: ignore[method-assign]
             return spec
@@ -325,6 +328,7 @@ def _install_probe() -> None:
                 pending_new_queries.clear()
                 samples = list(pending_query_samples)
                 pending_query_samples.clear()
+                hook_errors = dict(state["hook_errors"])  # type: ignore[arg-type]
                 rec: dict[str, object] = {
                     "t": time.time(),
                     "pid": pid,
@@ -341,6 +345,8 @@ def _install_probe() -> None:
                     "mobile_begin_immediate": state["mobile_begin_immediate"],
                     "sql_events": events,
                 }
+                if hook_errors:
+                    rec["hook_errors"] = hook_errors
                 if new_q:
                     rec["new_queries"] = new_q
                 if tick % 5 == 0:

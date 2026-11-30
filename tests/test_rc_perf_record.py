@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import signal
 import sqlite3
 import subprocess
 from contextlib import contextmanager
@@ -62,6 +63,12 @@ def _sample_guest_raw(
     idle_ctrl_present: bool = True,
     load_ui_present: bool = True,
     load_ctrl_present: bool = True,
+    load_ui_sql_count: int = 420,
+    load_ctrl_sql_count: int = 90,
+    tabs: list[str] | None = None,
+    idle_window_s: float = 60.0,
+    vcpus: int = 4,
+    mem_mib: int = 3072,
 ) -> dict:
     verify_stdout = (
         "ok   published 30 show events + 30 bus events, 0 failures\n"
@@ -78,21 +85,21 @@ def _sample_guest_raw(
         "source_sha": sha,
         "source_sha_end": sha,
         "metadata_commit": sha,
-        "environment": {"vcpus": 4, "mem_mib": 3072, "kernel": "Linux 6.8.0", "loadavg": ["0.3", "0.2", "0.1"]},
+        "environment": {"vcpus": vcpus, "mem_mib": mem_mib, "kernel": "Linux 6.8.0", "loadavg": ["0.3", "0.2", "0.1"]},
         "db_row_counts": {"agent_sessions": 450, "messages": 12000, "agent_runs": 5000},
         "fixture_params": {
-            "tabs": ["owner_a1:0", "owner_a1:1", "owner_a2:2"],
+            "tabs": ["owner_a1:0", "owner_a1:1", "owner_a2:2"] if tabs is None else tabs,
             "cycles": cycles,
             "period_s": period_s,
             "warmup_s": 30.0,
             "tab_settle_s": 15.0,
-            "idle_window_s": 60.0,
+            "idle_window_s": idle_window_s,
             "load_window_s": load_window_s,
             "health_probe_hz": 2.0,
             "run_id": "rcperf",
         },
         "idle": {
-            "wall_s": 60.0,
+            "wall_s": idle_window_s,
             "ui_pid": 1234,
             "ui_pid_same_at_end": True,
             "ui_cpu_seconds": 0.9,
@@ -101,7 +108,8 @@ def _sample_guest_raw(
             "health": {"probe_hz": 2.0, "n": 120, "errors": 0, "p50_ms": 1.4, "p95_ms": 2.5, "max_ms": 5.1},
             "ui_telemetry": {
                 "present": idle_ui_present,
-                "wall_s": 60.0,
+                "wall_s": idle_window_s,
+                "opens_total": int(round(opens_idle * idle_window_s)) if idle_ui_present else None,
                 "opens_per_s": opens_idle if idle_ui_present else None,
                 "config_json_opens": 0 if idle_ui_present else None,
                 "config_json_opens_per_s": 0.0 if idle_ui_present else None,
@@ -112,6 +120,7 @@ def _sample_guest_raw(
                 "uncached_engines_per_s": 0.0 if idle_ui_present else None,
                 "sql_count": 120 if idle_ui_present else None,
                 "sql_total_ms": 42.0 if idle_ui_present else None,
+                "begin_immediate_total": int(round(bi_idle * idle_window_s)) if idle_ui_present else None,
                 "begin_immediate_per_s": bi_idle if idle_ui_present else None,
                 "mobile_begin_immediate": 0 if idle_ui_present else None,
                 "opens_by_kind": {"other": 96} if idle_ui_present else {},
@@ -119,8 +128,10 @@ def _sample_guest_raw(
             },
             "controller_telemetry": {
                 "present": idle_ctrl_present,
-                "wall_s": 60.0,
+                "wall_s": idle_window_s,
+                "opens_total": 0 if idle_ctrl_present else None,
                 "opens_per_s": 0.0 if idle_ctrl_present else None,
+                "begin_immediate_total": 0 if idle_ctrl_present else None,
                 "begin_immediate_per_s": 0.0 if idle_ctrl_present else None,
                 "uncached_engines_per_s": 0.0 if idle_ctrl_present else None,
                 "sql_count": 20 if idle_ctrl_present else None,
@@ -139,6 +150,7 @@ def _sample_guest_raw(
             "ui_telemetry": {
                 "present": load_ui_present,
                 "wall_s": load_window_s,
+                "opens_total": int(round(opens_load * 0.8 * load_window_s)) if load_ui_present else None,
                 "opens_per_s": round(opens_load * 0.8, 3) if load_ui_present else None,
                 "config_json_opens": 0 if load_ui_present else None,
                 "config_json_opens_per_s": 0.0 if load_ui_present else None,
@@ -147,8 +159,9 @@ def _sample_guest_raw(
                 "config_json_parses": 0 if load_ui_present else None,
                 "config_json_parses_per_s": 0.0 if load_ui_present else None,
                 "uncached_engines_per_s": 0.1 if load_ui_present else None,
-                "sql_count": 420 if load_ui_present else None,
+                "sql_count": load_ui_sql_count if load_ui_present else None,
                 "sql_total_ms": 210.5 if load_ui_present else None,
+                "begin_immediate_total": int(round(bi_load * 0.7 * load_window_s)) if load_ui_present else None,
                 "begin_immediate_per_s": round(bi_load * 0.7, 3) if load_ui_present else None,
                 "mobile_begin_immediate": 0 if load_ui_present else None,
                 "opens_by_kind": {"sqlite:vibe.sqlite": 30, "other": 650} if load_ui_present else {},
@@ -176,10 +189,12 @@ def _sample_guest_raw(
             "controller_telemetry": {
                 "present": load_ctrl_present,
                 "wall_s": load_window_s,
+                "opens_total": int(round(opens_load * 0.2 * load_window_s)) if load_ctrl_present else None,
                 "opens_per_s": round(opens_load * 0.2, 3) if load_ctrl_present else None,
+                "begin_immediate_total": int(round(bi_load * 0.3 * load_window_s)) if load_ctrl_present else None,
                 "begin_immediate_per_s": round(bi_load * 0.3, 3) if load_ctrl_present else None,
                 "uncached_engines_per_s": 0.0 if load_ctrl_present else None,
-                "sql_count": 90 if load_ctrl_present else None,
+                "sql_count": load_ctrl_sql_count if load_ctrl_present else None,
                 "sql_total_ms": 40.0 if load_ctrl_present else None,
                 "sql_by_id": (
                     {
@@ -614,7 +629,60 @@ def test_missing_probe_telemetry_is_unavailable_not_zero() -> None:
     md = perf.format_markdown_comparison(curr, prev)
     assert "| File opens/s (load) | n/a | 14.20 /s | n/a |" in md
     assert "| Growing-table full scans (SCAN / TEMP B-TREE) | n/a | 2 | n/a |" in md
-    assert "Warning: Probe telemetry incomplete for gh-v3.5.0rc4 (missing: idle.ui, load.controller)" in md
+    assert "Warning: Probe telemetry incomplete for gh-v3.5.0rc4 (idle.ui_missing, load.controller_missing)" in md
+
+
+def test_empty_window_hook_errors_and_zero_sql_under_load_are_incomplete() -> None:
+    # 1. Telemetry file has records, but none fall inside (200.0, 260.0] -> present=False (never 0.00 /s).
+    stale_records = [
+        {"t": 100.0, "opens_total": 50, "sql_count": 10, "sql_begin_immediate": 1, "mobile_begin_immediate": 0},
+        {"t": 120.0, "opens_total": 60, "sql_count": 12, "sql_begin_immediate": 2, "mobile_begin_immediate": 0},
+    ]
+    empty_win = guest_runner._summarize_role_telemetry(stale_records, 200.0, 260.0)
+    assert empty_win["present"] is False
+    assert empty_win["opens_per_s"] is None
+    assert empty_win["begin_immediate_per_s"] is None
+
+    # 2. A hook installation failure recorded in telemetry marks the window incomplete.
+    errored_records = [
+        {"t": 100.0, "opens_total": 10, "sql_count": 0, "hook_errors": {"storage.db": "RuntimeError('boom')"}},
+        {"t": 160.0, "opens_total": 20, "sql_count": 0, "hook_errors": {"storage.db": "RuntimeError('boom')"}},
+    ]
+    errored_win = guest_runner._summarize_role_telemetry(errored_records, 100.0, 160.0)
+    assert errored_win["present"] is False
+    assert errored_win["hook_errors"] == {"storage.db": "RuntimeError('boom')"}
+
+    # 3. sql_count == 0 under load marks load telemetry incomplete even if present=True,
+    #    and valid records include opens_total and sql_count beside the rates.
+    hashes = perf.FROZEN_HARNESS_SHA256
+    target = {"type": "worktree", "slug": "rc-perf", "project": "avr-wt-rc-perf", "instance": "avibe-wt-rc-perf"}
+    valid = perf.build_perf_record(
+        rc_tag="gh-v3.5.0rc3",
+        guest_raw=_sample_guest_raw(),
+        target_info=target,
+        harness_hashes=hashes,
+        recorded_at="2026-11-29T12:00:00Z",
+    )
+    assert valid["load"]["opens"]["opens_total"] == 852
+    assert valid["load"]["sqlite"]["sql_count"] == 510
+    assert valid["idle"]["opens"]["opens_total"] == 96
+    assert valid["idle"]["sqlite"]["sql_count"] == 140
+
+    zero_sql_load = perf.build_perf_record(
+        rc_tag="gh-v3.5.0rc4",
+        guest_raw=_sample_guest_raw(load_ui_sql_count=0, load_ctrl_sql_count=0),
+        target_info=target,
+        harness_hashes=hashes,
+        recorded_at="2026-11-30T12:00:00Z",
+    )
+    assert zero_sql_load["load"]["telemetry_present"]["complete"] is False
+    assert "zero_sql_under_load" in zero_sql_load["load"]["telemetry_present"]["reasons"]
+    assert zero_sql_load["metrics"]["file_opens_per_s_load"] is None
+    assert zero_sql_load["metrics"]["sqlite_begin_immediate_per_s_load"] is None
+    assert zero_sql_load["metrics"]["slowest_sql_ms"] is None
+    assert zero_sql_load["metrics"]["full_scan_count"] is None
+    md = perf.format_markdown_comparison(zero_sql_load, valid)
+    assert "load.zero_sql_under_load" in md
 
 
 def test_comparison_thresholds_noise_floor_and_one_line_callout() -> None:
@@ -883,3 +951,276 @@ def test_record_locks_target_holds_unheld_worktree_and_preserves_existing_hold(
     assert not any(ev.startswith("config_set:") for ev in events)
     assert events[0] == "lock_enter:avr-wt-rc-perf:blocking=False"
     assert events[-1] == "lock_exit:avr-wt-rc-perf"
+
+
+def test_compare_warns_on_tabs_idle_window_and_guest_vcpu_mem_mismatch() -> None:
+    hashes = perf.FROZEN_HARNESS_SHA256
+    target = {"type": "worktree", "slug": "rc-perf", "project": "avr-wt-rc-perf", "instance": "avibe-wt-rc-perf"}
+    prev = perf.build_perf_record(
+        rc_tag="gh-v3.5.0rc3",
+        guest_raw=_sample_guest_raw(
+            tabs=["owner_a1:0", "owner_a1:1", "owner_a2:2"],
+            idle_window_s=60.0,
+            vcpus=4,
+            mem_mib=3072,
+        ),
+        target_info=target,
+        harness_hashes=hashes,
+        recorded_at="2026-11-29T12:00:00Z",
+    )
+    curr = perf.build_perf_record(
+        rc_tag="gh-v3.5.0rc4",
+        guest_raw=_sample_guest_raw(
+            tabs=["owner_a1:0", "owner_a1:1"],
+            idle_window_s=30.0,
+            vcpus=2,
+            mem_mib=2048,
+        ),
+        target_info=target,
+        harness_hashes=hashes,
+        recorded_at="2026-11-30T12:00:00Z",
+    )
+    cmp = perf.compare_records(curr, prev)
+    joined = "\n".join(cmp.warnings)
+    assert "Idle window differs" in joined
+    assert "Simulated tab count differs" in joined
+    assert "Guest environment differs (vCPUs 2 vs 4, mem 2048 MiB vs 3072 MiB)" in joined
+
+
+def test_record_refuses_master_and_other_owner_hold(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # 1. Refuses --target master (both unheld and with --hold-owner) before touching Incus.
+    for extra in ([], ["--hold-owner", "release-lane"]):
+        rc = perf.main(["record", "--rc-tag", "gh-v3.5.0rc4", "--target", "master", *extra])
+        err = capsys.readouterr().err
+        assert rc == 1
+        assert "Refusing --target master" in err
+
+    # 2. Refuses worktree target held by a different owner without touching config/drop-in.
+    mutated: list[str] = []
+
+    @contextmanager
+    def fake_lock(repo_root, remote, project, *, dry_run, blocking=True):
+        yield
+
+    class NoMutateRunner:
+        def __init__(self, *, dry_run: bool = False) -> None:
+            self.dry_run = dry_run
+
+        def run(self, command, **kwargs):
+            mutated.append(" ".join(command))
+            return subprocess.CompletedProcess(list(command), 0, "", "")
+
+    monkeypatch.setattr(reg, "require_incus", lambda: None)
+    monkeypatch.setattr(reg, "target_update_lock", fake_lock)
+    monkeypatch.setattr(reg, "Runner", NoMutateRunner)
+    monkeypatch.setattr(
+        reg,
+        "instance_record",
+        lambda *a, **kw: {
+            "name": "avibe-wt-rc-perf",
+            "config": {
+                "user.avibe-regression.hold.owner": "other-lane",
+                "user.avibe-regression.hold.reason": "In progress",
+                "user.avibe-regression.hold.since": "2026-11-30T00:00:00Z",
+            },
+        },
+    )
+    rc_other = perf.main(
+        [
+            "record",
+            "--rc-tag",
+            "gh-v3.5.0rc4",
+            "--target",
+            "worktree",
+            "--slug",
+            "rc-perf",
+            "--hold-owner",
+            "my-lane",
+            "--out",
+            str(tmp_path / "out.json"),
+        ]
+    )
+    err_other = capsys.readouterr().err
+    assert rc_other == 1
+    assert "other-lane" in err_other
+    assert mutated == []
+
+
+def test_record_cleans_up_on_push_measure_sigterm_and_warns_on_cleanup_failures(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    @contextmanager
+    def fake_lock(repo_root, remote, project, *, dry_run, blocking=True):
+        yield
+
+    monkeypatch.setattr(reg, "require_incus", lambda: None)
+    monkeypatch.setattr(reg, "target_update_lock", fake_lock)
+    monkeypatch.setattr(reg, "instance_record", lambda *a, **kw: {"name": "avibe-wt-rc-perf", "config": {}})
+
+    # Case A: push fails before probe drop-in is installed -> temporary hold cleared, no drop-in rm.
+    events_a: list[str] = []
+
+    class PushFailRunner:
+        def __init__(self, *, dry_run: bool = False) -> None:
+            self.dry_run = dry_run
+
+        def run(self, command, **kwargs):
+            joined = " ".join(command)
+            if "config set" in joined:
+                events_a.append("hold:" + " ".join(c for c in command if "hold.owner=" in c))
+            if "cat > /home/avibe/rc4probe/workload.py" in joined:
+                raise reg.RegressionError("push failed")
+            if "rm -f /etc/systemd/system" in joined:
+                events_a.append("rm_dropin")
+            return subprocess.CompletedProcess(list(command), 0, "", "")
+
+    monkeypatch.setattr(reg, "Runner", PushFailRunner)
+    assert perf.main(["record", "--rc-tag", "gh-v3.5.0rc4", "--slug", "rc-perf", "--out", str(tmp_path / "a.json")]) == 1
+    assert "hold:user.avibe-regression.hold.owner=rc-perf:gh-v3.5.0rc4" in events_a
+    assert events_a[-1] == "hold:user.avibe-regression.hold.owner="
+    assert "rm_dropin" not in events_a
+
+    # Case B: measure raises after drop-in installed -> removes drop-in, restarts service, clears hold.
+    events_b: list[str] = []
+
+    class MeasureFailRunner:
+        def __init__(self, *, dry_run: bool = False) -> None:
+            self.dry_run = dry_run
+
+        def run(self, command, **kwargs):
+            joined = " ".join(command)
+            if "config set" in joined:
+                events_b.append("hold:" + " ".join(c for c in command if "hold.owner=" in c))
+            elif "guest_runner.py measure" in joined:
+                raise reg.RegressionError("measure failed")
+            elif "rm -f /etc/systemd/system" in joined:
+                events_b.append("rm_dropin")
+            elif "systemctl restart" in joined:
+                events_b.append("restart")
+            return subprocess.CompletedProcess(list(command), 0, "", "")
+
+    monkeypatch.setattr(reg, "Runner", MeasureFailRunner)
+    assert perf.main(["record", "--rc-tag", "gh-v3.5.0rc4", "--slug", "rc-perf", "--out", str(tmp_path / "b.json")]) == 1
+    assert "rm_dropin" in events_b
+    assert events_b[-1] == "hold:user.avibe-regression.hold.owner="
+    assert events_b.index("rm_dropin") < events_b.index("hold:user.avibe-regression.hold.owner=")
+
+    # Case C: SIGTERM during measure unwinds via SystemExit and cleans up drop-in + hold.
+    events_c: list[str] = []
+
+    class SigtermRunner:
+        def __init__(self, *, dry_run: bool = False) -> None:
+            self.dry_run = dry_run
+
+        def run(self, command, **kwargs):
+            joined = " ".join(command)
+            if "config set" in joined:
+                events_c.append("hold:" + " ".join(c for c in command if "hold.owner=" in c))
+            elif "guest_runner.py measure" in joined:
+                signal.raise_signal(signal.SIGTERM)
+            elif "rm -f /etc/systemd/system" in joined:
+                events_c.append("rm_dropin")
+            return subprocess.CompletedProcess(list(command), 0, "", "")
+
+    monkeypatch.setattr(reg, "Runner", SigtermRunner)
+    with pytest.raises(SystemExit) as exc_info:
+        perf.main(["record", "--rc-tag", "gh-v3.5.0rc4", "--slug", "rc-perf", "--out", str(tmp_path / "c.json")])
+    assert exc_info.value.code == 128 + int(signal.SIGTERM)
+    assert "rm_dropin" in events_c
+    assert events_c[-1] == "hold:user.avibe-regression.hold.owner="
+
+    # Case D: drop-in removal fails -> loud warning AND temporary hold is NOT released.
+    events_d: list[str] = []
+
+    class DropinRmFailRunner:
+        def __init__(self, *, dry_run: bool = False) -> None:
+            self.dry_run = dry_run
+
+        def run(self, command, **kwargs):
+            joined = " ".join(command)
+            if "config set" in joined:
+                events_d.append("hold:" + " ".join(c for c in command if "hold.owner=" in c))
+            elif "guest_runner.py measure" in joined:
+                raise reg.RegressionError("measure failed")
+            elif "rm -f /etc/systemd/system" in joined:
+                events_d.append("rm_dropin_failed")
+                return subprocess.CompletedProcess(list(command), 1, "", "permission denied")
+            return subprocess.CompletedProcess(list(command), 0, "", "")
+
+    capsys.readouterr()
+    monkeypatch.setattr(reg, "Runner", DropinRmFailRunner)
+    assert perf.main(["record", "--rc-tag", "gh-v3.5.0rc4", "--slug", "rc-perf", "--out", str(tmp_path / "d.json")]) == 1
+    err_d = capsys.readouterr().err
+    assert "WARNING: Failed to remove probe drop-in" in err_d
+    assert "Temporary hold left in place" in err_d
+    assert "hold:user.avibe-regression.hold.owner=" not in events_d
+
+
+def test_guest_measure_terminates_children_on_sigterm(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    terminated: list[tuple[str, int]] = []
+
+    class FakeProc:
+        def __init__(self, name: str) -> None:
+            self.name = name
+            self._rc: int | None = None
+
+        def poll(self) -> int | None:
+            return self._rc
+
+        def send_signal(self, sig: int) -> None:
+            terminated.append((self.name, int(sig)))
+            self._rc = -int(sig)
+
+        def wait(self, timeout: float | None = None) -> int:
+            return self._rc or 0
+
+        def kill(self) -> None:
+            self._rc = -9
+
+    def fake_popen(cmd, **kwargs):
+        label = "viewers" if "viewers.py" in " ".join(cmd) else "workload"
+        return FakeProc(label)
+
+    window_calls = 0
+
+    def fake_sample_window(**kwargs):
+        nonlocal window_calls
+        window_calls += 1
+        if window_calls == 2:
+            signal.raise_signal(signal.SIGTERM)
+        return {"wall_s": 1.0, "ui_telemetry": {"present": True, "sql_by_id": {}}, "controller_telemetry": {"present": True, "sql_by_id": {}}}
+
+    monkeypatch.setattr(guest_runner.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(guest_runner, "_run_sample_window", fake_sample_window)
+    monkeypatch.setattr(guest_runner, "_read_version_sha", lambda port: "abc123")
+    monkeypatch.setattr(guest_runner, "_read_metadata_commit", lambda: "abc123")
+    monkeypatch.setattr(guest_runner, "_read_db_row_counts", lambda p: {})
+
+    with pytest.raises(SystemExit) as exc_info:
+        guest_runner.main(
+            [
+                "measure",
+                "--warmup",
+                "0",
+                "--tab-settle",
+                "0",
+                "--idle-duration",
+                "1",
+                "--load-duration",
+                "1",
+                "--probe-out",
+                str(tmp_path / "probe_out"),
+            ]
+        )
+    assert exc_info.value.code == 128 + int(signal.SIGTERM)
+    assert ("workload", int(signal.SIGTERM)) in terminated
+    assert ("viewers", int(signal.SIGTERM)) in terminated

@@ -327,47 +327,66 @@ def _load_role_telemetry(probe_out: Path, role: str, pid: int | None) -> list[di
     return _read_jsonl(files[0]) if files else []
 
 
+def _empty_telemetry_summary(wall_s: float, *, hook_errors: dict[str, str] | None = None) -> dict[str, object]:
+    summary: dict[str, object] = {
+        "present": False,
+        "wall_s": round(max(0.0, wall_s), 3),
+        "opens_total": None,
+        "opens_per_s": None,
+        "config_json_opens": None,
+        "config_json_opens_per_s": None,
+        "v2config_loads": None,
+        "v2config_loads_per_s": None,
+        "config_json_parses": None,
+        "config_json_parses_per_s": None,
+        "uncached_engines": None,
+        "uncached_engines_per_s": None,
+        "sql_count": None,
+        "sql_total_ms": None,
+        "sql_begin_immediate": None,
+        "mobile_begin_immediate": None,
+        "begin_immediate_total": None,
+        "begin_immediate_per_s": None,
+        "opens_by_kind": {},
+        "sql_by_id": {},
+    }
+    if hook_errors:
+        summary["hook_errors"] = hook_errors
+    return summary
+
+
 def _summarize_role_telemetry(records: list[dict], t_start: float, t_end: float) -> dict[str, object]:
     if not records:
-        return {
-            "present": False,
-            "wall_s": round(max(0.0, t_end - t_start), 3),
-            "opens_total": None,
-            "opens_per_s": None,
-            "config_json_opens": None,
-            "config_json_opens_per_s": None,
-            "v2config_loads": None,
-            "v2config_loads_per_s": None,
-            "config_json_parses": None,
-            "config_json_parses_per_s": None,
-            "uncached_engines": None,
-            "uncached_engines_per_s": None,
-            "sql_count": None,
-            "sql_total_ms": None,
-            "sql_begin_immediate": None,
-            "mobile_begin_immediate": None,
-            "begin_immediate_total": None,
-            "begin_immediate_per_s": None,
-            "opens_by_kind": {},
-            "sql_by_id": {},
-        }
+        return _empty_telemetry_summary(t_end - t_start)
 
     ordered = sorted(records, key=lambda r: float(r.get("t", 0.0)))
     before = [r for r in ordered if float(r.get("t", 0.0)) <= t_start]
     in_window = [r for r in ordered if t_start < float(r.get("t", 0.0)) <= t_end + 1.5]
+    if not in_window:
+        return _empty_telemetry_summary(t_end - t_start)
+
+    hook_errors: dict[str, str] = {}
+    for rec in ordered:
+        errs = rec.get("hook_errors")
+        if isinstance(errs, dict):
+            for mod_name, detail in errs.items():
+                hook_errors[str(mod_name)] = str(detail)
+
     if before:
         base = before[-1]
-        end_rec = in_window[-1] if in_window else base
-    elif in_window:
+        end_rec = in_window[-1]
+    elif len(in_window) >= 2:
         base = in_window[0]
         end_rec = in_window[-1]
     else:
-        base = ordered[-1]
-        end_rec = ordered[-1]
+        return _empty_telemetry_summary(t_end - t_start, hook_errors=hook_errors)
 
     dt = float(end_rec.get("t", 0.0)) - float(base.get("t", 0.0))
     if dt <= 0.0:
-        dt = max(1e-3, t_end - t_start)
+        return _empty_telemetry_summary(t_end - t_start, hook_errors=hook_errors)
+
+    if hook_errors:
+        return _empty_telemetry_summary(dt, hook_errors=hook_errors)
 
     def _delta(key: str) -> int:
         return max(0, int(end_rec.get(key, 0)) - int(base.get(key, 0)))
@@ -863,149 +882,180 @@ def _cmd_setup(args: argparse.Namespace) -> int:
     return 0
 
 
+def _terminate_child(proc: subprocess.Popen[str] | None, *, sig: int = signal.SIGTERM, timeout: float = 10.0) -> None:
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        proc.send_signal(sig)
+    except OSError:
+        return
+    try:
+        proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+            proc.wait(timeout=5.0)
+        except OSError:
+            pass
+
+
 def _cmd_measure(args: argparse.Namespace) -> int:
     _require_frozen_port(int(args.port))
     probe_out = Path(args.probe_out)
     probe_out.mkdir(parents=True, exist_ok=True)
 
-    if args.warmup > 0:
-        time.sleep(args.warmup)
+    # Convert SIGTERM/SIGHUP into SystemExit so finally blocks always terminate
+    # child processes (viewers.py with --duration 0 and workload.py).
+    watched_sigs = [s for s in (signal.SIGTERM, getattr(signal, "SIGHUP", None)) if s is not None]
+    prev_handlers: dict[int, object] = {}
 
-    source_sha = _read_version_sha(args.port)
-    metadata_commit = _read_metadata_commit()
-    db_row_counts = _read_db_row_counts(SQLITE_STATE_PATH)
+    def _raise_on_signal(signum: int, _frame: object) -> None:
+        raise SystemExit(128 + signum)
 
-    # 1. Idle window (no simulated viewers, no workload)
-    idle_summary = _run_sample_window(
-        duration_s=args.idle_duration,
-        port=args.port,
-        probe_hz=args.probe_hz,
-        probe_out=probe_out,
-    )
+    for sig in watched_sigs:
+        prev_handlers[int(sig)] = signal.getsignal(sig)
+        signal.signal(sig, _raise_on_signal)
 
-    # 2. Load window: 3 simulated remote tabs (Workbench + Show + HMR) + frozen 30-tick workload
-    viewers_out = probe_out / f"viewers_{args.run_id}.json"
-    viewers_log = probe_out / f"viewers_{args.run_id}.log"
-    workload_out = probe_out / f"workload_{args.run_id}.json"
-
-    with viewers_log.open("w", encoding="utf-8") as vlog:
-        viewers_proc = subprocess.Popen(
-            [
-                PYTHON_BIN,
-                str(PROBE_ROOT / "viewers.py"),
-                "--tabs",
-                args.tabs,
-                "--duration",
-                "0",
-                "--out",
-                str(viewers_out),
-            ],
-            stdout=vlog,
-            stderr=subprocess.STDOUT,
-            text=True,
-        )
-
-    workload_proc: subprocess.Popen[str] | None = None
     try:
-        if args.tab_settle > 0:
-            time.sleep(args.tab_settle)
+        if args.warmup > 0:
+            time.sleep(args.warmup)
 
-        workload_proc = subprocess.Popen(
-            [
-                PYTHON_BIN,
-                str(PROBE_ROOT / "workload.py"),
-                "--cycles",
-                str(args.cycles),
-                "--period",
-                str(args.period),
-                "--run-id",
-                args.run_id,
-            ],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
+        source_sha = _read_version_sha(args.port)
+        metadata_commit = _read_metadata_commit()
+        db_row_counts = _read_db_row_counts(SQLITE_STATE_PATH)
 
-        load_summary = _run_sample_window(
-            duration_s=args.load_duration,
+        # 1. Idle window (no simulated viewers, no workload)
+        idle_summary = _run_sample_window(
+            duration_s=args.idle_duration,
             port=args.port,
             probe_hz=args.probe_hz,
             probe_out=probe_out,
         )
 
-        wl_stdout, wl_stderr = workload_proc.communicate(timeout=max(60.0, args.load_duration + 60.0))
-        workload_out.write_text(wl_stdout or "", encoding="utf-8")
+        # 2. Load window: 3 simulated remote tabs (Workbench + Show + HMR) + frozen 30-tick workload
+        viewers_out = probe_out / f"viewers_{args.run_id}.json"
+        viewers_log = probe_out / f"viewers_{args.run_id}.log"
+        workload_out = probe_out / f"workload_{args.run_id}.json"
+
+        with viewers_log.open("w", encoding="utf-8") as vlog:
+            viewers_proc = subprocess.Popen(
+                [
+                    PYTHON_BIN,
+                    str(PROBE_ROOT / "viewers.py"),
+                    "--tabs",
+                    args.tabs,
+                    "--duration",
+                    "0",
+                    "--out",
+                    str(viewers_out),
+                ],
+                stdout=vlog,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+
+        workload_proc: subprocess.Popen[str] | None = None
+        completed_load = False
         try:
-            workload_payload = json.loads((wl_stdout or "").strip() or "{}")
-        except json.JSONDecodeError:
-            workload_payload = {"parse_error": (wl_stderr or wl_stdout or "")[:300]}
+            if args.tab_settle > 0:
+                time.sleep(args.tab_settle)
+
+            workload_proc = subprocess.Popen(
+                [
+                    PYTHON_BIN,
+                    str(PROBE_ROOT / "workload.py"),
+                    "--cycles",
+                    str(args.cycles),
+                    "--period",
+                    str(args.period),
+                    "--run-id",
+                    args.run_id,
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+
+            load_summary = _run_sample_window(
+                duration_s=args.load_duration,
+                port=args.port,
+                probe_hz=args.probe_hz,
+                probe_out=probe_out,
+            )
+
+            wl_stdout, wl_stderr = workload_proc.communicate(timeout=max(60.0, args.load_duration + 60.0))
+            workload_out.write_text(wl_stdout or "", encoding="utf-8")
+            try:
+                workload_payload = json.loads((wl_stdout or "").strip() or "{}")
+            except json.JSONDecodeError:
+                workload_payload = {"parse_error": (wl_stderr or wl_stdout or "")[:300]}
+            completed_load = True
+        finally:
+            # Ignore termination signals briefly while reaping children so none are orphaned.
+            for sig in watched_sigs:
+                signal.signal(sig, signal.SIG_IGN)
+            _terminate_child(workload_proc, sig=signal.SIGTERM, timeout=10.0)
+            if completed_load:
+                time.sleep(2.0)
+            _terminate_child(viewers_proc, sig=signal.SIGTERM, timeout=15.0)
+            for sig in watched_sigs:
+                signal.signal(sig, _raise_on_signal)
+
+        verify_proc = subprocess.run(
+            [PYTHON_BIN, str(PROBE_ROOT / "verify_delivery.py"), str(workload_out), str(viewers_out)],
+            capture_output=True,
+            text=True,
+        )
+        try:
+            viewers_payload = json.loads(viewers_out.read_text(encoding="utf-8"))
+        except Exception:
+            viewers_payload = {}
+        hmr_checks = _verify_hmr_participation(workload_payload, viewers_payload)
+
+        active_query_ids: set[str] = set()
+        for tel_key in ("ui_telemetry", "controller_telemetry"):
+            tel = load_summary.get(tel_key)
+            if isinstance(tel, dict) and isinstance(tel.get("sql_by_id"), dict):
+                active_query_ids.update(str(k) for k in tel["sql_by_id"].keys())
+        sql_explain = _explain_window_queries(probe_out, active_query_ids)
+
+        result = {
+            "source_sha": source_sha,
+            "source_sha_end": _read_version_sha(args.port),
+            "metadata_commit": metadata_commit,
+            "environment": _read_environment(),
+            "db_row_counts": db_row_counts,
+            "fixture_params": {
+                "tabs": [t.strip() for t in args.tabs.split(",") if t.strip()],
+                "cycles": args.cycles,
+                "period_s": args.period,
+                "warmup_s": args.warmup,
+                "tab_settle_s": args.tab_settle,
+                "idle_window_s": args.idle_duration,
+                "load_window_s": args.load_duration,
+                "health_probe_hz": args.probe_hz,
+                "run_id": args.run_id,
+            },
+            "idle": idle_summary,
+            "load": load_summary,
+            "workload": workload_payload,
+            "verify_delivery": {
+                "returncode": verify_proc.returncode,
+                "stdout": verify_proc.stdout,
+                "stderr": verify_proc.stderr,
+                "hmr_checks": hmr_checks,
+            },
+            "sql_explain": sql_explain,
+        }
+        encoded = json.dumps(result, indent=2) + "\n"
+        if args.out:
+            Path(args.out).write_text(encoded, encoding="utf-8")
+        else:
+            sys.stdout.write(encoded)
+        return 0
     finally:
-        if workload_proc is not None and workload_proc.poll() is None:
-            workload_proc.terminate()
-            try:
-                workload_proc.wait(timeout=10.0)
-            except subprocess.TimeoutExpired:
-                workload_proc.kill()
-        time.sleep(2.0)
-        if viewers_proc.poll() is None:
-            viewers_proc.send_signal(signal.SIGTERM)
-            try:
-                viewers_proc.wait(timeout=15.0)
-            except subprocess.TimeoutExpired:
-                viewers_proc.kill()
-
-    verify_proc = subprocess.run(
-        [PYTHON_BIN, str(PROBE_ROOT / "verify_delivery.py"), str(workload_out), str(viewers_out)],
-        capture_output=True,
-        text=True,
-    )
-    try:
-        viewers_payload = json.loads(viewers_out.read_text(encoding="utf-8"))
-    except Exception:
-        viewers_payload = {}
-    hmr_checks = _verify_hmr_participation(workload_payload, viewers_payload)
-
-    active_query_ids: set[str] = set()
-    for tel_key in ("ui_telemetry", "controller_telemetry"):
-        tel = load_summary.get(tel_key)
-        if isinstance(tel, dict) and isinstance(tel.get("sql_by_id"), dict):
-            active_query_ids.update(str(k) for k in tel["sql_by_id"].keys())
-    sql_explain = _explain_window_queries(probe_out, active_query_ids)
-
-    result = {
-        "source_sha": source_sha,
-        "source_sha_end": _read_version_sha(args.port),
-        "metadata_commit": metadata_commit,
-        "environment": _read_environment(),
-        "db_row_counts": db_row_counts,
-        "fixture_params": {
-            "tabs": [t.strip() for t in args.tabs.split(",") if t.strip()],
-            "cycles": args.cycles,
-            "period_s": args.period,
-            "warmup_s": args.warmup,
-            "tab_settle_s": args.tab_settle,
-            "idle_window_s": args.idle_duration,
-            "load_window_s": args.load_duration,
-            "health_probe_hz": args.probe_hz,
-            "run_id": args.run_id,
-        },
-        "idle": idle_summary,
-        "load": load_summary,
-        "workload": workload_payload,
-        "verify_delivery": {
-            "returncode": verify_proc.returncode,
-            "stdout": verify_proc.stdout,
-            "stderr": verify_proc.stderr,
-            "hmr_checks": hmr_checks,
-        },
-        "sql_explain": sql_explain,
-    }
-    encoded = json.dumps(result, indent=2) + "\n"
-    if args.out:
-        Path(args.out).write_text(encoded, encoding="utf-8")
-    else:
-        sys.stdout.write(encoded)
-    return 0
+        for sig, handler in prev_handlers.items():
+            signal.signal(sig, handler)  # type: ignore[arg-type]
 
 
 def build_parser() -> argparse.ArgumentParser:

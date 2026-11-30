@@ -20,8 +20,10 @@ import json
 import os
 import re
 import shlex
+import signal
 import sys
 import textwrap
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -244,23 +246,42 @@ def _sum_opt_ints(a: int | None, b: int | None) -> int | None:
     return a + b
 
 
-def _build_window_section(raw_window: dict) -> dict[str, object]:
+def _build_window_section(raw_window: dict, *, require_sql_activity: bool = False) -> dict[str, object]:
     ui_tel = raw_window.get("ui_telemetry") if isinstance(raw_window.get("ui_telemetry"), dict) else {}
     ctrl_tel = (
         raw_window.get("controller_telemetry")
         if isinstance(raw_window.get("controller_telemetry"), dict)
         else {}
     )
-    ui_present = bool(ui_tel.get("present"))
-    ctrl_present = bool(ctrl_tel.get("present"))
-    complete = ui_present and ctrl_present
+    ui_hook_errors = ui_tel.get("hook_errors") if isinstance(ui_tel.get("hook_errors"), dict) else {}
+    ctrl_hook_errors = ctrl_tel.get("hook_errors") if isinstance(ctrl_tel.get("hook_errors"), dict) else {}
+    ui_present = bool(ui_tel.get("present")) and not ui_hook_errors
+    ctrl_present = bool(ctrl_tel.get("present")) and not ctrl_hook_errors
+
+    reasons: list[str] = []
+    if not ui_present:
+        reasons.append("ui_hook_error" if ui_hook_errors else "ui_missing")
+    if not ctrl_present:
+        reasons.append("controller_hook_error" if ctrl_hook_errors else "controller_missing")
+
+    ui_sql_count = _opt_int(ui_tel, "sql_count", ui_present)
+    ctrl_sql_count = _opt_int(ctrl_tel, "sql_count", ctrl_present)
+    total_sql_count = _sum_opt_ints(ui_sql_count, ctrl_sql_count)
+    if require_sql_activity and ui_present and ctrl_present and (total_sql_count or 0) == 0:
+        reasons.append("zero_sql_under_load")
+
+    complete = ui_present and ctrl_present and not reasons
 
     health = raw_window.get("health") if isinstance(raw_window.get("health"), dict) else {}
 
     ui_opens = _opt_float(ui_tel, "opens_per_s", ui_present)
     ctrl_opens = _opt_float(ctrl_tel, "opens_per_s", ctrl_present)
+    ui_opens_total = _opt_int(ui_tel, "opens_total", ui_present)
+    ctrl_opens_total = _opt_int(ctrl_tel, "opens_total", ctrl_present)
     ui_bi = _opt_float(ui_tel, "begin_immediate_per_s", ui_present)
     ctrl_bi = _opt_float(ctrl_tel, "begin_immediate_per_s", ctrl_present)
+    ui_bi_total = _opt_int(ui_tel, "begin_immediate_total", ui_present)
+    ctrl_bi_total = _opt_int(ctrl_tel, "begin_immediate_total", ctrl_present)
     ui_uncached = _opt_float(ui_tel, "uncached_engines_per_s", ui_present)
     ctrl_uncached = _opt_float(ctrl_tel, "uncached_engines_per_s", ctrl_present)
 
@@ -275,6 +296,7 @@ def _build_window_section(raw_window: dict) -> dict[str, object]:
             "ui": ui_present,
             "controller": ctrl_present,
             "complete": complete,
+            "reasons": reasons,
         },
         "health": {
             "probe_hz": health.get("probe_hz"),
@@ -293,25 +315,32 @@ def _build_window_section(raw_window: dict) -> dict[str, object]:
             "config_json_parses_per_s": _opt_float(ui_tel, "config_json_parses_per_s", ui_present),
         },
         "opens": {
-            "total_per_s": _sum_opt_floats(ui_opens, ctrl_opens),
+            "total_per_s": _sum_opt_floats(ui_opens, ctrl_opens) if complete else None,
+            "opens_total": _sum_opt_ints(ui_opens_total, ctrl_opens_total) if complete else None,
             "ui_per_s": ui_opens,
+            "ui_opens_total": ui_opens_total,
             "controller_per_s": ctrl_opens,
+            "controller_opens_total": ctrl_opens_total,
             "ui_by_kind": (ui_tel.get("opens_by_kind") or {}) if ui_present else {},
         },
         "sqlite": {
-            "begin_immediate_per_s": _sum_opt_floats(ui_bi, ctrl_bi),
+            "begin_immediate_per_s": _sum_opt_floats(ui_bi, ctrl_bi) if complete else None,
+            "begin_immediate_total": _sum_opt_ints(ui_bi_total, ctrl_bi_total) if complete else None,
             "ui_begin_immediate_per_s": ui_bi,
             "controller_begin_immediate_per_s": ctrl_bi,
             "mobile_begin_immediate": _opt_int(ui_tel, "mobile_begin_immediate", ui_present),
-            "uncached_engines_per_s": _sum_opt_floats(ui_uncached, ctrl_uncached),
-            "sql_count": _sum_opt_ints(
-                _opt_int(ui_tel, "sql_count", ui_present),
-                _opt_int(ctrl_tel, "sql_count", ctrl_present),
-            ),
-            "sql_total_ms": _sum_opt_floats(
-                _opt_float(ui_tel, "sql_total_ms", ui_present),
-                _opt_float(ctrl_tel, "sql_total_ms", ctrl_present),
-                decimals=2,
+            "uncached_engines_per_s": _sum_opt_floats(ui_uncached, ctrl_uncached) if complete else None,
+            "sql_count": total_sql_count if complete else None,
+            "ui_sql_count": ui_sql_count,
+            "controller_sql_count": ctrl_sql_count,
+            "sql_total_ms": (
+                _sum_opt_floats(
+                    _opt_float(ui_tel, "sql_total_ms", ui_present),
+                    _opt_float(ctrl_tel, "sql_total_ms", ctrl_present),
+                    decimals=2,
+                )
+                if complete
+                else None
             ),
         },
     }
@@ -343,8 +372,8 @@ def build_perf_record(
     explain_raw = guest_raw.get("sql_explain") if isinstance(guest_raw.get("sql_explain"), dict) else {}
     fixture_raw = guest_raw.get("fixture_params") if isinstance(guest_raw.get("fixture_params"), dict) else {}
 
-    idle_sec = _build_window_section(idle_raw)
-    load_sec = _build_window_section(load_raw)
+    idle_sec = _build_window_section(idle_raw, require_sql_activity=False)
+    load_sec = _build_window_section(load_raw, require_sql_activity=True)
     load_tel_complete = bool(load_sec["telemetry_present"]["complete"])  # type: ignore[index]
 
     ui_load_sql = _sql_map_from_tel(load_raw.get("ui_telemetry"))
@@ -452,8 +481,8 @@ def _to_number(value: object, *, is_integer: bool) -> float | int | None:
     return float(value)  # type: ignore[arg-type]
 
 
-def _missing_telemetry_roles(record: dict) -> list[str]:
-    missing: list[str] = []
+def _incomplete_telemetry_details(record: dict) -> list[str]:
+    details: list[str] = []
     for window in ("idle", "load"):
         sec = record.get(window)
         if not isinstance(sec, dict):
@@ -461,10 +490,15 @@ def _missing_telemetry_roles(record: dict) -> list[str]:
         tp = sec.get("telemetry_present")
         if not isinstance(tp, dict):
             continue
+        reasons = tp.get("reasons")
+        if isinstance(reasons, list) and reasons:
+            for reason in reasons:
+                details.append(f"{window}.{reason}")
+            continue
         for role in ("ui", "controller"):
             if tp.get(role) is False:
-                missing.append(f"{window}.{role}")
-    return missing
+                details.append(f"{window}.{role}")
+    return details
 
 
 def compare_records(current: dict, previous: dict | None = None) -> ComparisonResult:
@@ -509,18 +543,18 @@ def compare_records(current: dict, previous: dict | None = None) -> ComparisonRe
         )
 
     warnings: list[str] = []
-    cur_missing = _missing_telemetry_roles(current)
+    cur_missing = _incomplete_telemetry_details(current)
     if cur_missing:
         warnings.append(
             f"Probe telemetry incomplete for {current.get('rc_tag', 'this RC')} "
-            f"(missing: {', '.join(cur_missing)}); affected metrics shown as n/a."
+            f"({', '.join(cur_missing)}); affected metrics shown as n/a."
         )
     if previous is not None:
-        prev_missing = _missing_telemetry_roles(previous)
+        prev_missing = _incomplete_telemetry_details(previous)
         if prev_missing:
             warnings.append(
                 f"Probe telemetry incomplete for {previous.get('rc_tag', 'previous RC')} "
-                f"(missing: {', '.join(prev_missing)}); affected metrics shown as n/a."
+                f"({', '.join(prev_missing)}); affected metrics shown as n/a."
             )
         cur_fix = current.get("fixture") if isinstance(current.get("fixture"), dict) else {}
         prev_fix = previous.get("fixture") if isinstance(previous.get("fixture"), dict) else {}
@@ -537,6 +571,31 @@ def compare_records(current: dict, previous: dict | None = None) -> ComparisonRe
                 f"{previous.get('rc_tag', 'previous RC')}: {prev_win}s / {prev_cyc} ticks @ {prev_per}s); "
                 "do not compare raw totals directly."
             )
+        cur_idle_win = cur_fix.get("idle_window_s")
+        prev_idle_win = prev_fix.get("idle_window_s")
+        if cur_idle_win is not None and prev_idle_win is not None and cur_idle_win != prev_idle_win:
+            warnings.append(
+                f"Idle window differs ({current.get('rc_tag', 'this RC')}: {cur_idle_win}s vs "
+                f"{previous.get('rc_tag', 'previous RC')}: {prev_idle_win}s)."
+            )
+        cur_tabs = cur_fix.get("tabs")
+        prev_tabs = prev_fix.get("tabs")
+        if isinstance(cur_tabs, list) and isinstance(prev_tabs, list) and len(cur_tabs) != len(prev_tabs):
+            warnings.append(
+                f"Simulated tab count differs ({current.get('rc_tag', 'this RC')}: {len(cur_tabs)} tabs vs "
+                f"{previous.get('rc_tag', 'previous RC')}: {len(prev_tabs)} tabs)."
+            )
+        cur_env = current.get("environment") if isinstance(current.get("environment"), dict) else {}
+        prev_env = previous.get("environment") if isinstance(previous.get("environment"), dict) else {}
+        cur_vcpus, prev_vcpus = cur_env.get("vcpus"), prev_env.get("vcpus")
+        cur_mem, prev_mem = cur_env.get("mem_mib"), prev_env.get("mem_mib")
+        env_diffs: list[str] = []
+        if cur_vcpus is not None and prev_vcpus is not None and cur_vcpus != prev_vcpus:
+            env_diffs.append(f"vCPUs {cur_vcpus} vs {prev_vcpus}")
+        if cur_mem is not None and prev_mem is not None and cur_mem != prev_mem:
+            env_diffs.append(f"mem {cur_mem} MiB vs {prev_mem} MiB")
+        if env_diffs:
+            warnings.append(f"Guest environment differs ({', '.join(env_diffs)}).")
         for digest_key in ("workload_sha256", "viewers_sha256"):
             if cur_fix.get(digest_key) and prev_fix.get(digest_key) and cur_fix[digest_key] != prev_fix[digest_key]:
                 warnings.append(f"Harness digest {digest_key} changed between records.")
@@ -774,8 +833,8 @@ def _set_instance_hold_values(
     values: tuple[str, str, str],
     *,
     check: bool = True,
-) -> None:
-    runner.run(
+):
+    return runner.run(
         reg.incus(
             "config",
             "set",
@@ -788,7 +847,31 @@ def _set_instance_hold_values(
     )
 
 
+@contextmanager
+def _signals_to_system_exit():
+    """Convert SIGTERM/SIGHUP into SystemExit so finally cleanup runs on termination."""
+    watched = [s for s in (signal.SIGTERM, getattr(signal, "SIGHUP", None)) if s is not None]
+    prev_handlers: dict[int, object] = {}
+
+    def _raise_on_signal(signum: int, _frame: object) -> None:
+        raise SystemExit(128 + signum)
+
+    for sig in watched:
+        prev_handlers[int(sig)] = signal.getsignal(sig)
+        signal.signal(sig, _raise_on_signal)
+    try:
+        yield watched
+    finally:
+        for sig, handler in prev_handlers.items():
+            signal.signal(sig, handler)  # type: ignore[arg-type]
+
+
 def _cmd_record(args: argparse.Namespace) -> int:
+    if args.target != reg.WORKTREE_TARGET:
+        raise reg.RegressionError(
+            f"Refusing --target {args.target}: RC perf recording writes synthetic fixtures and restarts "
+            "the service; use an isolated --target worktree environment."
+        )
     if int(args.ui_port) != reg.DEFAULT_UI_PORT:
         raise ValueError(
             f"Unsupported --ui-port {args.ui_port}: frozen v3 viewers.py connects to container "
@@ -819,157 +902,207 @@ def _cmd_record(args: argparse.Namespace) -> int:
 
     # Hold target_update_lock across hold check, setup, measurement, and cleanup so no
     # concurrent `up`/`down`/`delete` or second recording can race on the target.
-    with reg.target_update_lock(repo_root, args.remote, target.project, dry_run=args.dry_run, blocking=False):
-        established_temp_hold = False
-        probe_installed = False
-        try:
-            existing_hold: str | None = None
-            if not args.dry_run:
-                rec = reg.instance_record(runner, args.remote, target.project, target.instance)
-                if rec is None:
-                    raise reg.RegressionError(
-                        f"Regression instance {target.instance} in project {target.project} does not exist. "
-                        "Start it first with scripts/incus_regression.py up."
-                    )
-                reg.require_mutation_hold(target, rec, args.hold_owner)
-                existing_hold = reg.describe_instance_hold(rec)
+    with _signals_to_system_exit() as watched_sigs:
+        with reg.target_update_lock(repo_root, args.remote, target.project, dry_run=args.dry_run, blocking=False):
+            established_temp_hold = False
+            probe_installed = False
+            try:
+                existing_hold: str | None = None
+                if not args.dry_run:
+                    rec = reg.instance_record(runner, args.remote, target.project, target.instance)
+                    if rec is None:
+                        raise reg.RegressionError(
+                            f"Regression instance {target.instance} in project {target.project} does not exist. "
+                            "Start it first with scripts/incus_regression.py up."
+                        )
+                    reg.require_mutation_hold(target, rec, args.hold_owner)
+                    existing_hold = reg.describe_instance_hold(rec)
 
-            # Long-running measurement work must hold its environment (AGENTS.md).
-            # For an unheld worktree target, establish a temporary owner hold and
-            # release only that temporary hold in finally (never clear a caller's hold).
-            if existing_hold is None and (args.dry_run and target.target != reg.MASTER_TARGET or not args.dry_run):
-                temp_owner = (args.hold_owner or "").strip() or f"rc-perf:{run_id}"
-                temp_reason = f"RC perf record ({args.rc_tag})"
-                temp_since = datetime.now(timezone.utc).isoformat()
-                _set_instance_hold_values(runner, args.remote, target, (temp_owner, temp_reason, temp_since))
-                established_temp_hold = True
+                # Long-running measurement work must hold its environment (AGENTS.md).
+                # For an unheld worktree target, establish a temporary owner hold and
+                # release only that temporary hold in finally (never clear a caller's hold).
+                if existing_hold is None:
+                    temp_owner = (args.hold_owner or "").strip() or f"rc-perf:{run_id}"
+                    temp_reason = f"RC perf record ({args.rc_tag})"
+                    temp_since = datetime.now(timezone.utc).isoformat()
+                    _set_instance_hold_values(runner, args.remote, target, (temp_owner, temp_reason, temp_since))
+                    established_temp_hold = True
 
-            # 1. Push frozen harness + probe scripts into guest /home/avibe/rc4probe.
-            _incus_exec(
-                runner,
-                args.remote,
-                target,
-                ["bash", "-lc", f"mkdir -p {shlex.quote(GUEST_PROBE_DIR)} {shlex.quote(GUEST_PROBE_OUT_DIR)}"],
-                timeout=30.0,
-            )
-            for filename in HARNESS_PUSH_FILES:
-                src = HARNESS_DIR / filename
-                dst = f"{GUEST_PROBE_DIR}/{filename}"
+                # 1. Push frozen harness + probe scripts into guest /home/avibe/rc4probe.
                 _incus_exec(
                     runner,
                     args.remote,
                     target,
-                    ["bash", "-lc", f"cat > {shlex.quote(dst)}"],
-                    input_bytes=src.read_bytes(),
+                    ["bash", "-lc", f"mkdir -p {shlex.quote(GUEST_PROBE_DIR)} {shlex.quote(GUEST_PROBE_OUT_DIR)}"],
                     timeout=30.0,
                 )
-            _incus_exec(
-                runner,
-                args.remote,
-                target,
-                ["chown", "-R", f"{reg.SERVICE_USER}:{reg.SERVICE_USER}", GUEST_PROBE_DIR],
-                timeout=30.0,
-            )
-
-            # 2. Ensure synthetic remote fixture & 3 Show pages exist (refuses to overwrite real pairing).
-            setup_cmd = (
-                f"{reg.VENV_DIR}/bin/python {GUEST_PROBE_DIR}/guest_runner.py setup "
-                f"--public-host {shlex.quote(args.public_host)} --port {int(args.ui_port)}"
-            )
-            _incus_exec(runner, args.remote, target, _guest_avibe_shell_cmd(setup_cmd), timeout=180.0)
-
-            # 3. Install temporary probe drop-in, restart service, run measurement.
-            dropin = _probe_dropin_content()
-            _incus_exec(
-                runner,
-                args.remote,
-                target,
-                [
-                    "bash",
-                    "-lc",
-                    f"rm -rf {shlex.quote(GUEST_PROBE_OUT_DIR)} && mkdir -p {shlex.quote(GUEST_PROBE_OUT_DIR)} "
-                    f"&& chown -R {reg.SERVICE_USER}:{reg.SERVICE_USER} {shlex.quote(GUEST_PROBE_OUT_DIR)} "
-                    f"&& mkdir -p {shlex.quote(SYSTEMD_DROPIN_DIR)} "
-                    f"&& cat > {shlex.quote(SYSTEMD_DROPIN_PATH)}",
-                ],
-                input_text=dropin,
-                timeout=30.0,
-            )
-            probe_installed = True
-            _incus_exec(runner, args.remote, target, ["systemctl", "daemon-reload"], timeout=30.0)
-            _incus_exec(runner, args.remote, target, ["systemctl", "restart", reg.SERVICE_NAME], timeout=90.0)
-            _wait_guest_health(runner, args.remote, target, int(args.ui_port))
-
-            guest_result_path = f"{GUEST_PROBE_OUT_DIR}/measure_{run_id}.json"
-            measure_cmd = (
-                f"{reg.VENV_DIR}/bin/python {GUEST_PROBE_DIR}/guest_runner.py measure "
-                f"--run-id {shlex.quote(run_id)} "
-                f"--port {int(args.ui_port)} "
-                f"--tabs {shlex.quote(args.tabs)} "
-                f"--cycles {int(args.cycles)} "
-                f"--period {float(args.period):g} "
-                f"--idle-duration {float(args.idle_duration):g} "
-                f"--load-duration {float(args.load_duration):g} "
-                f"--warmup {float(args.warmup):g} "
-                f"--tab-settle {float(args.tab_settle):g} "
-                f"--probe-hz {float(args.probe_hz):g} "
-                f"--probe-out {shlex.quote(GUEST_PROBE_OUT_DIR)} "
-                f"--out {shlex.quote(guest_result_path)}"
-            )
-            measure_timeout = (
-                float(args.warmup)
-                + float(args.idle_duration)
-                + float(args.tab_settle)
-                + float(args.load_duration)
-                + 180.0
-            )
-            _incus_exec(
-                runner,
-                args.remote,
-                target,
-                _guest_avibe_shell_cmd(measure_cmd),
-                timeout=measure_timeout,
-            )
-            proc = _incus_exec(
-                runner,
-                args.remote,
-                target,
-                ["cat", guest_result_path],
-                capture=True,
-                timeout=30.0,
-            )
-        finally:
-            try:
-                if probe_installed and not args.keep_probe:
+                for filename in HARNESS_PUSH_FILES:
+                    src = HARNESS_DIR / filename
+                    dst = f"{GUEST_PROBE_DIR}/{filename}"
                     _incus_exec(
                         runner,
                         args.remote,
                         target,
-                        ["rm", "-f", SYSTEMD_DROPIN_PATH],
-                        check=False,
+                        ["bash", "-lc", f"cat > {shlex.quote(dst)}"],
+                        input_bytes=src.read_bytes(),
                         timeout=30.0,
                     )
-                    _incus_exec(
-                        runner,
-                        args.remote,
-                        target,
-                        ["systemctl", "daemon-reload"],
-                        check=False,
-                        timeout=30.0,
-                    )
-                    _incus_exec(
-                        runner,
-                        args.remote,
-                        target,
-                        ["systemctl", "restart", reg.SERVICE_NAME],
-                        check=False,
-                        timeout=90.0,
-                    )
-                    if not args.dry_run:
-                        _wait_guest_health(runner, args.remote, target, int(args.ui_port))
+                _incus_exec(
+                    runner,
+                    args.remote,
+                    target,
+                    ["chown", "-R", f"{reg.SERVICE_USER}:{reg.SERVICE_USER}", GUEST_PROBE_DIR],
+                    timeout=30.0,
+                )
+
+                # 2. Ensure synthetic remote fixture & 3 Show pages exist (refuses to overwrite real pairing).
+                setup_cmd = (
+                    f"{reg.VENV_DIR}/bin/python {GUEST_PROBE_DIR}/guest_runner.py setup "
+                    f"--public-host {shlex.quote(args.public_host)} --port {int(args.ui_port)}"
+                )
+                _incus_exec(runner, args.remote, target, _guest_avibe_shell_cmd(setup_cmd), timeout=180.0)
+
+                # 3. Install temporary probe drop-in, restart service, run measurement.
+                dropin = _probe_dropin_content()
+                _incus_exec(
+                    runner,
+                    args.remote,
+                    target,
+                    [
+                        "bash",
+                        "-lc",
+                        f"rm -rf {shlex.quote(GUEST_PROBE_OUT_DIR)} && mkdir -p {shlex.quote(GUEST_PROBE_OUT_DIR)} "
+                        f"&& chown -R {reg.SERVICE_USER}:{reg.SERVICE_USER} {shlex.quote(GUEST_PROBE_OUT_DIR)} "
+                        f"&& mkdir -p {shlex.quote(SYSTEMD_DROPIN_DIR)} "
+                        f"&& cat > {shlex.quote(SYSTEMD_DROPIN_PATH)}",
+                    ],
+                    input_text=dropin,
+                    timeout=30.0,
+                )
+                probe_installed = True
+                _incus_exec(runner, args.remote, target, ["systemctl", "daemon-reload"], timeout=30.0)
+                _incus_exec(runner, args.remote, target, ["systemctl", "restart", reg.SERVICE_NAME], timeout=90.0)
+                _wait_guest_health(runner, args.remote, target, int(args.ui_port))
+
+                guest_result_path = f"{GUEST_PROBE_OUT_DIR}/measure_{run_id}.json"
+                measure_cmd = (
+                    f"{reg.VENV_DIR}/bin/python {GUEST_PROBE_DIR}/guest_runner.py measure "
+                    f"--run-id {shlex.quote(run_id)} "
+                    f"--port {int(args.ui_port)} "
+                    f"--tabs {shlex.quote(args.tabs)} "
+                    f"--cycles {int(args.cycles)} "
+                    f"--period {float(args.period):g} "
+                    f"--idle-duration {float(args.idle_duration):g} "
+                    f"--load-duration {float(args.load_duration):g} "
+                    f"--warmup {float(args.warmup):g} "
+                    f"--tab-settle {float(args.tab_settle):g} "
+                    f"--probe-hz {float(args.probe_hz):g} "
+                    f"--probe-out {shlex.quote(GUEST_PROBE_OUT_DIR)} "
+                    f"--out {shlex.quote(guest_result_path)}"
+                )
+                measure_timeout = (
+                    float(args.warmup)
+                    + float(args.idle_duration)
+                    + float(args.tab_settle)
+                    + float(args.load_duration)
+                    + 180.0
+                )
+                _incus_exec(
+                    runner,
+                    args.remote,
+                    target,
+                    _guest_avibe_shell_cmd(measure_cmd),
+                    timeout=measure_timeout,
+                )
+                proc = _incus_exec(
+                    runner,
+                    args.remote,
+                    target,
+                    ["cat", guest_result_path],
+                    capture=True,
+                    timeout=30.0,
+                )
             finally:
-                if established_temp_hold:
-                    _set_instance_hold_values(runner, args.remote, target, ("", "", ""), check=False)
+                # Ignore termination signals during cleanup so drop-in removal and hold release complete.
+                for sig in watched_sigs:
+                    signal.signal(sig, signal.SIG_IGN)
+                dropin_clean = True
+                try:
+                    if probe_installed and not args.keep_probe:
+                        res_rm = _incus_exec(
+                            runner,
+                            args.remote,
+                            target,
+                            ["rm", "-f", SYSTEMD_DROPIN_PATH],
+                            check=False,
+                            timeout=30.0,
+                        )
+                        if res_rm.returncode != 0:
+                            dropin_clean = False
+                            print(
+                                f"WARNING: Failed to remove probe drop-in {SYSTEMD_DROPIN_PATH} on "
+                                f"{target.project}/{target.instance} (exit {res_rm.returncode}); "
+                                "retaining temporary hold so the instrumented service is not reused silently.",
+                                file=sys.stderr,
+                            )
+                        res_reload = _incus_exec(
+                            runner,
+                            args.remote,
+                            target,
+                            ["systemctl", "daemon-reload"],
+                            check=False,
+                            timeout=30.0,
+                        )
+                        if res_reload.returncode != 0:
+                            dropin_clean = False
+                            print(
+                                f"WARNING: systemctl daemon-reload failed during cleanup on "
+                                f"{target.project}/{target.instance} (exit {res_reload.returncode}).",
+                                file=sys.stderr,
+                            )
+                        res_restart = _incus_exec(
+                            runner,
+                            args.remote,
+                            target,
+                            ["systemctl", "restart", reg.SERVICE_NAME],
+                            check=False,
+                            timeout=90.0,
+                        )
+                        if res_restart.returncode != 0:
+                            dropin_clean = False
+                            print(
+                                f"WARNING: Failed to restart {reg.SERVICE_NAME} during cleanup on "
+                                f"{target.project}/{target.instance} (exit {res_restart.returncode}).",
+                                file=sys.stderr,
+                            )
+                        elif not args.dry_run:
+                            try:
+                                _wait_guest_health(runner, args.remote, target, int(args.ui_port))
+                            except Exception as exc:
+                                print(
+                                    f"WARNING: {reg.SERVICE_NAME} did not pass /health after cleanup on "
+                                    f"{target.project}/{target.instance}: {exc}",
+                                    file=sys.stderr,
+                                )
+                finally:
+                    if established_temp_hold:
+                        if not dropin_clean:
+                            print(
+                                f"WARNING: Temporary hold left in place on {target.project}/{target.instance} "
+                                f"because probe drop-in {SYSTEMD_DROPIN_PATH} could not be removed.",
+                                file=sys.stderr,
+                            )
+                        else:
+                            res_rel = _set_instance_hold_values(
+                                runner, args.remote, target, ("", "", ""), check=False
+                            )
+                            if res_rel.returncode != 0:
+                                print(
+                                    f"WARNING: Failed to release temporary hold on "
+                                    f"{target.project}/{target.instance} (exit {res_rel.returncode}); "
+                                    "release manually with scripts/incus_regression.py release.",
+                                    file=sys.stderr,
+                                )
 
     if args.dry_run:
         print(f"[dry-run] Would write RC perf record to: {out_path}")
@@ -1023,7 +1156,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     rec_p = sub.add_parser("record", help="Run the 60 s window on an Incus regression target and write a JSON record.")
     rec_p.add_argument("--rc-tag", required=True, help="RC label/tag to record (e.g. gh-v3.5.0rc4).")
-    rec_p.add_argument("--target", choices=sorted(reg.TARGETS), default=reg.WORKTREE_TARGET)
+    rec_p.add_argument(
+        "--target",
+        default=reg.WORKTREE_TARGET,
+        help="Target type (only 'worktree' is allowed; 'master' is refused).",
+    )
     rec_p.add_argument("--slug", default=None, help="Worktree regression slug (for --target worktree).")
     rec_p.add_argument("--remote", type=reg.normalized_remote, default=None, help="Optional Incus remote name.")
     rec_p.add_argument("--hold-owner", default=None, help="Hold owner matching the target instance hold.")
