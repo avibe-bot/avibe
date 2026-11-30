@@ -964,10 +964,10 @@ def present_health(body: dict) -> dict:
         shown["refresh"] = present_request(shown["refresh"])
     texts = []
     if shown.get("connected") is False:
-        texts.append(HEALTH.error_next["not_connected"])
+        texts.append(next_for_error(HEALTH, "not_connected", {}))
     metrics = shown.get("metrics") if isinstance(shown.get("metrics"), dict) else {}
     if any(isinstance(value, dict) and value.get("confirmation_required") for value in metrics.values()):
-        texts.append(HEALTH.error_next["confirmation_required"])
+        texts.append(next_for_error(HEALTH, "confirmation_required", {}))
     if texts:
         shown["next"] = " ".join(texts)
     return shown

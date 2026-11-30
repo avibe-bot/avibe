@@ -371,3 +371,14 @@ def test_every_request_state_and_reason_has_a_filled_next():
                         continue
                     assert text is not None, (operation, state, reason)
                     assert_filled(text)
+
+
+def test_health_status_and_read_carry_connection_guidance(monkeypatch, capsys):
+    """A normal Health answer that is not connected, or has unconfirmed metrics, still prints with its next."""
+
+    service = FakeService(health_status={"connected": False},
+                          health_read={"metrics": {"hrv": {"items": [], "confirmation_required": True}}})
+    _code, status, _ = run(monkeypatch, capsys, "vibe device health status", service)
+    assert status["ok"] and "vibe device health connect" in status["next"]
+    _code, read, _ = run(monkeypatch, capsys, "vibe device health read --metric hrv", service)
+    assert read["ok"] and "Some metrics are not connected yet" in read["next"]
