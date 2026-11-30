@@ -83,6 +83,19 @@ _SELECTED_END = re.compile(r"Test Suite 'Selected tests' failed at \d{4}-\d\d-\d
 _EXECUTE_FAILED = "** TEST EXECUTE FAILED **"
 _DRIVER_ERROR = re.compile(r"^\s*(?:xcodebuild:\s*)?(?:fatal\s+)?error:", re.I)
 _FILE_ERROR = re.compile(r":\d+(?::\d+)?:\s*(?:fatal\s+)?error:", re.I)
+_OSLOG_STAMP = r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d+[+-]\d{4}"
+# WebKit's ProcessAssertion::acquireSync diagnostic in the iOS simulator ends
+# with ", error: (null)". Concurrent OSLog writes from the same host process
+# can splice a timestamped system record right before "error: (null)", leaving
+# that exact continuation on the next line where _DRIVER_ERROR would otherwise
+# misclassify it as an independent xcodebuild error.
+_SPLIT_PROCESS_ASSERTION = re.compile(
+    rf"^{_OSLOG_STAMP} (?P<host>[^\s\[\]]+\[\d+):\d+\] \[ProcessSuspension\] "
+    r"0x[0-9a-f]+ - ProcessAssertion::acquireSync "
+    r"Failed to acquire RBS assertion '[A-Za-z0-9 _-]+' "
+    r"for process with PID=\d+,(?P<space> ?)"
+    rf"{_OSLOG_STAMP} (?P=host):\d+\] (?P<body>\S.*)$"
+)
 ARTIFACT = "ios-simulator-stall"
 _RESTARTED = "Restarting after unexpected exit, crash, or test timeout"
 
@@ -128,6 +141,20 @@ def _wait_ran_out(error: str | None) -> bool:
     return bool(fixture) and float(fixture["seconds"]) >= BOOTSTRAP_STALL_SECONDS
 
 
+def _is_split_process_assertion_continuation(prev: str | None, curr: str) -> bool:
+    """Return True only when ``curr`` is the exact ``error: (null)`` tail of
+    a ``ProcessAssertion::acquireSync`` line interrupted on ``prev`` by a
+    timestamped OSLog record from the same host process.
+    """
+    if prev is None:
+        return False
+    match = _SPLIT_PROCESS_ASSERTION.fullmatch(prev)
+    if match is None or _DRIVER_ERROR.match(match["body"]):
+        return False
+    expected = "error: (null)" if match["space"] else " error: (null)"
+    return curr == expected
+
+
 def stalled_failures(lines: list[str], max_tests: int, *, selected: bool = False) -> tuple[list[_Case], str | None]:
     """Return the failed tests and ``None``, or ``[]`` and why they stand."""
     current: _Case | None = None
@@ -135,17 +162,23 @@ def stalled_failures(lines: list[str], max_tests: int, *, selected: bool = False
     erred: set[str] = set()
     ended = False
     driver_ended = False
+    prev_raw: str | None = None
     for line in lines:
+        raw = _ACTIONS_STAMP.sub("", line)
+        prev, prev_raw = prev_raw, raw
         error_of = _ERROR_OF.search(line)
         if selected:
-            record = _ACTIONS_STAMP.sub("", line).strip()
+            record = raw.strip()
             # A diagnostic belongs to the currently running method, not to a
             # name found somewhere in the finished bundle. Check even after
             # the first timeout: later in-window fallout is allowed, but a
             # late or cross-bundle assertion is an independent failure.
             if error_of and (current is None or error_of.groups() != (current.target, current.cls, current.method)):
                 return [], "XCTest error outside its own method execution"
-            if _DRIVER_ERROR.match(record) or (not error_of and _FILE_ERROR.search(record)):
+            if (
+                _DRIVER_ERROR.match(record)
+                and not _is_split_process_assertion_continuation(prev, raw)
+            ) or (not error_of and _FILE_ERROR.search(record)):
                 return [], f"independent xcodebuild error: {record}"
             if _SELECTED_END.fullmatch(record):
                 if ended or not failed or current is not None:
