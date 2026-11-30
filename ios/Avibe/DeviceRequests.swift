@@ -766,12 +766,20 @@ final class DeviceRequestLoop {
     /// not held back from the next exact claim of the same ID, so a banner
     /// that follows a decision that did not come up leaves it claimable by
     /// the tap. `operation` is the notification's: the gate depends on it
-    /// and the claim must be of it. True only when it was handed to its handler.
-    func claimExact(requestID: String, instanceID: String, operation: DeviceRequestOperation? = nil) async -> Bool {
+    /// and the claim must be of it. `target` is the account and origin of the
+    /// push registration the notification came through: the link resolved for
+    /// the instance must be that account's and at that origin, so a
+    /// notification for one instance never starts a claim on another. True
+    /// only when it was handed to its handler.
+    func claimExact(
+        requestID: String, instanceID: String, operation: DeviceRequestOperation? = nil,
+        target: (accountID: String, origin: String)? = nil
+    ) async -> Bool {
         guard requestID.hasPrefix("dreq_") || requestID.hasPrefix("ssr_") || requestID.hasPrefix("mreq_"),
               DeviceRequestClaim.validIdentifier(requestID) != nil,
               let accountID = accountID(),
               let link = links.use(accountID: accountID, instanceID: instanceID),
+              target.map({ $0.accountID == link.accountID && Self.sameOrigin($0.origin, link.origin) }) ?? true,
               stopped[instanceID]?.bearer != link.bearer,
               let claims = await claim(link, wait: 0, allowCreate: operation.map { exactPresentable(instanceID, $0) } ?? presentable(instanceID), requestID: requestID),
               // Exactly the request named, of the operation the notification
@@ -791,6 +799,18 @@ final class DeviceRequestLoop {
         let now = now()
         let ceiling = now.addingTimeInterval(Self.heldBackSeconds)
         return claim.leaseExpiresAt > now ? min(claim.leaseExpiresAt, ceiling) : ceiling
+    }
+
+    /// Whether two origins are the same scheme, host and port.
+    static func sameOrigin(_ a: String, _ b: String) -> Bool {
+        func parts(_ value: String) -> [String]? {
+            guard let url = URL(string: value), let scheme = url.scheme?.lowercased(), let host = url.host?.lowercased()
+            else { return nil }
+            let port = url.port ?? (scheme == "https" ? 443 : scheme == "http" ? 80 : 0)
+            return [scheme, host, String(port)]
+        }
+        guard let left = parts(a), let right = parts(b) else { return false }
+        return left == right
     }
 
     /// The leases `link` issued that a claim to it excludes: running ones

@@ -1183,21 +1183,41 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// How long a tap waits for its instance to open before it claims.
+    var deviceRequestTapOpenWait: Duration = .seconds(15)
+
     /// A tap on a request notification: it opens the request's instance, then
     /// claims exactly that request's ID over its link, which shows the native
     /// confirmation (or carries out a removal as a catch-up would). It is a
     /// way back to the pending request, never an action of its own: an old,
     /// duplicate or foreign ID claims nothing.
+    ///
+    /// A removal's tap performs the removal through the same path as when the
+    /// App is already open, with no second confirmation: Product's decision
+    /// (2026-11-30 17:09, via the #4510 lead). "A tap is never an OS write"
+    /// means the extension and the tap itself write nothing; the App's loop
+    /// does, on the claim.
+    ///
+    /// The claim is made only if the instance did open and no newer open
+    /// request (another tap, a shortcut) came meanwhile: a decision must not
+    /// appear late over something the person moved on to.
     func handleDeviceRequestTap(_ notice: DeviceRequestNotice) {
+        let before = instanceOpenRequest
         handlePushTap(PushNotificationTap(accountID: notice.accountID, instanceOrigin: notice.instanceOrigin, url: "/"))
+        let deadline = ContinuousClock.now.advanced(by: deviceRequestTapOpenWait)
         Task { @MainActor [weak self] in
             // Health's decision needs its instance open; a schedule's does not,
             // but the person asked to go there, so it is waited for (a while).
-            for _ in 0..<75 where self?.openDeviceInstanceID != notice.instanceID {
+            while let self, self.openDeviceInstanceID != notice.instanceID, ContinuousClock.now < deadline {
                 try? await Task.sleep(for: .milliseconds(200))
             }
-            _ = await self?.deviceRequests.claimExact(
-                requestID: notice.requestID, instanceID: notice.instanceID, operation: notice.operation
+            // This tap's own open is one request; a second one is newer.
+            guard let self, self.openDeviceInstanceID == notice.instanceID, self.instanceOpenRequest <= before + 1 else {
+                return
+            }
+            _ = await self.deviceRequests.claimExact(
+                requestID: notice.requestID, instanceID: notice.instanceID, operation: notice.operation,
+                target: (notice.accountID, notice.instanceOrigin)
             )
         }
     }
@@ -1206,11 +1226,17 @@ final class AppModel: ObservableObject {
     /// open instance's poll took it), or an exact claim puts it up within a
     /// moment. False leaves the banner, whose tap claims it again.
     func presentDeviceRequestInFront(_ notice: DeviceRequestNotice) async -> Bool {
-        func shown() -> Bool { systemScheduleConfirmation?.request.requestID == notice.requestID }
+        // The decision up is this notice's: its request, of its instance.
+        func shown() -> Bool {
+            systemScheduleConfirmation.map {
+                $0.request.requestID == notice.requestID && $0.request.instanceID == notice.instanceID
+            } ?? false
+        }
         guard notice.isCreate else { return false }
         if shown() { return true }
         guard await deviceRequests.claimExact(
-            requestID: notice.requestID, instanceID: notice.instanceID, operation: notice.operation
+            requestID: notice.requestID, instanceID: notice.instanceID, operation: notice.operation,
+            target: (notice.accountID, notice.instanceOrigin)
         ) else {
             return shown()
         }

@@ -61,9 +61,13 @@ final class DeviceRequestForeground {
 
     /// The presentation of `content` in front, or nil when it is not a
     /// request notification (the App's other rules apply). Only a create is
-    /// tried: a cancel or Health request stays a banner, which a tap answers.
+    /// tried: a removal or Health connect stays a banner, which a tap answers;
+    /// a Health refresh stays silent.
     func options(for content: UNNotificationContent, enabled: Bool) async -> UNNotificationPresentationOptions? {
         guard enabled, let notice = DeviceRequestNotice.parse(userInfo: content.userInfo) else { return nil }
+        // A refresh has no alert at all (Product): in front it stays silent, as
+        // every request notification did before this PR.
+        if notice.operation == .healthRefresh { return [] }
         guard notice.isCreate, let present else { return Self.bannerOptions }
         let sleep = sleep
         let patience = Self.patience

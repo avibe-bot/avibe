@@ -978,6 +978,26 @@ final class DirectPathAppTests: XCTestCase {
         XCTAssertNil(app.systemScheduleConfirmation)
     }
 
+    /// A tap's late claim is skipped when a newer open request came first: a
+    /// decision must not appear over something the person moved on to.
+    @MainActor
+    func testATapSupersededByANewerOpenClaimsNothingLate() async throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let platform = RuntimeSystemSchedulePlatform()
+        let (app, instance, _, channel, page) = try await claimedScheduleApp(now: now, platform: platform)
+        page.close()
+        let other = try await showRuntimePage(app, try await select("instance-2", in: app))
+        defer { other.close() }
+        app.deviceRequestTapOpenWait = .seconds(5)
+        let older = "dreq_00000000000000000000000000000047"
+        let newer = "dreq_00000000000000000000000000000048"
+        instance.enqueue(scheduleClaim("alarm.create", id: newer, item: newer, now: now))
+        app.handleDeviceRequestTap(requestNotice(.alarmCreate, older))
+        app.handleDeviceRequestTap(requestNotice(.alarmCreate, newer))
+        try await eventually(timeout: .seconds(10)) { !self.exactClaims(channel, for: newer).isEmpty }
+        XCTAssertTrue(exactClaims(channel, for: older).isEmpty, "the superseded tap claims nothing")
+    }
+
     // MARK: The old bridge once the App announces the channel (#4510 D1)
 
     /// With the switch on, the old bridge refuses a marked binding, and an

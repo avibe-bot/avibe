@@ -82,8 +82,7 @@ struct PushNotificationProcessor {
                 ciphertextData,
                 privateKey: privateKey.privateKey,
                 authSecret: record.authSecret
-            ),
-            generationStore.generation == record.accountGeneration
+            )
         else {
             return content
         }
@@ -93,14 +92,22 @@ struct PushNotificationProcessor {
            object["kind"] as? String == DeviceRequestPush.kind
         {
             // A request that fits nothing shows no request text at all.
-            guard let request = DeviceRequestPush.parse(object) else { return content }
-            return renderDeviceRequest(request, into: content, record: record, kid: kid)
+            guard let request = DeviceRequestPush.parse(object, now: currentTime),
+                  let candidate = content.mutableCopy() as? UNMutableNotificationContent
+            else {
+                return content
+            }
+            let rendered = renderDeviceRequest(request, into: candidate, record: record, kid: kid)
+            // Last, as the released path does: a sign-out during rendering
+            // leaves the untouched generic content, never the old account's text.
+            guard generationStore.generation == record.accountGeneration else { return content }
+            return rendered
         }
 
         guard let payload = try? JSONDecoder().decode(
             NativePushPayload.self,
             from: plaintext
-        ) else {
+        ), generationStore.generation == record.accountGeneration else {
             return content
         }
 
@@ -245,13 +252,15 @@ struct DeviceRequestPush: Equatable {
 
     /// nil when the payload fits nothing: not an allowlisted operation, no
     /// valid request or instance ID, or a tag that is not the request's.
-    static func parse(_ object: [String: Any]) -> DeviceRequestPush? {
+    static func parse(_ object: [String: Any], now: Date) -> DeviceRequestPush? {
         guard let operation = (object["operation"] as? String).flatMap(Operation.init(rawValue:)),
-              let requestID = identifier(object["request_id"]),
-              requestID.hasPrefix("dreq_") || requestID.hasPrefix("ssr_") || requestID.hasPrefix("mreq_"),
+              let requestID = requestIdentifier(object["request_id"], for: operation),
               object["tag"] as? String == "device:" + requestID,
               let instanceID = identifier(object["instance_id"]),
-              let linkEpoch = integer(object["link_epoch"])
+              identifier(object["device_id"]) != nil,
+              let linkEpoch = integer(object["link_epoch"]),
+              // An envelope past its own deadline shows nothing.
+              let expiresAt = (object["expires_at"] as? String).flatMap(instant), expiresAt > now
         else {
             return nil
         }
@@ -285,6 +294,26 @@ struct DeviceRequestPush: Equatable {
         return Intent(title: title, fireAt: fireAt, timeZone: timeZone)
     }
 
+    /// The App's grammar (`DeviceRequestClaim.validRequestIdentifier`): a
+    /// `dreq_` + 32 lowercase hex for any operation, `ssr_` + 24 base64url for
+    /// a schedule's, `mreq_` + 32 lowercase hex for Health's.
+    static func requestIdentifier(_ value: Any?, for operation: Operation) -> String? {
+        guard let value = value as? String else { return nil }
+        func hex(_ rest: Substring) -> Bool {
+            rest.utf8.count == 32 && rest.utf8.allSatisfy { ($0 >= 0x30 && $0 <= 0x39) || ($0 >= 0x61 && $0 <= 0x66) }
+        }
+        func base64url(_ rest: Substring) -> Bool {
+            rest.utf8.count == 24 && rest.utf8.allSatisfy {
+                ($0 >= 0x30 && $0 <= 0x39) || ($0 >= 0x41 && $0 <= 0x5A) || ($0 >= 0x61 && $0 <= 0x7A) || $0 == 0x2D || $0 == 0x5F
+            }
+        }
+        let health = operation == .healthConnect || operation == .healthRefresh
+        if value.hasPrefix("dreq_"), hex(value.dropFirst(5)) { return value }
+        if !health, value.hasPrefix("ssr_"), base64url(value.dropFirst(4)) { return value }
+        if health, value.hasPrefix("mreq_"), hex(value.dropFirst(5)) { return value }
+        return nil
+    }
+
     private static func identifier(_ value: Any?) -> String? {
         guard let value = value as? String, (1...128).contains(value.utf8.count),
               value.utf8.allSatisfy({
@@ -307,7 +336,26 @@ struct DeviceRequestPush: Equatable {
         return number.intValue
     }
 
+    /// A full RFC 3339 instant: date, time with seconds, and a zone, with
+    /// nothing before or after it.
     private static func instant(_ value: String) -> Date? {
+        guard value.range(
+            of: #"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]\d{2}:\d{2})$"#, options: .regularExpression
+        ) != nil else {
+            return nil
+        }
+        // The formatter rolls an impossible date over (Feb 30 to Mar 3): the
+        // calendar date and the clock must exist as written.
+        let digits = value.prefix(19).split(whereSeparator: { !$0.isNumber }).compactMap { Int($0) }
+        guard digits.count == 6 else { return nil }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        guard DateComponents(
+            calendar: calendar, year: digits[0], month: digits[1], day: digits[2], hour: digits[3], minute: digits[4],
+            second: digits[5]
+        ).isValidDate, digits[3] < 24, digits[4] < 60, digits[5] < 60 else {
+            return nil
+        }
         let fractional = ISO8601DateFormatter()
         fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         if let date = fractional.date(from: value) { return date }

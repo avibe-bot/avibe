@@ -296,6 +296,34 @@ final class DeviceRequestExactClaimTests: XCTestCase {
         XCTAssertEqual(asked, [.reminderCreate, .healthConnect])
     }
 
+    func testANotificationOfOneRegistrationNeverClaimsOnAnotherInstancesLink() async throws {
+        let handler = RecordingHandler()
+        let loop = makeLoop(handler)
+        // The notice came through the registration of instance two, but names
+        // instance one's request: the link resolved is instance one's.
+        let crossed = await loop.claimExact(
+            requestID: pending, instanceID: "instance-1", operation: .alarmCreate, target: ("account-1", origin2)
+        )
+        XCTAssertFalse(crossed)
+        // Another account's registration is not this link's either.
+        let foreign = await loop.claimExact(
+            requestID: pending, instanceID: "instance-1", operation: .alarmCreate, target: ("account-9", origin)
+        )
+        XCTAssertFalse(foreign)
+        XCTAssertTrue(channel.requests.isEmpty, "nothing is sent before the binding holds")
+        let port = await loop.claimExact(
+            requestID: pending, instanceID: "instance-1", operation: .alarmCreate, target: ("account-1", origin + ":8443")
+        )
+        XCTAssertFalse(port, "a different port is a different origin")
+        XCTAssertTrue(channel.requests.isEmpty)
+        // The registration's own account and origin, written differently.
+        let same = await loop.claimExact(
+            requestID: pending, instanceID: "instance-1", operation: .alarmCreate,
+            target: ("account-1", origin.uppercased() + ":443/")
+        )
+        XCTAssertTrue(same)
+    }
+
     func testNothingIsAskedForAnUnsafeIDOrAnUnlinkedInstance() async throws {
         let handler = RecordingHandler()
         let loop = makeLoop(handler)

@@ -192,11 +192,16 @@ final class DeviceRequestNotificationTests: XCTestCase {
         let foreground = foreground()
         var asked = 0
         foreground.present = { _ in asked += 1; return true }
-        for operation in ["alarm.cancel", "reminder.cancel", "health.connect", "health.refresh"] {
+        for operation in ["alarm.cancel", "reminder.cancel", "health.connect"] {
             let id = operation.hasPrefix("health") ? "mreq_" + String(repeating: "a", count: 32) : requestID
             let options = await foreground.options(for: content(info(operation: operation, requestID: id)), enabled: true)
             XCTAssertEqual(options, DeviceRequestForeground.bannerOptions, operation)
         }
+        // A refresh has no alert at all: silent in front, as before this PR.
+        let refresh = await foreground.options(
+            for: content(info(operation: "health.refresh", requestID: "mreq_" + String(repeating: "a", count: 32))), enabled: true
+        )
+        XCTAssertEqual(refresh, [])
         XCTAssertEqual(asked, 0, "nothing is claimed for what a banner and a tap answer")
         let reminder = await foreground.options(for: content(info(operation: "reminder.create")), enabled: true)
         XCTAssertEqual(reminder, [])

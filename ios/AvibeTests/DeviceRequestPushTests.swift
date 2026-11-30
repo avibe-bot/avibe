@@ -8,6 +8,8 @@ import XCTest
 /// push (#4510 PR 5, docs/plans/device-channel.md, "Notification delivery").
 final class DeviceRequestPushTests: XCTestCase {
     private let requestID = "dreq_0123456789abcdef0123456789abcdef"
+    /// 2026-12-01T00:00:00Z: before the payloads' deadline.
+    private static let clock = Date(timeIntervalSince1970: 1_796_083_200)
     private let instanceID = "inst-1"
     private let origin = "https://home.example.com"
     private let enLocale = Locale(identifier: "en_US")
@@ -104,10 +106,18 @@ final class DeviceRequestPushTests: XCTestCase {
         XCTAssertEqual(content.body, "Open Avibe to review the request.")
     }
 
-    func testARefreshIsAllowedButGetsNoRequestText() throws {
+    /// The App renders no text for a Health refresh, and the instance must not
+    /// push one (Product: no alert for a refresh). If one arrives anyway the
+    /// extension cannot hide it: it keeps only the relay's own generic line,
+    /// never the instance's title or body, and nothing of the request.
+    func testTheAppRendersNoTextForARefresh() throws {
         let content = try process(payload(operation: "health.refresh", title: "Instance title", body: "Instance body"))
-        XCTAssertEqual(content.title, "relay title")
+        XCTAssertEqual(content.title, "relay title", "the relay's generic line, not the instance's")
         XCTAssertEqual(content.body, "relay body")
+        for text in [content.title, content.body] {
+            XCTAssertFalse(text.contains("Instance"))
+            XCTAssertFalse(text.contains("Health"))
+        }
         XCTAssertEqual(content.threadIdentifier, "device:" + requestID)
     }
 
@@ -153,6 +163,9 @@ final class DeviceRequestPushTests: XCTestCase {
         variants["bool epoch"] = good.merging(["link_epoch": true]) { $1 }
         variants["bad zone"] = good.merging(["time_zone": "Mars/Base"]) { $1 }
         variants["bad time"] = good.merging(["fire_at": "tomorrow"]) { $1 }
+        variants["time with trailing text"] = good.merging(["fire_at": "2026-12-01T22:30:00Z and more"]) { $1 }
+        variants["time without a zone"] = good.merging(["fire_at": "2026-12-01T22:30:00"]) { $1 }
+        variants["impossible date"] = good.merging(["fire_at": "2026-02-30T22:30:00Z"]) { $1 }
         variants["empty title"] = good.merging(["title": "   "]) { $1 }
         variants["long title"] = good.merging(["title": String(repeating: "a", count: 201)]) { $1 }
         variants["numeric title"] = good.merging(["title": 5]) { $1 }
@@ -188,6 +201,20 @@ final class DeviceRequestPushTests: XCTestCase {
         cases["no tag"] = good.filter { $0.key != "tag" }
         cases["no instance"] = good.filter { $0.key != "instance_id" }
         cases["no epoch"] = good.filter { $0.key != "link_epoch" }
+        cases["no device"] = good.filter { $0.key != "device_id" }
+        cases["no deadline"] = good.filter { $0.key != "expires_at" }
+        cases["expired"] = good.merging(["expires_at": "2026-11-30T23:59:59Z"]) { $1 }
+        cases["loose deadline"] = good.merging(["expires_at": "2026-12-01T23:00:00Z trailing"]) { $1 }
+        let short = "dreq_0123"
+        cases["prefix-only id"] = good.merging(["request_id": short, "tag": "device:" + short]) { $1 }
+        let upper = "dreq_0123456789ABCDEF0123456789abcdef"
+        cases["upper-case hex id"] = good.merging(["request_id": upper, "tag": "device:" + upper]) { $1 }
+        let health = "mreq_0123456789abcdef0123456789abcdef"
+        cases["a Health ID on an alarm"] = good.merging(["request_id": health, "tag": "device:" + health]) { $1 }
+        let schedule = "ssr_" + String(repeating: "A", count: 24)
+        cases["a schedule ID on Health"] = good.merging([
+            "operation": "health.connect", "request_id": schedule, "tag": "device:" + schedule,
+        ]) { $1 }
         cases["other kind"] = good.merging(["kind": "web.push"]) { $1 }
         for (name, object) in cases {
             let content = try process(object)
@@ -210,6 +237,34 @@ final class DeviceRequestPushTests: XCTestCase {
         let content = run(record: record, body: body)
         XCTAssertEqual(content.title, "relay title")
         XCTAssertEqual(content.threadIdentifier, "")
+    }
+
+    func testASignOutWhileRenderingLeavesTheGenericContent() throws {
+        let key = P256.KeyAgreement.PrivateKey()
+        let record = makeRecord(key: key, authSecret: Data(repeating: 7, count: 16))
+        let body = try encrypt(
+            JSONSerialization.data(withJSONObject: payload(operation: "alarm.create", intent: intent(kind: "alarm"))),
+            to: key.publicKey, authSecret: record.authSecret
+        )
+        let keychain = InMemoryPushKeychainStore()
+        try keychain.saveRecord(record)
+        let generation = InMemoryPushGenerationStore()
+        generation.generation = record.accountGeneration
+        let content = UNMutableNotificationContent()
+        content.title = "relay title"
+        content.body = "relay body"
+        content.userInfo = ["avibe": ["kid": record.kid, "ct": PushBase64URL.encode(body)]]
+        // The account signs out (the shared generation moves) while the text is made.
+        let result = PushNotificationProcessor(
+            keychain: keychain, generationStore: generation, now: { Self.clock }, rendersDeviceRequests: true,
+            localize: { generation.generation += 1; return DeviceRequestPushTests.english[$0] ?? $0 }, locale: enLocale
+        ).process(content)
+        XCTAssertEqual(result.title, "relay title")
+        XCTAssertEqual(result.body, "relay body")
+        XCTAssertEqual(result.threadIdentifier, "")
+        XCTAssertNil(result.userInfo["request_id"])
+        XCTAssertFalse(content.body.contains("Wake up"), "the content it was given is untouched too")
+        XCTAssertEqual(content.title, "relay title")
     }
 
     // MARK: - Inert while the switch is off
@@ -326,8 +381,8 @@ final class DeviceRequestPushTests: XCTestCase {
         content.body = "relay body"
         content.userInfo = ["avibe": ["kid": record.kid, "ct": PushBase64URL.encode(body)]]
         return PushNotificationProcessor(
-            keychain: keychain, generationStore: generation, rendersDeviceRequests: rendersDeviceRequests,
-            localize: localize, locale: locale ?? enLocale
+            keychain: keychain, generationStore: generation, now: { Self.clock },
+            rendersDeviceRequests: rendersDeviceRequests, localize: localize, locale: locale ?? enLocale
         ).process(content)
     }
 
