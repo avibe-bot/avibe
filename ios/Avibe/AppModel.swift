@@ -506,6 +506,9 @@ final class AppModel: ObservableObject {
             guard let self, UIApplication.shared.applicationState == .active else { return false }
             return self.canPresentHealthDecision(instanceID: instanceID)
         },
+        exactPresentable: { [weak self] instanceID, operation in
+            self?.canPresentExactDecision(instanceID: instanceID, operation: operation) ?? false
+        },
         manifestBody: { [weak self] in
             DeviceChannelManifest.body(
                 appVersion: NativeShellMetadata().shellVersion,
@@ -686,7 +689,11 @@ final class AppModel: ObservableObject {
         },
         onTapRecovery: { [weak self] in
             self?.showInstancePicker()
-        }
+        },
+        onDeviceRequestTap: { [weak self] notice in
+            self?.handleDeviceRequestTap(notice)
+        },
+        deviceRequestsEnabled: deviceChannelEnabled
     )
 
     private lazy var directPathController: DirectPathController? =
@@ -1036,6 +1043,10 @@ final class AppModel: ObservableObject {
             deviceRequests.register(SystemScheduleClaimHandler { [weak self] claim, reporter in
                 await self?.carryOutScheduleClaim(claim, reporter: reporter)
             })
+            // A request notification that arrives while the App is in front.
+            DeviceRequestForeground.shared.present = { [weak self] notice in
+                await self?.presentDeviceRequestInFront(notice) ?? false
+            }
             deviceRequests.register(HealthRequestClaimHandler(
                 health: { [weak self] in self?.healthSync },
                 canPresent: { [weak self] instanceID in self?.canPresentHealthDecision(instanceID: instanceID) ?? false },
@@ -1145,6 +1156,66 @@ final class AppModel: ObservableObject {
         UIApplication.shared.applicationState == .active && openDeviceInstanceID == instanceID
             && pendingSystemSchedule == nil && healthSync?.consentInProgress != true
             && healthSync?.notice == nil
+    }
+
+    // MARK: Request notifications (#4510)
+
+    /// Whether an exact claim of `operation` may lease new work for
+    /// `instanceID`: a notification named the request, so a schedule decision
+    /// may come up over whatever instance is open (the root overlay is above
+    /// it), but only one at a time, with the ledger readable and no sheet over
+    /// the root. Health's decision is the page's: its own gate. A removal is
+    /// admitted whatever this says, and a refresh shows nothing.
+    private func canPresentExactDecision(instanceID: String, operation: DeviceRequestOperation) -> Bool {
+        guard UIApplication.shared.applicationState == .active else { return false }
+        switch operation {
+        case .alarmCreate, .reminderCreate:
+            guard let account = sessionCoordinator.settledAccountID else { return false }
+            return pendingSystemSchedule == nil && healthSync?.consentInProgress != true
+                && route != .loading && !route.coversRuntime
+                && systemScheduleCoordinator.managementOwner(accountID: account) != nil
+        case .healthConnect:
+            return canPresentHealthDecision(instanceID: instanceID)
+        case .alarmCancel, .reminderCancel:
+            return false
+        case .healthRefresh:
+            return true
+        }
+    }
+
+    /// A tap on a request notification: it opens the request's instance, then
+    /// claims exactly that request's ID over its link, which shows the native
+    /// confirmation (or carries out a removal as a catch-up would). It is a
+    /// way back to the pending request, never an action of its own: an old,
+    /// duplicate or foreign ID claims nothing.
+    private func handleDeviceRequestTap(_ notice: DeviceRequestNotice) {
+        handlePushTap(PushNotificationTap(accountID: notice.accountID, instanceOrigin: notice.instanceOrigin, url: "/"))
+        Task { @MainActor [weak self] in
+            // Health's decision needs its instance open; a schedule's does not,
+            // but the person asked to go there, so it is waited for (a while).
+            for _ in 0..<75 where self?.openDeviceInstanceID != notice.instanceID {
+                try? await Task.sleep(for: .milliseconds(200))
+            }
+            _ = await self?.deviceRequests.claimExact(
+                requestID: notice.requestID, instanceID: notice.instanceID, operation: notice.operation
+            )
+        }
+    }
+
+    /// A create's notification in front: its decision is up already (the
+    /// open instance's poll took it), or an exact claim puts it up within a
+    /// moment. False leaves the banner, whose tap claims it again.
+    private func presentDeviceRequestInFront(_ notice: DeviceRequestNotice) async -> Bool {
+        func shown() -> Bool { systemScheduleConfirmation?.request.requestID == notice.requestID }
+        guard notice.isCreate else { return false }
+        if shown() { return true }
+        guard await deviceRequests.claimExact(
+            requestID: notice.requestID, instanceID: notice.instanceID, operation: notice.operation
+        ) else {
+            return shown()
+        }
+        for _ in 0..<30 where !shown() { try? await Task.sleep(for: .milliseconds(100)) }
+        return shown()
     }
 
     /// How long the page has to give Health's signed approval, at most.
