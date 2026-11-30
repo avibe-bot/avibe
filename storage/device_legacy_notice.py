@@ -1,0 +1,183 @@
+"""End sealed attempts without executing anything. The append and its receipt share one main commit.
+
+A private candidate survives a failed main commit. If the main commit wins but its private
+checkpoint is lost, the same immutable key finds the receipt instead of appending again.
+The caller may retry independently of link/command readiness. No callback producer lives here.
+"""
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import hashlib
+import json
+import re
+import sqlite3
+
+from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
+
+from core.mobile_health_contract import MobileError
+
+from storage.device_cut_notice_text import TEXT
+from storage.device_legacy_cut import ATTEMPTS, OPS, VerifiedSource, readonly, require
+from storage.models import agent_sessions, messages, state_meta
+from vibe.message_identity import NOTIFY_TYPE
+
+
+@dataclass(frozen=True)
+class Notice:
+    request: str
+    kind: str
+    session: str
+    reason: str
+    run: str | None = None
+
+
+def _schedules(source):
+    with readonly(source.main) as main:
+        for a in main.execute(f'SELECT a.*,o.kind,o.session_id FROM {ATTEMPTS} a JOIN {OPS} o USING(operation_id) '
+                              "WHERE a.claim_state IN ('pending','claimed') OR (a.action='create' AND a.terminal_state='cancelled' "
+                              "AND a.receipt_json IS NOT NULL)"):
+            if a['action'] == 'create':
+                if a['claim_state'] == 'settled':
+                    if json.loads(a['receipt_json'])['state'] != 'scheduled' or main.execute(
+                            f"SELECT 1 FROM {ATTEMPTS} WHERE operation_id=? AND action='cancel' AND receipt_json IS NOT NULL "
+                            "AND json_extract(receipt_json,'$.state')='cancelled'", (a['operation_id'],)).fetchone():
+                        continue  # not left uncertain by the cut
+                reason = 'schedule_create_unconfirmed' if a['lease_token'] else 'schedule_create_unissued'
+            elif a['lease_token']:
+                reason = 'schedule_remove_unconfirmed'
+            else:
+                reason = 'schedule_remove_unissued'
+                with source.mobile_store().transaction(read_only=True) as private:
+                    row = private.execute('SELECT outcome FROM channel_legacy_items WHERE id=? AND cut=?',
+                                          (a['operation_id'],source.cut)).fetchone()
+                    require(row)
+                    if row[0] == 'staged':
+                        reason += '_last_set'
+            require(re.fullmatch(r'ssr_(?:[A-Za-z0-9_-]{24}|[0-9a-f]{32})',a['request_id']) and a['kind'] in ('alarm','reminder'))
+            yield Notice(a['request_id'],a['kind'],a['session_id'],reason)
+
+
+def _health(source, now):
+    if source.private is None:
+        return
+    store = source.mobile_store()
+    with readonly(source.baseline/'private.sqlite3',immutable=True) as frozen:
+        for row in frozen.execute('SELECT id,state,callback_run,callback_session,callback_state FROM device_private_requests'):
+            rid = row['id']
+            require(re.fullmatch(r'mreq_[0-9a-f]{32}',rid))
+            ended = row['state'] in ('queued','claimed')
+            reason = 'health_ended_at_upgrade' if ended else 'health_previously_' + row['state']
+            require(reason in TEXT)
+            with store.transaction() as private:
+                if ended:
+                    private.execute("UPDATE requests SET state='expired',ended_at=?,waiter_id=NULL,waiter_until=NULL "
+                                    "WHERE id=? AND state IN ('queued','claimed')",(now,rid))
+            if row['callback_session'] and row['callback_state'] not in ('sent','consumed'):
+                yield Notice(rid,'health',row['callback_session'],reason,row['callback_run'])
+
+
+def stage(source: VerifiedSource):
+    """After item classification. Replaying reads the cut's facts, not an invented expiry clock."""
+    from itertools import chain
+    now = datetime.now(timezone.utc).isoformat()
+    any_debt = False
+    for n in chain(_schedules(source), _health(source, now)):
+        if not n.session:
+            continue
+        with source.mobile_store(create=True).transaction() as private:
+            private.execute('CREATE TABLE IF NOT EXISTS channel_legacy_notices(cut TEXT, request TEXT, kind TEXT, '
+                            'session TEXT, reason TEXT, run TEXT, settled INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(cut,request))')
+            private.execute('INSERT OR IGNORE INTO channel_legacy_notices(cut,request,kind,session,reason,run) VALUES(?,?,?,?,?,?)',
+                            (source.cut,n.request,n.kind,n.session,n.reason,n.run))
+        any_debt = True
+    return any_debt
+
+
+def _run_fact(rows, n):
+    if not rows:
+        return 'absent'
+    expected = (n.run, 'agent_run', 'callback', 'mobile:'+n.request, n.session)
+    return 'delivered' if len(rows)==1 and tuple(rows[0]) == expected else 'uncertain'
+
+
+def _settle(reg, frozen, n, source, now):
+    digest = hashlib.sha256((source.cut+':'+n.request).encode()).hexdigest()
+    key, mid = 'device.legacy.notice.v1:'+digest, 'msg_'+digest
+    if n.kind == 'health':
+        if source.private is None or n.reason not in TEXT or not n.reason.startswith('health_'):
+            return False
+        with readonly(source.baseline/'private.sqlite3', immutable=True) as witness:
+            old = witness.execute('SELECT callback_session,callback_run FROM device_private_requests WHERE id=?',
+                                  (n.request,)).fetchone()
+        if not old or tuple(old) != (n.session,n.run):
+            return False
+    else:
+        old = frozen.execute(f'SELECT o.session_id,o.kind FROM {ATTEMPTS} a JOIN {OPS} o USING(operation_id) WHERE a.request_id=?',
+                             (n.request,)).fetchone()
+        if not old or tuple(old) != (n.session,n.kind) or n.reason not in TEXT or not n.reason.startswith('schedule_'):
+            return False
+    text = TEXT[n.reason].format(kind=n.kind,id=n.request)
+    old = reg.execute(select(messages).where(messages.c.id == mid)).mappings().first()
+    exact = old and (old['session_id'],old['type'],old['author'],old['source'],old['content_text']) == (
+        n.session,NOTIFY_TYPE,'system','device_update',text) and json.loads(old['content_json']) == {'text':text}
+    if old and not exact:
+        return False  # collision, never overwrite a message
+    mark = reg.scalar(select(state_meta.c.value_json).where(state_meta.c.key==key))
+    if mark is not None:
+        return mark == '"suppressed"' or (mark == '"appended"' and bool(exact))
+    suppress = False
+    if n.kind == 'health':
+        with source.mobile_store().transaction(read_only=True) as private:
+            live = private.execute('SELECT callback_session,callback_run,callback_state FROM requests WHERE id=?',(n.request,)).fetchone()
+        if live and (not live['callback_session'] or live['callback_state'] in ('sent','consumed')):
+            suppress = True
+        elif not live or tuple(live[:2]) != (n.session,n.run) or live['callback_state'] not in ('pending','claimed') or not (
+                isinstance(n.run,str) and re.fullmatch('[0-9a-f]{32}',n.run)):
+            return False
+        else:
+            actor = 'mobile:'+n.request
+            fields = 'id,run_type,source_kind,source_actor,session_id'
+            query = f"SELECT {fields} FROM agent_runs WHERE id=? OR (source_kind='callback' AND source_actor=?) LIMIT 2"
+            before = _run_fact(frozen.execute(query,(n.run,actor)).fetchall(), n)
+            current = _run_fact(reg.exec_driver_sql(query,(n.run,actor)).fetchall(), n)
+            if 'delivered' in (before,current):
+                suppress = True
+            elif 'uncertain' in (before,current):
+                return False
+    destination = reg.execute(select(agent_sessions.c.status,agent_sessions.c.scope_id).where(agent_sessions.c.id==n.session)).first()
+    prior = frozen.execute('SELECT status FROM agent_sessions WHERE id=?',(n.session,)).fetchone()
+    if not prior or not destination or 'archived' in (prior[0],destination.status):
+        suppress = True
+    elif prior[0] != 'active' or destination.status != 'active':
+        return False
+    if not suppress and not old:
+        reg.execute(messages.insert().values(id=mid,scope_id=destination.scope_id,session_id=n.session,platform='web',
+                    author='system',type=NOTIFY_TYPE,source='device_update',content_text=text,content_json=json.dumps({'text':text}),
+                    metadata_json='{}',created_at=now,updated_at=now))
+    reg.execute(state_meta.insert().values(key=key,value_json=json.dumps('appended' if old or not suppress else 'suppressed'),updated_at=now))
+    return True
+
+
+def reconcile(source: VerifiedSource, engine):
+    """The caller only invokes this for staged debt; failure or uncertainty is retryable, not a readiness gate."""
+    store = source.mobile_store()
+    cursor = ''
+    with readonly(source.baseline/'main.sqlite3',immutable=True) as frozen:
+        while True:
+            with store.transaction(read_only=True) as private:
+                rows = private.execute('SELECT request,kind,session,reason,run FROM channel_legacy_notices WHERE cut=? AND settled=0 '
+                                       'AND request>? ORDER BY request LIMIT 64',(source.cut,cursor)).fetchall()
+            if not rows:
+                return
+            for row in rows:
+                n = Notice(*row)
+                try:
+                    with engine.begin() as reg:
+                        reg.exec_driver_sql('BEGIN IMMEDIATE')
+                        decided = _settle(reg,frozen,n,source,datetime.now(timezone.utc).isoformat())
+                except (ValueError, TypeError, sqlite3.Error, SQLAlchemyError, OSError, MobileError):
+                    decided = False  # leave private debt, try the next recorded destination
+                if decided:
+                    with store.transaction() as private:
+                        private.execute('UPDATE channel_legacy_notices SET settled=1 WHERE cut=? AND request=?',(source.cut,n.request))
+                cursor = n.request

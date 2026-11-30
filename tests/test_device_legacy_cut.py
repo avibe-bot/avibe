@@ -66,6 +66,16 @@ def test_released_items_first_committed_link(tmp_path, monkeypatch, release):
     # Restart repeats staging but does not overwrite or attach an item on issuance/failed redeem.
     for _ in range(2):
         attach.prepare(sealed, engine, now)
+    from storage import device_legacy_notice as notices
+    from storage.models import messages
+    assert notices.stage(sealed)
+    notices.reconcile(sealed,engine)
+    with engine.connect() as reg:
+        texts = [r[0] for r in reg.execute(messages.select().with_only_columns(messages.c.content_text))]
+        assert len(texts)==3  # only the open create, the unissued removal and the claimed removal
+        assert all('Shared' not in msg for msg in texts)
+        assert any('last confirmed set' in msg for msg in texts)
+        assert any('before the phone confirmed this removal' in msg for msg in texts)
     raw, code = issue(engine,now=now)
     with pytest.raises(MobileError):
         redeem(engine,code,secrets.token_urlsafe(32),now=now)
