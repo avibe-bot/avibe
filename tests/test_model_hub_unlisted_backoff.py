@@ -155,7 +155,8 @@ def test_inventory_membership_is_frozen_at_admission(tmp_path, initially_listed)
 
 
 @pytest.mark.parametrize("status,code,expected", [
-    (429, None, "cooldown"), (401, None, "needs_action"), (403, None, "needs_action"),
+    (429, None, "cooldown"), (401, None, "needs_action"), (403, "api_key_revoked", "needs_action"),
+    (403, None, "standby"),
     (503, "rate_limit_error", "cooldown"), (503, "account_banned", "needs_action"),
 ])
 def test_unlisted_target_preserves_named_credential_and_limit_policies(tmp_path, status, code, expected):

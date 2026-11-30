@@ -276,6 +276,11 @@ MACHINE_ERROR_FAMILY_FIXTURES = {
     "auth": (
         "authentication_error",
         "invalid_api_key",
+        "api_key_revoked",
+        "token_revoked",
+        "access_token_revoked",
+        "refresh_token_revoked",
+        "credential_revoked",
         "account_banned",
         "account_disabled",
         "account_suspended",
@@ -300,6 +305,7 @@ MACHINE_ERROR_FAMILY_FIXTURES = {
     "transient": (
         "rate_limit_error",
         "rate_limit_exceeded",
+        "quota_exhausted",
         "quota_exceeded",
         "insufficient_quota",
         "usage_limit_reached",
@@ -541,7 +547,7 @@ def test_g3_settlement_returns_are_consumed() -> None:
 def test_settlement_generations_are_reserved_only_at_attempt_start() -> None:
     """Search re-enable is the one explicit non-attempt exception (model-hub.md settlement freshness)."""
     allowed_owners = {
-        SERVICE: {"_invoke_admitted", "_reenable_search_service"},
+        SERVICE: {"_invoke_admitted", "_reenable_search_service", "admitted"},
         ROUTER: {"resolve"},
         ROOT / "core/handlers/model_hub/search_chain.py": {"invoke", "on_sent"},
     }
@@ -560,6 +566,13 @@ def test_settlement_generations_are_reserved_only_at_attempt_start() -> None:
         }
         assert owners == expected
         if path == SERVICE:
+            # A revoked Source's Test reserves only in its exact adapter admission callback.
+            user_test = _functions(tree)["_user_test_call"]
+            test_admitted = _functions(user_test)["admitted"]
+            reserve = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
+                       and _call_name(node) == "_reserve_settlement_generation"
+                       and _owner_name(node, parents) == "admitted"]
+            assert len(reserve) == 1 and reserve[0] in ast.walk(test_admitted)
             admission = _functions(tree)["_invoke_admitted"]
             source = ast.get_source_segment(path.read_text(encoding="utf-8"), admission)
             assert source is not None

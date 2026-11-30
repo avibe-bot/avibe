@@ -861,7 +861,7 @@ def test_expiry_after_mixed_real_failures_keeps_the_action_blocker_terminal(tmp_
         service, clock, models = configured_service(tmp_path, sources=[first, second], outcomes=[
             _outcome(RawOutcomeKind.NETWORK_ERROR, source_id=first.id),
             _outcome(RawOutcomeKind.NETWORK_ERROR, source_id=second.id),
-            _outcome(RawOutcomeKind.HTTP_ERROR, source_id=first.id, status=403),
+            _outcome(RawOutcomeKind.HTTP_ERROR, source_id=first.id, status=403, code="api_key_revoked"),
             _outcome(RawOutcomeKind.HTTP_ERROR, source_id=second.id, status=503),
         ])
         original_invoke = service.adapter.invoke

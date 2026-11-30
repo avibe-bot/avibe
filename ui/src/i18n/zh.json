@@ -3516,6 +3516,7 @@
     },
     "probe": {
       "native_cli_unavailable": "无法使用 Agent 的登录",
+      "request_refused": "请求被拒绝",
       "no_candidate": {
         "waiting": "所有供应商都在等待重试",
         "interrupted": "现在没有供应商能提供这个模型"
@@ -6499,6 +6500,7 @@
         "recovery": "恢复中",
         "manual": "手动切换",
         "credential_expired": "凭据已过期",
+        "request_refused": "请求被拒绝",
         "credential_revoked": "凭据无效或无权限",
         "balance_exhausted": "余额不足",
         "account_banned": "账号被封禁",

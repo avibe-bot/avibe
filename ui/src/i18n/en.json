@@ -3516,6 +3516,7 @@
     },
     "probe": {
       "native_cli_unavailable": "Can't use the CLI's sign-in",
+      "request_refused": "Request refused",
       "no_candidate": {
         "waiting": "Every provider is cooling down",
         "interrupted": "No provider can serve this model right now"
@@ -6499,6 +6500,7 @@
         "recovery": "Recovering",
         "manual": "Switched manually",
         "credential_expired": "Credential expired",
+        "request_refused": "Request refused",
         "credential_revoked": "Credential invalid or lacks permission",
         "balance_exhausted": "Balance exhausted",
         "account_banned": "Account suspended",
