@@ -31,13 +31,19 @@ def roles(address, monkeypatch):
     return address
 
 
-def call(host, method, target, *, credential=None, direct=False, on_send=None):
+def call(host, method, target, *, credential=None, direct=False, on_send=None, opaque_credentials=False):
     # TestClient buffers bodies and follows redirects. Drive the registered ASGI
     # stack so an accidental receive or a lost cleanup lease is observable.
     headers = {'host': host, 'cookie': f'{remote_access.SESSION_COOKIE_NAME}=fixture'}
     if credential is not None:
         headers['authorization'] = 'Bearer ' + credential
     scope = _build_scope(method, 'https://fixture.invalid' + target, headers)
+    if opaque_credentials:
+        class Opaque(bytes):
+            def decode(self, *args, **kwargs):
+                pytest.fail('cleanup decoded a credential header')
+
+        scope['headers'] = [(k, Opaque(v) if k in {b'authorization', b'cookie'} else v) for k, v in scope['headers']]
     scope['path'] = unquote(scope['path'])
     if direct:
         scope[DIRECT_INGRESS_SCOPE_KEY] = {'peer': 'fixture'}
@@ -99,7 +105,8 @@ def test_all_retired_routes_are_identity_independent(roles, monkeypatch, request
                 ('POST', 'requests/claim'), ('DELETE', 'health'), ('DELETE', ''),
                 ('POST', f"requests/{existing['id']}/result"), ('POST', f'requests/{MISSING}/result'),
             ):
-                status, headers, body = call(host, method, ROOT + suffix, credential=credential, on_send=lease)
+                status, headers, body = call(host, method, ROOT + suffix, credential=credential, on_send=lease,
+                                             opaque_credentials=host == hosts.OLD)
                 assert status == 426 and body == RETIRED, (host, method, suffix, status)
                 assert headers[b'content-type'] == b'application/json' and headers[b'cache-control'] == b'no-store'
                 assert not {b'location', b'www-authenticate', b'set-cookie', b'clear-site-data', b'x-avibe-address'} & headers.keys()
@@ -114,8 +121,19 @@ def test_noncanonical_targets_keep_their_boundaries(roles, monkeypatch):
         status, headers, body = call(hosts.OLD, method, ROOT + suffix)
         assert (status, body) == (401, instance_address_responses.DEVICE_REFUSAL_BODY)
         assert b'clear-site-data' not in headers
-        status, _, _ = call(hosts.NEW, method, ROOT + suffix)
-        assert status in {307, 401, 403, 404, 405}
+        if '?' in suffix:
+            # Unlike released dispatch (covered below), the switched build
+            # refuses a query before the store, even for canonical DELETE.
+            assert call(hosts.NEW, method, ROOT + suffix)[::2] == (401, b'{"ok":false,"code":"device_unauthorized"}')
+        else:
+            def outcome():
+                status, headers, body = call(hosts.NEW, method, ROOT + suffix)
+                return status, headers.get(b'location'), body
+
+            switched = outcome()
+            with monkeypatch.context() as off:
+                off.setattr(device_channel_release, 'SHIPS_V1', False)
+                assert switched == outcome()
     # Ordinary sign-in/cleanup paths are not part of the native exception.
     assert hosts.get(hosts.NEW, '/api/session').status_code == 200
     assert hosts.is_cleaning(hosts.get(hosts.OLD, '/api/session'))
@@ -154,6 +172,8 @@ def test_cleanup_permission_lapses_immediately_before_headers(roles, monkeypatch
 
 def test_off_build_keeps_device_dispatch_even_with_query(roles, monkeypatch):
     monkeypatch.setattr(device_channel_release, 'SHIPS_V1', False)
+    monkeypatch.setattr(ui_mobile_routes, 'retired_device_route', forbid)
+    monkeypatch.setattr(ui_mobile_routes, 'retired_device_response', forbid)
     seen = []
     original = MobileStore.lookup_credential
 

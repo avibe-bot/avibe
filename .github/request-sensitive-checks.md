@@ -1,1 +1,1 @@
-Run sensitive-proof: Health reads, withdrawal and erasure share a consent boundary across the device registry and the private Health store.
+Run sensitive-proof: native Health retirement must preserve host admission and never inspect credentials on a recognized cleanup address.

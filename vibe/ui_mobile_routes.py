@@ -9,7 +9,6 @@ import time
 
 from fastapi import Request
 from fastapi.responses import JSONResponse, Response
-from starlette.types import Scope
 from core.handlers.mobile_health import current_identity, request_metadata, context_is_owner, owner_error_details
 from core.mobile_health_contract import (
     MAX_BODY_BYTES, MobileError, integer, object_fields, text,
@@ -36,19 +35,15 @@ def is_device_route(method: str, path: str) -> bool:
     )
 
 
-def _canonical_device_scope(scope: Scope) -> bool:
-    return is_device_route(scope["method"], scope["path"]) and (
-        scope.get("raw_path") == scope["path"].encode("ascii")
+def canonical_device_route(request: Request) -> bool:
+    """Do not widen the exemption through encoded slashes, dots or route aliases."""
+    return is_device_route(request.method, request.scope["path"]) and (
+        request.scope.get("raw_path", b"") == request.scope["path"].encode("ascii")
     )
 
 
-def canonical_device_route(request: Request) -> bool:
-    """Released dispatch accepts queries, but not encoded slashes, dots or route aliases."""
-    return _canonical_device_scope(request.scope)
-
-
-def retired_device_route(scope: Scope) -> bool:
-    return not scope.get("query_string") and _canonical_device_scope(scope)
+def retired_device_route(request: Request) -> bool:
+    return not request.scope.get("query_string") and canonical_device_route(request)
 
 
 def retired_device_response() -> Response:

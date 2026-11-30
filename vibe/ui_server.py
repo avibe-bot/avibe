@@ -2601,7 +2601,7 @@ def enforce_remote_access_cookie():
             canonical = (request._request.scope.get('raw_path') == request.path.encode('ascii')
                          and not request._request.scope.get('query_string'))
         elif device_channel_release.SHIPS_V1:
-            canonical = retired_device_route(request._request.scope)
+            canonical = retired_device_route(request._request)
         else:
             canonical = canonical_device_route(request._request)
         if not canonical:
@@ -3651,17 +3651,11 @@ class _InstanceAddressRoleMiddleware:
 
         path = scope.get("path") or "/"
         method = scope["method"]
-        raw_path = (scope.get("raw_path") or path.encode("utf-8", "ignore")).decode("latin-1")
-        request_headers = {key: value.decode("latin-1") for key, value in scope.get("headers") or ()}
-        cookie_header = "; ".join(
-            value.decode("latin-1") for key, value in scope.get("headers") or () if key == b"cookie"
-        )
-        status, content_type, body = 410, "text/html; charset=utf-8", b""
-        clear = instance_address_responses.CLEAR_SITE_DATA
         if path == DEVICE_PREFIX or path.startswith(f"{DEVICE_PREFIX}/"):
             # Only the exact retired contract gets 426. All other device-prefix
             # traffic keeps the released refusal; neither answer reads the body.
-            retired = retired_device_response() if device_channel_release.SHIPS_V1 and retired_device_route(scope) else None
+            retired = (retired_device_response()
+                       if device_channel_release.SHIPS_V1 and retired_device_route(FastAPIRequest(scope)) else None)
             if not await self._begin_cleanup(host):
                 return False
             try:
@@ -3677,6 +3671,13 @@ class _InstanceAddressRoleMiddleware:
             finally:
                 instance_address.end_cleanup_response(host)
             return True
+        raw_path = (scope.get("raw_path") or path.encode("utf-8", "ignore")).decode("latin-1")
+        request_headers = {key: value.decode("latin-1") for key, value in scope.get("headers") or ()}
+        cookie_header = "; ".join(
+            value.decode("latin-1") for key, value in scope.get("headers") or () if key == b"cookie"
+        )
+        status, content_type, body = 410, "text/html; charset=utf-8", b""
+        clear = instance_address_responses.CLEAR_SITE_DATA
         reported_receipt = ""
         if method == "POST" and path == instance_address.CLEARED_REPORT_PATH:
             reported_receipt = (await _bounded_request_text(receive, 256)).strip()
