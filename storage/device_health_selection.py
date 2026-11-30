@@ -25,6 +25,13 @@ _COLUMNS = ('id,instance_id,credential_hash,last_seen,metrics,manifest,name,app_
             'device_seq,polling_until,created_at,revoked_at')
 
 
+def exact_device(db, instance, mobile):
+    # The registry, not a legacy heartbeat or a newer unrelated private row,
+    # establishes which published producer is usable.
+    return db.execute(f'SELECT {_COLUMNS} FROM devices WHERE instance_id=? AND id=? AND revoked_at IS NULL',
+                      (instance,mobile)).fetchone()
+
+
 def incumbent(db, instance, now):
     row = db.execute(f'SELECT {_COLUMNS} FROM devices WHERE instance_id=? AND revoked_at IS NULL '
                      'ORDER BY created_at DESC,id LIMIT 1', (instance,)).fetchone()
@@ -37,6 +44,33 @@ def incumbent(db, instance, now):
     except (TypeError, ValueError, OverflowError, OSError):
         raise unavailable() from None
     return row if now - seen.timestamp() < registry.IDLE else None
+
+
+def catalog_device(reg, db, source, instance, binding, subject, now):
+    """Project a published grant by its registry clock, or a live legacy incumbent."""
+    from config.v2_config import V2Config
+    from core.handlers.devices import _scope
+    from core.mobile_health_contract import ChannelRegistryUnavailable
+    if not subject:
+        return None
+    scope = _scope(V2Config.load())
+    if scope[:2] != (instance,binding):
+        return None
+    owner = registry.Owner(binding,instance,subject,scope[2])
+    slot = sources.slot(reg,owner)
+    if not slot or slot['kind'] == 'legacy':
+        return incumbent(db,instance,now)
+    current = sources.current(reg,owner,now)
+    if current.grant is None:
+        return None
+    # Consent can publish before its private proposal is applied. In that case
+    # the catalog still shows the independent registry fact, without metrics.
+    try:
+        return Selection.published(source,reg,{'published_identity':current.grant.identity}).device(db)
+    except ChannelRegistryUnavailable:
+        raise
+    except MobileError:
+        return None
 
 
 def enrollment(row):
@@ -65,9 +99,16 @@ def local_source(reg, db, owner, src, now):
     from storage import mobile_read_proof as proof
     if proof._pending(reg, mid) or proof._retired(reg, owner.binding):
         raise unavailable()
-    if proof._intent_generation(reg, mid) != 'initial':
-        return sources.Source('ended-local:' + sources.fingerprint(owner.instance, mid, digest))
-    return sources.Source('local:' + sources.fingerprint(owner.instance, mid, digest), prior_mobile=mid)
+    # A completed check can leave the phone live. Its intent permanently fences
+    # adoption, not reads; a later intent must invalidate an already displayed offer.
+    try:
+        generation = proof._intent_generation(reg, mid)
+        if generation != 'initial' and not registry.usable_epoch(generation):
+            raise ValueError
+    except (ValueError, TypeError, RecursionError):
+        raise unavailable() from None
+    return sources.Source('local:' + sources.fingerprint(owner.instance, mid, digest, generation),
+                          prior_mobile=mid, local_digest=digest)
 
 
 _INSTANCE_WINNERS = """
@@ -90,7 +131,6 @@ class Selection:
     grant: data.Grant | None = None
     digest: str | None = None
     queue_id: str | None = None
-    local_stamp: str | None = None
 
     @classmethod
     def published(cls, source, reg, producer):
@@ -114,12 +154,10 @@ class Selection:
 
     def device(self, db):
         self.source.mobile_store()._check_transaction(db)
-        row = incumbent(db, self.instance, time.time())
+        row = exact_device(db,self.instance,self.mobile) if self.grant is not None else incumbent(db,self.instance,time.time())
         if self.queue_id is not None:
             queue.require_incarnation(db, self.queue_id)
         if row is None or row['id'] != self.mobile or (self.digest is not None and row['credential_hash'] != self.digest):
-            raise unavailable()
-        if self.local_stamp is not None and self.local_stamp != 'local:' + sources.fingerprint(self.instance,self.mobile,row['credential_hash']):
             raise unavailable()
         if self.grant is not None:
             g = self.grant

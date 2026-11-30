@@ -219,9 +219,8 @@ def _read(ctx, operation, expected, *, status=False, open_source=None):
                 from storage.device_health_selection import Selection, enrollment as sealed_enrollment
                 marker = schedule._incarnation(reg)
                 selection = Selection(source, owner.instance, src.prior_mobile, grant=src.grant,
-                                      digest=src.legacy['digest'] if src.legacy else None,
-                                      queue_id=queue.marker_identity(marker) if marker is not None else None,
-                                      local_stamp=src.stamp if src.stamp.startswith('local:') else None)
+                                      digest=src.legacy['digest'] if src.legacy else src.local_digest,
+                                      queue_id=queue.marker_identity(marker) if marker is not None else None)
                 enrollment = sealed_enrollment(selection.device(db))
             else:
                 enrollment = store.read_enrollment(db)

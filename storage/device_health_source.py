@@ -167,6 +167,7 @@ class Source:
     link: dict | None = None
     legacy: dict | None = None
     prior_mobile: str | None = None
+    local_digest: str | None = None  # private half of an unindexed, non-adoptable generation
 
 
 def current(reg, owner, now):

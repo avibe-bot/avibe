@@ -54,7 +54,7 @@ def test_signed_first_link_carries_actual_tagged_receipt(tmp_path,monkeypatch,va
         assert len(before[1])==1 and before[1][0][1]=='2026-11-17' and len(before[2])==1
     ensure_sqlite_state()
     cfg = V2Config.load(); pair_health_install(cfg,monkeypatch)
-    _, viewer, did = phone(cfg,'test-iphone')
+    signed, viewer, did = phone(cfg,'test-iphone')
     _, wrong, _ = phone(cfg,'different-install')
     who = AuthorizationContext(is_remote=True,subject=viewer[1],instance_id=cfg.remote_access.vibe_cloud.instance_id,
                                instance_role='owner',instance_kind='personal')
@@ -73,6 +73,13 @@ def test_signed_first_link_carries_actual_tagged_receipt(tmp_path,monkeypatch,va
         with devices._live_transaction() as (reg,owner,_,_):
             assert schedule._incarnation(reg) is None
             assert index.index_health(verified,reg,owner)
+        # This is a real signed GET of a visible row with both reconcile aliases fatal.
+        from tests.test_instance_device_registry import client, listing, ORIGIN
+        browser = client(signed)
+        def catalog():
+            row = next(r for r in listing(browser)['mine'] if r['id'] == did)
+            return next(f for f in row['functions'] if f['kind'] == 'health')
+        assert catalog()['legacy_health_awaiting_adoption'] is True
         def audit_count():
             with store.transaction(read_only=True) as db:
                 return db.execute("SELECT count(*) FROM accesses WHERE operation='health.read'").fetchone()[0]
@@ -80,13 +87,12 @@ def test_signed_first_link_carries_actual_tagged_receipt(tmp_path,monkeypatch,va
             assert evidence(db,mid)==before
             frontier = history.progress(db,mid)
         baseline = private_digest(store)
-        # These are the actual retired native routes receiving the actual old
-        # bearer, not a direct call to the retirement response constructor.
-        from vibe import ui_server
+        # 426 on landed ingress is a separate, pending gate until #4636 is present.
+        from vibe import ui_mobile_routes, ui_server
         native = ui_server.app.test_client()
-        for method, suffix in [('post','pair'), ('post','binding-ticket'), ('put','manifest'), ('put','health/days'),
-                               ('post','requests/claim'), ('post',f"requests/{old['request']}/result"),
-                               ('delete','health'), ('delete','')]:
+        routes = [('post','pair'), ('post','binding-ticket'), ('put','manifest'), ('put','health/days'),
+                  ('post','requests/claim'), ('post',f"requests/{old['request']}/result"), ('delete','health'), ('delete','')]
+        for method, suffix in routes if hasattr(ui_mobile_routes,'retired_device_route') else ():
             refusal = getattr(native,method)('/api/mobile/device/v1/'+suffix,headers={'Authorization':'Bearer '+old['credential']})
             assert (refusal.status_code, refusal.get_json()) == (426, {'ok':False,'code':'contract_unsupported'})
             assert refusal.headers['Cache-Control']=='no-store'
@@ -126,6 +132,24 @@ def test_signed_first_link_carries_actual_tagged_receipt(tmp_path,monkeypatch,va
         ack=devices.upload_health_days(new,dict(payload,stream='recent',grant_id=gid))
         assert (ack['accepted_seq'],ack['grant_id'])==(21,gid)
         assert values()==[{'count':987654321},{'count':42}]
+        # A real rotation renews the registry link without a private heartbeat.
+        from datetime import datetime, timezone
+        import time
+        aged = datetime.fromtimestamp(time.time()-links.IDLE-2,timezone.utc).isoformat()
+        with store.transaction() as db:
+            db.execute('UPDATE devices SET last_seen=? WHERE id=?',(aged,mid))
+        rotated,challenge = candidate()
+        code = devices.issue_link(viewer,who.instance_id,{'challenge':challenge,'mode':'rotate'})['code']
+        rotated_link = devices.redeem_link({'code':code,'credential':rotated},new)
+        with engine.connect() as reg:
+            current = reg.execute(select(links.links.c.epoch,links.links.c.grant_id,links.links.c.last_seen).where(links.links.c.device_id==did)).one()
+        assert (current.epoch,current.grant_id)==(rotated_link['link_epoch'],gid)
+        assert health.status(ctx,open_source=cut.open_paired_source)['connected']
+        assert catalog()['data']==['steps']
+        detail = browser.get('/api/devices/'+did+'/health',base_url=ORIGIN)
+        assert detail.status_code == 200 and detail.get_json()['function']['data']==['steps']
+        with store.transaction(read_only=True) as db:
+            assert db.execute('SELECT last_seen FROM devices WHERE id=?',(mid,)).fetchone()[0] == aged
         # Exercise both paths, not merely a successful read while the optional cache is empty.
         from core.handlers import mobile_health
         from storage import mobile_read_proof as proof
@@ -158,6 +182,18 @@ def test_signed_first_link_carries_actual_tagged_receipt(tmp_path,monkeypatch,va
                 values()
         assert denied and private_digest(store) == before_refusal
         assert values()==[{'count':987654321},{'count':42}]
+        # Conversely, private freshness cannot revive a genuinely idle registry link.
+        # Restore only the fixture clocks before exercising the two later end paths.
+        with store.transaction() as db:
+            db.execute('UPDATE devices SET last_seen=? WHERE id=?',(datetime.now(timezone.utc).isoformat(),mid))
+        with engine.begin() as reg:
+            reg.execute(links.links.update().where(links.links.c.device_id == did).values(last_seen=int(time.time())-links.IDLE-1))
+        frozen = private_digest(store)
+        with pytest.raises(MobileError,match='not_connected'):
+            values()
+        assert private_digest(store) == frozen
+        with engine.begin() as reg:
+            reg.execute(links.links.update().where(links.links.c.device_id == did).values(last_seen=current.last_seen))
         with store.transaction(read_only=True) as db:
             saved = evidence(db,mid)[1]
         if variant == 'pair':

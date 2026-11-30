@@ -165,12 +165,12 @@ def maintain(engine, now, cancel=None, *, open_source=None):
                         conn.execute(links.delete().where(match))
 
 
-def scoped_rows(conn, instance, owner, owner_subject=None):
+def scoped_rows(conn, instance, owner, owner_subject=None, *, registry=None, binding=None):
     # A guarded store carries its explicit selection into this shared projection.
     # The released query (including its label rules) remains unchanged below.
     if getattr(conn, 'paired_source', None) is not None:
-        from storage.device_health_selection import incumbent
-        row = incumbent(conn, instance, time.time())
+        from storage.device_health_selection import catalog_device
+        row = catalog_device(registry, conn, conn.paired_source, instance, binding, owner_subject, time.time())
         if row is not None:
             selected = conn.execute("""SELECT d.id,d.name,d.metrics,json_extract(d.manifest,'$.os_version') AS os_version,
                 d.last_seen,max(s.synced_at) AS latest,group_concat(CASE WHEN s.synced_at IS NOT NULL THEN s.metric END) AS synced

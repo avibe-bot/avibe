@@ -61,7 +61,8 @@ def snapshot(conn, viewer, instance, owner_email, now, *, paths=None, health_ide
             store = MobileStore() if mobile_store_path().exists() else None
     if owner and health_scope and store is not None:
         with store.transaction(read_only=paired_store is not _RELEASED_STORE) as mobile:
-            for mid, func, legacy in mobile_registry.scoped_rows(mobile, health_scope["id"], health_scope["owner"], health_scope.get("owner_subject")):
+            for mid, func, legacy in mobile_registry.scoped_rows(mobile, health_scope["id"], health_scope["owner"], health_scope.get("owner_subject"),
+                                                                 registry=conn, binding=binding):
                 link = (
                     conn.execute(select(health).where(health.c.mobile_id == mid, health.c.binding == binding))
                     .mappings()

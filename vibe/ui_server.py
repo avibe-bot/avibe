@@ -10134,8 +10134,13 @@ def _paired_device_catalog(viewer, *, write=False, require_health=False):
                 config = _load_remote_access_config()
                 expected = _scope(config)
                 if allowed:
-                    identity = live_owner(config)
-                    if identity['id'] != expected[0]:
+                    try:
+                        identity = live_owner(config)
+                    except MobileError:
+                        if require_health:
+                            raise
+                        identity = {}
+                    if identity and identity['id'] != expected[0]:
                         raise DeviceError('device_access_forbidden',403)
             if require_health and not (allowed and identity and identity.get('owner_subject')):
                 raise DeviceError('device_access_forbidden',403)
@@ -10147,7 +10152,8 @@ def _paired_device_catalog(viewer, *, write=False, require_health=False):
                 instance = expected[0] if reg is None else context.instance_id
                 owner_email = ((identity or {}).get('owner') if reg is None else context.email) if allowed else None
                 scope = instance, (owner_email or '').casefold() or None
-                yield conn, scoped_viewer, identity if allowed and identity else {}, open_paired_source(conn), scope
+                health = identity if allowed and identity and identity.get('owner_subject') else {}
+                yield conn, scoped_viewer, health, open_paired_source(conn), scope
     except SQLAlchemyError:
         raise DeviceError('device_access_forbidden',403) from None
     except (OSError, sqlite3.Error, CutoverNotReady):
@@ -10501,7 +10507,11 @@ def device_function(device_id):
     viewer = _device_viewer()
     if not viewer or not viewer[0]:
         return jsonify({'error':'device_access_forbidden'}),403
-    health_identity = {} if device_channel_release.SHIPS_V1 else _device_health_identity(viewer)
+    if not device_channel_release.SHIPS_V1:
+        scope = _device_owner_scope(viewer)
+        health_identity = _device_health_identity(viewer)
+    else:
+        health_identity = {}
     if request.method=='PUT' and (not isinstance(request.json,dict) or set(request.json)!={'on'} or type(request.json['on']) is not bool):
         return jsonify({'error':'invalid_device_function'}),400
     kind = 'unlinkedHealth' if request.path.startswith('/api/devices/unlinked-health/') else request.path.split('/')[4]
@@ -10531,8 +10541,8 @@ def device_function(device_id):
             finally:
                 changed()
             return jsonify(result)
-        scope = _device_owner_scope(viewer)
         if channel_writer:
+            scope = _device_owner_scope(viewer)
             from storage.device_channel_registry import settings_writer
             transaction = settings_writer()
         else:
@@ -10567,6 +10577,8 @@ def device_activity_list(device_id=None):
         limit = int(request.args.get('limit','25'))
     except ValueError:
         return jsonify({'error':'invalid_activity_limit'}),400
+    if not device_channel_release.SHIPS_V1:
+        health_identity = _device_health_identity(viewer)
     try:
         options = dict(limit=limit,raw_cursor=request.args.get('cursor'),device=device_id or request.args.get('device_id'),health_only=device_id is not None)
         if device_channel_release.SHIPS_V1:
@@ -10574,7 +10586,6 @@ def device_activity_list(device_id=None):
                 result = device_activity_feed.list_page(conn,viewer,_request_authorization_context(),*scope,
                                                         health_identity=identity,source=source,**options)
         else:
-            health_identity = _device_health_identity(viewer)
             with get_cached_sqlite_engine().connect() as conn:
                 conn.exec_driver_sql('BEGIN')
                 result = device_activity_feed.list_page(conn,viewer,_request_authorization_context(),*_device_owner_scope(viewer),
