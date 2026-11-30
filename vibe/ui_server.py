@@ -2590,15 +2590,20 @@ def enforce_remote_access_cookie():
 
     local_request = _is_local_request(config)
     docker_probe_request = _is_trusted_docker_loopback_probe()
-    from vibe.ui_mobile_routes import canonical_device_route, is_device_route
+    from vibe.ui_mobile_routes import canonical_device_route, is_device_route, retired_device_response, retired_device_route
 
     channel_route = False
     if device_channel_release.SHIPS_V1:
         from vibe.ui_device_channel_routes import CHANNEL_NATIVE_ROUTES
         channel_route = (request.method, request.path) in CHANNEL_NATIVE_ROUTES
     if channel_route or is_device_route(request.method, request.path):
-        canonical = (request._request.scope.get('raw_path') == request.path.encode('ascii')
-                     and not request._request.scope.get('query_string')) if channel_route else canonical_device_route(request._request)
+        if channel_route:
+            canonical = (request._request.scope.get('raw_path') == request.path.encode('ascii')
+                         and not request._request.scope.get('query_string'))
+        elif device_channel_release.SHIPS_V1:
+            canonical = retired_device_route(request._request.scope)
+        else:
+            canonical = canonical_device_route(request._request)
         if not canonical:
             return jsonify({"ok": False, "code": "device_unauthorized"}), 401
         # Keep the existing origin-host fence, then delegate authentication to
@@ -2616,6 +2621,8 @@ def enforce_remote_access_cookie():
         if _auth_rate_limited():
             return _auth_rate_limit_response()
         g.mobile_device_route = True
+        if device_channel_release.SHIPS_V1 and not channel_route:
+            return retired_device_response()
         return None
     if config is None:
         if local_request or docker_probe_request:
@@ -3640,7 +3647,7 @@ class _InstanceAddressRoleMiddleware:
             finally:
                 instance_address.end_cleanup_response(host)
             return True
-        from vibe.ui_mobile_routes import DEVICE_PREFIX
+        from vibe.ui_mobile_routes import DEVICE_PREFIX, retired_device_response, retired_device_route
 
         path = scope.get("path") or "/"
         method = scope["method"]
@@ -3652,10 +3659,15 @@ class _InstanceAddressRoleMiddleware:
         status, content_type, body = 410, "text/html; charset=utf-8", b""
         clear = instance_address_responses.CLEAR_SITE_DATA
         if path == DEVICE_PREFIX or path.startswith(f"{DEVICE_PREFIX}/"):
-            # The phone stops and clears locally on 401. Its body is never read.
+            # Only the exact retired contract gets 426. All other device-prefix
+            # traffic keeps the released refusal; neither answer reads the body.
+            retired = retired_device_response() if device_channel_release.SHIPS_V1 and retired_device_route(scope) else None
             if not await self._begin_cleanup(host):
                 return False
             try:
+                if retired is not None:
+                    await retired(scope, receive, send)
+                    return True
                 await send({
                     "type": "http.response.start",
                     "status": 401,
