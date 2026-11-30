@@ -163,6 +163,20 @@ def _drop_roles_left_behind():
     _advance_roles(page)
 
 
+def _proven_config(config):
+    from config.v2_config import config_recovery_refusal
+    # A recovered section is not a publication of an empty binding. A valid
+    # unpair, on the other hand, has no recovery refusal and must retire rows.
+    return config if config is not None and not config_recovery_refusal(config, 'remote_access') else None
+
+
+def _load_proven_config(load_config):
+    try:
+        return _proven_config(load_config())
+    except Exception:
+        return None  # Bad/unreadable config cannot authorize retirement or block ordinary TTLs.
+
+
 def run_once(load_config, hint=None):
     from config.v2_config import config_file_lock
     from vibe.binding_admission import reset_in_progress
@@ -171,10 +185,7 @@ def run_once(load_config, hint=None):
     with config_file_lock():
         if reset_in_progress():
             return False
-        config = load_config()
-        # Recovery defaults are not evidence that the pairing was cleared.
-        if getattr(config, 'whole_config_recovery', False):
-            config = None
+        config = _load_proven_config(load_config)
         _drop_roles_left_behind()
         job = _claim(config, int(time.time()))
         if hint is not None:
@@ -183,7 +194,7 @@ def run_once(load_config, hint=None):
         return False
     digest, reference, epoch, attempt = job
     # Snapshot credentials, never re-read them inside the send. The issuer revalidates current pairing.
-    config = load_config()
+    config = _load_proven_config(load_config)
     credentials = config.remote_access.vibe_cloud.runtime_credentials() if pairing_epoch(config) == epoch else None
     if not credentials or reset_in_progress():
         return False  # Nothing was sent. Let the next claimant recheck this binding.
@@ -210,7 +221,7 @@ def notify_committed():
 
 def _binding(config):
     from vibe.remote_access import device_binding
-    if config is not None and not config.whole_config_recovery:
+    if config is not None:
         return pairing_epoch(config) or '', device_binding(config), bool(config.remote_access.vibe_cloud.runtime_credentials())
     return None
 
@@ -224,8 +235,8 @@ class _BindingHint:
     def current(self):
         from config import paths
         from config.v2_config import V2Config
-        path = paths.get_config_path()
         try:
+            path = paths.get_config_path()
             stat = path.stat()
             stamp = (path, stat.st_dev, stat.st_ino, stat.st_ctime_ns, stat.st_mtime_ns, stat.st_size)
             if stamp != self.stamp or monotonic() >= self.verify_at:
@@ -233,10 +244,11 @@ class _BindingHint:
                 # at least once per fallback, parsing only if its contents changed.
                 digest, config = V2Config.load_if_changed(path, self.digest)
                 if config is not None:
-                    self.binding = _binding(config)
+                    self.binding = _binding(_proven_config(config))
                 self.stamp, self.digest, self.verify_at = stamp, digest, monotonic() + _FALLBACK
             return self.binding
-        except OSError:
+        except Exception:
+            # Config I/O and projection failures affect binding work, not expiration.
             self.stamp = self.digest = self.binding = None
             self.verify_at = 0
             return None
@@ -285,6 +297,8 @@ def _account_delay(hint):
             if _roles_checked_to is not None:
                 delay = 0.25
         deadlines = [conn.scalar(select(func.min(date))) for date in (refs.c.expires_at, receipts.c.expires_at, jobs.c.forget_at)]
+        if any(d is not None and d <= time.time() for d in deadlines):
+            return 0  # An already-expired row needs no config probe.
         deadlines.append(_account_due(conn, hint))
     if hint.verify_at:
         delay = min(delay, max(0.001, hint.verify_at - monotonic()))  # Re-probe, not a write.

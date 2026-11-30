@@ -2,6 +2,7 @@
 
 import asyncio
 from contextlib import asynccontextmanager, suppress
+import json
 import subprocess
 import time
 from pathlib import Path
@@ -197,13 +198,59 @@ def test_claim_supersedes_a_stale_probe_without_a_drain_loop(paired):
     assert _scalar(select(refs.c.sid)) == 'keeper' and worker._account_delay(hint) > 1
 
 
-def test_malformed_config_seen_by_claim_is_not_an_unpair(paired):
-    cfg, _, enroll, _, _ = paired
+@pytest.mark.parametrize('broken', ['document', 'remote_access'])
+def test_recovery_is_not_an_unpair_but_a_valid_clear_retires_state(paired, monkeypatch, broken):
+    cfg, _, enroll, stop, read = paired
     cfg.save()
-    enroll('keeper', B)
-    paths.get_config_path().write_bytes(b'{')
-    assert not worker.run_once(v2_config.V2Config.load)
-    assert _scalar(select(refs.c.sid)) == 'keeper'
+    target = enroll('A', A)
+    enroll('B', B)
+    stop(target)
+    epoch = account_session_revoke.pairing_epoch(cfg)
+    with get_cached_sqlite_engine().begin() as conn:
+        conn.execute(pairings.insert().values(epoch=epoch, blocked_until=0, refused=0))
+    path = paths.get_config_path()
+    payload = json.loads(path.read_bytes())
+    payload['remote_access']['vibe_cloud']['transport_protocol'] = 'not-a-protocol'
+    path.write_text('{' if broken == 'document' else json.dumps(payload))
+    if broken == 'remote_access':
+        recovered = v2_config.V2Config.load()
+        assert not recovered.whole_config_recovery and 'remote_access' in recovered.recovered_sections
+    sent = Mock()
+    monkeypatch.setattr(worker, 'dispatch', sent)
+    hint = worker._BindingHint()
+    assert worker._account_delay(hint) > 0
+    assert not worker.run_once(v2_config.V2Config.load, hint)
+    assert _scalar(select(refs.c.sid)) == 'B' and _scalar(select(pairings.c.epoch)) == epoch
+    assert read()[0]['account_results'][0]['status'] == 'pending' and _scalar(select(jobs.c.reference)) == A
+    # A valid clear, not another recovery projection. Empty epoch must retire the old ledger.
+    payload['remote_access'] = {}
+    path.write_text(json.dumps(payload))
+    assert worker._account_delay(hint) == 0
+    assert not worker.run_once(v2_config.V2Config.load, hint)
+    assert all(_scalar(select(key)) is None for key in (refs.c.sid, jobs.c.digest, pairings.c.epoch))
+    assert read()[0]['account_results'][0]['reason'] == 'binding_changed'
+    sent.assert_not_called()
+
+
+def test_unparseable_number_cannot_block_fence_expiry(paired, monkeypatch):
+    cfg, clock, enroll, stop, _ = paired
+    cfg.save()
+    target = enroll('A', A)
+    enroll('B', B)
+    stop(target)
+    monkeypatch.setattr(worker, 'dispatch', lambda *_: 204)
+    assert worker.run_once(lambda: cfg)
+    with get_cached_sqlite_engine().begin() as conn:
+        conn.execute(jobs.update().values(forget_at=clock[0]+1))
+    paths.get_config_path().write_text('{"number":' + '9' * 10000 + '}')
+    with pytest.raises(ValueError):
+        v2_config.V2Config.load()
+    hint = worker._BindingHint()
+    assert worker._account_delay(hint) == 1  # Unknown binding still schedules the TTL.
+    clock[0] += 1
+    assert worker._account_delay(hint) == 0
+    assert not worker.run_once(v2_config.V2Config.load, hint)
+    assert _scalar(select(jobs.c.digest)) is None and _scalar(select(refs.c.sid)) == 'B'
 
 
 @pytest.mark.asyncio
