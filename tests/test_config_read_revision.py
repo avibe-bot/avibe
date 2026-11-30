@@ -121,6 +121,38 @@ def test_late_reader_cannot_publish_old_config_under_new_stamp(installed):
     assert V2Config.load().ui.setup_port == 7654
 
 
+def test_uncached_missing_catalog_retries_before_edit(installed, monkeypatch):
+    from vibe import backend_model_catalog
+
+    legacy = json.loads(installed.read_bytes())
+    del legacy['model_hub']['agents']['claude']['models']
+    write_atomic(installed, json.dumps(legacy))
+    with monkeypatch.context() as m:
+        m.setattr(backend_model_catalog, '_read_catalog', lambda path: None)
+        assert not V2Config.load().model_hub.agents['claude'].models
+    update_config_fields(lambda cfg: setattr(cfg, 'language', 'zh'))
+    assert json.loads(installed.read_bytes())['model_hub']['agents']['claude']['models']
+
+
+def test_only_intact_network_with_recovery_evidence_is_reused(installed, monkeypatch):
+    original = json.loads(installed.read_bytes())
+    original['audio_asr']['timeout_seconds'] = 'invalid'
+    write_atomic(installed, json.dumps(original))
+    with patch.object(v2_config, '_backup_config_file', return_value=None) as backup:
+        assert V2Config.read_network() is not V2Config.read_network()
+        assert backup.call_count == 2
+    with patch.object(v2_config, '_backup_config_file', wraps=v2_config._backup_config_file) as backup:
+        intact = V2Config.read_network()
+        assert intact.load_warnings and intact is V2Config.read_network()
+        assert backup.call_count == 1
+        V2Config.load()  # A mutable read still retries recovery/evidence.
+        assert backup.call_count == 2
+    original['remote_access']['vibe_cloud']['backend_url'] = []
+    write_atomic(installed, json.dumps(original))
+    assert position_snapshot()[1] is BindingState.UNAVAILABLE
+    assert V2Config.read_network() is not V2Config.read_network()
+
+
 def test_read_cache_cannot_satisfy_startup_migration(installed):
     legacy = json.loads(installed.read_bytes())
     legacy['memory'] = {}

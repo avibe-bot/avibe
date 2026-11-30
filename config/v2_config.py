@@ -10,6 +10,7 @@ import tempfile
 import threading
 from collections import OrderedDict
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field, fields, replace
 from datetime import datetime
 from pathlib import Path
@@ -271,17 +272,33 @@ def _migrate_gemini_native_sources(payload: dict) -> dict:
     return {**payload, "model_hub": migrated_hub}
 
 
+@dataclass
+class _MenuInputs:
+    # Legacy menus derive from the shipped catalog. Track whether a parse
+    # actually needed it and whether that read succeeded before caching.
+    catalog: dict | None = None
+
+
+_MENU_INPUTS: ContextVar[_MenuInputs | None] = ContextVar("config_menu_inputs", default=None)
+
+
+def _bundled_menu_entries(backend: str) -> list[dict]:
+    from vibe.backend_model_catalog import backend_model_entries, load_bundled_catalog
+
+    inputs = _MENU_INPUTS.get()
+    if inputs is None:
+        return backend_model_entries(backend, load_bundled_catalog())
+    if inputs.catalog is None:
+        inputs.catalog = load_bundled_catalog()
+    return backend_model_entries(backend, inputs.catalog)
+
+
 def model_hub_fixed_menu_ids(backend: str) -> tuple[str, ...]:
     """Return the bundled fixed-menu ids used by persisted Hub routes."""
 
     if backend not in {"claude", "codex"}:
         return ()
-    from vibe.backend_model_catalog import backend_model_entries, load_bundled_catalog
-
-    return tuple(
-        entry["id"]
-        for entry in backend_model_entries(backend, load_bundled_catalog())
-    )
+    return tuple(entry["id"] for entry in _bundled_menu_entries(backend))
 
 
 def _legacy_source_eligible_for_backend(source: object, backend: str) -> bool:
@@ -2902,8 +2919,6 @@ def normalize_storable_backend_model_text(
 def _default_backend_models(backend: str) -> list[ModelHubBackendModelConfig]:
     if backend not in {"claude", "codex"}:
         return []
-    from vibe.backend_model_catalog import backend_model_entries, load_bundled_catalog
-
     return [
         ModelHubBackendModelConfig(
             id=entry["id"],
@@ -2911,7 +2926,7 @@ def _default_backend_models(backend: str) -> list[ModelHubBackendModelConfig]:
             display_name=entry.get("label"),
             reasoning_efforts=list(entry.get("reasoning_efforts") or ()),
         )
-        for entry in backend_model_entries(backend, load_bundled_catalog())
+        for entry in _bundled_menu_entries(backend)
     ]
 
 
@@ -4152,8 +4167,14 @@ class _ConfigRevision(NamedTuple):
     network: NetworkConfigSnapshot
 
 
-def _file_revision(info: os.stat_result) -> tuple[int, ...]:
-    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+def _file_revision(info: os.stat_result, fd: int | None = None) -> tuple[int, ...]:
+    changed = info.st_ctime_ns
+    if os.name == "nt":
+        from core.agent_core.tools.windows_files import change_time_ns
+
+        assert fd is not None  # Windows checks read access on the same handle.
+        changed = change_time_ns(fd)  # Older Windows Pythons report birth time in st_ctime.
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, changed
 
 
 # A process usually serves one home. Bound retention even for tools inspecting
@@ -4280,37 +4301,53 @@ class V2Config:
     @classmethod
     def read_network(cls, config_path: Optional[Path] = None) -> NetworkConfigSnapshot:
         """Read only network-position/pairing fields. Safe to share; no edit/save API."""
-        return cls._read_revision(config_path).network
+        return cls._read_revision(config_path, network_only=True).network
 
     @classmethod
-    def _read_revision(cls, config_path: Optional[Path]) -> _ConfigRevision:
+    def _read_revision(cls, config_path: Optional[Path], *, network_only: bool = False) -> _ConfigRevision:
         from storage.migrations import guard_source_checkout_default_state_bootstrap
 
         guard_source_checkout_default_state_bootstrap()
-        path = config_path or paths.get_config_path()
+        path = (config_path or paths.get_config_path()).absolute()
+
+        def cached(stamp: tuple[int, ...]) -> _ConfigRevision | None:
+            with _READ_LOCK:
+                revision = _READ_REVISIONS.get((cls, path, stamp))
+            return revision if revision and (network_only or not revision.template.load_warnings) else None
+
         try:
-            stamp = _file_revision(path.stat())
+            if os.name == "posix":
+                revision = cached(_file_revision(path.stat()))
+                if revision is not None and _readable_without_open(path):
+                    return revision
+            with open_snapshot(path) as source:
+                fd = source.fileno()
+                before = _file_revision(os.fstat(fd), fd)
+                revision = cached(before)
+                if revision is not None:
+                    return revision
+                raw = source.read()
+                after = _file_revision(os.fstat(fd), fd)
         except FileNotFoundError:
             raise FileNotFoundError(f"Config not found: {path}") from None
-        key = (cls, path.absolute(), stamp)
-        with _READ_LOCK:
-            revision = _READ_REVISIONS.get(key)
-        if revision is not None and _readable_without_open(path):
-            return revision
-        # Check access before using a hit on platforms without a safe stat-only path.
-        with open_snapshot(path) as source:
-            before = _file_revision(os.fstat(source.fileno()))
-            if revision is not None and before == stamp:
-                return revision
-            raw = source.read()
-            after = _file_revision(os.fstat(source.fileno()))
-        config = cls._parse_bytes(path, raw, False, 0)
+
+        inputs = _MenuInputs()
+        token = _MENU_INPUTS.set(inputs)
+        try:
+            config = cls._parse_bytes(path, raw, False, 0)
+        finally:
+            _MENU_INPUTS.reset(token)
         revision = _ConfigRevision(config, NetworkConfigSnapshot.from_config(config))
-        if not config.load_warnings and stamp == before == after and before[1]:
-            # Concurrent cold reads may parse independently. Publish only under
-            # the identity of the bytes actually read, never the replacement's.
+        guard = _active_recovery_guard(config)
+        # If only an unrelated section was recovered and evidence is secured,
+        # these network fields still come from a successful read. Mutable loads
+        # always retry recovery instead of reusing a fallback.
+        intact_network = guard and guard.backup and not guard.scope_refusal(("ui", "remote_access"))
+        if (not config.load_warnings or intact_network) and inputs.catalog != {} and before == after and before[1]:
+            # The key belongs to the descriptor, never to a later replacement.
+            key = (cls, path, before)
             with _READ_LOCK:
-                revision = _READ_REVISIONS.setdefault(key, revision)
+                _READ_REVISIONS[key] = revision
                 if len(_READ_REVISIONS) > 4:
                     _READ_REVISIONS.popitem(last=False)
         return revision

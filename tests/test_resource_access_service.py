@@ -266,7 +266,7 @@ def test_show_page_instance_ownership_fence_survives_config_failure(
     def fail_load(_cls, *_args, **_kwargs):
         raise OSError("config unavailable")
 
-    monkeypatch.setattr(V2Config, "read_network", classmethod(fail_load))
+    monkeypatch.setattr(V2Config, "load", classmethod(fail_load))
 
     resolved = permissions.resolve_current_instance_ownership()
     assert resolved["mode"] == permissions.SHOW_PAGE_OWNERSHIP_CONFIGURATION_UNAVAILABLE
@@ -1353,7 +1353,7 @@ def test_typed_binding_reader_preserves_partial_identity_and_does_not_latch_read
 
         monkeypatch.setattr(
             V2Config,
-            "load",
+            "read_network",
             classmethod(lambda cls, *args, **kwargs: (_ for _ in ()).throw(OSError("temporary read"))),
         )
         unavailable = resource_access_service._configured_resource_state()
@@ -1582,11 +1582,11 @@ def test_transient_configuration_failure_leaves_the_migration_retryable(
         _seed_legacy_scheduled_task(store, definition_id="legacy-task", snapshot=legacy_snapshot)
         from storage.importer import _run_sqlite_data_migrations
 
-        real_load = V2Config.load
+        real_load = V2Config.read_network
         with monkeypatch.context() as unreadable:
             unreadable.setattr(
                 V2Config,
-                "load",
+                "read_network",
                 classmethod(
                     lambda cls, *args, **kwargs: (_ for _ in ()).throw(OSError("temporary read"))
                 ),
@@ -1597,7 +1597,7 @@ def test_transient_configuration_failure_leaves_the_migration_retryable(
                 # failure; otherwise the retry below would be fenced out.
                 assert _stored_migration_marker(connection) is None
 
-        assert V2Config.load.__func__ is real_load.__func__
+        assert V2Config.read_network.__func__ is real_load.__func__
 
         with engine.begin() as connection:
             _seed_ready_binding(connection, instance_id="same-instance", instance_kind="personal")
