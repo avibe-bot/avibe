@@ -5,13 +5,14 @@ import { Button } from '../components/ui/button';
 export interface AccountSignOutViewProps {
   signingOut: boolean;
   errorMessage: string | null;
+  canRetry?: boolean;
   onRetry: () => void;
   onBack: () => void;
 }
 
 /** ui/design: desktop/instances/sign-out-error-*. Native owns cleanup and this
  * page's admission; rendering it never authorizes a sign-out action. */
-export function AccountSignOutView({ signingOut, errorMessage, onRetry, onBack }: AccountSignOutViewProps) {
+export function AccountSignOutView({ signingOut, errorMessage, canRetry = false, onRetry, onBack }: AccountSignOutViewProps) {
   const { t } = useTranslation();
   const title = t(signingOut && !errorMessage ? 'desktopAccount.signingOut' : 'desktopClient.signOut');
   const heading = useRef<HTMLHeadingElement>(null);
@@ -20,6 +21,6 @@ export function AccountSignOutView({ signingOut, errorMessage, onRetry, onBack }
     <h1 ref={heading} tabIndex={-1} className="text-2xl font-semibold tracking-tight outline-none">{title}</h1>
     <p className="mt-3 text-sm leading-6 text-muted">{t('desktopAccount.signOutReturn')}</p>
     {errorMessage && <p role="alert" className="mt-4 text-sm leading-6 text-destructive-ink">{errorMessage}</p>}
-    <div className="mt-7 flex gap-3">{errorMessage && <Button variant="brand" onClick={onRetry}>{t('common.retry')}</Button>}<Button variant="outline" onClick={onBack}>{t('desktopAccount.backWorkbench')}</Button></div>
+    <div className="mt-7 flex gap-3">{(errorMessage || canRetry) && <Button variant="brand" onClick={onRetry}>{t('common.retry')}</Button>}<Button variant="outline" onClick={onBack}>{t('desktopAccount.backWorkbench')}</Button></div>
   </div>;
 }

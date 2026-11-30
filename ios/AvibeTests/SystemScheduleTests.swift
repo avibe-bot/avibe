@@ -2886,12 +2886,9 @@ final class SystemScheduleTests: XCTestCase {
     }
 
     private func contractVectors() throws -> [String: Any] {
-        let repositoryRoot = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-        let url = repositoryRoot
-            .appendingPathComponent("tests/fixtures/system_schedule_contract_vectors.json")
+        let url = try XCTUnwrap(
+            Bundle(for: Self.self).url(forResource: "system_schedule_contract_vectors", withExtension: "json")
+        )
         return try XCTUnwrap(
             JSONSerialization.jsonObject(with: Data(contentsOf: url))
                 as? [String: Any]

@@ -314,6 +314,18 @@ impl Pace {
         now + after
     }
 
+    /// An independently monitored link disappeared between rendezvous calls.
+    /// Consume that edge once; unrelated page/network activity is not a reset.
+    pub fn lost(&mut self, now: Instant, due: Instant) -> Instant {
+        if self.linked {
+            self.linked = false;
+            self.failures = 1;
+            due.min(now + RETRY[0])
+        } else {
+            due
+        }
+    }
+
     fn ladder(&self) -> Duration {
         RETRY[self.failures.clamp(1, RETRY.len()) - 1]
     }

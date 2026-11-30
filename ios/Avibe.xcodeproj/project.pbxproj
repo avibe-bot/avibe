@@ -31,6 +31,7 @@
 		1D0000000000000000000005 /* SystemScheduleClaims.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2D0000000000000000000005 /* SystemScheduleClaims.swift */; };
 		100000000000000000000165 /* DirectPathUse.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000165 /* DirectPathUse.swift */; };
 		100000000000000000000167 /* DirectProbation.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000167 /* DirectProbation.swift */; };
+		10000000000000000000016A /* InstanceSessionCopy.swift in Sources */ = {isa = PBXBuildFile; fileRef = 20000000000000000000016A /* InstanceSessionCopy.swift */; };
 		1000000000000000000000F2 /* DirectTransport.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2000000000000000000000F2 /* DirectTransport.swift */; };
 		1000000000000000000000F3 /* DirectConnectListenerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2000000000000000000000F3 /* DirectConnectListenerTests.swift */; };
 		1000000000000000000000F4 /* DirectPathControllerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2000000000000000000000F4 /* DirectPathControllerTests.swift */; };
@@ -40,6 +41,7 @@
 		1D0000000000000000000006 /* SystemScheduleClaimsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2D0000000000000000000006 /* SystemScheduleClaimsTests.swift */; };
 		100000000000000000000166 /* DirectPathUseTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000166 /* DirectPathUseTests.swift */; };
 		100000000000000000000168 /* DirectProbationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000168 /* DirectProbationTests.swift */; };
+		10000000000000000000016B /* InstanceSessionCopyTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 20000000000000000000016B /* InstanceSessionCopyTests.swift */; };
 		100000000000000000000169 /* direct_probation_cases.json in Resources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000169 /* direct_probation_cases.json */; };
 		1000000000000000000000F5 /* DirectPathAppTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2000000000000000000000F5 /* DirectPathAppTests.swift */; };
 		1000000000000000000000F6 /* DirectPublicBackend.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2000000000000000000000F6 /* DirectPublicBackend.swift */; };
@@ -197,6 +199,7 @@
 		A15B00000000000000000016 /* TurnActivity.xcstrings in Live Activity Resources */ = {isa = PBXBuildFile; fileRef = A15A00000000000000000004 /* TurnActivity.xcstrings */; };
 		A15B00000000000000000017 /* TurnActivity.xcstrings in Resources */ = {isa = PBXBuildFile; fileRef = A15A00000000000000000004 /* TurnActivity.xcstrings */; };
 		A15B00000000000000000018 /* TurnActivityTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A15A00000000000000000005 /* TurnActivityTests.swift */; };
+		1E00000000000000000000A7 /* system_schedule_contract_vectors.json in Resources */ = {isa = PBXBuildFile; fileRef = 2E00000000000000000000A7 /* system_schedule_contract_vectors.json */; };
 		A15B00000000000000000019 /* contract_vectors.json in Resources */ = {isa = PBXBuildFile; fileRef = A15A00000000000000000006 /* contract_vectors.json */; };
 /* End PBXBuildFile section */
 
@@ -263,6 +266,7 @@
 		2D0000000000000000000005 /* SystemScheduleClaims.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SystemScheduleClaims.swift; sourceTree = "<group>"; };
 		200000000000000000000165 /* DirectPathUse.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DirectPathUse.swift; sourceTree = "<group>"; };
 		200000000000000000000167 /* DirectProbation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DirectProbation.swift; sourceTree = "<group>"; };
+		20000000000000000000016A /* InstanceSessionCopy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InstanceSessionCopy.swift; sourceTree = "<group>"; };
 		2000000000000000000000F2 /* DirectTransport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DirectTransport.swift; sourceTree = "<group>"; };
 		2000000000000000000000F3 /* DirectConnectListenerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DirectConnectListenerTests.swift; sourceTree = "<group>"; };
 		2000000000000000000000F4 /* DirectPathControllerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DirectPathControllerTests.swift; sourceTree = "<group>"; };
@@ -272,6 +276,7 @@
 		2D0000000000000000000006 /* SystemScheduleClaimsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SystemScheduleClaimsTests.swift; sourceTree = "<group>"; };
 		200000000000000000000166 /* DirectPathUseTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DirectPathUseTests.swift; sourceTree = "<group>"; };
 		200000000000000000000168 /* DirectProbationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DirectProbationTests.swift; sourceTree = "<group>"; };
+		20000000000000000000016B /* InstanceSessionCopyTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InstanceSessionCopyTests.swift; sourceTree = "<group>"; };
 		200000000000000000000169 /* direct_probation_cases.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = "../tests/fixtures/direct_probation_cases.json"; sourceTree = "<group>"; };
 		2000000000000000000000F5 /* DirectPathAppTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DirectPathAppTests.swift; sourceTree = "<group>"; };
 		2000000000000000000000F6 /* DirectPublicBackend.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DirectPublicBackend.swift; sourceTree = "<group>"; };
@@ -409,6 +414,7 @@
 		A15A00000000000000000003 /* TurnLiveActivity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "TurnLiveActivity.swift"; sourceTree = "<group>"; };
 		A15A00000000000000000004 /* TurnActivity.xcstrings */ = {isa = PBXFileReference; lastKnownFileType = text.json.xcstrings; path = "TurnActivity.xcstrings"; sourceTree = "<group>"; };
 		A15A00000000000000000005 /* TurnActivityTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "TurnActivityTests.swift"; sourceTree = "<group>"; };
+		2E00000000000000000000A7 /* system_schedule_contract_vectors.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = "../tests/fixtures/system_schedule_contract_vectors.json"; sourceTree = "<group>"; };
 		A15A00000000000000000006 /* contract_vectors.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = "../tests/fixtures/live_activity/contract_vectors.json"; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
@@ -477,6 +483,7 @@
 			children = (
 				700000000000000000000002 /* Avibe */,
 				A15A00000000000000000006 /* contract_vectors.json */,
+				2E00000000000000000000A7 /* system_schedule_contract_vectors.json */,
 				200000000000000000000169 /* direct_probation_cases.json */,
 				700000000000000000000009 /* AvibeSheetFixture */,
 				70000000000000000000000A /* AvibeSheetFixtureTests */,
@@ -509,6 +516,7 @@
 				2D0000000000000000000005 /* SystemScheduleClaims.swift */,
 				200000000000000000000165 /* DirectPathUse.swift */,
 				200000000000000000000167 /* DirectProbation.swift */,
+				20000000000000000000016A /* InstanceSessionCopy.swift */,
 				2000000000000000000000F6 /* DirectPublicBackend.swift */,
 				2000000000000000000000F2 /* DirectTransport.swift */,
 				2000000000000000000000A1 /* FormAccessoryBar.swift */,
@@ -599,6 +607,7 @@
 				2D0000000000000000000006 /* SystemScheduleClaimsTests.swift */,
 				200000000000000000000166 /* DirectPathUseTests.swift */,
 				200000000000000000000168 /* DirectProbationTests.swift */,
+				20000000000000000000016B /* InstanceSessionCopyTests.swift */,
 				2000000000000000000000F7 /* DirectPublicBackendTests.swift */,
 				2000000000000000000000FA /* DeviceDescriptionTests.swift */,
 				2000000000000000000001F1 /* NativeScreenCaptureTests.swift */,
@@ -933,6 +942,7 @@
 					1000000000000000000000C1 /* native-subscription-key.json in Resources */,
 				1000000000000000000000AB /* relay-apns-envelope.json in Resources */,
 				A15B00000000000000000019 /* contract_vectors.json in Resources */,
+				1E00000000000000000000A7 /* system_schedule_contract_vectors.json in Resources */,
 				100000000000000000000169 /* direct_probation_cases.json in Resources */,
 				1000000000000000000000AC /* instance-webpush-receiver.json in Resources */,
 			);
@@ -1123,6 +1133,7 @@
 				1D0000000000000000000005 /* SystemScheduleClaims.swift in Sources */,
 				100000000000000000000165 /* DirectPathUse.swift in Sources */,
 				100000000000000000000167 /* DirectProbation.swift in Sources */,
+				10000000000000000000016A /* InstanceSessionCopy.swift in Sources */,
 				1000000000000000000000F6 /* DirectPublicBackend.swift in Sources */,
 				1000000000000000000000F2 /* DirectTransport.swift in Sources */,
 				1000000000000000000000A1 /* FormAccessoryBar.swift in Sources */,
@@ -1199,6 +1210,7 @@
 				1D0000000000000000000006 /* SystemScheduleClaimsTests.swift in Sources */,
 				100000000000000000000166 /* DirectPathUseTests.swift in Sources */,
 				100000000000000000000168 /* DirectProbationTests.swift in Sources */,
+				10000000000000000000016B /* InstanceSessionCopyTests.swift in Sources */,
 				1000000000000000000000F7 /* DirectPublicBackendTests.swift in Sources */,
 				1000000000000000000000FA /* DeviceDescriptionTests.swift in Sources */,
 				1000000000000000000001F1 /* NativeScreenCaptureTests.swift in Sources */,

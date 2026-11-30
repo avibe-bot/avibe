@@ -495,49 +495,40 @@ final class TurnActivityTests: XCTestCase {
         await owner.endAll(reason: "logout")
     }
 
-    /// A voice take's hidden WebView holds off the instance page's direct
-    /// hand-over for as long as it lives; the card's does not.
-    func testOnlyAVoiceTakesHiddenWebViewHoldsOffAHandover() async throws {
-        for (holdsOff, sole) in [(true, false), (false, true)] {
-            let store = UUID()
-            let configuration = WKWebViewConfiguration()
-            configuration.websiteDataStore = WKWebsiteDataStore(forIdentifier: store)
-            var page: WKWebView? = WKWebView(frame: .zero, configuration: configuration)
-            DirectWebViewRegistry.shared.register(try XCTUnwrap(page), as: .runtime)
-            var client: VoiceCaptureInstanceClient? = VoiceCaptureInstanceClient(
-                target: VoiceCaptureTarget(
-                    accountID: "account-a", instanceID: "",
-                    origin: try XCTUnwrap(WebOrigin.parseConfigured("https://one.invalid")),
-                    storeIdentifier: store
-                ),
-                gate: { .open }, isActive: { true }, sleep: { _ in },
-                holdsOffHandover: holdsOff
+    /// The App's hidden client has a store of its own, so it is no other
+    /// document of the page's store: neither a voice take's nor the card's
+    /// holds off the instance page's direct hand-over.
+    func testAHiddenClientIsNoOtherDocumentOfThePagesStore() async throws {
+        let store = UUID()
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = WKWebsiteDataStore(forIdentifier: store)
+        var page: WKWebView? = WKWebView(frame: .zero, configuration: configuration)
+        DirectWebViewRegistry.shared.register(try XCTUnwrap(page), as: .runtime)
+        var client: VoiceCaptureInstanceClient? = VoiceCaptureInstanceClient(
+            target: VoiceCaptureTarget(
+                accountID: "account-a", instanceID: "",
+                origin: try XCTUnwrap(WebOrigin.parseConfigured("https://one.invalid")),
+                storeIdentifier: store
             )
-            // Nothing answers at that name: the load fails, and the client
-            // keeps its WebView until it is closed.
-            _ = try? await client?.request("GET", "/api/web-push/live-activities/turn")
-            XCTAssertNotNil(client?.releaseBarrier, "the client holds a WebView")
-            let answer = DirectWebViewRegistry.shared.otherDocument(than: try XCTUnwrap(page), host: "one.invalid")
-            // Counted, it is another document of the host, or one with no
-            // address left after its failed load: refused either way.
-            XCTAssertEqual(answer == .sole, sole, "holds off: \(holdsOff), answered \(answer.rawValue)")
-            // A take is named as one once it has an address; one left with
-            // none after its failed load is `unloaded`.
-            XCTAssertTrue(sole || answer == .voice || answer == .unloaded, answer.rawValue)
+        )
+        // Nothing answers at that name: the load fails, and the client
+        // keeps its WebView until it is closed.
+        _ = try? await client?.request("GET", "/api/web-push/live-activities/turn")
+        XCTAssertNotNil(client?.releaseBarrier, "the client holds a WebView")
+        let answer = DirectWebViewRegistry.shared.otherDocument(than: try XCTUnwrap(page), host: "one.invalid")
+        XCTAssertEqual(answer, .sole, answer.rawValue)
 
-            // Both WebViews of the named store this case made are let go,
-            // and the store is removed (or left to WebKit, which alone may
-            // still hold it).
-            client?.close()
-            let owners: [@MainActor () -> Bool] = [
-                { [weak page] in page != nil },
-                { [weak client] in client != nil },
-            ]
-            page = nil
-            client = nil
-            let failure = await FixtureStoreRemoval.remove(store) { owners.contains { $0() } }
-            XCTAssertNil(failure, String(describing: failure))
-        }
+        // Both WebViews this case made are let go, and the named store is
+        // removed (or left to WebKit, which alone may still hold it).
+        client?.close()
+        let owners: [@MainActor () -> Bool] = [
+            { [weak page] in page != nil },
+            { [weak client] in client != nil },
+        ]
+        page = nil
+        client = nil
+        let failure = await FixtureStoreRemoval.remove(store) { owners.contains { $0() } }
+        XCTAssertNil(failure, String(describing: failure))
     }
 
     func testUnregisteredExpiresAfterEightHoursWithoutAdvancingStaleDate() async throws {

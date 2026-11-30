@@ -198,9 +198,12 @@ impl Listener {
                             only.store(true, Ordering::Relaxed);
                             let (host, tried) = (&h, &tried);
                             let opened = strict::open(links.clone(), &clock, budget, |l| async move {
-                                tried.store(true, Ordering::Relaxed);
-                                let stream = l.open(host).await?;
-                                Some(Backend::Direct(stream, l.commit_stream()?))
+                                let mut recovered = l.recovered();
+                                strict::when_eligible(&mut recovered, || l.usable(), || async {
+                                    tried.store(true, Ordering::Relaxed);
+                                    let stream = l.open(host).await?;
+                                    Some(Backend::Direct(stream, l.commit_stream()?))
+                                }).await
                             }).await;
                             failed = opened.is_none();
                             return opened;

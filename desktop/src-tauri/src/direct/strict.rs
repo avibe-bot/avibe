@@ -15,6 +15,27 @@ impl Default for Timing {
     }
 }
 
+/// Reattempt only after this link regains eligibility. A recovery signal
+/// never cancels an open already in progress; the outer open owns its budget.
+pub(super) async fn when_eligible<T, F: Future<Output = Option<T>>>(
+    recovered: &mut watch::Receiver<()>,
+    usable: impl Fn() -> bool,
+    dial: impl Fn() -> F,
+) -> Option<T> {
+    loop {
+        recovered.borrow_and_update();
+        if usable() {
+            // Checking usability can itself observe the recovery. Consume that
+            // notification before the attempt, not after a potentially slow dial.
+            recovered.borrow_and_update();
+            if let Some(opened) = dial().await {
+                return Some(opened);
+            }
+        }
+        recovered.changed().await.ok()?;
+    }
+}
+
 pub(super) async fn open<L: Clone, T, F: Future<Output = Option<T>>>(
     mut links: watch::Receiver<Option<L>>,
     clock: &Clock,

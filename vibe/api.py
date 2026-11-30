@@ -16461,8 +16461,8 @@ async def _lark_tenant_token_async(
 
     ``proxy_url`` is honored when set: SOCKS schemes route through
     ``aiohttp_socks``, HTTP schemes use ``urllib.ProxyHandler``. The runtime
-    Feishu/Lark adapter still bypasses this because ``lark-oapi`` has no
-    proxy hook — that gap is surfaced by the adapter, not here.
+    Feishu/Lark adapter connects directly and bypasses it — that gap is
+    surfaced by the adapter, not here.
     """
     import urllib.request
 
@@ -16534,9 +16534,9 @@ async def lark_auth_test_async(
 ) -> dict:
     """Test Lark/Feishu app credentials. Only returns ok/error, never exposes token.
 
-    ``proxy_url`` is honored for the auth call itself; the runtime SDK
-    (``lark-oapi``) has no proxy hook and bypasses it — that limitation is
-    surfaced by ``modules/im/feishu.py`` once at adapter init.
+    ``proxy_url`` is honored for the auth call itself; the runtime adapter
+    connects directly and bypasses it — that limitation is surfaced by
+    ``modules/im/feishu.py`` once at adapter start.
     """
     app_id = app_id or _stored_platform_field("lark", "app_id")
     app_secret = app_secret or _stored_platform_secret("lark", "app_secret")
@@ -16862,18 +16862,14 @@ def auto_bind_wechat_user(user_id: str) -> dict:
 # active WebSocket connection exists.  During the setup wizard we start a
 # temporary WS client so the user can configure event subscriptions.
 
-class _TempWsEvents:
+def _temp_ws_refuses(payload: bytes) -> None:
     """The temporary connection handles nothing.
 
     Feishu gives each event to one of an app's connections. Refusing an event
     that lands here makes Feishu send it again, so a running adapter still gets
     it; acknowledging it would swallow it.
     """
-
-    def _do_without_validation(self, payload: bytes) -> None:
-        raise RuntimeError("the temporary Feishu connection does not handle events")
-
-    do_without_validation = _do_without_validation
+    raise RuntimeError("the temporary Feishu connection does not handle events")
 
 
 _temp_ws_lock = __import__("threading").Lock()
@@ -16893,16 +16889,15 @@ def lark_temp_ws_start(app_id: str, app_secret: str, domain: str = "feishu") -> 
             return {"ok": False, "code": _TEMP_WS_STILL_CLOSING}
 
         try:
-            from modules.im.feishu_sdk_ws import SdkLongConnection
+            from modules.im.feishu_ws import FeishuLongConnection
 
-            connection = SdkLongConnection(
+            connection = FeishuLongConnection(
+                base_url=_lark_api_base(domain),
                 app_id=app_id,
                 app_secret=app_secret,
-                domain=_lark_api_base(domain),
-                event_handler=_TempWsEvents(),
-                thread_name="lark-temp-ws",
+                handle_event=_temp_ws_refuses,
             )
-            connection.start()
+            connection.start("lark-temp-ws")
             _temp_ws_connection = connection
 
             return {"ok": True, "message": "Temporary WebSocket connection started"}

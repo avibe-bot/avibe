@@ -7,11 +7,13 @@ use super::{
     path::{AddressClass, SelectedPath, TrialRelay},
     selection::Selection,
 };
+use futures_util::{FutureExt, StreamExt};
 use iroh::{
-    endpoint::{presets, Connection, PortmapperConfig, QuicTransportConfig, VarInt},
-    Endpoint, NetReportConfig,
+    endpoint::{presets, Connection, PathEvent, PathEventStream, PortmapperConfig, QuicTransportConfig, VarInt},
+    Endpoint, NetReportConfig, TransportAddr,
 };
 use std::{
+    future::Future,
     io,
     pin::Pin,
     sync::{Arc, Mutex},
@@ -114,31 +116,44 @@ pub(super) type Stream = Box<dyn Duplex>;
 // before polling an existing direct stream, not just before opening a new one.
 struct AdmittedStream<S> {
     inner: S,
-    clock: Clock,
-    deadline: tokio::sync::watch::Receiver<Duration>,
+    link: Arc<Link>,
+    // Split readers and writers can have different wakers.
+    retry: [Option<Pin<Box<tokio::time::Sleep>>>; 2],
 }
 impl<S> AdmittedStream<S> {
-    fn check(&self) -> io::Result<()> {
-        if self.clock.now() >= *self.deadline.borrow() {
-            Err(io::ErrorKind::TimedOut.into())
-        } else {
-            Ok(())
+    // Keep bytes with their original request. Do not poll QUIC for page I/O
+    // until there is an allowed selection again. No replay or cross-leg copy.
+    fn ready(&mut self, cx: &mut Context<'_>, writing: bool) -> Poll<io::Result<()>> {
+        let retry = &mut self.retry[usize::from(writing)];
+        loop {
+            match self.link.path_state() {
+                Ok(Some(_)) => {
+                    *retry = None;
+                    return Poll::Ready(Ok(()));
+                }
+                Ok(None) => {
+                    let delay = retry.get_or_insert_with(|| Box::pin(tokio::time::sleep(Duration::from_millis(50))));
+                    std::task::ready!(delay.as_mut().poll(cx));
+                    *retry = None;
+                }
+                Err(_) => return Poll::Ready(Err(io::ErrorKind::ConnectionAborted.into())),
+            }
         }
     }
 }
 impl<S: AsyncRead + Unpin> AsyncRead for AdmittedStream<S> {
     fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
-        self.check()?;
+        std::task::ready!(self.ready(cx, false))?;
         Pin::new(&mut self.inner).poll_read(cx, buf)
     }
 }
 impl<S: AsyncWrite + Unpin> AsyncWrite for AdmittedStream<S> {
     fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
-        self.check()?;
+        std::task::ready!(self.ready(cx, true))?;
         Pin::new(&mut self.inner).poll_write(cx, buf)
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.check()?;
+        std::task::ready!(self.ready(cx, true))?;
         Pin::new(&mut self.inner).poll_flush(cx)
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -185,8 +200,95 @@ impl Drop for Committed {
         let mut c = self.0.commits.lock().unwrap();
         c.live -= 1;
         // I/O can observe loss before the path monitor gets scheduled.
-        c.lost |= !self.0.usable();
+        c.lost |= self.0.path_state().is_err();
     }
+}
+
+/// Held links have no payload authority. A terminal observation cannot be undone.
+#[derive(Default)]
+pub(super) struct Reselection {
+    until: Option<Duration>,
+    terminal: Option<FaultCode>,
+}
+impl Reselection {
+    pub(super) fn observe(
+        &mut self,
+        now: Duration,
+        path: Result<SelectedPath, FaultCode>,
+    ) -> Result<Option<SelectedPath>, FaultCode> {
+        if let Some(code) = self.terminal {
+            return Err(code);
+        }
+        let error = path
+            .err()
+            .filter(|code| *code != FaultCode::PathUnselected)
+            .or_else(|| {
+                self.until
+                    .filter(|until| now >= *until)
+                    .map(|_| FaultCode::PathUnselected)
+            });
+        if let Some(code) = error {
+            self.terminal = Some(code);
+            return Err(code);
+        }
+        match path {
+            Ok(p) => {
+                self.until = None;
+                Ok(Some(p))
+            }
+            Err(_) => {
+                self.until.get_or_insert(now.saturating_add(Duration::from_secs(3)));
+                Ok(None)
+            }
+        }
+    }
+}
+
+/// A snapshot is current only if no queued transition follows the read.
+/// A close can invalidate the selected path without emitting a new Selected.
+/// Do not decide from a replacement event either: sample the live path again.
+fn confirmed<T>(
+    mut snapshot: impl FnMut() -> Result<T, FaultCode>,
+    mut changed: impl FnMut() -> Result<bool, FaultCode>,
+) -> Result<T, FaultCode> {
+    for _ in 0..=32 {
+        let value = snapshot()?;
+        if !changed()? {
+            return Ok(value);
+        }
+    }
+    Err(FaultCode::ConnectionEnded)
+}
+
+#[cfg(test)]
+#[test]
+fn consumed_close_requires_a_new_snapshot_but_only_the_selected_close_removes_eligibility() {
+    use std::cell::Cell;
+    for closed in [1, 2] {
+        let selected = Cell::new(Some(1));
+        let mut pending = Some(closed);
+        let verdict = confirmed(
+            || Ok(selected.get()),
+            || {
+                let Some(id) = pending.take() else {
+                    return Ok(false);
+                };
+                if selected.get() == Some(id) {
+                    selected.set(None);
+                }
+                Ok(true)
+            },
+        );
+        assert_eq!(verdict, Ok(if closed == 1 { None } else { Some(1) }));
+    }
+    assert_eq!(confirmed(|| Ok(1), || Ok(true)), Err(FaultCode::ConnectionEnded));
+}
+
+struct Observation {
+    events: PathEventStream,
+    state: Reselection,
+    #[cfg(test)]
+    fixture_snapshot: Option<Option<TransportAddr>>,
 }
 
 pub(super) struct Link {
@@ -194,10 +296,9 @@ pub(super) struct Link {
     pub offer: Offer,
     pub plan: Selection,
     commits: Mutex<Commits>,
-    /// The path this link was published on, then each one its monitor saw
-    /// the grant permit, in the order the connection reported them. It
-    /// stays when the link stops taking new connections: it is what a
-    /// withdrawal is reported under.
+    observation: Mutex<Observation>,
+    recovered: tokio::sync::watch::Sender<()>,
+    /// Last published permitted path, retained solely to attribute withdrawal.
     accepted: Mutex<Option<SelectedPath>>,
     pub(super) clock: Clock,
     deadline: tokio::sync::watch::Sender<Duration>,
@@ -209,7 +310,10 @@ impl Drop for Link {
 }
 impl Link {
     pub(super) fn retire(&self) {
+        let mut observation = self.observation.lock().unwrap();
+        observation.state.terminal.get_or_insert(FaultCode::Superseded);
         self.deadline.send_replace(Duration::ZERO);
+        drop(observation);
         self.conn.close(0u32.into(), b"retired")
     }
     pub(super) fn remaining(&self) -> Duration {
@@ -219,12 +323,13 @@ impl Link {
         self.deadline.subscribe()
     }
     pub(super) fn renew(&self, next: &Offer) -> bool {
+        let mut observation = self.observation.lock().unwrap();
         if self.offer.id != next.id
             || self.offer.generation != next.generation
             || self.offer.relay != next.relay
             || self.offer.candidates != next.candidates
             || self.clock.now() >= next.until
-            || !self.usable()
+            || self.observe_locked(&mut observation).is_err()
         {
             return false;
         }
@@ -248,28 +353,87 @@ impl Link {
     pub(super) fn has_stream(&self) -> bool {
         self.commits.lock().unwrap().live > 0
     }
+    pub(super) fn retainable(&self) -> bool {
+        self.path_state().is_ok()
+    }
     pub(super) fn usable(&self) -> bool {
         self.selected_path().is_some()
     }
-    pub(super) fn selected_in(&self, paths: iroh::endpoint::PathList<'_>) -> Option<SelectedPath> {
-        self.judged(paths).ok()
+    pub(super) fn recovered(&self) -> tokio::sync::watch::Receiver<()> {
+        self.recovered.subscribe()
     }
-    /// The selected path the grant permits; or why there is none, in the
-    /// word the reports use: nothing is selected, or the selected path's
-    /// address is of a class the grant refuses.
-    pub(super) fn judged(&self, paths: iroh::endpoint::PathList<'_>) -> Result<SelectedPath, FaultCode> {
-        let paths = paths.iter().map(|p| (p.is_selected(), p.remote_addr().clone()));
-        match self.offer.judge(self.conn.remote_id(), paths) {
-            Verdict::Accepted(path) => Ok(path),
-            Verdict::Unselected => Err(FaultCode::PathUnselected),
-            Verdict::Refused(class) => Err(FaultCode::refused(class)),
+    pub(super) fn path_state(&self) -> Result<Option<SelectedPath>, FaultCode> {
+        self.authorized_path().map(|p| p.map(|(_, path)| path))
+    }
+    pub(super) fn authorized_path(&self) -> Result<Option<(TransportAddr, SelectedPath)>, FaultCode> {
+        self.observe_locked(&mut self.observation.lock().unwrap())
+    }
+    #[cfg(test)]
+    pub(super) fn fixture_snapshot(&self, path: Option<TransportAddr>) {
+        self.observation.lock().unwrap().fixture_snapshot = Some(path);
+    }
+    fn observe_locked(
+        &self,
+        observation: &mut Observation,
+    ) -> Result<Option<(TransportAddr, SelectedPath)>, FaultCode> {
+        if let Some(code) = observation.state.terminal {
+            return Err(code);
         }
+        let state = &mut observation.state;
+        let events = &mut observation.events;
+        let mut was_held = state.until.is_some();
+        let confirmed = confirmed(
+            || {
+                let observed_at = self.clock.now();
+                let addr = self
+                    .conn
+                    .paths()
+                    .iter()
+                    .find(|p| p.is_selected())
+                    .map(|p| p.remote_addr().clone());
+                #[cfg(test)]
+                let addr = observation.fixture_snapshot.clone().unwrap_or(addr);
+                let Some(addr) = addr else {
+                    // Remember the first empty read even if more events follow. Only
+                    // the final confirmed positive can end an existing hold.
+                    let _ = state.observe(observed_at, Err(FaultCode::PathUnselected))?;
+                    was_held = true;
+                    return Ok(None);
+                };
+                match self.offer.judge(self.conn.remote_id(), [(true, addr.clone())]) {
+                    Verdict::Accepted(path) => Ok(Some((addr, path))),
+                    Verdict::Refused(class) => Err(FaultCode::refused(class)),
+                    Verdict::Unselected => Err(FaultCode::ConnectionEnded), // not a complete observation
+                }
+            },
+            || match tokio::task::unconstrained(events.next()).now_or_never() {
+                None => Ok(false),
+                Some(Some(PathEvent::Selected { remote_addr, .. })) => {
+                    match self.offer.judge(self.conn.remote_id(), [(true, remote_addr)]) {
+                        Verdict::Refused(class) => Err(FaultCode::refused(class)),
+                        _ => Ok(true),
+                    }
+                }
+                Some(Some(PathEvent::Lagged { .. })) | Some(None) => Err(FaultCode::ConnectionEnded),
+                Some(Some(_)) => Ok(true),
+            },
+        );
+        let now = self.clock.now();
+        let seen = match &confirmed {
+            Err(code) => Err(*code),
+            _ if now >= *self.deadline.borrow() => Err(FaultCode::Expired),
+            _ if self.conn.close_reason().is_some() => Err(FaultCode::ConnectionEnded),
+            Ok(Some((_, path))) => Ok(*path),
+            Ok(None) => Err(FaultCode::PathUnselected),
+        };
+        let outcome = state.observe(now, seen)?;
+        if was_held && outcome.is_some() {
+            self.recovered.send_replace(());
+        }
+        confirmed
     }
     pub(super) fn selected_path(&self) -> Option<SelectedPath> {
-        if self.remaining().is_zero() || self.conn.close_reason().is_some() {
-            return None;
-        }
-        self.selected_in(self.conn.paths())
+        self.path_state().ok().flatten()
     }
     /// Only the publication and then the link's monitor call this, so the
     /// paths are remembered in the order they were observed. Any other
@@ -283,13 +447,8 @@ impl Link {
         *self.accepted.lock().unwrap()
     }
     pub(super) fn check_path(&self, stage: Stage) -> Result<(), Fault> {
-        if self.remaining().is_zero() {
-            return Err(Fault(stage, FaultCode::Expired));
-        }
-        if self.conn.close_reason().is_some() {
-            return Err(Fault(stage, FaultCode::ConnectionEnded));
-        }
-        self.judged(self.conn.paths())
+        self.path_state()
+            .and_then(|p| p.ok_or(FaultCode::PathUnselected))
             .map(|_| ())
             .map_err(|code| Fault(stage, code))
     }
@@ -321,6 +480,7 @@ impl Link {
                 return Err(Timed(Fault(Stage::Dial, code), clock.now().saturating_sub(begun)));
             }
         };
+        let events = conn.path_events();
         let link = Arc::new(Self {
             clock,
             deadline: tokio::sync::watch::channel(offer.until).0,
@@ -328,6 +488,13 @@ impl Link {
             offer,
             plan: Selection::default(),
             commits: Mutex::default(),
+            observation: Mutex::new(Observation {
+                events,
+                state: Reselection::default(),
+                #[cfg(test)]
+                fixture_snapshot: None,
+            }),
+            recovered: tokio::sync::watch::channel(()).0,
             accepted: Mutex::default(),
         });
         let mut at = Step {
@@ -341,17 +508,17 @@ impl Link {
         };
         Err(Timed(fault, link.clock.now().saturating_sub(at.since)))
     }
-    pub(super) async fn open(&self, host: &Authority) -> Option<Stream> {
+    pub(super) async fn open(self: &Arc<Self>, host: &Authority) -> Option<Stream> {
         self.open_detailed(host).await.ok()
     }
-    pub(super) async fn open_detailed(&self, host: &Authority) -> Result<Stream, Fault> {
+    pub(super) async fn open_detailed(self: &Arc<Self>, host: &Authority) -> Result<Stream, Fault> {
         let mut at = Step {
             stage: Stage::Open,
             since: self.clock.now(),
         };
         self.open_stage(host, &mut at).await
     }
-    async fn open_stage(&self, host: &Authority, at: &mut Step) -> Result<Stream, Fault> {
+    async fn open_stage(self: &Arc<Self>, host: &Authority, at: &mut Step) -> Result<Stream, Fault> {
         let stage = &mut at.stage;
         self.check_path(*stage)?;
         let (mut send, mut recv) = self
@@ -392,8 +559,8 @@ impl Link {
                 }
                 return Ok(Box::new(AdmittedStream {
                     inner: tokio::io::join(recv, send),
-                    clock: self.clock.clone(),
-                    deadline: self.deadlines(),
+                    link: self.clone(),
+                    retry: [None, None],
                 }));
             }
             if head.len() > 4099 {
