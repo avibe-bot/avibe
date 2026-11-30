@@ -225,6 +225,43 @@ describe('SettingsShortcutsPage', () => {
     expect(screen.queryByText('Desktop Mini')).toBeNull();
   });
 
+  it('hides Desktop Mini without error when the first native read is refused (remote window)', async () => {
+    const custom = defaultActionShortcuts();
+    custom.voiceInput.code = 'KeyV';
+    writeActionShortcuts(custom);
+
+    Object.defineProperty(window, '__AVIBE_DESKTOP_SHELL__', { configurable: true, value: true });
+    Object.defineProperty(window, '__AVIBE_DESKTOP_PET_SETTINGS__', { configurable: true, value: true });
+    const invoke = vi.fn(async () => {
+      throw new Error('This command is only available to the Avibe Workbench.');
+    });
+    Object.defineProperty(window, '__TAURI_INTERNALS__', { configurable: true, value: { invoke } });
+
+    renderPage();
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith('pet_settings'));
+    const resetButton = await waitFor(() => {
+      const button = screen.getByRole('button', { name: 'Restore defaults' });
+      expect(button.hasAttribute('disabled')).toBe(false);
+      return button;
+    });
+
+    expect(screen.queryByText('Desktop Mini')).toBeNull();
+    expect(screen.queryByText(en.settings.shortcuts.loading)).toBeNull();
+    expect(screen.queryByRole('alert')).toBeNull();
+
+    // Stray native events after refusal must not re-enable Desktop Mini in this window.
+    act(() => window.dispatchEvent(new CustomEvent('avibe:desktop-pet-settings', {
+      detail: nativePetState(),
+    })));
+    expect(screen.queryByText('Desktop Mini')).toBeNull();
+
+    // Restore defaults still resets browser shortcuts without invoking native pet reset.
+    fireEvent.click(resetButton);
+    expect(readActionShortcuts()).toEqual(defaultActionShortcuts());
+    expect(invoke).not.toHaveBeenCalledWith('pet_reset_shortcuts');
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
   it('loads Desktop Mini controls only when the shell grants the settings capability', async () => {
     const native = installDesktopPet();
     renderPage();

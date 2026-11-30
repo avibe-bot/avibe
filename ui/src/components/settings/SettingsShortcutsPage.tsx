@@ -235,7 +235,7 @@ export const SettingsShortcutsPage: React.FC = () => {
   const reset = () => {
     setCapturing(null);
     setError(null);
-    if (!pet.actions) {
+    if (!pet.supported || !pet.actions) {
       if (!writeActionShortcuts(defaultActionShortcuts())) {
         setPersistError(t('settings.shortcuts.saveFailed'));
         return;
@@ -267,7 +267,7 @@ export const SettingsShortcutsPage: React.FC = () => {
           variant="secondary"
           size="xs"
           onClick={reset}
-          disabled={pet.supported && (pet.loading || !pet.state)}
+          disabled={pet.loading || (pet.supported && !pet.state)}
         >
           <RotateCcw className="size-3.5" />
           {t('settings.shortcuts.reset')}
