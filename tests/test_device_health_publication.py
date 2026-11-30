@@ -1,0 +1,133 @@
+"""Verify both commit cuts and continuation of an actual legacy phone enrollment."""
+from contextlib import contextmanager
+from datetime import datetime, timezone
+import json
+import secrets
+
+import pytest
+from sqlalchemy import select
+
+from core.handlers import device_health_transaction as tx, devices, mobile_health
+from core.mobile_health_contract import MobileError
+from storage import device_channel_registry as registry, device_health_registry as legacy
+from storage import device_health_source as source, mobile_health_history as history
+from storage.models import state_meta
+from tests.test_device_health_cleanup import code_for, install  # noqa: F401
+from tests.test_device_health_consent import phones  # noqa: F401
+from tests.test_mobile_health import upload_payload
+
+
+def legacy_phone(store, phone):
+    identity, payload = code_for(store,phone.viewer,legacy_initial=True)
+    paired = legacy.pair(store,payload,identity)
+    return paired, identity
+
+
+def index(store):
+    with devices._live_transaction() as (reg,owner,_):
+        observed = store.active_device()
+        identity = dict(id=owner.instance,owner='owner@test.invalid',owner_subject=owner.subject)
+        mobile_health.reconcile_live_owner(store,identity,observed,True,reg,owner.binding)
+    with tx.live_writer() as w:
+        source.index_legacy(w.reg,w.private,w.owner,w.now)
+
+
+@pytest.mark.parametrize('replace_first',[False,True])
+def test_only_current_proven_legacy_installation_can_be_adopted(phones, replace_first):
+    store, add = phones
+    a,b = add('owner','old-installation'),add('owner','current-installation')
+    old, _ = legacy_phone(store,a)
+    current, identity = legacy_phone(store,b)
+    device = store.authenticate(current['credential'],identity)
+    store.upload(device,dict(upload_payload(names=['steps'],seq=21),stream='recent'))
+    with store.transaction() as db:
+        assert db.execute('SELECT COUNT(*) FROM devices WHERE revoked_at IS NULL').fetchone()[0] == 2
+        before = tuple(db.execute('SELECT id,device_id,state,callback_run,waiter_id FROM requests WHERE device_id=?',
+                                  (current['device_id'],)).fetchone())
+        frontier = history.progress(db,current['device_id'])
+        assert frontier[0] is not None
+    index(store)
+    wrong, wrong_code = a.admission()
+    raw, code = b.admission()
+    for candidate, admission, prior in [(wrong,wrong_code,current['credential']),(raw,code,old['credential']),
+                                        (raw,code,secrets.token_urlsafe(32))]:
+        with pytest.raises(MobileError), tx.live_writer() as w:
+            w.adopt(admission,candidate,prior)
+    if replace_first:
+        c = add('member','new-installation').enroll()
+        claim, _, gid = c.setup(['sleep'])
+        assert claim['args']['replaces_device_name'] == 'Work device'
+        with tx.live_writer() as w:
+            assert w.recover(c.token,gid)[2]['device_seq'] == 0
+            registry.revoke(w.reg,registry.scoped(registry.links,w.owner,c.device,link_subject=c.ctx.subject),int(w.now))
+        index(store)  # must not fall back to the other still-active released row
+        with pytest.raises(MobileError), tx.live_writer() as w:
+            w.adopt(code,raw,current['credential'])
+    else:
+        with tx.live_writer() as w:
+            reply = w.adopt(code,raw,current['credential'])
+            assert reply['device_id'] == b.device
+        # Recover only with the candidate after a lost reply.
+        with tx.live_writer() as w:
+            link = registry.known_device(w.reg,raw,w.now)
+            grant, _, dev = w.recover(raw,link['grant_id'])
+            assert grant.mobile == current['device_id'] and dev['device_seq'] == 21
+            assert json.loads(dev['metrics']) == ['steps'] and history.progress(w.private,grant.mobile) == frontier
+            assert tuple(w.private.execute('SELECT id,device_id,state,callback_run,waiter_id FROM requests WHERE id=?',
+                                           (before[0],)).fetchone()) == before
+        with pytest.raises(MobileError), tx.live_writer() as w:
+            w.adopt(code,raw,current['credential'])
+    with tx.live_writer() as w:
+        assert w.reg.scalar(select(registry.digests.c.state).where(
+            registry.digests.c.digest == registry.digest(current['credential']))) == 'adoption_spent'
+
+
+def test_private_stage_is_not_publication_and_erase_fences_lost_reply(phones,monkeypatch):
+    store, add = phones
+    phone = add('member','cut').enroll()
+    claim = phone.claim(phone.enqueue())
+    approval = phone.approve(claim,['steps'])
+    original = tx._live_transaction
+
+    @contextmanager
+    def before_main_commit():
+        with original() as borrowed:
+            yield borrowed
+            raise RuntimeError('commit cut')  # private COMMIT returned; registry rolls back
+
+    with monkeypatch.context() as patch:
+        patch.setattr(tx,'_live_transaction',before_main_commit)
+        with pytest.raises(RuntimeError,match='commit cut'):
+            phone.consume(claim,['steps'],approval)
+    with store.transaction(read_only=True) as db:
+        orphan, applied = db.execute('SELECT id,applied FROM channel_health_proposals').fetchone()
+        assert not applied and not db.execute('SELECT 1 FROM devices').fetchone()
+    with pytest.raises(MobileError,match='grant_retired'):
+        phone.upload(orphan,1,['steps'])
+    current = phone.consume(claim,['steps'],approval)  # main commit lands; reply/activation lost
+    assert current != orphan
+    with store.transaction(read_only=True) as db:
+        assert not db.execute('SELECT 1 FROM devices').fetchone()
+    with original() as (reg, owner, now):
+        fence = source.erase_key(owner.instance)
+        reg.execute(state_meta.insert().values(key=fence,value_json='true',
+                    updated_at=datetime.fromtimestamp(now,timezone.utc).isoformat()))
+    for act in [lambda: phone.consume(claim,['steps'],approval),lambda: phone.upload(current,1,['steps']),phone.enqueue]:
+        with pytest.raises(MobileError) as err:
+            act()
+        assert err.value.status == 503
+    with store.transaction(read_only=True) as db:
+        assert not db.execute('SELECT 1 FROM devices').fetchone()
+    # Model C2's completed erase with the exact grant fenced before lifting its marker.
+    with original() as (reg, owner, now):
+        link = registry.known_device(reg,phone.token,now)
+        c = registry.links.c
+        reg.execute(registry.links.update().where(source._link_key(owner,link), c.grant_id == current).values(
+            grant_id=None,health_device_id=None,grant_revision=link['grant_revision']+1))
+        reg.execute(state_meta.delete().where(state_meta.c.key == fence))
+    with pytest.raises(MobileError):
+        phone.consume(claim,['steps'],approval)
+    with pytest.raises(MobileError,match='grant_retired'):
+        phone.upload(current,1,['steps'])
+    with store.transaction(read_only=True) as db:
+        assert not db.execute('SELECT 1 FROM devices').fetchone()
