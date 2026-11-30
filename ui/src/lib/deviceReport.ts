@@ -157,6 +157,25 @@ export function reportNativeDevice(
   return pending;
 }
 
+function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T | null> {
+  if (!signal) return promise.catch(() => null);
+  if (signal.aborted) return Promise.resolve(null);
+  return new Promise<T | null>((resolve) => {
+    const onAbort = () => resolve(null);
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(signal.aborted ? null : value);
+      },
+      () => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(null);
+      },
+    );
+  });
+}
+
 /**
  * Device channel v1 installation description: reports `device.describe({})` with
  * no legacy Health binding ticket and requires an actual same-origin, non-redirected
@@ -168,7 +187,7 @@ export async function reportNativeDeviceV1(
 ): Promise<boolean> {
   if (signal?.aborted) return false;
   const state = pageState();
-  const answer = await nativeDeviceDescribe().catch(() => null);
+  const answer = await raceAbort(nativeDeviceDescribe(), signal);
   if (signal?.aborted) return false;
   const body = parseNativeDeviceDescription(answer);
   if (!body || body.kind !== 'iphone_app' || !body.installation_id) return false;

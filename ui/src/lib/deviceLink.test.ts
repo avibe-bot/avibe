@@ -830,8 +830,8 @@ describe('deviceLink (signed page half of device channel v1)', () => {
     });
   });
 
-  describe('Secrets, navigation, and sign-out fencing', () => {
-    it('never logs or stores challenges, codes, or approvals across link and approval flows', async () => {
+  describe('Secrets, navigation, bfcache, native deadlines, and sign-out fencing', () => {
+    it('never logs, stores, or puts challenges, codes, or approvals in URLs or history state', async () => {
       const logSpy = vi.spyOn(console, 'log').mockImplementation(() => undefined);
       const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
       const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
@@ -839,7 +839,7 @@ describe('deviceLink (signed page half of device channel v1)', () => {
       const debugSpy = vi.spyOn(console, 'debug').mockImplementation(() => undefined);
       const storageSetSpy = vi.spyOn(Storage.prototype, 'setItem');
 
-      installIosBridge(async (method) => {
+      const { call } = installIosBridge(async (method) => {
         if (method === 'device.describe') return described;
         if (method === 'device.linkChallenge') {
           return { state: 'challenge', attempt: ATTEMPT_1, challenge: CHALLENGE_1 };
@@ -860,35 +860,85 @@ describe('deviceLink (signed page half of device channel v1)', () => {
       const stop = startDeviceLinkSession({ request, principal: 'remote:sub_1' });
       cleanups.push(stop);
       await flushMicrotasks();
-      await window.avibeDevice!.healthApproval({
+
+      expect(call).toHaveBeenCalledWith('device.linkRedeem', { attempt: ATTEMPT_1, code: CODE_1 });
+      const approvalAnswer = await window.avibeDevice!.healthApproval({
         id: 'dreq_0123456789abcdef0123456789abcdef',
         metrics: ['steps'],
         display_id: DISPLAY_ID_1,
       });
+      expect(approvalAnswer).toEqual({ approval: APPROVAL_1, expires_at: EXPIRES_AT });
 
       for (const spy of [logSpy, warnSpy, errorSpy, infoSpy, debugSpy, storageSetSpy]) {
         expect(spy).not.toHaveBeenCalled();
       }
-      expect(window.location.href).not.toContain(CODE_1);
-      expect(window.location.href).not.toContain(APPROVAL_1);
-      expect(window.location.href).not.toContain(CHALLENGE_1);
+      const secrets = [CHALLENGE_1, CODE_1, APPROVAL_1];
+      const requestedUrls = request.mock.calls.map(([url]) => String(url));
+      const historyState = JSON.stringify(window.history.state ?? null);
+      for (const secret of secrets) {
+        expect(window.location.href).not.toContain(secret);
+        expect(historyState).not.toContain(secret);
+        for (const url of requestedUrls) {
+          expect(url).not.toContain(secret);
+        }
+      }
     });
 
-    it('forgets in-flight link and refuses late healthApproval answer on navigation (pagehide) and sign-out', async () => {
+    it('keeps the session alive on beforeunload (downloads / cancelled unloads)', async () => {
+      installIosBridge(async (method) => (
+        method === 'device.describe' ? described : { state: 'linked', device_id: 'dev_1' }
+      ));
+      const request = vi.fn<DeviceLinkRequestFn>(async (url) => {
+        if (url === '/api/version') return jsonResponse({ current: '3.2.11', device_channel: 1 });
+        if (url === '/api/devices/self') return jsonResponse({ ok: true });
+        if (url === '/api/devices/self/health-approval') {
+          return jsonResponse({ approval: APPROVAL_1, expires_at: EXPIRES_AT });
+        }
+        throw new Error(`unexpected ${url}`);
+      });
+
+      const stop = startDeviceLinkSession({ request, principal: 'remote:sub_1' });
+      cleanups.push(stop);
+      await flushMicrotasks();
+      expect(window.avibeDevice).toBeDefined();
+
+      window.dispatchEvent(new Event('beforeunload'));
+      expect(window.avibeDevice).toBeDefined();
+      await expect(window.avibeDevice!.healthApproval({
+        id: 'dreq_0123456789abcdef0123456789abcdef',
+        metrics: ['steps'],
+        display_id: DISPLAY_ID_1,
+      })).resolves.toEqual({ approval: APPROVAL_1, expires_at: EXPIRES_AT });
+    });
+
+    it('fences on pagehide and starts a fresh fenced session on bfcache pageshow(persisted), unless signed out', async () => {
       let resolveIssue!: (response: Response) => void;
       let resolveApproval!: (response: Response) => void;
+      let challengeCount = 0;
       const { call } = installIosBridge(async (method) => {
         if (method === 'device.describe') return described;
         if (method === 'device.linkChallenge') {
-          return { state: 'challenge', attempt: ATTEMPT_1, challenge: CHALLENGE_1 };
+          challengeCount += 1;
+          if (challengeCount === 1) {
+            return { state: 'challenge', attempt: ATTEMPT_1, challenge: CHALLENGE_1 };
+          }
+          return { state: 'challenge', attempt: ATTEMPT_2, challenge: CHALLENGE_2 };
+        }
+        if (method === 'device.linkRedeem') {
+          return { state: 'linked', device_id: 'dev_1' };
         }
         throw new Error(`unexpected ${method}`);
       });
+      let issueCalls = 0;
       const request = vi.fn<DeviceLinkRequestFn>(async (url) => {
         if (url === '/api/version') return jsonResponse({ current: '3.2.11', device_channel: 1 });
         if (url === '/api/devices/self') return jsonResponse({ ok: true });
         if (url === '/api/devices/self/link') {
-          return new Promise<Response>((resolve) => { resolveIssue = resolve; });
+          issueCalls += 1;
+          if (issueCalls === 1) {
+            return new Promise<Response>((resolve) => { resolveIssue = resolve; });
+          }
+          return jsonResponse({ code: CODE_2, expires_at: EXPIRES_AT });
         }
         if (url === '/api/devices/self/health-approval') {
           return new Promise<Response>((resolve) => { resolveApproval = resolve; });
@@ -918,9 +968,150 @@ describe('deviceLink (signed page half of device channel v1)', () => {
 
       expect(call).not.toHaveBeenCalledWith('device.linkRedeem', expect.anything());
       await expect(pendingApproval).resolves.toBeNull();
+
+      // Non-persisted pageshow does nothing.
+      const nonPersisted = new Event('pageshow') as PageTransitionEvent;
+      Object.defineProperty(nonPersisted, 'persisted', { value: false });
+      window.dispatchEvent(nonPersisted);
+      expect(window.avibeDevice).toBeUndefined();
+
+      // Back-forward cache restore (pageshow with persisted: true) starts a fresh fenced session
+      // without re-probing /api/version, restores window.avibeDevice, and completes linking.
+      const persisted = new Event('pageshow') as PageTransitionEvent;
+      Object.defineProperty(persisted, 'persisted', { value: true });
+      window.dispatchEvent(persisted);
+      expect(window.avibeDevice).toBeDefined();
+      await flushMicrotasks();
+
+      expect(request.mock.calls.filter(([u]) => u === '/api/version')).toHaveLength(1);
+      expect(call).toHaveBeenCalledWith('device.linkRedeem', { attempt: ATTEMPT_2, code: CODE_2 });
+
+      // If sign-out happens while suspended in bfcache, pageshow(persisted) must NOT revive the session.
+      window.dispatchEvent(new Event('pagehide'));
+      expect(window.avibeDevice).toBeUndefined();
+      bumpSignOutGeneration();
+      window.dispatchEvent(persisted);
+      expect(window.avibeDevice).toBeUndefined();
     });
 
-    it('tears down immediately on sign-out generation change (storage event) and remote auth loss', async () => {
+    it('ignores late native device.linkChallenge and device.linkRedeem answers after dispose / sign-out', async () => {
+      let resolveChallenge!: (value: unknown) => void;
+      const { call: call1 } = installIosBridge(async (method) => {
+        if (method === 'device.describe') return described;
+        if (method === 'device.linkChallenge') {
+          return new Promise((resolve) => { resolveChallenge = resolve; });
+        }
+        throw new Error(`unexpected ${method}`);
+      });
+      const request1 = vi.fn<DeviceLinkRequestFn>(async (url) => {
+        if (url === '/api/version') return jsonResponse({ current: '3.2.11', device_channel: 1 });
+        if (url === '/api/devices/self') return jsonResponse({ ok: true });
+        if (url === '/api/devices/self/link') return jsonResponse({ code: CODE_1, expires_at: EXPIRES_AT });
+        throw new Error(`unexpected ${url}`);
+      });
+
+      const stop1 = startDeviceLinkSession({ request: request1, principal: 'remote:sub_1' });
+      cleanups.push(stop1);
+      await flushMicrotasks();
+      expect(call1).toHaveBeenCalledWith('device.linkChallenge', {});
+
+      // Dispose via sign-out before native answers linkChallenge; late resolution must NOT POST /api/devices/self/link.
+      window.dispatchEvent(new CustomEvent('avibe.remote-auth-state', {
+        detail: { state: 'login_required' },
+      }));
+      resolveChallenge({ state: 'challenge', attempt: ATTEMPT_1, challenge: CHALLENGE_1 });
+      await flushMicrotasks();
+      expect(request1.mock.calls.filter(([u]) => u === '/api/devices/self/link')).toHaveLength(0);
+
+      // Late device.linkRedeem answer after sign-out must not mark a new session linked or trigger follow-up challenges.
+      stop1();
+      removeIosBridge();
+      let resolveRedeem!: (value: unknown) => void;
+      let challengeCalls = 0;
+      installIosBridge(async (method) => {
+        if (method === 'device.describe') return described;
+        if (method === 'device.linkChallenge') {
+          challengeCalls += 1;
+          return { state: 'challenge', attempt: ATTEMPT_1, challenge: CHALLENGE_1 };
+        }
+        if (method === 'device.linkRedeem') {
+          return new Promise((resolve) => { resolveRedeem = resolve; });
+        }
+        throw new Error(`unexpected ${method}`);
+      });
+      const request2 = vi.fn<DeviceLinkRequestFn>(async (url) => {
+        if (url === '/api/version') return jsonResponse({ current: '3.2.11', device_channel: 1 });
+        if (url === '/api/devices/self') return jsonResponse({ ok: true });
+        if (url === '/api/devices/self/link') return jsonResponse({ code: CODE_1, expires_at: EXPIRES_AT });
+        throw new Error(`unexpected ${url}`);
+      });
+
+      const stop2 = startDeviceLinkSession({ request: request2, principal: 'remote:sub_1' });
+      cleanups.push(stop2);
+      await flushMicrotasks();
+      expect(challengeCalls).toBe(1);
+
+      window.dispatchEvent(new Event('pagehide'));
+      resolveRedeem({ state: 'failed', reason: 'link_changed' });
+      await flushMicrotasks();
+      // Must NOT trigger an immediate retry challenge after pagehide!
+      expect(challengeCalls).toBe(1);
+    });
+
+    it('bounds silent native awaits at 30s and retries with a fresh challenge without reusing the timed-out attempt', async () => {
+      vi.useFakeTimers();
+      let challengeCalls = 0;
+      let redeemCalls = 0;
+      const { call } = installIosBridge(async (method) => {
+        if (method === 'device.describe') return described;
+        if (method === 'device.linkChallenge') {
+          challengeCalls += 1;
+          if (challengeCalls === 1) {
+            return new Promise(() => undefined); // hung challenge
+          }
+          if (challengeCalls === 2) {
+            return { state: 'challenge', attempt: ATTEMPT_1, challenge: CHALLENGE_1 };
+          }
+          // After redeem timed out (may have been spent by native), fresh challenge answers linked.
+          return { state: 'linked', device_id: 'dev_1' };
+        }
+        if (method === 'device.linkRedeem') {
+          redeemCalls += 1;
+          return new Promise(() => undefined); // hung redeem
+        }
+        throw new Error(`unexpected ${method}`);
+      });
+      const request = vi.fn<DeviceLinkRequestFn>(async (url) => {
+        if (url === '/api/version') return jsonResponse({ current: '3.2.11', device_channel: 1 });
+        if (url === '/api/devices/self') return jsonResponse({ ok: true });
+        if (url === '/api/devices/self/link') return jsonResponse({ code: CODE_1, expires_at: EXPIRES_AT });
+        throw new Error(`unexpected ${url}`);
+      });
+
+      const stop = startDeviceLinkSession({ request, principal: 'remote:sub_1' });
+      cleanups.push(stop);
+      await flushMicrotasks();
+      expect(challengeCalls).toBe(1);
+
+      // 30s native deadline ends hung challenge, then 2s backoff starts challenge #2 -> hung redeem.
+      await vi.advanceTimersByTimeAsync(30_000);
+      await flushMicrotasks();
+      await vi.advanceTimersByTimeAsync(2_000);
+      await flushMicrotasks();
+      expect(challengeCalls).toBe(2);
+      expect(redeemCalls).toBe(1);
+
+      // 30s native deadline ends hung redeem, then 5s backoff starts fresh challenge #3 (never reuses ATTEMPT_1/CODE_1).
+      await vi.advanceTimersByTimeAsync(30_000);
+      await flushMicrotasks();
+      await vi.advanceTimersByTimeAsync(5_000);
+      await flushMicrotasks();
+      expect(challengeCalls).toBe(3);
+      expect(redeemCalls).toBe(1);
+      expect(call.mock.calls.filter(([m]) => m === 'device.linkRedeem')).toHaveLength(1);
+    });
+
+    it('tears down immediately on principal change, sign-out generation change (storage event), and remote auth loss', async () => {
       installIosBridge(async (method) => (
         method === 'device.describe' ? described : { state: 'linked', device_id: 'dev_1' }
       ));
@@ -930,18 +1121,28 @@ describe('deviceLink (signed page half of device channel v1)', () => {
         throw new Error(`unexpected ${url}`);
       });
 
-      const stop1 = startDeviceLinkSession({ request, principal: 'remote:sub_1' });
+      // Principal change via subscribeLocalSnapshotPrincipal immediately tears down and removes window.avibeDevice.
+      const stopPrincipal = startDeviceLinkSession({ request, principal: 'remote:sub_1' });
+      cleanups.push(stopPrincipal);
+      await flushMicrotasks();
+      expect(window.avibeDevice).toBeDefined();
+
+      setLocalSnapshotPrincipal('remote:sub_2');
+      expect(window.avibeDevice).toBeUndefined();
+
+      // Cross-tab sign-out bumps sign-out generation and dispatches storage event.
+      setLocalSnapshotPrincipal('remote:sub_2');
+      const stop1 = startDeviceLinkSession({ request, principal: 'remote:sub_2' });
       cleanups.push(stop1);
       await flushMicrotasks();
       expect(window.avibeDevice).toBeDefined();
 
-      // Cross-tab sign-out bumps sign-out generation and dispatches storage event.
       bumpSignOutGeneration();
       window.dispatchEvent(new StorageEvent('storage', { key: SIGN_OUT_GENERATION_KEY }));
       expect(window.avibeDevice).toBeUndefined();
 
       // Remote auth state 'login_required' also tears down immediately.
-      const stop2 = startDeviceLinkSession({ request, principal: 'remote:sub_1' });
+      const stop2 = startDeviceLinkSession({ request, principal: 'remote:sub_2' });
       cleanups.push(stop2);
       await flushMicrotasks();
       expect(window.avibeDevice).toBeDefined();

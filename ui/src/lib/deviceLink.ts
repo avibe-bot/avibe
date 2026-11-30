@@ -32,6 +32,7 @@ const MAX_DEVICE_ID_LEN = 128;
 const VERSION_TIMEOUT_MS = 10_000;
 const LINK_HTTP_TIMEOUT_MS = 15_000;
 const APPROVAL_HTTP_TIMEOUT_MS = 15_000;
+const NATIVE_BRIDGE_TIMEOUT_MS = 30_000;
 
 const BACKOFF_DELAYS_MS = [2_000, 5_000, 15_000] as const;
 const DEFAULT_THROTTLE_BACKOFF_MS = 15_000;
@@ -129,17 +130,41 @@ async function withDeadline<T>(
     throw new DOMException('request aborted', 'AbortError');
   }
   const controller = new AbortController();
-  const onParentAbort = () => controller.abort(parentSignal?.reason);
-  parentSignal?.addEventListener('abort', onParentAbort, { once: true });
-  const timer = setTimeout(
-    () => controller.abort(new DOMException(`Request exceeded ${timeoutMs}ms deadline`, 'TimeoutError')),
-    timeoutMs,
-  );
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let onParentAbort: (() => void) | null = null;
   try {
-    return await run(controller.signal);
+    return await new Promise<T>((resolve, reject) => {
+      let settled = false;
+      const fail = (reason: unknown) => {
+        if (settled) return;
+        settled = true;
+        reject(reason);
+      };
+      onParentAbort = () => {
+        const reason = parentSignal?.reason ?? new DOMException('request aborted', 'AbortError');
+        controller.abort(reason);
+        fail(reason);
+      };
+      parentSignal?.addEventListener('abort', onParentAbort, { once: true });
+      timer = setTimeout(() => {
+        const reason = new DOMException(`Request exceeded ${timeoutMs}ms deadline`, 'TimeoutError');
+        controller.abort(reason);
+        fail(reason);
+      }, timeoutMs);
+      Promise.resolve().then(() => run(controller.signal)).then(
+        (value) => {
+          if (settled) return;
+          settled = true;
+          resolve(value);
+        },
+        (error) => {
+          fail(error);
+        },
+      );
+    });
   } finally {
-    clearTimeout(timer);
-    parentSignal?.removeEventListener('abort', onParentAbort);
+    if (timer !== null) clearTimeout(timer);
+    if (onParentAbort) parentSignal?.removeEventListener('abort', onParentAbort);
   }
 }
 
@@ -518,322 +543,368 @@ export function startDeviceLinkSession(options: DeviceLinkSessionOptions): () =>
   state.hasPrincipal = true;
   state.principal = principal;
 
-  let disposed = false;
-  const controller = new AbortController();
-  const capturedSignOutGen = readSignOutGeneration();
-  let retryTimer: ReturnType<typeof setTimeout> | null = null;
-  let removeHealthApproval: (() => void) | null = null;
-  let ownActiveAttempt: symbol | null = null;
+  let unmounted = false;
+  let endedByAuth = false;
+  let suspendedForBfcache = false;
+  let capturedOuterSignOutGen = readSignOutGeneration();
+  let disposeActive: ((reason: 'unmount' | 'pagehide' | 'auth') => void) | null = null;
 
-  const fence: DocumentFence = {
-    signal: controller.signal,
-    isCurrent: () => (
-      !disposed
-      && !controller.signal.aborted
-      && readSignOutGeneration() === capturedSignOutGen
-      && hasNativeDeviceLinkV1()
-      && isEligiblePrimaryWorkbenchPath()
-    ),
-  };
+  const startInnerSession = (): ((reason: 'unmount' | 'pagehide' | 'auth') => void) => {
+    let disposed = false;
+    const controller = new AbortController();
+    const capturedSignOutGen = readSignOutGeneration();
+    capturedOuterSignOutGen = capturedSignOutGen;
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    let removeHealthApproval: (() => void) | null = null;
+    let ownActiveAttempt: symbol | null = null;
 
-  const clearRetryTimer = () => {
-    if (retryTimer !== null) {
-      clearTimeout(retryTimer);
-      retryTimer = null;
-    }
-  };
+    state.hasPrincipal = true;
+    state.principal = principal;
 
-  const armRetryTimer = (delayMs: number) => {
-    clearRetryTimer();
-    state.autoRetryPending = true;
-    retryTimer = setTimeout(() => {
-      retryTimer = null;
-      state.autoRetryPending = false;
-      if (!fence.isCurrent()) return;
-      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
-      void drive(false);
-    }, delayMs);
-  };
+    const fence: DocumentFence = {
+      signal: controller.signal,
+      isCurrent: () => (
+        !disposed
+        && !controller.signal.aborted
+        && readSignOutGeneration() === capturedSignOutGen
+        && hasNativeDeviceLinkV1()
+        && isEligiblePrimaryWorkbenchPath()
+      ),
+    };
 
-  const ensureHealthApprovalInstalled = () => {
-    if (
-      state.v1Pinned
-      && !removeHealthApproval
-      && fence.isCurrent()
-      && hasNativeDeviceHealthApprovalV1()
-    ) {
-      removeHealthApproval = installHealthApprovalBridge(fence, request);
-    }
-  };
-
-  const scheduleFailureBackoff = (
-    retryAfterMs: number | null,
-    throttled: boolean,
-    allowAutoTimer: boolean,
-  ) => {
-    if (!fence.isCurrent()) return;
-    const baseDelay = BACKOFF_DELAYS_MS[Math.min(state.autoRetryCount, BACKOFF_DELAYS_MS.length - 1)];
-    const fallbackDelay = throttled ? Math.max(baseDelay, DEFAULT_THROTTLE_BACKOFF_MS) : baseDelay;
-    const delayMs = retryAfterMs !== null && retryAfterMs > 0 ? retryAfterMs : fallbackDelay;
-    state.retryNotBefore = Date.now() + delayMs;
-    if (allowAutoTimer && state.autoRetryCount < BACKOFF_DELAYS_MS.length) {
-      state.autoRetryCount += 1;
-      armRetryTimer(delayMs);
-    }
-  };
-
-  const runV1LinkFlow = async (allowAutoTimer: boolean): Promise<void> => {
-    if (!fence.isCurrent()) return;
-    if (!state.deviceReportedConfirmed) {
-      const confirmed = await withDeadline(
-        LINK_HTTP_TIMEOUT_MS,
-        fence.signal,
-        (reqSignal) => reportNativeDeviceV1(request, reqSignal),
-      ).catch(() => false);
-      if (!fence.isCurrent()) return;
-      if (!confirmed) {
-        state.consecutiveLinkChanged = 0;
-        scheduleFailureBackoff(null, false, allowAutoTimer);
-        return;
+    const clearRetryTimer = () => {
+      if (retryTimer !== null) {
+        clearTimeout(retryTimer);
+        retryTimer = null;
       }
-      state.deviceReportedConfirmed = true;
-    }
+    };
 
-    while (fence.isCurrent()) {
-      if (!hasNativeDeviceLinkV1()) return;
-      let rawChallenge: unknown;
-      try {
-        rawChallenge = await nativeDeviceLinkChallenge();
-      } catch {
+    const armRetryTimer = (delayMs: number) => {
+      clearRetryTimer();
+      state.autoRetryPending = true;
+      retryTimer = setTimeout(() => {
+        retryTimer = null;
+        state.autoRetryPending = false;
         if (!fence.isCurrent()) return;
-        state.consecutiveLinkChanged = 0;
-        scheduleFailureBackoff(null, false, allowAutoTimer);
-        return;
-      }
-      if (!fence.isCurrent()) return;
-      const challengeAnswer = parseChallengeAnswer(rawChallenge);
-      if (!challengeAnswer) {
-        state.consecutiveLinkChanged = 0;
-        scheduleFailureBackoff(null, false, allowAutoTimer);
-        return;
-      }
-      if (challengeAnswer.state === 'linked') {
-        state.consecutiveLinkChanged = 0;
-        state.terminal = 'linked';
-        return;
-      }
-      if (challengeAnswer.state === 'unavailable') {
-        state.consecutiveLinkChanged = 0;
-        scheduleFailureBackoff(null, false, allowAutoTimer);
-        return;
-      }
+        if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+        void drive(false);
+      }, delayMs);
+    };
 
-      const issueResult = await issueLinkCode(
-        request,
-        challengeAnswer.challenge,
-        challengeAnswer.mode,
-        fence.signal,
-      );
-      if (!fence.isCurrent()) return;
-      if (issueResult.kind === 'link_exists') {
-        state.consecutiveLinkChanged = 0;
-        state.terminal = 'link_exists';
-        return;
+    const ensureHealthApprovalInstalled = () => {
+      if (
+        state.v1Pinned
+        && !removeHealthApproval
+        && fence.isCurrent()
+        && hasNativeDeviceHealthApprovalV1()
+      ) {
+        removeHealthApproval = installHealthApprovalBridge(fence, request);
       }
-      if (issueResult.kind !== 'code') {
-        state.consecutiveLinkChanged = 0;
-        scheduleFailureBackoff(issueResult.retryAfterMs, issueResult.throttled, allowAutoTimer);
-        return;
-      }
+    };
 
-      if (!fence.isCurrent() || !hasNativeDeviceLinkV1()) return;
-      let rawRedeem: unknown;
-      try {
-        rawRedeem = await nativeDeviceLinkRedeem({
-          attempt: challengeAnswer.attempt,
-          code: issueResult.code,
-        });
-      } catch {
+    const scheduleFailureBackoff = (
+      retryAfterMs: number | null,
+      throttled: boolean,
+      allowAutoTimer: boolean,
+    ) => {
+      if (!fence.isCurrent()) return;
+      const baseDelay = BACKOFF_DELAYS_MS[Math.min(state.autoRetryCount, BACKOFF_DELAYS_MS.length - 1)];
+      const fallbackDelay = throttled ? Math.max(baseDelay, DEFAULT_THROTTLE_BACKOFF_MS) : baseDelay;
+      const delayMs = retryAfterMs !== null && retryAfterMs > 0 ? retryAfterMs : fallbackDelay;
+      state.retryNotBefore = Date.now() + delayMs;
+      if (allowAutoTimer && state.autoRetryCount < BACKOFF_DELAYS_MS.length) {
+        state.autoRetryCount += 1;
+        armRetryTimer(delayMs);
+      }
+    };
+
+    const runV1LinkFlow = async (allowAutoTimer: boolean): Promise<void> => {
+      if (!fence.isCurrent()) return;
+      if (!state.deviceReportedConfirmed) {
+        const confirmed = await withDeadline(
+          NATIVE_BRIDGE_TIMEOUT_MS,
+          fence.signal,
+          (reqSignal) => reportNativeDeviceV1(request, reqSignal),
+        ).catch(() => false);
         if (!fence.isCurrent()) return;
-        state.consecutiveLinkChanged = 0;
-        scheduleFailureBackoff(null, false, allowAutoTimer);
-        return;
-      }
-      if (!fence.isCurrent()) return;
-      const redeemAnswer = parseRedeemAnswer(rawRedeem);
-      if (!redeemAnswer) {
-        state.consecutiveLinkChanged = 0;
-        scheduleFailureBackoff(null, false, allowAutoTimer);
-        return;
-      }
-      if (redeemAnswer.state === 'linked') {
-        state.consecutiveLinkChanged = 0;
-        state.terminal = 'linked';
-        return;
-      }
-      if (redeemAnswer.state === 'failed' && redeemAnswer.reason === 'link_exists') {
-        state.consecutiveLinkChanged = 0;
-        state.terminal = 'link_exists';
-        return;
-      }
-      if (redeemAnswer.state === 'failed' && redeemAnswer.reason === 'link_changed') {
-        state.consecutiveLinkChanged += 1;
-        if (state.consecutiveLinkChanged === 1) {
-          // Discard attempt and code, immediately start ONE fresh challenge.
-          continue;
+        if (!confirmed) {
+          state.consecutiveLinkChanged = 0;
+          scheduleFailureBackoff(null, false, allowAutoTimer);
+          return;
         }
-        // Second (or subsequent) consecutive link_changed: no immediate retry;
-        // end visibly as an ordinary failure under bounded backoff.
-        scheduleFailureBackoff(redeemAnswer.retryAfterMs, false, allowAutoTimer);
+        state.deviceReportedConfirmed = true;
+      }
+
+      while (fence.isCurrent()) {
+        if (!hasNativeDeviceLinkV1()) return;
+        let rawChallenge: unknown;
+        try {
+          rawChallenge = await withDeadline(
+            NATIVE_BRIDGE_TIMEOUT_MS,
+            fence.signal,
+            () => nativeDeviceLinkChallenge(),
+          );
+        } catch {
+          if (!fence.isCurrent()) return;
+          state.consecutiveLinkChanged = 0;
+          scheduleFailureBackoff(null, false, allowAutoTimer);
+          return;
+        }
+        if (!fence.isCurrent()) return;
+        const challengeAnswer = parseChallengeAnswer(rawChallenge);
+        if (!challengeAnswer) {
+          state.consecutiveLinkChanged = 0;
+          scheduleFailureBackoff(null, false, allowAutoTimer);
+          return;
+        }
+        if (challengeAnswer.state === 'linked') {
+          state.consecutiveLinkChanged = 0;
+          state.terminal = 'linked';
+          return;
+        }
+        if (challengeAnswer.state === 'unavailable') {
+          state.consecutiveLinkChanged = 0;
+          scheduleFailureBackoff(null, false, allowAutoTimer);
+          return;
+        }
+
+        const issueResult = await issueLinkCode(
+          request,
+          challengeAnswer.challenge,
+          challengeAnswer.mode,
+          fence.signal,
+        );
+        if (!fence.isCurrent()) return;
+        if (issueResult.kind === 'link_exists') {
+          state.consecutiveLinkChanged = 0;
+          state.terminal = 'link_exists';
+          return;
+        }
+        if (issueResult.kind !== 'code') {
+          state.consecutiveLinkChanged = 0;
+          scheduleFailureBackoff(issueResult.retryAfterMs, issueResult.throttled, allowAutoTimer);
+          return;
+        }
+
+        if (!fence.isCurrent() || !hasNativeDeviceLinkV1()) return;
+        let rawRedeem: unknown;
+        try {
+          rawRedeem = await withDeadline(
+            NATIVE_BRIDGE_TIMEOUT_MS,
+            fence.signal,
+            () => nativeDeviceLinkRedeem({
+              attempt: challengeAnswer.attempt,
+              code: issueResult.code,
+            }),
+          );
+        } catch {
+          if (!fence.isCurrent()) return;
+          state.consecutiveLinkChanged = 0;
+          scheduleFailureBackoff(null, false, allowAutoTimer);
+          return;
+        }
+        if (!fence.isCurrent()) return;
+        const redeemAnswer = parseRedeemAnswer(rawRedeem);
+        if (!redeemAnswer) {
+          state.consecutiveLinkChanged = 0;
+          scheduleFailureBackoff(null, false, allowAutoTimer);
+          return;
+        }
+        if (redeemAnswer.state === 'linked') {
+          state.consecutiveLinkChanged = 0;
+          state.terminal = 'linked';
+          return;
+        }
+        if (redeemAnswer.state === 'failed' && redeemAnswer.reason === 'link_exists') {
+          state.consecutiveLinkChanged = 0;
+          state.terminal = 'link_exists';
+          return;
+        }
+        if (redeemAnswer.state === 'failed' && redeemAnswer.reason === 'link_changed') {
+          state.consecutiveLinkChanged += 1;
+          if (state.consecutiveLinkChanged === 1) {
+            // Discard attempt and code, immediately start ONE fresh challenge.
+            continue;
+          }
+          // Second (or subsequent) consecutive link_changed: no immediate retry;
+          // end visibly as an ordinary failure under bounded backoff.
+          scheduleFailureBackoff(redeemAnswer.retryAfterMs, false, allowAutoTimer);
+          return;
+        }
+        state.consecutiveLinkChanged = 0;
+        scheduleFailureBackoff(
+          redeemAnswer.state === 'failed' ? redeemAnswer.retryAfterMs : null,
+          redeemAnswer.state === 'failed' && redeemAnswer.reason === 'throttled',
+          allowAutoTimer,
+        );
         return;
       }
-      state.consecutiveLinkChanged = 0;
-      scheduleFailureBackoff(
-        redeemAnswer.state === 'failed' ? redeemAnswer.retryAfterMs : null,
-        redeemAnswer.state === 'failed' && redeemAnswer.reason === 'throttled',
-        allowAutoTimer,
-      );
-      return;
-    }
-  };
+    };
 
-  const drive = async (fromReactivation: boolean): Promise<void> => {
-    if (!fence.isCurrent()) return;
-    if (state.probeOutcome === 'legacy' && !state.v1Pinned) {
-      void reportNativeDevice(request);
-      return;
-    }
-    if (state.v1Pinned) {
-      ensureHealthApprovalInstalled();
-      if (state.terminal !== null) return;
-    }
-    if (state.activeAttempt !== null) {
-      if (fromReactivation) state.pendingReactivation = true;
-      return;
-    }
-    const remainingMs = state.retryNotBefore - Date.now();
-    if (remainingMs > 0) {
-      if (!fromReactivation && state.autoRetryPending && retryTimer === null) {
-        armRetryTimer(remainingMs);
+    const drive = async (fromReactivation: boolean): Promise<void> => {
+      if (!fence.isCurrent()) return;
+      if (state.probeOutcome === 'legacy' && !state.v1Pinned) {
+        void reportNativeDevice(request);
+        return;
       }
-      return;
-    }
+      if (state.v1Pinned) {
+        ensureHealthApprovalInstalled();
+        if (state.terminal !== null) return;
+      }
+      if (state.activeAttempt !== null) {
+        if (fromReactivation) state.pendingReactivation = true;
+        return;
+      }
+      const remainingMs = state.retryNotBefore - Date.now();
+      if (remainingMs > 0) {
+        if (!fromReactivation && state.autoRetryPending && retryTimer === null) {
+          armRetryTimer(remainingMs);
+        }
+        return;
+      }
 
-    const token = Symbol('device-link-attempt');
-    ownActiveAttempt = token;
-    state.activeAttempt = token;
-    clearRetryTimer();
-    state.autoRetryPending = false;
-    const allowAutoTimer = !fromReactivation;
+      const token = Symbol('device-link-attempt');
+      ownActiveAttempt = token;
+      state.activeAttempt = token;
+      clearRetryTimer();
+      state.autoRetryPending = false;
+      const allowAutoTimer = !fromReactivation;
 
-    try {
-      if (!state.v1Pinned) {
-        const probe = await probeDeviceChannelVersion(request, fence.signal);
-        if (!fence.isCurrent()) return;
-        if (probe.kind === 'legacy') {
-          state.probeOutcome = 'legacy';
+      try {
+        if (!state.v1Pinned) {
+          const probe = await probeDeviceChannelVersion(request, fence.signal);
+          if (!fence.isCurrent()) return;
+          if (probe.kind === 'legacy') {
+            state.probeOutcome = 'legacy';
+            state.autoRetryCount = 0;
+            state.retryNotBefore = 0;
+            void reportNativeDevice(request);
+            return;
+          }
+          if (probe.kind === 'indeterminate') {
+            scheduleFailureBackoff(probe.retryAfterMs, false, allowAutoTimer);
+            return;
+          }
+          state.v1Pinned = true;
+          state.probeOutcome = 'v1';
           state.autoRetryCount = 0;
           state.retryNotBefore = 0;
-          void reportNativeDevice(request);
-          return;
+          ensureHealthApprovalInstalled();
+        } else {
+          ensureHealthApprovalInstalled();
         }
-        if (probe.kind === 'indeterminate') {
-          scheduleFailureBackoff(probe.retryAfterMs, false, allowAutoTimer);
-          return;
-        }
-        state.v1Pinned = true;
-        state.probeOutcome = 'v1';
-        state.autoRetryCount = 0;
-        state.retryNotBefore = 0;
-        ensureHealthApprovalInstalled();
-      } else {
-        ensureHealthApprovalInstalled();
-      }
-      await runV1LinkFlow(allowAutoTimer);
-    } finally {
-      if (ownActiveAttempt === token) ownActiveAttempt = null;
-      if (state.activeAttempt === token) state.activeAttempt = null;
-      if (state.pendingReactivation && fence.isCurrent()) {
-        state.pendingReactivation = false;
-        if (Date.now() >= state.retryNotBefore) {
-          void drive(true);
+        await runV1LinkFlow(allowAutoTimer);
+      } finally {
+        if (ownActiveAttempt === token) ownActiveAttempt = null;
+        if (state.activeAttempt === token) state.activeAttempt = null;
+        if (state.pendingReactivation && fence.isCurrent()) {
+          state.pendingReactivation = false;
+          if (Date.now() >= state.retryNotBefore) {
+            void drive(true);
+          }
         }
       }
+    };
+
+    const onPageHide = () => disposeInner('pagehide');
+    const onRemoteAuthRequired = () => disposeInner('auth');
+    const onRemoteAuthState = (event: Event) => {
+      const nextState = (event as CustomEvent<{ state?: string }>).detail?.state;
+      if (nextState === 'login_required' || nextState === 'revoked') {
+        disposeInner('auth');
+      }
+    };
+    const onAddressRetired = () => disposeInner('auth');
+    const onStorage = (event: StorageEvent) => {
+      if (
+        (event.key === SIGN_OUT_GENERATION_KEY || event.key === null)
+        && readSignOutGeneration() !== capturedSignOutGen
+      ) {
+        disposeInner('auth');
+      }
+    };
+
+    const stopSnapshotEpoch = subscribeLocalSnapshotEpoch(() => {
+      if (readSignOutGeneration() !== capturedSignOutGen) {
+        disposeInner('auth');
+      }
+    });
+    const stopSnapshotPrincipal = subscribeLocalSnapshotPrincipal((next) => {
+      if (principal !== null && next !== principal) {
+        disposeInner('auth');
+      }
+    });
+    const stopReactivation = onPageReactivated(() => {
+      void drive(true);
+    });
+
+    window.addEventListener('pagehide', onPageHide);
+    window.addEventListener(REMOTE_AUTH_REQUIRED_EVENT, onRemoteAuthRequired);
+    window.addEventListener(REMOTE_AUTH_STATE_EVENT, onRemoteAuthState);
+    window.addEventListener(ADDRESS_RETIRED_EVENT, onAddressRetired);
+    window.addEventListener('storage', onStorage);
+
+    function disposeInner(reason: 'unmount' | 'pagehide' | 'auth'): void {
+      if (disposed) return;
+      disposed = true;
+      clearRetryTimer();
+      if (ownActiveAttempt !== null && state.activeAttempt === ownActiveAttempt) {
+        state.activeAttempt = null;
+      }
+      ownActiveAttempt = null;
+      controller.abort();
+      if (removeHealthApproval) {
+        removeHealthApproval();
+        removeHealthApproval = null;
+      }
+      stopReactivation();
+      stopSnapshotEpoch();
+      stopSnapshotPrincipal();
+      window.removeEventListener('pagehide', onPageHide);
+      window.removeEventListener(REMOTE_AUTH_REQUIRED_EVENT, onRemoteAuthRequired);
+      window.removeEventListener(REMOTE_AUTH_STATE_EVENT, onRemoteAuthState);
+      window.removeEventListener(ADDRESS_RETIRED_EVENT, onAddressRetired);
+      window.removeEventListener('storage', onStorage);
+      if (reason === 'pagehide') {
+        suspendedForBfcache = true;
+        resetAttemptState(state);
+      } else if (reason === 'auth') {
+        endedByAuth = true;
+        suspendedForBfcache = false;
+        resetAttemptState(state);
+      }
     }
+
+    // If v1 was already pinned earlier in this document (e.g., before an AppShell remount
+    // or a back-forward cache restore), restore the Health approval bridge immediately.
+    if (state.v1Pinned) {
+      ensureHealthApprovalInstalled();
+    }
+    void drive(false);
+
+    return disposeInner;
   };
 
-  const onPageLeave = () => dispose(true);
-  const onRemoteAuthRequired = () => dispose(true);
-  const onRemoteAuthState = (event: Event) => {
-    const nextState = (event as CustomEvent<{ state?: string }>).detail?.state;
-    if (nextState === 'login_required' || nextState === 'revoked') {
-      dispose(true);
+  const onPageShow = (event: PageTransitionEvent) => {
+    if (!event.persisted || unmounted || endedByAuth || !suspendedForBfcache) return;
+    if (readSignOutGeneration() !== capturedOuterSignOutGen) {
+      endedByAuth = true;
+      suspendedForBfcache = false;
+      return;
     }
-  };
-  const onAddressRetired = () => dispose(true);
-  const onStorage = (event: StorageEvent) => {
-    if (
-      (event.key === SIGN_OUT_GENERATION_KEY || event.key === null)
-      && readSignOutGeneration() !== capturedSignOutGen
-    ) {
-      dispose(true);
-    }
+    if (!hasNativeDeviceLinkV1() || !isEligiblePrimaryWorkbenchPath()) return;
+    suspendedForBfcache = false;
+    disposeActive = startInnerSession();
   };
 
-  const stopSnapshotEpoch = subscribeLocalSnapshotEpoch(() => {
-    if (readSignOutGeneration() !== capturedSignOutGen) {
-      dispose(true);
-    }
-  });
-  const stopSnapshotPrincipal = subscribeLocalSnapshotPrincipal((next) => {
-    if (principal !== null && next !== principal) {
-      dispose(true);
-    }
-  });
-  const stopReactivation = onPageReactivated(() => {
-    void drive(true);
-  });
+  window.addEventListener('pageshow', onPageShow);
+  disposeActive = startInnerSession();
 
-  window.addEventListener('pagehide', onPageLeave);
-  window.addEventListener('beforeunload', onPageLeave);
-  window.addEventListener(REMOTE_AUTH_REQUIRED_EVENT, onRemoteAuthRequired);
-  window.addEventListener(REMOTE_AUTH_STATE_EVENT, onRemoteAuthState);
-  window.addEventListener(ADDRESS_RETIRED_EVENT, onAddressRetired);
-  window.addEventListener('storage', onStorage);
-
-  function dispose(forSignOut: boolean): void {
-    if (disposed) return;
-    disposed = true;
-    clearRetryTimer();
-    if (ownActiveAttempt !== null && state.activeAttempt === ownActiveAttempt) {
-      state.activeAttempt = null;
-    }
-    ownActiveAttempt = null;
-    controller.abort();
-    if (removeHealthApproval) {
-      removeHealthApproval();
-      removeHealthApproval = null;
-    }
-    stopReactivation();
-    stopSnapshotEpoch();
-    stopSnapshotPrincipal();
-    window.removeEventListener('pagehide', onPageLeave);
-    window.removeEventListener('beforeunload', onPageLeave);
-    window.removeEventListener(REMOTE_AUTH_REQUIRED_EVENT, onRemoteAuthRequired);
-    window.removeEventListener(REMOTE_AUTH_STATE_EVENT, onRemoteAuthState);
-    window.removeEventListener(ADDRESS_RETIRED_EVENT, onAddressRetired);
-    window.removeEventListener('storage', onStorage);
-    if (forSignOut) {
-      resetAttemptState(state);
-    }
-  }
-
-  // If v1 was already pinned earlier in this document (e.g., before an AppShell remount),
-  // restore the Health approval bridge immediately without waiting for any async work.
-  if (state.v1Pinned) {
-    ensureHealthApprovalInstalled();
-  }
-  void drive(false);
-
-  return () => dispose(false);
+  return () => {
+    unmounted = true;
+    suspendedForBfcache = false;
+    window.removeEventListener('pageshow', onPageShow);
+    disposeActive?.('unmount');
+    disposeActive = null;
+  };
 }

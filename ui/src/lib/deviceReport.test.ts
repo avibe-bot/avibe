@@ -297,6 +297,15 @@ describe('the device report', () => {
       aborted.abort();
       await expect(reportNativeDeviceV1(apiFetch, aborted.signal)).resolves.toBe(false);
 
+      // An aborted signal also unblocks a silent/never-settling device.describe bridge call.
+      vi.unstubAllGlobals();
+      const hanging = new AbortController();
+      const call = installShell(described);
+      call.mockImplementationOnce(() => new Promise(() => undefined));
+      const pending = reportNativeDeviceV1(apiFetch, hanging.signal);
+      hanging.abort();
+      await expect(pending).resolves.toBe(false);
+
       vi.unstubAllGlobals();
       const { installation_id: _missing, ...withoutID } = described;
       installShell(withoutID);

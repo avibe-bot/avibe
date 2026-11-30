@@ -268,6 +268,16 @@ describe('NativeDeviceReporter', () => {
       expect(window.avibeDevice).toBeDefined();
       expect(apiFetch.mock.calls.filter(([u]) => u === '/api/version')).toHaveLength(1);
 
+      // Changing readerPrincipal resets the previous account's attempt state and starts fresh for the new account.
+      second.rerender(
+        <InstanceAuthorizationContext.Provider value={{ ...signedInAuth, readerPrincipal: 'remote:sub_2' }}>
+          <NativeDeviceReporter />
+        </InstanceAuthorizationContext.Provider>,
+      );
+      await waitFor(() => expect(call.mock.calls.filter(([m]) => m === 'device.linkChallenge')).toHaveLength(2));
+      expect(apiFetch.mock.calls.filter(([u]) => u === '/api/version')).toHaveLength(1);
+      expect(window.avibeDevice).toBeDefined();
+
       // Signing out removes window.avibeDevice immediately.
       second.rerender(
         <InstanceAuthorizationContext.Provider value={signedOutAuth}>
