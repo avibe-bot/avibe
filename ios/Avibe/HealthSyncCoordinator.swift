@@ -64,8 +64,8 @@ struct HealthLinkRequest {
     let displayID: String?
     /// `health.connect` only: the instance's text, shown only once made safe.
     let replacesName: String?
-    /// When the request or its lease ends, whichever is first: the sheet is
-    /// withdrawn then and nothing is asked after it.
+    /// When the request ends (its deadline; the claim's lease is no bound): the
+    /// sheet is withdrawn then and nothing is asked after it.
     let expiresAt: Date
     let accountID: String
     let instanceID: String
@@ -108,7 +108,7 @@ enum HealthLinkOutcome {
 struct HealthLinkHooks {
     let presented: @MainActor () -> Void
     let approval: @MainActor (_ displayID: String) async -> HealthPageAnswer?
-    /// Sent only if the request, its lease and the proof are all still open.
+    /// Sent only if the request and the proof are both still open.
     let consent: @MainActor (_ approval: HealthPageApproval) async -> DeviceConsentOutcome
     /// The claim's own link and account are still the current ones.
     let isOpen: @MainActor () -> Bool
@@ -2530,7 +2530,8 @@ final class HealthSyncCoordinator: ObservableObject {
         // The failure the person is told about, after they allowed.
         func failed() { notice = "health.connection_failed" }
         // 1. The sheet. The decision it shows is the one the approval is for.
-        // It withdraws itself when the request or its lease ends.
+        // It withdraws itself when the request ends (its deadline), or at
+        // the person's answer or an overtaken decision.
         let sheet = HealthConsentRequest(
             target: target, metrics: request.metrics, displayID: displayID,
             replacesName: HealthConsentRequest.safeReplacesName(request.replacesName)

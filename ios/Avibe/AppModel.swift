@@ -1114,7 +1114,7 @@ final class AppModel: ObservableObject {
     /// b): the verified live primary document, the selected instance, the
     /// settled account and the App in front (as the link methods), the same
     /// document and navigation generation again when the answer is back, and a
-    /// deadline inside the request's lease. The answer is the page's: only
+    /// deadline inside the request's own time. The answer is the page's: only
     /// exactly `{approval, expires_at}` counts, and it goes nowhere but the
     /// consent over the link.
     private func askHealthApproval(_ claim: DeviceRequestClaim, displayID: String) async -> HealthPageAnswer? {
@@ -1126,11 +1126,11 @@ final class AppModel: ObservableObject {
         else {
             return nil
         }
-        let budget = min(
-            Self.healthApprovalSeconds, claim.leaseExpiresAt.timeIntervalSinceNow - 5,
-            claim.deadlineAt.timeIntervalSinceNow - 5
-        )
-        guard budget >= 1 else { return nil }
+        guard let budget = HealthRequestClaim.approvalBudget(
+            now: Date(), claim: claim, limit: Self.healthApprovalSeconds
+        ) else {
+            return nil
+        }
         // The page's time ends here, on the wall clock, whatever else ran.
         let asked = Date()
         let answer = await controller.askPageForHealthApproval(
@@ -1140,7 +1140,7 @@ final class AppModel: ObservableObject {
         )
         guard currentDeviceLinkContext(origin: origin) == context, deviceLink.isCurrent(claim.link) else { return nil }
         let now = Date()
-        guard now.timeIntervalSince(asked) <= budget, now < claim.leaseExpiresAt, now < claim.deadlineAt else { return nil }
+        guard now.timeIntervalSince(asked) <= budget, now < claim.deadlineAt else { return nil }
         return HealthPageAnswer.parse(wire: answer, now: now)
     }
 

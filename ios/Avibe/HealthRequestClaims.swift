@@ -17,6 +17,21 @@ enum HealthRequestClaim {
         return names
     }
 
+    /// The decision stays open until the request's own deadline, like a
+    /// schedule confirmation: the claim's lease (60 s on the instance) is no
+    /// bound for it, nor for the page's approval or the consent. The proof's
+    /// own 120 s is the real bound from approval to consent.
+    static func consentNotAfter(proofExpiresAt: Date, claim: DeviceRequestClaim) -> Date {
+        min(proofExpiresAt, claim.deadlineAt)
+    }
+
+    /// How long the page is given for its approval: at most `limit`, and
+    /// 5 s before the request ends; nil when there is no time for it.
+    static func approvalBudget(now: Date, claim: DeviceRequestClaim, limit: TimeInterval) -> TimeInterval? {
+        let budget = min(limit, claim.deadlineAt.timeIntervalSince(now) - 5)
+        return budget >= 1 ? budget : nil
+    }
+
     /// `health.connect`: args exactly `metrics`, `confirmed_metrics` and an
     /// optional `replaces_device_name` (the instance's text: only its being
     /// text is checked here, and it is made safe where it is shown, so it
@@ -49,7 +64,7 @@ enum HealthRequestClaim {
         }
         return HealthLinkRequest(
             id: claim.id, operation: claim.operation, leaseToken: claim.leaseToken, metrics: requested,
-            displayID: claim.displayID, replacesName: replaces, expiresAt: min(claim.deadlineAt, claim.leaseExpiresAt),
+            displayID: claim.displayID, replacesName: replaces, expiresAt: claim.deadlineAt,
             accountID: claim.link.accountID,
             instanceID: claim.link.instanceID, origin: claim.link.origin, deviceID: claim.link.deviceID,
             link: "\(claim.link.deviceID)#\(claim.link.linkEpoch)", confirmedMetrics: confirmed
@@ -168,11 +183,11 @@ final class HealthRequestClaimHandler: DeviceRequestHandling {
                 presented: { Task { await reporter.presented(claim) } },
                 approval: { [approval] displayID in await approval(claim, displayID) },
                 consent: { page in
-                    // Sent only while the proof, the lease and the request are all
-                    // still open (the loop checks again as it sends).
+                    // Sent only while the proof and the request are both still
+                    // open (the loop checks again as it sends).
                     await reporter.consent(
                         claim, metrics: request.metrics, approval: page.approval,
-                        notAfter: min(page.expiresAt, claim.leaseExpiresAt, claim.deadlineAt)
+                        notAfter: HealthRequestClaim.consentNotAfter(proofExpiresAt: page.expiresAt, claim: claim)
                     )
                 },
                 isOpen: { reporter.isOpen(claim) }

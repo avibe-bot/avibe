@@ -4076,7 +4076,7 @@ final class HealthSyncTests: XCTestCase {
         XCTAssertEqual(probe.presented, 0)
     }
 
-    /// The sheet withdraws itself when the request or its lease ends; nothing
+    /// The sheet withdraws itself when the request ends; nothing
     /// is asked, sent or settled.
     @MainActor
     func testTheSheetWithdrawsWhenTheRequestEnds() async throws {
@@ -4504,6 +4504,43 @@ final class HealthSyncTests: XCTestCase {
         ] {
             XCTAssertNil(HealthRequestClaim.request(from: try XCTUnwrap(claim("health.refresh", args))), "\(args)")
         }
+    }
+
+    /// The decision stays until the request's deadline: the claim's short lease
+    /// bounds neither the sheet, the page's time nor the consent.
+    @MainActor
+    func testTheDecisionIsBoundedByTheRequestsDeadlineNotTheLease() throws {
+        let link = DeviceLinkUse(
+            accountID: "account-1", instanceID: "instance-1", origin: "https://instance-one.example", bearer: "b",
+            deviceID: "dev_1", linkEpoch: 3, generation: 0
+        )
+        let created = Date(timeIntervalSince1970: 1_800_000_000)
+        let formatter = ISO8601DateFormatter()
+        let body: [String: Any] = [
+            "id": "dreq_0123456789abcdef0123456789abcdef", "operation": "health.connect", "item_id": NSNull(),
+            "instance_id": "instance-1", "device_id": "dev_1", "link_epoch": 3, "session_id": NSNull(),
+            "generation": 1, "lease_token": "lease-1",
+            // The lease ends 60 s after the claim, the request a day later.
+            "lease_expires_at": formatter.string(from: created.addingTimeInterval(60)),
+            "deadline_at": formatter.string(from: created.addingTimeInterval(86_400)),
+            "args": ["metrics": ["steps"], "confirmed_metrics": []], "display_id": Self.linkDisplay,
+        ]
+        let claim = try XCTUnwrap(DeviceRequestClaim.parse(body, link: link))
+        let request = try XCTUnwrap(HealthRequestClaim.request(from: claim))
+        XCTAssertEqual(request.expiresAt, claim.deadlineAt, "the sheet stays until the deadline")
+        XCTAssertTrue(request.expiresAt > claim.leaseExpiresAt)
+        // Past the lease (70 s), the page still gets its time.
+        let at70 = created.addingTimeInterval(70)
+        XCTAssertEqual(HealthRequestClaim.approvalBudget(now: at70, claim: claim, limit: 20), 20)
+        // The consent is bounded by the proof, then by the deadline.
+        XCTAssertEqual(HealthRequestClaim.consentNotAfter(proofExpiresAt: at70.addingTimeInterval(120), claim: claim), at70.addingTimeInterval(120))
+        XCTAssertEqual(
+            HealthRequestClaim.consentNotAfter(proofExpiresAt: claim.deadlineAt.addingTimeInterval(500), claim: claim), claim.deadlineAt
+        )
+        // The deadline still ends the page's time: 5 s before it, nothing is asked.
+        XCTAssertEqual(HealthRequestClaim.approvalBudget(now: claim.deadlineAt.addingTimeInterval(-10), claim: claim, limit: 20), 5)
+        XCTAssertNil(HealthRequestClaim.approvalBudget(now: claim.deadlineAt.addingTimeInterval(-5.5), claim: claim, limit: 20))
+        XCTAssertNil(HealthRequestClaim.approvalBudget(now: claim.deadlineAt.addingTimeInterval(1), claim: claim, limit: 20))
     }
 
     /// The page's answer is untrusted: exactly `{approval, expires_at}`, a
