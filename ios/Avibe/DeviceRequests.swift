@@ -428,6 +428,9 @@ final class DeviceRequestLoop {
     private let openInstanceID: @MainActor () -> String?
     private let isActive: @MainActor () -> Bool
     private let presentable: @MainActor (String) -> Bool
+    /// Whether an exact claim may lease a create for this instance: a
+    /// notification named it, so the instance need not be the open one.
+    private let exactPresentable: @MainActor (String) -> Bool
     private let manifestBody: @MainActor () -> [String: Any]
     private let now: () -> Date
     private let sleep: (Duration) async throws -> Void
@@ -494,6 +497,7 @@ final class DeviceRequestLoop {
         openInstanceID: @escaping @MainActor () -> String?,
         isActive: @escaping @MainActor () -> Bool,
         presentable: @escaping @MainActor (String) -> Bool,
+        exactPresentable: (@MainActor (String) -> Bool)? = nil,
         manifestBody: @escaping @MainActor () -> [String: Any],
         now: @escaping () -> Date = Date.init,
         sleep: @escaping (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
@@ -506,6 +510,7 @@ final class DeviceRequestLoop {
         self.openInstanceID = openInstanceID
         self.isActive = isActive
         self.presentable = presentable
+        self.exactPresentable = exactPresentable ?? presentable
         self.manifestBody = manifestBody
         self.now = now
         self.sleep = sleep
@@ -753,14 +758,20 @@ final class DeviceRequestLoop {
     }
 
     /// The exact request a notification names, for its instance: zero wait,
-    /// nothing else drained. True only when it was handed to its handler.
+    /// which never marks the link live, and nothing else drained (the
+    /// instance answers only that ID). A create is leased only if its
+    /// decision can be shown now (`exactPresentable`); a cancel is admitted
+    /// regardless. A lease it takes and the handler hands back unsettled is
+    /// not held back from the next exact claim of the same ID, so a banner
+    /// that follows a decision that did not come up leaves it claimable by
+    /// the tap. True only when it was handed to its handler.
     func claimExact(requestID: String, instanceID: String) async -> Bool {
         guard requestID.hasPrefix("dreq_") || requestID.hasPrefix("ssr_") || requestID.hasPrefix("mreq_"),
               DeviceRequestClaim.validIdentifier(requestID) != nil,
               let accountID = accountID(),
               let link = links.use(accountID: accountID, instanceID: instanceID),
               stopped[instanceID]?.bearer != link.bearer,
-              let claims = await claim(link, wait: 0, allowCreate: presentable(instanceID), requestID: requestID),
+              let claims = await claim(link, wait: 0, allowCreate: exactPresentable(instanceID), requestID: requestID),
               let exact = claims.first(where: { $0.id == requestID })
         else {
             return false
@@ -781,7 +792,7 @@ final class DeviceRequestLoop {
     /// The leases `link` issued that a claim to it excludes: running ones
     /// first, then those whose receipt waits to go out, then those held
     /// back. Never another link's.
-    private func excluded(for link: DeviceLinkUse, kept: [DeviceResultEntry]) -> [String] {
+    private func excluded(for link: DeviceLinkUse, kept: [DeviceResultEntry], exact: Bool = false) -> [String] {
         let now = now()
         heldBack = heldBack.filter { $0.value > now }
         func mine(_ key: DeviceLeaseKey) -> Bool {
@@ -790,7 +801,9 @@ final class DeviceRequestLoop {
         var list: [String] = []
         let ordered = inFlight.filter(mine).map(\.token).sorted()
             + kept.map(\.leaseKey).filter(mine).map(\.token).sorted()
-            + heldBack.keys.filter(mine).map(\.token).sorted()
+            // A hold-back keeps a poll from taking a lease again at once; an
+            // exact claim names its request, so it is the one thing it asks for.
+            + (exact ? [] : heldBack.keys.filter(mine).map(\.token).sorted())
         for token in ordered where !list.contains(token) { list.append(token) }
         return Array(list.prefix(Self.maxExclude))
     }
@@ -810,7 +823,7 @@ final class DeviceRequestLoop {
         var body: [String: Any] = [
             "wait_seconds": wait,
             "allow_create": allowCreate,
-            "exclude": excluded(for: link, kept: kept),
+            "exclude": excluded(for: link, kept: kept, exact: requestID != nil),
         ]
         if let requestID { body["request_id"] = requestID }
         guard let response = await send(

@@ -88,6 +88,7 @@
 		100000000000000000000013 /* MobileOnboardingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000016 /* MobileOnboardingTests.swift */; };
 		100000000000000000000014 /* MobileAuthTransportIntegrationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000017 /* MobileAuthTransportIntegrationTests.swift */; };
 		1000000000000000000000C0 /* NativePushCoordinatorTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2000000000000000000000C0 /* NativePushCoordinatorTests.swift */; };
+		7A0000000000000000000031 /* DeviceRequestExactClaimTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7A0000000000000000000032 /* DeviceRequestExactClaimTests.swift */; };
 		7A0000000000000000000011 /* DeviceRequestPushTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7A0000000000000000000012 /* DeviceRequestPushTests.swift */; };
 		100000000000000000000015 /* MobilePasskey.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000018 /* MobilePasskey.swift */; };
 		100000000000000000000152 /* MobileProviderSignIn.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000152 /* MobileProviderSignIn.swift */; };
@@ -333,6 +334,7 @@
 		200000000000000000000016 /* MobileOnboardingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileOnboardingTests.swift; sourceTree = "<group>"; };
 		200000000000000000000017 /* MobileAuthTransportIntegrationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileAuthTransportIntegrationTests.swift; sourceTree = "<group>"; };
 		2000000000000000000000C0 /* NativePushCoordinatorTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativePushCoordinatorTests.swift; sourceTree = "<group>"; };
+		7A0000000000000000000032 /* DeviceRequestExactClaimTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceRequestExactClaimTests.swift; sourceTree = "<group>"; };
 		7A0000000000000000000012 /* DeviceRequestPushTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceRequestPushTests.swift; sourceTree = "<group>"; };
 		200000000000000000000018 /* MobilePasskey.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobilePasskey.swift; sourceTree = "<group>"; };
 		200000000000000000000152 /* MobileProviderSignIn.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileProviderSignIn.swift; sourceTree = "<group>"; };
@@ -646,6 +648,7 @@
 				200000000000000000000161 /* WebKitReadinessTests.swift */,
 				2000000000000000000001F2 /* FixtureStoreRemoval.swift */,
 				2000000000000000000000C0 /* NativePushCoordinatorTests.swift */,
+				7A0000000000000000000032 /* DeviceRequestExactClaimTests.swift */,
 				7A0000000000000000000012 /* DeviceRequestPushTests.swift */,
 				2000000000000000000000B3 /* PushNotificationTests.swift */,
 				200000000000000000000125 /* DirectIrohByteStreamTests.swift */,
@@ -1255,6 +1258,7 @@
 				100000000000000000000161 /* WebKitReadinessTests.swift in Sources */,
 				1000000000000000000001F2 /* FixtureStoreRemoval.swift in Sources */,
 				1000000000000000000000C0 /* NativePushCoordinatorTests.swift in Sources */,
+				7A0000000000000000000031 /* DeviceRequestExactClaimTests.swift in Sources */,
 				7A0000000000000000000011 /* DeviceRequestPushTests.swift in Sources */,
 				1000000000000000000000AA /* PushNotificationTests.swift in Sources */,
 				100000000000000000000125 /* DirectIrohByteStreamTests.swift in Sources */,
