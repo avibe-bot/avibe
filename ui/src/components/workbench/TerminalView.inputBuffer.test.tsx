@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const terminalMocks = vi.hoisted(() => ({
   onData: null as ((data: string) => void) | null,
+  textarea: null as HTMLTextAreaElement | null,
 }));
 
 vi.mock('@xterm/xterm', () => ({
@@ -12,9 +13,24 @@ vi.mock('@xterm/xterm', () => ({
     cols = 80;
     rows = 24;
     options: Record<string, unknown> = {};
+    private textarea: HTMLTextAreaElement | null = null;
+    private onPasteListener: ((ev: Event) => void) | null = null;
     loadAddon() {}
     attachCustomKeyEventHandler() {}
-    open() {}
+    open(container: HTMLElement) {
+      // Mirror xterm's textarea paste listener inside the terminal container so capture-phase
+      // paste gating is exercised through real DOM event dispatch.
+      const ta = document.createElement('textarea');
+      const onPaste = (ev: Event) => {
+        const text = (ev as ClipboardEvent).clipboardData?.getData('text/plain') ?? '';
+        if (text) this.paste(text);
+      };
+      ta.addEventListener('paste', onPaste);
+      container.appendChild(ta);
+      this.textarea = ta;
+      this.onPasteListener = onPaste;
+      terminalMocks.textarea = ta;
+    }
     onData(callback: (data: string) => void) {
       terminalMocks.onData = callback;
       return {
@@ -28,7 +44,15 @@ vi.mock('@xterm/xterm', () => ({
       terminalMocks.onData?.(data);
     }
     focus() {}
-    dispose() {}
+    dispose() {
+      if (this.textarea && this.onPasteListener) {
+        this.textarea.removeEventListener('paste', this.onPasteListener);
+      }
+      if (terminalMocks.textarea === this.textarea) terminalMocks.textarea = null;
+      this.textarea?.remove();
+      this.textarea = null;
+      this.onPasteListener = null;
+    }
   },
 }));
 vi.mock('@xterm/addon-fit', () => ({ FitAddon: class { fit() {} } }));
@@ -118,6 +142,7 @@ let originalClipboard: PropertyDescriptor | undefined;
 
 beforeEach(() => {
   terminalMocks.onData = null;
+  terminalMocks.textarea = null;
   FakeWebSocket.instances = [];
   vi.stubGlobal('WebSocket', FakeWebSocket);
   vi.stubGlobal(
@@ -177,33 +202,63 @@ describe('TerminalView initial pre-ready input buffer', () => {
     expect(ws.binaryStrings()).toEqual(['echo K1one\r', 'ls\r']);
   });
 
-  it('routes pasted text and accessory key bar input through the same pre-ready buffer', async () => {
-    clipboardReadText.mockResolvedValue('hello');
+  it('buffers accessory key bar input before ready and drops pre-ready paste until ready', async () => {
+    clipboardReadText.mockResolvedValue('echo line1\necho line2\n');
     render(<TerminalView sessionId="term-init-2" />);
     const ws = FakeWebSocket.latest();
+    const textarea = terminalMocks.textarea!;
+    expect(textarea).not.toBeNull();
 
-    // Key bar tap while CONNECTING
+    const dispatchDomPaste = (text: string) => {
+      const ev = new Event('paste', { bubbles: true, cancelable: true });
+      Object.defineProperty(ev, 'clipboardData', {
+        value: { getData: () => text },
+      });
+      textarea.dispatchEvent(ev);
+      return ev;
+    };
+
+    // Key bar tap and sticky Ctrl + key while CONNECTING are buffered.
     fireEvent.click(screen.getByRole('button', { name: 'apps.terminal.keys.tab' }));
-    // Sticky Ctrl + key while CONNECTING
     fireEvent.click(screen.getByRole('button', { name: 'apps.terminal.keys.ctrl' }));
     act(() => {
       terminalMocks.onData?.('a');
     });
 
-    act(() => ws.open());
-    // Mobile Paste button while OPEN but not yet ready
+    // Multi-line paste while CONNECTING (mobile Paste button and hardware Cmd+V) is dropped.
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: 'apps.terminal.keys.paste' }));
     });
-    // Typed suffix before ready
+    const preOpenPaste = dispatchDomPaste('rm -rf /tmp/a\necho b\n');
+    expect(preOpenPaste.defaultPrevented).toBe(true);
+
+    act(() => ws.open());
+    // Multi-line paste while OPEN but before 'ready' is also dropped (no bracketed-paste framing yet).
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'apps.terminal.keys.paste' }));
+    });
+    const preReadyPaste = dispatchDomPaste('echo c\necho d\n');
+    expect(preReadyPaste.defaultPrevented).toBe(true);
+
+    // Typed suffix before ready is still buffered.
     act(() => {
       terminalMocks.onData?.('!\r');
     });
 
     expect(ws.binaryPayloads()).toHaveLength(0);
 
+    // On ready, only the buffered key-bar and typed input flush — none of the pre-ready pastes.
     act(() => ws.frame({ type: 'ready', persistent: true }));
-    expect(ws.binaryStrings()).toEqual(['\t\x01hello!\r']);
+    expect(ws.binaryStrings()).toEqual(['\t\x01!\r']);
+
+    // Once ready, both mobile Paste and hardware DOM paste proceed normally.
+    clipboardReadText.mockResolvedValue('echo after-mobile\n');
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'apps.terminal.keys.paste' }));
+    });
+    const readyPaste = dispatchDomPaste('echo after-kbd\n');
+    expect(readyPaste.defaultPrevented).toBe(false);
+    expect(ws.binaryStrings()).toEqual(['\t\x01!\r', 'echo after-mobile\n', 'echo after-kbd\n']);
   });
 
   it('drops buffered input and stops buffering after close, error, or exit', async () => {
@@ -363,5 +418,43 @@ describe('TerminalView initial pre-ready input buffer', () => {
 
     expect(ws1.binaryPayloads()).toHaveLength(0);
     expect(ws2.binaryPayloads()).toHaveLength(0);
+  });
+
+  it('does not replay input across a 1013 busy retry during initial attach', async () => {
+    vi.useFakeTimers();
+    try {
+      render(<TerminalView sessionId="term-busy-1013" />);
+      const ws1 = FakeWebSocket.latest();
+
+      act(() => {
+        terminalMocks.onData?.('before-busy-drop');
+      });
+      act(() => ws1.drop(1013));
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(250);
+      });
+      const ws2 = FakeWebSocket.latest();
+      expect(ws2).not.toBe(ws1);
+
+      act(() => {
+        terminalMocks.onData?.('during-retry-connecting');
+      });
+      act(() => ws2.open());
+      act(() => {
+        terminalMocks.onData?.('during-retry-open-pre-ready');
+      });
+      act(() => ws2.frame({ type: 'ready', persistent: true }));
+
+      expect(ws1.binaryPayloads()).toHaveLength(0);
+      expect(ws2.binaryPayloads()).toHaveLength(0);
+
+      act(() => {
+        terminalMocks.onData?.('live-after-retry');
+      });
+      expect(ws2.binaryStrings()).toEqual(['live-after-retry']);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

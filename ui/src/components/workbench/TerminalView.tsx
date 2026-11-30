@@ -183,12 +183,13 @@ export const TerminalView: React.FC<{
   const persistentSessionRef = useRef(false);
   const persistentSessionIdRef = useRef(sessionId);
   const settledRef = useRef(false);
-  // Shared input hooks wired by the active socket effect so typed data, pasted text, and key bar
-  // taps all share one pre-ready buffer and drop lifecycle. `sessionHadDropRef` tracks whether the
-  // current sessionId has already ended or reconnected so pre-ready buffering only applies to the
-  // initial attach (nothing is ever buffered or replayed after a drop).
+  // Shared input hooks wired by the active socket effect so typed data and key bar taps share one
+  // pre-ready buffer and drop lifecycle, while paste only runs once the session is 'ready' (before
+  // 'ready', no shell output has arrived to enable bracketed-paste framing). `sessionHadDropRef`
+  // tracks whether the current sessionId has already ended or reconnected so pre-ready buffering
+  // only applies to the initial attach (nothing is ever buffered or replayed after a drop).
   const sendInputRef = useRef<((data: string) => void) | null>(null);
-  const canAcceptInputRef = useRef<(() => boolean) | null>(null);
+  const isInputReadyRef = useRef<(() => boolean) | null>(null);
   const inputSessionIdRef = useRef(sessionId);
   const sessionHadDropRef = useRef(false);
   // Auto-dismiss timer for the mobile Paste key's "clipboard blocked" hint.
@@ -475,12 +476,15 @@ export const TerminalView: React.FC<{
       sessionHadDropRef.current = true;
     };
 
+    const isInputReady = (): boolean => {
+      if (inputPhase !== 'ready') return false;
+      if (ws.readyState === WebSocket.OPEN) return true;
+      endInput();
+      return false;
+    };
+
     const canAcceptInput = (): boolean => {
-      if (inputPhase === 'ready') {
-        if (ws.readyState === WebSocket.OPEN) return true;
-        endInput();
-        return false;
-      }
+      if (inputPhase === 'ready') return isInputReady();
       if (inputPhase === 'buffering') {
         if (ws.readyState === WebSocket.CONNECTING || ws.readyState === WebSocket.OPEN) return true;
         endInput();
@@ -497,8 +501,21 @@ export const TerminalView: React.FC<{
       }
       appendPendingInput(data);
     };
-    canAcceptInputRef.current = canAcceptInput;
+    isInputReadyRef.current = isInputReady;
     sendInputRef.current = sendInput;
+
+    // Drop browser/hardware paste events (e.g. Cmd+V) until 'ready': before the shell has attached
+    // and emitted its setup output, bracketed-paste mode is not active, so buffering a multi-line
+    // paste would flush it unframed and execute it line by line. Capture on the terminal container
+    // (which excludes the sibling search input) so xterm's textarea/element paste listeners never
+    // run before 'ready'.
+    const pasteContainer = containerRef.current;
+    const onContainerPaste = (ev: ClipboardEvent) => {
+      if (isInputReady()) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+    };
+    pasteContainer?.addEventListener('paste', onContainerPaste, true);
 
     const onData = term.onData((data: string) => {
       if (!canAcceptInput()) return;
@@ -614,7 +631,8 @@ export const TerminalView: React.FC<{
     return () => {
       inputPhase = 'ended';
       clearPendingInput();
-      canAcceptInputRef.current = null;
+      pasteContainer?.removeEventListener('paste', onContainerPaste, true);
+      isInputReadyRef.current = null;
       sendInputRef.current = null;
       if (listeningWindowFocus) window.removeEventListener('focus', focusIfUnfocused);
       if (retryTimerRef.current != null) window.clearTimeout(retryTimerRef.current);
@@ -670,17 +688,13 @@ export const TerminalView: React.FC<{
   // catch and surfaces a brief hint, rather than failing silently.
   const pasteFromClipboard = async () => {
     const term = termRef.current;
-    const canAcceptInput = canAcceptInputRef.current;
+    const isReady = isInputReadyRef.current;
     try {
       const text = await navigator.clipboard.readText();
-      // Discard the read if this terminal/connection was replaced or unmounted while awaiting.
-      if (
-        term &&
-        termRef.current === term &&
-        canAcceptInput &&
-        canAcceptInputRef.current === canAcceptInput
-      ) {
-        if (text && canAcceptInput()) term.paste(text);
+      // Proceed only once this originating terminal/connection is 'ready': pre-ready pastes lack
+      // bracketed-paste framing, and a replaced/unmounted connection must discard stale reads.
+      if (term && termRef.current === term && isReady && isInputReadyRef.current === isReady) {
+        if (text && isReady()) term.paste(text);
         term.focus();
       }
     } catch {
