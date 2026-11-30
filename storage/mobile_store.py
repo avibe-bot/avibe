@@ -117,21 +117,28 @@ def mobile_store_path() -> Path:
     return paths.get_state_dir() / "mobile" / "mobile.sqlite3"
 
 
-def open_mobile_reader(path: Path, *, timeout: float = 5) -> sqlite3.Connection:
-    """Non-creating reader; all private read-only shortcuts use the same format."""
+def open_mobile_reader(path: Path, *, timeout: float = 5, source=None) -> sqlite3.Connection:
+    """Only an explicit sealed source selects that reader and its live transaction guard."""
+    if source is not None:
+        store = source.mobile_store()
+        if store.path != path:
+            raise MobileError('private_storage_unavailable', 503)
+        return store.open_reader(timeout)
     return sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=timeout, factory=MobileStore.connection_factory)
 
 
-def mobile_job_mode() -> Literal["paired", "callbacks"] | None:
+def mobile_job_mode(*, source=None) -> Literal["paired", "callbacks"] | None:
     """Never initialize, migrate or acquire a writer lock for a scheduling hint."""
-    path = mobile_store_path()
+    path = existing_mobile_store_path(source=source) if source is not None else mobile_store_path()
+    if path is None:
+        return None
     try:
         info = path.lstat()
     except FileNotFoundError:
         return None
     if path.parent.is_symlink() or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
         return None
-    with closing(open_mobile_reader(path)) as conn:
+    with closing(open_mobile_reader(path, source=source)) as conn:
         if conn.execute("SELECT 1 FROM devices WHERE revoked_at IS NULL LIMIT 1").fetchone():
             return "paired"
         # Include queued connects: even if a phone never pairs, expiry owes a continuation.
@@ -162,8 +169,11 @@ def health_held() -> bool:
         return True
 
 
-def existing_mobile_store_path() -> Path | None:
-    """Distinguish an absent private store from an unsafe or inaccessible one, without creating it."""
+def existing_mobile_store_path(*, source=None) -> Path | None:
+    """Distinguish a legitimately absent store from lost state without creating it."""
+    if source is not None:
+        store = source.existing_store()
+        return store.path if store is not None else None
     path = mobile_store_path()
     try:
         if not stat.S_ISDIR(path.parent.lstat().st_mode):
@@ -178,13 +188,13 @@ def existing_mobile_store_path() -> Path | None:
     return path
 
 
-def has_health_history() -> bool | None:
+def has_health_history(*, source=None) -> bool | None:
     """A missing store is empty; an unreadable store is unknown. Never initialize or migrate it."""
     try:
-        path = existing_mobile_store_path()
+        path = existing_mobile_store_path(source=source)
         if path is None:
             return False
-        with closing(open_mobile_reader(path, timeout=0)) as conn:
+        with closing(open_mobile_reader(path, timeout=0, source=source)) as conn:
             return conn.execute('SELECT 1 FROM health_days LIMIT 1').fetchone() is not None
     except (MobileError, sqlite3.Error, OSError):
         return None

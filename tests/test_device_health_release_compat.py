@@ -20,7 +20,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 PROBE = ROOT / 'tests/fixtures/released_health_phone.py'
 CONTROL = 'e235353b85c7c543a088732d1300c5475a6b8ffe'
-RELEASES = ('v3.2.9', 'gh-v3.2.10rc1', 'gh-v3.2.10rc2', 'gh-v3.2.10rc3')
+RELEASES = ('v3.2.9', 'gh-v3.2.10rc1', 'gh-v3.2.10rc2', 'gh-v3.2.10rc3', 'gh-v3.2.10rc4')
 
 
 def source(revision, dest):

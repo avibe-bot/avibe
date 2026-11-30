@@ -37,6 +37,70 @@ def main(tree, home, role):
     runtime.process_create_time = lambda *_: 1
     runtime.get_process_command = lambda *_: 'test-child'
     mobile_store.publish_mobile_schedule_changed = lambda: None
+    if role in ('v1-producer', 'v1-upgrade'):
+        from tests.test_mobile_health import device_for, pair_device, upload_payload
+        if role == 'v1-producer':
+            store = mobile_store.MobileStore()
+            phone, _ = pair_device(store, names=['steps'])
+            ack = store.upload(device_for(store, phone), upload_payload(seq=14, names=('steps',)))
+            assert ack['accepted_seq'] == 14
+            with closing(sqlite3.connect(store.path)) as db:
+                assert db.execute('PRAGMA user_version').fetchone() == (1,)
+            return
+        from storage import device_cutover as cut
+        from storage.db import get_cached_sqlite_engine
+        from storage.importer import ensure_sqlite_state
+        ensure_sqlite_state()
+        runtime.acquire_service_instance_lock()
+        with get_cached_sqlite_engine().begin() as reg:
+            reg.exec_driver_sql('BEGIN IMMEDIATE')
+            cut.seal_schedule(reg)
+        with cut.verify_sealed_source().mobile_store().transaction(read_only=True) as db:
+            row, = db.execute('SELECT day,item,device_seq FROM health_days JOIN devices ON device_id=id')
+            assert (row[0], json.loads(row[1])['value'], row[2]) == ('2026-11-18', {'count':987654321}, 14)
+        return
+
+    if role.startswith('pair-copy-'):
+        from storage import device_cutover as cut
+        from storage.db import get_cached_sqlite_engine
+        from storage.importer import ensure_sqlite_state
+        runtime.acquire_service_instance_lock()
+        if role == 'pair-copy-prepare':
+            ensure_sqlite_state()
+            mobile_store.MobileStore()
+            with get_cached_sqlite_engine().begin() as reg:
+                reg.exec_driver_sql('BEGIN IMMEDIATE')
+                cut.seal_schedule(reg)
+            return
+        if role == 'pair-copy-interrupt':
+            connect = cut._connect
+            class MidCopy(sqlite3.Connection):
+                def backup(self, dest):
+                    super().backup(dest, pages=1, progress=lambda *_: os._exit(73))
+            def interrupted(path, mode):
+                if path == mobile_store.mobile_store_path() and mode == 'ro':
+                    return sqlite3.connect(path.as_uri()+'?mode=ro', uri=True, factory=MidCopy)
+                return connect(path, mode)
+            cut._connect = interrupted
+        elif role == 'pair-copy-published':
+            cut._verify_pair = lambda *_: os._exit(74)
+        elif role == 'pair-copy-resume':
+            cut._backup = lambda *_: sys.exit('re-copied a published pair')
+        else:
+            raise AssertionError(role)
+        cut.verify_sealed_source()
+        return
+
+    if role == 'resolve':
+        from storage import device_cutover as cut
+        assert not runtime.current_process_owns_service_instance()
+        with closing(sqlite3.connect(paths.get_sqlite_state_path().as_uri()+'?mode=ro', uri=True)) as db:
+            db.execute('BEGIN')
+            sqlite3.connect = lambda *a, **k: sys.exit('resolver opened SQLite')
+            source = cut.open_paired_source(db)
+            assert (source.existing_store() is None) == (source.private is None)
+        return
+
     if role == 'busy':
         try:
             runtime.acquire_service_instance_lock()
@@ -95,7 +159,9 @@ def main(tree, home, role):
         from tests.test_mobile_health import upload_payload
         store = source.mobile_store()
         device = store.active_device()
-        assert store.upload(device, upload_payload(seq=22, day='2026-11-19', names=('steps',)))['accepted_seq'] == 22
+        payload = upload_payload(seq=22, day='2026-11-19', names=('steps',))
+        payload['items'][0]['value']['count'] = 22
+        assert store.upload(device, payload)['accepted_seq'] == 22
         return
 
     from config.v2_config import V2Config
@@ -113,20 +179,70 @@ def main(tree, home, role):
     ensure_sqlite_state()
     store = mobile_store.MobileStore(existing_only=True)
     if role.startswith('sender'):
-        # Only the existing service lock represents the released producer. Use
-        # a local queue receipt instead of dispatching or creating an Agent Run.
+        import asyncio
+        import threading
+        from core.runtime_work import RuntimeWorkSupervisor
+        from core.scheduled_tasks import ScheduledTaskService
+        from storage.models import agent_sessions
+        # Only the final request store is inert. The release selects and claims
+        # the callback, resolves the real session, builds the actual enqueue and
+        # owns the worker future across shutdown. No Run can execute here.
         runtime.acquire_service_instance_lock()
+        stamp = datetime.now(timezone.utc).isoformat()
+        with get_cached_sqlite_engine().begin() as db:
+            db.execute(agent_sessions.insert().prefix_with('OR IGNORE').values(id='fixture', agent_backend='codex',
+                agent_variant='default', session_anchor='fixture', native_session_id='fixture', status='active',
+                created_at=stamp, updated_at=stamp, metadata_json='{}'))
         who = {'id':'inst_123','owner':'owner@test.invalid','owner_subject':'owner'}
-        req, _ = store.create_request('health.refresh', who, names=['steps'], callback_session='fixture')
-        store.cancel_request(req['id'])
-        row, = [r for r in store.pending_callbacks() if r['id'] == req['id']]
-        checkpoint('claimed')
-        if role == 'sender-commit':
+        if role == 'sender-no-commit':
+            req, _ = store.create_request('health.refresh', who, names=['steps'], callback_session='fixture')
+            store.cancel_request(req['id'])
+        entered, release = threading.Event(), threading.Event()
+        def enqueue(*, source_kind, source_actor, run_id, session_id, message, **_):
+            assert source_kind == 'callback' and json.loads(message)['kind'] == 'mobile.health.result'
+            assert session_id == 'fixture'
+            entered.set()
+            assert release.wait(60)
+            if role == 'sender-no-commit':
+                os._exit(0)
             with closing(sqlite3.connect(home / 'queue.sqlite3')) as queue, queue:
                 queue.execute('CREATE TABLE receipt(id PRIMARY KEY, actor, destination)')
-                queue.execute('INSERT INTO receipt VALUES(?,?,?)',
-                              (row['callback_run'], 'mobile:'+row['id'], row['callback_session']))
-        os._exit(0)  # no callback_sent; OS releases this fixture's real lock
+                queue.execute('INSERT INTO receipt VALUES(?,?,?)', (run_id, source_actor, session_id))
+            os._exit(0)  # only this fixture, immediately after commit, before callback_sent
+
+        async def exercise():
+            supervisor = RuntimeWorkSupervisor()
+            svc = ScheduledTaskService.__new__(ScheduledTaskService)
+            svc.controller = SimpleNamespace(runtime_work_supervisor=supervisor)
+            svc.request_store = SimpleNamespace(enqueue_agent_run=enqueue)
+            task = asyncio.create_task(svc._mobile_maintenance(callbacks_only=True))
+            assert await asyncio.to_thread(entered.wait, 30)
+            stop = asyncio.create_task(supervisor.stop())
+            while not supervisor._stopping:
+                await asyncio.sleep(0)
+            assert not stop.done() and not task.done()  # actual join, same lifetime lock
+            checkpoint('claimed')
+            release.set()
+            await stop
+            raise AssertionError('fixture sender returned without the selected crash')
+        asyncio.run(exercise())
+        return
+
+    if role == 'waiter':
+        from core.handlers import mobile_health
+        from vibe import cli, cli_mobile
+        # Replace the clock's sleep, not request creation, polling or finalization.
+        import time
+        mobile_health.time = SimpleNamespace(monotonic=time.monotonic, sleep=lambda _: checkpoint('waiting'))
+        args = cli.build_parser().parse_args(['mobile','health','read','--metric','steps','--from','2026-11-17',
+            '--to','2026-11-19','--refresh','--wait','120','--no-callback'])
+        try:
+            cli_mobile.execute(args)
+        except sqlite3.OperationalError as exc:
+            assert 'no such table: requests' in str(exc)
+        else:
+            raise AssertionError('released waiter consumed a result across its format fence')
+        return
 
     assert role == 'listener'
     from storage import system_schedule_service as schedule
@@ -134,7 +250,7 @@ def main(tree, home, role):
     now = datetime.now(timezone.utc)
     stamp = now.isoformat()
     with get_cached_sqlite_engine().begin() as db:
-        db.execute(agent_sessions.insert().values(id='fixture', agent_backend='codex', agent_variant='default',
+        db.execute(agent_sessions.insert().prefix_with('OR IGNORE').values(id='fixture', agent_backend='codex', agent_variant='default',
                    session_anchor='fixture', native_session_id='fixture', status='active',
                    created_at=stamp, updated_at=stamp, metadata_json='{}'))
     schedule.create_operation(session_id='fixture', instance_id='inst_123', operation_id='sample', kind='alarm',
@@ -211,8 +327,7 @@ def main(tree, home, role):
         from storage.messages_service import NOTIFY_TYPE, INPUT_TURN_AUTHOR_TYPES
         assert card[0] == NOTIFY_TYPE and ('harness', card[0]) not in INPUT_TURN_AUTHOR_TYPES
         assert reg.exec_driver_sql('SELECT count(*) FROM agent_runs').scalar_one() == 0
-    # A harmless no-match waiter update and a prepared SELECT exercise a held
-    # store between transactions. Do not perform a released erase or send a push.
+    # Ordinary unreopened handles cannot bind new work after the cut.
     from core.mobile_health_contract import MobileError
     try:
         mobile_store.MobileStore(existing_only=True)
@@ -223,7 +338,6 @@ def main(tree, home, role):
     for use, table in [(lambda: reader.execute(read).fetchone(), 'devices'),
                        (lambda: store.revoke(device_id='fixture-no-such-device'), 'devices'),
                        (lambda: store.show_request(phone['request']), 'requests'),
-                       (lambda: store.finish_wait(phone['request'], 'fixture-waiter', consumed=False), 'requests'),
                        (lambda: store.take_push_budget('fixture-alert'), 'push_attempts')]:
         try:
             use()

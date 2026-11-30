@@ -146,8 +146,8 @@ def _queue_id(reg):
     return queue.marker_identity(marker) if marker is not None else None
 
 
-def _file_id():
-    path = existing_mobile_store_path()
+def _file_id(source=None):
+    path = existing_mobile_store_path(source=source)
     if path is not None:
         st = path.stat()
         return [st.st_dev, st.st_ino]
@@ -162,14 +162,14 @@ def pending_withdrawal(reg):
     return reg.scalar(select(state_meta.c.value_json).where(state_meta.c.key == sources.WITHDRAW_ROOT))
 
 
-def begin_erase(reg, *, caller, session=None):
+def begin_erase(reg, *, caller, session=None, source=None):
     """C→R. The caller has already authorized this explicit clear (or sealed reset)."""
     if not device_channel_release.SHIPS_V1:
         raise MobileError('not_found', 404)
     existing = pending(reg)
     if existing is not None:
         return existing
-    identity, incarnation = _file_id(), _queue_id(reg)
+    identity, incarnation = _file_id(source), _queue_id(reg)
     # A lost registered file is not an empty root. Its durable queue id
     # remains a recovery witness: fence now, and wait for that file to return.
     intent = dict(nonce=secrets.token_hex(16), file=identity, queue=incarnation, caller=caller, session=session,
@@ -220,21 +220,21 @@ def _purge(store, intent, registered_queue):
                 db.execute('DELETE FROM ' + table)
 
 
-def _verified_store(frozen_file, registered_queue):
-    path = existing_mobile_store_path()
-    if path is None or (frozen_file is not None and frozen_file != _file_id()):
+def _verified_store(frozen_file, registered_queue, source=None):
+    path = existing_mobile_store_path(source=source)
+    if path is None or (frozen_file is not None and frozen_file != _file_id(source)):
         raise MobileError('private_storage_unavailable', 503)
     # An existing-only writer may initialize or migrate the file. Check it read-only first.
-    with closing(open_mobile_reader(path)) as db:
+    with closing(open_mobile_reader(path, source=source)) as db:
         if registered_queue is not None:
             queue.require_incarnation(db, registered_queue)
         days = getattr(db, 'private_tables', {}).get('health_days', 'health_days')
         if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (days,)).fetchone():
             raise MobileError('private_storage_unavailable',503)
-    return MobileStore(existing_only=True)
+    return source.mobile_store() if source is not None else MobileStore(existing_only=True)
 
 
-def finish_erase(expected):
+def finish_erase(expected, *, source=None):
     """A stale worker may not begin another erase, even after re-pair/re-enrollment."""
     if expected is None or not device_channel_release.SHIPS_V1:
         return
@@ -258,7 +258,7 @@ def finish_erase(expected):
         # erase. Never redirect a frozen file, or purge a newly created file
         # when no file was in scope. Existing queues always match both markers.
         if intent['file'] is not None or intent['queue'] is not None:
-            _purge(_verified_store(intent['file'], registered_queue), intent, registered_queue)
+            _purge(_verified_store(intent['file'], registered_queue, source), intent, registered_queue)
         reg.execute(state_meta.delete().where(state_meta.c.key == sources.ERASE_ROOT, state_meta.c.value_json == expected))
 
 
@@ -277,14 +277,14 @@ def observed_owner(reg, scope):
     return links.Owner(binding, instance, subject, pairing) if subject else None
 
 
-def _unindexed_target(reg, scope, owner):
+def _unindexed_target(reg, scope, owner, source=None):
     """Inspect only the released active enrollment. A refusal cannot migrate or write it."""
-    path = existing_mobile_store_path()
+    path = existing_mobile_store_path(source=source)
     if path is None:
         if _queue_id(reg) is not None:
             raise MobileError('private_storage_unavailable',503)
         return None, None
-    with closing(open_mobile_reader(path)) as db:
+    with closing(open_mobile_reader(path, source=source)) as db:
         row = db.execute('SELECT id,instance_id,credential_hash FROM devices WHERE revoked_at IS NULL '
                          'ORDER BY created_at DESC LIMIT 1').fetchone()
     if row is None:
@@ -300,7 +300,7 @@ def _unindexed_target(reg, scope, owner):
     return (mid, digest), logical
 
 
-def withdraw(reg, owner, *, scope, device=None, session=None, caller='devices', mobile=None):
+def withdraw(reg, owner, *, scope, device=None, session=None, caller='devices', mobile=None, source=None):
     """Already-authorized withdrawal. Resolve the exact target before fencing any offer."""
     if pending(reg) is not None or pending_withdrawal(reg) is not None:
         raise MobileError('instance_eligibility_unavailable',503)
@@ -310,7 +310,7 @@ def withdraw(reg, owner, *, scope, device=None, session=None, caller='devices', 
     mid = src.prior_mobile if src.grant or src.legacy else None
     unindexed = None
     if src.stamp == 'initial':
-        unindexed, source_device = _unindexed_target(reg, scope, owner)
+        unindexed, source_device = _unindexed_target(reg, scope, owner, source)
         mid = unindexed[0] if unindexed else None
     if (device is not None and device != source_device) or (mobile is not None and mobile != mid):
         return {'disconnected': False, 'reason': 'not_source'}
@@ -328,7 +328,7 @@ def withdraw(reg, owner, *, scope, device=None, session=None, caller='devices', 
         # No later Health work may enter this root until this exact decision is
         # settled. Schedule still uses the same queue independently.
         intent = dict(nonce=secrets.token_hex(16), scope=list(scope), queue=identity,
-                      file=_file_id(), mobile=mid, owner=owner.subject if owner else None,
+                      file=_file_id(source), mobile=mid, owner=owner.subject if owner else None,
                       grant=json.loads(src.grant.identity) if src.grant else None,
                       digest=unindexed[1] if unindexed else src.legacy['digest'] if src.legacy else None,
                       session=session, caller=caller)
@@ -336,7 +336,7 @@ def withdraw(reg, owner, *, scope, device=None, session=None, caller='devices', 
     return {'disconnected': mid is not None}
 
 
-def finish_withdrawal(expected):
+def finish_withdrawal(expected, *, source=None):
     if expected is None or not device_channel_release.SHIPS_V1:
         return
     with writer() as reg:
@@ -356,7 +356,7 @@ def finish_withdrawal(expected):
             raise MobileError('registry_unavailable',503) from None
         if identity is not None and identity != _queue_id(reg):
             raise MobileError('private_storage_unavailable',503)
-        store = _verified_store(intent['file'], identity)
+        store = _verified_store(intent['file'], identity, source)
         with store.transaction() as db:
             if identity is not None:
                 queue.require_incarnation(db, identity)

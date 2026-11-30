@@ -1,4 +1,4 @@
-"""Device cutover storage, callable only by the service owner. No startup hook.
+"""Device cutover storage. Only the service owner can seal or recover. No startup hook.
 
 The future breaking Alembic revision calls seal_schedule in its ordinary
 backup-backed transaction. Recovery enters here *after* that commit. It never
@@ -21,10 +21,12 @@ import tempfile
 from sqlalchemy import Connection
 
 from config import paths
+from config.atomic_io import write_atomic
 from core.private_fs import ensure_private_directory, is_private
 from storage import device_private_namespace as ns
 from storage.backups import _fsync_directory, _fsync_file
 from storage.compatibility import advance_compatibility_epoch, read_compatibility_epoch
+from storage.device_cutover_predecessor import released_shape
 from storage.lock import MigrationFileLock, migration_lock_path_for
 from storage.mobile_store import MobileStore, install_mobile_schema
 from vibe.runtime import current_process_owns_service_instance
@@ -36,12 +38,24 @@ PRIVATE_SEAL = 'device_private_seal'
 
 
 class CutoverNotReady(RuntimeError):
-    """No serving, projection or downgrade. Retry under the service lock."""
+    """No serving, projection or downgrade. See the failure for the next step."""
+
+
+_INPUT_ERROR = ('Private Health storage is missing, damaged, or not a supported released format. '
+                'Preserve both stores; restore the matching known-good store before retrying.')
 
 
 def _require(ok):
     if not ok:
         raise CutoverNotReady('device storage cut not verified')
+
+
+@contextmanager
+def _not_ready():
+    try:
+        yield
+    except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, RecursionError):
+        raise CutoverNotReady('device storage cut not verified') from None
 
 
 def _owner():
@@ -68,13 +82,19 @@ def _connect(path, mode):
     return sqlite3.connect(path.as_uri() + '?mode=' + mode, uri=True, timeout=0, isolation_level=None)
 
 
+def _identity(value):
+    return isinstance(value, list) and len(value) == 2 and all(type(n) is int and n >= 0 for n in value)
+
+
 def _phase(db):
-    row = db.execute('SELECT value_json FROM state_meta WHERE key=?', (PHASE_KEY,)).fetchone()
-    _require(row is not None)
+    row = db.execute('SELECT CASE WHEN length(CAST(value_json AS BLOB)) <= 1024 THEN value_json END '
+                     'FROM state_meta WHERE key=?', (PHASE_KEY,)).fetchone()
+    _require(row and isinstance(row[0], str))
     record = json.loads(row[0])
     _require(isinstance(record, dict) and isinstance(record.get('cut'), str)
-             and re.fullmatch('[a-f0-9]{32}', record['cut'])
-             and record.get('phase') in {'main', 'sealed', 'paired'})
+             and re.fullmatch('[a-f0-9]{32}', record['cut']) and _identity(record.get('main_file'))
+             and 'file' in record and (record['file'] is None or _identity(record['file']))
+             and record.get('phase') in ('main', 'sealed', 'paired'))
     return record
 
 
@@ -113,6 +133,30 @@ def _released_file(path):
     return None
 
 
+def _input(ok):
+    if not ok:
+        raise CutoverNotReady(_INPUT_ERROR)
+
+
+def _classify(path, registry, *, cut=None):
+    """Under constructor lock; no initializer, salvage or write on a refusal."""
+    try:
+        identity = _released_file(path)
+        if identity is None or path.stat().st_size == 0:
+            _input(not _registered(registry) and not any(os.path.lexists(p) for p in _sidecars(path)))
+            return None
+        _check_file(path, private=True)
+        with closing(_connect(path, 'ro')) as db:
+            db.execute('BEGIN')
+            if cut and PRIVATE_SEAL in _names(db):
+                _check_private(db, cut)  # private commit before main phase receipt
+            else:
+                _input(released_shape(db))
+        return identity
+    except (OSError, sqlite3.DatabaseError, CutoverNotReady):
+        raise CutoverNotReady(_INPUT_ERROR) from None
+
+
 def seal_schedule(conn: Connection) -> None:
     """S3 revision body; Alembic alone owns backup, explicit BEGIN, stamp and COMMIT."""
     _owner()
@@ -121,16 +165,15 @@ def seal_schedule(conn: Connection) -> None:
     _require(Path(db.execute('PRAGMA database_list').fetchone()[2]).samefile(paths.get_sqlite_state_path()))
     path = _legacy_path()
     with _constructor(path):
-        identity = _released_file(path)
-        if identity is None:
-            _require(not _registered(db))
-        else:
+        identity = _classify(path, db)
+        if identity is not None:
             # Busy before either seal: fail the revision without changing either store.
             with closing(_connect(path, 'rw')) as private:
                 private.execute('BEGIN EXCLUSIVE')
         for table in MAIN_TABLES:
             db.execute(f'ALTER TABLE {table} RENAME TO {PREFIX}{table}')
-        _record(db, {'cut': secrets.token_hex(16), 'phase': 'main', 'file': identity})
+        _record(db, {'cut': secrets.token_hex(16), 'phase': 'main', 'file': identity,
+                     'main_file': _check_file(paths.get_sqlite_state_path())})
         advance_compatibility_epoch(conn, 4)
 
 
@@ -154,11 +197,9 @@ def _seal_private(path, cut):
         db.execute('PRAGMA foreign_keys=ON')
         db.execute('BEGIN IMMEDIATE')
         if PRIVATE_SEAL not in _names(db):
-            names = _names(db)
-            _require(db.execute('PRAGMA user_version').fetchone()[0] == 2)
-            _require(ns.BASE <= names <= ns.TABLES.keys())
-            # Normalize the additive history/audit schema of the five released
-            # writers inside the seal, without creating any new content.
+            _input(released_shape(db))
+            # Use the released v1 upgrader and additive v2 history/audit
+            # installer inside this same seal transaction, without filling rows.
             install_mobile_schema(db)
             for old, new in ns.TABLES.items():
                 db.execute(f'ALTER TABLE {old} RENAME TO {new}')
@@ -167,6 +208,19 @@ def _seal_private(path, cut):
             db.execute(f'PRAGMA user_version={ns.VERSION}')
         _check_private(db, cut)
         db.commit()
+
+
+def _small(path, limit):
+    _check_file(path, private=True)
+    with path.open('rb') as f:
+        data = f.read(limit + 1)
+    _require(len(data) <= limit)
+    return data
+
+
+def _private_dir(path):
+    mode = path.lstat().st_mode
+    _require(stat.S_ISDIR(mode) and is_private(path, mode))
 
 
 def _absent(path, cut, *, install=True):
@@ -183,9 +237,14 @@ def _absent(path, cut, *, install=True):
             _fsync_directory(stage)
             stage.rename(path)
             _fsync_directory(path.parent)
-    _require(stat.S_ISDIR(path.lstat().st_mode) and {p.name for p in path.iterdir()} == {cut})
-    _check_file(path / cut, private=True)
+    _private_dir(path)
     _require(not any(os.path.lexists(p) for p in _sidecars(path)))
+    raw = _small(path / cut, 128)
+    if raw:
+        identity = json.loads(raw)
+        _require(_identity(identity))
+        return identity
+    return None
 
 
 def _digest(path):
@@ -218,88 +277,207 @@ class SealedSource:
     main: Path
     private: Path | None
     baseline: Path
+    file_identity: tuple[int, int] | None
+
+    def existing_store(self):
+        """None only for a witnessed empty root; never touch the constructor lock."""
+        old = self.main.parent / 'mobile' / 'mobile.sqlite3'
+        with _not_ready():
+            _private_dir(old.parent)
+            if self.private is not None:
+                return SealedMobileStore(self.private, self.cut, self.file_identity)
+            new = old.with_name('device-v1.sqlite3')
+            witness = _absent(old, self.cut, install=False)
+            if witness is None:
+                _require(not any(os.path.lexists(p) for p in [new, *_sidecars(new)]))
+                return None
+            return SealedMobileStore(new, self.cut, witness)
 
     def mobile_store(self, *, create=False):
-        """Open verified private state. Only real work may materialize an empty root."""
-        if self.private is not None:
-            return SealedMobileStore(self.private, self.cut)
-        old = _legacy_path()
+        """Only a separately admitted real operation may request lazy creation."""
+        if not create or self.private is not None:
+            existing = self.existing_store()
+            _require(existing is not None)
+            return existing
+        old = self.main.parent / 'mobile' / 'mobile.sqlite3'
         new = old.with_name('device-v1.sqlite3')
-        with _constructor(old):
-            _absent(old, self.cut, install=False)
-            if not os.path.lexists(new):
-                _require(create)
-                with closing(_connect(self.main, 'ro')) as reg:
-                    _require(not _registered(reg))
-                _require(not any(os.path.lexists(p) for p in _sidecars(new)))
-                with tempfile.TemporaryDirectory(dir=old.parent, prefix='.device-store-') as tmp:
-                    staged = Path(tmp) / new.name
-                    staged.touch(mode=0o600, exist_ok=False)
-                    with closing(_connect(staged, 'rw')) as db:
-                        db.execute('BEGIN IMMEDIATE')
-                        install_mobile_schema(db)
-                        db.commit()
-                    _seal_private(staged, self.cut)
-                    _fsync_file(staged)
-                    staged.rename(new)
-                    _fsync_directory(new.parent)
-            return SealedMobileStore(new, self.cut)
+        with _not_ready():
+            _private_dir(old.parent)
+            with _constructor(old):
+                witness = _absent(old, self.cut, install=False)
+                if witness is None:
+                    with closing(_connect(self.main, 'ro')) as reg:
+                        _require(not _registered(reg))
+                    if not os.path.lexists(new):
+                        _require(not any(os.path.lexists(p) for p in _sidecars(new)))
+                        with tempfile.TemporaryDirectory(dir=old.parent, prefix='.device-store-') as tmp:
+                            staged = Path(tmp) / new.name
+                            staged.touch(mode=0o600, exist_ok=False)
+                            with closing(_connect(staged, 'rw')) as db:
+                                db.execute('BEGIN IMMEDIATE')
+                                install_mobile_schema(db)
+                                db.commit()
+                            _seal_private(staged, self.cut)
+                            _fsync_file(staged)
+                            staged.rename(new)
+                            _fsync_directory(new.parent)
+                    witness = _witness_lazy_file(new, old, self.cut)
+                return SealedMobileStore(new, self.cut, witness)
+
+
+def _witness_lazy_file(new, old, cut):
+    # Publication without its marker means a crash before handing out *any*
+    # handle. Only the authorized creator/recoverer completes it under the lock.
+    witness = _check_file(new, private=True)
+    with closing(_connect(new, 'ro')) as db:
+        _check_private(db, cut)
+    write_atomic(old / cut, json.dumps(witness))
+    _fsync_directory(old)
+    return witness
 
 
 class SealedMobileStore(MobileStore):
     """Use channel Health's existing transaction/upload API over the new physical names."""
     connection_factory = ns.SealedConnection
 
-    def __init__(self, path: Path, cut: str):
-        self.path = path
-        self.cut = cut
-        _check_file(path)
-        with closing(_connect(path, 'ro')) as db:
-            _check_private(db, cut)
+    def __init__(self, path: Path, cut: str, identity):
+        self.path, self.cut, self.identity = path, cut, tuple(identity)
+        _require(tuple(_check_file(path, private=True)) == self.identity)
+
+    def _check_transaction(self, db):
+        with _not_ready():
+            _require(tuple(_check_file(self.path, private=True)) == self.identity)
+            _require(db.execute('PRAGMA user_version').fetchone()[0] == ns.VERSION)
+            _require(db.execute(f'SELECT 1 FROM {PRIVATE_SEAL} WHERE cut=?', (self.cut,)).fetchone())
+
+    def open_reader(self, timeout):
+        db = sqlite3.connect(self.path.as_uri() + '?mode=ro', uri=True, timeout=timeout, factory=self.connection_factory)
+        try:
+            db.execute('BEGIN')
+            self._check_transaction(db)
+            return db
+        except BaseException:
+            db.close()
+            raise
 
     @contextmanager
     def transaction(self, **options):
-        # The inherited API opens a fresh handle for each operation. Validate
-        # the cut on that transaction, not just on a handle since closed.
         with super().transaction(**options) as db:
-            _require(db.execute(f'SELECT 1 FROM {PRIVATE_SEAL} WHERE cut=?', (self.cut,)).fetchone())
+            self._check_transaction(db)
             yield db
 
 
-def _publish_pair(main, private, path, cut):
-    # Publish only complete directories. A crash before the phase commit can
-    # leave a complete pair: validate it rather than taking a different cut.
-    if not os.path.lexists(path):
-        with tempfile.TemporaryDirectory(dir=path.parent, prefix='.device-pair-') as tmp:
-            stage = Path(tmp) / 'pair'
-            ensure_private_directory(stage)
-            hashes = {'main.sqlite3': _backup(main, stage / 'main.sqlite3')}
-            if private is not None:
-                hashes['private.sqlite3'] = _backup(private, stage / 'private.sqlite3')
-            manifest = stage / 'manifest'
-            manifest.touch(mode=0o600, exist_ok=False)
-            manifest.write_text(json.dumps({'cut': cut, 'files': hashes}))
-            _fsync_file(manifest)
-            _fsync_directory(stage)
-            stage.rename(path)
-            _fsync_directory(path.parent)
+def _publish_pair(main, private, path, record, db):
+    # Register the private scratch directory's inode *before* putting owner
+    # data in it. A death before registration can leave only an empty dir.
+    cut = record['cut']
+    if 'stage' not in record:
+        _require(not os.path.lexists(path))
+        stage = Path(tempfile.mkdtemp(dir=path.parent, prefix=f'.pair-{cut}-'))
+        ensure_private_directory(stage)
+        info = stage.stat()
+        _fsync_directory(path.parent)
+        record.update(stage=stage.name, stage_id=[info.st_dev, info.st_ino])
+        db.execute('BEGIN IMMEDIATE')
+        _record(db, record)
+        db.commit()
+    _require(isinstance(record['stage'], str) and re.fullmatch(r'\.pair-' + cut + '-[a-zA-Z0-9_]+', record['stage']))
+    stage = path.parent / record['stage']
+    published = os.path.lexists(path)
+    target = path if published else stage
+    _private_dir(target)
+    info = target.stat()
+    _require([info.st_dev, info.st_ino] == record['stage_id'])
+    if published:
+        _require(not os.path.lexists(stage))
+        return  # death between rename and paired commit: verify in place
+    inputs = {'main.sqlite3': main}
+    if private is not None:
+        inputs['private.sqlite3'] = private
+    allowed = {stage / name for name in inputs}
+    allowed.update(p for name in inputs for p in _sidecars(stage / name))
+    allowed.add(stage / 'manifest')
+    remnants = list(stage.iterdir())
+    _require(set(remnants) <= allowed)
+    for p in remnants:
+        _check_file(p, private=True)
+    for p in remnants:
+        p.unlink()
+    hashes = {name: _backup(source, stage / name) for name, source in inputs.items()}
+    manifest = stage / 'manifest'
+    manifest.touch(mode=0o600, exist_ok=False)
+    manifest.write_text(json.dumps({'cut': cut, 'files': hashes}))
+    _fsync_file(manifest)
+    _fsync_directory(stage)
+    stage.rename(path)
+    _fsync_directory(path.parent)
+
+
+def _manifest(path, cut, present):
+    _private_dir(path)
+    names = {'main.sqlite3', 'private.sqlite3'} if present else {'main.sqlite3'}
+    raw = _small(path / 'manifest', 1024)
+    manifest = json.loads(raw)
+    _require(isinstance(manifest, dict) and manifest.get('cut') == cut)
+    hashes = manifest.get('files')
+    _require(isinstance(hashes, dict) and hashes.keys() == names)
+    for name, checksum in hashes.items():
+        _require(isinstance(checksum, str) and re.fullmatch('[a-f0-9]{64}', checksum))
+        _check_file(path / name, private=True)
+    return hashes, hashlib.sha256(raw).hexdigest()
 
 
 def _verify_pair(path, cut, present):
-    _require(stat.S_ISDIR(path.lstat().st_mode) and is_private(path, path.lstat().st_mode))
-    names = {'main.sqlite3', 'private.sqlite3'} if present else {'main.sqlite3'}
-    _require({p.name for p in path.iterdir()} == names | {'manifest'})
-    for name in names | {'manifest'}:
-        _check_file(path / name, private=True)
-    manifest = json.loads((path / 'manifest').read_bytes())
-    _require(manifest == {'cut': cut, 'files': {name: _digest(path / name) for name in names}})
+    hashes, digest = _manifest(path, cut, present)
+    _require({p.name for p in path.iterdir()} == hashes.keys() | {'manifest'})
+    _require(all(_digest(path / name) == checksum for name, checksum in hashes.items()))
     with closing(_connect(path / 'main.sqlite3', 'ro')) as db:
         _main_names(db)
         _require(_phase(db)['cut'] == cut and read_compatibility_epoch(db) == 4)
     if present:
         with closing(_connect(path / 'private.sqlite3', 'ro')) as db:
             _check_private(db, cut)
-    return _digest(path / 'manifest')
+    return digest
+
+
+def open_paired_source(registry: sqlite3.Connection | Connection) -> SealedSource:
+    """Resolve on the caller's admitted live transaction, without acquiring one.
+
+    This is file-format evidence, not permission to read Health or run work.
+    Startup already verified the complete databases; serving verifies only the
+    bounded manifest and witnessed file identities. Never open SQLite here:
+    even mode=ro can create sidecars, and immutable would ignore live WAL.
+    """
+    with _not_ready():
+        if isinstance(registry, Connection):
+            # Accessing .connection on an invalidated, idle SQLAlchemy handle
+            # can reconnect it. Refuse before touching the pool proxy.
+            _require(not registry.closed and not registry.invalidated and registry.in_transaction())
+            db = registry.connection.driver_connection
+        else:
+            db = registry
+        _require(isinstance(db, sqlite3.Connection) and db.in_transaction)
+        main, old = paths.get_sqlite_state_path(), _legacy_path()
+        _require(Path(db.execute('PRAGMA database_list').fetchone()[2]).samefile(main))
+        record = _phase(db)
+        _require(record['phase'] == 'paired' and read_compatibility_epoch(db) == 4
+                 and _check_file(main) == record['main_file'])
+        _private_dir(old.parent)
+        cut, file = record['cut'], record['file']
+        baseline = old.parent / ('baseline-' + cut)
+        _, digest = _manifest(baseline, cut, file is not None)
+        _require(record.get('manifest') == digest)
+        if file is not None:
+            _require(_check_file(old, private=True) == file)
+        else:
+            witness = _absent(old, cut, install=False)
+            new = old.with_name('device-v1.sqlite3')
+            if witness is None:
+                _require(not os.path.lexists(new) and not _registered(db)
+                         and not any(os.path.lexists(p) for p in _sidecars(new)))
+            else:
+                _require(_check_file(new, private=True) == witness)
+        return SealedSource(cut, main, old if file is not None else None, baseline, tuple(file) if file else None)
 
 
 def verify_sealed_source() -> SealedSource:
@@ -312,10 +490,19 @@ def verify_sealed_source() -> SealedSource:
         _main_names(db)
         _require(read_compatibility_epoch(db) == 4)
         record = _phase(db)
+        _require(record['main_file'] == _check_file(main))
         cut = record['cut']
         pair = path.parent / ('baseline-' + cut)
         with _constructor(path):
             present = os.path.lexists(path) and not stat.S_ISDIR(path.lstat().st_mode)
+            if present and record['phase'] == 'main':
+                identity = _classify(path, db, cut=cut)
+                if identity is None:
+                    # Only a zero-byte, unregistered, sidecar-free first open.
+                    # Keep it untouched in preflight, remove only here after recheck.
+                    _input(record['file'] is None)
+                    path.unlink()
+                    present = False
             if present:
                 identity = _released_file(path)
                 _require(record['file'] in (None, identity))
@@ -338,7 +525,15 @@ def verify_sealed_source() -> SealedSource:
                     _require(not _registered(db))
                 _require(record['phase'] == 'main' or os.path.lexists(path))
                 _require(not any(os.path.lexists(p) for p in _sidecars(path)))
-                _absent(path, cut)
+                witness = _absent(path, cut)
+                new = path.with_name('device-v1.sqlite3')
+                if witness is not None:
+                    _require(record['phase'] == 'paired' and _check_file(new, private=True) == witness)
+                elif os.path.lexists(new):
+                    _require(record['phase'] == 'paired' and not _registered(db))
+                    _witness_lazy_file(new, path, cut)
+                else:
+                    _require(not _registered(db) and not any(os.path.lexists(p) for p in _sidecars(new)))
             if record['phase'] == 'main':
                 record['phase'] = 'sealed'
                 _record(db, record)
@@ -349,7 +544,7 @@ def verify_sealed_source() -> SealedSource:
             db.commit()
             private_path = path if present else None
             if record['phase'] == 'sealed':
-                _publish_pair(main, private_path, pair, cut)
+                _publish_pair(main, private_path, pair, record, db)
             digest = _verify_pair(pair, cut, present)
             db.execute('BEGIN IMMEDIATE')
             _require(_phase(db) == record)
@@ -358,4 +553,5 @@ def verify_sealed_source() -> SealedSource:
             else:
                 _record(db, {**record, 'phase': 'paired', 'manifest': digest})
             db.commit()
-            return SealedSource(cut, main, private_path, pair)
+            file = record['file']
+            return SealedSource(cut, main, private_path, pair, tuple(file) if file else None)

@@ -1,6 +1,7 @@
 """Released callers remain in their own interpreter across independent service commits."""
 from contextlib import contextmanager, closing
 from concurrent.futures import ThreadPoolExecutor
+import json
 import sqlite3
 import subprocess
 import sys
@@ -38,7 +39,7 @@ def held(tree, home, role):
             child.wait(timeout=10)
 
 
-@pytest.mark.parametrize('release', (*RELEASES, 'gh-v3.2.10rc4'))
+@pytest.mark.parametrize('release', RELEASES)
 def test_released_callers_across_the_two_seals(tmp_path, release):
     home = tmp_path / 'isolated-home'
     home.mkdir(mode=0o700)
@@ -49,25 +50,40 @@ def test_released_callers_across_the_two_seals(tmp_path, release):
     def service(stage):
         subprocess.run(args(ROOT,home,stage), check=True, timeout=90, cwd=home, env=phone_env(home))
 
+    private_path = home/'instance/state/mobile/mobile.sqlite3'
     for role in ('sender-no-commit', 'sender-commit'):
         with held(tree,home,role) as (at, resume):
             at('claimed')
             service('busy')
+            with closing(sqlite3.connect(private_path)) as db:
+                row, = db.execute("SELECT callback_run FROM requests WHERE callback_state='claimed'").fetchall()
+                assert row[0]
             resume('claimed')
         assert (home/'queue.sqlite3').exists() == (role == 'sender-commit')
-    with held(tree,home,'listener') as (at, resume):
+    disposition = 'state,callback_state,waiter_id,waiter_until,ended_at'
+    with held(tree,home,'waiter') as (parked, wake), held(tree,home,'listener') as (at, resume):
+        parked('waiting')
+        with closing(sqlite3.connect(private_path)) as db:
+            waiting, = db.execute(f'SELECT {disposition} FROM requests WHERE waiter_id IS NOT NULL').fetchall()
         at('main')
         service('main')
         resume('main')
         at('private')
         service('private')
+        service('resolve')
         resume('private')
+        wake('waiting')
     # Not a success/notice projection. Prove exactly which immutable Run ID
     # is present for S1b to reconcile, without executing a turn.
     with closing(sqlite3.connect(home/'queue.sqlite3')) as queue:
         run, actor, destination = queue.execute('SELECT * FROM receipt').fetchone()
-    with closing(sqlite3.connect(home/'instance/state/mobile/mobile.sqlite3')) as db:
-        assert db.execute('SELECT callback_run,callback_session FROM device_private_requests WHERE id=?',
+    with closing(sqlite3.connect(private_path)) as db:
+        assert db.execute(f'SELECT {disposition} FROM device_private_requests WHERE waiter_id=?',
+                          (waiting[2],)).fetchall() == [waiting]
+        days = db.execute('SELECT day,item FROM device_private_health_days ORDER BY day').fetchall()
+        assert [(day,json.loads(item)['value']['count']) for day,item in days] == [
+            ('2026-11-17',987654321), ('2026-11-18',987654321), ('2026-11-19',22)]
+        assert db.execute("SELECT callback_run,callback_session FROM device_private_requests WHERE id=? AND callback_state='claimed'",
                           (actor.removeprefix('mobile:'),)).fetchone() == (run, destination)
         assert db.execute('SELECT device_seq FROM device_private_devices WHERE revoked_at IS NULL').fetchone() == (22,)
     # A constructor already trying to create the old file must own the same
@@ -81,4 +97,41 @@ def test_released_callers_across_the_two_seals(tmp_path, release):
         at('empty')
         service('main')
         service('empty')
+        service('resolve')
         resume('empty')
+
+
+@pytest.mark.parametrize('release', ('v3.2.8', 'gh-v3.2.9rc1'))
+def test_original_private_v1_days_survive(tmp_path, release):
+    home, tree = tmp_path/'home', tmp_path/'release'
+    home.mkdir(mode=0o700)
+    tree.mkdir()
+    source(release, tree)
+    for root, role in ((tree, 'v1-producer'), (ROOT, 'v1-upgrade')):
+        subprocess.run(args(root,home,role), check=True, timeout=90, cwd=home, env=phone_env(home))
+
+
+def test_pair_staging_survives_process_death_without_duplicate_backups(tmp_path):
+    home = tmp_path/'home'
+    home.mkdir(mode=0o700)
+    def service(phase, status):
+        assert subprocess.run(args(ROOT,home,'pair-copy-'+phase), timeout=60, cwd=home,
+                              env=phone_env(home)).returncode == status
+    service('prepare', 0)
+    root = home/'instance/state/mobile'
+    neighbor = root/'.pair-unrelated'
+    neighbor.mkdir(mode=0o700)
+    (neighbor/'keep').write_text('unrelated')
+    service('interrupt', 73)
+    with closing(sqlite3.connect(home/'instance/state/vibe.sqlite')) as db:
+        def receipt():
+            return json.loads(db.execute("SELECT value_json FROM state_meta WHERE key='device.storage.cut.v1'").fetchone()[0])
+        record = receipt()
+        stage, baseline = root/record['stage'], root/('baseline-'+record['cut'])
+        assert record['phase'] == 'sealed' and (stage/'main.sqlite3').is_file() and not baseline.exists()
+        service('published', 74)
+        assert receipt() == record and not stage.exists() and (baseline/'private.sqlite3').is_file()
+        service('resume', 0)
+        assert receipt()['phase'] == 'paired' and (neighbor/'keep').read_text() == 'unrelated'
+        assert list(root.rglob('main.sqlite3')) == [baseline/'main.sqlite3']
+        assert list(root.rglob('private.sqlite3')) == [baseline/'private.sqlite3']

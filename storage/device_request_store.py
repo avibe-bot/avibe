@@ -113,16 +113,17 @@ def marker_identity(marker):
 
 
 @contextmanager
-def snapshot(marker):
+def snapshot(marker, *, source=None):
     """Non-creating, non-migrating queue snapshot for hints. Never open MobileStore here."""
     expected = marker_identity(marker)
-    path = existing_mobile_store_path()
+    path = existing_mobile_store_path(source=source)
     if path is None:
         raise MobileError('private_storage_unavailable', 503)
     try:
-        with closing(open_mobile_reader(path)) as db:
+        with closing(open_mobile_reader(path, source=source)) as db:
             db.row_factory = sqlite3.Row
-            db.execute('BEGIN')
+            if not db.in_transaction:
+                db.execute('BEGIN')
             require_incarnation(db, expected)
             yield db
     except sqlite3.Error:
