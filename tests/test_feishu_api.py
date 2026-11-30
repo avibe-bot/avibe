@@ -1,10 +1,11 @@
-"""Feishu message calls over plain HTTPS, held against ``lark-oapi`` on the wire.
+"""Feishu message calls over plain HTTPS, held to what ``lark-oapi`` sent and read.
 
 ``FeishuApi`` replaced the SDK's request classes for five IM v1 endpoints. The
 contract is that Feishu cannot tell the difference and neither can the adapter:
-for the same call, both send the same method, path, query, JSON body and
-authorisation, and both read the same reply the same way. A loopback stub
-plays Feishu for the two of them.
+for the same call, the same method, path, query, JSON body and authorisation,
+and the same reading of the same reply. What lark-oapi 1.7.5 sent and read
+against the loopback stub below was recorded in
+``tests/fixtures/feishu_lark_oapi_1_7_5.json`` before the adapter dropped it.
 
 The adapter-level tests cover what moved with the calls: the tenant token the
 adapter now supplies itself, and how long an event id is remembered.
@@ -15,7 +16,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import subprocess
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -32,7 +32,9 @@ from modules.im import MessageContext
 from modules.im.feishu import FeishuBot
 from modules.im.feishu_api import FeishuApi, FeishuApiResponse
 
-ROOT = Path(__file__).resolve().parents[1]
+RECORDED = json.loads(
+    (Path(__file__).parent / "fixtures" / "feishu_lark_oapi_1_7_5.json").read_text(encoding="utf-8")
+)["message_calls"]
 TOKEN_PATH = "/open-apis/auth/v3/tenant_access_token/internal"
 CARD = json.dumps({"schema": "2.0", "body": {"elements": [{"tag": "markdown", "content": '你好 "quoted" \\ é'}]}})
 
@@ -113,7 +115,7 @@ class _StubFeishu:
 
 @pytest.fixture
 def feishu(monkeypatch: pytest.MonkeyPatch):
-    # The SDK's HTTP clients read proxy settings from the environment; loopback must not go through one.
+    # HTTP clients read proxy settings from the environment; loopback must not go through one.
     for name in ("NO_PROXY", "no_proxy"):
         monkeypatch.setenv(name, "127.0.0.1,localhost")
     stub = _StubFeishu()
@@ -121,65 +123,7 @@ def feishu(monkeypatch: pytest.MonkeyPatch):
     stub.close()
 
 
-# --- the same calls, written for each side ----------------------------------
-
-
-def _sdk_calls(client: Any) -> dict[str, Callable[[], Awaitable[Any]]]:
-    """The requests the adapter built with the SDK before ``FeishuApi``."""
-    from lark_oapi.api.im.v1 import (
-        CreateMessageReactionRequest,
-        CreateMessageReactionRequestBody,
-        CreateMessageRequest,
-        CreateMessageRequestBody,
-        DeleteMessageRequest,
-        Emoji,
-        PatchMessageRequest,
-        PatchMessageRequestBody,
-        ReplyMessageRequest,
-        ReplyMessageRequestBody,
-    )
-
-    def create(receive_id_type: str, receive_id: Optional[str], msg_type: str, content: str):
-        body = CreateMessageRequestBody.builder().receive_id(receive_id).msg_type(msg_type).content(content).build()
-        request = CreateMessageRequest.builder().receive_id_type(receive_id_type).request_body(body).build()
-        return client.im.v1.message.acreate(request)
-
-    def reply(message_id: str, msg_type: str, content: str):
-        body = ReplyMessageRequestBody.builder().msg_type(msg_type).content(content).reply_in_thread(True).build()
-        return client.im.v1.message.areply(
-            ReplyMessageRequest.builder().message_id(message_id).request_body(body).build()
-        )
-
-    def patch_message(message_id: str, content: str):
-        body = PatchMessageRequestBody.builder().content(content).build()
-        return client.im.v1.message.apatch(
-            PatchMessageRequest.builder().message_id(message_id).request_body(body).build()
-        )
-
-    def react(message_id: str, emoji_type: str):
-        body = (
-            CreateMessageReactionRequestBody.builder()
-            .reaction_type(Emoji.builder().emoji_type(emoji_type).build())
-            .build()
-        )
-        return client.im.v1.message_reaction.acreate(
-            CreateMessageReactionRequest.builder().message_id(message_id).request_body(body).build()
-        )
-
-    return {
-        "create in a chat": lambda: create("chat_id", "oc_chat", "interactive", CARD),
-        "create for a user": lambda: create("open_id", "ou_user", "interactive", CARD),
-        "create a file message": lambda: create("chat_id", "oc_chat", "file", '{"file_key": "file_v3_1"}'),
-        "create without a chat id": lambda: create("chat_id", None, "interactive", CARD),
-        "reply in a thread": lambda: reply("om_parent", "interactive", CARD),
-        "reply with an image": lambda: reply("om_parent", "image", '{"image_key": "img_v3_1"}'),
-        "patch a card": lambda: patch_message("om_card", CARD),
-        "delete a message": lambda: client.im.v1.message.adelete(
-            DeleteMessageRequest.builder().message_id("om_gone").build()
-        ),
-        "add a reaction": lambda: react("om_seen", "OnIt"),
-        "an id that is not a plain segment": lambda: patch_message("om/1?x=1#y z", CARD),
-    }
+# --- the calls, and what the SDK sent and read for each ------------------------
 
 
 def _own_calls(api: FeishuApi) -> dict[str, Callable[[], Awaitable[FeishuApiResponse]]]:
@@ -245,29 +189,23 @@ async def _as_the_adapter_reads(call: Callable[[], Awaitable[Any]], sends_a_mess
         return ("raised", json.JSONDecodeError) if isinstance(exc, json.JSONDecodeError) else ("raised",)
 
 
-def _sdk_client(feishu: _StubFeishu, app_id: str) -> Any:
-    import lark_oapi as lark
-
-    return lark.Client.builder().app_id(app_id).app_secret("stub-secret").domain(feishu.url).build()
-
-
 async def _token() -> str:
     return "t-stub"
 
 
-async def _both(feishu: _StubFeishu, call_name: str) -> tuple[tuple, tuple]:
-    sends_a_message = call_name.startswith(("create", "reply"))
-    theirs = await _as_the_adapter_reads(
-        _sdk_calls(_sdk_client(feishu, "cli_differential"))[call_name],
-        sends_a_message,
-        lambda reply: reply.data.message_id,
-    )
-    ours = await _as_the_adapter_reads(
+async def _ours(feishu: _StubFeishu, call_name: str) -> list:
+    """What our call ends up with, written down as the recording writes it."""
+    reading = await _as_the_adapter_reads(
         _own_calls(FeishuApi(feishu.url, _token))[call_name],
-        sends_a_message,
+        call_name.startswith(("create", "reply")),
         lambda reply: reply.data.get("message_id"),
     )
-    return theirs, ours
+    return json.loads(json.dumps(["JSONDecodeError" if part is json.JSONDecodeError else part for part in reading]))
+
+
+def test_every_recorded_call_and_reply_is_checked():
+    assert sorted(RECORDED["requests"]) == sorted(CALL_NAMES)
+    assert all(sorted(RECORDED["readings"][name]) == sorted(REPLIES) for name in CALL_NAMES)
 
 
 @pytest.mark.parametrize("reply_name", list(REPLIES))
@@ -275,12 +213,12 @@ async def _both(feishu: _StubFeishu, call_name: str) -> tuple[tuple, tuple]:
 async def test_request_and_reading_match_the_sdk(feishu: _StubFeishu, call_name: str, reply_name: str):
     feishu.answer(*REPLIES[reply_name])
 
-    theirs, ours = await _both(feishu, call_name)
+    ours = await _ours(feishu, call_name)
 
-    # One request each, and the same one: neither follows the redirect.
-    sdk_request, own_request = feishu.calls
-    assert own_request == sdk_request
-    assert ours == theirs
+    # One request, the SDK's: it did not follow the redirect either.
+    (request,) = feishu.calls
+    assert json.loads(json.dumps(request)) == RECORDED["requests"][call_name]
+    assert ours == RECORDED["readings"][call_name][reply_name]
 
 
 @pytest.mark.parametrize(
@@ -294,13 +232,12 @@ async def test_request_and_reading_match_the_sdk(feishu: _StubFeishu, call_name:
 async def test_a_malformed_field_the_adapter_does_not_read_no_longer_fails_the_call(
     feishu: _StubFeishu, call_name: str, data: dict[str, Any]
 ):
-    """Known by design: the SDK parsed the whole reply into models; we read ``message_id`` and ``chat_id``."""
+    """Known by design: the SDK parsed the whole reply into models and raised on these; we read ``message_id``."""
     feishu.answer(200, {"code": 0, "msg": "success", "data": data})
 
-    theirs, ours = await _both(feishu, call_name)
+    ours = await _ours(feishu, call_name)
 
-    assert theirs == ("raised",)
-    assert ours[:2] == ("reply", (True, 0, "success"))
+    assert ours[:2] == ["reply", [True, 0, "success"]]
 
 
 @pytest.mark.parametrize(
@@ -311,9 +248,7 @@ async def test_a_malformed_field_the_adapter_does_not_read_no_longer_fails_the_c
 async def test_a_reply_that_is_not_json_fails_as_it_did_with_the_sdk(feishu: _StubFeishu, status: int, body: bytes):
     feishu.answer(status, body)
 
-    theirs, ours = await _both(feishu, "create in a chat")
-
-    assert ours == theirs == ("raised", json.JSONDecodeError)
+    assert await _ours(feishu, "create in a chat") == ["raised", "JSONDecodeError"]
 
 
 async def test_a_call_without_a_token_is_never_sent(feishu: _StubFeishu):
@@ -339,32 +274,12 @@ CONTEXT = MessageContext(user_id="ou_user", channel_id="oc_chat", platform="lark
 SENT = {"code": 0, "msg": "success", "data": {"message_id": "om_sent"}}
 
 
-def test_adapter_sends_a_message_in_a_process_that_cannot_import_the_sdk(feishu: _StubFeishu):
-    """A fresh interpreter, so that an SDK import anywhere on the way (module level included) fails it."""
+async def test_two_sends_use_one_token_asked_for_with_the_app_s_credentials(feishu: _StubFeishu, bot: FeishuBot):
     feishu.answer(200, SENT)
-    script = f"""
-import asyncio, sys
-from tests import network_guard
-sys.addaudithook(network_guard.audit)  # loopback only, as in the pytest process
-sys.modules["lark_oapi"] = None  # any import of the SDK now raises ImportError
-from unittest.mock import patch
-from config.v2_config import LarkConfig
-from modules.im import MessageContext
-from modules.im.feishu import FeishuBot
 
-async def main():
-    with patch.object(LarkConfig, "api_base_url", property(lambda _self: {feishu.url!r})):
-        bot = FeishuBot(LarkConfig(app_id="cli_adapter", app_secret="adapter-secret"))
-        context = MessageContext(user_id="ou_user", channel_id="oc_chat", platform="lark")
-        print(await bot.send_message(context, "hello"), await bot.send_message(context, "again"))
+    sent = [await bot.send_message(CONTEXT, "hello"), await bot.send_message(CONTEXT, "again")]
 
-asyncio.run(main())
-"""
-    done = subprocess.run([sys.executable, "-c", script], cwd=ROOT, capture_output=True, text=True, timeout=120)
-
-    assert done.returncode == 0, done.stderr[-2000:]
-    assert done.stdout.split() == ["om_sent", "om_sent"]
-    # One token for both sends, asked for with the app's own credentials.
+    assert sent == ["om_sent", "om_sent"]
     assert feishu.token_requests == [{"app_id": "cli_adapter", "app_secret": "adapter-secret"}]
     assert [call["authorization"] for call in feishu.calls] == ["Bearer t-stub", "Bearer t-stub"]
     assert feishu.calls[0]["query"] == [("receive_id_type", "chat_id")]

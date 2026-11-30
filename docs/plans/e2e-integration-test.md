@@ -35,7 +35,7 @@
 │  ├── base.py                # PlatformDriver ABC             │
 │  ├── slack_driver.py        # slack_sdk Bot B                │
 │  ├── discord_driver.py      # discord HTTP API Bot B         │
-│  └── feishu_driver.py       # lark_oapi Bot B                │
+│  └── feishu_driver.py       # Feishu Open API Bot B          │
 └──────────────────────────────────────────────────────────────┘
 ```
 

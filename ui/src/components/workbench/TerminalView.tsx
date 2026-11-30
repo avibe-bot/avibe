@@ -17,6 +17,7 @@ import {
   subscribeTerminalFontSize,
 } from '../../lib/terminalFontSize';
 import { IS_APPLE } from '../../lib/platform';
+import { isNativeAppWindow } from '../../lib/desktopShell';
 import { openLinkInNewContext } from '../../lib/pwaNavigation';
 import { isComposingKey } from '@/lib/imeComposition';
 import {
@@ -143,15 +144,23 @@ const fontZoomIntent = (e: {
   }
 };
 
+function hasNoPageFocus(): boolean {
+  const active = document.activeElement;
+  return active == null || active === document.body || active === document.documentElement;
+}
+
 export const TerminalView: React.FC<{
   sessionId: string;
   /** Start directory for a newly created session (from "Open Terminal Here"). Stable per tab. */
   cwd?: string | null;
+  /** False for background tabs in TerminalTabs so only the visible tab claims window focus. */
+  active?: boolean;
   onPersistent?: (persistent: boolean) => void;
   /** Report connection status up so the tab bar can show one combined status + persistence chip. */
   onStatus?: (status: TerminalStatus, exitCode: number | null) => void;
-}> = ({ sessionId, cwd, onPersistent, onStatus }) => {
+}> = ({ sessionId, cwd, active = true, onPersistent, onStatus }) => {
   const { t } = useTranslation();
+  const activeRef = useLatestRef(active);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const termRef = useRef<Terminal | null>(null);
   const searchRef = useRef<SearchAddon | null>(null);
@@ -346,9 +355,24 @@ export const TerminalView: React.FC<{
       });
       settleTimers.push(window.setTimeout(refit, 120), window.setTimeout(refit, 360));
     };
+    const nativeAppWindow = isNativeAppWindow();
+    const focusIfUnfocused = () => {
+      if (!activeRef.current || !hasNoPageFocus()) return;
+      term.focus();
+    };
+    let listeningWindowFocus = false;
     if (containerRef.current) {
       term.open(containerRef.current);
       settle();
+      // In a Desktop native app window, the shell makes the web view first responder (#4578)
+      // while the page itself starts focused on document.body. Focus xterm once open, and again
+      // whenever the window regains focus with nothing else focused — never stealing focus from
+      // an active input (search bar, tab rename, key bar, or dialog).
+      if (nativeAppWindow) {
+        focusIfUnfocused();
+        window.addEventListener('focus', focusIfUnfocused);
+        listeningWindowFocus = true;
+      }
     }
 
     // Apply later font-size changes — this terminal's own zoom hotkey, or another terminal's — to this
@@ -476,6 +500,7 @@ export const TerminalView: React.FC<{
     if (containerRef.current) ro.observe(containerRef.current);
 
     return () => {
+      if (listeningWindowFocus) window.removeEventListener('focus', focusIfUnfocused);
       if (retryTimerRef.current != null) window.clearTimeout(retryTimerRef.current);
       if (resizeSendTimer != null) window.clearTimeout(resizeSendTimer);
       for (const id of settleTimers) window.clearTimeout(id);

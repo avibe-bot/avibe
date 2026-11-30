@@ -75,7 +75,8 @@
       "code": "验证码无效或已过期，请重试或重新发送。",
       "upgrade": "这个实例需要先升级 Avibe。请在那台电脑上升级后重试。",
       "credentials": "邮箱或密码不正确，请重试或使用邮箱验证码。",
-      "rateLimit": "尝试次数过多，请稍后重试。"
+      "rateLimit": "尝试次数过多，请稍后重试。",
+      "enrollReset": "验证器设置已过期，请重新开始添加。"
     },
     "localStatus": "{{name}} · {{status}}",
     "newEmailHelp": "新邮箱将自动注册，无需设置密码。",

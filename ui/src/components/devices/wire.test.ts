@@ -117,10 +117,12 @@ describe('devicesFromWire', () => {
     expect(snapshot.unlinkedHealth).toEqual([{ id: 'p1', device: 'iPhone 13', data: ['sleep'], lastSeenAt: '2026-11-01T00:00:00.000Z' }]);
   });
 
-  it('reads health_history only when the instance answers a boolean', () => {
+  it('preserves boolean and null health_history, and leaves omitted or invalid values undefined', () => {
     expect(devicesFromWire({ health_history: true }).healthHistory).toBe(true);
     expect(devicesFromWire({ health_history: false }).healthHistory).toBe(false);
-    for (const value of [undefined, null, 'true', 1, 0]) {
+    expect(devicesFromWire({ health_history: null }).healthHistory).toBeNull();
+    expect(devicesFromWire({}).healthHistory).toBeUndefined();
+    for (const value of [undefined, 'true', 1, 0]) {
       expect(devicesFromWire({ health_history: value }).healthHistory).toBeUndefined();
     }
   });

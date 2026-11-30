@@ -207,9 +207,9 @@ final class DirectPathUseTests: XCTestCase {
             .done(closed: 1, kept: 2), refusedBy: .sole, took: .milliseconds(2_400), scope: scope, path: .punched
         )
         clock.now += 7
-        // Refused for a voice take, at once.
+        // Refused for a window the page opened, at once.
         use.handoverAnswered(
-            .skipped(.otherDocuments), refusedBy: .voice, took: .microseconds(300), scope: scope, path: .lan
+            .skipped(.otherDocuments), refusedBy: .child, took: .microseconds(300), scope: scope, path: .lan
         )
         // Refused because the path was not usable: no document is named,
         // whatever the caller passed.
@@ -219,7 +219,7 @@ final class DirectPathUseTests: XCTestCase {
         let report = use.pendingHandovers(for: scope)
         XCTAssertEqual(report.json, [
             #"{"age_s":12,"ms":2400,"refused":"none","other":"none","closed":1,"kept":2,"path":"punched"}"#,
-            #"{"age_s":3,"ms":0,"refused":"other_documents","other":"voice","closed":0,"kept":0,"path":"lan"}"#,
+            #"{"age_s":3,"ms":0,"refused":"other_documents","other":"child","closed":0,"kept":0,"path":"lan"}"#,
             #"{"age_s":3,"ms":0,"refused":"not_usable","other":"none","closed":0,"kept":0,"path":"none"}"#,
         ])
         for entry in report.json {
@@ -250,14 +250,14 @@ final class DirectPathUseTests: XCTestCase {
     func testARefusalForAnotherDocumentAlwaysNamesOne() throws {
         let clock = DirectPathUseTestClock()
         let use = DirectPathUse(seconds: { clock.now }, app: nil)
-        let kinds: [DirectOtherDocument] = [.sole, .voice, .child, .runtime, .unloaded, .unknown]
+        let kinds: [DirectOtherDocument] = [.sole, .child, .runtime, .unloaded, .unknown]
         for kind in kinds {
             use.handoverAnswered(.skipped(.otherDocuments), refusedBy: kind, took: .zero, scope: scope, path: .relay)
         }
         let sent = try use.pendingHandovers(for: scope).json.map {
             try XCTUnwrap((JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any])?["other"] as? String)
         }
-        XCTAssertEqual(sent, ["unknown", "voice", "child", "runtime", "unloaded", "unknown"])
+        XCTAssertEqual(sent, ["unknown", "child", "runtime", "unloaded", "unknown"])
     }
 
     func testHandoversStayWithTheirOwnInstanceAndAreBounded() throws {

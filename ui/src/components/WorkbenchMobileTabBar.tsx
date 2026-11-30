@@ -67,6 +67,7 @@ const MainBotTabBar: React.FC<{ items: ShellNavItem[] }> = ({ items }) => {
     keep: () => ({ target: MAIN_BOT_SESSION_ID }),
     // A tap here is navigation: the instance may say that it opens no microphone (lib/appVoice).
     startsAtRecognition: mainBotStartsAtRecognition,
+    holdSurface: 'main_bot_tab',
   });
   return (
     <>

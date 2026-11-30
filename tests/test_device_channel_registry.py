@@ -38,11 +38,11 @@ def engine(monkeypatch):
     return engine
 
 
-def issue(engine, *, sid='signed', now=100, rotate=False):
+def issue(engine, *, sid='signed', subject=OWNER.subject, now=100, rotate=False):
     credential = secrets.token_urlsafe(32)
     challenge = base64.urlsafe_b64encode(hashlib.sha256(credential.encode()).digest()).decode().rstrip('=')
     with write(engine) as db:
-        return credential, r.issue(db, OWNER, sid, now, challenge=challenge, rotate=rotate)['code']
+        return credential, r.issue(db, OWNER, subject, sid, now, challenge=challenge, rotate=rotate)['code']
 
 
 def redeem(engine, code, credential, *, old=None, now=101):
@@ -105,8 +105,32 @@ def test_revocation_invalidates_pending_codes_and_reenrollment_never_resumes_epo
     with write(engine) as db:
         assert r.known_device(db,b,109)['device_id'] == 'second'
         assert not db.scalar(select(links.c.epoch).where(links.c.epoch == original['link_epoch']))
-    with pytest.raises(MobileError):
+    # The signed subject cannot use the other account's SID, even on the same installation.
+    with pytest.raises(MobileError, match='instance_not_eligible'):
         issue(engine, sid='member')
+
+
+@pytest.mark.parametrize('change', ['expired_cookie', 'expired_row', 'sign_out', 'tombstone', 'binding', 'subject', 'kind', 'installation', 'device'])
+def test_member_admission_rechecks_the_exact_live_installation(engine, change):
+    from storage import device_registry
+
+    token, code = issue(engine, sid='member', subject='guest')
+    with write(engine) as db:
+        changes = {'expired_cookie': {'cookie_exp': 101}, 'expired_row': {'expires_at': 101},
+                   'binding': {'binding': 'another'}, 'subject': {'subject': 'another'},
+                   'kind': {'kind': 'desktop_app'}, 'installation': {'identity_source': 'session'},
+                   'device': {'device_id': 'changed'}}
+        if change == 'sign_out':
+            device_registry.revoke_sid(db, 'member', 10000, 101)
+        elif change == 'tombstone':
+            device_registry._tombstone(db, 'member', 10000, 101)
+        else:
+            db.execute(sessions.update().where(sessions.c.session_id == 'member').values(**changes[change]))
+    if change != 'device':  # A newly described device could make a *new* admission, never use the old one.
+        with pytest.raises(MobileError, match='instance_not_eligible'):
+            issue(engine, sid='member', subject='guest', now=102)
+    with pytest.raises(MobileError, match='device_unauthorized' if change == 'device' else 'instance_not_eligible'):
+        redeem(engine, code, token, now=103)
 
 
 @pytest.mark.parametrize('redeem_first', [True, False])

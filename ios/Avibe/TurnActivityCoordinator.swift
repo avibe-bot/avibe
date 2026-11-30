@@ -452,14 +452,14 @@ final class TurnActivityCoordinator {
     static let lostConnectionWithin: TimeInterval = 5
 
     private func request(_ target: Target, _ method: String, _ path: String, _ body: [String: Any]?) async throws -> VoiceCaptureInstanceClient.Response {
-        // The card's hidden WebView does not hold off the instance page's
-        // direct hand-over (`holdsOffHandover` below): with Lock Screen
-        // progress on it would refuse one through every running Turn. So a
-        // hand-over may close the connection a request was about to use.
-        // Such a request fails at once, with no answer, and is made once
-        // more; every request here is safe to repeat (two reads, a replace,
-        // a removal). One that waited out its deadline is not: the
-        // instance is not answering, and a second wait helps nobody.
+        // Each request has a hidden WebView and a store of its own
+        // (`VoiceCaptureInstanceClient`), so nothing the instance page does
+        // can close its connection. One that still fails at once, with no
+        // answer, lost its connection some other way (the network changed
+        // under it) and is made once more; every request here is safe to
+        // repeat (two reads, a replace, a removal). One that waited out its
+        // deadline is not: the instance is not answering, and a second wait
+        // helps nobody.
         let started = now()
         do {
             let response = try await requestOnce(target, method, path, body)
@@ -482,7 +482,7 @@ final class TurnActivityCoordinator {
         guard let url = URL(string: target.instanceOrigin), let origin = WebOrigin(url: url) else { throw NativePushError.unavailable }
         let id = UUID()
         let client = VoiceCaptureInstanceClient(target: VoiceCaptureTarget(accountID: target.accountID,
-            instanceID: "", origin: origin, storeIdentifier: target.storeID), holdsOffHandover: false)
+            instanceID: "", origin: origin, storeIdentifier: target.storeID))
         clients[id] = client
         defer { client.close(); clients.removeValue(forKey: id) }
         return try await client.request(method, path, json: body)

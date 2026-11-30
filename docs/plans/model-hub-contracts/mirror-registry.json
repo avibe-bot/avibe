@@ -144,6 +144,7 @@
           "paths": ["/properties/error"],
           "exclude": [null],
           "extras": [
+            "models.probe.request_refused",
             "models.probe.native_cli_unavailable",
             "models.source.backoff.connection_failed"
           ]
@@ -335,6 +336,7 @@
           "path": "/properties/error",
           "exclude": [
             null,
+            "models.probe.request_refused",
             "models.source.backoff.connection_failed",
             "models.source.cooldown.rate_limited",
             "models.source.cooldown.quota_exhausted",
@@ -957,6 +959,7 @@
             "models.source.needs_action.plan_excludes_product",
             "models.source.needs_action.spend_limit_reached",
             "models.source.error.unclassified",
+            "models.probe.request_refused",
             "models.probe.native_cli_unavailable"
           ]
         },

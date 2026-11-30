@@ -142,7 +142,7 @@ def register_device_channel_routes(app):
                     # checks ran in the shared dispatcher. Loopback is not a SID.
                     from vibe.ui_server import _device_viewer, _request_authorization_context
                     viewer = _device_viewer()
-                    if not viewer or not viewer[2] or not viewer[3]:
+                    if not viewer or not viewer[1] or not viewer[3]:
                         raise MobileError('instance_not_eligible', 403)
                     data = await body(request, limit=4096)
                     result = await asyncio.to_thread(devices.issue_link, viewer, _request_authorization_context().instance_id, data)

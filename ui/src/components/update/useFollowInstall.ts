@@ -3,7 +3,9 @@
 // started it.
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useApi, type VersionInfo } from '../../context/ApiContext';
-import { installRunning, normalizeVersion } from './versions';
+import { installRunning, normalizeVersion, RECONNECT_LIMIT_MS } from './versions';
+
+export { RECONNECT_LIMIT_MS };
 
 // A standalone Runtime looks its latest release up on every version read, so these stay unhurried.
 const FOLLOW_POLL_MS = 3000;
@@ -11,8 +13,62 @@ export const WATCH_POLL_MS = 5000;
 // Both end by themselves: an install the Runtime never finishes reporting, or a panel that never opened.
 const FOLLOW_LIMIT_MS = 30 * 60_000;
 export const WATCH_LIMIT_MS = 2 * 60_000;
-/** A read on return to the window is skipped when the last one is this fresh. */
-const REFRESH_MIN_INTERVAL_MS = 5000;
+/** Modest foreground idle poll for desktop-managed hosts (reads local status file, never POST check). */
+export const MANAGED_IDLE_POLL_MS = 15_000;
+/** A read on return or popover open is skipped when the last one is this fresh. */
+export const REFRESH_MIN_INTERVAL_MS = 5000;
+
+type InFlightRead = { promise: Promise<VersionInfo>; listeners: number };
+const inFlightReads = new WeakMap<object, InFlightRead>();
+
+/** Coalesces concurrent background `/api/version` reads per API client without leaking across unmounts. */
+export function useCoalescedVersionRead(): () => Promise<VersionInfo> {
+  const api = useApi();
+  const active = useRef(new Map<InFlightRead, number>());
+  useEffect(() => {
+    const entries = active.current;
+    return () => {
+      for (const [entry, count] of entries) {
+        entry.listeners -= count;
+        if (entry.listeners <= 0 && inFlightReads.get(api) === entry) {
+          inFlightReads.delete(api);
+        }
+      }
+      entries.clear();
+    };
+  }, [api]);
+  return useCallback(() => {
+    let entry = inFlightReads.get(api);
+    if (!entry) {
+      const created: InFlightRead = {
+        promise: api.getVersion({ cache: false, background: true }),
+        listeners: 0,
+      };
+      inFlightReads.set(api, created);
+      const cleanup = () => {
+        if (inFlightReads.get(api) === created) inFlightReads.delete(api);
+      };
+      void created.promise.then(cleanup, cleanup);
+      entry = created;
+    }
+    entry.listeners += 1;
+    active.current.set(entry, (active.current.get(entry) ?? 0) + 1);
+    const release = () => {
+      const count = active.current.get(entry!) ?? 0;
+      if (count <= 0) return;
+      if (count === 1) active.current.delete(entry!);
+      else active.current.set(entry!, count - 1);
+      entry!.listeners -= 1;
+      if (entry!.listeners <= 0 && inFlightReads.get(api) === entry) {
+        inFlightReads.delete(api);
+      }
+    };
+    return entry.promise.then(
+      (fresh) => { release(); return fresh; },
+      (error) => { release(); throw error; },
+    );
+  }, [api]);
+}
 
 /** Follows an install on this Avibe from `info` to its end: rereads the version until nothing is running, and
  *  loads the page again once the Runtime answers with a version other than the one it had, since its
@@ -21,23 +77,31 @@ const REFRESH_MIN_INTERVAL_MS = 5000;
  *  none can show the new version on the old page. */
 export function useFollowInstall(info: VersionInfo | null, onRead: (info: VersionInfo) => void, enabled = true): {
   running: boolean;
+  timedOut: boolean;
+  disconnected: boolean;
   receive: (fresh: VersionInfo) => void;
+  resetOutage: () => void;
 } {
-  const api = useApi();
+  const readVersion = useCoalescedVersionRead();
+  const managed = info?.managed_by === 'desktop';
   // The install being reported, by what tells it from the next one.
   const reported = enabled && installRunning(info)
     ? info?.install?.started_at ?? info?.remote_request?.request_id ?? 'install' : null;
-  // Following one install stops after its limit; another install is followed afresh.
-  const [gaveUpOn, setGaveUpOn] = useState<string | null>(null);
-  const running = reported !== null && reported !== gaveUpOn;
+  // Following one install stops after its limit (and for desktop-managed hosts, a bounded reconnect outage);
+  // another install is followed afresh. Standalone Runtimes keep the full follow limit through slow restarts.
+  const [gaveUp, setGaveUp] = useState<{ id: string; reason: 'limit' | 'outage' } | null>(null);
+  const [disconnectedId, setDisconnectedId] = useState<string | null>(null);
+  const timedOut = reported !== null && gaveUp?.id === reported;
+  const running = reported !== null && !timedOut;
+  const disconnected = running && disconnectedId === reported;
   useEffect(() => {
     if (reported === null) return;
-    const timer = window.setTimeout(() => setGaveUpOn(reported), FOLLOW_LIMIT_MS);
+    const timer = window.setTimeout(() => setGaveUp({ id: reported, reason: 'limit' }), FOLLOW_LIMIT_MS);
     return () => window.clearTimeout(timer);
   }, [reported]);
   // What the callbacks below read, without being rebuilt on every read.
   const latest = useRef({ info, onRead });
-  // The version this page was loaded with: the first one it read.
+  // The version this page was loaded with: the first one it read, kept fixed until reload.
   const loaded = useRef<string | null>(null);
   useEffect(() => {
     latest.current = { info, onRead };
@@ -48,6 +112,10 @@ export function useFollowInstall(info: VersionInfo | null, onRead: (info: Versio
   useEffect(() => {
     if (running && started.current === null) started.current = latest.current.info?.current ?? null;
   }, [running]);
+  const resetOutage = useCallback(() => {
+    setDisconnectedId(null);
+    setGaveUp((previous) => (previous?.reason === 'outage' ? null : previous));
+  }, []);
   const receive = useCallback((fresh: VersionInfo) => {
     // Also when no install was seen on the way: it may have started and ended between two reads.
     const from = started.current ?? loaded.current;
@@ -57,19 +125,42 @@ export function useFollowInstall(info: VersionInfo | null, onRead: (info: Versio
     }
     // Ended on the version it started from: nothing changed on this page.
     if (!installRunning(fresh)) started.current = null;
+    resetOutage();
     latest.current.onRead(fresh);
-  }, []);
+  }, [resetOutage]);
   useEffect(() => {
-    if (!running) return;
+    if (!running || reported === null) return;
     let stopped = false;
     let timer: number | undefined;
+    let reconnectTimer: number | undefined;
+    const clearReconnect = () => {
+      if (reconnectTimer !== undefined) {
+        window.clearTimeout(reconnectTimer);
+        reconnectTimer = undefined;
+      }
+    };
+    const startReconnect = () => {
+      if (!managed || reconnectTimer !== undefined) return;
+      reconnectTimer = window.setTimeout(() => {
+        if (stopped) return;
+        stopped = true;
+        window.clearTimeout(timer);
+        setDisconnectedId(null);
+        setGaveUp({ id: reported, reason: 'outage' });
+      }, RECONNECT_LIMIT_MS);
+    };
     const poll = async () => {
       try {
-        const fresh = await api.getVersion({ cache: false, background: true });
+        const fresh = await readVersion();
         if (stopped) return;
+        clearReconnect();
+        setDisconnectedId(null);
         receive(fresh);
       } catch {
-        // The Runtime does not answer while it restarts; the next read finds it.
+        // The Runtime does not answer while it restarts; keep the running indication for the bounded window.
+        if (stopped) return;
+        setDisconnectedId(reported);
+        startReconnect();
       }
       if (!stopped) timer = window.setTimeout(() => void poll(), FOLLOW_POLL_MS);
     };
@@ -77,9 +168,10 @@ export function useFollowInstall(info: VersionInfo | null, onRead: (info: Versio
     return () => {
       stopped = true;
       window.clearTimeout(timer);
+      clearReconnect();
     };
-  }, [api, running, receive]);
-  return { running, receive };
+  }, [readVersion, running, reported, managed, receive]);
+  return { running, timedOut, disconnected, receive, resetOutage };
 }
 
 /** Calls `read` when this page's window comes back to the front or becomes visible again, at most once every
@@ -98,6 +190,47 @@ export function useReadOnReturn(enabled: boolean, read: () => void): void {
     return () => {
       window.removeEventListener('focus', back);
       document.removeEventListener('visibilitychange', back);
+    };
+  }, [enabled, read]);
+}
+
+/** Modest foreground idle poll for a desktop-managed host whose `/api/version` only reads its local status file,
+ *  so an already-mounted badge or chip notices a host-started install without a click. Pauses while hidden. */
+export function useManagedIdlePoll(enabled: boolean, read: () => Promise<void> | void): void {
+  useEffect(() => {
+    if (!enabled) return;
+    let stopped = false;
+    let timer: number | undefined;
+    const clear = () => {
+      if (timer !== undefined) {
+        window.clearTimeout(timer);
+        timer = undefined;
+      }
+    };
+    const schedule = () => {
+      clear();
+      if (stopped || document.visibilityState !== 'visible') return;
+      timer = window.setTimeout(async () => {
+        timer = undefined;
+        if (stopped || document.visibilityState !== 'visible') return;
+        try {
+          await read();
+        } catch {
+          // Next foreground tick retries.
+        }
+        if (!stopped) schedule();
+      }, MANAGED_IDLE_POLL_MS);
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') schedule();
+      else clear();
+    };
+    schedule();
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      stopped = true;
+      clear();
+      document.removeEventListener('visibilitychange', onVisibility);
     };
   }, [enabled, read]);
 }

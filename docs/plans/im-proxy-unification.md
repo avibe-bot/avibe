@@ -10,7 +10,7 @@ Per-platform proxy support is fragmented:
 | WeChat | `WeChatConfig.proxy_url`, threaded through aiohttp |
 | Discord | system SOCKS auto-detect via `vibe.proxy.get_system_socks_proxy()` |
 | Slack | none (slack_sdk supports `proxy=` but unused) |
-| Lark/Feishu | none (lark-oapi has no proxy hook) |
+| Lark/Feishu | none (connects directly; see below) |
 
 Two configs already have `proxy_url`, but in different places; UI has it only on the
 Telegram wizard. Users in restricted regions have to figure this out per platform.
@@ -33,8 +33,9 @@ UI exposes the same field on every platform's setup wizard.
    - Telegram, WeChat — already wired; switch to `resolve_proxy()` for fallback.
    - Discord — replace `get_system_socks_proxy()` call with `resolve_proxy()`.
    - Slack — pass `proxy=resolve_proxy(config.proxy_url)` to `AsyncWebClient`.
-   - Lark — log a clear warning if `proxy_url` is set; accept the gap until
-     `lark-oapi` exposes a proxy hook.
+   - Lark — log a clear warning if `proxy_url` is set and accept the gap. (The
+     gap was `lark-oapi`'s; the adapter's own client, which replaced it, could
+     take the proxy, but that is a behaviour change not yet made.)
 4. **Backend API** — add `proxy_url` parameter to `slack_auth_test`,
    `discord_auth_test`, `lark_auth_test` (the Telegram one already has it).
 5. **UI**:
@@ -48,7 +49,7 @@ UI exposes the same field on every platform's setup wizard.
 
 - Refactoring the wizard into a shared `<ProxyUrlField>` component (follow-up).
 - A separate global "system-proxy mode" toggle.
-- Lark proxy implementation (blocked on upstream `lark-oapi`).
+- Lark proxy implementation (no longer blocked: the adapter dropped `lark-oapi`).
 
 ## Todo
 

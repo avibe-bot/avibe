@@ -145,6 +145,70 @@ def test_successful_test_lifts_cooldown_only_for_its_own_current_attempt(tmp_pat
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize('listing_fails', [False, True])
+async def test_inventory_refresh_never_recovers_or_replaces_a_revoked_grant(tmp_path, listing_fails):
+    service, store, adapter = _service(tmp_path)
+    await service.create_source(_draft())
+    source = store.config.sources[0]
+    source.state = ModelHubSourceStateConfig(status='needs_action', detail_key='models.source.needs_action.credential_revoked')
+    adapter.invoke = AsyncMock(side_effect=AssertionError('listing is not a model Test'))
+    if listing_fails:
+        adapter.discover_models = AsyncMock(side_effect=ModelHubError('discovery_failed'))
+        with pytest.raises(ModelHubError, match='discovery_failed'):
+            await service.refresh_source(source.id)
+    else:
+        await service.refresh_source(source.id)
+    reloaded = type(store.config).from_payload(store.config.to_payload()).sources[0]
+    assert reloaded.state == source.state
+    assert reloaded.credential_ref == source.credential_ref
+    assert not [event for event in service.events.list() if event['kind'] == 'recover']
+    adapter.invoke.assert_not_called()
+
+
+@pytest.mark.parametrize('case', [
+    'unverified_200', 'test_refused', 'newer_attempt', 'replaced_grant', 'wrong_source', 'wrong_model',
+    'balance_exhausted', 'account_banned', 'oauth_expired', 'plan_excludes_product', 'spend_limit_reached',
+    'renewal_mark', 'replacement_blocker',
+])
+async def test_saved_test_does_not_restore_without_current_matching_revocation_and_live_proof(tmp_path, case):
+    service, store, adapter = _service(tmp_path)
+    await service.create_source(_draft())
+    source = store.config.sources[0]
+    blockers = {'balance_exhausted', 'account_banned', 'oauth_expired', 'plan_excludes_product', 'spend_limit_reached'}
+    detail = 'models.source.needs_action.' + (case if case in blockers else 'credential_revoked')
+    source.state = ModelHubSourceStateConfig(status='needs_action', detail_key=detail)
+    if case == 'renewal_mark':
+        source.kind, source.vendor, source.billing = 'subscription', 'anthropic', 'monthly'
+        source.base_url = source.masked_credential = None
+        adapter.subscription_renewal_mark = AsyncMock(return_value=True)
+    original = adapter.invoke
+
+    async def invoke(*args, **kwargs):
+        handle = await original(*args, **kwargs)
+        if case == 'newer_attempt':
+            service._reserve_settlement_generation(source.id)
+        elif case == 'replaced_grant':
+            service._mark_source_unverified(store.config.sources[0])  # same credential_ref
+        elif case == 'replacement_blocker':
+            store.config.sources[0].state.detail_key = 'models.source.needs_action.oauth_expired'
+        outcome = await handle.outcome()
+        return FakeInvokeHandle(replace(
+            outcome, recovery_verified=case != 'unverified_200',
+            source_id='src_another00' if case == 'wrong_source' else outcome.source_id,
+            model_id='another-model' if case == 'wrong_model' else outcome.model_id,
+            kind=RawOutcomeKind.HTTP_ERROR if case == 'test_refused' else RawOutcomeKind.SUCCESS,
+            http_status=403 if case == 'test_refused' else 200,
+        ))
+
+    adapter.invoke = AsyncMock(side_effect=invoke)
+    await service.probe_source(source.id, {'model': source.models[0].id})
+    current = store.config.sources[0].state
+    assert current.status == 'needs_action'
+    assert current.detail_key == ('models.source.needs_action.oauth_expired' if case == 'replacement_blocker' else detail)
+    assert not [e for e in service.events.list() if e['kind'] == 'recover']
+    assert adapter.invoke.await_count == 1
+
+
 @pytest.mark.parametrize("change", ["delete", "replace", "same_handle"])
 def test_test_settlement_cannot_verify_a_different_credential_identity(tmp_path, change):
     class ConcurrentAdapter(FakeAdapter):

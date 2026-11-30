@@ -8,6 +8,8 @@ import {
   getEditorFontSize,
   subscribeEditorFontSize,
 } from '../../lib/editorFontSize';
+import { isNativeAppWindow } from '../../lib/desktopShell';
+import { useLatestRef } from '@/lib/useLatestRef';
 
 import editorWorker from 'monaco-editor/editor/editor.worker?worker';
 import jsonWorker from 'monaco-editor/language/json/json.worker?worker';
@@ -117,6 +119,13 @@ export interface MonacoEditorProps {
    * repeated jump to the same spot re-fire.
    */
   reveal?: { line: number; column: number; endColumn: number; nonce: number } | null;
+  /** False for background tabs or when covered by an overlay so only the visible editor claims focus. */
+  active?: boolean;
+}
+
+function hasNoPageFocus(): boolean {
+  const active = document.activeElement;
+  return active == null || active === document.body || active === document.documentElement;
 }
 
 // The model's RESOLVED indentation (post-`detectIndentation`), for the IDE status bar. Reads the
@@ -138,9 +147,10 @@ function applyReveal(editor: monaco.editor.IStandaloneCodeEditor, reveal: { line
   editor.focus();
 }
 
-export default function MonacoEditor({ value, language, path, readOnly, dark = true, onChange, onSave, onCursorChange, reveal }: MonacoEditorProps) {
+export default function MonacoEditor({ value, language, path, readOnly, dark = true, onChange, onSave, onCursorChange, reveal, active = true }: MonacoEditorProps) {
   const { t } = useTranslation();
   const editorRef = useRef<monaco.editor.IStandaloneCodeEditor | null>(null);
+  const activeRef = useLatestRef(active);
   // Keep the latest callbacks in refs: the ⌘S command + cursor listener are bound
   // once on mount (Monaco can't cleanly rebind a command), so they must read live
   // closures rather than capture the first render's.
@@ -160,6 +170,18 @@ export default function MonacoEditor({ value, language, path, readOnly, dark = t
     [],
   );
 
+  // In a Desktop native app window, refocus the editor when the window regains focus with
+  // nothing else focused (never stealing focus from find widgets, search inputs, or dialogs).
+  useEffect(() => {
+    if (!isNativeAppWindow()) return;
+    const onWindowFocus = () => {
+      if (!activeRef.current || !hasNoPageFocus()) return;
+      editorRef.current?.focus();
+    };
+    window.addEventListener('focus', onWindowFocus);
+    return () => window.removeEventListener('focus', onWindowFocus);
+  }, []);
+
   const handleMount: OnMount = (editor) => {
     editorRef.current = editor;
     editor.updateOptions({ fontSize: getEditorFontSize() });
@@ -174,7 +196,11 @@ export default function MonacoEditor({ value, language, path, readOnly, dark = t
       const p = editor.getPosition();
       onCursorRef.current?.(p?.lineNumber ?? 1, p?.column ?? 1, readIndent(editor));
     });
-    if (revealRef.current) applyReveal(editor, revealRef.current);
+    if (revealRef.current) {
+      applyReveal(editor, revealRef.current);
+    } else if (isNativeAppWindow() && activeRef.current && hasNoPageFocus()) {
+      editor.focus();
+    }
   };
 
   // Already-open file: a new reveal (its nonce changes) jumps + selects the match in place.

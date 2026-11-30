@@ -779,6 +779,23 @@ fn the_next_rendezvous_comes_before_a_kept_admission_runs_out() {
         [(); 6].map(|()| after(&mut pace, retained(5_000))),
         [5_000, 5_000, 5_000, 5_000, 5_000, 5_000]
     );
+    // A monitor withdrawal is not a refresh result or a network-change
+    // notification. The previous successful answer still has 239 s to run.
+    let mut async_loss = Pace::default();
+    let renewal = async_loss.next(&RefreshOutcome::Renewed, now);
+    let lost_at = now + Duration::from_secs(1);
+    let retry = async_loss.lost(lost_at, renewal);
+    assert_eq!(retry, lost_at + Duration::from_secs(5));
+    assert_eq!(async_loss.lost(lost_at + Duration::from_secs(1), retry), retry);
+    assert_eq!(
+        async_loss.next(&RefreshOutcome::Retired, retry),
+        retry + Duration::from_secs(15)
+    );
+    assert_eq!(
+        async_loss.next(&RefreshOutcome::Renewed, retry),
+        retry + Duration::from_secs(240)
+    );
+
     // The ladder where it is the sooner of the two.
     let mut fresh = Pace::default();
     assert_eq!(after(&mut fresh, retained(60_000)), 5_000);

@@ -64,13 +64,16 @@ def test_health_storage_entry_points_refuse_even_with_a_live_service_proof(store
     transition = binding.begin_instance_binding_transition(instance_id=cloud.instance_id, instance_kind=cloud.instance_kind)
     assert binding.complete_instance_binding_transition(instance_id=cloud.instance_id, instance_kind=cloud.instance_kind,
                                                        generation=transition['generation'])
-    owner = AuthorizationContext(is_remote=True, instance_role='owner', subject=SUBJECT, instance_id=cloud.instance_id)
-    with invocation_authority(owner):
-        assert run('status')['connected'] and not calls
+    answers = []
+    for role in ('owner', 'member', 'viewer'):
+        account = AuthorizationContext(is_remote=True, instance_role=role, subject=role, instance_id=cloud.instance_id)
+        with invocation_authority(account):
+            answers.append(run('status'))
+    assert answers[0]['connected'] and answers[1:] == answers[:1] * 2 and not calls
     with store.transaction(read_only=True) as db:
         previous = list(db.execute('SELECT id FROM accesses'))
-    member = AuthorizationContext(is_remote=True, instance_role='member', subject='member', instance_id='instance')
-    with invocation_authority(member):
+    other = AuthorizationContext(is_remote=True, instance_role='owner', subject=SUBJECT, instance_id='previous')
+    with invocation_authority(other):
         for operation in (
             lambda: mobile_read_proof.local_result(lambda *_: pytest.fail('entered admitted cache')),
             store.status, store.calendar_today, store.revoke,

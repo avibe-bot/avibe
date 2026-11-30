@@ -20,7 +20,7 @@ from urllib.parse import urlsplit
 
 
 AUTH_BEHAVIORS = frozenset(
-    {"ok", "401", "403_banned", "402", "429", "quota_message", "5xx"}
+    {"ok", "401", "403_banned", "403_refused", "402", "429", "quota_message", "5xx"}
 )
 STREAM_BEHAVIORS = frozenset({"healthy", "interrupt_after_first_output", "pause_after_first_output"})
 PROTOCOLS = frozenset({"anthropic", "openai_responses", "openai_chat"})
@@ -464,6 +464,9 @@ class MockLLMUpstreamHandler(BaseHTTPRequestHandler):
     def _write_behavior_error(
         self, config: Mapping[str, Any]
     ) -> None:
+        if config["auth"] == "403_refused":
+            self._write_json(403, {"error": {"type": "forbidden", "message": "Request not allowed"}})
+            return
         status, error_type, message, retry_after = _behavior_error(
             config["auth"]
         )

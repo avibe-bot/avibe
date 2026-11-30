@@ -78,8 +78,8 @@ class BaseIMConfig(ABC):
     # Optional outbound proxy used by the platform's HTTP transport.
     # Schemes: socks5://, socks4://, http://, https://. When unset, the
     # adapter may fall back to a system SOCKS proxy via vibe.proxy.
-    # Lark/Feishu currently has no proxy hook in lark-oapi and ignores
-    # this field with a logged warning.
+    # Lark/Feishu's message calls and long connection connect directly and
+    # ignore this field with a logged warning.
     proxy_url: Optional[str] = None
 
     @abstractmethod

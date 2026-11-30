@@ -1820,16 +1820,6 @@ class LarkConfig(BaseIMConfig):
     # Global default for the per-channel require_bind gate (allowed users).
     require_bind: bool = False
     domain: str = "feishu"  # "feishu" for domestic (open.feishu.cn), "lark" for international (open.larksuite.com)
-    # Which client holds the long connection that delivers events, while our own
-    # replaces lark-oapi's (docs/plans/feishu-own-client.md):
-    #   "sdk"       lark-oapi's client, as before
-    #   "listen"    lark-oapi's client, with ours checking its frames and handling nothing
-    #   "parallel"  both connected; Feishu gives each event to one of them
-    #   "own"       ours alone
-    # Temporary: the field goes away with the SDK, and an older or newer release
-    # that does not know it ignores it. A value that is none of these means "sdk":
-    # a slip in this field must not take Feishu down with a config error.
-    long_connection: str = "sdk"
 
     def validate(self) -> None:
         if self.domain not in ("feishu", "lark"):
@@ -1907,6 +1897,13 @@ class AudioAsrConfig:
     # never opens it. None leaves the App's own default (50 ms). Read and
     # applied as ``app_hold`` is.
     app_hold_start_ms: Optional[int] = None
+    # In the browser and Desktop App, how long after mouse press-down the
+    # microphone may open before hold recognition (0 to 500 ms). The microphone
+    # opens at the configured delay or that surface's hold recognition (e.g.
+    # 350 ms on the composer and Bot avatars), whichever comes first. None
+    # falls back to ``app_hold_start_ms`` (or the default 50 ms). Read and
+    # applied per request by ``/api/asr/status``.
+    mouse_hold_start_ms: Optional[int] = None
     # Whether the App may activate its audio session at touch-down, before the
     # microphone starts. False: nothing is activated before the start (if
     # activating alone shows the microphone indicator), at the cost of the
