@@ -1,0 +1,69 @@
+"""Descriptor-free admission for reads alongside this instance's SQLite connections."""
+from __future__ import annotations
+
+import errno
+import os
+from pathlib import Path
+from typing import Literal
+
+from config import paths
+
+Store = Literal['state', 'device']
+
+
+class LiveDatabaseRead(PermissionError):
+    def __init__(self, store: Store, path: Path):
+        super().__init__(errno.EACCES, os.strerror(errno.EACCES), os.fspath(path))
+        self.store = store
+
+
+def _stat(path: Path, dir_fd: int | None = None) -> os.stat_result | None:
+    try:
+        return os.stat(path, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return None
+
+
+def _protected_store(selected: Path, target: os.stat_result | None, dir_fd: int | None) -> Store | None:
+    # For a missing file there is no inode to compare. Compare its name in its
+    # actual parent directory (including when a symlink names the missing file).
+    missing = selected.resolve() if target is None and dir_fd is None else selected
+    databases: tuple[tuple[Store, Path], ...] = (
+        ('state', paths.get_sqlite_state_path()), ('device', paths.get_mobile_sqlite_path()),
+    )
+    for store, database in databases:
+        # SQLite may open the resolved main file; reserve both families of side names.
+        for base in dict.fromkeys((database, database.resolve())):
+            for suffix in ('', '-journal', '-wal', '-shm'):
+                reserved = base.with_name(base.name + suffix)
+                if dir_fd is None and (selected == reserved or missing == reserved):
+                    return store
+                if target is not None:
+                    other = _stat(reserved)
+                    if other is not None and os.path.samestat(target, other):
+                        return store
+                elif missing.name == reserved.name:
+                    parent = _stat(reserved.parent)
+                    actual = os.fstat(dir_fd) if dir_fd is not None else _stat(missing.parent)
+                    if parent is not None and actual is not None and os.path.samestat(parent, actual):
+                        return store
+    return None
+
+
+def require_non_database_file(path: str | Path, *, dir_fd: int | None = None) -> None:
+    """Refuse before open: even closing an unread descriptor can cancel SQLite locks.
+
+    This protects stable identities, while the checked name resolves to the same object
+    through open. It is not isolation from concurrent namespace changes. Never cache
+    side-file identities: SQLite creates and retires them during normal operation.
+    For a dir_fd-relative copy the caller passes the single entry name it will open.
+    """
+    selected = Path(path)
+    target = _stat(selected, dir_fd)
+    try:
+        store = _protected_store(selected, target, dir_fd)
+    except (OSError, RuntimeError) as exc:
+        # A failed lookup isn't evidence that the protected inode doesn't exist.
+        raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), os.fspath(path)) from exc
+    if store is not None:
+        raise LiveDatabaseRead(store, selected)

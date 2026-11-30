@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO, Callable
 
+from core.live_database_files import require_non_database_file
 from core.media_types import is_inline_safe_type
 from core.mobile_storage_boundary import MobileStorageBoundary, is_mobile_private_path
 
@@ -177,6 +178,18 @@ def _expanded_absolute_path(raw: str) -> Path:
 def _require_browser_path(path: Path, *, recursive: bool = False) -> None:
     if is_mobile_private_path(path, include_ancestors=recursive):
         raise FileBrowserError("permission_denied", "Permission denied", 403)
+
+
+def _require_browser_read(path: str | Path, *, dir_fd: int | None = None) -> None:
+    try:
+        require_non_database_file(path, dir_fd=dir_fd)
+    except PermissionError as exc:
+        raise FileBrowserError("permission_denied", "Permission denied", 403) from exc
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            # A cyclic symlink has no file to open; metadata describes the link itself.
+            return
+        raise FileBrowserError("fs_error", str(exc), 400) from exc
 
 
 def _require_browser_identity(info: os.stat_result, boundary: MobileStorageBoundary | None) -> None:
@@ -663,6 +676,7 @@ def list_directory(raw_path: str, *, show_hidden: bool = False) -> dict[str, Any
 
 
 def metadata(raw_path: str) -> dict[str, Any]:
+    _require_browser_read(_expanded_absolute_path(raw_path))
     path = _resolve_existing_entry_path(raw_path)
     stat_result = _stat_existing(path, follow_symlinks=False)
     kind = _kind_from_mode(stat_result.st_mode)
@@ -684,6 +698,7 @@ def metadata(raw_path: str) -> dict[str, Any]:
 
 
 def file_content(raw_path: str, *, download: bool = False, range_header: str | None = None) -> FileContent:
+    _require_browser_read(_expanded_absolute_path(raw_path))
     path = _require_regular_file(raw_path)
     boundary = MobileStorageBoundary()
     stat_result = _stat_existing(path)
@@ -1536,6 +1551,7 @@ def _open_copy_file(
     path: str | Path, expected: os.stat_result, *, dir_fd: int | None = None,
     boundary: MobileStorageBoundary | None = None,
 ) -> int:
+    _require_browser_read(path, dir_fd=dir_fd)
     flags = os.O_RDONLY
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
@@ -2603,6 +2619,7 @@ def _read_file_text(path: Path, *, lossy: bool) -> tuple[str | None, float | Non
         before = path.stat()
         if not stat.S_ISREG(before.st_mode) or before.st_size > SEARCH_MAX_FILE_BYTES:
             return None, None
+        require_non_database_file(path)
         with open(path, "rb") as handle:
             st = os.fstat(handle.fileno())
             if boundary.is_private_stat(st) or not stat.S_ISREG(st.st_mode) or st.st_size > SEARCH_MAX_FILE_BYTES:
@@ -3025,6 +3042,7 @@ def undo_replace(token: str) -> dict[str, Any]:
         # between the hash check and the write would be silently clobbered by the restore.
         try:
             before_mtime = _mtime_seconds(target.stat())
+            require_non_database_file(target)
             current = target.read_bytes()
         except FileNotFoundError:
             skipped.append({"path": path, "reason": "missing"})

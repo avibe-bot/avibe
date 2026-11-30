@@ -1,0 +1,165 @@
+"""User-selected browser reads must leave this instance's SQLite file descriptors alone."""
+from contextlib import closing, suppress
+import errno
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+
+import pytest
+
+from core import file_browser_service as fs
+
+
+@pytest.fixture
+def database(tmp_path, monkeypatch):
+    home = tmp_path / 'instance'
+    monkeypatch.setenv('AVIBE_HOME', str(home))
+    (home / 'state').mkdir(parents=True)
+    return home / 'state' / 'vibe.sqlite'
+
+
+def forbid_open(monkeypatch, protected):
+    """Fail at the raw open, not at a later read/close or a binary content check."""
+    import builtins
+    import io
+
+    def checked(opener):
+        def check(path, *args, **kwargs):
+            if not isinstance(path, int):
+                try:
+                    info = os.stat(path, dir_fd=kwargs.get('dir_fd'))
+                except FileNotFoundError:
+                    pass
+                else:
+                    assert (info.st_dev, info.st_ino) not in protected, 'raw open of protected identity'
+            return opener(path, *args, **kwargs)
+        return check
+
+    for module in (os, builtins, io):
+        monkeypatch.setattr(module, 'open', checked(module.open))
+
+
+def test_browser_never_opens_live_family_or_aliases(database, tmp_path, monkeypatch):
+    ordinary = database.parent / 'notes'
+    ordinary.write_bytes(b'needle')
+    copy = tmp_path / database.name  # Independent copy, even with the same name and bytes.
+    copy.write_bytes(b'needle')
+    protected, spellings = set(), []
+    for suffix in ('', '-journal', '-wal', '-shm'):
+        path = database.with_name(database.name + suffix)
+        path.write_bytes(b'needle')  # Refusal must not rely on SQLite-looking bytes.
+        hard, sym = tmp_path / ('hard' + suffix), tmp_path / ('sym' + suffix)
+        os.link(path, hard)
+        sym.symlink_to(path)
+        st = path.stat()
+        protected.add((st.st_dev, st.st_ino))
+        spellings.extend((path, hard, sym))
+    forbid_open(monkeypatch, protected)
+    for path in spellings:
+        for read in (fs.metadata, fs.file_content):
+            with pytest.raises(fs.FileBrowserError) as error:
+                read(str(path))
+            assert (error.value.status_code, error.value.code) == (403, 'permission_denied')
+    for path in (ordinary, copy):
+        assert fs.metadata(str(path))['text']
+        assert fs.file_content(str(path)).data == b'needle'
+    assert {row['path'] for row in fs.search(str(tmp_path), 'needle')['results']} == {str(ordinary), str(copy)}
+
+
+def test_reserved_absent_side_files_beside_db_link_and_its_target(database, tmp_path):
+    real = tmp_path / 'actual'
+    real.touch()
+    database.symlink_to(real)
+    for name in (database, real):
+        side = name.with_name(name.name + '-wal')
+        for read in (fs.metadata, fs.file_content):
+            with pytest.raises(fs.FileBrowserError) as error:
+                read(str(side))
+            assert error.value.code == 'permission_denied'
+
+
+def test_cannot_establish_database_identity_is_not_absence(database, tmp_path, monkeypatch):
+    from core.live_database_files import require_non_database_file
+
+    ordinary = tmp_path / 'notes'
+    ordinary.touch()
+    require_non_database_file(ordinary)  # An absent instance database is normal.
+    original = os.stat
+
+    def failed(path, *args, **kwargs):
+        if path == database:
+            raise OSError(errno.EIO, 'unavailable')
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, 'stat', failed)
+    with pytest.raises(PermissionError) as denied:
+        require_non_database_file(ordinary)
+    assert denied.value.errno == errno.EACCES
+
+
+def test_copy_move_and_undo_readers_do_not_open_live_alias(database, tmp_path, monkeypatch):
+    database.write_text('replacement')
+    root = tmp_path / 'source'
+    root.mkdir()
+    selected = root / 'note'
+    selected.write_text('original')
+    undo = fs.replace(str(root), 'original', 'replacement')['undo_token']
+    selected.unlink()
+    os.link(database, selected)
+    st = database.stat()
+    forbid_open(monkeypatch, {(st.st_dev, st.st_ino)})
+    dest = tmp_path / 'dest'
+    for source in (selected, root):
+        with pytest.raises(fs.FileBrowserError) as error:
+            fs.copy_path(str(source), str(dest))
+        assert error.value.code == 'permission_denied'
+        assert not dest.exists()
+    if os.name == 'posix':
+        def cross_device(*_args):
+            raise OSError(errno.EXDEV, 'cross-device link')
+        monkeypatch.setattr(fs, '_os_rename_noreplace', cross_device)
+        with pytest.raises(fs.FileBrowserError) as error:
+            fs.move_path(str(selected), str(dest))
+        assert error.value.code == 'permission_denied'
+        assert selected.exists() and not dest.exists()
+    assert fs.replace(str(root), 'replacement', 'different')['files_changed'] == 0
+    assert fs.undo_replace(undo)['skipped'] == [{'path': str(selected), 'reason': 'unreadable'}]
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='process-owned POSIX record locks')
+@pytest.mark.parametrize('held', ['reader', 'writer'])
+def test_browser_preserves_transaction_locks(database, held):
+    # A separate PID probes the disposable file with an advisory lock spanning the
+    # file. No competing SQLite transactions, data reads or writes. A shared probe
+    # specifically observes a writer lock, not merely its shared reader lock.
+    probe = '''
+import errno, fcntl, sys
+with open(sys.argv[1], 'r+b') as file:
+    try:
+        mode = fcntl.LOCK_EX if sys.argv[2] == 'reader' else fcntl.LOCK_SH
+        fcntl.lockf(file, mode | fcntl.LOCK_NB)
+    except OSError as exc:
+        if exc.errno not in {errno.EAGAIN, errno.EACCES}:
+            raise
+        print('excluded')
+    else:
+        print('free')
+'''
+    def observe():
+        return subprocess.run([sys.executable, '-I', '-c', probe, str(database), held],
+                              capture_output=True, text=True, timeout=10, check=True).stdout.strip()
+
+    with closing(sqlite3.connect(database)) as conn:
+        conn.execute('PRAGMA journal_mode=DELETE')
+        conn.execute('CREATE TABLE example (value)')
+        conn.execute('BEGIN' if held == 'reader' else 'BEGIN IMMEDIATE')
+        conn.execute('SELECT * FROM example').fetchall()
+        assert observe() == 'excluded'
+        for read in (fs.metadata, fs.file_content, lambda _: fs.search(str(database.parent.parent), 'needle')):
+            with suppress(fs.FileBrowserError):
+                read(str(database))
+            assert observe() == 'excluded'
+        conn.rollback()
+        assert observe() == 'free'

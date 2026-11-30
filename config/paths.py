@@ -252,6 +252,10 @@ def get_discovered_chats_path() -> Path:
     return get_state_dir() / "discovered_chats.json"
 
 
+def get_mobile_sqlite_path() -> Path:
+    return get_state_dir() / "mobile" / "mobile.sqlite3"
+
+
 def get_sqlite_state_path() -> Path:
     return get_state_dir() / "vibe.sqlite"
 
