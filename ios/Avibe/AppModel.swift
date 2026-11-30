@@ -433,7 +433,12 @@ final class AppModel: ObservableObject {
     private weak var runtimeController: WebViewController?
     /// Whether this App announces the device channel (`DeviceChannelRelease
     /// .shipsV1`; tests turn it on).
-    private let deviceChannelEnabled: Bool
+    /// Whether this App announces the device channel (#4510). It mirrors
+    /// `DeviceChannelRelease.shipsV1` so CI can run the App-level flow in its
+    /// post-flip configuration now; the bridge takes it from here (RootView).
+    /// Deleted in the switch PR, with `HealthSyncCoordinator(historyEnabled:)`
+    /// and `NativeBridge(deviceLinkEnabled:)`.
+    let deviceChannelEnabled: Bool
     private let deviceLinkStore: DeviceLinkStoring
     private let deviceChannelClient: DeviceChannelRequesting
     private let deviceResultStore: DeviceResultStoring
@@ -817,6 +822,7 @@ final class AppModel: ObservableObject {
         deviceLinkStore: DeviceLinkStoring? = nil,
         deviceChannelClient: DeviceChannelRequesting? = nil,
         deviceResultStore: DeviceResultStoring? = nil,
+        // Mirrors `DeviceChannelRelease.shipsV1`; deleted in the switch PR.
         deviceChannelEnabled: Bool = DeviceChannelRelease.shipsV1,
         startsAtLaunch: Bool = true
     ) {
@@ -1037,6 +1043,8 @@ final class AppModel: ObservableObject {
         attemptID: Int? = nil
     ) {
         let attemptID = attemptID ?? runtimeIdentity
+        // The bridge announces the channel exactly when this App does.
+        assert(controller.deviceLinkEnabled == deviceChannelEnabled, "the bridge and the App disagree on the device channel")
         // The view makes its WebView right after the open, while the push
         // update that open started may already be running: that request
         // keeps the selection, so it does not abandon the browser.

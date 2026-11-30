@@ -362,6 +362,7 @@ final class WebViewFactory {
         SystemScheduleAdmission
     ) async -> [String: Any]?
     private let deviceLinkAdmission: (WKWebView, WebOrigin) -> DeviceLinkAdmission?
+    private let deviceLinkEnabled: Bool
     private var outerScrollLockControllers: [
         ObjectIdentifier: OuterScrollLockController
     ] = [:]
@@ -441,7 +442,8 @@ final class WebViewFactory {
         },
         deviceLinkAdmission: { [weak self] webView, origin in
             self?.deviceLinkAdmission(webView, origin)
-        }
+        },
+        deviceLinkEnabled: deviceLinkEnabled
     )
 
     init(
@@ -482,6 +484,7 @@ final class WebViewFactory {
             SystemScheduleAdmission
         ) async -> [String: Any]? = { _, _, _ in nil },
         deviceLinkAdmission: @escaping (WKWebView, WebOrigin) -> DeviceLinkAdmission? = { _, _ in nil },
+        deviceLinkEnabled: Bool = DeviceChannelRelease.shipsV1,
         pushCoordinator: NativePushCoordinator? = nil
     ) {
         self.instanceOrigin = instanceOrigin
@@ -510,6 +513,7 @@ final class WebViewFactory {
         self.systemScheduleRequest = systemScheduleRequest
         self.systemScheduleCancel = systemScheduleCancel
         self.deviceLinkAdmission = deviceLinkAdmission
+        self.deviceLinkEnabled = deviceLinkEnabled
         self.pushCoordinator = pushCoordinator
     }
 
@@ -860,6 +864,9 @@ final class WebViewController: UIViewController {
         SystemScheduleAdmission
     ) async -> [String: Any]?
     private let deviceLinkAdmission: (WebOrigin) -> DeviceLinkAdmission?
+    /// Whether this App announces the device channel: the App's own switch
+    /// (`AppModel.deviceChannelEnabled`), so the bridge never differs from it.
+    let deviceLinkEnabled: Bool
     private var popupRecords: [ObjectIdentifier: PopupRecord] = [:]
     private var activeDownloads: [ObjectIdentifier: WKDownload] = [:]
     private var downloadContexts: [ObjectIdentifier: DownloadContext] = [:]
@@ -995,6 +1002,7 @@ final class WebViewController: UIViewController {
                 }
                 return self.deviceLinkAdmission(origin)
             },
+            deviceLinkEnabled: deviceLinkEnabled,
             pushCoordinator: pushCoordinator
         )
         retainedWebViewFactory = factory
@@ -1083,6 +1091,7 @@ final class WebViewController: UIViewController {
             SystemScheduleAdmission
         ) async -> [String: Any]? = { _, _ in nil },
         deviceLinkAdmission: @escaping (WebOrigin) -> DeviceLinkAdmission? = { _ in nil },
+        deviceLinkEnabled: Bool = DeviceChannelRelease.shipsV1,
         accountFallbackVisibilityChanged: @escaping (Bool) -> Void = { _ in },
         pageColorSchemeChanged: @escaping (PageColorScheme?) -> Void = { _ in },
         runtimeNavigationChanged: @escaping (RuntimeNavigationEvent) -> Void = { _ in },
@@ -1126,6 +1135,7 @@ final class WebViewController: UIViewController {
         self.systemScheduleRequest = systemScheduleRequest
         self.systemScheduleCancel = systemScheduleCancel
         self.deviceLinkAdmission = deviceLinkAdmission
+        self.deviceLinkEnabled = deviceLinkEnabled
         self.didStartLoading = didStartLoading
         self.didFinishLoading = didFinishLoading
         self.didFailLoading = didFailLoading
