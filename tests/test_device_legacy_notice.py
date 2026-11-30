@@ -148,6 +148,33 @@ def test_notice_debt_is_exact_and_crash_safe(seal_home,monkeypatch):
         assert original == reg.execute(select(messages.c.session_id,messages.c.type,messages.c.content_text,
                                               messages.c.content_json).order_by(messages.c.session_id)).all()
         assert reg.execute(select(agent_runs.c.session_id)).all()==[('other',)]
+    # Simulate a receipt decoder exceeding its depth limit, without building a
+    # large input. Order the two real appended requests by the reconciler's cursor.
+    first, sibling = sorted([by_case['owed'], by_case['succeeded']])
+    first_key = 'device.legacy.notice.v1:' + hashlib.sha256((source.cut+':'+first).encode()).hexdigest()
+    with engine.begin() as reg:
+        receipt = reg.scalar(select(state_meta.c.value_json).where(state_meta.c.key == first_key))
+        reg.execute(state_meta.update().where(state_meta.c.key == first_key).values(value_json='"fixture-depth-limit"'))
+    with store.transaction() as db:
+        db.execute('UPDATE channel_legacy_notices SET settled=0 WHERE request IN (?,?)',(first,sibling))
+    def decode(value):
+        if value == '"fixture-depth-limit"':
+            raise RecursionError('fixture: receipt exceeds decoder depth')
+        return json.loads(value)
+    with monkeypatch.context() as patch:
+        patch.setattr(notices, 'json', SimpleNamespace(loads=decode, dumps=json.dumps))
+        for _ in range(2):
+            notices.reconcile(source,engine)
+            with store.transaction(read_only=True) as db:
+                assert [tuple(row) for row in db.execute('SELECT request,settled FROM channel_legacy_notices '
+                        'WHERE request IN (?,?) ORDER BY request',(first,sibling))] == [(first,0),(sibling,1)]
+            with engine.connect() as reg:
+                assert original == reg.execute(select(messages.c.session_id,messages.c.type,messages.c.content_text,
+                                                      messages.c.content_json).order_by(messages.c.session_id)).all()
+    with engine.begin() as reg:
+        reg.execute(state_meta.update().where(state_meta.c.key == first_key).values(value_json=receipt))
+    notices.reconcile(source,engine)
+    preference.assert_not_called()
     with store.transaction() as db:
         assert [r[0] for r in db.execute('SELECT request FROM channel_legacy_notices WHERE settled=0')] == [by_case['mismatch']]
         db.execute('UPDATE channel_legacy_notices SET settled=0 WHERE request=?',(by_case['owed'],))

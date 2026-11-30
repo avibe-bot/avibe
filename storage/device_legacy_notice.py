@@ -204,7 +204,7 @@ def reconcile(source: SealedSource, engine):
                     with engine.begin() as reg:
                         reg.exec_driver_sql('BEGIN IMMEDIATE')
                         decided = _settle(reg,frozen,n,source,datetime.now(timezone.utc).isoformat())
-                except (ValueError, TypeError, sqlite3.Error, SQLAlchemyError, OSError, MobileError):
+                except (ValueError, TypeError, RecursionError, sqlite3.Error, SQLAlchemyError, OSError, MobileError):
                     decided = False  # leave private debt, try the next recorded destination
                 if decided:
                     with store.transaction() as private:
