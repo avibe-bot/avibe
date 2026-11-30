@@ -1,0 +1,4 @@
+Direct paths disabled.
+  State: disabled
+  Reason: setting_off
+  Transport: stopped

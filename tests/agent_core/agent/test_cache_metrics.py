@@ -86,6 +86,35 @@ def test_fingerprints_and_context_facts_explain_active_changes(change, cause):
     assert all("fixed instructions" not in part[0] for part in after["prefix"])
 
 
+@pytest.mark.parametrize("baseline", ["legacy", "damaged", "too_many", "unsafe_name", "duplicate"])
+def test_unavailable_baseline_detail_never_suppresses_or_invents_causes(baseline):
+    tracker = CacheTracker()
+    original = request()
+    if baseline == "too_many":
+        original = replace(original, tools=tuple(ToolSpec(f"t{i}", "", {}) for i in range(65)))
+    elif baseline == "unsafe_name":
+        original = replace(original, tools=(ToolSpec("https://unsafe.invalid/", "", {}),))
+    elif baseline == "duplicate":
+        original = replace(original, tools=original.tools * 2)
+    first = tracker.begin(original, (), now=1)
+    tracker.finish(first, replace(assistant(), usage=Usage(input_tokens=20)))
+    if baseline == "damaged":
+        first.update(route_hashes=[{}], tool_hashes=[[{}, []]])
+    elif baseline == "legacy":
+        del first["tool_hashes"], first["route_hashes"]
+    else:
+        assert "tool_hashes" not in first
+    restored = CacheTracker()
+    restored.restore((), (first,))
+    next_request = replace(original, tools=(), reasoning_effort="high")
+    after = restored.begin(next_request, (), now=2)
+    route = {"kind": "route_changed"}
+    if baseline not in ("legacy", "damaged"):
+        route["dimensions"] = ["reasoning_effort"]
+    assert after["causes"] == [route, {"kind": "tools_changed"}]
+    assert after["idle_s"] == 1
+
+
 def test_ttl_details_are_transient_usage_metadata_and_have_one_persisted_source_of_truth():
     initial = _anthropic_usage({"input_tokens": 10, "cache_creation_input_tokens": 15,
                                 "cache_creation": {"ephemeral_5m_input_tokens": 5, "ephemeral_1h_input_tokens": 10}})

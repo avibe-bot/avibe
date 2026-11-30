@@ -8,6 +8,8 @@ export type NativeCapability =
   | 'app'
   | 'badge'
   | 'device'
+  | 'deviceHealthApproval'
+  | 'deviceLink'
   | 'health'
   | 'haptics'
   | 'instancePresentation'
@@ -145,10 +147,23 @@ interface AvibeNative {
   on(event: string, handler: (payload: unknown) => void): () => void;
 }
 
+export type AvibeDeviceHealthApprovalResult =
+  | { approval: string; expires_at: string }
+  | { error: 'source_changed' }
+  | null;
+
+export interface AvibeDevicePageApi {
+  readonly healthApproval: (
+    params: unknown,
+  ) => Promise<AvibeDeviceHealthApprovalResult>;
+}
+
 declare global {
   interface Window {
     /** Defined at document start by an Avibe native shell for a trusted main frame. */
     readonly avibeNative?: AvibeNative;
+    /** Installed only on a confirmed device channel v1 primary Workbench with deviceHealthApproval === 1. */
+    readonly avibeDevice?: AvibeDevicePageApi;
   }
 }
 
@@ -362,6 +377,53 @@ export async function nativeAppInfo(): Promise<NativeAppInfo | null> {
 
 export async function nativeDeviceDescribe(params: { health_binding?: true } = {}): Promise<unknown> {
   return callNative<unknown>('device', 'device.describe', params);
+}
+
+function isPrimaryTopFrame(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return window.self === window.top;
+  } catch {
+    return false;
+  }
+}
+
+function iosDeviceLinkBridge(): AvibeNative | null {
+  if (!isPrimaryTopFrame()) return null;
+  const native = bridgeOn(['ios']);
+  if (!native || native.capabilities.deviceLink !== 1) return null;
+  return native;
+}
+
+/** True only in a top-frame iOS shell advertising exact numeric `capabilities.deviceLink === 1`. */
+export function hasNativeDeviceLinkV1(): boolean {
+  return iosDeviceLinkBridge() !== null;
+}
+
+/** True only when `hasNativeDeviceLinkV1()` and exact numeric `capabilities.deviceHealthApproval === 1`. */
+export function hasNativeDeviceHealthApprovalV1(): boolean {
+  const native = iosDeviceLinkBridge();
+  return native !== null && native.capabilities.deviceHealthApproval === 1;
+}
+
+/** Device channel v1: asks the iOS shell for the current link state or a fresh challenge. */
+export async function nativeDeviceLinkChallenge(): Promise<unknown> {
+  const native = iosDeviceLinkBridge();
+  if (!native) return null;
+  return native.call<unknown>('device.linkChallenge', {});
+}
+
+/** Device channel v1: hands the instance-issued code back to the iOS shell for the matching attempt. */
+export async function nativeDeviceLinkRedeem(params: {
+  attempt: string;
+  code: string;
+}): Promise<unknown> {
+  const native = iosDeviceLinkBridge();
+  if (!native) return null;
+  return native.call<unknown>('device.linkRedeem', {
+    attempt: params.attempt,
+    code: params.code,
+  });
 }
 
 /** Announces that the Desktop app has given this document its description (below). */

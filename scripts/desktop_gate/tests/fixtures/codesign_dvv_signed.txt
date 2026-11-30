@@ -1,0 +1,10 @@
+Executable=/Applications/Avibe.app/Contents/MacOS/avibe-desktop
+Identifier=bot.avibe.desktop
+Format=app bundle with Mach-O thin (arm64)
+CodeDirectory v=20500 size=1024 flags=0x10000(runtime) hashes=24+7 location=embedded
+Authority=Developer ID Application: Example Corp (TEAMID1234)
+Authority=Developer ID Certification Authority
+Authority=Apple Root CA
+Timestamp=2026-11-30 12:00:00 +0000
+TeamIdentifier=TEAMID1234
+Sealed Resources version=2 rules=13 files=42

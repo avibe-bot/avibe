@@ -1,0 +1,7 @@
+Executable=/Applications/Avibe.app/Contents/MacOS/avibe-desktop
+Identifier=bot.avibe.desktop
+Format=app bundle with Mach-O thin (arm64)
+Signature=adhoc
+Info.plist=not bound
+TeamIdentifier=not set
+Sealed Resources=none

@@ -155,7 +155,8 @@ it('accepts newer state without setting a page error on stale_generation while p
   expect(screen.getByText('3 / request_failed')).toBeTruthy();
 });
 
-it('re-arms automatic post-sign-in return_home without error when native refuses the first attempt as stale', async () => {
+it.each(['ordinary-home', 'show-handoff'] as const)(
+  're-arms automatic post-sign-in return_home once for %s after a native stale refusal', async (destination) => {
   window.history.replaceState(null, '', '/account/index.html?view=account');
   const verifying: DesktopClientState = {
     ...state(2, 2),
@@ -175,7 +176,10 @@ it('re-arms automatic post-sign-in return_home without error when native refuses
       if (returnHomeAttempts === 1) {
         return { version: 1, request_id: request.request_id, ok: false, state: signedIn(4, 4), error: { code: 'stale_generation' } };
       }
-      return { version: 1, request_id: request.request_id, ok: true, state: signedIn(5, 5) };
+      // A native Show handoff consumes completion without advancing the Runtime
+      // generation. The actual Account consumer must not re-arm it again.
+      return { version: 1, request_id: request.request_id, ok: true,
+        state: destination === 'show-handoff' ? signedIn(4, 4) : signedIn(5, 5) };
     }
     return { version: 1, request_id: request.request_id, ok: true, state: verifying };
   });
@@ -194,6 +198,24 @@ it('re-arms automatic post-sign-in return_home without error when native refuses
   });
   expect(screen.queryByRole('alert')).toBeNull();
   expect(screen.queryByText(en.desktopAccount.errors.request)).toBeNull();
+});
+
+it('mounting the actual sign-in form only refreshes methods and does not complete a Show handoff', async () => {
+  window.history.replaceState(null, '', '/account/index.html?view=account');
+  const initial = state();
+  const invoke = vi.fn(async (_command, { request }: { request: DesktopClientRequest }) => ({
+    version: 1, request_id: request.request_id, ok: true, state: initial,
+  }));
+  vi.stubGlobal('__AVIBE_DESKTOP_CLIENT_VERSION__', 1);
+  vi.stubGlobal('__AVIBE_DESKTOP_CLIENT_STATE__', initial);
+  vi.stubGlobal('__TAURI_INTERNALS__', { invoke });
+  const i18n = createInstance();
+  await i18n.init({ lng: 'en', resources: { en: { translation: en } } });
+  render(<I18nextProvider i18n={i18n}><AccountApp /></I18nextProvider>);
+  await waitFor(() => expect(invoke.mock.calls.some(([, { request }]) =>
+    request.action.type === 'refresh_sign_in_methods')).toBe(true));
+  expect(invoke.mock.calls.every(([, { request }]) =>
+    ['get_state', 'refresh_sign_in_methods'].includes(request.action.type))).toBe(true);
 });
 
 it.each(['signed-out', 'different-account'] as const)(
