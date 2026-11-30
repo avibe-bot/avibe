@@ -72,7 +72,8 @@ def test_retirement_search_skips_disposed_history_even_on_empty_pass(flow):
                 queue.retire(db, epoch, time.time())
             finally:
                 db.set_trace_callback(None)
-            sql, = (stmt for stmt in traced if stmt.lstrip().upper().startswith('SELECT * FROM CHANNEL_REQUESTS'))
+            sql, = (stmt for stmt in traced if stmt.lstrip().upper().startswith('SELECT * FROM CHANNEL_REQUESTS')
+                    and 'LIMIT 100' in stmt.upper())
             plan = ' '.join(r[3] for r in db.execute('EXPLAIN QUERY PLAN ' + sql))
             assert 'SEARCH channel_requests USING INDEX chq_retiring (epoch=?)' in plan, plan
             assert 'TEMP B-TREE' not in plan
@@ -155,7 +156,8 @@ def test_disconnect_notifies_worker_before_it_can_lease(flow, monkeypatch):
             await asyncio.sleep(.001)
         await asyncio.sleep(.01)
         wake.set()
-        assert await task == {'requests':[]}
+        with pytest.raises(MobileError, match='poll_detached'):
+            await task
     asyncio.run(run())
     with MobileStore(existing_only=True).transaction(read_only=True) as db:
         assert db.execute('SELECT lease_token FROM channel_requests').fetchone()[0] is None

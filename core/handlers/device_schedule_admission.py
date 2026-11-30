@@ -14,6 +14,23 @@ class LeaseDeadline(Exception):
     """Internal rollback: do not publish the staged first lease."""
 
 
+class EvidenceRefusal(Exception):
+    """The proposed refusal is not an answer. Re-evaluate this read-only predicate after rollback."""
+    def __init__(self, predicate):
+        super().__init__()
+        self.predicate = predicate
+
+
+def checked(predicate):
+    """Run a scoped read-only decision. Its refusal must cross the evidence boundary."""
+    try:
+        return predicate()
+    except MobileError as error:
+        if error.status >= 500:
+            raise
+        raise EvidenceRefusal(predicate) from None
+
+
 class Admission:
     """A per-transaction decision, never a reusable owner proof."""
     def __init__(self):

@@ -14,7 +14,7 @@ from sqlalchemy import select
 
 from config.v2_config import V2Config, config_file_lock
 from core import device_channel_contract as wire
-from core.handlers.device_schedule_admission import Admission, AcceptedReceipt, LeaseDeadline, selected_link
+from core.handlers.device_schedule_admission import Admission, AcceptedReceipt, EvidenceRefusal, LeaseDeadline, checked, selected_link
 from core.mobile_health_contract import MobileError, integer, object_fields, text
 from storage import device_channel_registry as links, device_request_store as queue, workbench_sessions_service as sessions
 from storage import mobile_read_proof
@@ -149,7 +149,31 @@ def _release(*, ctx=None, token=None, existing_queue=False, registry_write=False
         with (ExitStack() as commit_guard, admission.bind(),
               store.transaction(exclusive=True, after_commit=receipt.committed if receipt is not None else None) as private):
             queue.require_incarnation(private, json.loads(marker))
-            yield db, private, owner, confirm(), row
+            stamp = confirm()
+            # The outer writers own both snapshots. Neither inner release commits.
+            # No network or callback publication is allowed inside this boundary.
+            main_operation = db.begin_nested()
+            private.execute('SAVEPOINT channel_operation')
+            try:
+                yield db, private, owner, stamp, row
+            except EvidenceRefusal as refusal:
+                # Roll back both inner operations without ending either outer
+                # transaction. Do not query from a closed SQLAlchemy context.
+                private.execute('ROLLBACK TO channel_operation')
+                private.execute('RELEASE channel_operation')
+                main_operation.rollback()
+                if receipt is not None:
+                    receipt.pending = None
+                admission.idle_until = admission.first_deadline = admission.push_deadline = None
+                try:
+                    refusal.predicate()
+                except MobileError as restored:
+                    confirm(attachment)
+                    raise restored from None
+                raise MobileError('instance_eligibility_unavailable', 503) from None
+            else:
+                private.execute('RELEASE channel_operation')
+                main_operation.commit()
             # BEGIN EXCLUSIVE acquired the rollback-journal commit lock before
             # selection. Hold the attachment mutex from the last check through
             # the private COMMIT. Detach cannot pass this admission in between.
@@ -366,26 +390,35 @@ def _create_schedule(stack, ctx, operation, args, device, until, receipt):
         raise MobileError('invalid_operation')
     cap = operation.split('.')[0]
     with _release(ctx=ctx, selected=device, receipt=receipt) as (db, private, owner, now, _):
-        eligible = []
-        for row in _rows(db, owner, now):
-            if device is not None and device != row['device_id']:
-                continue
-            manifest = json.loads(row['manifest']) if row['manifest'] else {}
-            if cap in manifest.get('capabilities', {}) and _on(db, row):
-                eligible.append((_used(row), manifest['timezone']))
-        if not eligible:
-            if device and not any(r['device_id'] == device for r in _rows(db, owner, now)):
-                from core.handlers.device_discovery import refuse_unlinked
-                refuse_unlinked(db, owner.binding, owner.subject, device)
-            raise MobileError('device_unavailable',409)
-        if len(eligible) != 1:
-            raise MobileError('device_required',409,details={'candidates':[{'id':r['device_id'],'name':r['display_name'] or 'iPhone'} for r,_ in eligible]})
-        row, zone = eligible[0]
-        args = wire.schedule_args(args, zone)
-        request, _ = queue.create(private, _target(row), operation, args, ctx.session_id, now)
+        row, canonical = checked(lambda: _select_args(db, owner, now, device, cap, args))
+        request, _ = queue.create(private, _target(row), operation, canonical, ctx.session_id, now)
         public = queue.public(request)
         receipt.stage({'request':public})
         return public, _reserve_wait(stack, private, row, request, ctx, until)
+
+
+def _select_args(db, owner, now, device, capability, args):
+    eligible = []
+    matched = False
+    for row in _rows(db, owner, now):
+        if device is not None and device != row['device_id']:
+            continue
+        matched = True
+        manifest = json.loads(row['manifest']) if row['manifest'] else {}
+        if capability in manifest.get('capabilities', {}) and _on(db, row):
+            eligible.append((_used(row), manifest['timezone']))
+        elif device is not None:
+            _used(row)
+    if not eligible:
+        if device and not matched:
+            from core.handlers.device_discovery import refuse_unlinked
+            refuse_unlinked(db, owner.binding, owner.subject, device)
+        raise MobileError('device_unavailable', 409)
+    if len(eligible) != 1:
+        raise MobileError('device_required', 409, details={'candidates': [
+            {'id': r['device_id'], 'name': r['display_name'] or 'iPhone'} for r, _ in eligible]})
+    row, zone = eligible[0]
+    return row, wire.schedule_args(args, zone)
 
 
 def list_items(ctx, capability, *, device=None):
@@ -401,13 +434,18 @@ def list_items(ctx, capability, *, device=None):
 
 def _stored_schedule(private, db, owner, now, request_id):
     text(request_id)
+    row = checked(lambda: _stored_target(private, db, owner, now, request_id))
+    queue.expire(private, row['epoch'], now, schedule_only=True)
+    return row, queue.lookup(private, row['epoch'], request_id)
+
+
+def _stored_target(private, db, owner, now, request_id):
     request = private.execute('SELECT * FROM channel_requests WHERE id=?', (request_id,)).fetchone()
     if request is not None and request['operation'] in wire.SCHEDULE:
         for row in _rows(db, owner, now):
             if (request['epoch'], request['device_id'], request['instance_id'], request['subject']) == (
                     row['epoch'], row['device_id'], owner.instance, owner.subject):
-                queue.expire(private, row['epoch'], now, schedule_only=True)
-                return _used(row), queue.lookup(private, row['epoch'], request_id)
+                return _used(row)
     raise MobileError('request_not_found', 404)
 
 
@@ -557,9 +595,13 @@ def progress(token, data):
     if data['phase'] != 'waiting_for_user':
         raise MobileError('invalid_payload')
     with _release(token=token, existing_queue=True) as (db, private, owner, now, row):
-        req = queue.leased(private, _target(row), data['id'], data['lease_token'], now, schedule_only=True)
-        if not _deliverable(db, owner, row, req):
-            raise MobileError('request_not_found', 404)
+        queue.expire(private, row['epoch'], now, schedule_only=True)
+        def progress_target():
+            req = queue.require_lease(private, _target(row), data['id'], data['lease_token'])
+            if not _deliverable(db, owner, row, req):
+                raise MobileError('request_not_found', 404)
+            return req
+        req = checked(progress_target)
         if req['state'] == 'waiting_for_device':
             private.execute("UPDATE channel_requests SET state='waiting_for_user' WHERE id=?", (req['id'],))
             return {'state': 'waiting_for_user'}
@@ -570,26 +612,31 @@ def result(token, data):
     object_fields(data, {'id','lease_token','operation','item_id','generation','receipt'})
     text(data['id']); integer(data['generation'],1,2**31-1)
     with _release(token=token, existing_queue=True) as (_, private, _, now, row):
-        req = queue.leased(private, _target(row), data['id'], data['lease_token'], now, schedule_only=True)
-        if req['operation'] not in wire.SCHEDULE or (req['operation'],req['item_id'],req['generation']) != (data['operation'],data['item_id'],data['generation']):
-            raise MobileError('receipt_mismatch',409)
-        item = private.execute('SELECT args FROM channel_items WHERE epoch=? AND id=?',(row['epoch'],req['item_id'])).fetchone()
-        if not item:
-            raise MobileError('private_storage_unavailable',503)
-        try:
-            args = json.loads(item['args'])
-            if not isinstance(args, dict) or not all(isinstance(args.get(k), str) for k in ('fire_at', 'time_zone')):
-                raise ValueError
-            if req['receipt'] is not None:
-                # A corrupt or incomplete record cannot be evidence of a
-                # conflicting settlement. Validate the saved receipt first.
-                previous = json.loads(req['receipt'])
-                _, prior_state, _ = wire.schedule_outcome(req, args, previous)
-                if req['state'] != prior_state and not (req['state'] == 'canceled' and req['operation'].endswith('.create')):
-                    raise ValueError
-        except (TypeError, ValueError, KeyError, RecursionError, MobileError):
-            raise MobileError('private_storage_unavailable',503) from None
-        receipt,state,reason = wire.schedule_outcome(req,args,data['receipt'])
-        response = queue.settle(private,req,receipt=receipt,state=state,reason=reason,now=now)
+        queue.expire(private, row['epoch'], now, schedule_only=True)
+        req, receipt, state, reason = checked(lambda: _result_evidence(private, row, data))
+        response = queue.settle(private, req, receipt=receipt, state=state, reason=reason, now=now)
     _schedule_changed()
     return response
+
+
+def _result_evidence(private, row, data):
+    req = queue.require_lease(private, _target(row), data['id'], data['lease_token'])
+    if req['operation'] not in wire.SCHEDULE or (req['operation'], req['item_id'], req['generation']) != (
+            data['operation'], data['item_id'], data['generation']):
+        raise MobileError('receipt_mismatch', 409)
+    item = private.execute('SELECT args FROM channel_items WHERE epoch=? AND id=?', (row['epoch'], req['item_id'])).fetchone()
+    if not item:
+        raise MobileError('private_storage_unavailable', 503)
+    try:
+        args = json.loads(item['args'])
+        if not isinstance(args, dict) or not all(isinstance(args.get(k), str) for k in ('fire_at', 'time_zone')):
+            raise ValueError
+        if req['receipt'] is not None:
+            _, prior_state, _ = wire.schedule_outcome(req, args, json.loads(req['receipt']))
+            if req['state'] != prior_state and not (req['state'] == 'canceled' and req['operation'].endswith('.create')):
+                raise ValueError
+    except (TypeError, ValueError, KeyError, RecursionError, MobileError):
+        raise MobileError('private_storage_unavailable', 503) from None
+    receipt, state, reason = wire.schedule_outcome(req, args, data['receipt'])
+    queue.check_settlement(req, receipt)
+    return req, receipt, state, reason

@@ -316,6 +316,10 @@ def claim(db, target, now, *, allow_create, exclude, request_id=None, allowed, s
 
 def leased(db, target, rid, token, now, *, schedule_only=False):
     expire(db, target.epoch, now, schedule_only=schedule_only)
+    return require_lease(db, target, rid, token)
+
+
+def require_lease(db, target, rid, token):
     row = lookup(db, target.epoch, rid)
     if not isinstance(token, str) or not row["lease_token"] or not secrets.compare_digest(row["lease_token"], token):
         raise MobileError("claim_mismatch", 409)
@@ -375,8 +379,8 @@ def claim_callback(db, row, now, *, waiter_status):
     return True
 
 
-def settle(db: sqlite3.Connection, row, *, receipt: dict, state: str, reason: str | None, now: float):
-    """Called only after the typed receipt and its exact authenticated attempt pass validation."""
+def check_settlement(row, receipt):
+    """Read-only: suitable for re-evaluation after tentative operation writes roll back."""
     encoded = _json(receipt)
     if row['receipt'] is not None:
         # Historical receipts may use different JSON whitespace or key order.
@@ -390,10 +394,15 @@ def settle(db: sqlite3.Connection, row, *, receipt: dict, state: str, reason: st
             raise MobileError('private_storage_unavailable', 503) from None
         if saved_encoded != encoded:
             raise MobileError("receipt_conflict", 409)
-    elif row["state"] in PENDING or (row["state"] == "canceled" and row["operation"].endswith(".create")):
+    elif not (row['state'] in PENDING or (row['state'] == 'canceled' and row['operation'].endswith('.create'))):
+        raise MobileError('request_terminal', 410)
+    return encoded
+
+
+def settle(db: sqlite3.Connection, row, *, receipt: dict, state: str, reason: str | None, now: float):
+    encoded = check_settlement(row, receipt)
+    if row['receipt'] is None:
         db.execute("UPDATE channel_requests SET receipt=? WHERE id=?", (encoded, row["id"]))
         if row["state"] in PENDING:
             _end(db, row, state, reason, now, os_identifier=receipt.get('systemIdentifier'))
-    else:
-        raise MobileError("request_terminal", 410)
     return {"state": lookup(db, row["epoch"], row["id"])["state"]}
