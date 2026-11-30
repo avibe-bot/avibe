@@ -164,6 +164,27 @@ def test_publication_reoffers_unapproved_same_phone_connect(phones, displayed):
     assert p.acked(fresh) and not p.acked(third) and not p.acked(winner)
 
 
+def test_published_sibling_refuses_stale_sheet_after_another_observer_recovers(phones):
+    _, add = phones
+    p = add('member','same-install').enroll()
+    second_page = add('member','same-install')  # independent signed proof slot on this phone
+    assert second_page.device == p.device and second_page.viewer[3] != p.viewer[3]
+    winner = p.claim(p.enqueue(session='first'))
+    other = p.claim(p.enqueue(session='second'))
+    stale = second_page.approve(other,['sleep'])
+    gid = p.consume(winner,['steps'],p.approve(winner,['steps']))
+    with live_writer() as w:
+        w.recover(p.token,gid)
+    with pytest.raises(MobileError,match='source_changed'):
+        second_page.approve(other,['sleep'])
+    with pytest.raises(MobileError,match='source_changed'):
+        p.consume(other,['sleep'],stale)
+    new = p.claim(other['id'])
+    with pytest.raises(MobileError,match='source_changed'):
+        p.consume(new,['sleep'],stale)
+    assert p.consume(new,['sleep'],second_page.approve(new,['sleep'])) != gid
+
+
 def test_fully_covered_sibling_cancels_without_receipt_or_operation_change(phones):
     store, add = phones
     p = add('member','covered').enroll()

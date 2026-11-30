@@ -26,12 +26,18 @@ def _request(db, link, rid, now, *, lease=_SIGNED_PAGE):
     target = data.target(link)
     req = (queue.require_lease(db,target,rid,lease) if lease is not _SIGNED_PAGE else queue.lookup(
         db,target.epoch,rid,instance=target.instance,subject=target.subject,device_id=target.device_id))
-    if req['operation'] != 'health.connect' or not req['lease_token']:
+    if req['operation'] != 'health.connect':
         raise MobileError('claim_mismatch', 409)
     if req['created'] > now:
         raise MobileError('instance_eligibility_unavailable', 503)
     if req['state'] not in queue.PENDING or now >= req['deadline']:
         raise MobileError('request_terminal', 409)
+    if not req['lease_token']:
+        # A signed page on a previously shown, since invalidated offer needs
+        # the same reclaim signal as a stale decision before materialization.
+        if data.attempt(db,req)['displayed'] is not None:
+            raise MobileError('source_changed', 409)
+        raise MobileError('claim_mismatch', 409)
     return req
 
 
@@ -209,6 +215,14 @@ class _HealthWriter:
     def consume(self, token, rid, lease, additions, approval):
         link = self._native(token)
         code, replay = _known(self.reg,self.owner,link,approval,self.now)
+        if not replay:
+            issuer = registry.issuer(self.reg,self.owner.binding,link['subject'],code['issuer_sid'],self.now)
+            if issuer['device_id'] != link['device_id'] or code['request_id'] != rid:
+                raise MobileError('device_unauthorized', 401)
+            if code['challenge'] == 'superseded':
+                # Refuse this exact signed decision even after its lease was
+                # invalidated. Never accept current work through this branch.
+                raise MobileError('source_changed', 409)
         req = _request(self.private,link,rid,self.now,lease=lease)
         src = self._source()
         names = _names(additions)
@@ -217,11 +231,6 @@ class _HealthWriter:
                 raise MobileError('claim_mismatch', 409)
             self._active(src)
             return {'grant_id':src.grant.id}
-        issuer = registry.issuer(self.reg,self.owner.binding,link['subject'],code['issuer_sid'],self.now)
-        if issuer['device_id'] != link['device_id'] or code['request_id'] != rid:
-            raise MobileError('device_unauthorized', 401)
-        if code['challenge'] == 'superseded':
-            raise MobileError('source_changed', 409)
         scope, intent, existing = self._scope(src,link,req,names)
         if code['challenge'] is not None or type(code['grant_revision']) is not int or not sources.valid_digest(code['scope_digest']):
             raise MobileError('registry_unavailable', 503)

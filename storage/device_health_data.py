@@ -186,8 +186,9 @@ def display(db, req, generation):
             return lease
         # Signed page requests do not carry a lease. A stale native sheet must
         # never be able to consume the replacement sheet's approval.
-        lease = secrets.token_urlsafe(32)
-        queue.update_request(db, req, 'lease_token=?', (lease,))
+        if a['display_lease'] == lease:
+            lease = secrets.token_urlsafe(32)
+            queue.update_request(db, req, 'lease_token=?', (lease,))
     db.execute('UPDATE channel_health_attempts SET displayed=?,display_lease=? WHERE '+_ATTEMPT,
                (generation, lease, *attempt_key(req)))
     return lease
@@ -211,7 +212,9 @@ def reconcile_connects(db, target, now, *, confirmed, seq_floor):
         dedup = queue.request_dedup(target,req['operation'],args,req['session_id'])
         queue.update_request(db,req,"args=?,dedup=?,grant_revision=?,state='waiting_for_device',"
                              'lease_token=NULL,lease_until=NULL',(encode(args),dedup,target.grant_revision))
-        db.execute('UPDATE channel_health_attempts SET seq_floor=?,displayed=NULL,display_lease=NULL WHERE '+_ATTEMPT,
+        # Retain only the fact of the prior display so a late signed-page
+        # decision gets source_changed. It is not a lease on the new offer.
+        db.execute('UPDATE channel_health_attempts SET seq_floor=?,display_lease=NULL WHERE '+_ATTEMPT,
                    (seq_floor,*attempt_key(req)))
 
 
