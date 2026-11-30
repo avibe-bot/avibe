@@ -14,7 +14,7 @@ on:
       candidate_ref:
         description: "Candidate commit SHA or ref"
         required: false
-        default: "5cf8cd45bb9e63abe4a0f05e677b163329f348f9"
+        default: "65571b4ba20c9075db16af3319997e6b135bc4b0"
         type: string
       compare_preset:
         description: "Compare preset (tiny, medium, audit)"
@@ -44,7 +44,7 @@ jobs:
       contents: read
     env:
       BASE_REF: ${{ inputs.base_ref || '28852fd47830ef2dd5e6ab55e03e5e2f333b6a70' }}
-      CANDIDATE_REF: ${{ inputs.candidate_ref || '5cf8cd45bb9e63abe4a0f05e677b163329f348f9' }}
+      CANDIDATE_REF: ${{ inputs.candidate_ref || '65571b4ba20c9075db16af3319997e6b135bc4b0' }}
       COMPARE_PRESET: ${{ inputs.compare_preset || 'audit' }}
     steps:
       - name: Checkout harness branch
@@ -110,7 +110,7 @@ jobs:
           if-no-files-found: warn
 
   growth-series:
-    if: ${{ github.event_name == 'push' || inputs.run_growth }}
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_growth }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
