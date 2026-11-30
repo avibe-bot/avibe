@@ -94,8 +94,13 @@ def install(store: MobileStore) -> str:
             db.execute('ALTER TABLE channel_items ADD COLUMN origin_intent TEXT')
             db.execute('ALTER TABLE channel_items ADD COLUMN origin_session TEXT')
             db.execute('ALTER TABLE channel_items ADD COLUMN origin_request TEXT')
+        if 'legacy_identifier' not in item_columns:
+            db.execute('ALTER TABLE channel_items ADD COLUMN legacy_identifier TEXT')
+            # Released creates were not unique by intent. Only new channel creates
+            # are unique; ensure still searches *all* live siblings under its writer.
+            db.execute('DROP INDEX IF EXISTS chi_origin')
         db.execute("CREATE UNIQUE INDEX IF NOT EXISTS chi_origin ON channel_items(origin_intent) "
-                   "WHERE origin_intent IS NOT NULL AND state IN ('pending','set','unknown','canceling')")
+                   "WHERE legacy_identifier IS NULL AND origin_intent IS NOT NULL AND state IN ('pending','set','unknown','canceling')")
         db.execute("CREATE INDEX IF NOT EXISTS chi_ensure ON channel_items(origin_intent) WHERE state!='absent'")
         db.execute('CREATE INDEX IF NOT EXISTS chq_collect ON channel_requests(collect_at,id) WHERE collect_at IS NOT NULL')
         install_mixed_queue_objects(db)
@@ -461,7 +466,8 @@ def _create_decision(db, target, operation, args, session, now):
     managed = operation.endswith('.create') and session is not None
     dedup = request_dedup(target, operation, args, session)
     if managed:
-        match = next(_rows(db, "SELECT * FROM channel_items WHERE origin_intent=? AND state!='absent'", (dedup,)), None)
+        match = next(_rows(db, "SELECT * FROM channel_items WHERE origin_intent=? AND state!='absent' "
+                           "ORDER BY CASE state WHEN 'set' THEN 0 WHEN 'pending' THEN 1 ELSE 2 END,id LIMIT 1", (dedup,)), None)
         if match:
             _need(all(match[k] == v for k, v in _target_fields(target).items()) and match['origin_session'] == session and
                   match['capability'] == operation.partition('.')[0] and json.loads(match['args']) == args)

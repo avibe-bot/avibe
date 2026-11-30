@@ -561,6 +561,9 @@ def _end_functions(conn,binding,subject,device,now,sids,keep,actor,actor_subject
     pending = device_health_registry.queue_disconnect(conn, binding, subject, device, sids=sids,
                                                       remove_pairing=visible and not keep, codes_only=codes_only)
     if not keep:
+        if device_channel_release.SHIPS_V1:
+            from storage.device_legacy_attach import detach
+            detach(conn, binding, subject, device, now)
         conn.execute(settings.delete().where(settings.c.binding==binding,settings.c.subject==subject,settings.c.device_id==device))
     device_activity.record(conn,kind='signedOut',binding=binding,subject=subject,device=device,now=now,
                            actor=actor,actor_subject=actor_subject)

@@ -18,6 +18,7 @@ from core.handlers.device_schedule_admission import Admission, AcceptedReceipt, 
 from core.mobile_health_contract import MobileError, integer, object_fields, text
 from storage import device_channel_registry as links, device_request_store as queue, workbench_sessions_service as sessions
 from storage.resource_access_service import metadata_with_resource_user_context
+from storage import device_legacy_attach as legacy
 from storage import mobile_read_proof
 from storage.db import get_cached_sqlite_engine
 from storage.lock import MigrationFileLock, probe_lock_holder, remove_unheld_lock, try_shared_file_lease
@@ -487,6 +488,7 @@ def _create_schedule(stack, ctx, operation, args, device, until, receipt):
     cap = operation.split('.')[0]
     with _release(ctx=ctx, selected=device, receipt=receipt) as (db, private, owner, now, _):
         row, canonical = checked(lambda: _select_args(db, owner, now, device, cap, args, ctx.authority))
+        legacy.publish(db, private, owner, row, now)
         request, _ = queue.create(private, _target(row), operation, canonical, ctx.session_id, now, check=_check_for(row), metadata=metadata_with_resource_user_context(None, ctx.authority))
         public = queue.public(request)
         receipt.stage({'request':public})
@@ -533,7 +535,9 @@ def list_items(ctx, capability, *, device=None):
             if device is None and not _usable(row, now):
                 continue
             if device is None or row['device_id'] == device:
-                items.extend(queue.items(private, _target(_used(row)), capability, now))
+                row = _used(row)
+                legacy.publish(db, private, owner, row, now)
+                items.extend(queue.items(private, _target(row), capability, now))
         return {'items':items}
 
 
@@ -611,6 +615,11 @@ def _cancel_command(receipt, ctx, capability, item_id, device, until):
 def _cancel_schedule(stack, ctx, capability, item_id, device, until, receipt):
     text(item_id)
     with _release(ctx=ctx, existing_queue=True, receipt=receipt) as (db, private, owner, now, _):
+        target = device or legacy.cancel_target(db, private, owner, item_id, capability)
+        if target is not None:
+            for candidate in _rows(db, owner, now):
+                if candidate['device_id'] == target:
+                    legacy.publish(db, private, owner, _used(candidate), now)
         row = checked(lambda: _item_target(private, db, owner, now, device, capability, item_id))
         req, _ = queue.cancel_item(private, _target(row), capability, item_id, ctx.session_id, now, check=_check_for(row), metadata=metadata_with_resource_user_context(None, ctx.authority))
         public = AcceptedReceipt.facts(queue.public(req))

@@ -1,0 +1,68 @@
+"""Exercise the released writer, not a hand-built attempt table. Run only in a disposable home."""
+from datetime import datetime, timedelta, timezone
+import json
+import os
+from pathlib import Path
+import sys
+
+
+def main(tree, home):
+    assert Path.cwd() == Path.home() == home and Path(os.environ['AVIBE_HOME']) == home / 'instance'
+    sys.path.insert(0, str(tree))
+
+    def isolate(event, args):
+        if event in {'socket.connect', 'socket.getaddrinfo', 'subprocess.Popen', 'os.system'}:
+            raise PermissionError('no external effects')
+
+    sys.addaudithook(isolate)
+    from storage import device_registry as registry, system_schedule_service as service
+    from storage.db import get_cached_sqlite_engine
+    from storage.importer import ensure_sqlite_state
+    from storage.models import agent_sessions
+
+    assert Path(service.__file__).resolve().is_relative_to(tree)
+    ensure_sqlite_state()
+    engine = get_cached_sqlite_engine()
+    now = datetime.now(timezone.utc)
+    stamp = int(now.timestamp())
+    sid = 'signed'
+    identity = dict(browser_session_id=sid, sub='subject', auth_time=stamp, email='owner@example.invalid', exp=stamp+2000)
+    registry.record_session('binding', identity, 'owner', dict(kind='iphone_app'), expires_at=stamp+4000, now=stamp, fresh=True)
+    with engine.begin() as db:
+        db.execute(agent_sessions.insert().values(id='source',agent_backend='fixture',agent_variant='fixture',session_anchor='source',
+                   native_session_id='source',status='active',metadata_json='{}',created_at=now.isoformat(),updated_at=now.isoformat()))
+    session = dict(instance_id='instance', session_id='source')
+    phone = dict(instance_id='instance', device_id='ledger', now=now)
+    viewer = ('binding','subject',True,sid)
+    intent = dict(kind='alarm', title='Shared', time_zone='UTC', fire_at=(now+timedelta(days=1)).isoformat())
+    outputs = {}
+    # Nobody has reported an installation yet: one first claim must be promoted by the real registry writer.
+    for key in ('a','b','unregistered','late','removing','open'):
+        service.create_operation(**session, **intent, operation_id=key, now=now)
+        if key == 'open':
+            break
+        c = service.claim_next(**phone, device_viewer=None if key=='unregistered' else viewer)
+        request = c['request']
+        assert request['operationId'] == key
+        if key == 'late':
+            service.cancel_operation(**session, operation_id=key, now=now)
+        receipt = dict(contract=1, requestId=request['requestId'], operationId=key, kind='alarm', state='scheduled',
+                       systemIdentifier='os-'+key, fireAt=request['fireAt'], timeZone='UTC', authorization='authorized', error=None)
+        service.record_receipt(**phone, lease_token=c['leaseToken'], receipt=receipt)
+        outputs[key] = request['requestId']
+        if key == 'a':
+            assert registry.describe_self('binding','subject',sid,dict(installation_id='first',kind='iphone_app',
+                                          display_name='Shared name',schedule_alias='ledger'),stamp) == 200
+        if key == 'late':
+            removal = service.claim_next(**phone, device_viewer=viewer)
+            service.record_receipt(**phone, lease_token=removal['leaseToken'],receipt={**receipt,
+                    'requestId':removal['request']['requestId'],'state':'cancelled','systemIdentifier':None})
+    service.cancel_operation(**session,operation_id='removing',now=now)
+    assert service.claim_next(**phone,device_viewer=viewer,allow_create=False)['request']['operationId']=='removing'
+    # The unissued removal must not wipe out a confirmed set or reset its counter.
+    service.cancel_operation(**session,operation_id='a',now=now)
+    (home/'ids.json').write_text(json.dumps(outputs))
+
+
+if __name__ == '__main__':
+    main(*(Path(s).resolve() for s in sys.argv[1:]))
