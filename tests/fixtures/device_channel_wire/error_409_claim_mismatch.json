@@ -1,0 +1,30 @@
+{
+  "request": {
+    "body": {
+      "generation": 1,
+      "id": "dreq_a72396740f1077fc9b24c27f507c6ea3",
+      "item_id": "dreq_a72396740f1077fc9b24c27f507c6ea3",
+      "lease_token": "RR1Ua-9WCY6CXoVilliUUp5nYOXUeaxtMwKukJcdDgE",
+      "operation": "alarm.create",
+      "receipt": {
+        "authorization": "authorized",
+        "contract": 1,
+        "error": null,
+        "fireAt": "2026-11-30T13:00:00.000Z",
+        "kind": "alarm",
+        "operationId": "dreq_a72396740f1077fc9b24c27f507c6ea3",
+        "requestId": "dreq_a72396740f1077fc9b24c27f507c6ea3",
+        "state": "scheduled",
+        "systemIdentifier": "fixture-os-alarm-001",
+        "timeZone": "America/Los_Angeles"
+      }
+    },
+    "method": "POST",
+    "path": "/api/device/v1/requests/result"
+  },
+  "response": {
+    "code": "claim_mismatch",
+    "ok": false
+  },
+  "status": 409
+}

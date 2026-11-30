@@ -1,0 +1,25 @@
+{
+  "request": {
+    "body": {
+      "generation": 1,
+      "id": "dreq_bd41365282eea0107ac17081e41869ff",
+      "item_id": null,
+      "lease_token": "IhZNLyV8jDopWG8K-zhDoW57pJGfXCh8hHCYMhpkmu8",
+      "operation": "health.connect",
+      "receipt": {
+        "outcome": "succeeded",
+        "result": {
+          "metrics": {
+            "steps": "ok"
+          }
+        }
+      }
+    },
+    "method": "POST",
+    "path": "/api/device/v1/requests/result"
+  },
+  "response": {
+    "state": "done"
+  },
+  "status": 200
+}
