@@ -544,8 +544,16 @@ HEALTH = Capability(
     add_verbs=_health_verbs,
     request_next={
         "reason:link_revoked": _HEALTH_LINK_ENDED,
-        # Approval publishes the grant before the request completes, so a withdrawn connect may still have
-        # connected Health.
+        # Approval publishes the grant before the request completes, so a connect that ends without done
+        # (withdrawn, failed, expired) may still have connected Health.
+        "connect:failed": (
+            "The connect did not complete. If the user had already approved on {device}, Health may still be "
+            "connected: check `vibe device health status` before telling the user."
+        ),
+        "connect:expired": (
+            "The connect did not complete in time. If the user had already approved on {device}, Health may still "
+            "be connected: check `vibe device health status` before telling the user."
+        ),
         "connect:canceled": (
             "This connect request was withdrawn. If the user had already approved on {device}, Health may still "
             "be connected: check `vibe device health status`, and run `vibe device health disconnect` if syncing "

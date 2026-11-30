@@ -553,3 +553,13 @@ def test_connect_already_satisfied_says_so(monkeypatch, capsys):
     request = {"capability": "health", "operation": "health.connect", "state": "canceled",
                "reason": "already_connected", "notified": True, "device": "My iPhone"}
     assert "Another request already connected Health" in cli_device.next_for_request(cli_device.HEALTH, request)
+
+
+@pytest.mark.parametrize("state", ["failed", "expired", "canceled"])
+def test_a_health_connect_that_did_not_finish_may_still_have_connected(state):
+    """Approval publishes the grant before the request ends: these texts must not say nothing changed."""
+
+    request = {"capability": "health", "operation": "health.connect", "state": state, "notified": True,
+               "device": "My iPhone"}
+    text = cli_device.next_for_request(cli_device.HEALTH, request)
+    assert "vibe device health status" in text and "nothing changed" not in text
