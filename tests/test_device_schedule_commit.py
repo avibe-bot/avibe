@@ -339,6 +339,17 @@ def test_recovery_checks_main_witness_first(flow,monkeypatch):
         recovery.next_wake(time.time())
 
 
+def test_cancel_item_withdraws_unleased_create_without_returning_intent(flow):
+    ctx, _, _, _ = flow
+    request = create(ctx)
+    withdrawn = devices.cancel_item(ctx, 'alarm', request['id'], device='phone')['request']
+    assert withdrawn == {**{k:request[k] for k in ('id','operation','capability','device_id','device','notified')},
+                         'state':'canceled'}
+    with MobileStore(existing_only=True).transaction(read_only=True) as db:
+        row = queue.lookup(db, db.execute('SELECT epoch FROM channel_epochs').fetchone()[0], request['id'])
+        assert (row['lease_token'], row['continuation']) == (None, 'consumed')
+
+
 def test_committed_withdrawal_returns_id_and_keeps_prior_item_state(flow,monkeypatch):
     ctx, _, _, post = flow
     request = create(ctx)
