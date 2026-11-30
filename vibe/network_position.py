@@ -3,11 +3,9 @@
 from __future__ import annotations
 
 from enum import Enum
-from functools import lru_cache
-from pathlib import Path
 
 from config import paths
-from config.v2_config import V2Config, config_recovery_refusal
+from config.v2_config import NetworkConfigSnapshot, V2Config, config_recovery_refusal
 
 
 class BindingState(Enum):
@@ -28,7 +26,7 @@ def _reset_absent() -> bool:
     return False
 
 
-def binding_state(config: V2Config | None) -> BindingState:
+def binding_state(config: V2Config | NetworkConfigSnapshot | None) -> BindingState:
     if config is None or config_recovery_refusal(config, "remote_access") or not _reset_absent():
         return BindingState.UNAVAILABLE
     cloud = getattr(getattr(config, "remote_access", None), "vibe_cloud", None)
@@ -41,24 +39,10 @@ def binding_state(config: V2Config | None) -> BindingState:
     return BindingState.UNBOUND
 
 
-@lru_cache(maxsize=1)
-def _config_revision(path: Path, revision: tuple[int, ...]) -> V2Config:
-    # Used only by read-only admission code. Never return this shared object to
-    # a mutator or persist it. Exceptions are not memoized.
-    return V2Config.load(path)
-
-
-def position_snapshot() -> tuple[V2Config | None, BindingState]:
-    """One stat per atomic-config revision check, one load per file version.
-
-    The revision is sampled BEFORE the load. Concurrent atomic replacement
-    invalidates it on the next call even if publication raced this read. Reset
-    intent is checked separately every time, never reused from the cache.
-    """
+def position_snapshot() -> tuple[NetworkConfigSnapshot | None, BindingState]:
+    """Share only immutable file inputs. Observe reset intent on every call."""
     try:
-        path = paths.get_config_path()
-        stat = path.stat()
-        config = _config_revision(path, (stat.st_dev, stat.st_ino, stat.st_ctime_ns, stat.st_mtime_ns, stat.st_size))
+        config = V2Config.read_network()
         return config, binding_state(config)
     except Exception:
         # An unreadable snapshot is an admission result, also for an idle

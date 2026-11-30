@@ -39,6 +39,8 @@ from storage.migration_policy import classify_migration, declared_migration_epoc
 from storage.lock import MigrationFileLock, migration_lock_path_for
 
 
+_SOURCE_ROOT = Path(__file__).resolve().parents[1]
+
 logger = logging.getLogger(__name__)
 
 # Alembic's EnvironmentContext installs module-level proxies while an upgrade
@@ -824,19 +826,20 @@ def ensure_background_indexes(db_path: Path | None = None) -> None:
             conn.commit()
 
 
-def guard_source_checkout_default_state_migration(db_path: Path) -> None:
+def guard_source_checkout_default_state_migration(db_path: Path | None = None) -> None:
     if _env_flag_enabled(ALLOW_DEV_STATE_MIGRATION_ENV):
         return
     if not _running_from_source_checkout():
         return
+    if db_path is None:
+        db_path = paths.get_sqlite_state_path()
     if not _is_default_user_state_db(db_path):
         return
 
-    source_root = Path(__file__).resolve().parents[1]
     raise UnsafeDefaultStateMigrationError(
         "Refusing to run SQLite migrations from an Avibe source checkout "
         f"against the default user state DB at {db_path.expanduser().resolve()}. "
-        f"Source root: {source_root}. "
+        f"Source root: {_SOURCE_ROOT}. "
         "Set AVIBE_HOME to an isolated development directory before running "
         "worktree/source CLI commands. If you intentionally need to migrate the "
         f"default local state from source, set {ALLOW_DEV_STATE_MIGRATION_ENV}=1."
@@ -844,12 +847,11 @@ def guard_source_checkout_default_state_migration(db_path: Path) -> None:
 
 
 def guard_source_checkout_default_state_bootstrap() -> None:
-    guard_source_checkout_default_state_migration(paths.get_sqlite_state_path())
+    guard_source_checkout_default_state_migration()
 
 
 def _running_from_source_checkout() -> bool:
-    source_root = Path(__file__).resolve().parents[1]
-    return (source_root / "pyproject.toml").exists() and (source_root / "storage" / "migrations.py").exists()
+    return (_SOURCE_ROOT / "pyproject.toml").exists() and (_SOURCE_ROOT / "storage" / "migrations.py").exists()
 
 
 def _is_default_user_state_db(db_path: Path) -> bool:

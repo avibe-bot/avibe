@@ -782,7 +782,7 @@ async def test_disabled_disk_observer_skips_unchanged_reads_and_retries_replacem
 
     polls = reads = 0
     fail_next = False
-    real_read = v2_config.read_snapshot
+    real_read = v2_config.open_snapshot
     real_poll = DirectAccessLifecycle._load_config
 
     def read(*args, **kwargs):
@@ -799,7 +799,7 @@ async def test_disabled_disk_observer_skips_unchanged_reads_and_retries_replacem
         return real_poll(*args, **kwargs)
 
     monkeypatch.setattr(module, 'CONFIG_POLL_INTERVAL_SECONDS', 0.01)
-    monkeypatch.setattr(v2_config, 'read_snapshot', read)
+    monkeypatch.setattr(v2_config, 'open_snapshot', read)
     monkeypatch.setattr(DirectAccessLifecycle, '_load_config', poll)
     async with _owner(config, reports, config_loader=None) as (owner, *_):
         await _wait(lambda: polls >= 4)

@@ -6,6 +6,7 @@ import json
 import pytest
 from sqlalchemy import select
 
+from config import paths
 from config.v2_config import V2Config
 from storage import resource_access_service
 from storage.background import SQLiteBackgroundTaskStore
@@ -265,7 +266,7 @@ def test_show_page_instance_ownership_fence_survives_config_failure(
     def fail_load(_cls, *_args, **_kwargs):
         raise OSError("config unavailable")
 
-    monkeypatch.setattr(V2Config, "load", classmethod(fail_load))
+    monkeypatch.setattr(V2Config, "read_network", classmethod(fail_load))
 
     resolved = permissions.resolve_current_instance_ownership()
     assert resolved["mode"] == permissions.SHOW_PAGE_OWNERSHIP_CONFIGURATION_UNAVAILABLE
@@ -595,7 +596,7 @@ def test_explicit_deferred_context_requires_current_pairing(
         def fail_load(_cls, *_args, **_kwargs):
             raise OSError("config unavailable")
 
-        monkeypatch.setattr(V2Config, "load", classmethod(fail_load))
+        monkeypatch.setattr(V2Config, "read_network", classmethod(fail_load))
 
     context = resource_access_service.ResourceUserContext(
         subject="personal-user",
@@ -2119,18 +2120,8 @@ def test_recovered_config_is_unavailable_and_does_not_seal_legacy_snapshots(
     try:
         _seed_legacy_scheduled_task(store, definition_id="legacy-task", snapshot=legacy_snapshot)
 
-        class Recovered:
-            load_warnings = ("invalid json recovered to defaults",)
-            class remote_access:
-                class vibe_cloud:
-                    instance_id = ""
-                    instance_kind = ""
-                    enabled = False
-                    @staticmethod
-                    def runtime_credentials():
-                        return None
-
-        monkeypatch.setattr(V2Config, "load", staticmethod(lambda: Recovered()))
+        config_path = paths.get_config_path()
+        config_path.write_bytes(b'{"unfinished":')
         from storage.importer import _run_sqlite_data_migrations
 
         with engine.begin() as connection:
@@ -2143,10 +2134,8 @@ def test_recovered_config_is_unavailable_and_does_not_seal_legacy_snapshots(
             payload = json.loads(marker)
             assert payload.get("state") != "sealed_unattributed"
 
-        # Repair: restore a real pairing and migrate.
-        monkeypatch.undo()
-        monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "home"))
-        _paired_cloud_config(tmp_path)
+        # Repair the actual unreadable file, without restarting the reader.
+        config.save()
         with engine.begin() as connection:
             _seed_ready_binding(connection, instance_id="same-instance", instance_kind="personal")
             repaired = _migration_counts(_run_sqlite_data_migrations(connection))
@@ -2437,7 +2426,7 @@ def test_unrelated_section_load_warning_does_not_make_pairing_unavailable(
                 def runtime_credentials():
                     return ("https://backend.test", "same-instance", "instance-secret")
 
-    monkeypatch.setattr(V2Config, "load", staticmethod(lambda **kwargs: IntactPairing()))
+    monkeypatch.setattr(V2Config, "read_network", staticmethod(lambda: IntactPairing()))
     state = resource_access_service._configured_resource_state()
     assert state.status == "ready"
     assert state.instance_id == "same-instance"
