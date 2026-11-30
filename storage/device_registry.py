@@ -540,18 +540,16 @@ def list_devices(binding, subject, *, owner, caller, now, paths=None, conn=None)
     # address, sign-in time, push subscription or current login role.
     if device_channel_release.SHIPS_V1 and owner and binding and not binding_retired(conn, binding):
         from storage import device_channel_registry as channel
-        active = select(channel.links.c.device_id, channel.links.c.subject, channel.links.c.display_name,
-                        channel.links.c.epoch, channel.links.c.last_seen).where(
-            channel.links.c.binding == binding, channel.links.c.revoked_at.is_(None),
-            channel.links.c.credential_hash.is_not(None), channel.links.c.last_seen > now - channel.IDLE)
+        c = channel.links.c
+        predicate = (c.binding == binding) & c.credential_hash.is_not(None)
         if caller:
-            active = active.where(channel.links.c.subject == subject)
-        for linked in conn.execute(active):
-            if not channel.usable_epoch(linked.epoch) or channel.idle_cutoff(linked.last_seen, now) is None:
+            predicate &= c.subject == subject
+        for linked in channel.read_links(conn, predicate, now):
+            if linked['link_state'] != 'usable':
                 continue
-            grouped.setdefault(linked.device_id, dict(
-                id=linked.device_id, kind='iphone_app', display_name=linked.display_name or 'iPhone',
-                account={'subject': linked.subject, 'email': '', 'login_role': None},
+            grouped.setdefault(linked['device_id'], dict(
+                id=linked['device_id'], kind='iphone_app', display_name=linked['display_name'] or 'iPhone',
+                account={'subject': linked['subject'], 'email': '', 'login_role': None},
                 app_version=None, system_version=None, signed_in_at=None, last_active_at=None,
                 current_path=None, current=False, push_only=False, capabilities={'push_enabled': False},
             ))
@@ -711,6 +709,6 @@ def sign_out(binding, subject, *, owner, caller, device_id, now, lifetime, host_
             conn.execute(sessions.delete().where(stmt.whereclause))
         prune(conn, now)
     if retired_channel_devices is not None:
-        retired_channel_devices.update(row.device_id for row in retired)
+        retired_channel_devices.update(row['device_id'] for row in retired)
     deferred = device_health_registry.finish_pending(get_cached_sqlite_engine(), pending)
     return ids, visible_count, results, deferred

@@ -408,8 +408,8 @@ def validate_schedule_proof_locked(config, registry_conn, *, health_conn=None) -
             age = _age(record)
             return None if age is None else ScheduleOwnerProof(scope[0], scope[2], scope[1], record['subject'], age,
                 *record['witness'], cutoff, record['verified'], record['pid'], record['generation'])
-        except DBAPIError:
-            return None  # The caller owns the transaction and its rollback.
+        except (DBAPIError, MobileError):
+            return None  # A failed evidence read is a proof miss; caller owns rollback.
     if health_conn is None or not health_conn.in_transaction:
         return None
     scope = _scope(V2Config.load())  # Caller may have loaded its config before acquiring the fence.

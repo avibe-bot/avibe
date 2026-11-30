@@ -238,15 +238,20 @@ def test_existing_registry_paths_use_only_legacy_sql(engine, monkeypatch, ships,
         assert statements == []
         return
     assert statements
-    # These SQLAlchemy statements need only ordinary SELECT/UPDATE and conjunctions.
-    # A new clause/function/operator (not just RETURNING) requires compatibility review.
-    column = r'device_channel_(?:links|codes)\.[a-z_]+'
-    predicate = rf'{column} (?:= \?|!= \?|> \?|is (?:not )?null)'
-    where = rf' where {predicate}(?: and {predicate})*'
-    allowed = [rf'select {column}(?:, {column})* from device_channel_links' + where,
-               r'update device_channel_links set credential_hash=\?, revoked_at=\?, grant_revision=\(device_channel_links\.grant_revision \+ \?\), grant_id=\?, poll_id=\?, poll_until=\?' + where,
-               r'update device_channel_codes set digest=\?' + where]
-    assert all(any(re.fullmatch(pattern, sql) for pattern in allowed) for sql in statements), statements
+    # Positive vocabulary for the actual statements, not a blacklist of modern
+    # syntax. Permit the reader's CASE projection / EXISTS subqueries and the
+    # revoke writer's correlated EXISTS, but not CTEs, windows or RETURNING.
+    tables = {'device_channel_codes', 'device_channel_links', 'state_meta', 'anon_1'}
+    columns = {*r.links.c.keys(), *r.codes.c.keys(), 'key', '"key"', 'link_state'}
+    words = set('select from where and or not is null exists update set case when then else end '
+                'as cast blob order by asc in like glob typeof length instr char substr'.split())
+    for sql in statements:
+        tokens = re.findall(r'''"key"|'(?:[^']|'')*'|[a-z_][a-z_0-9]*|[0-9]+|!=|<=|>=|\|\||[().,?+*=<>]|\s+|.''', sql)
+        assert ''.join(tokens) == sql
+        assert all(t.isspace() or t.startswith("'") or t.isdecimal() or t in words | tables | columns
+                   or t in {'!=', '<=', '>=', '||', '(', ')', '.', ',', '?', '+', '*', '=', '<', '>'}
+                   for t in tokens), sql
+        assert sql.startswith(('select ', 'update device_channel_codes set ', 'update device_channel_links set '))
 
 
 def test_ordinary_signout_without_a_channel_link(engine):

@@ -74,7 +74,7 @@ def test_settlement_before_wait_reservation(flow, monkeypatch, entry, prior, bud
         with MobileStore(existing_only=True).transaction() as db:
             db.execute('UPDATE channel_requests SET continuation=?,waiter=? WHERE id=?',
                        ('claimed' if prior == 'claimed' else 'pending',
-                        'other' if prior == 'other_waiter' else None, req['id']))
+                        'a' * 32 if prior == 'other_waiter' else None, req['id']))
     if budget == 'elapsed':
         original = service._reserve_wait
         def after_contention(stack, db, row, request, caller, until):
@@ -449,9 +449,7 @@ def test_cancel_item_withdraws_unleased_create_without_returning_intent(flow):
 def test_committed_withdrawal_returns_id_and_keeps_prior_item_state(flow,monkeypatch):
     ctx, _, _, post = flow
     request = create(ctx)
-    with MobileStore(existing_only=True).transaction() as db:
-        row = db.execute('SELECT * FROM channel_requests').fetchone()
-        queue._end(db,row,'done',None,time.time())
+    assert post(routes.RESULT_PATH, retained_result(post)).json() == {'state': 'done'}
     removal = devices.cancel_item(ctx,'alarm',request['id'])['request']
     monkeypatch.setattr(service,'_schedule_changed',lambda:(_ for _ in ()).throw(OSError('unavailable')))
     answer = devices.cancel_request(ctx,removal['id'])['request']

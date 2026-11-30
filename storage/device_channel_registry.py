@@ -8,7 +8,11 @@ import hashlib
 import re
 import secrets
 
-from sqlalchemy import and_, func, or_, select
+import sqlite3
+import math
+from sqlalchemy import and_, case, func, literal_column, or_, select
+from sqlalchemy.dialects import sqlite
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.dialects.sqlite import insert
 
 from core.mobile_health_contract import MobileError
@@ -120,6 +124,77 @@ def require_idle_cutoff(last_seen, now):
     return cutoff
 
 
+_UNSPECIFIED = object()
+
+
+def read_links(conn, predicate, now, *, expected_epoch=_UNSPECIFIED, witness=False):
+    """Classify on the caller's physical snapshot; never decode an unclassified epoch.
+
+    An exact lookup is keyed by the credential or device, not its expected epoch.
+    The witness scan alone may discard non-usable rows before its ordered LIMIT.
+    """
+    c = links.c
+    epoch_ok = literal_column('(' + USABLE_EPOCH_SQL + ')')
+    from storage.models import state_meta
+    ended = or_(c.revoked_at.is_not(None), select(state_meta.c.key).where(
+        state_meta.c.key == 'remote_access.retired_registry.v1:' + c.binding).exists())
+    invalid = or_(~epoch_ok, func.typeof(c.last_seen) != 'integer', c.last_seen < 0,
+                  c.last_seen > now + LAST_SEEN_FUTURE_TOLERANCE)
+    if expected_epoch is not _UNSPECIFIED:
+        if usable_epoch(expected_epoch):
+            ended = or_(ended, and_(epoch_ok, c.epoch != expected_epoch))
+        else:
+            invalid = True
+    state = case((ended, 'ended'), (invalid, 'indeterminate'),
+                 (c.last_seen <= now - IDLE, 'idle-expired'), else_='usable').label('link_state')
+    classified = select(*c, state).where(predicate)
+    if witness:
+        classified = classified.with_hint(links, 'INDEXED BY ix_dcl_proof_witness', dialect_name='sqlite').where(
+            c.revoked_at.is_(None), c.credential_hash.is_not(None), c.last_seen > now-IDLE)
+    q = classified.subquery().c
+    fields = [q.device_id, q.link_state]
+    for name in c.keys():
+        if name == 'device_id':
+            continue
+        value = q[name]
+        if name == 'poll_id':
+            # Protect even TEXT containing undecodable bytes. Only our two prefixes and hex suffix can pass.
+            value = case((and_(func.typeof(value) == 'text', or_(value.like('all:%'), value.like('remove:%')),
+                               func.instr(value, func.char(0)) == 0,
+                               ~func.substr(value, func.instr(value, ':')+1).op('GLOB')('*[^0-9a-f]*'),
+                               func.length(func.substr(value, func.instr(value, ':')+1)) == 32), value))
+        elif name == 'poll_until':
+            value = case((func.typeof(value).in_(('integer','real')), value))
+        fields.append(case((q.link_state == 'usable', value)).label(name))
+    stmt = select(*fields)
+    if witness:
+        stmt = stmt.where(q.link_state == 'usable').order_by(q.last_seen.desc()).limit(1)
+    else:
+        stmt = stmt.order_by(q.device_id)
+    try:
+        if isinstance(conn, sqlite3.Connection):
+            compiled = stmt.compile(dialect=sqlite.dialect(paramstyle='named'), compile_kwargs={'render_postcompile': True})
+            rows = (dict(zip((f.name for f in fields), row)) for row in conn.execute(str(compiled), compiled.params))
+        else:
+            rows = conn.execute(stmt).mappings()
+        result = []
+        for row in rows:
+            if row['link_state'] != 'usable':
+                result.append({'device_id': row['device_id'], 'link_state': row['link_state']})
+                continue
+            row = dict(row)
+            # A newly installed poll has an id but no expiry until its worker
+            # attaches. It owns the reservation, not live reach, in that interval.
+            if not (row['poll_id'] and re.fullmatch(r'(?:all|remove):[0-9a-f]{32}', row['poll_id'])):
+                row['poll_id'] = None
+            if row['poll_until'] is not None and not math.isfinite(row['poll_until']):
+                row['poll_until'] = None
+            result.append(row)
+        return result
+    except (sqlite3.Error, DBAPIError, UnicodeError):
+        raise MobileError('instance_eligibility_unavailable', 503) from None
+
+
 def active_link_locked(conn, **scope) -> bool:
     return active_link_idle_cutoff_locked(conn, **scope) is not None
 
@@ -128,22 +203,10 @@ def active_link_idle_cutoff_locked(conn, *, instance_id, binding, owner_subject,
     """Indexed proof eligibility under the caller's existing registry transaction; never mint a proof here."""
     if not (instance_id and binding and owner_subject and pairing_epoch):
         return None
-    # Both raw read-only CLI snapshots and SQLAlchemy serving transactions use
-    # this predicate on the caller's connection. Never open a second snapshot.
-    execute = getattr(conn, 'exec_driver_sql', None) or conn.execute
-    sql = ('SELECT last_seen FROM device_channel_links WHERE binding=? AND instance_id=? AND subject=? AND pairing_epoch=? '
-           'AND revoked_at IS NULL AND credential_hash IS NOT NULL AND last_seen>? '
-           f'AND {USABLE_LAST_SEEN_SQL} AND {USABLE_EPOCH_SQL} AND NOT EXISTS (SELECT 1 FROM state_meta WHERE key=?)')
-    args = [binding, instance_id, owner_subject, pairing_epoch, now - IDLE, now + LAST_SEEN_FUTURE_TOLERANCE,
-            'remote_access.retired_registry.v1:' + binding]
-    if device_id is not None:
-        sql += ' AND device_id=?'
-        args.append(device_id)
-    if epoch is not None:
-        sql += ' AND epoch=?'
-        args.append(epoch)
-    row = execute(sql + ' LIMIT 1', tuple(args)).fetchone()
-    return None if row is None else idle_cutoff(row[0], now)
+    key = scoped(links, Owner(binding, instance_id, owner_subject, pairing_epoch), device_id)
+    rows = read_links(conn, key & (links.c.pairing_epoch == pairing_epoch) & links.c.credential_hash.is_not(None),
+                      now, expected_epoch=epoch if epoch is not None else _UNSPECIFIED, witness=device_id is None)
+    return next((r['last_seen'] + IDLE for r in rows if r['link_state'] == 'usable'), None)
 
 
 def known_code(conn, raw, now, kind='link'):
@@ -156,17 +219,17 @@ def known_code(conn, raw, now, kind='link'):
 
 def known_device(conn, credential, now):
     key = digest(credential)
-    row = conn.execute(select(links).where(links.c.credential_hash == key)).mappings().first()
-    if not row:
+    rows = read_links(conn, links.c.credential_hash == key, now)
+    if not rows:
         # Only recognized, previously issued credentials get a revocation answer.
         state = conn.scalar(select(digests.c.state).where(digests.c.digest == key))
         if state in {'installed', 'retired'}:
             raise MobileError('link_revoked', 403)
         raise MobileError('unknown_credential', 401)
-    if row['revoked_at'] is not None or device_registry.binding_retired(conn, row['binding']):
-        raise MobileError('link_revoked', 403)
-    require_epoch(row['epoch'])
-    if require_idle_cutoff(row['last_seen'], now) <= now:
+    row, = rows
+    if row['link_state'] == 'indeterminate':
+        raise MobileError('instance_eligibility_unavailable', 503)
+    if row['link_state'] != 'usable':
         raise MobileError('link_revoked', 403)
     return row
 
@@ -194,12 +257,15 @@ def issuer(conn, owner, sid, now):
 
 def issue(conn, owner, sid, now, *, challenge=None, consent=None, rotate=False):
     device = issuer(conn, owner, sid, now)['device_id']
-    link = conn.execute(select(links).where(scoped(links, owner, device))).mappings().first()
-    if link and link['revoked_at'] is None:
-        require_epoch(link['epoch'])
-    if link and link['revoked_at'] is None and require_idle_cutoff(link['last_seen'], now) <= now:
-        revoke(conn, scoped(links, owner, device), now)
-        link = conn.execute(select(links).where(scoped(links, owner, device))).mappings().one()
+    key = scoped(links, owner, device)
+    rows = read_links(conn, key, now)
+    link = rows[0] if rows else None
+    if link and link['link_state'] == 'indeterminate':
+        raise MobileError('instance_eligibility_unavailable', 503)
+    if link and link['link_state'] == 'idle-expired':
+        revoke(conn, key, now)
+    if link and link['link_state'] != 'usable':
+        link = None
     kind = 'link' if consent is None else 'consent'
     key = and_(codes.c.issuer_sid == sid, codes.c.kind == kind)
     recent = conn.execute(select(codes.c.window_start, codes.c.issued).where(key)).first()
@@ -208,11 +274,11 @@ def issue(conn, owner, sid, now, *, challenge=None, consent=None, rotate=False):
         raise MobileError('link_rate_limited', 429)
     if consent is None and (not isinstance(challenge, str) or not TOKEN.fullmatch(challenge)):
         raise MobileError('invalid_payload')
-    if consent is not None and (not link or link['revoked_at'] is not None):
+    if consent is not None and not link:
         raise MobileError('device_revoked', 403)
     raw = secrets.token_urlsafe(32)
     if consent is None:
-        if link and link['revoked_at'] is None and not rotate:
+        if link and not rotate:
             raise MobileError('link_exists', 409)
         candidate_digest = base64.urlsafe_b64decode(challenge + '=').hex()
         if base64.urlsafe_b64encode(bytes.fromhex(candidate_digest)).decode().rstrip('=') != challenge:
@@ -262,15 +328,20 @@ def redeem(conn, owner, code_value, candidate, prior, now):
     if installation['device_id'] != code['device_id']:
         raise MobileError('device_unauthorized', 401)
     key = scoped(links, owner, installation['device_id'])
-    old = conn.execute(select(links).where(key)).mappings().first()
+    current = read_links(conn, key, now)
+    old = current[0] if current else None
+    if old and old['link_state'] == 'indeterminate':
+        raise MobileError('instance_eligibility_unavailable', 503)
+    if old and old['link_state'] == 'idle-expired':
+        raise MobileError('device_revoked', 403)
+    if old and old['link_state'] == 'ended':
+        old = None
     if (old['epoch'] if old else None, old['credential_hash'] if old else None) != (code['epoch'], code['prior_digest']):
         raise MobileError('link_changed', 409)
     reservation = conn.execute(select(digests).where(digests.c.digest == candidate_digest)).mappings().first()
     if not reservation or reservation['state'] != 'open' or reservation['admission_hash'] != code['digest']:
         raise MobileError('admission_closed', 409)
-    active = old and old['revoked_at'] is None
-    if active and require_idle_cutoff(old['last_seen'], now) <= now:
-        raise MobileError('device_revoked', 403)
+    active = old is not None
     if active:
         require_owner(old, owner)
     epoch = old['epoch'] if active else secrets.token_hex(16)
@@ -331,11 +402,11 @@ def end_signed_scope(conn, binding, subject, *, owner, caller, device_id, keeper
 def revoke(conn, predicate, now):
     """Registry write commits before private cleanup. Returned epochs identify only the retired work."""
     match = and_(predicate, links.c.revoked_at.is_(None))
-    rows = conn.execute(select(links.c.binding, links.c.subject, links.c.device_id, links.c.epoch).where(match)).all()
-    if rows:
-        conn.execute(links.update().where(match).values(revoked_at=now, poll_id=None, poll_until=None,
-                     grant_id=None, grant_revision=links.c.grant_revision+1, credential_hash=None))
-    for row in rows:
-        conn.execute(codes.update().where(codes.c.binding == row.binding, codes.c.subject == row.subject,
-                                         codes.c.device_id == row.device_id).values(digest=None))
+    rows = read_links(conn, match, now)
+    # Invalidate the paired codes even when no private cleanup epoch can be trusted.
+    affected = select(links.c.device_id).where(match, links.c.binding == codes.c.binding,
+                    links.c.subject == codes.c.subject, links.c.device_id == codes.c.device_id).exists()
+    conn.execute(codes.update().where(affected).values(digest=None))
+    conn.execute(links.update().where(match).values(revoked_at=now, poll_id=None, poll_until=None,
+                 grant_id=None, grant_revision=links.c.grant_revision+1, credential_hash=None))
     return rows

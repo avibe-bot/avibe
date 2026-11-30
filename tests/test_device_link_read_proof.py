@@ -425,8 +425,15 @@ def test_link_first_elects_only_one_health_followup(channel, store, monkeypatch,
 def test_witness_selection_is_scoped_index_range(channel):
     cfg, _, _ = channel
     with get_cached_sqlite_engine(read_only=True).connect() as db:
-        details = ' '.join(r[-1] for r in db.exec_driver_sql('EXPLAIN QUERY PLAN ' + links._WITNESS,
-            (device_binding(cfg), cfg.remote_access.vibe_cloud.instance_id, pairing_epoch(cfg), 0, int(time.time()))))
+        seen = []
+        raw = db.connection.driver_connection
+        raw.set_trace_callback(seen.append)
+        try:
+            links._select(db, (cfg.remote_access.vibe_cloud.instance_id, pairing_epoch(cfg), device_binding(cfg)))
+        finally:
+            raw.set_trace_callback(None)
+        stmt, = [sql for sql in seen if 'FROM device_channel_links' in sql]
+        details = ' '.join(r[-1] for r in db.exec_driver_sql('EXPLAIN QUERY PLAN ' + stmt))
     assert ('SEARCH device_channel_links USING INDEX ix_dcl_proof_witness '
             '(binding=? AND instance_id=? AND pairing_epoch=? AND revoked_at=? AND last_seen>?') in details
     assert 'TEMP B-TREE' not in details

@@ -16,17 +16,13 @@ import time
 
 from config.v2_config import V2Config, config_file_lock
 from storage import mobile_read_proof as proof
-from storage.device_channel_registry import (IDLE, LAST_SEEN_FUTURE_TOLERANCE, USABLE_LAST_SEEN_SQL, USABLE_EPOCH_SQL,
-                                            active_link_locked, active_link_idle_cutoff_locked)
+from storage import device_channel_registry as registry
+from storage.device_channel_registry import active_link_locked, active_link_idle_cutoff_locked
 
 
-_WITNESS = f'''SELECT subject,device_id,epoch FROM device_channel_links INDEXED BY ix_dcl_proof_witness
-    WHERE binding=? AND instance_id=? AND pairing_epoch=? AND revoked_at IS NULL
-    AND credential_hash IS NOT NULL AND last_seen>? AND {USABLE_LAST_SEEN_SQL} AND {USABLE_EPOCH_SQL} ORDER BY last_seen DESC LIMIT 1'''
-
-
-def _sql(conn, stmt, args):
-    return (getattr(conn, 'exec_driver_sql', None) or conn.execute)(stmt, args)
+def _pool_scope(scope):
+    c = registry.links.c
+    return (c.binding == scope[2]) & (c.instance_id == scope[0]) & (c.pairing_epoch == scope[1])
 
 
 def _active(reg, scope, subject, device, epoch):
@@ -35,11 +31,8 @@ def _active(reg, scope, subject, device, epoch):
 
 
 def _select(reg, scope):
-    now = int(time.time())
-    row = _sql(reg, _WITNESS, (scope[2], scope[0], scope[1], now - IDLE, now + LAST_SEEN_FUTURE_TOLERANCE)).fetchone()
-    if row and _active(reg, scope, *row):
-        return tuple(row)
-    return None
+    rows = registry.read_links(reg, _pool_scope(scope), int(time.time()), witness=True)
+    return next(((r['subject'], r['device_id'], r['epoch']) for r in rows), None)
 
 
 @proof._optional
@@ -55,11 +48,11 @@ def has_witness():
 def _grant(reg, scope, subject, mid):
     # A separate phone may be the scheduling witness. Pin the actual producing
     # phone's management epoch AND the grant id/revision; subject alone is not consent.
-    row = _sql(reg, 'SELECT device_id,epoch,grant_id,grant_revision FROM device_channel_links '
-               'WHERE health_device_id=? AND grant_id IS NOT NULL', (mid,)).fetchone()
-    if row and _active(reg, scope, subject, row[0], row[1]):
-        return list(row)
-    return None
+    c = registry.links.c
+    rows = registry.read_links(reg, _pool_scope(scope) & (c.subject == subject) & (c.health_device_id == mid)
+                               & c.grant_id.is_not(None) & c.credential_hash.is_not(None), time.time())
+    return next(([r[k] for k in ('device_id','epoch','grant_id','grant_revision')] for r in rows
+                 if r['link_state'] == 'usable'), None)
 
 
 def well_formed(record):

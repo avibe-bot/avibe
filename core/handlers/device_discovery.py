@@ -73,10 +73,7 @@ def list_devices(ctx):
             if links.device_registry.binding_retired(db, binding) or (auth.is_remote and auth.instance_id != instance):
                 raise MobileError('instance_access_forbidden', 403)
             now = int(time.time())
-            active = db.scalar(select(links.links.c.device_id).where(links.links.c.binding == binding,
-                links.links.c.instance_id == instance, links.links.c.pairing_epoch == pairing,
-                links.links.c.credential_hash.is_not(None), links.links.c.revoked_at.is_(None),
-                links.not_proven_idle(now)).limit(1)) is not None
+            active = bool(service._local_links(db, instance, binding, pairing, now))
             phones = _signed(db, binding, now, auth.subject) if not active and auth.is_remote and auth.is_instance_owner else {}
     if active:
         with service._release(ctx=ctx, registry_only=True) as (db, _, owner, now, _):

@@ -362,7 +362,7 @@ def test_retire_delayed_epoch_after_relink_and_collect(flow, enrollment):
     ctx, _, _, _ = flow
     old = create(ctx)
     with MobileStore(existing_only=True).transaction() as private:
-        private.execute("UPDATE channel_requests SET lease_token='sticky' WHERE id=?",(old['id'],))
+        private.execute('UPDATE channel_requests SET lease_token=? WHERE id=?', ('a' * 43, old['id']))
         private.execute("UPDATE channel_items SET state='set' WHERE id=?",(old['id'],))
     with get_cached_sqlite_engine().begin() as db:
         registry.revoke(db, registry.links.c.device_id=='phone', int(time.time()))

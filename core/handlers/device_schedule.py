@@ -58,20 +58,27 @@ def _session(db, sid, authority, *, edit=False):
         raise MobileError('session_not_found', 404) from None
 
 
+def _local_links(db, instance, binding, pairing, now):
+    c = links.links.c
+    return [r for r in links.read_links(db, (c.instance_id == instance) & (c.binding == binding) &
+            (c.pairing_epoch == pairing) & c.credential_hash.is_not(None), now)
+            if r['link_state'] in ('usable', 'indeterminate')]
+
+
 def _rows(db, owner, now):
-    return db.execute(select(links.links).where(links.scoped(links.links, owner), links.links.c.pairing_epoch == owner.pairing_epoch,
-        links.links.c.credential_hash.is_not(None), links.links.c.revoked_at.is_(None),
-        links.not_proven_idle(now)).order_by(links.links.c.device_id)).mappings().all()
+    predicate = (links.scoped(links.links, owner) & (links.links.c.pairing_epoch == owner.pairing_epoch)
+                 & links.links.c.credential_hash.is_not(None))
+    return [r for r in links.read_links(db, predicate, now) if r['link_state'] in ('usable', 'indeterminate')]
 
 
 def _usable(row, now):
-    cutoff = links.idle_cutoff(row['last_seen'], now)
-    return links.usable_epoch(row['epoch']) and cutoff is not None and now < cutoff
+    return row['link_state'] == 'usable'
 
 
 def _used(row):
-    links.require_epoch(row['epoch'])
-    return selected_link(row, links.require_idle_cutoff(row['last_seen'], time.time()))
+    if row['link_state'] != 'usable':
+        raise MobileError('instance_eligibility_unavailable', 503)
+    return selected_link(row, row['last_seen'] + links.IDLE)
 
 
 _QUEUE_KEY = 'device_channel_queue_incarnation_v1'
@@ -98,11 +105,10 @@ def _release(*, ctx=None, token=None, existing_queue=False, registry_write=False
             if (links.device_registry.binding_retired(db, binding) or
                     (auth.is_remote and auth.instance_id != instance)):
                 raise MobileError('instance_access_forbidden', 403)
-            local = select(links.links.c.device_id).where(links.links.c.instance_id == instance,
-                links.links.c.binding == binding, links.links.c.pairing_epoch == pairing,
-                links.links.c.credential_hash.is_not(None), links.links.c.revoked_at.is_(None),
-                links.not_proven_idle(int(time.time())))
-            if db.scalar(local.limit(1)) is None:
+            local = _local_links(db, instance, binding, pairing, int(time.time()))
+            if selected and any(r['device_id'] == selected and r['link_state'] == 'indeterminate' for r in local):
+                raise MobileError('instance_eligibility_unavailable', 503)
+            if not local:
                 if selected and auth.is_remote and auth.is_instance_owner:
                     from core.handlers.device_discovery import refuse_unlinked
                     refuse_unlinked(db, binding, auth.subject, selected)
@@ -194,10 +200,10 @@ def _release(*, ctx=None, token=None, existing_queue=False, registry_write=False
                 commit_guard.enter_context(attachment.guard)
                 if attachment.is_set():
                     raise MobileError('poll_detached', 409)
+            admitted_at = confirm(attachment)
             if row is not None:
                 db.execute(links.links.update().where(links.links.c.epoch == row['epoch'],
-                    links.links.c.credential_hash == row['credential_hash']).values(last_seen=int(time.time())))
-            confirm(attachment)
+                    links.links.c.credential_hash == row['credential_hash']).values(last_seen=int(admitted_at)))
 
 
 def _check_for(row):
@@ -293,8 +299,8 @@ def _finish_wait(ctx, rid, waiter, until, *, status_only=False, matched_item=Fal
             if terminal or remaining <= 0 or waiter != req['waiter']:
                 public = queue.public(req)
                 if matched_item:
-                    item = private.execute('SELECT state FROM channel_items WHERE epoch=? AND id=?',
-                                           (req['epoch'], req['item_id'])).fetchone()
+                    item = queue.find_item(private, req['item_id'], instance=req['instance_id'], subject=req['subject'],
+                                           device_id=req['device_id'], epoch=req['epoch'])
                     if item and item['state'] in ('unknown', 'canceling'):
                         public['item_state'] = item['state']
                 response = {'request': AcceptedReceipt.facts(public) if status_only else public}
@@ -499,15 +505,24 @@ def _stored_schedule(private, db, owner, now, request_id):
     return row, queue.lookup(private, row['epoch'], request_id)
 
 
+def _matching_link(db, owner, now, record):
+    c = links.links.c
+    scope = (links.scoped(links.links, owner, record['device_id']) & (c.pairing_epoch == owner.pairing_epoch)
+             & c.credential_hash.is_not(None))
+    for row in links.read_links(db, scope, now, expected_epoch=record['epoch']):
+        if row['link_state'] == 'indeterminate':
+            raise MobileError('instance_eligibility_unavailable', 503)
+        if row['link_state'] == 'usable':
+            return _used(row)
+    return None
+
+
 def _stored_target(private, db, owner, now, request_id):
-    request = private.execute('SELECT * FROM channel_requests WHERE id=?', (request_id,)).fetchone()
+    request = queue.find_request(private, request_id, instance=owner.instance, subject=owner.subject)
     if request is not None and request['operation'] in wire.SCHEDULE:
-        for row in _rows(db, owner, now):
-            if request['device_id'] == row['device_id']:
-                links.require_epoch(row['epoch'])
-            if (request['epoch'], request['device_id'], request['instance_id'], request['subject']) == (
-                    row['epoch'], row['device_id'], owner.instance, owner.subject):
-                return _used(row)
+        row = _matching_link(db, owner, now, request)
+        if row is not None:
+            return row
     raise MobileError('request_not_found', 404)
 
 
@@ -555,16 +570,11 @@ def _cancel_schedule(stack, ctx, capability, item_id, device, until, receipt):
 
 
 def _item_target(private, db, owner, now, device, capability, item_id):
-    item = private.execute('SELECT * FROM channel_items WHERE id=? AND capability=?', (item_id, capability)).fetchone()
-    if item is not None:
-        for row in _rows(db, owner, now):
-            if device is not None and device != row['device_id']:
-                continue
-            if item['device_id'] == row['device_id']:
-                links.require_epoch(row['epoch'])
-            if (item['epoch'], item['device_id'], item['instance_id'], item['subject']) == (
-                    row['epoch'], row['device_id'], owner.instance, owner.subject):
-                return _used(row)
+    item = queue.find_item(private, item_id, instance=owner.instance, subject=owner.subject, device_id=device)
+    if item is not None and item['capability'] == capability:
+        row = _matching_link(db, owner, now, item)
+        if row is not None:
+            return row
     raise MobileError('item_not_found', 404)
 
 
@@ -708,7 +718,8 @@ def _result_evidence(private, row, data):
     if req['operation'] not in wire.SCHEDULE or (req['operation'], req['item_id'], req['generation']) != (
             data['operation'], data['item_id'], data['generation']):
         raise MobileError('receipt_mismatch', 409)
-    item = private.execute('SELECT args FROM channel_items WHERE epoch=? AND id=?', (row['epoch'], req['item_id'])).fetchone()
+    item = queue.find_item(private, req['item_id'], instance=row['instance_id'], subject=row['subject'],
+                           device_id=row['device_id'], epoch=row['epoch'])
     if not item:
         raise MobileError('private_storage_unavailable', 503)
     try:

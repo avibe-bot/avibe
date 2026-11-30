@@ -35,6 +35,14 @@ If the first create or cancellation commit is ambiguous, return `MobileError('ex
 
 For inline and standalone waits with an owed continuation, write the terminal result to the command's output before committing consumption. The guarantee is **written to command output or a callback queued**, not that the Session recorded it. A crash after output and before consumption may do both. An ordinary successful wait does not also queue a callback. If the receiver dies after output and consumption, status remains available via list/show. Archive, revocation, and the originating command's own withdrawal remain authorized dispositions.
 
+## Stored evidence and recovery
+
+The registry classifies each link before returning its activity or epoch. A committed revocation, binding retirement or a different valid management epoch ends the old link. Otherwise a malformed epoch or activity outside `[0, wall]` is indeterminate, not idle or absent. Lists omit it, targeted operations return retryable 503, and other phones continue independently. A malformed poll hint is not evidence of reach. Private request and item lookups check immutable identity and decode evidence before acting; a terminal response must establish the specific fact it asserts. An unreadable store returns retryable 503 without changes; there is no per-row salvage.
+
+Recovery decides expiry under the writers, not from a wake hint. Each phone and each callback is admitted separately. If the initiating authority cannot be restored, the callback stays owed under its original Run ID; confirmed destination denial, archive or deletion may suppress it. Queuing that stable Run does not mean the Session read it.
+
+Serving decisions use the under-lock transaction time and keep the final proof, positive link bounds and admission deadlines at their existing final sample. Native activity is stamped from that final admitted value. No clock movement after the final sample is defended; idle exclusions, held-poll expiry and live-mutation predicates are not sampled again. A later backward clock step may leave activity indeterminate until the clock catches up.
+
 ## Claim times
 
 Each claim has two UTC RFC 3339 fields and **no bare `expires_at`**:
