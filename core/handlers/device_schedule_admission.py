@@ -8,6 +8,35 @@ from core.mobile_health_contract import MobileError
 
 
 _current = ContextVar('device_schedule_admission', default=None)
+_output = ContextVar('device_command_output', default=None)
+
+
+class CommandOutput:
+    """A synchronous writer that returns only after the CLI has flushed its output."""
+    def __init__(self, write):
+        self.write = write
+        self.attempted = False
+        self.written = False
+
+    def deliver(self, response):
+        self.attempted = True
+        self.write(response)
+        self.written = True
+
+
+def run_with_output(write, command, *args, **kwargs):
+    output = CommandOutput(write)
+    token = _output.set(output)
+    try:
+        result = command(*args, **kwargs)
+        if not output.written:
+            output.deliver(result)
+    finally:
+        _output.reset(token)
+
+
+def command_output():
+    return _output.get()
 
 
 class LeaseDeadline(Exception):
@@ -110,6 +139,7 @@ class AcceptedReceipt:
         try:
             return command(receipt, *args)
         except Exception:
-            if receipt.accepted is None:
+            output = command_output()
+            if receipt.accepted is None or (output is not None and output.attempted and not output.written):
                 raise
             return receipt.accepted

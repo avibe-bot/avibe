@@ -14,7 +14,7 @@ from sqlalchemy import select
 
 from config.v2_config import V2Config, config_file_lock
 from core import device_channel_contract as wire
-from core.handlers.device_schedule_admission import Admission, AcceptedReceipt, EvidenceRefusal, LeaseDeadline, checked, selected_link
+from core.handlers.device_schedule_admission import Admission, AcceptedReceipt, EvidenceRefusal, LeaseDeadline, checked, command_output, selected_link
 from core.mobile_health_contract import MobileError, integer, object_fields, text
 from storage import device_channel_registry as links, device_request_store as queue, workbench_sessions_service as sessions
 from storage import mobile_read_proof
@@ -255,18 +255,35 @@ def _reserve_wait(stack, private, row, request, ctx, until):
 _wait_sleep = time.sleep
 
 
-def _finish_wait(ctx, rid, waiter, until):
+def _finish_wait(ctx, rid, waiter, until, *, status_only=False):
+    output = command_output()
     while True:
         with _release(ctx=ctx, existing_queue=True) as (db, private, owner, now, _):
             _, req = _stored_schedule(private, db, owner, now, rid)
             terminal = req['state'] not in queue.PENDING
             remaining = until - time.monotonic()
             if terminal or remaining <= 0 or waiter != req['waiter']:
-                private.execute("UPDATE channel_requests SET waiter=NULL, waiter_until=NULL, continuation="
-                                "CASE WHEN ? AND continuation='pending' THEN 'consumed' ELSE continuation END "
-                                "WHERE id=? AND waiter=?", (terminal, rid, waiter))
-                return {'request': queue.public(req)}
+                response = {'request': AcceptedReceipt.facts(queue.public(req)) if status_only else queue.public(req)}
+                if not (terminal and output is not None and waiter == req['waiter']
+                        and req['session_id'] == ctx.session_id and req['continuation'] == 'pending'):
+                    private.execute('UPDATE channel_requests SET waiter=NULL,waiter_until=NULL WHERE id=? AND waiter=?',
+                                    (rid, waiter))
+                    return response
+                break
         _wait_sleep(min(0.2, remaining))
+    # Keep the waiter file lease, not either DB transaction, across the actual
+    # write and flush. Recovery can take the obligation as soon as this process dies.
+    output.deliver(response)
+    try:
+        with _release(ctx=ctx, existing_queue=True) as (db, private, owner, now, _):
+            _, req = _stored_schedule(private, db, owner, now, rid)
+            if req['session_id'] == ctx.session_id and req['state'] == response['request']['state']:
+                private.execute("UPDATE channel_requests SET continuation='consumed',waiter=NULL,waiter_until=NULL "
+                                "WHERE id=? AND waiter=? AND continuation='pending'", (rid, waiter))
+    except Exception:
+        # Output already succeeded. If consumption did not, recovery still owes a Run.
+        pass
+    return response
 
 
 def wait_request(ctx, request_id, seconds):
@@ -290,9 +307,9 @@ def _create_command(receipt, ctx, operation, args, device, until):
         return receipt.observed(_follow_up(ctx, req, waiter, until))
 
 
-def _follow_up(ctx, request, waiter, until):
+def _follow_up(ctx, request, waiter, until, *, status_only=False):
     _schedule_changed()
-    return _finish_wait(ctx, request['id'], waiter, until) if waiter else _after_enqueue(ctx, request)
+    return _finish_wait(ctx, request['id'], waiter, until, status_only=status_only) if waiter else _after_enqueue(ctx, request)
 
 
 def _schedule_changed():
@@ -479,7 +496,7 @@ def cancel_item(ctx, capability, item_id, *, device=None, wait=0):
 def _cancel_command(receipt, ctx, capability, item_id, device, until):
     with ExitStack() as stack:
         req, waiter = _cancel_schedule(stack, ctx, capability, item_id, device, until, receipt)
-        return {'request': AcceptedReceipt.facts(receipt.observed(_follow_up(ctx, req, waiter, until))['request'])}
+        return {'request': AcceptedReceipt.facts(receipt.observed(_follow_up(ctx, req, waiter, until, status_only=True))['request'])}
 
 
 def _cancel_schedule(stack, ctx, capability, item_id, device, until, receipt):

@@ -73,6 +73,13 @@ def _live_transaction():
         yield db, owner, int(time.time())
 
 
+def run_with_output(write, command, *args, **kwargs):
+    """CLI adapter: write(response) renders and flushes once; do not print the return value."""
+    _enabled()
+    from core.handlers.device_schedule_admission import run_with_output as deliver
+    return deliver(write, command, *args, **kwargs)
+
+
 def invocation():
     _enabled()
     from core.handlers import device_schedule
