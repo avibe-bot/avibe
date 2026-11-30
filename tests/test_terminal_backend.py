@@ -642,11 +642,12 @@ async def _open_releases_reserved_slot_on_cancel(monkeypatch, tmp_path):
         await service.shutdown()
 
 
-def test_ready_frame_failure_closes_connection(monkeypatch, tmp_path):
-    asyncio.run(_ready_frame_failure_closes_connection(monkeypatch, tmp_path))
+@pytest.mark.parametrize("cancel_during_cleanup", [False, True])
+def test_ready_frame_failure_closes_connection(monkeypatch, tmp_path, cancel_during_cleanup):
+    asyncio.run(_ready_frame_failure_closes_connection(monkeypatch, tmp_path, cancel_during_cleanup))
 
 
-async def _ready_frame_failure_closes_connection(monkeypatch, tmp_path):
+async def _ready_frame_failure_closes_connection(monkeypatch, tmp_path, cancel_during_cleanup):
     (tmp_path / "home").mkdir()
     monkeypatch.setenv("SHELL", "/bin/sh")
     monkeypatch.setenv("HOME", str(tmp_path))
@@ -656,12 +657,19 @@ async def _ready_frame_failure_closes_connection(monkeypatch, tmp_path):
 
     class _DisconnectingWebSocket(_FakeWebSocket):
         async def send_text(self, payload: str) -> None:
-            raise RuntimeError("client dropped before ready")
+            self.master_fd = service._sessions["drop"].connection.master_fd
+            if cancel_during_cleanup:
+                # The route cancels its handler just as the failed send starts teardown.
+                asyncio.get_running_loop().call_soon(asyncio.current_task().cancel)
+            raise WebSocketDisconnect(1001)
 
-    with pytest.raises(RuntimeError, match="client dropped"):
-        await service.handle_websocket(_DisconnectingWebSocket([]), "drop")
-
+    ws = _DisconnectingWebSocket([])
     try:
+        with pytest.raises(asyncio.CancelledError if cancel_during_cleanup else WebSocketDisconnect):
+            await asyncio.create_task(service.handle_websocket(ws, "drop"))
+        with pytest.raises(OSError) as exc:
+            os.fstat(ws.master_fd)
+        assert exc.value.errno == errno.EBADF
         assert service._sessions == {}
     finally:
         await service.shutdown()

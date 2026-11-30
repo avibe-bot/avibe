@@ -225,9 +225,12 @@ class TerminalService:
             tasks = [t for t in (input_task, output_task, wait_task) if t is not None]
             for task in tasks:
                 task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-            if connection is not None:
-                await self.close(connection)
+            try:
+                await asyncio.gather(*tasks, return_exceptions=True)
+            finally:
+                # Cancellation during the join must not strand the registered PTY.
+                if connection is not None:
+                    await self.close(connection)
 
     async def open(
         self, session_id: str, *, initial_cwd: str | None = None, input_state: _TerminalInput | None = None
