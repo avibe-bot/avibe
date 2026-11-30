@@ -117,6 +117,11 @@ def mobile_store_path() -> Path:
     return paths.get_state_dir() / "mobile" / "mobile.sqlite3"
 
 
+def open_mobile_reader(path: Path, *, timeout: float = 5) -> sqlite3.Connection:
+    """Non-creating reader; all private read-only shortcuts use the same format."""
+    return sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=timeout, factory=MobileStore.connection_factory)
+
+
 def mobile_job_mode() -> Literal["paired", "callbacks"] | None:
     """Never initialize, migrate or acquire a writer lock for a scheduling hint."""
     path = mobile_store_path()
@@ -126,7 +131,7 @@ def mobile_job_mode() -> Literal["paired", "callbacks"] | None:
         return None
     if path.parent.is_symlink() or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
         return None
-    with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as conn:
+    with closing(open_mobile_reader(path)) as conn:
         if conn.execute("SELECT 1 FROM devices WHERE revoked_at IS NULL LIMIT 1").fetchone():
             return "paired"
         # Include queued connects: even if a phone never pairs, expiry owes a continuation.
@@ -179,7 +184,7 @@ def has_health_history() -> bool | None:
         path = existing_mobile_store_path()
         if path is None:
             return False
-        with closing(sqlite3.connect(f'{path.as_uri()}?mode=ro', uri=True, timeout=0)) as conn:
+        with closing(open_mobile_reader(path, timeout=0)) as conn:
             return conn.execute('SELECT 1 FROM health_days LIMIT 1').fetchone() is not None
     except (MobileError, sqlite3.Error, OSError):
         return None

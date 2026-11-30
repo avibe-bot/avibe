@@ -18,7 +18,7 @@ from core.mobile_health_contract import MobileError
 from storage import device_channel_registry as links, device_request_store as queue
 from storage.db import get_cached_sqlite_engine
 from storage.lock import probe_lock_holder
-from storage.mobile_store import MobileStore, mobile_store_path
+from storage.mobile_store import MobileStore, mobile_store_path, open_mobile_reader
 from storage.models import agent_runs
 from storage.resource_access_service import ResourceAccessError, resource_user_context_from_metadata
 from vibe.authorization import instance_owner_context
@@ -123,7 +123,7 @@ def next_wake(now, *, defer_cleanup=False):
         raise MobileError('private_storage_unavailable', 503) from None
     if path.parent.is_symlink() or info.st_nlink != 1 or not stat.S_ISREG(info.st_mode):
         raise MobileError('private_storage_unavailable', 503)
-    with get_cached_sqlite_engine().connect() as registry, closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
+    with get_cached_sqlite_engine().connect() as registry, closing(open_mobile_reader(path)) as db:
         marker = service._incarnation(registry)
         if marker is None:
             return None

@@ -20,7 +20,7 @@ from core import device_channel_release
 from core.mobile_health_contract import MobileError
 from storage import device_channel_registry as links, device_health_source as sources, device_request_store as queue
 from storage.db import get_cached_sqlite_engine
-from storage.mobile_store import MobileStore, existing_mobile_store_path
+from storage.mobile_store import MobileStore, existing_mobile_store_path, open_mobile_reader
 from storage.models import state_meta
 
 
@@ -225,10 +225,11 @@ def _verified_store(frozen_file, registered_queue):
     if path is None or (frozen_file is not None and frozen_file != _file_id()):
         raise MobileError('private_storage_unavailable', 503)
     # An existing-only writer may initialize or migrate the file. Check it read-only first.
-    with closing(sqlite3.connect(path.as_uri()+'?mode=ro',uri=True)) as db:
+    with closing(open_mobile_reader(path)) as db:
         if registered_queue is not None:
             queue.require_incarnation(db, registered_queue)
-        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='health_days'").fetchone():
+        days = getattr(db, 'private_tables', {}).get('health_days', 'health_days')
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (days,)).fetchone():
             raise MobileError('private_storage_unavailable',503)
     return MobileStore(existing_only=True)
 
@@ -283,7 +284,7 @@ def _unindexed_target(reg, scope, owner):
         if _queue_id(reg) is not None:
             raise MobileError('private_storage_unavailable',503)
         return None, None
-    with closing(sqlite3.connect(path.as_uri()+'?mode=ro',uri=True)) as db:
+    with closing(open_mobile_reader(path)) as db:
         row = db.execute('SELECT id,instance_id,credential_hash FROM devices WHERE revoked_at IS NULL '
                          'ORDER BY created_at DESC LIMIT 1').fetchone()
     if row is None:

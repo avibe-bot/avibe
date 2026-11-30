@@ -122,10 +122,12 @@ def seal_schedule(conn: Connection) -> None:
     path = _legacy_path()
     with _constructor(path):
         identity = _released_file(path)
-        if identity is not None:
+        if identity is None:
+            _require(not _registered(db))
+        else:
             # Busy before either seal: fail the revision without changing either store.
             with closing(_connect(path, 'rw')) as private:
-                private.execute('BEGIN IMMEDIATE')
+                private.execute('BEGIN EXCLUSIVE')
         for table in MAIN_TABLES:
             db.execute(f'ALTER TABLE {table} RENAME TO {PREFIX}{table}')
         _record(db, {'cut': secrets.token_hex(16), 'phase': 'main', 'file': identity})
@@ -197,8 +199,12 @@ def _digest(path):
 def _backup(source, target):
     # Never copy live WAL files. The snapshots contain private data even on
     # homes without Health: the main DB includes shared transcripts.
+    from storage.migration_space import plan_space
+    plan_space(source, backups_dir=target.parent).require()
     target.touch(mode=0o600, exist_ok=False)
     with closing(_connect(source, 'ro')) as src, closing(_connect(target, 'rw')) as dest:
+        src.execute('BEGIN')
+        src.execute('SELECT 1 FROM sqlite_schema LIMIT 1').fetchone()
         src.backup(dest)
         dest.execute('PRAGMA journal_mode=DELETE')
         _require(dest.execute('PRAGMA quick_check').fetchall() == [('ok',)])
@@ -246,9 +252,18 @@ class SealedMobileStore(MobileStore):
 
     def __init__(self, path: Path, cut: str):
         self.path = path
+        self.cut = cut
         _check_file(path)
         with closing(_connect(path, 'ro')) as db:
             _check_private(db, cut)
+
+    @contextmanager
+    def transaction(self, **options):
+        # The inherited API opens a fresh handle for each operation. Validate
+        # the cut on that transaction, not just on a handle since closed.
+        with super().transaction(**options) as db:
+            _require(db.execute(f'SELECT 1 FROM {PRIVATE_SEAL} WHERE cut=?', (self.cut,)).fetchone())
+            yield db
 
 
 def _publish_pair(main, private, path, cut):
@@ -329,10 +344,15 @@ def verify_sealed_source() -> SealedSource:
                 _record(db, record)
                 db.commit()
                 db.execute('BEGIN IMMEDIATE')
+            # A potentially large online copy must not stall shared sign-in,
+            # sign-out or transcript writers. Only the device inputs are sealed.
+            db.commit()
             private_path = path if present else None
             if record['phase'] == 'sealed':
                 _publish_pair(main, private_path, pair, cut)
             digest = _verify_pair(pair, cut, present)
+            db.execute('BEGIN IMMEDIATE')
+            _require(_phase(db) == record)
             if record['phase'] == 'paired':
                 _require(record.get('manifest') == digest)
             else:

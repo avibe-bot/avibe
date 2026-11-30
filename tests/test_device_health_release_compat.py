@@ -45,15 +45,18 @@ def control(tmp_path_factory):
     return source(CONTROL, tmp_path_factory.mktemp('pre-slice-master'))
 
 
-def run_phone(tree, home, phase):
-    # No real caller, credentials, IPC routes, CLI profiles or service. An
-    # isolated interpreter imports product code only from the selected tree.
-    env = {**{k: os.environ[k] for k in ('PATH', 'SYSTEMROOT') if k in os.environ},
+def phone_env(home):
+    return {**{k: os.environ[k] for k in ('PATH', 'SYSTEMROOT') if k in os.environ},
            'HOME': str(home), 'USERPROFILE': str(home), 'AVIBE_HOME': str(home / 'instance'),
            **{f'XDG_{k}_HOME': str(home / k.lower()) for k in ('CACHE', 'CONFIG', 'STATE', 'DATA')},
            'CLAUDE_CONFIG_DIR': str(home / '.claude'), 'CODEX_HOME': str(home / '.codex')}
+
+
+def run_phone(tree, home, phase):
+    # No real caller, credentials, IPC routes, CLI profiles or service. An
+    # isolated interpreter imports product code only from the selected tree.
     subprocess.run([sys.executable, '-IB', str(PROBE), str(tree), str(home), phase],
-                   cwd=home, env=env, timeout=90, check=True)
+                   cwd=home, env=phone_env(home), timeout=90, check=True)
 
 
 @pytest.mark.parametrize('release', RELEASES)

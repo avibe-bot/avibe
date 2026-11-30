@@ -26,6 +26,8 @@ def _bind(sql: str) -> str:
 
 
 class SealedConnection(sqlite3.Connection):
+    private_tables = TABLES
+
     def execute(self, sql, parameters=(), /):
         return super().execute(_bind(sql), parameters)
 
