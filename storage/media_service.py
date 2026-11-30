@@ -115,9 +115,9 @@ def register(
     derived from the path when not supplied so the proxy response and UI card
     don't re-compute them.
     """
-    require_non_database_file(local_path)
     if is_mobile_private_path(local_path):
         raise ValueError("Private mobile storage is unavailable to media")
+    require_non_database_file(local_path)
     path = Path(local_path)
     name = file_name or path.name
     ext = (path.suffix.lower().lstrip(".") or None)
