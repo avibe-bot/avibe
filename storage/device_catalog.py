@@ -80,7 +80,7 @@ def snapshot(conn, viewer, instance, owner_email, now, *, paths=None, health_ide
     return rows, active_ids, unlinked
 
 
-def _channel_withdraw(conn, instance, binding, *, device=None, mobile=None, now):
+def _channel_withdraw(conn, instance, binding, *, device=None, mobile=None):
     from core import device_channel_release
     if not device_channel_release.SHIPS_V1:
         return False
@@ -93,10 +93,10 @@ def _channel_withdraw(conn, instance, binding, *, device=None, mobile=None, now)
         if scope[:2] != (instance,binding):
             raise DeviceError('device_access_forbidden',403)
         owner = retire.observed_owner(conn,scope)
-        if owner is None:
-            return False  # authorized legacy-only pairing, without a channel grant
-        result = retire.withdraw(conn,owner,device=device,mobile=mobile,caller='devices')
-        return result.get('reason') != 'not_source'
+        retire.withdraw(conn,owner,scope=scope,device=device,mobile=mobile,caller='devices')
+        # A named non-source was adjudicated too. Never fall through to a
+        # private revoke just because it was (correctly) a no-op.
+        return True
     except MobileError as exc:
         raise DeviceError(exc.code,exc.status) from None
 
@@ -106,7 +106,7 @@ def change(conn, viewer, instance, owner_email, device, kind, on, now, *, health
     if kind == "unlinkedHealth":
         if not viewer[2] or not any(h["pairing_id"] == device for h in unlinked):
             raise DeviceError("device_not_found", 404)
-        if not _channel_withdraw(conn,instance,viewer[0],mobile=device,now=now):
+        if not _channel_withdraw(conn,instance,viewer[0],mobile=device):
             MobileStore().revoke(device_id=device, caller="devices")
         return {"ok": True}
     row = rows.get(device)
@@ -121,7 +121,7 @@ def change(conn, viewer, instance, owner_email, device, kind, on, now, *, health
         raise DeviceError("device_enrollment_required", 409)
     if kind == "health":
         for mid in active[device]:
-            if not _channel_withdraw(conn,instance,viewer[0],device=device,mobile=mid,now=now):
+            if not _channel_withdraw(conn,instance,viewer[0],device=device,mobile=mid):
                 MobileStore(existing_only=True).revoke(device_id=mid, caller="devices")
         return {"function": {"kind": "health", "on": False, "data": [], "can_change": False}}
     gates.preference(conn, viewer[0], row["account"]["subject"], device, **{kind + "_on": int(on)})

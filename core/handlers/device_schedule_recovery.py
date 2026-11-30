@@ -88,12 +88,15 @@ def _maintain(_wake_hint):
         for target in private.execute('SELECT * FROM channel_epochs'):
             ended, horizon, grant = _epoch_status(registry, target, now)
             if ended:
-                retirement.append(target['epoch'])
+                retirement.append(dict(target))
             elif ended is False:
                 for health in (False, True):
                     if _family_due(private, target['epoch'], horizon, now, health, grant) <= now:
                         ready.append({**dict(target), 'health': health})
-    for epoch in retirement:
+    for hint in retirement:
+        from storage import device_health_retirement as retire
+        retire.end_idle(hint)
+        epoch = hint['epoch']
         with _writers() as (registry, private):
             if private is not None:
                 target = private.execute('SELECT * FROM channel_epochs WHERE epoch=?', (epoch,)).fetchone()

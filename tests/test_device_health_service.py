@@ -30,6 +30,63 @@ def connect(phone, ctx, names):
     return g
 
 
+@pytest.mark.parametrize('action',['targeted-disconnect','unbound-clear'])
+def test_existing_legacy_root_is_managed_offline_without_installing_a_queue(install,monkeypatch,action):
+    from core import device_channel_release
+    from tests.test_device_health_cleanup import pair_health_install
+    from tests.test_device_health_clear import seed
+    from vibe import permissions
+    pair_health_install(install,monkeypatch)
+    store, _, target = seed(install)
+    before = values(store)
+    assert before
+    monkeypatch.setattr(device_channel_release,'SHIPS_V1',True)
+    monkeypatch.setattr(permissions,'get_current_permissions',lambda *_: pytest.fail('network during local withdrawal'))
+    if action == 'unbound-clear':
+        install.remote_access.vibe_cloud.instance_id = None
+        install.save()
+        assert devices.erase_health(invocation()) == {'purged':True}
+        assert not values(store)
+    else:
+        assert devices.disconnect_health(invocation(),device='another-installation') == {'disconnected':False,'reason':'not_source'}
+        assert store.active_device()
+        assert devices.disconnect_health(invocation(),device=target) == {'disconnected':True}
+        assert values(store) == before
+    assert not store.active_device()
+    with store.transaction(read_only=True) as db:
+        assert not db.execute("SELECT 1 FROM sqlite_master WHERE name GLOB 'channel_*'").fetchone()
+
+
+@pytest.mark.parametrize('loss',['before-intent','after-intent','unreadable'])
+def test_unavailable_registered_root_is_not_empty_and_cannot_be_replaced(phones,loss):
+    store, add = phones
+    connect(add('owner','lost-file').enroll(),invocation(),['steps'])
+    path = store.path
+    held = path.with_suffix('.fixture-held')
+    with retire.writer() as reg:
+        if loss == 'before-intent':
+            path.rename(held)
+        frozen = retire.begin_erase(reg,caller='local')
+    if loss != 'before-intent':
+        path.rename(held)
+    if loss == 'unreadable':
+        path.write_bytes(b'not a database')
+    try:
+        with pytest.raises(MobileError,match='private_storage_unavailable'):
+            retire.finish_erase(frozen)
+        with get_cached_sqlite_engine().connect() as reg:
+            assert retire.pending(reg) == frozen
+        if loss == 'unreadable':
+            assert path.read_bytes() == b'not a database'
+        else:
+            assert not path.exists()
+    finally:
+        held.replace(path)
+    assert values(store)
+    retire.finish_erase(frozen)
+    assert not values(store)
+
+
 def test_commands_admit_one_source_until_offline_withdrawal(phones):
     store, add = phones
     ctx = invocation()
@@ -108,9 +165,108 @@ def test_current_service_endorsement_and_live_fallback(phones,monkeypatch):
         runtime.release_service_instance_lock()
 
 
+def test_endorsement_pins_the_producer_even_with_a_different_valid_witness(phones):
+    from storage import mobile_read_proof as proof
+    from vibe import runtime
+    store, add = phones
+    witness = add('owner','schedule-witness').enroll()
+    runtime.acquire_service_instance_lock()
+    try:
+        assert proof.prepare_schedule_proof()
+        producer = add('owner','health-producer').enroll()
+        ctx = invocation()
+        first = connect(producer,ctx,['steps'])
+        assert proof.refresh_service_proof(store)
+        record = proof._slot()
+        assert record['witness'] == [witness.device,witness.epoch]
+        assert record['health']['channel_grant'] == ['owner',producer.device,producer.epoch,first,1]
+        assert proof.local_result(lambda store, admission: store.status(proof=admission))['connected']
+        _, _, second = producer.setup(['sleep'])
+        assert second != first
+        assert proof.local_result(lambda *_: pytest.fail('retired grant endorsed the new revision')) is None
+        assert proof.refresh_service_proof(store)
+        assert proof._slot()['health']['channel_grant'] == ['owner',producer.device,producer.epoch,second,2]
+    finally:
+        runtime.release_service_instance_lock()
+
+
+@pytest.mark.parametrize('end',['signout','idle','replacement'])
+def test_enrollment_end_and_delayed_cleanup_preserve_daily_rows(phones,end):
+    import time
+    from storage import device_registry
+    from core.handlers import device_schedule_recovery as recovery
+    store,add = phones
+    ctx = invocation()
+    p = add('owner','retired').enroll()
+    connect(p,ctx,['steps'])
+    original = values(store)
+    assert original
+    if end == 'idle':
+        with retire.writer() as reg:
+            reg.execute(links.links.update().where(links.links.c.epoch == p.epoch).values(last_seen=int(time.time())-links.IDLE-1))
+        recovery._maintain(None)
+    elif end == 'signout':
+        device_registry.sign_out(p.viewer[0],'owner',owner=True,caller=None,device_id=p.device,now=int(time.time()),lifetime=3600)
+    else:
+        successor = add('owner','approved-successor').enroll()
+        connect(successor,ctx,['sleep'])
+    assert set(original) <= set(values(store))
+    if end != 'replacement':
+        with get_cached_sqlite_engine().connect() as reg:
+            assert retire.cleanup_due(reg)
+    retire.finish_cleanup()
+    with store.transaction(read_only=True) as db:
+        assert db.execute('SELECT revoked_at FROM devices WHERE id=?',(original[0][0],)).fetchone()[0]
+    assert set(original) <= set(values(store))
+    if end == 'replacement':
+        assert devices.health_status(ctx)['device']['id'] == successor.device
+
+
+def test_first_channel_observation_after_same_owner_repair_keeps_history(phones,install):
+    store,add = phones
+    ctx = invocation()
+    connect(add('owner','same-owner-repair').enroll(),ctx,['steps'])
+    before = values(store)
+    assert before
+    install.remote_access.vibe_cloud.instance_id = 'inst_repaired'
+    install.save()
+    assert devices.health_status(ctx) == {'read_allowed':True,'connected':False,'metrics':{}}
+    assert not store.active_device() and values(store) == before
+
+
+@pytest.mark.parametrize('prior',['adoptable','unactivated'])
+def test_erase_fences_unspent_legacy_and_unactivated_channel_work(phones,prior):
+    from core.handlers import device_health_transaction as tx
+    from tests.test_device_health_publication import index, legacy_phone
+    store,add = phones
+    p = add('owner','fenced-before-use')
+    if prior == 'adoptable':
+        old,_ = legacy_phone(store,p)
+        index(store)
+        raw,code = p.admission()
+        def retry():
+            with tx.live_writer() as w:
+                w.adopt(code,raw,old['credential'])
+    else:
+        p.enroll()
+        sheet,approval,gid = p.setup(['steps'])
+        with store.transaction(read_only=True) as db:
+            assert db.execute('SELECT applied FROM channel_health_proposals WHERE id=?',(gid,)).fetchone()[0] == 0
+        def retry():
+            p.consume(sheet,['steps'],approval)
+    with retire.writer() as reg:
+        frozen = retire.begin_erase(reg,caller='local')
+    with pytest.raises(MobileError):
+        retry()
+    retire.finish_erase(frozen)
+    with pytest.raises(MobileError):
+        retry()
+    assert not store.active_device()
+    assert not devices.health_status(invocation())['connected']
+
+
 @pytest.mark.parametrize('superseded', [True,False], ids=['older-observation','confirmed-transfer'])
 def test_only_an_ordered_live_owner_change_can_purge_days(phones, monkeypatch, superseded):
-    from core.handlers import mobile_health
     from vibe import permissions, runtime
     from storage import mobile_read_proof as proof
 
@@ -136,6 +292,92 @@ def test_only_an_ordered_live_owner_change_can_purge_days(phones, monkeypatch, s
         assert values(store) == (before if superseded else [])
     finally:
         runtime.release_service_instance_lock()
+
+
+@pytest.mark.parametrize('transport', ['accepted','already-at-limit','unknown','replaced-target'])
+def test_connect_alert_uses_shared_budget_and_contains_only_routing(phones,monkeypatch,transport):
+    import json
+    import time
+    from core import web_push
+    from storage import device_push_registry as push, web_push_service
+    store,add = phones
+    p,ctx = add('owner','alert').enroll(),invocation()
+    endpoint = 'https://avibe.bot/api/push/apns/'+'a'*43
+    def subscription(auth):
+        with get_cached_sqlite_engine().begin() as db:
+            sub = web_push_service.upsert_subscription(db,user_key='remote:owner',device_id='install',
+                payload={'endpoint':endpoint,'keys':{'p256dh':'fixture','auth':auth}})
+            push.attest(db,sub,p.viewer[3],p.viewer[0],'owner',p.device,'owner@test.invalid','owner')
+    subscription('fixture')
+    with store.transaction() as db:
+        count = 12 if transport == 'already-at-limit' else 11
+        db.executemany('INSERT INTO channel_pushes(device_id,at) VALUES (?,?)',[(p.device,time.time())]*count)
+    attempts, delivered = [], []
+    def send(*, subscription, payload, admit_payload):
+        attempts.append(True)
+        assert payload is None
+        if transport == 'replaced-target':
+            replace('rotated')
+        encoded, ttl = admit_payload()
+        assert ttl > 0
+        delivered.append(json.loads(encoded))
+        if transport == 'unknown':
+            raise OSError('unconfirmed')
+    replace = subscription
+    monkeypatch.setattr(web_push,'send_web_push',send)
+    req = devices.create_request(ctx,'health.connect',{},device=p.device)['request']
+    assert bool(req['notified']) == (transport == 'accepted')
+    assert len(attempts) == int(transport != 'already-at-limit')
+    if transport in {'accepted','unknown'}:
+        alert, = delivered
+        assert set(alert) == {'kind','operation','request_id','device_id','link_epoch','instance_id','expires_at','tag'}
+        assert (alert['request_id'],alert['operation'],alert['device_id']) == (req['id'],'health.connect',p.device)
+    else:
+        assert not delivered
+    # Retrying post-commit observation neither sends twice nor frees the slot.
+    schedule._after_enqueue(ctx,req)
+    assert len(attempts) == int(transport != 'already-at-limit')
+    claim = p.claim(req['id'])
+    gid = p.consume(claim,['steps'],p.approve(claim,['steps']))
+    p.upload(gid,1,['steps'])
+    with store.transaction() as db:
+        assert db.execute('SELECT count(*) FROM channel_pushes').fetchone()[0] == 12
+        db.execute('DELETE FROM channel_pushes')
+    refresh = devices.create_request(ctx,'health.refresh',{'metrics':['steps']})['request']
+    assert not refresh['notified'] and len(attempts) == int(transport != 'already-at-limit')
+    with store.transaction(read_only=True) as db:
+        assert not db.execute('SELECT 1 FROM channel_pushes').fetchone()
+
+
+@pytest.mark.parametrize('action',['withdraw','erase'])
+def test_disposition_belongs_to_the_queue_collector(phones,action):
+    import time
+    from storage import device_request_store as queue
+    from core.handlers.device_health_transaction import live_writer
+    store,add = phones
+    p = add('owner','mixed-collection').enroll()
+    ctx = invocation()
+    connect(p, ctx, ['steps'])
+    no_callback = devices.create_request(ctx,'health.refresh',{'metrics':['steps']})['request']['id']
+    independent = p.enqueue(session='another-session')
+    with live_writer() as w:
+        target = w.prepare_claim_target(p.token)
+        from core import device_channel_contract as wire
+        args = wire.schedule_args({'title':'Keep','at':datetime.fromtimestamp(w.now+3600,timezone.utc).isoformat()},'UTC')
+        regular,_ = queue.create(w.private,target,'alarm.create',args,None,w.now)
+        schedule_id = regular['id']
+        callback = queue.lookup(w.private,p.epoch,independent)['callback_run']
+    (devices.erase_health if action == 'erase' else devices.disconnect_health)(ctx)
+    with store.transaction() as private:
+        disposed = queue.lookup(private,p.epoch,no_callback)
+        owed = queue.lookup(private,p.epoch,independent)
+        assert (disposed['state'],disposed['reason'],disposed['continuation']) == ('canceled','withdrawn','none')
+        assert disposed['collect_at'] is not None
+        assert (owed['state'],owed['continuation'],owed['callback_run'],owed['collect_at']) == ('canceled','pending',callback,None)
+        queue.collect(private,time.time()+8*86400)
+        assert queue.find_request(private,no_callback) is None
+        assert queue.lookup(private,p.epoch,independent)['callback_run'] == callback
+        assert queue.lookup(private,p.epoch,schedule_id)['state'] == regular['state']
 
 
 @pytest.mark.parametrize('cut', ['before_private_commit', 'after_private_commit'])

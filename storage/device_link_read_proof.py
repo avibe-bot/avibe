@@ -92,9 +92,8 @@ def producing_link(reg, scope, subject, mid):
     return row
 
 
-def _grant(reg, scope, subject, mid):
-    row = producing_link(reg, scope, subject, mid)
-    return [row[k] for k in ('subject','device_id','epoch','grant_id','grant_revision')] if row else None
+def _grant_key(row):
+    return [row[k] for k in ('subject','device_id','epoch','grant_id','grant_revision')]
 
 
 def well_formed(record):
@@ -134,11 +133,12 @@ def base_admits(reg, record):
     return _active(reg, record['scope'], record['witness_subject'], *record['witness'])
 
 
-def health_admits(reg, record):
+def endorsed_producer(reg, record):
     health = record['health']
-    return (health is not None and base_admits(reg, record)
-            and health['channel_grant'] == _grant(reg, record['scope'], record['subject'], health['device'])
-            and proof._legacy_registry_admits({**record, **health}, reg))
+    if health is None or not base_admits(reg, record) or not proof._legacy_registry_admits({**record, **health}, reg):
+        return None
+    row = producing_link(reg, record['scope'], record['subject'], health['device'])
+    return row if row and health['channel_grant'] == _grant_key(row) else None
 
 
 @dataclass
@@ -196,12 +196,12 @@ def _stage(reservation, subject, store, observed):
         candidate = None
         if observed and store is not None and observed['owner_subject'] == subject:
             mid = observed['id']
-            grant = _grant(reg, scope, subject, mid)
-            if grant and not proof._pending(reg, mid):
+            producer = producing_link(reg, scope, subject, mid)
+            if producer and not proof._pending(reg, mid):
                 with store.transaction(read_only=True, timeout=0) as db:
                     dev = store.read_enrollment(db)
                     if dev and (dev['id'], dev['instance_id'], dev['owner_subject']) == (mid, scope[0], subject):
-                        candidate = dict(device=mid, grant=dev['grant'], channel_grant=grant,
+                        candidate = dict(device=mid, grant=dev['grant'], channel_grant=_grant_key(producer),
                                          intent=proof._intent_generation(reg, mid), association=proof._association(reg, mid))
         # An outage can retain only the original deadline and exact authority.
         # A link-only reservation need never consult private state. Health
@@ -263,7 +263,7 @@ def endorse(store, reservation):
         if proof._scope(V2Config.load()) != record['scope']:
             return
         with proof._registry(timeout=0) as reg:
-            if proof._slot() != base or not health_admits(reg, record):
+            if proof._slot() != base or not endorsed_producer(reg, record):
                 return
             with store.transaction(read_only=True, timeout=0) as db:
                 if proof._private_admits({**record, **record['health']}, db) and proof._age(record) is not None:

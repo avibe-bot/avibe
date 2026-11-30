@@ -5,10 +5,11 @@ finish a stored decision, never to invent one from missing evidence.
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 import json
 import secrets
+import sqlite3
 import time
 
 from sqlalchemy import select
@@ -56,6 +57,22 @@ def record_end(reg, match, now):
                 c.pairing_epoch == g.pairing,c.subject == g.account,c.device_id == g.device,c.epoch == g.epoch,
                 c.grant_id == g.id,c.grant_revision == g.revision,c.health_device_id == g.mobile)):
             sources._set_meta(reg,_CLEANUP + g.id,slot['grant'],now)
+
+
+def end_idle(target):
+    """Fence only the positively idle, still-published incarnation before queue retirement."""
+    if not device_channel_release.SHIPS_V1:
+        return
+    from sqlalchemy import func
+    c = links.links.c
+    with writer() as reg:
+        now = int(time.time())
+        match = ((c.binding == target['binding']) & (c.instance_id == target['instance']) &
+                 (c.subject == target['subject']) & (c.device_id == target['device']) & (c.epoch == target['epoch']) &
+                 c.revoked_at.is_(None) & c.grant_id.is_not(None) & (func.typeof(c.last_seen) == 'integer') &
+                 (c.last_seen >= 0) & (c.last_seen <= now - links.IDLE))
+        if reg.scalar(select(c.grant_id).where(match)):
+            links.revoke(reg, match, now)
 
 
 def finish_cleanup():
@@ -111,8 +128,8 @@ def begin_erase(reg, *, caller, session=None):
     if existing is not None:
         return existing
     identity, incarnation = _file_id(), _queue_id(reg)
-    if identity is None and incarnation is not None:
-        raise MobileError('private_storage_unavailable', 503)
+    # A lost registered file is not an empty root. Its durable queue id
+    # remains a recovery witness: fence now, and wait for that file to return.
     intent = dict(nonce=secrets.token_hex(16), file=identity, queue=incarnation, caller=caller, session=session,
                   at=datetime.now(timezone.utc).isoformat())
     sources._set_meta(reg, sources.ERASE_ROOT, intent, time.time())
@@ -129,14 +146,18 @@ def begin_erase(reg, *, caller, session=None):
 
 
 def _cancel_health(db, now, *, instance=None, session=None):
-    sql = "SELECT * FROM channel_requests WHERE state IN (?,?) AND operation IN ('health.connect','health.refresh')"
-    args = queue.PENDING
-    if instance is not None:
-        sql += ' AND instance_id=?'
-        args = (*args, instance)
-    for raw in db.execute(sql, args).fetchall():
-        req = queue.decode_row(raw, instance=instance)
-        queue._end(db, req, 'canceled', 'withdrawn', now, consume=bool(session and session == req['session_id']))
+    # End the queue's own typed rows. Its mixed disposition trigger and
+    # collector, not this eraser, own retention and callback disposition.
+    epochs = db.execute('SELECT * FROM channel_epochs'+(' WHERE instance=?' if instance is not None else ''),
+                        (instance,) if instance is not None else ())
+    for target in epochs:
+        sql = ("SELECT * FROM channel_requests WHERE epoch=? AND ended IS NULL AND state IN (?,?) "
+               "AND operation IN ('health.connect','health.refresh')")
+        for raw in db.execute(sql,(target['epoch'],*queue.PENDING)).fetchall():
+            req = queue.decode_row(raw,instance=target['instance'],subject=target['subject'],device_id=target['device'])
+            if req is None:
+                raise MobileError('private_storage_unavailable',503)
+            queue._end(db, req, 'canceled', 'withdrawn', now, consume=bool(session and session == req['session_id']))
 
 
 def _purge(store, intent, registered_queue):
@@ -179,9 +200,17 @@ def finish_erase(expected):
         # A schedule command can install its first queue during a legacy-only
         # erase. Never redirect a frozen file, or purge a newly created file
         # when no file was in scope. Existing queues always match both markers.
-        if intent['file'] is not None:
-            if intent['file'] != _file_id():
+        if intent['file'] is not None or intent['queue'] is not None:
+            path = existing_mobile_store_path()
+            if path is None or (intent['file'] is not None and intent['file'] != _file_id()):
                 raise MobileError('private_storage_unavailable', 503)
+            # MobileStore's existing-only constructor may initialize an empty
+            # file. Verify this is really the frozen store BEFORE opening it for write.
+            with closing(sqlite3.connect(path.as_uri()+'?mode=ro',uri=True)) as db:
+                if registered_queue is not None:
+                    queue.require_incarnation(db, registered_queue)
+                if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='health_days'").fetchone():
+                    raise MobileError('private_storage_unavailable',503)
             _purge(MobileStore(existing_only=True), intent, registered_queue)
         reg.execute(state_meta.delete().where(state_meta.c.key == sources.ERASE_ROOT, state_meta.c.value_json == expected))
 
@@ -201,30 +230,64 @@ def observed_owner(reg, scope):
     return links.Owner(binding, instance, subject, pairing) if subject else None
 
 
-def withdraw(reg, owner, *, device=None, session=None, caller='devices', mobile=None):
-    """Caller holds the config and registry writers and supplied its already authorized target."""
+def _unindexed_target(reg, scope, owner):
+    """Inspect only the released active enrollment. A refusal cannot migrate or write it."""
+    path = existing_mobile_store_path()
+    if path is None:
+        if _queue_id(reg) is not None:
+            raise MobileError('private_storage_unavailable',503)
+        return None, None
+    with closing(sqlite3.connect(path.as_uri()+'?mode=ro',uri=True)) as db:
+        row = db.execute('SELECT id,instance_id,credential_hash FROM devices WHERE revoked_at IS NULL '
+                         'ORDER BY created_at DESC LIMIT 1').fetchone()
+    if row is None:
+        return None, None
+    mid, instance, digest = row
+    if instance != scope[0] or not sources.valid_digest(digest):
+        raise MobileError('instance_eligibility_unavailable',503)
+    a = sources.associations.c
+    match = (a.mobile_id == mid) & (a.binding == scope[1]) & a.linked_at.is_not(None) & a.cleanup_pending.is_(None)
+    if owner:
+        match &= a.subject == owner.subject
+    logical = reg.scalar(select(a.device_id).where(match))
+    return (mid, digest), logical
+
+
+def withdraw(reg, owner, *, scope, device=None, session=None, caller='devices', mobile=None):
+    """Already-authorized withdrawal. Resolve the exact target before fencing any offer."""
+    if pending(reg) is not None:
+        raise MobileError('instance_eligibility_unavailable',503)
     now = time.time()
-    src = sources.current(reg, owner, now)
+    src = sources.current(reg, owner, now) if owner else sources.Source('initial')
     source_device = src.grant.device if src.grant else src.legacy['device'] if src.legacy else None
-    if (device is not None and device != source_device) or (mobile is not None and mobile != src.prior_mobile):
+    mid = src.prior_mobile if src.grant or src.legacy else None
+    unindexed = None
+    if src.stamp == 'initial':
+        unindexed, source_device = _unindexed_target(reg, scope, owner)
+        mid = unindexed[0] if unindexed else None
+    if (device is not None and device != source_device) or (mobile is not None and mobile != mid):
         return {'disconnected': False, 'reason': 'not_source'}
     if src.legacy:
         sources.end_legacy(reg, owner, src.legacy, now)
     c = links.links.c
-    scope = (c.instance_id == owner.instance) & (c.binding == owner.binding) & (c.pairing_epoch == owner.pairing_epoch)
-    reg.execute(links.links.update().where(scope, c.revoked_at.is_(None)).values(grant_id=None,grant_revision=c.grant_revision+1))
+    instance,binding,pairing = scope
+    pool = (c.instance_id == instance) & (c.binding == binding) & (c.pairing_epoch == pairing)
+    reg.execute(links.links.update().where(pool, c.revoked_at.is_(None)).values(grant_id=None,grant_revision=c.grant_revision+1))
     code = links.codes.c
-    reg.execute(links.codes.update().where(code.instance_id == owner.instance, code.binding == owner.binding,
-                code.pairing_epoch == owner.pairing_epoch, code.kind == 'consent').values(digest=None))
+    reg.execute(links.codes.update().where(code.instance_id == instance, code.binding == binding,
+                code.pairing_epoch == pairing, code.kind == 'consent').values(digest=None))
     identity = _queue_id(reg)
-    mid = src.prior_mobile
     if identity is not None or mid is not None:
         store = MobileStore(existing_only=True)
         with store.transaction() as db:
             if identity is not None:
                 queue.require_incarnation(db, identity)
-                _cancel_health(db, now, instance=owner.instance, session=session)
-            if mid is not None and db.execute('SELECT 1 FROM devices WHERE id=? AND instance_id=? AND owner_subject=? '
-                    'AND revoked_at IS NULL', (mid, owner.instance, owner.subject)).fetchone():
+                _cancel_health(db, now, instance=instance, session=session)
+            if unindexed:
+                row = db.execute('SELECT id,credential_hash FROM devices WHERE revoked_at IS NULL ORDER BY created_at DESC LIMIT 1').fetchone()
+                if not row or tuple(row) != unindexed:
+                    raise MobileError('instance_eligibility_unavailable',503)
+            if mid is not None and (unindexed or db.execute('SELECT 1 FROM devices WHERE id=? AND instance_id=? AND owner_subject=? '
+                    'AND revoked_at IS NULL', (mid, instance, owner.subject)).fetchone()):
                 store.revoke_locked(db, device_id=mid, caller=caller, session_id=session)
-    return {'disconnected': bool(source_device)}
+    return {'disconnected': mid is not None}

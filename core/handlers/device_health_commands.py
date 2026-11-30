@@ -1,5 +1,5 @@
 """Agent-side Health request admission and operation-selected observations."""
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 
 from core import device_channel_contract as wire
 from core.handlers import devices, device_health_service as health, device_schedule as schedule, device_health_transaction as tx
@@ -54,7 +54,14 @@ def request_hint(ctx,rid):
     active = current_invocation_authority()
     if not isinstance(ctx,schedule.Invocation) or (active is not None and ctx.authority != active):
         raise MobileError('instance_access_forbidden', 403)
-    with config_file_lock(), devices._preflight_read() as reg:
+    # The hint requires admission by at least one of the two existing floors.
+    # A schedule-only caller never acquires Health authority from this lookup.
+    try:
+        schedule._caller(ctx)
+        admission = nullcontext()
+    except MobileError:
+        admission = health.admitted(ctx)
+    with admission, config_file_lock(), devices._preflight_read() as reg:
         scope = schedule._command_scope()
         if ctx.authority.is_remote and ctx.authority.instance_id != scope[0]:
             raise MobileError('instance_access_forbidden',403)
@@ -63,15 +70,17 @@ def request_hint(ctx,rid):
         if marker is None:
             return None
         with queue.snapshot(marker) as private:
-            req = queue.find_request(private,rid,instance=scope[0])
-            return req['operation'] if req is not None else None
+            row = private.execute('SELECT operation FROM channel_requests WHERE id=? AND instance_id=?',
+                                  (rid,scope[0])).fetchone()
+            return row[0] if row else None
 
 
 @contextmanager
 def alert_release(ctx, rid, prepared):
     """At transport handoff use only the live observation captured before I/O."""
-    observation = prepared or devices._live_observation()
-    with health.admitted(ctx), devices._observed_transaction(observation) as (reg,owner,now,started):
+    with health.admitted(ctx), ExitStack() as stack:
+        observation = prepared or devices._live_observation()
+        reg, owner, now, started = stack.enter_context(devices._observed_transaction(observation))
         health._session(reg,ctx)
         with tx.private_writer(reg,owner,started=started) as w:
             req = queue.find_request(w.private,rid,instance=owner.instance)
@@ -85,7 +94,8 @@ def alert_release(ctx, rid, prepared):
 
 @contextmanager
 def stored(ctx, rid, *, receipt=None):
-    if request_hint(ctx,rid) not in wire.HEALTH:
+    hinted = request_hint(ctx,rid)
+    if hinted not in wire.HEALTH:
         with schedule._release(ctx=ctx,existing_queue=True,receipt=receipt) as (reg,private,owner,now,_):
             row, req = schedule._stored_schedule(private,reg,owner,now,rid)
             yield reg, private, owner, now, row, req
@@ -93,7 +103,7 @@ def stored(ctx, rid, *, receipt=None):
     with health.admitted(ctx), tx.live_writer(receipt=receipt) as w:
         health._session(w.reg,ctx)
         req = queue.find_request(w.private,rid,instance=w.owner.instance)
-        if req is None or req['operation'] not in wire.HEALTH:
+        if req is None or req['operation'] != hinted:
             raise MobileError('request_not_found',404)
         row = schedule._matching_link(w.reg,w.owner,w.now,req)
         if row is None:

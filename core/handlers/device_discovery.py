@@ -84,8 +84,13 @@ def list_devices(ctx):
             phones = _signed(db, binding, now, auth.subject) if not active and auth.is_remote and auth.is_instance_owner else {}
     if active:
         with service._release(ctx=ctx, registry_only=True) as (db, _, owner, now, _):
-            from storage import device_health_source as sources, device_health_retirement as retire
-            src = None if retire.pending(db) is not None else sources.current(db,owner,now)
+            from storage import device_health_source as sources
+            # The pool remains useful for scheduling when the Health source is
+            # uncertain. Do not publish a positive source bit on such a snapshot.
+            try:
+                src = sources.current(db,owner,now)
+            except MobileError:
+                src = None
             phones = _signed(db, owner.binding, now, onboarding_subject(auth, owner))
             for row in service._rows(db, owner, now):
                 if not service._usable(row, now):

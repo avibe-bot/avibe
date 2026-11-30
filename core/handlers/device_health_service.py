@@ -51,11 +51,18 @@ def _preflight(ctx, *, connect=False, device=None):
         intent = retire.pending(reg)
         if connect:
             scope = devices._scope(V2Config.load())
+            if ctx.authority.is_remote and ctx.authority.instance_id != scope[0]:
+                raise MobileError('health_owner_session_required',403)
             rows = schedule._local_links(reg,*scope,int(time.time()))
-            if not rows:
-                raise MobileError('device_unavailable', 409)
-            if device is not None and any(r['device_id'] == device and r['link_state'] == 'indeterminate' for r in rows):
-                raise MobileError('instance_eligibility_unavailable', 503)
+            selected = [r for r in rows if device is None or r['device_id'] == device]
+            if not selected and device is not None and ctx.authority.is_remote and ctx.authority.is_instance_owner:
+                from core.handlers.device_discovery import refuse_unlinked
+                refuse_unlinked(reg,scope[1],ctx.authority.subject,device)
+            if device is not None and any(r['link_state'] == 'indeterminate' for r in selected):
+                raise MobileError('instance_eligibility_unavailable',503)
+            if not any(r['link_state'] == 'usable' and
+                       data.stored_manifest(r).get('capabilities',{}).get('health') == 'available' for r in selected):
+                raise MobileError('device_unavailable',409)
     retire.finish_erase(intent)
 
 
@@ -67,6 +74,11 @@ def _prepare(reg, owner, *, create):
         raise MobileError('private_storage_unavailable', 503)
     if path is None and not create:
         return None
+    if marker is not None:
+        # A registered queue identifies this private root independently of its
+        # path. Do not reconcile (and possibly retire history in) a substitute.
+        with queue.snapshot(marker):
+            pass
     store = MobileStore(existing_only=path is not None)
     observed = store.active_device()
     # The live transaction already proved this immutable subject. Never guess continuity from a name/email.
@@ -113,6 +125,9 @@ class LiveRead:
                 self.source_device = (current.grant.device, current.link['display_name'] or 'iPhone')
             elif current.legacy:
                 sources._association(reg,o,current.legacy['account'],current.legacy['device'],self.dev['id'])
+                # Preserve the released enrollment name, but address this phone
+                # by its independently proven installation, not a private row id.
+                self.source_device = (current.legacy['device'], None)
             self._age()
 
     def _age(self):
@@ -158,18 +173,19 @@ def status(ctx):
         result = store.status(proof=admission)
         if admission.source_device:
             device, name = admission.source_device
-            result['device'] = {**result['device'], 'id':device, 'name':name}
+            result['device'] = {**result['device'], 'id':device, 'name':name or result['device']['name']}
         return {'read_allowed': True, **result}
-    with admitted(ctx):
-        try:
+    try:
+        with admitted(ctx):
             return _read(ctx,snapshot,status=True)
-        except MobileError as error:
-            if error.code not in {'instance_eligibility_unavailable','instance_not_eligible','registry_unavailable','private_storage_unavailable'}:
-                raise
-            diagnostic = {'code':error.code}
-            if error.details and error.details.get('reason'):
-                diagnostic['details'] = {'reason':error.details['reason']}
-            return {'read_allowed':False,'sync_state':'unknown','diagnostic':diagnostic}
+    except MobileError as error:
+        if error.code not in {'instance_eligibility_unavailable','instance_not_eligible','registry_unavailable','private_storage_unavailable',
+                              'contract_unsupported','health_read_changed'}:
+            raise
+        diagnostic = {'code':error.code}
+        if error.details and error.details.get('reason'):
+            diagnostic['details'] = {'reason':error.details['reason']}
+        return {'read_allowed':False,'sync_state':'unknown','diagnostic':diagnostic}
 
 
 def read(ctx,names,*,period=None,start=None,end=None,by=None,max_age=None):
@@ -192,12 +208,9 @@ def read(ctx,names,*,period=None,start=None,end=None,by=None,max_age=None):
 def disconnect(ctx, *, device=None):
     with admitted(ctx), retire.writer() as reg:
         _session(reg,ctx)
-        owner = retire.observed_owner(reg,devices._scope(V2Config.load()))
-        if owner is None:
-            if existing_mobile_store_path() is not None:
-                raise MobileError('instance_eligibility_unavailable', 503)
-            return {'disconnected':False}
-        result = retire.withdraw(reg,owner,device=device,session=ctx.session_id,caller=_caller())
+        scope = devices._scope(V2Config.load())
+        owner = retire.observed_owner(reg,scope)
+        result = retire.withdraw(reg,owner,scope=scope,device=device,session=ctx.session_id,caller=_caller())
     if result.get('reason') != 'not_source':
         tx.changed()
     return result

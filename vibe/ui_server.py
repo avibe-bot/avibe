@@ -10464,23 +10464,15 @@ def device_function(device_id):
     kind = 'unlinkedHealth' if request.path.startswith('/api/devices/unlinked-health/') else request.path.split('/')[4]
     try:
         channel_writer = request.method != 'GET' and device_channel_release.SHIPS_V1
+        from contextlib import nullcontext
+        from config.v2_config import config_file_lock
+        channel_health = channel_writer and kind in ('health','unlinkedHealth')
         if channel_writer:
-            from contextlib import ExitStack
-            from config.v2_config import config_file_lock
             from storage.device_channel_registry import settings_writer
-            transaction = ExitStack()
-            if kind in ('health','unlinkedHealth'):
-                transaction.enter_context(config_file_lock())
-            try:
-                channel_conn = transaction.enter_context(settings_writer())
-            except BaseException:
-                transaction.close()
-                raise
+            transaction = settings_writer()
         else:
             transaction = get_cached_sqlite_engine().begin()
-        with transaction as conn:
-            if channel_writer:
-                conn = channel_conn
+        with (config_file_lock() if channel_health else nullcontext()), transaction as conn:
             now = int(time.time())
             if not channel_writer:
                 conn.exec_driver_sql('BEGIN' if request.method=='GET' else 'BEGIN IMMEDIATE')
@@ -10492,7 +10484,7 @@ def device_function(device_id):
                 result = {'function':feature}
             else:
                 result = device_catalog.change(conn,viewer,*scope,device_id,kind,request.json['on'] if request.method=='PUT' else False,now,health_identity=health_identity)
-        if channel_writer and kind in ('health','unlinkedHealth'):
+        if channel_health:
             from core.handlers.device_health_transaction import changed
             changed()
         return jsonify(result)
