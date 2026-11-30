@@ -247,6 +247,7 @@ from .opaque_provenance import OpaqueProvenanceRegistry, filter_opaque_history
 from .fast_mode import FAST_SPEED, FastModeCatalog, FastTierObservations, load_fast_mode_catalog
 from .request import ModelHubRequest, without_opaque_history
 from .reasoning_tiers import catalog_wire_efforts, rederive_persisted_tiers, resolve_reasoning_tiers
+from .source_probe import provider_response
 from .stream_wire import ProtocolSSEState, ProtocolUsageReport
 from .resolver import (
     BackendName,
@@ -9796,6 +9797,7 @@ class ModelHubService:
         backend: str,
         *,
         output_tokens: int = 1,
+        source_probe: bool = False,
     ) -> ModelHubRequest:
         # A probe enters the same translation seam as a live backend turn, so
         # its payload must be shaped in the backend's client protocol.
@@ -9823,7 +9825,7 @@ class ModelHubService:
                 "max_tokens": output_tokens,
                 "messages": [{"role": "user", "content": "ping"}],
             }
-        return ModelHubRequest(payload, protocol=request_protocol)
+        return ModelHubRequest(payload, protocol=request_protocol, source_probe=source_probe)
 
     async def probe_source(self, source_id: str, payload: object) -> dict:
         """Test one listed model on a saved Hub Source, independently of Agent route/health."""
@@ -9858,18 +9860,29 @@ class ModelHubService:
                 async for _chunk in handle.stream:
                     pass
 
-        source, outcome, elapsed_ms = await self._user_test_call(
-            source_id,
-            model_id,
-            selected,
-            # Both Hub credential kinds admit OpenCode; like Vibey, it uses
-            # the explicit request protocol rather than forcing a client shape.
-            lambda source: self._probe_request(source, model_id, "opencode", output_tokens=128),
-            stream=False,
-            origin="opencode",
-            consume=drain,
-            timeout=_SOURCE_PROBE_TIMEOUT_SECONDS,
-        )
+        started = time.monotonic()
+        try:
+            source, outcome, elapsed_ms = await self._user_test_call(
+                source_id,
+                model_id,
+                selected,
+                # OpenCode respects the explicitly selected Source protocol for both credential kinds.
+                lambda source: self._probe_request(source, model_id, "opencode", output_tokens=128, source_probe=True),
+                stream=False,
+                origin="opencode",
+                consume=drain,
+                timeout=_SOURCE_PROBE_TIMEOUT_SECONDS,
+            )
+        except ModelHubError as exc:
+            if exc.code in {"engine_down", "engine_withdrawn"}:
+                # Keep the existing request-level refusal; this was not a model failure.
+                exc.data["provider_response"] = {
+                    "reached": False, "http_status": None, "stage": "engine", "error_type": None,
+                    "error_message": None, "reply_excerpt": None,
+                    "local_error": exc.local_error_detail or "Engine unavailable before invocation",
+                    "elapsed_ms": max(0, round((time.monotonic() - started) * 1000)),
+                }
+            raise
         succeeded = outcome.kind is RawOutcomeKind.SUCCESS
         return {
             "source_id": source.id,
@@ -9877,6 +9890,7 @@ class ModelHubService:
             "protocol": source.protocol,
             "reachable": succeeded,
             "latency_ms": elapsed_ms,
+            "provider_response": provider_response(outcome, elapsed_ms),
             "error": None if succeeded else self._test_call_failure(outcome),
         }
 
@@ -9971,7 +9985,10 @@ class ModelHubService:
                 finally:
                     release_owner()
             if admitted_at is None:
-                raise ModelHubError("engine_down", status=503)
+                early = await handle.outcome() if getattr(handle, "outcome_available", False) else None
+                raise ModelHubError(
+                    "engine_down", status=503, local_error_detail=format_os_errno(early.os_errno) if early else None,
+                )
             await consume(handle)
             outcome = await self._engine_call(handle.outcome())
 
@@ -10001,7 +10018,7 @@ class ModelHubService:
             await asyncio.wait_for(invoke_selected(), timeout=timeout)
         except asyncio.TimeoutError:
             if admitted_at is None:
-                raise ModelHubError("engine_down", status=503) from None
+                raise ModelHubError("engine_down", status=503, local_error_detail="Timed out before engine admission") from None
             outcome = RawCallOutcome(
                 kind=RawOutcomeKind.TIMEOUT,
                 http_status=None,

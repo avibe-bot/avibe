@@ -29,6 +29,7 @@ from core.handlers.model_hub.adapter import (
     DiscoveredModel,
     ENGINE_TRANSPORT_TIMEOUT_SECONDS,
     InvokeCancelledError,
+    ProbeText,
     RawCallOutcome,
     RawOutcomeKind,
     RESPONSE_CORRELATION_HEADER_NAMES,
@@ -70,6 +71,7 @@ from vibe.model_hub_runtime.api_key_vendors import (
     official_api_key_base_urls,
     validate_api_key_auth_scheme,
 )
+from vibe.model_hub_runtime.probe_text import PROBE_BODY_LIMIT, project_probe_text
 from vibe.model_hub_runtime.state import SourceRecord
 
 
@@ -644,6 +646,7 @@ class EngineClient:
         request_headers: Mapping[str, str] | None = None,
         on_transport_done: Callable[[], None] | None = None,
         on_request_sent: Callable[[], None] | None = None,
+        probe_secrets: tuple[str, ...] = (),
         silence_bound_s: float | None = None,
     ) -> EngineInvokeHandle:
         """Send one request to the engine.
@@ -795,6 +798,18 @@ class EngineClient:
                 )
             return completed_handle(outcome)
 
+        def with_probe_text(outcome: RawCallOutcome, payload: bytes) -> RawCallOutcome:
+            if not probe_secrets:
+                return outcome
+            if outcome.kind is RawOutcomeKind.NETWORK_ERROR and outcome.upstream_detail:
+                # A Go transport error may include an entire credentialed URL before the
+                # OS/TLS reason. Only the closed transport phrase may leave the runtime.
+                reasons = _ENGINE_TRANSPORT_FAILURE.findall(outcome.upstream_detail)
+                return replace(outcome, probe_text=ProbeText(error_message=reasons[-1] if reasons else None))
+            return replace(outcome, probe_text=project_probe_text(
+                payload, request_protocol, outcome, (*probe_secrets, self.connection.gateway_token),
+            ))
+
         def cut(status: int) -> EngineInvokeHandle:
             # A local cut, like a transport failure: nothing past the bound was read or observed.
             return ended(_outcome(
@@ -905,7 +920,7 @@ class EngineClient:
                 assert outcome is not None
                 response.close()
                 await session.close()
-                return ended(outcome)
+                return ended(with_probe_text(outcome, payload))
 
             first_read_timeout = (
                 None
@@ -957,6 +972,8 @@ class EngineClient:
                 assert outcome is not None
                 response.close()
                 await session.close()
+                if probe_secrets:
+                    outcome = with_probe_text(outcome, await buffered_body.prefix_async(PROBE_BODY_LIMIT + 1))
                 ownership_transferred = True
                 if outcome.kind != RawOutcomeKind.SUCCESS:
                     buffered_body.close()

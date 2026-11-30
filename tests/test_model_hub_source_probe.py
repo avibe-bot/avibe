@@ -316,10 +316,14 @@ def test_source_probe_crosses_real_adapter_and_http_transport(tmp_path, protocol
 
     async def scenario():
         requests = []
+        refusal = None
+        status = 403
 
         async def handler(request):
             body = await request.json()
             requests.append((request.path, body))
+            if refusal is not None:
+                return web.json_response(refusal, status=status, headers={"Set-Cookie": "fixture=private"})
             if protocol == "google":
                 return web.json_response({
                     "candidates": [{"content": {"parts": [{"text": "pong"}]}, "finishReason": "STOP"}],
@@ -358,6 +362,11 @@ def test_source_probe_crosses_real_adapter_and_http_transport(tmp_path, protocol
             else:
                 source_id = "src_huboauth01"
                 ref = runtime_store.bind_oauth_credential(source_id, vendor, "fixture.json")
+                runtime_store._secure_write_json(runtime_store.auth_dir / "fixture.json", {
+                    "type": "claude" if vendor == "anthropic" else "codex",
+                    "prefix": runtime_store.credential_metadata(ref)["prefix"],
+                    "access_token": "fixture-token", "account_id": "fixture-account",
+                })
                 source = ModelHubSourceConfig(
                     id=source_id, kind="subscription", vendor=vendor, display_name="Hub subscription",
                     protocol=protocol, supply_channel="hub", billing="monthly", credential_ref=ref,
@@ -377,6 +386,11 @@ def test_source_probe_crosses_real_adapter_and_http_transport(tmp_path, protocol
                 "source_id": source.id, "probe": {"model": model_id},
             })
             assert answer["reachable"]
+            assert answer["provider_response"] == {
+                "reached": True, "http_status": 200, "stage": "success", "error_type": None,
+                "error_message": None, "reply_excerpt": "pong", "local_error": None,
+                "elapsed_ms": answer["latency_ms"],
+            }
             assert len(requests) == 1
             path, body = requests[0]
             routed_model = f"{runtime_store.get_source(source.id).prefix}/{model_id}"
@@ -396,6 +410,49 @@ def test_source_probe_crosses_real_adapter_and_http_transport(tmp_path, protocol
             assert not store.config.sources[0].verification_pending
             service._meter_call.assert_awaited_once()
             assert service._meter_call.call_args.kwargs["outcome"].usage is not None
+            if protocol == "anthropic":
+                # The RPC returns the provider's actual fields, not the old summary key,
+                # for either credential kind. No other body member, header or request is exposed.
+                for message, shown in [
+                    ("Request not allowed", "Request not allowed"),
+                    ("refused for test@example.org", "[redacted]"),
+                    ("refused fixture-token" if vendor else "refused fixture-key", "[redacted]"),
+                    ("refused fixture-account" if vendor else "user_id: abc", "[redacted]"),
+                    ("Authorization: Basic dGVzdA==", "[redacted]"),
+                    ("Set-Cookie: sid=private", "[redacted]"),
+                    ('request was {"messages":["ping"]}', "[redacted]"),
+                ]:
+                    refusal = {"error": {"type": "forbidden", "message": message}, "account_id": "private"}
+                    failed = await dispatch_model_hub_rpc(service, "probe_source", {
+                        "source_id": source.id, "probe": {"model": model_id},
+                    })
+                    assert not failed["reachable"]
+                    assert failed["provider_response"] == {
+                        "reached": True, "http_status": 403, "stage": "provider", "error_type": "forbidden",
+                        "error_message": shown, "reply_excerpt": None, "local_error": None,
+                        "elapsed_ms": failed["latency_ms"],
+                    }
+                # Locally generated engine envelopes do not prove an upstream response.
+                for status, refusal, expected in [
+                    (502, {"type": "error", "error": {"type": "api_error", "message":
+                        'Post "https://relay.invalid/private": dial tcp: connection refused'}},
+                     (False, None, "network", "connection refused")),
+                    (503, {"error": {"type": "auth_not_found", "message": "no auth available"}},
+                     (False, None, "credential", "No credential available for this request")),
+                ]:
+                    response = (await service.probe_source(source.id, {"model": model_id}))["provider_response"]
+                    assert tuple(response[k] for k in ("reached", "http_status", "stage", "local_error")) == expected
+                    assert response["error_message"] is None
+                status = 200
+                for text, shown in [
+                    ("first line\nprivate second line", "first line"),
+                    ("pong " * 30, ("pong " * 30)[:120]),
+                    ("fixture-token" if vendor else "fixture-key", "[redacted]"),
+                    ("pong " * 4000, None),  # never expose a partial JSON field at the body bound
+                ]:
+                    refusal = {"type": "message", "content": [{"type": "text", "text": text}]}
+                    response = (await service.probe_source(source.id, {"model": model_id}))["provider_response"]
+                    assert response["reply_excerpt"] == shown
         finally:
             await runner.cleanup()
 
@@ -469,6 +526,9 @@ def test_pre_admission_timeout_is_a_request_failure_not_a_model_result(tmp_path,
                 await service.probe_source(source["id"], {"model": source["models"][0]["id"]})
             assert error.value.code == "engine_down"
             assert error.value.status == 503
+            diagnostic = error.value.data["provider_response"]
+            assert not diagnostic["reached"] and diagnostic["http_status"] is None
+            assert diagnostic["local_error"] == "Timed out before engine admission"
             assert service._mutation_lock.locked() is (phase == "selection_lock")
             assert store.config.to_payload() == before
             service._meter_call.assert_not_awaited()
