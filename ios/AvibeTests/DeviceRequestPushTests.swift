@@ -183,6 +183,28 @@ final class DeviceRequestPushTests: XCTestCase {
         }
     }
 
+    /// The instance's epoch is a random 32-hex token, not a counter
+    /// (`storage/device_channel_registry.py`): the envelope and its intent carry the same string.
+    func testAnOpaqueStringEpochAsTheInstanceSendsItIsRendered() throws {
+        let epoch = "0123456789abcdef0123456789abcdef"
+        var object = payload(operation: "alarm.create", intent: intent(kind: "alarm").merging(["link_epoch": epoch]) { $1 })
+        object["link_epoch"] = epoch
+        let content = try process(object)
+        XCTAssertEqual(content.title, "Create an Alarm?")
+        XCTAssertTrue(content.body.hasPrefix("“Wake up” at "), content.body)
+        XCTAssertEqual(content.userInfo["request_id"] as? String, requestID)
+        var cancel = payload(operation: "alarm.cancel")
+        cancel["link_epoch"] = epoch
+        XCTAssertEqual(try process(cancel).title, "Remove this alarm")
+        // An epoch that disagrees with the intent's, or is not an identifier, is not rendered.
+        var mixed = object
+        mixed["link_epoch"] = 7
+        XCTAssertEqual(try process(mixed).body, "Open Avibe to review the request.")
+        var bad = payload(operation: "alarm.cancel")
+        bad["link_epoch"] = "not an id!"
+        XCTAssertEqual(try process(bad).title, "relay title")
+    }
+
     func testAnIntentOnAnotherKindOfRequestIsNotRendered() throws {
         let content = try process(payload(operation: "reminder.create", intent: intent(kind: "alarm")))
         XCTAssertEqual(content.title, "Add a Reminder?")

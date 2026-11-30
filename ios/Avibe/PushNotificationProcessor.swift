@@ -258,7 +258,7 @@ struct DeviceRequestPush: Equatable {
               object["tag"] as? String == "device:" + requestID,
               let instanceID = identifier(object["instance_id"]),
               identifier(object["device_id"]) != nil,
-              let linkEpoch = integer(object["link_epoch"]),
+              let linkEpoch = epoch(object["link_epoch"]),
               // An envelope past its own deadline shows nothing.
               let expiresAt = (object["expires_at"] as? String).flatMap(instant), expiresAt > now
         else {
@@ -274,13 +274,13 @@ struct DeviceRequestPush: Equatable {
     }
 
     private static func parseIntent(
-        _ value: Any?, operation: Operation, instanceID: String, linkEpoch: Int
+        _ value: Any?, operation: Operation, instanceID: String, linkEpoch: String
     ) -> Intent? {
         guard let intent = value as? [String: Any],
               Set(intent.keys) == ["kind", "title", "fire_at", "time_zone", "session_id", "instance_id", "link_epoch"],
               intent["kind"] as? String == (operation == .alarmCreate ? "alarm" : "reminder"),
               intent["instance_id"] as? String == instanceID,
-              integer(intent["link_epoch"]) == linkEpoch,
+              epoch(intent["link_epoch"]) == linkEpoch,
               identifier(intent["session_id"]) != nil || intent["session_id"] is NSNull,
               let rawTitle = intent["title"] as? String,
               let fireAt = (intent["fire_at"] as? String).flatMap(instant),
@@ -326,14 +326,17 @@ struct DeviceRequestPush: Equatable {
         return value
     }
 
-    /// A JSON integer, not a boolean or a fraction.
-    private static func integer(_ value: Any?) -> Int? {
+    /// The link's management epoch, opaque: a JSON integer or an identifier
+    /// string (the instance issues a random 32-hex token), compared only for
+    /// equality between the envelope and its intent. Never a boolean or fraction.
+    private static func epoch(_ value: Any?) -> String? {
+        if let text = value as? String { return identifier(text) }
         guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
               number.doubleValue == Double(number.intValue)
         else {
             return nil
         }
-        return number.intValue
+        return String(number.intValue)
     }
 
     /// A full RFC 3339 instant: date, time with seconds, and a zone, with

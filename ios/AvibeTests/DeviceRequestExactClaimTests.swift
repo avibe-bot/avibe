@@ -324,6 +324,30 @@ final class DeviceRequestExactClaimTests: XCTestCase {
         XCTAssertTrue(same)
     }
 
+    func testAClaimWhoseTapWasSupersededMeanwhileIsNotHandedOver() async throws {
+        let handler = RecordingHandler()
+        let loop = makeLoop(handler)
+        var wanted = true
+        // The tap is superseded while its claim is in flight.
+        let held = channel.pause { $0.path == .claim }
+        async let taken = loop.claimExact(
+            requestID: pending, instanceID: "instance-1", operation: .alarmCreate, stillWanted: { wanted }
+        )
+        try await eventually { !self.channel.requests.isEmpty }
+        wanted = false
+        await held.deliver()
+        let result = await taken
+        XCTAssertFalse(result)
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertTrue(handler.claims.isEmpty, "nothing is shown late")
+        // Its lease stays claimable by its own tap.
+        wanted = true
+        let again = await loop.claimExact(
+            requestID: pending, instanceID: "instance-1", operation: .alarmCreate, stillWanted: { wanted }
+        )
+        XCTAssertTrue(again)
+    }
+
     func testNothingIsAskedForAnUnsafeIDOrAnUnlinkedInstance() async throws {
         let handler = RecordingHandler()
         let loop = makeLoop(handler)

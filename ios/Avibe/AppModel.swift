@@ -1212,12 +1212,14 @@ final class AppModel: ObservableObject {
                 try? await Task.sleep(for: .milliseconds(200))
             }
             // This tap's own open is one request; a second one is newer.
-            guard let self, self.openDeviceInstanceID == notice.instanceID, self.instanceOpenRequest <= before + 1 else {
-                return
+            let current: @MainActor () -> Bool = { [weak self] in
+                self?.openDeviceInstanceID == notice.instanceID && (self?.instanceOpenRequest ?? Int.max) <= before + 1
             }
+            guard let self, current() else { return }
+            // Asked again when the claim is back, right before the handler gets it.
             _ = await self.deviceRequests.claimExact(
                 requestID: notice.requestID, instanceID: notice.instanceID, operation: notice.operation,
-                target: (notice.accountID, notice.instanceOrigin)
+                target: (notice.accountID, notice.instanceOrigin), stillWanted: current
             )
         }
     }

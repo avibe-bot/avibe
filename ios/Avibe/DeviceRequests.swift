@@ -769,11 +769,15 @@ final class DeviceRequestLoop {
     /// and the claim must be of it. `target` is the account and origin of the
     /// push registration the notification came through: the link resolved for
     /// the instance must be that account's and at that origin, so a
-    /// notification for one instance never starts a claim on another. True
-    /// only when it was handed to its handler.
+    /// notification for one instance never starts a claim on another.
+    /// `stillWanted` is asked again right before the handler gets the claim
+    /// (a tap that was superseded while the claim was in flight shows
+    /// nothing; the lease is left as it is). True only when it was handed to
+    /// its handler.
     func claimExact(
         requestID: String, instanceID: String, operation: DeviceRequestOperation? = nil,
-        target: (accountID: String, origin: String)? = nil
+        target: (accountID: String, origin: String)? = nil,
+        stillWanted: (@MainActor () -> Bool)? = nil
     ) async -> Bool {
         guard requestID.hasPrefix("dreq_") || requestID.hasPrefix("ssr_") || requestID.hasPrefix("mreq_"),
               DeviceRequestClaim.validIdentifier(requestID) != nil,
@@ -788,7 +792,7 @@ final class DeviceRequestLoop {
         else {
             return false
         }
-        return await dispatch(exact, still: { [weak self] in self?.isActive() == true })
+        return await dispatch(exact, still: { [weak self] in self?.isActive() == true && stillWanted?() != false })
     }
 
     /// How long a lease handed back is left out of claims: not past its
