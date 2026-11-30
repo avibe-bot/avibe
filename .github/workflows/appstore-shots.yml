@@ -17,8 +17,6 @@ jobs:
   health-native:
     # Shot 6: the App's real "Connect Apple Health" page (HealthConsentView), rendered by the
     # existing appearance test in each language. The demo target is renamed in this step only.
-    # Rendered in run 46316854140; the shots job reuses that artifact. Set back to run it again.
-    if: false
     runs-on: xcode-27
     timeout-minutes: 45
     env:
@@ -146,6 +144,7 @@ jobs:
           retention-days: 7
 
   shots:
+    needs: health-native
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -169,8 +168,6 @@ jobs:
         with:
           name: health-native
           path: ${{ runner.temp }}/native
-          run-id: 46316854140
-          github-token: ${{ github.token }}
       - name: Shot 6 is the native render
         run: |
           set -euo pipefail
