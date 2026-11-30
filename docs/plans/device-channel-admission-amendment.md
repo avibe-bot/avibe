@@ -43,6 +43,8 @@ Recovery decides expiry under the writers, not from a wake hint. Each phone and 
 
 Serving decisions use the under-lock transaction time and keep the final proof, positive link bounds and admission deadlines at their existing final sample. Native activity is stamped from that final admitted value. No clock movement after the final sample is defended; idle exclusions, held-poll expiry and live-mutation predicates are not sampled again. A later backward clock step may leave activity indeterminate until the clock catches up.
 
+**Internal consistency limit.** A decoded row is assumed to agree with its ledger, index and origin key. Destructive writes must still match the full identity authorized for that work: instance, subject, device, management epoch and request or item ID where applicable. There is no search for inconsistent companion rows. If the installed link’s digest ledger entry is missing, a candidate withdrawal can be acknowledged without revoking it; idle expiry or Settings sign-out still ends it. Explicit revocation with a missing ledger entry can leave the old digest unknown rather than recorded as retired. A damaged item origin key can allow a duplicate alarm; damaged lookup keys can also hide an item from a list.
+
 ## Claim times
 
 Each claim has two UTC RFC 3339 fields and **no bare `expires_at`**:

@@ -15,7 +15,7 @@ from sqlalchemy.dialects import sqlite
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.dialects.sqlite import insert
 
-from core.mobile_health_contract import MobileError
+from core.mobile_health_contract import ChannelRegistryUnavailable, MobileError
 from storage import device_registry
 from storage.models import (
     device_channel_codes as codes, device_channel_links as links, device_channel_digests as digests,
@@ -186,7 +186,7 @@ def read_links(conn, predicate, now, *, expected_epoch=_UNSPECIFIED, witness=Fal
             result.append(row)
         return result
     except (sqlite3.Error, DBAPIError, UnicodeError):
-        raise MobileError('instance_eligibility_unavailable', 503) from None
+        raise ChannelRegistryUnavailable() from None
 
 
 def active_link_locked(conn, **scope) -> bool:
@@ -310,8 +310,13 @@ def precheck_redeem(conn, code_value, candidate, prior, now):
     if expected is not None:
         if prior is None or not secrets.compare_digest(digest(prior), expected):
             raise MobileError('link_exists', 409)
+        # Authenticate the prior bearer, then let the common reader classify
+        # this saved admission's expected epoch on the same snapshot.
         active = known_device(conn, prior, now)
-        if active['epoch'] != code['epoch'] or active['pairing_epoch'] != code['pairing_epoch']:
+        exact, = read_links(conn, links.c.credential_hash == expected, now, expected_epoch=code['epoch'])
+        if exact['link_state'] == 'indeterminate':
+            raise MobileError('instance_eligibility_unavailable', 503)
+        if exact['link_state'] != 'usable' or active['pairing_epoch'] != code['pairing_epoch']:
             raise MobileError('link_changed', 409)
     elif prior is not None:
         # Legacy adoption is not available until the old credential consumer is retired.
@@ -326,7 +331,7 @@ def redeem(conn, owner, code_value, candidate, prior, now):
     if installation['device_id'] != code['device_id']:
         raise MobileError('device_unauthorized', 401)
     key = scoped(links, owner, installation['device_id'])
-    current = read_links(conn, key, now)
+    current = read_links(conn, key, now, expected_epoch=code['epoch'] if code['prior_digest'] is not None else _UNSPECIFIED)
     old = current[0] if current else None
     if old and old['link_state'] == 'indeterminate':
         raise MobileError('instance_eligibility_unavailable', 503)

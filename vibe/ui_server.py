@@ -4122,6 +4122,10 @@ def handle_exception(e):
         return _show_server_api_result(503)
     from vibe.authorization import InstanceAuthorizationError
 
+    if device_channel_release.SHIPS_V1:
+        from core.mobile_health_contract import ChannelRegistryUnavailable
+        if isinstance(e, ChannelRegistryUnavailable):
+            return jsonify({'error': e.code}), 503
     if isinstance(e, InstanceAuthorizationError):
         return jsonify({"ok": False, "error": e.code, "required_role": e.minimum_role}), 403
     if isinstance(e, ClientDisconnect):
@@ -10358,7 +10362,7 @@ async def device_list():
         from sqlalchemy.exc import SQLAlchemyError
         from core.handlers.mobile_health import reconcile_live_owner
         from core.mobile_health_authority import require_health_authority
-        from core.mobile_health_contract import MobileError
+        from core.mobile_health_contract import ChannelRegistryUnavailable, MobileError
         from storage.device_account_signout import recent
         from storage.importer import ensure_sqlite_state
         from storage.mobile_store import MobileStore, has_health_history, mobile_store_path
@@ -10389,9 +10393,13 @@ async def device_list():
                         store = MobileStore(existing_only=True)
                         reconcile_live_owner(store, identity, store.active_device(), False, conn, binding)
                     return *snapshot(conn, identity), fields
+                except ChannelRegistryUnavailable:
+                    raise  # The same catalog read cannot serve as a Health fallback.
                 except (MobileError, sqlite3.Error, OSError):
                     # A private-store problem must not take the rest of the Devices page down.
                     return *(snapshot(conn, {}) if conn is not None else ordinary({})), fields
+        except ChannelRegistryUnavailable:
+            raise
         except (DeviceError, MobileError, SQLAlchemyError):
             # Catalog authorization still applies (in particular, a signed-out SID gets no list).
             return *ordinary({}), {}

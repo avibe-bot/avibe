@@ -22,7 +22,7 @@ from config import paths
 from config.atomic_io import write_atomic
 from config.v2_config import V2Config, config_file_lock
 from core import device_channel_release
-from core.mobile_health_contract import MobileError
+from core.mobile_health_contract import ChannelRegistryUnavailable, MobileError
 from storage.mobile_store import MobileStore, mobile_store_path
 from vibe.account_session_revoke import pairing_epoch
 from vibe.binding_admission import reset_in_progress
@@ -69,7 +69,7 @@ def _optional(fn):
     def attempt(*args, **kwargs):
         try:
             return fn(*args, **kwargs)
-        except (OSError, ValueError, RecursionError, sqlite3.DatabaseError):
+        except (OSError, ValueError, RecursionError, sqlite3.DatabaseError, ChannelRegistryUnavailable):
             return None
     return attempt
 

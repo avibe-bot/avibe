@@ -226,8 +226,9 @@ def _decode_request(row, args):
         saved = _object(row['receipt'])
         if op in wire.SCHEDULE:
             # Cancel args live on the item; native result also checks those under the same writer.
-            schedule = args if op.endswith('.create') else {'fire_at': saved.get('fireAt'), 'time_zone': saved.get('timeZone')}
-            _, state, _ = wire.schedule_outcome(row, schedule, saved)
+            canonical = wire.parse_schedule_receipt(saved)
+            schedule = args if op.endswith('.create') else {'fire_at': canonical['fireAt'], 'time_zone': canonical['timeZone']}
+            _, state, _ = wire.schedule_outcome(row, schedule, canonical)
         else:
             _, state, _ = wire.health_outcome(row, args, saved, recent_acked=True)
         _need(row['state'] == state or (row['state'] == 'canceled' and op.endswith('.create')))
@@ -648,7 +649,10 @@ def check_settlement(row, receipt):
     if row['receipt'] is not None:
         # The row decoder already verified the saved receipt against this attempt.
         # Compare its contents, not incidental JSON whitespace or key order.
-        if _json(json.loads(row['receipt'])) != encoded:
+        saved = json.loads(row['receipt'])
+        if row['operation'] in wire.SCHEDULE:
+            saved = wire.parse_schedule_receipt(saved)
+        if _json(saved) != encoded:
             raise MobileError("receipt_conflict", 409)
     elif not (row['state'] in PENDING or (row['state'] == 'canceled' and row['operation'].endswith('.create'))):
         raise MobileError('request_terminal', 410)

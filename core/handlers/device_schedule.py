@@ -247,9 +247,13 @@ class PollAttachment:
             self.handle = try_shared_file_lease(path)
             return self.handle is not None
 
+    def signal(self):
+        # Visible immediately even if every worker is occupied by a held poll.
+        self.detached.set()
+
     def set(self):
+        self.signal()
         with self.guard:
-            self.detached.set()
             if self.handle is not None:
                 self.handle.close()
                 self.handle = None
