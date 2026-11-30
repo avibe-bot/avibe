@@ -12,6 +12,23 @@
     "protocol": {"enum": ["anthropic", "openai_responses", "openai_chat", "google"]},
     "reachable": {"type": "boolean"},
     "latency_ms": {"type": "integer", "minimum": 0},
+    "provider_response": {
+      "type": "object", "additionalProperties": false,
+      "required": ["reached", "http_status", "stage", "error_type", "error_message", "reply_excerpt", "local_error", "elapsed_ms"],
+      "properties": {
+        "body": {"type": ["string", "null"], "maxLength": 262144, "description": "Redacted display text, limited to 256 KiB UTF-8 after JSON formatting."},
+        "body_format": {"enum": ["json", "text", null]},
+        "truncated": {"type": "boolean"},
+        "reached": {"type": "boolean"},
+        "http_status": {"type": ["integer", "null"], "minimum": 100, "maximum": 599},
+        "stage": {"enum": ["success", "credential", "engine", "network", "timeout", "provider", "parse"]},
+        "error_type": {"type": ["string", "null"], "maxLength": 80},
+        "error_message": {"type": ["string", "null"], "maxLength": 400},
+        "reply_excerpt": {"type": ["string", "null"], "maxLength": 120},
+        "local_error": {"type": ["string", "null"], "maxLength": 400},
+        "elapsed_ms": {"type": "integer", "minimum": 0}
+      }
+    },
     "error": {"type": ["string", "null"]}
   },
   "allOf": [{

@@ -1853,6 +1853,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     onSystemInterrupt: 'interrupt',
     context: () => readVoiceContext?.(),
     keep: () => (voiceKeepTarget ? { target: voiceKeepTarget } : null),
+    holdSurface: 'composer',
   });
   const holdBusy = hold.phase !== 'idle';
   const holdPhaseRef = useLatestRef(hold.phase);

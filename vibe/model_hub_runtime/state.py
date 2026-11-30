@@ -1131,6 +1131,34 @@ class EngineStateStore:
                 {**metadata, "auth_name": auth_name},
             )
 
+    def probe_redactions(self, source: SourceRecord) -> tuple[str, ...]:
+        """Exact secrets for display projection inside the runtime only; fail closed on a stale binding."""
+        try:
+            credential = self.credential_metadata(source.credential_ref)
+            if credential.get("kind") == "api_key":
+                value = credential.get("value")
+                return (value, source.prefix, source.credential_ref) if isinstance(value, str) and value else ()
+            bound = self._bound_oauth_file(
+                source.credential_ref, source_id=source.source_id, vendor=source.vendor,
+                auth_provider=_oauth_provider_for_vendor(source.vendor),
+            )
+            if not bound:
+                return ()
+            # Include arbitrary grant extensions, nested token sets and account identifiers.
+            pending = [v for k, v in bound[1].items() if k != "type"]
+            values = [bound[0], source.credential_ref, source.prefix]
+            while pending:
+                item = pending.pop()
+                if isinstance(item, dict):
+                    pending.extend(item.values())
+                elif isinstance(item, list):
+                    pending.extend(item)
+                elif isinstance(item, (str, int)) and not isinstance(item, bool) and str(item):
+                    values.append(str(item))
+            return tuple(values)
+        except (OSError, ValueError, EngineStateError, RecursionError):
+            return ()
+
     def oauth_account_label(
         self, credential_ref: str, *, source_id: str, vendor: str, auth_provider: str,
     ) -> str | None:

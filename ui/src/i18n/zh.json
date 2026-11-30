@@ -2732,7 +2732,7 @@
         "empty": "没有检测到可迁移的配置。",
         "sharedFiles": "这些后端共用文件中保存的认证，需要一起迁移：{{backends}}。勾选或取消其中一个，会同时更新全部关联后端。",
         "scanFailed": "扫描 Agent 配置失败，请重试",
-        "applyFailed": "迁移失败，请重试",
+        "applyFailed": "迁移失败，请重试。如果登录已失效，可在模型网关的对应供应商里点「重新登录」。",
         "blocked": {
           "config": "配置文件格式有误。",
           "environment": "环境变量里的密钥无法迁移，请手动添加。",
@@ -2756,7 +2756,7 @@
           "recoveryPending": "迁移尚未完成，请重试以继续。",
           "itemConflict": "无法安全迁移所选配置。请重新打开迁移窗口以扫描最新配置；若仍然失败，请检查配置文件格式和访问权限。",
           "configurationBlocked": "请先调整原生配置，再重新扫描。",
-          "credentialsInvalid": "认证已过期，请在模型网关中重新登录。",
+          "credentialsInvalid": "登录已失效，请在模型网关的对应供应商里点「重新登录」。",
           "reauthorizationRequired": "此后端已迁移过，无法确认改动后的原生登录是否是新授权。原配置文件未改动，请在模型网关中为已有供应商重新登录，不要再次导入这份登录。"
         },
         "applied_one": "迁移完成",
@@ -2792,7 +2792,18 @@
         "success": "{{model}} 调用成功 · {{ms}} 毫秒",
         "failure": "{{model}} 本次测试未通过：{{reason}}",
         "unknown": "模型请求失败。",
-        "requestFailed": "暂时无法确认测试结果，供应商配置仍已保存。"
+        "requestFailed": "暂时无法确认测试结果，供应商配置仍已保存。",
+        "providerResponse": "供应商返回",
+        "expand": "展开",
+        "collapse": "收起",
+        "truncated": "已截断",
+        "unreached": {
+          "network": "未能连接到供应商",
+          "timeout": "请求超时，未收到供应商返回",
+          "credential": "缺少可用凭据，未向供应商发请求",
+          "engine": "模型网关暂不可用",
+          "generic": "未收到供应商返回"
+        }
       },
       "sourceDetail": {
         "advanced": "高级设置",

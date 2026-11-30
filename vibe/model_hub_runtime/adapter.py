@@ -4184,6 +4184,9 @@ class CLIProxyEngineAdapter:
                 "claude": "anthropic",
                 "codex": "openai_responses",
             }.get(origin, getattr(request, "protocol", None) or source.protocol)
+            probe_args = {}
+            if getattr(request, "source_probe", False):
+                probe_args["probe_secrets"] = await run_owned_in_thread(self.state_store.probe_redactions, source)
             handle = await client.invoke(
                 source,
                 model_id,
@@ -4193,6 +4196,7 @@ class CLIProxyEngineAdapter:
                 request_headers=getattr(request, "headers", None),
                 on_transport_done=release,
                 on_request_sent=request_sent,
+                **probe_args,
                 # Vibey gives measured streams its larger caller-owned pre-response
                 # patience; the engine resumes the measured inter-byte bound once
                 # the first response byte arrives.

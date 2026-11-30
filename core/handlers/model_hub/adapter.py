@@ -272,6 +272,20 @@ class UpstreamRejection:
     invalid_encrypted_content_block: str | None = None  # "Invalid encrypted_content in <kind> block"
 
 
+@dataclass(frozen=True, repr=False)
+class ProbeText:
+    """Display-only fields, released by the credential owner for an explicit Source test."""
+
+    error_type: str | None = None
+    error_message: str | None = None
+    reply_excerpt: str | None = None
+    body: str | None = None
+    body_format: Literal["json", "text"] | None = None
+    truncated: bool = False
+    # Closed engine-local admission evidence, independent of permission to display body strings.
+    credential_error: Literal["auth_not_found", "auth_unavailable", "session_auth_unavailable"] | None = None
+
+
 @dataclass(frozen=True)
 class RawCallOutcome:
     """Uninterpreted per-call result. Classification is L2's job, not L1's."""
@@ -334,6 +348,7 @@ class RawCallOutcome:
     engine_release: str | None = None
     # Display-only structured upstream error.code; never an input to routing or retry.
     upstream_policy_code: str | None = None
+    probe_text: ProbeText | None = field(default=None, repr=False)
 
 
 class ObservationOutcome(str, Enum):

@@ -124,8 +124,9 @@ the schedule refresh hint, not an attestation, identities or private data.
 For schedule consumers, `prepare_schedule_proof()` runs outside locks **after**
 local caller/link preflight. Its boolean result is not authorization. At actual
 release, `validate_schedule_proof_locked(config, registry_conn, health_conn=...)`
-returns the instance/binding/pairing epoch, exact owner subject and age, or a
-miss. It uses the caller's transactions, reloads current config inside the
+returns the instance/binding/pairing epoch, observed Cloud owner subject and age,
+or a miss. That subject does not identify the command caller, witness account or
+target account. It uses the caller's transactions, reloads current config inside the
 config fence and never queries Cloud. The caller holds config,
 main registry and, when relying on a legacy Health enrollment, its private
 writer transaction. Each caller checks its own exact target, current credential,
@@ -133,20 +134,24 @@ stored operation, policy and ACL, again at poll wake or push handoff. The proof
 never authorizes a Health mutation or link issue, redemption or rotation.
 
 With the channel release switch off, only the existing Health enrollment can
-witness a proof. When enabled, a schedule-only phone needs no Health consent:
-the service reserves an exact active link (device and management epoch), checks
-it again after the live GET, and readers check it in their own registry
-transaction. Rotation can retain the management epoch but not the old bearer.
+witness a proof. See the [pool implementation scope](device-channel.md#pool-implementation-scope)
+for when the two-subject witness below takes effect. When enabled, a schedule-only phone needs no Health consent:
+the service reserves one usable link of this instance, binding and pairing,
+freezes its account, device and management epoch, and rechecks that exact link
+after the live GET and at release. No witness substitution on a read. Keep separate fields for the observed Cloud owner and the exact witness account/device/management epoch. A member witness does not become the owner. Before publishing a new proof, reconcile the independently observed owner with the prior transfer fence; never carry an old-pool witness through a transfer merely because it is also a member of the new instance. Only a new refresh can choose a different witness.
+A witness sign-out is a proof miss, not a transfer or revocation of any other
+target. Rotation can retain the management epoch but not the old bearer.
 The same slot can carry a Health endorsement only after live reconciliation of
 the producing enrollment and its channel grant ID, revision and link epoch.
-A link-only GET does not open Health SQLite or renew that endorsement. The
+A link-only GET does not open Health SQLite or create, renew or move that endorsement. The
 180-second deadline bounds admission, not the lifetime of a disclosed title
 or an effect already delivered to a phone.
 
 **Channel proof readers and writers.**
 
 - `reserve` selects the exact active witness under the registry writer. Only a
-  well-formed, fresh slot for the same issuer, scope and witness can carry its
+  well-formed, fresh slot for the same service generation, instance scope,
+  observed Cloud owner and exact witness account/device/epoch can carry its
   original verification time. `publish_base` compares that reservation under
   the same writer before replacing it; `endorse` compares the published base
   and checks the producing grant and private enrollment. Neither can undo a
@@ -155,7 +160,9 @@ or an effect already delivered to a phone.
 - For schedule release, call the accessor **before any other SELECT** in a
   fresh physical registry transaction under the config lock (`BEGIN` for a
   read, `BEGIN IMMEDIATE` for a write). It compares the same slot across the
-  witness lookup that pins the snapshot, then checks age. A later veto affects
+  witness lookup that pins the snapshot, then checks age. At final admission,
+  check both bounds on witness activity against the same wall-clock sample.
+  Indeterminate activity or epoch is a proof miss, not revocation. A later veto affects
   later admissions. A failed lookup is a miss, not a new registry transaction.
 - Health's initial slot read is only a hint. Both staging and final external
   admission compare the same attempt across the registry pin. The private

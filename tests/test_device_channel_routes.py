@@ -14,7 +14,9 @@ def test_inactive_release_registers_no_channel_and_opens_no_storage(monkeypatch)
     from core.handlers import devices
     from core.mobile_health_contract import MobileError
 
+    from vibe.authorization import required_instance_role
     assert not device_channel_release.SHIPS_V1
+    assert required_instance_role('POST', routes.SIGNED_LINK_PATH) == 'owner'
     paths = {route.path for route in ui_server.app.routes}
     assert paths.isdisjoint({routes.SIGNED_LINK_PATH, routes.REDEEM_PATH, routes.MANIFEST_PATH, routes.LINK_PATH})
     def unexpected(*args):

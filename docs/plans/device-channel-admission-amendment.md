@@ -25,6 +25,26 @@ The instance release switch is `core.device_channel_release.SHIPS_V1`, the count
 
 A read issued inside the positively verified primary Workbench document, in the App's own content world, using that document's cookies, with no cache and no redirect, counts as the signed-in primary page's fresh uncached version response. The result is usable only for the verified binding and current navigation generation. Native code never fetches `/api/version` itself and never holds the cookie.
 
+## Schedule command outcomes
+
+As decided on November 30, 2026, device schedule commands impose no member restrictions beyond master’s `vibe schedule`: the caller needs the CLI editor floor and existing instance and Session access, while the owner proof identifies the devices, not the caller. Every local or remote caller passing that floor may list, show and cancel items across Sessions and Projects on this instance; create and reuse remain scoped to the authorized originating Session, and neither a phone bearer nor a guessed Session ID grants this access.
+
+Create means **ensure one matching managed item**, not “repeat this invocation.” Under one writer, match the authorized originating Session, owner, binding, selected device and management epoch, capability, and canonical title, instant and zone. Never group commands without a Session. Reuse an unfinished request or a completed create whose item is still `set`; `set` is last confirmed evidence, not a live OS read. If the matching item is `unknown` or `canceling`, create nothing: return the original `request.id` and `request.state` plus `request.item_state` equal to `unknown` or `canceling`. The CLI keys on that field, not the create result or its `reason`. Inspect the capability list; do not issue another create to resolve doubt. Retain the originating Session with the actionable item beyond request-history collection. Once the item is confirmed absent, a new create is independent.
+
+If the first create or cancellation commit is ambiguous, return `MobileError('execution_unknown', 503)` without details or a claimed request ID. Check the list, or show a previously known request ID; do not automatically replay. A confirmed withdrawal returns status and identity only, even when item cancellation withdraws the original unleased create.
+
+For inline and standalone waits with an owed continuation, write the terminal result to the command's output before committing consumption. The guarantee is **written to command output or a callback queued**, not that the Session recorded it. A crash after output and before consumption may do both. An ordinary successful wait does not also queue a callback. If the receiver dies after output and consumption, status remains available via list/show. Archive, revocation, and the originating command's own withdrawal remain authorized dispositions.
+
+## Stored evidence and recovery
+
+The registry classifies each link before returning its activity or epoch. A committed revocation, binding retirement or a different valid management epoch ends the old link. Otherwise a malformed epoch or activity outside `[0, wall]` is indeterminate, not idle or absent. Lists omit it, targeted operations return retryable 503, and other phones continue independently. A malformed poll hint is not evidence of reach. Private request and item lookups check immutable identity and decode evidence before acting; a terminal response must establish the specific fact it asserts. An unreadable store returns retryable 503 without changes; there is no per-row salvage.
+
+Recovery decides expiry under the writers, not from a wake hint. Each phone and each callback is admitted separately. If the initiating authority cannot be restored, the callback stays owed under its original Run ID; confirmed destination denial, archive or deletion may suppress it. Queuing that stable Run does not mean the Session read it.
+
+Serving decisions use the under-lock transaction time and keep the final proof, positive link bounds and admission deadlines at their existing final sample. Native activity is stamped from that final admitted value. No clock movement after the final sample is defended; idle exclusions, held-poll expiry and live-mutation predicates are not sampled again. A later backward clock step may leave activity indeterminate until the clock catches up.
+
+**Internal consistency limit.** A decoded row is assumed to agree with its ledger, index and origin key. Destructive writes must still match the full identity authorized for that work: instance, subject, device, management epoch and request or item ID where applicable. There is no search for inconsistent companion rows. If the installed link’s digest ledger entry is missing, a candidate withdrawal can be acknowledged without revoking it; idle expiry or Settings sign-out still ends it. Explicit revocation with a missing ledger entry can leave the old digest unknown rather than recorded as retired. A damaged item origin key can allow a duplicate alarm; damaged lookup keys can also hide an item from a list.
+
 ## Claim times
 
 Each claim has two UTC RFC 3339 fields and **no bare `expires_at`**:
