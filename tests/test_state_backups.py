@@ -847,11 +847,19 @@ def test_restoring_a_rollback_point_destroys_neither_side(tmp_path: Path) -> Non
     with sqlite3.connect(db_path) as conn:
         conn.execute("create table added_by_the_new_version (value text)")
         conn.execute("insert into payload (value) values ('written by the new version')")
-    _stamp(db_path, "20260819_0051")
+    _stamp(db_path, "20260811_0051")
     forward_contents = _db_contents(db_path)
 
+    from storage.db import get_cached_sqlite_engine
+
+    def pooled_values():
+        with get_cached_sqlite_engine(db_path, read_only=True).connect() as reader:
+            return reader.exec_driver_sql("select value from payload order by rowid").scalars().all()
+
+    assert pooled_values() == ["before the upgrade", "written by the new version"]
     replaced = backups.restore_sqlite_backup(rollback_point, db_path)
 
+    assert pooled_values() == ["before the upgrade"]
     assert _db_contents(db_path) == point_contents
     assert replaced == rollback_point / backups.REPLACED_DATABASE_NAME
     assert _db_contents(replaced) == forward_contents
