@@ -4219,6 +4219,7 @@ class NetworkConfigSnapshot(NamedTuple):
 class _ConfigRevision(NamedTuple):
     template: "V2Config"  # Private: only detached copies may escape.
     network: NetworkConfigSnapshot
+    windows_bytes: bytes | None
 
 
 def _file_revision(info: os.stat_result, fd: int | None = None) -> tuple[int, ...]:
@@ -4378,9 +4379,12 @@ class V2Config:
                 fd = source.fileno()
                 before = _file_revision(os.fstat(fd), fd)
                 revision = cached(before)
-                if revision is not None:
+                if revision is not None and os.name != "nt":
                     return revision
                 raw = source.read()
+                # On Windows even ChangeTime can match after an immediate in-place edit.
+                if revision is not None and raw == revision.windows_bytes:
+                    return revision
                 after = _file_revision(os.fstat(fd), fd)
         except FileNotFoundError:
             raise FileNotFoundError(f"Config not found: {path}") from None
@@ -4391,7 +4395,7 @@ class V2Config:
             config = cls._parse_bytes(path, raw, False, 0)
         finally:
             _MENU_INPUTS.reset(token)
-        revision = _ConfigRevision(config, NetworkConfigSnapshot.from_config(config))
+        revision = _ConfigRevision(config, NetworkConfigSnapshot.from_config(config), raw if os.name == "nt" else None)
         guard = _active_recovery_guard(config)
         # If only an unrelated section was recovered and evidence is secured,
         # these network fields still come from a successful read. Mutable loads
