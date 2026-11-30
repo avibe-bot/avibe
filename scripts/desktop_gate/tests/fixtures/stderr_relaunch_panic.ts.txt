@@ -1,0 +1,3 @@
++0.2s desktop shell starting
++1.1s thread 'main' panicked at desktop/src-tauri/src/lib.rs:42:5:
++1.1s called `Option::unwrap()` on a `None` value
