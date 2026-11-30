@@ -408,8 +408,8 @@ final class DeviceRequestLoop {
     /// holding back the instance.
     static let pendingStates: Set<String> = ["waiting_for_device", "waiting_for_user"]
     /// The result endpoint's definitive refusals, by status: the request is
-    /// invisible to this link, a different receipt already settled it, it is
-    /// or it is already over with no receipt kept (410). None can ever be
+    /// invisible to this link, a different receipt already settled it, or it
+    /// is already over with no receipt kept (410). None can ever be
     /// accepted. (A typed `409 claim_mismatch` is not here: it proves only
     /// that the lease the receipt was made under is not the request's now,
     /// not that the request is settled; see `sendResult`.)

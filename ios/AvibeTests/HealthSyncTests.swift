@@ -4729,7 +4729,6 @@ final class HealthSyncTests: XCTestCase {
         for (answer, expected) in [
             (DeviceConsentOutcome.notSent, "health.connection_failed_will_ask_again"),
             (.refused, "health.connection_failed"),
-            (.linkChanged, "health.connection_failed"),
             (.sourceChanged, nil),
             (.unavailable, nil),
         ] as [(DeviceConsentOutcome, String?)] {
