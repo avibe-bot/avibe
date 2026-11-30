@@ -359,8 +359,6 @@ enum DeviceConsentOutcome: Equatable {
     /// `409 source_changed`: the source the shown decision named is no
     /// longer current. The decision and approval are dropped.
     case sourceChanged
-    /// `409 link_changed`: a link admission changed; not the same as above.
-    case linkChanged
     /// Another definite refusal (the request is over or invisible, the
     /// approval unusable): nothing was consumed for this attempt.
     case refused
@@ -409,9 +407,16 @@ final class DeviceRequestLoop {
     /// upload's ACK): the receipt is kept and sent again later, without
     /// holding back the instance.
     static let pendingStates: Set<String> = ["waiting_for_device", "waiting_for_user"]
-    /// The result endpoint's definitive refusals: the request is invisible
-    /// to this link, or a different receipt already settled it.
-    static let resultRefusals: [Int: String] = [404: "request_not_found", 409: "receipt_conflict"]
+    /// The result endpoint's definitive refusals, by status: the request is
+    /// invisible to this link, a different receipt already settled it, it is
+    /// already over with no receipt kept (410), or the lease the receipt was
+    /// made under is no longer the request's (409). None can ever be accepted.
+    static let resultRefusals: [Int: Set<String>] = [
+        404: ["request_not_found"], 409: ["receipt_conflict", "claim_mismatch"], 410: ["request_terminal"],
+    ]
+    /// Progress refusals that say only that the request is not (or no longer)
+    /// this lease's to report on: nothing is wrong with the link.
+    static let progressRefusals: Set<Int> = [404, 409, 410]
 
     private let links: DeviceLinkCoordinator
     private let client: DeviceChannelRequesting
@@ -700,7 +705,6 @@ final class DeviceRequestLoop {
         let typed = (response.body?["ok"] as? NSNumber).map { CFGetTypeID($0) == CFBooleanGetTypeID() && !$0.boolValue } == true
         switch response.status {
         case 409 where typed && response.errorCode == "source_changed": return .sourceChanged
-        case 409 where typed && response.errorCode == "link_changed": return .linkChanged
         case 404, 409, 410, 413, 422: return typed ? .refused : .unavailable
         case 429, 503:
             handleFailure(link, response)
@@ -884,11 +888,19 @@ final class DeviceRequestLoop {
 
     fileprivate func sendProgress(_ claim: DeviceRequestClaim) async {
         guard links.isCurrent(claim.link) else { return }
-        _ = await send(
+        guard let response = await exchange(
             claim.link, method: "POST", path: .progress,
             body: ["id": claim.id, "lease_token": claim.leaseToken, "phase": "waiting_for_user"],
             timeout: Self.shortTimeout
-        )
+        ) else {
+            return
+        }
+        if (200..<300).contains(response.status) { return }
+        // A typed refusal of this request leaves the link alone; the request
+        // is left to its claim.
+        let typed = (response.body?["ok"] as? NSNumber).map { CFGetTypeID($0) == CFBooleanGetTypeID() && !$0.boolValue } == true
+        if typed, Self.progressRefusals.contains(response.status) { return }
+        handleFailure(claim.link, response)
     }
 
     fileprivate func settle(_ claim: DeviceRequestClaim, receipt: [String: Any]) async -> Bool {
@@ -1006,7 +1018,7 @@ final class DeviceRequestLoop {
             return .kept
         }
         let typed = (response.body?["ok"] as? NSNumber).map { CFGetTypeID($0) == CFBooleanGetTypeID() && !$0.boolValue } == true
-        if typed, let code = Self.resultRefusals[response.status], response.errorCode == code { return .settled }
+        if typed, let code = response.errorCode, Self.resultRefusals[response.status]?.contains(code) == true { return .settled }
         handleFailure(link, response)
         return .kept
     }

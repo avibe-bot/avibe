@@ -1262,8 +1262,9 @@ final class DeviceRequestsTests: XCTestCase {
         let typed: (String) -> [String: Any] = { ["ok": false, "code": $0] }
         let changed = await answer(409, typed("source_changed"))
         XCTAssertEqual(changed, .sourceChanged)
+        // `link_changed` is a redeem answer; at consent it is any other refusal.
         let linkChanged = await answer(409, typed("link_changed"))
-        XCTAssertEqual(linkChanged, .linkChanged)
+        XCTAssertEqual(linkChanged, .refused)
         let other = await answer(409, typed("request_terminal"))
         XCTAssertEqual(other, .refused)
         let gone = await answer(404, typed("request_not_found"))

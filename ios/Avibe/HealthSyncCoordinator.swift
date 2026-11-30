@@ -2780,7 +2780,7 @@ final class HealthSyncCoordinator: ObservableObject {
             _ = await undo()
             failed(willAskAgain: true)
             return .leave
-        case .linkChanged, .refused:
+        case .refused:
             _ = await undo()
             failed(willAskAgain: false)
             return .leave

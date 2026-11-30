@@ -457,6 +457,7 @@ enum DeviceChannelErrorCode {
     static let unknownCredential = "unknown_credential"
     static let revoked = "link_revoked"
     static let linkExists = "link_exists"
+    static let linkChanged = "link_changed"
 }
 
 protocol DeviceChannelRequesting {
@@ -1129,6 +1130,11 @@ final class DeviceLinkCoordinator {
             // The instance still holds a link of this iPhone whose bearer is
             // gone: the user signs it out on the instance first.
             outcome = Self.failed("link_exists")
+        case 409 where response.errorCode == DeviceChannelErrorCode.linkChanged:
+            // The link was rotated or replaced between the code and this
+            // redeem: nothing was installed, and the page may start one fresh
+            // attempt.
+            outcome = Self.failed("link_changed")
         case 403, 409:
             outcome = Self.failed("ineligible")
         case 404, 413, 422, 426:

@@ -3710,7 +3710,7 @@ final class HealthSyncTests: XCTestCase {
     @MainActor
     func testAnOvertakenDecisionLeavesNoDeviceAndIsClaimedAgain() async throws {
         for (answer, again) in [
-            (DeviceConsentOutcome.sourceChanged, true), (.linkChanged, false), (.refused, false), (.notSent, false),
+            (DeviceConsentOutcome.sourceChanged, true), (.refused, false), (.notSent, false),
         ] {
             let fixture = try coordinatorFixture()
             fixture.coordinator.accountIDProvider = { "account-1" }
