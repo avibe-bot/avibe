@@ -2732,7 +2732,7 @@
         "empty": "没有检测到可迁移的配置。",
         "sharedFiles": "这些后端共用文件中保存的认证，需要一起迁移：{{backends}}。勾选或取消其中一个，会同时更新全部关联后端。",
         "scanFailed": "扫描 Agent 配置失败，请重试",
-        "applyFailed": "迁移失败，请重试",
+        "applyFailed": "迁移失败，请重试。如果登录已失效，可在模型网关的对应供应商里点「重新登录」。",
         "blocked": {
           "config": "配置文件格式有误。",
           "environment": "环境变量里的密钥无法迁移，请手动添加。",
@@ -2756,7 +2756,7 @@
           "recoveryPending": "迁移尚未完成，请重试以继续。",
           "itemConflict": "无法安全迁移所选配置。请重新打开迁移窗口以扫描最新配置；若仍然失败，请检查配置文件格式和访问权限。",
           "configurationBlocked": "请先调整原生配置，再重新扫描。",
-          "credentialsInvalid": "认证已过期，请在模型网关中重新登录。",
+          "credentialsInvalid": "登录已失效，请在模型网关的对应供应商里点「重新登录」。",
           "reauthorizationRequired": "此后端已迁移过，无法确认改动后的原生登录是否是新授权。原配置文件未改动，请在模型网关中为已有供应商重新登录，不要再次导入这份登录。"
         },
         "applied_one": "迁移完成",
