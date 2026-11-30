@@ -918,8 +918,8 @@ final class DeviceRequestLoop {
         do {
             var entries = try results.load()
             // A receipt of the same lease is replaced; a receipt of another lease of
-            // the request stays: which lease is newer is the instance's to say, in
-            // its answer to each (see `flushOnce`), never this App's guess.
+            // the request stays: which lease is newer is never this App's guess,
+            // and each ends on its own definitive answer (see `sendResult`).
             entries.removeAll { $0.leaseKey == entry.leaseKey && $0.id == entry.id }
             entries.append(entry)
             try results.save(entries)
@@ -975,22 +975,6 @@ final class DeviceRequestLoop {
                 case .settled:
                     finished.append(entry)
                     resultRetry[entry.leaseKey] = nil
-                case .mismatch:
-                    // This lease is not the request's: the instance's word. Another
-                    // receipt of the request, kept under another lease (and not
-                    // itself settled just now), stands for it, so this one can never
-                    // be accepted and is dropped; alone, it is kept on its floor.
-                    let others = ((try? results.load()) ?? []).filter {
-                        $0.id == entry.id && $0.accountID == entry.accountID && $0.instanceID == entry.instanceID
-                            && $0.linkEpoch == entry.linkEpoch && $0.leaseToken != entry.leaseToken && !finished.contains($0)
-                    }
-                    if !others.isEmpty {
-                        finished.append(entry)
-                        resultRetry[entry.leaseKey] = nil
-                        break
-                    }
-                    let count = (resultRetry[entry.leaseKey]?.count ?? 0) + 1
-                    resultRetry[entry.leaseKey] = (now().addingTimeInterval(min(60, pow(2, Double(min(count - 1, 6))))), count)
                 case .pending:
                     let count = (resultRetry[entry.leaseKey]?.count ?? 0) + 1
                     resultRetry[entry.leaseKey] = (now().addingTimeInterval(min(60, pow(2, Double(min(count - 1, 6))))), count)
@@ -1019,13 +1003,13 @@ final class DeviceRequestLoop {
         links.pruneEnded(keeping: keeping)
     }
 
-    private enum ResultAnswer { case settled, pending, mismatch, kept }
+    private enum ResultAnswer { case settled, pending, kept }
 
     /// `.settled` when the instance settled it (a terminal `{state}`) or
     /// refused it for good in the protocol's own words (typed 404
     /// invisible, 409 conflict, 410 over); `.pending` when it accepted it and
-    /// is still at work; `.mismatch` for a lease mismatch; `.kept` for
-    /// anything else.
+    /// is still at work or answered a lease mismatch (kept, on its own floor);
+    /// `.kept` for anything else.
     private func sendResult(_ link: DeviceLinkUse, body: [String: Any]) async -> ResultAnswer {
         guard let response = await exchange(link, method: "POST", path: .result, body: body, timeout: Self.shortTimeout)
         else {
@@ -1047,9 +1031,11 @@ final class DeviceRequestLoop {
         if typed, let code = response.errorCode, Self.resultRefusals[response.status]?.contains(code) == true { return .settled }
         // A lease mismatch (a typed 409 claim_mismatch): it settles nothing. The
         // receipt is kept as it is (never re-keyed, the effect never repeated)
-        // on its own per-receipt floor, with no hold on the link; `flushOnce`
-        // decides whether another lease's receipt of the request makes it moot.
-        if typed, response.status == 409, response.errorCode == "claim_mismatch" { return .mismatch }
+        // on its own per-receipt floor, with no hold on the link. Another
+        // lease's receipt of the request changes nothing: a mismatch says the
+        // lease is not current, not that the other one is, so each receipt
+        // ends only on its own definitive answer.
+        if typed, response.status == 409, response.errorCode == "claim_mismatch" { return .pending }
         handleFailure(link, response)
         return .kept
     }

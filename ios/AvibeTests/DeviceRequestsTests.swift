@@ -471,48 +471,42 @@ final class DeviceRequestsTests: XCTestCase {
         }
     }
 
-    /// Receipts of two leases of one request are both kept: which is newer is
-    /// not this App's to guess (tokens are opaque, responses cross). The
-    /// instance's answer to each decides: a lease mismatch while another
-    /// lease's receipt of the request is kept drops that receipt (it can never
-    /// be accepted); alone it stays. Whatever order they were stored in, the
-    /// current lease's receipt (payload 2) is the one that survives.
-    func testReceiptsOfTwoLeasesAreSettledByTheInstancesAnswersNotByOrder() async throws {
+    /// Receipts of two leases of one request are both kept, in either order:
+    /// a lease mismatch says that lease is not current, not that the other
+    /// one is (a request can rotate on to a third lease), so neither ends on
+    /// the other's account. Each ends on its own definitive answer.
+    func testReceiptsOfTwoLeasesEachEndOnTheirOwnAnswer() async throws {
         for newerFirst in [true, false] {
             try results.save([])
             let loop = makeLoop()
             let first = try XCTUnwrap(DeviceRequestClaim.parse(claimBody(lease: "lease-1"), link: try use()))
             let second = try XCTUnwrap(DeviceRequestClaim.parse(claimBody(lease: "lease-2"), link: try use()))
-            let mismatch = DeviceChannelResponse(status: 409, body: ["ok": false, "code": "claim_mismatch"], retryAfter: nil)
-            channel.respond = { _ in mismatch }
-            // The lease stored first is kept alone, on its floor.
+            channel.respond = { _ in DeviceChannelResponse(status: 409, body: ["ok": false, "code": "claim_mismatch"], retryAfter: nil) }
             let (earlier, later) = newerFirst ? (second, first) : (first, second)
             _ = await DeviceRequestReporterProbe.settle(loop, earlier, ["state": "scheduled", "n": newerFirst ? 2 : 1])
-            XCTAssertEqual(try results.load().count, 1)
-            // Lease 2 is the request's current one.
-            channel.respond = { request in
-                request.body?["lease_token"] as? String == "lease-2"
-                    ? DeviceChannelResponse(status: 200, body: ["state": "done"], retryAfter: nil) : mismatch
-            }
             _ = await DeviceRequestReporterProbe.settle(loop, later, ["state": "scheduled", "n": newerFirst ? 1 : 2])
+            // Both mismatch (a third lease is the current one): both are kept with their own payloads, no link backoff.
+            for _ in 0..<3 {
+                clock = clock.addingTimeInterval(120)
+                await loop.flushResults()
+            }
             let kept = try results.load()
-            if newerFirst {
-                // Lease 1 went out at once, and mismatched with lease 2's receipt kept: dropped, whatever the order.
-                XCTAssertEqual(kept.map(\.leaseToken), ["lease-2"], "newerFirst")
-                let receipt = try XCTUnwrap(JSONSerialization.jsonObject(with: try XCTUnwrap(kept.first).receipt) as? [String: Any])
-                XCTAssertEqual(receipt["n"] as? Int, 2)
-                clock = clock.addingTimeInterval(120)
-                await loop.flushResults()
-                XCTAssertTrue(try results.load().isEmpty, "lease 2 settles on its own answer")
-            } else {
-                // Lease 2 went out at once and settled; lease 1's receipt is alone and kept on its floor.
-                XCTAssertEqual(kept.map(\.leaseToken), ["lease-1"], "older first")
-                channel.respond = { _ in DeviceChannelResponse(status: 410, body: ["ok": false, "code": "request_terminal"], retryAfter: nil) }
-                clock = clock.addingTimeInterval(120)
-                await loop.flushResults()
-                XCTAssertTrue(try results.load().isEmpty, "and ends once the request is over")
+            XCTAssertEqual(Set(kept.map(\.leaseToken)), ["lease-1", "lease-2"], "newerFirst \(newerFirst)")
+            for entry in kept {
+                let receipt = try XCTUnwrap(JSONSerialization.jsonObject(with: entry.receipt) as? [String: Any])
+                XCTAssertEqual(receipt["n"] as? Int, entry.leaseToken == "lease-2" ? 2 : 1)
             }
             XCTAssertEqual(loop.failureCount(of: "instance-1"), 0)
+            XCTAssertEqual(loop.pendingResultRetries, 2, "each on its own floor")
+            // Each ends on its own definitive answer: lease 2 accepted, lease 1 over.
+            channel.respond = { request in
+                request.body?["lease_token"] as? String == "lease-2"
+                    ? DeviceChannelResponse(status: 200, body: ["state": "done"], retryAfter: nil)
+                    : DeviceChannelResponse(status: 410, body: ["ok": false, "code": "request_terminal"], retryAfter: nil)
+            }
+            clock = clock.addingTimeInterval(120)
+            await loop.flushResults()
+            XCTAssertTrue(try results.load().isEmpty, "newerFirst \(newerFirst)")
         }
     }
 
