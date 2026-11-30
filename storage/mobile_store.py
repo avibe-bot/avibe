@@ -22,6 +22,7 @@ from core.mobile_health_contract import (
 from storage import mobile_health_history as history
 from storage import mobile_health_reads as health_reads
 from storage.lock import MigrationFileLock, probe_lock_holder
+from storage.mobile_store_file import prepare_database, prepare_lock_directory
 
 SCHEMA_VERSION = 2
 
@@ -188,27 +189,10 @@ def has_health_history() -> bool | None:
 class MobileStore:
     def __init__(self, path: Path | None = None, *, existing_only: bool = False):
         self.path = path or mobile_store_path()
-        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        if self.path.parent.is_symlink() or not self.path.parent.is_dir():
-            raise MobileError("private_storage_unavailable", 503)
-        self.path.parent.chmod(0o700)
-        with MigrationFileLock(self.path.with_suffix(".migration.lock")):
-            try:
-                if self.path.is_symlink():
-                    raise MobileError("private_storage_unavailable", 503)
-                fd = os.open(self.path, (0 if existing_only else os.O_CREAT) | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
-                try:
-                    if not stat.S_ISREG(os.fstat(fd).st_mode) or os.fstat(fd).st_nlink != 1:
-                        raise MobileError("private_storage_unavailable", 503)
-                    if hasattr(os, "fchmod"):
-                        os.fchmod(fd, 0o600)
-                    else:
-                        # Windows Python before 3.13 lacks descriptor chmod.
-                        self.path.chmod(0o600)
-                finally:
-                    os.close(fd)
-            except OSError:
-                raise MobileError("private_storage_unavailable", 503) from None
+        lock_path = self.path.with_suffix(".migration.lock")
+        parent = prepare_lock_directory(lock_path, existing_only=existing_only)
+        with MigrationFileLock(lock_path):
+            prepare_database(self.path, parent, existing_only=existing_only)
             with self.transaction() as conn:
                 version = conn.execute("PRAGMA user_version").fetchone()[0]
                 if version > SCHEMA_VERSION:
