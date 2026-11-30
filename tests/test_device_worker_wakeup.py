@@ -3,6 +3,8 @@
 import asyncio
 from contextlib import asynccontextmanager, suppress
 import subprocess
+import time
+from pathlib import Path
 import sys
 from unittest.mock import Mock
 
@@ -11,7 +13,7 @@ from sqlalchemy import event, select
 from sqlalchemy.engine import Engine
 
 from config import paths, v2_config
-from storage.db import get_cached_sqlite_engine
+from storage.db import dispose_cached_sqlite_engines, get_cached_sqlite_engine
 from storage.models import (device_health_owner_checks as checks, remote_account_pairings as pairings,
                             remote_account_refs as refs, remote_account_revocations as jobs)
 from tests.test_device_account_signout import A, B, paired  # noqa: F401 (fixture)
@@ -61,29 +63,35 @@ async def test_idle_fallback_neither_writes_nor_loads_config(paired, monkeypatch
         enroll('keeper', B)  # Not an empty DB: a live, not-yet-expired enrollment.
     monkeypatch.setattr(worker, '_FALLBACK', 0.05, raising=False)
     monkeypatch.setattr(worker, '_roles_checked_to', '')
+    dispose_cached_sqlite_engines()  # Cold pools: no warmed writer connection can mask journal setup.
     writes, reads = [], []
-    def trace(_conn, _cursor, sql, params, *_):
+    def trace(conn, _cursor, sql, params, *_):
         if sql.split()[0].upper() in {'BEGIN', 'INSERT', 'UPDATE', 'DELETE', 'REPLACE'}:
             writes.append(sql)
         elif sql.startswith('SELECT'):
-            reads.append((sql, params))
+            reads.append((sql, params, conn.connection.driver_connection.execute('PRAGMA query_only').fetchone()[0]))
     event.listen(Engine, 'before_cursor_execute', trace)
     try:
         lock = Mock(wraps=v2_config.config_file_lock)
         load = Mock(wraps=v2_config.V2Config.load)
+        parse = Mock(wraps=v2_config.V2Config._from_file_snapshot)
+        monkeypatch.setattr(v2_config.V2Config, '_from_file_snapshot', parse)
         monkeypatch.setattr(v2_config, 'config_file_lock', lock)
         monkeypatch.setattr(v2_config.V2Config, 'load', load)
         async with serving() as next_sweep:
             if retained:
-                load.reset_mock()  # Only the initial identification may read the file.
+                assert parse.call_count == 1
+                parse.reset_mock()  # Only the initial identification may parse the snapshot.
             await next_sweep()
         assert not writes
+        parse.assert_not_called()
         lock.assert_not_called()
         load.assert_not_called()
     finally:
         event.remove(Engine, 'before_cursor_execute', trace)
     with get_cached_sqlite_engine(read_only=True).connect() as conn:
-        for sql, params in reads:
+        for sql, params, query_only in reads:
+            assert query_only == 1, sql
             plan = [row[-1] for row in conn.exec_driver_sql('EXPLAIN QUERY PLAN ' + sql, params)]
             assert not any('TEMP B-TREE' in step for step in plan), plan
             # The only unrestricted reads are existence probes that stop after the first key.
@@ -150,6 +158,85 @@ async def test_pairing_published_outside_ui_retires_old_state(paired, monkeypatc
         await asyncio.wait_for(_until(lambda: _scalar(select(jobs.c.digest)) is None), 1)
         assert _scalar(select(refs.c.sid)) is None and _scalar(select(pairings.c.epoch)) is None
         assert read()[0]['account_results'][0]['reason'] == 'binding_changed'
+
+
+def test_equal_stat_in_place_restore_invalidates_a_refused_pairing(paired, monkeypatch):
+    cfg, _, enroll, _, _ = paired
+    cfg.save()
+    enroll('keeper', B)
+    with get_cached_sqlite_engine().begin() as conn:
+        conn.execute(pairings.insert().values(epoch=account_session_revoke.pairing_epoch(cfg), blocked_until=0, refused=1))
+    path = paths.get_config_path()
+    frozen, original_stat = path.stat(), Path.stat
+    monkeypatch.setattr(Path, 'stat', lambda self, *a, **kw: frozen if self == path else original_stat(self, *a, **kw))
+    clock = [1000.0]
+    monkeypatch.setattr(worker, 'monotonic', lambda: clock[0])
+    hint = worker._BindingHint()
+    assert worker._account_delay(hint) == 30
+    raw = path.read_bytes()
+    replaced = raw.replace(b'test-device-secret', b'next-device-secret')
+    assert raw != replaced and len(raw) == len(replaced)
+    path.write_bytes(replaced)
+    clock[0] += 30
+    assert worker._account_delay(hint) == 0
+    worker.run_once(v2_config.V2Config.load, hint)
+    assert _scalar(select(refs.c.sid)) is None and _scalar(select(pairings.c.epoch)) is None
+
+
+def test_claim_supersedes_a_stale_probe_without_a_drain_loop(paired):
+    cfg, _, enroll, _, _ = paired
+    enroll('keeper', B)
+    original = cfg.remote_access.vibe_cloud.instance_secret
+    cfg.remote_access.vibe_cloud.instance_secret = 'different'
+    cfg.save()
+    hint = worker._BindingHint()
+    assert worker._account_delay(hint) == 0
+    # The authority sees the original binding again when it takes the publication lock.
+    cfg.remote_access.vibe_cloud.instance_secret = original
+    worker.run_once(lambda: cfg, hint)
+    assert _scalar(select(refs.c.sid)) == 'keeper' and worker._account_delay(hint) > 1
+
+
+def test_malformed_config_seen_by_claim_is_not_an_unpair(paired):
+    cfg, _, enroll, _, _ = paired
+    cfg.save()
+    enroll('keeper', B)
+    paths.get_config_path().write_bytes(b'{')
+    assert not worker.run_once(v2_config.V2Config.load)
+    assert _scalar(select(refs.c.sid)) == 'keeper'
+
+
+@pytest.mark.asyncio
+async def test_fence_is_forgotten_at_its_deadline_without_a_fallback_or_hint(paired, monkeypatch):
+    cfg, clock, enroll, stop, _ = paired
+    cfg.save()
+    target = enroll('A', A)
+    enroll('B', B)
+    stop(target)
+    monkeypatch.setattr(worker, 'dispatch', lambda *_: 204)
+    assert worker.run_once(lambda: cfg)
+    with get_cached_sqlite_engine().begin() as conn:
+        conn.execute(jobs.update().values(forget_at=clock[0]+1))
+    start = time.monotonic()
+    monkeypatch.setattr(worker.time, 'time', lambda: clock[0] + time.monotonic() - start)
+    async with serving():
+        assert _scalar(select(jobs.c.digest)) is not None
+        await asyncio.wait_for(_until(lambda: _scalar(select(jobs.c.digest)) is None), 2)
+        assert enroll('again', A)
+
+
+def test_deadline_crossed_while_identifying_binding_needs_no_extra_wait(paired, monkeypatch):
+    cfg, clock, enroll, _, _ = paired
+    cfg.save()
+    enroll('keeper', B)
+    with get_cached_sqlite_engine().begin() as conn:
+        conn.execute(refs.update().values(expires_at=clock[0]+1))
+    read = v2_config.V2Config.load_if_changed
+    def slow(*args):
+        clock[0] += 2
+        return read(*args)
+    monkeypatch.setattr(v2_config.V2Config, 'load_if_changed', slow)
+    assert worker._account_delay(worker._BindingHint()) == 0
 
 
 @pytest.mark.asyncio

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from time import monotonic
 
 from sqlalchemy import func, select
 from sqlalchemy.dialects.sqlite import insert
@@ -162,7 +163,7 @@ def _drop_roles_left_behind():
     _advance_roles(page)
 
 
-def run_once(load_config):
+def run_once(load_config, hint=None):
     from config.v2_config import config_file_lock
     from vibe.binding_admission import reset_in_progress
     # Retiring other epochs is destructive. Keep the config read and its DB
@@ -171,8 +172,13 @@ def run_once(load_config):
         if reset_in_progress():
             return False
         config = load_config()
+        # Recovery defaults are not evidence that the pairing was cleared.
+        if getattr(config, 'whole_config_recovery', False):
+            config = None
         _drop_roles_left_behind()
         job = _claim(config, int(time.time()))
+        if hint is not None:
+            hint.align(config)
     if job is None:
         return False
     digest, reference, epoch, attempt = job
@@ -202,14 +208,73 @@ def notify_committed():
                 return
 
 
-def _account_delay():
-    from vibe.binding_admission import reset_in_progress
-    from vibe.network_position import position_snapshot
+def _binding(config):
     from vibe.remote_access import device_binding
+    if config is not None and not config.whole_config_recovery:
+        return pairing_epoch(config) or '', device_binding(config), bool(config.remote_access.vibe_cloud.runtime_credentials())
+    return None
+
+
+class _BindingHint:
+    """Only scheduling identity is cached, never credentials or permission to retire a row."""
+    def __init__(self):
+        self.stamp = self.digest = self.binding = None
+        self.verify_at = 0
+
+    def current(self):
+        from config import paths
+        from config.v2_config import V2Config
+        path = paths.get_config_path()
+        try:
+            stat = path.stat()
+            stamp = (path, stat.st_dev, stat.st_ino, stat.st_ctime_ns, stat.st_mtime_ns, stat.st_size)
+            if stamp != self.stamp or monotonic() >= self.verify_at:
+                # In-place restore can preserve every stat field. Hash the exact snapshot
+                # at least once per fallback, parsing only if its contents changed.
+                digest, config = V2Config.load_if_changed(path, self.digest)
+                if config is not None:
+                    self.binding = _binding(config)
+                self.stamp, self.digest, self.verify_at = stamp, digest, monotonic() + _FALLBACK
+            return self.binding
+        except OSError:
+            self.stamp = self.digest = self.binding = None
+            self.verify_at = 0
+            return None
+
+    def align(self, config):
+        actual = _binding(config)
+        if self.binding != actual:
+            # A publication raced the probe. Trust the claimant's observation for the
+            # next drain tick, not an indefinite pairing of that observation with old bytes.
+            self.binding, self.digest = actual, None
+
+
+def _account_due(conn, hint):
+    if any(conn.scalar(select(table.c.epoch).limit(1)) is not None for table in (refs, jobs, pairings)):
+        binding = hint.current()
+        if binding is not None:
+            epoch, cookie, enabled = binding
+            for key, current in ((refs.c.epoch, epoch), (jobs.c.epoch, epoch), (pairings.c.epoch, epoch),
+                                 (refs.c.cookie_binding, cookie)):
+                if any(conn.scalar(select(key).where(outside).limit(1)) is not None
+                       for outside in (key < current, key > current)):
+                    return 0
+            if epoch and enabled:
+                gate = conn.execute(select(pairings.c.blocked_until, pairings.c.refused).where(pairings.c.epoch == epoch)).first()
+                if not (gate and gate.refused):
+                    due = conn.scalar(select(func.min(jobs.c.next_at)).where(jobs.c.epoch == epoch))
+                    if due is not None:
+                        return max(due, gate.blocked_until if gate else 0)
+    else:
+        hint.verify_at = 0  # No ledger, no content verification timer.
+    return float('inf')
+
+
+def _account_delay(hint):
+    from vibe.binding_admission import reset_in_progress
 
     if reset_in_progress():
         return _FALLBACK
-    now = time.time()
     delay = _FALLBACK
     with get_cached_sqlite_engine(read_only=True).connect() as conn:
         if _roles_checked_to is not None:
@@ -219,29 +284,11 @@ def _account_delay():
             _advance_roles(page)
             if _roles_checked_to is not None:
                 delay = 0.25
-        for date in (refs.c.expires_at, receipts.c.expires_at, jobs.c.forget_at):
-            if conn.scalar(select(date).where(date <= now).limit(1)) is not None:
-                return 0
-        if not any(conn.scalar(select(table.c.epoch).limit(1)) is not None for table in (refs, jobs, pairings)):
-            return delay
-        # This stat-keyed config snapshot only schedules work. _claim and dispatch
-        # still read authoritative config, under the original fences, before acting.
-        config, _ = position_snapshot()
-        if config is None:
-            return delay
-        epoch = pairing_epoch(config) or ''
-        for key, current in ((refs.c.epoch, epoch), (jobs.c.epoch, epoch), (pairings.c.epoch, epoch),
-                             (refs.c.cookie_binding, device_binding(config))):
-            if any(conn.scalar(select(key).where(outside).limit(1)) is not None
-                   for outside in (key < current, key > current)):
-                return 0
-        if epoch and config.remote_access.vibe_cloud.runtime_credentials():
-            gate = conn.execute(select(pairings.c.blocked_until, pairings.c.refused).where(pairings.c.epoch == epoch)).first()
-            if not (gate and gate.refused):
-                due = conn.scalar(select(func.min(jobs.c.next_at)).where(jobs.c.epoch == epoch))
-                if due is not None:
-                    return min(delay, max(0, max(due, gate.blocked_until if gate else 0) - now))
-    return delay
+        deadlines = [conn.scalar(select(func.min(date))) for date in (refs.c.expires_at, receipts.c.expires_at, jobs.c.forget_at)]
+        deadlines.append(_account_due(conn, hint))
+    if hint.verify_at:
+        delay = min(delay, max(0.001, hint.verify_at - monotonic()))  # Re-probe, not a write.
+    return min(delay, max(0, min(d for d in deadlines if d is not None) - time.time()))
 
 
 def _health_delay():
@@ -251,14 +298,14 @@ def _health_delay():
     return _FALLBACK if due is None else min(_FALLBACK, max(0, due - time.time()))
 
 
-async def _poll(probe, operation, load_config, event, label):
+async def _poll(probe, operation, event, label):
     while True:
         # Clear BEFORE the scan: a commit racing the read must wake the next scan.
         event.clear()
         try:
             delay = await asyncio.to_thread(probe)
             if delay <= 0:
-                await asyncio.to_thread(operation, load_config)
+                await asyncio.to_thread(operation)
                 delay = 0.25  # Drain another page/claim without waiting for a producer.
         except Exception:
             # Neither a transport exception nor a query parameter belongs in the service log.
@@ -275,8 +322,9 @@ async def serve(load_config):
     global _waiters
     account_event, health_event = asyncio.Event(), asyncio.Event()
     _waiters = asyncio.get_running_loop(), (account_event, health_event)
+    hint = _BindingHint()
     try:
-        await asyncio.gather(_poll(_account_delay, run_once, load_config, account_event, 'Device account sign-out'),
-                             _poll(_health_delay, health.run_once, load_config, health_event, 'Device Health owner proof'))
+        await asyncio.gather(_poll(lambda: _account_delay(hint), lambda: run_once(load_config, hint), account_event, 'Device account sign-out'),
+                             _poll(_health_delay, lambda: health.run_once(load_config), health_event, 'Device Health owner proof'))
     finally:
         _waiters = None

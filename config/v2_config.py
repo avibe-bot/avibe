@@ -4211,9 +4211,25 @@ class V2Config:
         path = config_path or paths.get_config_path()
         if not path.exists():
             raise FileNotFoundError(f"Config not found: {path}")
-        raw_bytes = b""
+        return cls._from_file_snapshot(path, read_snapshot(path), persist_migrations=persist_migrations,
+                                       _migration_reload_depth=_migration_reload_depth)
+
+    @classmethod
+    def load_if_changed(cls, path: Path, previous: bytes | None) -> tuple[bytes, Optional["V2Config"]]:
+        """Read-only config projection, skipped when the observed file bytes are unchanged."""
+        from hashlib import sha256
+        from storage.migrations import guard_source_checkout_default_state_bootstrap
+
+        guard_source_checkout_default_state_bootstrap()
+        raw = read_snapshot(path)
+        digest = sha256(raw).digest()
+        return digest, None if previous == digest else cls._from_file_snapshot(path, raw)
+
+    @classmethod
+    def _from_file_snapshot(cls, path: Path, raw_bytes: bytes, *, persist_migrations: bool = False,
+                            _migration_reload_depth: int = 0) -> "V2Config":
+        """Project exactly the observed bytes (including normal recovery semantics)."""
         try:
-            raw_bytes = read_snapshot(path)
             raw = raw_bytes.decode("utf-8")
         except UnicodeDecodeError as exc:
             backup = _backup_config_file(path, "invalid-encoding", content=raw_bytes)
