@@ -51,17 +51,38 @@ enum DeviceLinkEncoding {
 /// The instance's link epoch: an opaque string (32 lowercase hex today).
 /// Compared for equality only, never parsed, ordered, truncated or shown.
 enum LinkEpoch {
-    /// A reply's `link_epoch`: a nonempty string of at most 128 characters of
-    /// `[0-9a-zA-Z_-]`. A number, null or an object is refused.
+    /// A nonempty string of at most 128 characters of `[0-9a-zA-Z_-]`, and
+    /// nothing else (not the wider grammar of the other opaque identifiers).
+    static func isValid(_ text: String) -> Bool {
+        (1...128).contains(text.utf8.count) && text.utf8.allSatisfy { byte in
+            (byte >= 0x30 && byte <= 0x39) || (byte >= 0x41 && byte <= 0x5A)
+                || (byte >= 0x61 && byte <= 0x7A) || byte == 0x2D || byte == 0x5F
+        }
+    }
+
+    /// A reply's `link_epoch`: a valid string. A number, null or an object is
+    /// refused.
     static func valid(_ value: Any?) -> String? {
-        DeviceRequestClaim.validIdentifier(value)
+        guard let text = value as? String, isValid(text) else { return nil }
+        return text
     }
 
     /// A stored epoch. A record an older build wrote holds an integer; it
-    /// reads as its decimal string, so the record still loads.
+    /// reads as its decimal string, so the record still loads. Anything else
+    /// that is no valid epoch makes the whole record unreadable (kept as it
+    /// is, never taken for a different link's).
     static func decode<Key: CodingKey>(_ container: KeyedDecodingContainer<Key>, _ key: Key) throws -> String {
-        if let text = try? container.decode(String.self, forKey: key) { return text }
-        return String(try container.decode(Int.self, forKey: key))
+        if let text = try? container.decode(String.self, forKey: key) {
+            guard isValid(text) else {
+                throw DecodingError.dataCorruptedError(forKey: key, in: container, debugDescription: "link epoch")
+            }
+            return text
+        }
+        let number = try container.decode(Int.self, forKey: key)
+        guard number >= 0 else {
+            throw DecodingError.dataCorruptedError(forKey: key, in: container, debugDescription: "link epoch")
+        }
+        return String(number)
     }
 
     static func decodeIfPresent<Key: CodingKey>(_ container: KeyedDecodingContainer<Key>, _ key: Key) throws -> String? {

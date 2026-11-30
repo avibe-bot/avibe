@@ -957,6 +957,37 @@ final class DeviceLinkTests: XCTestCase {
         XCTAssertTrue(access.items.isEmpty)
     }
 
+    /// A stored epoch that is no epoch makes the item unreadable (never a
+    /// link of another epoch), so a receipt waiting for it is kept, not
+    /// dropped as "of another epoch".
+    func testAMalformedStoredEpochLeavesPendingReceiptsQueued() async throws {
+        for bad in ["#", "a.b"] {
+            let access = DeviceLinkMemoryKeychain()
+            let keychain = DeviceLinkKeychainStore(itemAccess: access)
+            try keychain.save(DeviceLinkState(links: [DeviceLinkRecord(
+                accountID: "account-1", instanceID: "instance-1", origin: origin, installationID: "n",
+                current: DeviceLinkCredential(bearer: "b", deviceID: "dev_1", linkEpoch: testEpoch(3), shellVersion: shellVersion),
+                candidate: nil
+            )]))
+            let key = "bot.avibe.ios.device.link/links"
+            var item = try XCTUnwrap(access.items[key])
+            let data = try XCTUnwrap(item[kSecValueData as String] as? Data)
+            item[kSecValueData as String] = Data(
+                String(decoding: data, as: UTF8.self).replacingOccurrences(of: testEpoch(3), with: bad).utf8
+            )
+            access.items[key] = item
+            XCTAssertThrowsError(try keychain.load(), bad) { XCTAssertEqual($0 as? DeviceLinkStoreError, .corrupt) }
+            let coordinator = DeviceLinkCoordinator(
+                store: keychain, defaults: defaults, client: channel, shellVersion: shellVersion,
+                route: { _ in .normal }, manifestBody: { [:] }, adoption: { _, _, _ in .none }
+            )
+            coordinator.authenticated(accountID: "account-1", instanceIDs: ["instance-1"])
+            XCTAssertEqual(
+                coordinator.receiptDisposition(accountID: "account-1", instanceID: "instance-1", epoch: testEpoch(3)), .keep, bad
+            )
+        }
+    }
+
     func testAnUnreadableItemIsDroppedRatherThanBlockingEveryLink() async throws {
         let access = DeviceLinkMemoryKeychain()
         access.items["bot.avibe.ios.device.link/links"] = [kSecValueData as String: Data("not json".utf8)]

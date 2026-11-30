@@ -102,7 +102,7 @@ final class DeviceChannelWireContractTests: XCTestCase {
         XCTAssertEqual(linked.epoch, epoch)
         XCTAssertEqual(epoch.count, 32)
         // Anything but a string within the bound is no epoch.
-        for bad in [3, 3.0, true, NSNull(), ["e": 1], [epoch], "", "a b", "é", String(repeating: "a", count: 129)] as [Any] {
+        for bad in [3, 3.0, true, NSNull(), ["e": 1], [epoch], "", "a b", "é", "#", "a.b", "a#b", String(repeating: "a", count: 129)] as [Any] {
             var other = body
             other["link_epoch"] = bad
             XCTAssertNil(DeviceLinkCoordinator.linkFields(other), "\(bad)")
@@ -328,6 +328,17 @@ final class DeviceChannelWireContractTests: XCTestCase {
                 #"{"accountID":"a","instanceID":"i","linkEpoch":2,"id":"x","operation":"o","generation":1,"leaseToken":"t","receipt":"AA=="}"#
             ).linkEpoch, "2"
         )
+        // A stored epoch that is no epoch leaves the record unreadable, never a
+        // different link's: receipts stay queued.
+        for bad in ["#", "a.b", "", "a b", String(repeating: "a", count: 129)] {
+            XCTAssertThrowsError(
+                try decode(DeviceLinkCredential.self, #"{"bearer":"b","deviceID":"d","linkEpoch":"\#(bad)","shellVersion":"1"}"#), bad
+            )
+            XCTAssertThrowsError(
+                try decode(DeviceLinkEnded.self, #"{"accountID":"a","instanceID":"i","linkEpoch":"\#(bad)"}"#), bad
+            )
+        }
+        XCTAssertThrowsError(try decode(DeviceLinkIdentity.self, #"{"deviceID":"d","linkEpoch":-1}"#))
         // And the string this build writes reads back as itself.
         let credential = DeviceLinkCredential(bearer: "b", deviceID: "d", linkEpoch: epoch, shellVersion: "1")
         XCTAssertEqual(try decoder.decode(DeviceLinkCredential.self, from: JSONEncoder().encode(credential)), credential)
