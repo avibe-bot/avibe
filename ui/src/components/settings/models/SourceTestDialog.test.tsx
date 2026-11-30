@@ -5,7 +5,7 @@ import { I18nextProvider } from 'react-i18next';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ToastProvider } from '@/context/ToastProvider';
 import i18n from '@/i18n';
-import { modelsApi } from './modelsApi';
+import { ApiCallError, modelsApi } from './modelsApi';
 import type {
   SourceMutationLanding,
   SourceMutationLandingReads,
@@ -434,5 +434,27 @@ describe('SourceTestDialog', () => {
     const lead = i18n.t(leadKey as never);
     const expected = local_error ? `${lead}\n${local_error}` : lead;
     expect(document.querySelector('[data-provider-response]')?.textContent).toBe(expected);
+  });
+
+  it('shows top-level provider_response attached to a pre-admission 503 engine_down error', async () => {
+    const err = new ApiCallError('engine_down', undefined, true, [], [], [], 503);
+    err.providerResponse = {
+      reached: false,
+      http_status: null,
+      stage: 'engine',
+      error_type: null,
+      error_message: null,
+      reply_excerpt: null,
+      local_error: 'Model Hub engine is not running',
+      elapsed_ms: 4,
+    };
+    vi.spyOn(modelsApi, 'probeSource').mockRejectedValue(err);
+    render(view());
+    await userEvent.click(screen.getByRole('button', { name: 'Run test' }));
+    expect((await screen.findByRole('alert')).textContent).toContain('Your provider is still saved');
+    expect(screen.getByText('Provider response')).toBeTruthy();
+    expect(document.querySelector('[data-provider-response]')?.textContent).toBe(
+      'Local gateway returned no provider response\nModel Hub engine is not running',
+    );
   });
 });

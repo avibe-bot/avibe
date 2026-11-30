@@ -17,7 +17,10 @@ import { serverText } from './serverCopy';
 import { selectTestModel } from './testModelPreference';
 import type { Source, SourceProbeProviderResponse, SourceProbeResult, SourceProbeStage } from './types';
 
-type TestStatus = { kind: 'result'; result: SourceProbeResult; stillCooling: boolean } | { kind: 'unconfirmed' } | null;
+type TestStatus =
+  | { kind: 'result'; result: SourceProbeResult; stillCooling: boolean }
+  | { kind: 'unconfirmed'; providerResponse?: SourceProbeProviderResponse | null }
+  | null;
 
 const UNREACHED_STAGE_KEY: Partial<Record<SourceProbeStage, TranslationKey>> = {
   network: 'settings.models.sourceTest.unreached.network',
@@ -89,9 +92,13 @@ export const SourceTestDialog: React.FC<{
         try {
           answer = await modelsApi.probeSource(latest.id, selected);
         } catch (error) {
-          if (apiFailure(error)?.code === 'source_not_found') await settlement.gone(latest.id);
+          const failure = apiFailure(error);
+          if (failure?.code === 'source_not_found') await settlement.gone(latest.id);
           else await settlement.unread();
-          continuation.settle(ticket, () => setStatus({ kind: 'unconfirmed' }));
+          continuation.settle(ticket, () => setStatus({
+            kind: 'unconfirmed',
+            providerResponse: failure?.providerResponse ?? null,
+          }));
           return;
         }
         // Reconciliation, not an old dialog snapshot, owns the current identity.
@@ -124,8 +131,13 @@ export const SourceTestDialog: React.FC<{
   };
   const result = status?.kind === 'result' ? status.result : null;
   const stillCooling = status?.kind === 'result' && status.stillCooling;
-  const providerResponseText = result?.provider_response
-    ? formatProviderResponse(result.provider_response, t)
+  const providerResponse = status?.kind === 'result'
+    ? status.result.provider_response ?? null
+    : status?.kind === 'unconfirmed'
+      ? status.providerResponse ?? null
+      : null;
+  const providerResponseText = providerResponse
+    ? formatProviderResponse(providerResponse, t)
     : null;
   return (
     <Dialog open onOpenChange={(open) => { if (!open) onClose(); }}>
@@ -142,8 +154,8 @@ export const SourceTestDialog: React.FC<{
             onValueChange={(value) => { setSelection(value); setStatus(null); }} />}
         </Field>
         {options.length === 0 && <p className="text-sm text-muted">{t('settings.models.sourceTest.empty')}</p>}
-        {result && <div className="flex min-w-0 flex-col gap-2">
-          <p role="status" className={cn('min-w-0 break-words text-sm', result.reachable ? 'model-hub-ink-mint' : 'text-destructive-ink')}>
+        {status && <div className="flex min-w-0 flex-col gap-2">
+          {result && <p role="status" className={cn('min-w-0 break-words text-sm', result.reachable ? 'model-hub-ink-mint' : 'text-destructive-ink')}>
             {result.reachable ? <CheckCircle2 aria-hidden className="mr-1.5 inline size-4 align-[-3px]" /> : <CircleX aria-hidden className="mr-1.5 inline size-4 align-[-3px]" />}
             {result.reachable
               ? t('settings.models.sourceTest.success', { model: result.model_id, ms: result.latency_ms })
@@ -152,7 +164,8 @@ export const SourceTestDialog: React.FC<{
                 reason: serverText(t, result.error, 'settings.models.sourceTest.unknown'),
               })}
             {result.reachable && stillCooling && ` ${t('settings.models.sourceTest.stillUnavailable')}`}
-          </p>
+          </p>}
+          {status.kind === 'unconfirmed' && <p role="alert" className="text-sm text-destructive-ink">{t('settings.models.sourceTest.requestFailed')}</p>}
           {providerResponseText !== null && (
             /* ui/design: models/source-detail/test-response-failed */
             <div className="flex min-w-0 flex-col gap-1.5 rounded-lg border border-edge bg-surface-2/40 p-2.5">
@@ -169,7 +182,6 @@ export const SourceTestDialog: React.FC<{
             </div>
           )}
         </div>}
-        {status?.kind === 'unconfirmed' && <p role="alert" className="text-sm text-destructive-ink">{t('settings.models.sourceTest.requestFailed')}</p>}
         <DialogFooter>
           <Button variant="outline" onClick={onClose}>{t('common.close')}</Button>
           <Button disabled={busy || !selected} onClick={() => void run()}>
