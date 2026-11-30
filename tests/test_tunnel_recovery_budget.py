@@ -64,6 +64,7 @@ def test_dns_budget_never_blocks_poll_or_accumulates_workers(monkeypatch, caplog
         clock.now += 0.01
         sample = probe.poll("active", "https://fake.invalid/health")
         assert sample.successes == (False, False, False)
+        assert sample.diagnostic_only  # Never count a stalled DNS lookup as three transport failures.
         assert "duration_seconds=10.500 result=timeout" in caplog.text
         for _ in range(10):
             clock.now += 15
@@ -145,6 +146,7 @@ def test_probe_timeout_preserves_completed_successes(monkeypatch):
     clock.now += 10.5
     sample = probe.poll("active", url)
     assert sample.successes == (True, False, False)
+    assert sample.diagnostic_only  # Unattempted or unfinished requests are for display only.
     assert probe._thread is workers[0]
     probe.close()
 
@@ -316,7 +318,7 @@ def test_network_return_starts_candidate_within_cap_plus_tick(monkeypatch, tmp_p
     (8, 'transient', None), (8, 'slow', 'tail_latency'), (8, 'outage', 'availability'),
     (8, 'outage_without_metrics', 'availability'), (8, 'mismatched_origin', None),
     (8, 'http_rejected', None), (8, 'past_origin_errors', None), (8, 'unknown_registration', None),
-    (8, 'automatic_off', None),
+    (8, 'automatic_off', None), (8, 'dns_failure', None),
 ])
 def test_busy_origin_vs_bad_route(monkeypatch, tmp_path, origin_ms, remote_mode, expected):
     """Drive the real monitor, both probe workers and admission; no sockets or processes."""
@@ -329,6 +331,7 @@ def test_busy_origin_vs_bad_route(monkeypatch, tmp_path, origin_ms, remote_mode,
     monkeypatch.setenv('HTTP_PROXY', 'http://proxy.invalid')
     clock = Clock()
     epoch = clock.now
+    monkeypatch.setattr(tunnel_quality, 'scrape_metrics', lambda url: replace(_metrics_sample(), registered_connections=4))
     if remote_mode == 'outage_without_metrics':
         monkeypatch.setattr(tunnel_quality, 'scrape_metrics', lambda url: None)
     if remote_mode == 'automatic_off':
@@ -359,8 +362,10 @@ def test_busy_origin_vs_bad_route(monkeypatch, tmp_path, origin_ms, remote_mode,
             assert url == 'https://alex.avibe.bot/health' and session.trust_env
             if remote_mode == 'http_rejected' or (remote_mode == 'past_origin_errors' and clock.now < epoch + 30):
                 return SimpleNamespace(status_code=503, close=lambda: None)
+            if remote_mode == 'dns_failure':
+                raise remote_access.requests.ConnectionError('could not resolve') from socket.gaierror()
             if remote_mode in {'outage', 'outage_without_metrics', 'mismatched_origin', 'automatic_off'}:
-                raise remote_access.requests.Timeout()
+                raise remote_access.requests.ReadTimeout()
             slow = remote_mode == 'slow' or (remote_mode == 'transient' and clock.now == epoch + 150)
             clock.duration += 1.2 if slow else .08
         return Response()

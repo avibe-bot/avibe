@@ -239,11 +239,12 @@ def probe_request_path(
             success = 200 <= response.status_code < 300
             diagnostic_only |= not success
             response.close()
-        except (requests.exceptions.ProxyError, requests.exceptions.SSLError):
-            diagnostic_only = True
-        except (requests.Timeout, requests.ConnectionError):
+        except requests.ReadTimeout:
+            # A completed read wait is distinct from failing to connect at all.
             pass
         except requests.RequestException:
+            # Includes local DNS, connect, proxy and TLS setup failures. These
+            # may never have reached the edge; diagnose them, don't act on them.
             diagnostic_only = True
         latency_values.append(round((time.perf_counter() - started_at) * 1000, 1))
         successes.append(success)
@@ -292,11 +293,14 @@ class BackgroundRequestPathProbe:
                     self._session.close()
 
     def _measure(self, url: str) -> None:
-        for _ in range(self._attempts):
+        for index in range(self._attempts):
             remaining = self._budget - (time.monotonic() - self._started_at)
             if self._closed or remaining <= 0:
                 break
-            sample = probe_request_path(self._session, url, attempts=1, timeout=min(self._timeout, remaining))
+            # Reserve scheduling/return time for *observed* read timeouts. A
+            # batch that only exhausts its outer DNS-inclusive budget is unknown.
+            attempt_timeout = min(self._timeout, 0.9 * remaining / (self._attempts - index))
+            sample = probe_request_path(self._session, url, attempts=1, timeout=attempt_timeout)
             with self._lock:
                 if time.monotonic() - self._started_at >= self._budget:
                     break
@@ -309,8 +313,7 @@ class BackgroundRequestPathProbe:
         return RequestPathSample(time.time(), tuple(latencies + [self._timeout * 1000] * missing),
                                  tuple(successes + [False] * missing), self._window_start,
                                  self._started_at + min(elapsed, self._budget),
-                                 diagnostic_only=(missing > 0 and elapsed < self._budget)
-                                 or any(sample.diagnostic_only for sample in self._samples))
+                                 diagnostic_only=bool(missing) or any(sample.diagnostic_only for sample in self._samples))
 
     def pending(self, tick: float) -> bool:
         with self._lock:
