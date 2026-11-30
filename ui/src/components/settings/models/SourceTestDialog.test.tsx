@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { I18nextProvider } from 'react-i18next';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -43,6 +43,20 @@ const settlement = {
   gone: vi.fn().mockResolvedValue(null),
 } as unknown as SourceMutationSettlement;
 const track: TrackSourceMutation = (work) => work(source, settlement);
+const stubResizeObserver = () => {
+  const callbacks: ResizeObserverCallback[] = [];
+  vi.stubGlobal('ResizeObserver', class {
+    constructor(cb: ResizeObserverCallback) { callbacks.push(cb); }
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  });
+  return () => {
+    act(() => {
+      for (const cb of callbacks) cb([], {} as ResizeObserver);
+    });
+  };
+};
 const view = (current = source, trackMutation: TrackSourceMutation = track) => <ToastProvider><I18nextProvider i18n={i18n}>
   <SourceTestDialog source={current} onClose={vi.fn()} trackMutation={trackMutation} />
 </I18nextProvider></ToastProvider>;
@@ -575,7 +589,7 @@ describe('SourceTestDialog', () => {
     await waitFor(() => expect(clipboardWrite).toHaveBeenCalledWith(expected));
   });
 
-  it('renders pretty-printed response body with fold/expand toggle and copies the whole body while folded', async () => {
+  it('renders pretty-printed response body with overflow-driven fold/expand toggle and copies the whole body while folded', async () => {
     const body = JSON.stringify({
       id: 'msg_019a2f',
       type: 'message',
@@ -585,6 +599,7 @@ describe('SourceTestDialog', () => {
       stop_reason: 'end_turn',
       usage: { input_tokens: 12, output_tokens: 3 },
     }, null, 2);
+    const triggerResize = stubResizeObserver();
     vi.spyOn(modelsApi, 'probeSource').mockResolvedValue(answer({
       reachable: true,
       latency_ms: 340,
@@ -606,26 +621,107 @@ describe('SourceTestDialog', () => {
     await userEvent.click(screen.getByRole('button', { name: 'Run test' }));
     await screen.findByRole('status');
     const expected = `200\n${body}`;
-    const pre = document.querySelector('[data-provider-response]');
+    const pre = document.querySelector('[data-provider-response]') as HTMLPreElement;
     expect(pre?.textContent).toBe(expected);
     expect(pre?.getAttribute('data-expanded')).toBe('false');
     expect(pre?.className).toContain('max-h-44');
     expect(document.querySelector('[data-provider-response-truncated]')).toBeNull();
 
+    // Simulate real browser overflow measurement (e.g. 352px content in 176px folded box).
+    Object.defineProperty(pre, 'scrollHeight', { configurable: true, value: 352 });
+    Object.defineProperty(pre, 'clientHeight', { configurable: true, value: 176 });
+    triggerResize();
+
     await userEvent.click(screen.getByRole('button', { name: 'Copy' }));
     await waitFor(() => expect(clipboardWrite).toHaveBeenCalledWith(expected));
 
-    const expandBtn = screen.getByRole('button', { name: 'Expand' });
+    const expandBtn = await screen.findByRole('button', { name: 'Expand' });
     expect(expandBtn.getAttribute('aria-expanded')).toBe('false');
     await userEvent.click(expandBtn);
-    expect(pre?.getAttribute('data-expanded')).toBe('true');
-    expect(pre?.className).not.toContain('max-h-44');
+    expect(pre.getAttribute('data-expanded')).toBe('true');
+    expect(pre.className).not.toContain('max-h-44');
     const collapseBtn = screen.getByRole('button', { name: 'Collapse' });
     expect(collapseBtn.getAttribute('aria-expanded')).toBe('true');
 
     await userEvent.click(collapseBtn);
-    expect(pre?.getAttribute('data-expanded')).toBe('false');
-    expect(pre?.className).toContain('max-h-44');
+    expect(pre.getAttribute('data-expanded')).toBe('false');
+    expect(pre.className).toContain('max-h-44');
+  });
+
+  it('shows Expand when a short-char body overflows at narrow width and hides it when unclipped on resize', async () => {
+    const body = JSON.stringify({
+      error: { type: 'forbidden', message: 'Request not allowed for this workspace tier on narrow phone viewport' },
+    }, null, 2);
+    expect(body.length).toBeLessThan(200);
+    const triggerResize = stubResizeObserver();
+    vi.spyOn(modelsApi, 'probeSource').mockResolvedValue(answer({
+      reachable: false,
+      latency_ms: 225,
+      error: 'models.probe.request_refused',
+      provider_response: {
+        reached: true,
+        http_status: 403,
+        stage: 'provider',
+        error_type: 'forbidden',
+        error_message: 'Request not allowed for this workspace tier on narrow phone viewport',
+        reply_excerpt: null,
+        local_error: null,
+        elapsed_ms: 225,
+        body,
+        body_format: 'json',
+        truncated: false,
+      },
+    }));
+    render(view());
+    await userEvent.click(screen.getByRole('button', { name: 'Run test' }));
+    await screen.findByRole('status');
+    const pre = document.querySelector('[data-provider-response]') as HTMLPreElement;
+
+    // Clipped at 390px phone width -> Expand appears.
+    Object.defineProperty(pre, 'scrollHeight', { configurable: true, value: 220 });
+    Object.defineProperty(pre, 'clientHeight', { configurable: true, value: 176 });
+    triggerResize();
+    expect(await screen.findByRole('button', { name: 'Expand' })).toBeTruthy();
+
+    // Resized wider so the whole body fits -> dead Expand disappears.
+    Object.defineProperty(pre, 'scrollHeight', { configurable: true, value: 140 });
+    Object.defineProperty(pre, 'clientHeight', { configurable: true, value: 140 });
+    triggerResize();
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Expand' })).toBeNull());
+  });
+
+  it('does not show a dead Expand button on a long-char body that fits without clipping', async () => {
+    const longSingleBlock = JSON.stringify({ message: 'a'.repeat(320) }, null, 2);
+    expect(longSingleBlock.length).toBeGreaterThan(320);
+    const triggerResize = stubResizeObserver();
+    vi.spyOn(modelsApi, 'probeSource').mockResolvedValue(answer({
+      reachable: true,
+      latency_ms: 180,
+      provider_response: {
+        reached: true,
+        http_status: 200,
+        stage: 'success',
+        error_type: null,
+        error_message: null,
+        reply_excerpt: 'a',
+        local_error: null,
+        elapsed_ms: 180,
+        body: longSingleBlock,
+        body_format: 'json',
+        truncated: false,
+      },
+    }));
+    render(view());
+    await userEvent.click(screen.getByRole('button', { name: 'Run test' }));
+    await screen.findByRole('status');
+    const pre = document.querySelector('[data-provider-response]') as HTMLPreElement;
+    Object.defineProperty(pre, 'scrollHeight', { configurable: true, value: 130 });
+    Object.defineProperty(pre, 'clientHeight', { configurable: true, value: 130 });
+    triggerResize();
+    await act(async () => {
+      await new Promise((resolve) => requestAnimationFrame(() => resolve(undefined)));
+    });
+    expect(screen.queryByRole('button', { name: 'Expand' })).toBeNull();
   });
 
   it('renders 403 JSON response body verbatim with request-refused reading in zh and en', async () => {

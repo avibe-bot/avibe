@@ -29,9 +29,6 @@ const UNREACHED_STAGE_KEY: Partial<Record<SourceProbeStage, TranslationKey>> = {
   engine: 'settings.models.sourceTest.unreached.engine',
 };
 
-const FOLD_LINE_THRESHOLD = 8;
-const FOLD_CHAR_THRESHOLD = 280;
-
 function formatProviderResponse(response: SourceProbeProviderResponse, t: TFunction): string {
   const status = response.http_status !== null && response.http_status !== undefined
     ? String(response.http_status)
@@ -163,6 +160,8 @@ export const SourceTestDialog: React.FC<{
   const [busy, setBusy] = React.useState(false);
   const [status, setStatus] = React.useState<TestStatus>(null);
   const [expandedFor, setExpandedFor] = React.useState<TestStatus>(null);
+  const [overflowFor, setOverflowFor] = React.useState<{ status: TestStatus; overflowing: boolean } | null>(null);
+  const responseBoxRef = React.useRef<HTMLPreElement>(null);
   const [continuation] = React.useState(createContinuationSettlement);
   const running = React.useRef(false);
   // Every credential change, a same-handle reauthentication included, mints a new generation that verification keeps.
@@ -203,11 +202,28 @@ export const SourceTestDialog: React.FC<{
       ? formatUnconfirmedFallback(status.fallbackError, t)
       : null;
   const expanded = status !== null && expandedFor === status;
-  const canToggleExpand = providerResponseText !== null && (
-    expanded
-    || providerResponseText.split('\n').length > FOLD_LINE_THRESHOLD
-    || providerResponseText.length > FOLD_CHAR_THRESHOLD
-  );
+  React.useLayoutEffect(() => {
+    const node = responseBoxRef.current;
+    if (!node || expanded || status === null || providerResponseText === null) return undefined;
+    const currentStatus = status;
+    const measure = () => {
+      const overflowing = node.scrollHeight > node.clientHeight + 1;
+      setOverflowFor((prev) => (
+        prev?.status === currentStatus && prev.overflowing === overflowing
+          ? prev
+          : { status: currentStatus, overflowing }
+      ));
+    };
+    const frame = typeof requestAnimationFrame === 'function' ? requestAnimationFrame(measure) : null;
+    const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(measure) : null;
+    observer?.observe(node);
+    return () => {
+      if (frame !== null && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(frame);
+      observer?.disconnect();
+    };
+  }, [expanded, providerResponseText, status]);
+  const isOverflowing = status !== null && overflowFor?.status === status && overflowFor.overflowing;
+  const canToggleExpand = providerResponseText !== null && (expanded || isOverflowing);
   return (
     <Dialog open onOpenChange={(open) => { if (!open) onClose(); }}>
       <DialogContent closeLabel={t('common.close')}>
@@ -266,6 +282,7 @@ export const SourceTestDialog: React.FC<{
                 </div>
               </div>
               <pre
+                ref={responseBoxRef}
                 data-provider-response
                 data-expanded={expanded ? 'true' : 'false'}
                 className={cn(
