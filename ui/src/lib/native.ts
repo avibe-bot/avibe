@@ -16,6 +16,7 @@ export type NativeCapability =
   | 'keyboardResizesViewport'
   | 'lockScreenProgress'
   | 'notifications'
+  | 'pageDiagnostics'
   | 'push'
   | 'systemSchedule'
   | 'viewport'
@@ -1454,4 +1455,33 @@ export function nativeLiveActivityObserve(observation: NativeLiveActivityObserva
 
 export function nativeLiveActivityOpenSettings() {
   return callNative<{ ok: true }>('lockScreenProgress', 'liveActivity.openSettings');
+}
+
+export type NativePageReloadReason = 'upgrade_reload' | 'login_redirect' | 'error_reload';
+export type NativeStreamReconnectReason = 'link_ended' | 'error' | 'liveness' | 'other';
+
+/** The phone App counts page-initiated reloads and live-stream reconnects (`pageDiagnostics` v1).
+ *  False on Desktop, browsers, and older phone shells. */
+export function nativePageDiagnosticsAvailable(): boolean {
+  return hasNativeCapability('pageDiagnostics');
+}
+
+/** Tells the phone App why this page is about to reload itself (once, before the load).
+ *  Fire-and-forget; never throws; no-op outside a phone App with `pageDiagnostics`. */
+export function reportNativePageReloadReason(reason: NativePageReloadReason): boolean {
+  if (!nativePageDiagnosticsAvailable()) return false;
+  const native = bridge();
+  if (!native) return false;
+  void native.call<unknown>('page.reloadReason', { reason }).catch(() => {});
+  return true;
+}
+
+/** Tells the phone App that the live event stream completed a reconnect cycle.
+ *  Fire-and-forget; never throws; no-op outside a phone App with `pageDiagnostics`. */
+export function reportNativeStreamReconnect(reason: NativeStreamReconnectReason): boolean {
+  if (!nativePageDiagnosticsAvailable()) return false;
+  const native = bridge();
+  if (!native) return false;
+  void native.call<unknown>('page.streamReconnect', { reason }).catch(() => {});
+  return true;
 }

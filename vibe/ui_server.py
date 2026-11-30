@@ -1581,10 +1581,29 @@ def _note_remote_path_use(identity: dict[str, Any], *, owner: bool) -> None:
     """
     direct = _is_direct_ingress_request()
     g.remote_request_via = "direct" if direct else "other"
+    session_key = (str(identity.get("sub")), str(identity.get("browser_session_id")))
+    client = direct_path_use.client_from_user_agent(request.headers.get("User-Agent"))
+    if client is None and not direct_path_use.counts.has_client(session_key):
+        binding = identity.get("_device_binding")
+        sub = identity.get("sub")
+        sid = identity.get("browser_session_id")
+        if binding and sub and sid:
+            from sqlalchemy.exc import SQLAlchemyError
+            from storage import device_registry
+
+            try:
+                client = direct_path_use.client_from_session_kind(
+                    device_registry.session_kind(binding, sub, sid)
+                )
+            except (OSError, SQLAlchemyError):
+                pass
+        if client is None:
+            client = "web"
     direct_path_use.counts.note(
-        (str(identity.get("sub")), str(identity.get("browser_session_id"))),
+        session_key,
         direct=direct,
         owner=owner,
+        client=client,
         page=(direct_path_use.page_sample(request.headers.getlist("x-avibe-page"))
               if request.path.startswith("/api/") else None),
     )
@@ -4484,7 +4503,12 @@ async def public_show_runtime_hmr_websocket(websocket: WebSocket, share_id: str)
                           external_prefix=f"/p/{quote(share_id, safe='')}")
 
 
-async def _event_websocket(websocket: WebSocket, handler: Callable):
+async def _event_websocket(
+    websocket: WebSocket,
+    handler: Callable,
+    *,
+    ping_reply_frame: str | None = None,
+):
     from vibe.event_websocket import stream_event_response
 
     # Reuse the exact-origin policy shared by Terminal and Show HMR. The
@@ -4505,12 +4529,19 @@ async def _event_websocket(websocket: WebSocket, handler: Callable):
         }
         return await app.dispatch_native_request(FastAPIRequest(scope), handler, parse_json=False)
 
-    await stream_event_response(websocket, response)
+    await stream_event_response(websocket, response, ping_reply_frame=ping_reply_frame)
 
 
 @app.websocket("/api/events")
 async def workbench_events_websocket(websocket: WebSocket):
-    await _event_websocket(websocket, workbench_events)
+    async def response():
+        return await _workbench_events_stream(ping_supported=True)
+
+    await _event_websocket(
+        websocket,
+        response,
+        ping_reply_frame=_workbench_event_heartbeat_frame(),
+    )
 
 
 @app.websocket("/show/{session_id}/__show/events")
@@ -10560,6 +10591,10 @@ def device_self_description():
     status = device_registry.describe_self(binding, subject, caller, report, int(time.time()))
     if status != 200:
         return jsonify({'error': {404:'device_not_found', 409:'installation_mismatch', 429:'device_report_rate_limited'}[status]}), status
+    direct_path_use.counts.note_client(
+        (str(subject), str(caller)),
+        direct_path_use.client_from_session_kind(report.get("kind")),
+    )
     return jsonify({'ok': True})
 
 
@@ -17135,7 +17170,13 @@ def _workbench_event_heartbeat_interval_ms() -> int:
     return int(WORKBENCH_EVENT_HEARTBEAT_INTERVAL_S * 1000)
 
 
-def _workbench_event_connected_frame(sub_id: int, *, via: str = "other", address_receipt: str | None = None) -> str:
+def _workbench_event_connected_frame(
+    sub_id: int,
+    *,
+    via: str = "other",
+    address_receipt: str | None = None,
+    ping: bool = False,
+) -> str:
     """The handshake: this subscription's id, and the cadence it is owed.
 
     Carrying the cadence here is what lets a client hold a brand-new stream to a
@@ -17152,9 +17193,15 @@ def _workbench_event_connected_frame(sub_id: int, *, via: str = "other", address
     entered through the direct ingress, ``"other"`` for any other listener
     (the tunnel, the LAN, or loopback). Only the stream's own scope can answer
     that; it holds for this stream alone and is reported again on reconnect.
+
+    ``ping`` is ``True`` only on WebSocket event streams that answer a literal
+    ``"ping"`` text frame with a heartbeat frame (opt-in so older servers never
+    receive a client frame and close with 1008).
     """
     interval_ms = _workbench_event_heartbeat_interval_ms()
     data: dict[str, Any] = {"sub_id": sub_id, "interval_ms": interval_ms, "via": via}
+    if ping:
+        data["ping"] = True
     if address_receipt:
         # What this session posts back after clearing a retired address; held in
         # page memory so a tab that sleeps through the change can still report.
@@ -17464,6 +17511,11 @@ def _workbench_event_payload_for_context(context, event_type: str, payload: str)
 
 @app.route("/api/events", methods=["GET"])
 async def workbench_events():
+    """Server-Sent Events stream for the workbench."""
+    return await _workbench_events_stream(ping_supported=False)
+
+
+async def _workbench_events_stream(*, ping_supported: bool = False):
     """Server-Sent Events stream for the workbench.
 
     Browsers open this once and keep it open; the route streams JSON
@@ -17554,7 +17606,12 @@ async def workbench_events():
             # First chunk = handshake + sub_id so the client can include it in
             # subsequent debug logs / cancel calls if we ever need them.
             yield ": stream connected\n\n"
-            yield _workbench_event_connected_frame(sub_id, via=stream_via, address_receipt=address_receipt)
+            yield _workbench_event_connected_frame(
+                sub_id,
+                via=stream_via,
+                address_receipt=address_receipt,
+                ping=ping_supported,
+            )
             payload = json.dumps(
                 {
                     "type": WORKBENCH_EVENTS_BRIDGE_STATUS_EVENT,
