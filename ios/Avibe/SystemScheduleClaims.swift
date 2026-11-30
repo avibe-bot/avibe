@@ -20,7 +20,6 @@ enum SystemScheduleClaim {
         guard claim.operation == .alarmCreate || claim.operation == .reminderCreate,
               let kind = kind(claim.operation),
               let itemID = claim.itemID,
-              let sessionID = claim.sessionID,
               Set(claim.args.keys) == ["title", "fire_at", "time_zone"]
         else {
             return nil
@@ -38,7 +37,8 @@ enum SystemScheduleClaim {
             "timeZone": claim.args["time_zone"] as Any,
             "recurrence": NSNull(),
             "instanceId": claim.link.instanceID,
-            "sessionId": sessionID,
+            // A request may come from no Session (the contract allows it).
+            "sessionId": claim.sessionID ?? SystemScheduleRequest.noSession,
             "expiresAt": formatter.string(from: claim.deadlineAt),
         ]) else {
             return nil
@@ -53,13 +53,11 @@ enum SystemScheduleClaim {
     }
 
     /// `alarm.cancel` / `reminder.cancel`: args `{purpose: "user"}`, the
-    /// original bound item, from an originating Session (any Session of the
-    /// owner may manage the item).
+    /// original bound item, from any Session of the owner or none.
     static func cancel(from claim: DeviceRequestClaim) -> SystemScheduleCancelRequest? {
         guard claim.operation == .alarmCancel || claim.operation == .reminderCancel,
               let kind = kind(claim.operation),
               let itemID = claim.itemID,
-              claim.sessionID != nil,
               claim.args.count == 1, claim.args["purpose"] as? String == "user"
         else {
             return nil

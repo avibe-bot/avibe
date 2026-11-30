@@ -208,11 +208,13 @@ private struct SystemScheduleConfirmationOverlay: View {
                                 label: "system_schedule.confirm.instance",
                                 value: confirmation.instanceName
                             )
-                            SystemScheduleDetailRow(
-                                label: "system_schedule.confirm.session",
-                                value: confirmation.request.sessionID,
-                                monospaced: true
-                            )
+                            if confirmation.request.hasSession {
+                                SystemScheduleDetailRow(
+                                    label: "system_schedule.confirm.session",
+                                    value: confirmation.request.sessionID,
+                                    monospaced: true
+                                )
+                            }
                         }
 
                         Text(LocalizedStringKey(disclosureKey))

@@ -55,7 +55,7 @@ final class SystemScheduleClaimsTests: XCTestCase {
         XCTAssertEqual(migrated.operationID, "wake: up")
     }
 
-    func testACreateNeedsExactlyItsArgsAndASession() throws {
+    func testACreateNeedsExactlyItsArgs() throws {
         var extra = createArgs
         extra["recurrence"] = "daily"
         XCTAssertNil(SystemScheduleClaim.request(from: try claim("alarm.create", args: extra)))
@@ -68,7 +68,9 @@ final class SystemScheduleClaimsTests: XCTestCase {
         var blank = createArgs
         blank["title"] = "   "
         XCTAssertNil(SystemScheduleClaim.request(from: try claim("alarm.create", args: blank)))
-        XCTAssertNil(SystemScheduleClaim.request(from: try claim("alarm.create", session: NSNull(), args: createArgs)))
+        // A create from no Session is the contract's too: no Session row.
+        let sessionless = try XCTUnwrap(SystemScheduleClaim.request(from: try claim("alarm.create", session: NSNull(), args: createArgs)))
+        XCTAssertFalse(sessionless.hasSession)
         // Not a create.
         XCTAssertNil(SystemScheduleClaim.request(from: try claim("alarm.cancel", item: "op-1", args: ["purpose": "user"])))
     }
@@ -84,7 +86,7 @@ final class SystemScheduleClaimsTests: XCTestCase {
         XCTAssertNil(SystemScheduleClaim.cancel(from: try claim("alarm.cancel", item: "op", args: [:])))
         XCTAssertNil(SystemScheduleClaim.cancel(from: try claim("alarm.create", args: createArgs)))
         // From some Session of the owner, not necessarily the one that set it.
-        XCTAssertNil(SystemScheduleClaim.cancel(from: try claim(
+        XCTAssertNotNil(SystemScheduleClaim.cancel(from: try claim(
             "alarm.cancel", item: "op", session: NSNull(), args: ["purpose": "user"]
         )))
         XCTAssertNotNil(SystemScheduleClaim.cancel(from: try claim(

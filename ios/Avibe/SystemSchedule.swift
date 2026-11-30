@@ -79,6 +79,12 @@ struct SystemScheduleRequest: Codable, Equatable {
     let sessionID: String
     let expiresAt: Date
 
+    /// The Session field of a request no Session asked for (a device-channel
+    /// claim made without one, #4510): kept non-empty in the ledger, never
+    /// shown as a Session.
+    static let noSession = "-"
+    var hasSession: Bool { sessionID != Self.noSession }
+
     static func parse(_ params: [String: Any]) -> SystemScheduleRequest? {
         let expectedKeys: Set<String> = [
             "requestId",
