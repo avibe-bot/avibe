@@ -15,11 +15,11 @@ from vibe.connection_settings import suspend_elapsed
 
 
 @contextmanager
-def private_writer(reg, owner, *, started, attachment=None, token=None, receipt=None):
+def private_writer(reg, owner, *, started, attachment=None, token=None, receipt=None, source=None):
     """Borrow an already live registry writer; never prepare proof under it."""
     sources.admit(reg, owner)
     expected = queue.marker_identity(_incarnation(reg))
-    store = _existing_store()
+    store = source.mobile_store() if source is not None else _existing_store()
     with ExitStack() as guard, store.transaction(exclusive=attachment is not None or receipt is not None,
             before_commit=receipt.attempting_commit if receipt else None, after_commit=receipt.committed if receipt else None) as private:
         queue.require_incarnation(private, expected)
@@ -27,7 +27,7 @@ def private_writer(reg, owner, *, started, attachment=None, token=None, receipt=
         row = registry.known_device(reg, token, now) if token is not None else None
         if row is not None:
             registry.require_pairing(row, owner)
-        w = _HealthWriter(reg, private, store, owner, now)
+        w = _HealthWriter(reg, private, store, owner, now, source=source)
         try:
             yield w
         finally:

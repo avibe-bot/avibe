@@ -91,19 +91,27 @@ def stage(db, grant, confirmed, *, previous, mode, request=None):
     return grant
 
 
-def _device(db, grant):
-    return db.execute('SELECT * FROM devices WHERE id=? AND instance_id=? AND owner_subject=? AND revoked_at IS NULL',
-                      (grant.mobile, grant.instance, grant.owner)).fetchone()
+def _live_row(grant, mobile, source):
+    predicate = 'id=? AND instance_id=? AND revoked_at IS NULL'
+    args = (mobile, grant.instance)
+    if source is None:
+        return predicate + ' AND owner_subject=?', (*args, grant.owner)
+    return predicate, args
 
 
-def touch_source(db, grant, now):
+def _device(db, grant, source=None):
+    where, args = _live_row(grant, grant.mobile, source)
+    return db.execute('SELECT * FROM devices WHERE ' + where, args).fetchone()
+
+
+def touch_source(db, grant, now, *, source=None):
     stamp = datetime.fromtimestamp(now, timezone.utc).isoformat()
-    if db.execute('UPDATE devices SET last_seen=? WHERE id=? AND instance_id=? AND owner_subject=? AND revoked_at IS NULL',
-                  (stamp,grant.mobile,grant.instance,grant.owner)).rowcount != 1:
+    where, args = _live_row(grant, grant.mobile, source)
+    if db.execute('UPDATE devices SET last_seen=? WHERE ' + where, (stamp, *args)).rowcount != 1:
         raise unavailable()
 
 
-def activate(db, grant, link, now, *, on_applied=None):
+def activate(db, grant, link, now, *, on_applied=None, source=None):
     """Called only AFTER the registry accepted and rechecked this exact incarnation."""
     p = db.execute('SELECT * FROM channel_health_proposals WHERE id=? AND identity=?',
                    (grant.id, grant.identity)).fetchone()
@@ -112,7 +120,7 @@ def activate(db, grant, link, now, *, on_applied=None):
     names = stored_metrics(p['metrics'])
     if grant.proposal_digest != _seal(grant.id,names,p['previous_mobile'],p['mode'],p['request_id']):
         raise unavailable()
-    device = _device(db, grant)
+    device = _device(db, grant, source)
     if not p['applied']:
         stamp = datetime.fromtimestamp(now, timezone.utc).isoformat()
         if p['mode'] == 'new':
@@ -122,25 +130,24 @@ def activate(db, grant, link, now, *, on_applied=None):
             # bearer or a digest the old authenticator could match.
             db.execute('INSERT INTO devices(id,credential_hash,instance_id,owner,owner_subject,name,app_version,'
                        'metrics,created_at,last_seen) VALUES(?,?,?,?,?,?,?,?,?,?)',
-                       (grant.mobile,'channel:'+grant.id,grant.instance,'',grant.owner,link['display_name'] or 'iPhone',
+                       (grant.mobile,'channel:'+grant.id,grant.instance,'',grant.owner if source is None else None,link['display_name'] or 'iPhone',
                         stored_manifest(link).get('app_version',''),p['metrics'],stamp,stamp))
         elif p['mode'] == 'expand' and device:
-            db.execute('UPDATE devices SET metrics=? WHERE id=? AND instance_id=? AND owner_subject=? AND revoked_at IS NULL',
-                       (p['metrics'],grant.mobile,grant.instance,grant.owner))
+            where, args = _live_row(grant, grant.mobile, source)
+            db.execute('UPDATE devices SET metrics=? WHERE ' + where, (p['metrics'], *args))
         elif p['mode'] != 'adopt' or not device:
             raise unavailable()
         if p['previous_mobile'] and p['previous_mobile'] != grant.mobile:
             # This immutable private identity was frozen while observing the
             # displaced producer. Never retire by instance or registry device alone.
-            db.execute('UPDATE devices SET revoked_at=?,polling_until=NULL WHERE id=? AND instance_id=? '
-                       'AND owner_subject=? AND revoked_at IS NULL',
-                       (stamp,p['previous_mobile'],grant.instance,grant.owner))
+            where, args = _live_row(grant, p['previous_mobile'], source)
+            db.execute('UPDATE devices SET revoked_at=?,polling_until=NULL WHERE ' + where, (stamp, *args))
         if p['request_id']:
             req = queue.find_request(db,p['request_id'],instance=grant.instance,subject=grant.account,
                                      device_id=grant.device,epoch=grant.epoch)
             if req is not None and req['state'] in queue.PENDING:
                 bind_attempt(db,req,grant)
-        device = _device(db, grant)
+        device = _device(db, grant, source)
     if not device or set(stored_metrics(device['metrics'])) != set(names) or (
             type(device['device_seq']) is not int or device['device_seq'] < 0):
         raise unavailable()
