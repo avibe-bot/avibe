@@ -2101,6 +2101,14 @@ def device_owner_permissions(monkeypatch):
     monkeypatch.setattr(permissions, '_get_current_permissions', lambda cfg: SimpleNamespace(
         source='live', projection={'instance': {'id': cfg.remote_access.vibe_cloud.instance_id},
                                    'access': {'owner': {'user_id': 'owner-1'}}}))
+    grants = dict(_REMOTE_SESSION_OWNER_CLAIMS)
+
+    def device_request(cfg, method, suffix, payload, **_):
+        assert (method, suffix, payload['sub']) == ('POST', 'authorization-context', 'owner-1')
+        return {**grants, **payload, 'instance_kind': 'personal'}
+
+    monkeypatch.setattr(remote_access, '_device_json_request', device_request)
+    return grants
 
 
 @pytest.mark.parametrize('caller_source', ['owner', 'email'])
@@ -2138,6 +2146,7 @@ def test_device_account_signout_from_verified_exchange(monkeypatch, tmp_path, ca
     for client, ref in ((a, ref_a), (b, ref_b)):
         response = callback(client, ref, source=caller_source if client is b else 'owner')
         assert response.status_code == 302 and ref not in _remote_session_set_cookie(response)[0]
+    device_owner_permissions['vibe_instance_access_source'] = caller_source
     def view():
         return b.get('/api/devices', base_url=origin).get_json()
     target = next(row['id'] for row in view()['mine'] if row['kind'] != 'host' and not row['current'])
