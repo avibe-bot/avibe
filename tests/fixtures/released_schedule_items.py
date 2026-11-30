@@ -54,7 +54,9 @@ def main(tree, home, *, promote=True, scenario=''):
         return
     keys = ['a','b','unregistered','late','removing','open']
     if scenario == 'mixed':
-        keys[2:2] = ['bad-seal', 'bad-publication']
+        keys[1:1] = ['a-bad-title','a-bad-receipt','a-bad-id','bad-seal','bad-publication']
+    if scenario == 'notice':
+        keys[2:2] = ['denied','uncertain','contradiction']
     for key in keys:
         item = {**intent, 'title':'Buy eggs\nand\tmilk'} if key == 'a' and scenario == 'mixed' else intent
         service.create_operation(**session, **item, operation_id=key, now=now)
@@ -77,6 +79,14 @@ def main(tree, home, *, promote=True, scenario=''):
         if key == 'a' and promote:
             assert registry.describe_self('binding','subject',sid,dict(installation_id='first',kind='iphone_app',
                                           display_name='Shared name',schedule_alias='ledger'),stamp) == 200
+        if scenario == 'notice' and key in ('denied','uncertain','contradiction'):
+            service.cancel_operation(**session,operation_id=key,now=now)
+            cancel = service.claim_next(**phone,device_viewer=viewer,allow_create=False)
+            assert cancel['request']['operationId']==key
+            state = 'permission_denied' if key=='denied' else 'failed'
+            service.record_receipt(**phone, lease_token=cancel['leaseToken'], receipt={**receipt,
+                'requestId':cancel['request']['requestId'],'state':state,'systemIdentifier':None,
+                'fireAt':None, 'timeZone':None, 'error':{'code':state,'message':'Fixture refusal'}})
         if key == 'late':
             removal = service.claim_next(**phone, device_viewer=viewer)
             service.record_receipt(**phone, lease_token=removal['leaseToken'],receipt={**receipt,
@@ -86,10 +96,20 @@ def main(tree, home, *, promote=True, scenario=''):
     # The unissued removal must not wipe out a confirmed set or reset its counter.
     service.cancel_operation(**session,operation_id='a',now=now)
     if scenario == 'notice':
-        service.cancel_operation(**session, operation_id='unregistered', now=now)
+        for key in ('unregistered','denied','uncertain','contradiction'):
+            service.cancel_operation(**session, operation_id=key, now=now)
+        with engine.begin() as db:
+            db.exec_driver_sql("UPDATE system_schedule_attempts SET receipt_json=json_set(receipt_json,'$.state','cancelled',"
+                               "'$.fireAt','2000-01-01T00:00:00.000Z') WHERE operation_id='contradiction' AND action='cancel' AND generation=1")
     if scenario == 'mixed':
         with engine.begin() as db:
+            # Malformed TEXT in otherwise readable artificial migration input. A BLOB is not TEXT.
+            db.exec_driver_sql("UPDATE system_schedule_operations SET title=CAST(X'FF' AS TEXT) WHERE operation_id='a-bad-title'")
+            db.exec_driver_sql("UPDATE system_schedule_attempts SET receipt_json=CAST(X'FE' AS TEXT) WHERE operation_id='a-bad-receipt'")
+            # A released scope identifier is also a per-item value, not structural damage.
+            db.exec_driver_sql("UPDATE system_schedule_operations SET session_id=CAST(X'FB' AS TEXT) WHERE operation_id='a-bad-id'")
             db.exec_driver_sql("UPDATE system_schedule_attempts SET receipt_json='{' WHERE operation_id='bad-seal'")
+            assert db.exec_driver_sql('PRAGMA integrity_check').scalar()=='ok'
     if scenario == 'pruned-return':
         from storage import device_activity
         return_phone()

@@ -163,8 +163,9 @@ def test_first_foreground_operation_serializes_publication(tmp_path, monkeypatch
     store=src.mobile_store()
     if first == 'mixed':
         with store.transaction() as db:
-            assert db.execute("SELECT outcome FROM channel_legacy_items WHERE id='bad-seal'").fetchone()[0]=='quarantine'
-            db.execute("UPDATE channel_legacy_items SET args='{}' WHERE id='bad-publication'")
+            assert {r[0] for r in db.execute("SELECT id FROM channel_legacy_items WHERE outcome='quarantine'")} >= {
+                'a-bad-title','a-bad-receipt','a-bad-id','bad-seal'}
+            db.execute("UPDATE channel_legacy_items SET args=CAST(X'FF' AS TEXT) WHERE id='bad-publication'")
         listed = schedule.list_items(ctx,'alarm')['items']
         assert {i['id']:i['title'] for i in listed} == {'a':'Buy eggs\nand\tmilk','b':'Shared'}
         with pytest.raises(MobileError):

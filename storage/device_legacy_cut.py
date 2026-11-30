@@ -64,7 +64,7 @@ class Classification:
 def classify(db, witnesses, op) -> Classification:
     """Bad values are an item-local disposition. SQL, schema and I/O errors still escape."""
     try:
-        return _classify(db, witnesses, op)
+        return _classify(db, witnesses, evidence.decoded(op))
     except evidence.BAD_VALUE:
         return Classification('quarantine')
 
@@ -79,9 +79,11 @@ def _classify(db, witnesses, op):
     attempts = evidence.timeline(db, ATTEMPTS, op)
     create, receipt = next(pair for pair in attempts if pair[0]['action'] == 'create')
     removes = [(a, r) for a, r in attempts if a['action'] == 'cancel']
-    removed = any(r and r['state'] == 'cancelled' for _, r in removes)
-    uncertain = any(a['lease_token'] and not r for a, r in attempts)
-    proof = witnesses.execute('SELECT * FROM device_schedule_links WHERE operation_id=?', (key,)).fetchone()
+    effects = [evidence.removal_effect(a, r) for a, r in removes]
+    removed = 'removed' in effects
+    uncertain = (create['lease_token'] and not receipt) or 'uncertain' in effects
+    raw = next(evidence.raw_rows(witnesses, 'SELECT * FROM device_schedule_links WHERE operation_id=?', (key,)), None)
+    proof = evidence.decoded(raw) if raw is not None else None
     if uncertain or (receipt and receipt['state'] == 'scheduled' and create['terminal_state'] == 'cancelled'):
         return Classification('quarantine')
     if not create['lease_token']:
@@ -124,7 +126,7 @@ def stage_items(source: SealedSource) -> bool:
     Empty schedule roots do not materialize a private store.
     """
     with readonly(source.main) as db, readonly(source.baseline / 'main.sqlite3', immutable=True) as witnesses:
-        ops = db.execute(f'SELECT * FROM {OPS} ORDER BY operation_id')
+        ops = evidence.raw_rows(db, f'SELECT rowid AS source_rowid,* FROM {OPS} ORDER BY operation_id')
         store = None
         for op in ops:
             if store is None:
@@ -135,12 +137,13 @@ def stage_items(source: SealedSource) -> bool:
                     private.execute('CREATE INDEX IF NOT EXISTS chl_target ON channel_legacy_items'
                                     '(cut,binding,instance,subject,device,outcome)')
             with store.transaction() as private:
-                existing = private.execute('SELECT cut FROM channel_legacy_items WHERE id=?', (op['operation_id'],)).fetchone()
+                key = evidence.item_key(op)
+                existing = private.execute('SELECT cut FROM channel_legacy_items WHERE id=?', (key,)).fetchone()
                 if existing:
                     require(existing[0] == source.cut)
                     continue
                 result = classify(db, witnesses, op)
-                values = dict(cut=source.cut, id=op['operation_id'], outcome=result.outcome)
+                values = dict(cut=source.cut, id=key, outcome=result.outcome)
                 if result.item:
                     values.update(vars(result.item))
                 private.execute(f"INSERT INTO channel_legacy_items ({','.join(values)}) "

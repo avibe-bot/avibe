@@ -24,6 +24,38 @@ def test_schedule_notice_facts_do_not_require_attachment(tmp_path, monkeypatch, 
         late = attempt('late','create')
         assert late['claim_state']=='claimed' and late['receipt_json'] is None and late['request_id'] not in facts
         assert facts[attempt('unregistered','cancel')['request_id']]=='schedule_remove_unissued_last_set'
+        for key,reason in [('denied','schedule_remove_unissued_last_set'),('uncertain','schedule_remove_unissued')]:
+            first, second = main.execute(f"SELECT * FROM {ATTEMPTS} WHERE operation_id=? AND action='cancel' ORDER BY generation",(key,))
+            assert first['lease_token'] and first['receipt_json'] and not second['lease_token']
+            assert facts[second['request_id']] == reason
+        from storage import device_legacy_schedule_evidence as proof
+        from storage.device_legacy_cut import OPS
+        import json
+        import pytest
+        op = main.execute(f'SELECT * FROM {OPS} WHERE operation_id=?',('denied',)).fetchone()
+        cancel = main.execute(f"SELECT * FROM {ATTEMPTS} WHERE operation_id=? AND action='cancel' AND generation=1",('denied',)).fetchone()
+        original = json.loads(cancel['receipt_json'])
+        for delta in ({'fireAt':'2000-01-01T00:00:00.000Z'}, {'timeZone':'Asia/Tokyo'}, {'state':'cancelled'},
+                      {'operationId':'wrong'}, {'requestId':'wrong'}, {'kind':'reminder'}):
+            with pytest.raises(proof.Unproved):
+                proof.receipt({**dict(cancel),'receipt_json':json.dumps({**original,**delta})},op)
+        for state in ('scheduled','user_denied'):
+            value = {**original,'state':state,'systemIdentifier':'native-fixture'}
+            with pytest.raises(proof.Unproved):
+                proof.receipt({**dict(cancel),'terminal_state':state,'receipt_json':json.dumps(value)},op)
+        created = attempt('denied','create')
+        assert proof.receipt({**dict(created),'terminal_state':'cancelled'},op)['state']=='scheduled'
+        with pytest.raises(proof.Unproved):
+            proof.receipt({**dict(created),'terminal_state':'failed'},op)
+        for name in ('fireAt','timeZone'):
+            with pytest.raises(proof.Unproved):
+                proof.receipt({**dict(created),'receipt_json':json.dumps({**json.loads(created['receipt_json']),name:None})},op)
+        contradictory = main.execute(f'SELECT request_id FROM {ATTEMPTS} WHERE operation_id=?',('contradiction',)).fetchall()
+        assert all(r[0] not in facts for r in contradictory)
+    from storage import device_legacy_attach as attach
+    attach.prepare(src,get_cached_sqlite_engine(),1)
+    with src.mobile_store().transaction(read_only=True) as private:
+        assert private.execute('SELECT outcome FROM channel_legacy_items WHERE id=?',('contradiction',)).fetchone()[0]=='quarantine'
 
 
 def test_notice_debt_is_exact_and_crash_safe(seal_home,monkeypatch):

@@ -41,10 +41,11 @@ class Notice:
 
 def _schedules(source):
     with readonly(source.main) as main:
-        for op in main.execute(f'SELECT * FROM {OPS} o WHERE EXISTS (SELECT 1 FROM {ATTEMPTS} a '
+        for raw in evidence.raw_rows(main, f'SELECT * FROM {OPS} o WHERE EXISTS (SELECT 1 FROM {ATTEMPTS} a '
                                "WHERE a.operation_id=o.operation_id AND (claim_state IN ('pending','claimed') OR "
                                "(action='create' AND terminal_state='cancelled' AND receipt_json IS NOT NULL)))"):
             try:
+                op = evidence.decoded(raw)
                 evidence.released._kind(op['kind'])
                 evidence.identifier(op['session_id'], 'session_id')
                 timeline = evidence.timeline(main, ATTEMPTS, op)
@@ -66,8 +67,9 @@ def _schedules(source):
                 elif a['lease_token']:
                     reason = 'schedule_remove_unconfirmed'
                 else:
-                    attempted = any(prev['generation'] < a['generation'] and prev['lease_token'] for prev, _ in removals)
-                    reason = 'schedule_remove_unissued_last_set' if last_set and not attempted else 'schedule_remove_unissued'
+                    uncertain = any(prev['generation'] < a['generation'] and evidence.removal_effect(prev, result) == 'uncertain'
+                                    for prev, result in removals)
+                    reason = 'schedule_remove_unissued_last_set' if last_set and not uncertain else 'schedule_remove_unissued'
                 yield Notice(a['request_id'], op['kind'], op['session_id'], reason)
 
 

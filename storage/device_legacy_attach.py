@@ -41,10 +41,19 @@ def prepare(source: SealedSource, engine, now):
     if not stage_items(source):
         return  # A truly empty private root stays empty.
     store = source.mobile_store()
-    with store.transaction(read_only=True) as db:
-        groups = db.execute("SELECT binding,instance,subject,device,alias,count(*),min(since) FROM channel_legacy_items "
-                            "WHERE cut=? AND outcome='staged' GROUP BY binding,instance,subject,device,alias",
-                            (source.cut,)).fetchall()
+    groups = {}
+    with store.transaction() as db:
+        for raw in evidence.raw_rows(db, "SELECT rowid,binding,instance,subject,device,alias,since FROM channel_legacy_items "
+                                     "WHERE cut=? AND outcome='staged'", (source.cut,)):
+            try:
+                staged = evidence.decoded(raw)
+                target = tuple(staged[k] for k in ('binding','instance','subject','device','alias'))
+                evidence.expect(all(isinstance(value,str) and value for value in target) and type(staged['since']) is int)
+            except evidence.BAD_VALUE:
+                db.execute("UPDATE channel_legacy_items SET outcome='quarantine' WHERE rowid=?", (raw['rowid'],))
+                continue
+            count, since = groups.get(target, (0,staged['since']))
+            groups[target] = count + 1, min(since,staged['since'])
     if not groups:
         with engine.begin() as reg:
             _record(reg, ROOT + 'no-targets', source.cut, now)
@@ -54,8 +63,8 @@ def prepare(source: SealedSource, engine, now):
         reg.exec_driver_sql('BEGIN IMMEDIATE')
         _record(reg, 'device_channel_queue_incarnation_v1', identity, now)
         _record(reg, ROOT + 'cut', source.cut, now)
-        for binding, instance, subject, device, alias, count, since in groups:
-            _record(reg, _key('target', binding, instance, subject, device, alias), [source.cut, count, since], now)
+        for target, (count, since) in groups.items():
+            _record(reg, _key('target', *target), [source.cut, count, since], now)
 
 
 def bind_first_link(reg, owner, installation, epoch, now):
@@ -97,13 +106,14 @@ def publish(reg, db, owner, row, now):
         require(done[0] == cut)
         return
     matched = 0
-    for item in db.execute("SELECT * FROM channel_legacy_items WHERE cut=? AND binding=? AND instance=? AND subject=? "
+    for raw in evidence.raw_rows(db, "SELECT rowid AS stage_rowid,* FROM channel_legacy_items WHERE cut=? AND binding=? AND instance=? AND subject=? "
                            "AND device=? AND alias=? AND outcome='staged' ORDER BY id",
                            (cut, t.binding, t.instance, t.subject, t.device_id, alias)):
         matched += 1
         # Decode the proposed item, not a query returning storage errors disguised as a bad row.
         # Losing the group, a table or the store still fails the whole transaction.
         try:
+            item = evidence.decoded(raw)
             args = queue._object(item['args'])
             op = evidence.released._kind(item['kind']) + '.create'
             summary = {**args, 'id':item['request'], 'operation':op, 'capability':item['kind'], 'device_id':t.device_id,
@@ -117,7 +127,7 @@ def publish(reg, db, owner, row, now):
         except (MobileError, *evidence.BAD_VALUE):
             candidate = None
         if candidate is None or db.execute('SELECT 1 FROM channel_items WHERE id=?', (item['id'],)).fetchone():
-            db.execute('UPDATE channel_legacy_items SET publication=? WHERE id=?', ('quarantine', item['id']))
+            db.execute('UPDATE channel_legacy_items SET publication=? WHERE rowid=?', ('quarantine', raw['stage_rowid']))
             continue
         db.execute(f"INSERT INTO channel_items ({','.join(candidate)}) VALUES ({','.join(':'+k for k in candidate)})", candidate)
     require(matched == count)
@@ -156,8 +166,11 @@ def require_empty_queue(reg, source, *, initializing=False):
 def staged_target(reg, db, owner, item):
     cut = _get(reg, ROOT + 'cut')
     if cut is not None:
-        candidate = db.execute("SELECT device,kind FROM channel_legacy_items WHERE id=? AND cut=? AND instance=? AND binding=? "
-                               "AND outcome='staged'", (item, cut, owner.instance, owner.binding)).fetchone()
+        candidate = next(evidence.raw_rows(db, "SELECT device,kind FROM channel_legacy_items WHERE id=? AND cut=? AND instance=? AND binding=? "
+                              "AND outcome='staged' AND publication IS NULL", (item, cut, owner.instance, owner.binding)), None)
         if candidate:
-            return tuple(candidate)
+            try:
+                return tuple(evidence.decode(v) for v in candidate)
+            except evidence.BAD_VALUE:
+                return None
     return None
