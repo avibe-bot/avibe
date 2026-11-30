@@ -141,8 +141,11 @@ _REMOTE_MEMORY_CACHE: dict[str, dict[str, Any]] = {}
 _REMOTE_REFRESH_COMPLETED: Callable[[], None] | None = None
 
 
+_BUNDLED_CATALOG_DIR = Path(__file__).resolve().parent
+
+
 def get_bundled_catalog_path(repo_root: Path | None = None) -> Path:
-    base_dir = repo_root if repo_root is not None else Path(__file__).resolve().parent
+    base_dir = repo_root if repo_root is not None else _BUNDLED_CATALOG_DIR
     return base_dir / "data" / "backend_models.json"
 
 
