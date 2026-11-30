@@ -277,8 +277,16 @@ class ReadAdmission:
                 raise _Miss
             with _registry(writer=False, timeout=0 if enabled else 5) as reg:
                 # _retired's SELECT, not BEGIN, pins the admission snapshot.
-                if not _registry_admits(record, reg) or _slot() != record or _age(record) is None:
+                evidence = _registry_admits(record, reg)
+                if not evidence or _slot() != record or _age(record) is None:
                     raise _Miss
+                if enabled:
+                    from storage.device_health_data import stored_manifest
+                    zone = stored_manifest(evidence).get('timezone')
+                    if hasattr(self, 'source_zone') and self.source_zone != zone:
+                        raise _Miss  # do not audit a window reduced in the previous zone
+                    self.source_zone = zone
+                    self.source_device = (evidence['device_id'], evidence['display_name'] or 'iPhone')
 
     def check_producer(self, db, device):
         # Bind the actual producing row, not just a second active-device lookup.
@@ -332,7 +340,7 @@ def _association(reg, mid):
 def _registry_admits(record, reg):
     if device_channel_release.SHIPS_V1:
         from storage import device_link_read_proof as links
-        return links.health_admits(reg, record)
+        return links.endorsed_producer(reg, record)
     return _legacy_registry_admits(record, reg)
 
 

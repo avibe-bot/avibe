@@ -185,34 +185,17 @@ def test_changed_witness_cannot_publish_delayed_get(channel, monkeypatch, change
     assert not proof.prepare_schedule_proof() and len(calls) == 1 and validated(cfg) is None
 
 
-def test_live_health_endorsement_cannot_cross_grant_replacement(channel, store, monkeypatch):
-    cfg, viewer, _ = channel
+def test_unpublished_grant_fields_cannot_endorse_legacy_enrollment(channel, store):
+    cfg, _, _ = channel
     enroll(channel)
-    assert proof.prepare_schedule_proof()  # A is the live scheduling witness before B pairs.
-    engine = get_cached_sqlite_engine()
-    with engine.begin() as db:
-        row = dict(db.execute(registry.sessions.select()).mappings().one())
-        db.execute(registry.sessions.insert().values({**row, 'session_id': 'producer-sid', 'device_id': 'producer'}))
-    enroll((cfg, (*viewer[:3], 'producer-sid'), channel[2]))
+    assert proof.prepare_schedule_proof()
     paired, _ = new_pair(store, subject_identity())
-    producer = registry.links.update().where(registry.links.c.device_id == 'producer')
-    with engine.begin() as db:
-        db.execute(producer.values(health_device_id=paired['device_id'], grant_revision=1, grant_id='first'))
-    assert proof.refresh_service_proof(store)
-    record = proof._slot()
-    assert record['witness'][0] == 'phone' and record['health']['channel_grant'][0] == 'producer'
-    assert proof.local_result(lambda store, admission: store.status(proof=admission))['connected']
-    assert validated(cfg)
     with get_cached_sqlite_engine().begin() as db:
-        db.execute(producer.values(grant_id=None, grant_revision=2))
-    assert validated(cfg) and proof.local_result(lambda *a: pytest.fail('used withdrawn grant')) is None
-    with get_cached_sqlite_engine().begin() as db:
-        db.execute(producer.values(grant_id='second', grant_revision=3))
-    assert validated(cfg) and proof.local_result(lambda *a: pytest.fail('inherited old endorsement')) is None
-    assert proof.refresh_service_proof(periodic=True) and validated(cfg)
-    assert proof.local_result(lambda *a: pytest.fail('base GET granted consent')) is None
-    assert proof.refresh_service_proof(store)
-    assert proof.local_result(lambda store, admission: store.status(proof=admission))['connected']
+        db.execute(registry.links.update().values(health_device_id=paired['device_id'], grant_revision=1,
+                                                  grant_id=secrets.token_hex(16)))
+    assert proof.refresh_service_proof(store) and validated(cfg)
+    assert proof._slot()['health'] is None
+    assert proof.local_result(lambda *_: pytest.fail('link columns without published consent')) is None
 
 
 def test_issued_proof_is_ignored_by_an_off_build(channel, monkeypatch):

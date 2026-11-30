@@ -88,12 +88,15 @@ def _maintain(_wake_hint):
         for target in private.execute('SELECT * FROM channel_epochs'):
             ended, horizon, grant = _epoch_status(registry, target, now)
             if ended:
-                retirement.append(target['epoch'])
+                retirement.append(dict(target))
             elif ended is False:
                 for health in (False, True):
                     if _family_due(private, target['epoch'], horizon, now, health, grant) <= now:
                         ready.append({**dict(target), 'health': health})
-    for epoch in retirement:
+    for hint in retirement:
+        from storage import device_health_retirement as retire
+        retire.end_idle(hint)
+        epoch = hint['epoch']
         with _writers() as (registry, private):
             if private is not None:
                 target = private.execute('SELECT * FROM channel_epochs WHERE epoch=?', (epoch,)).fetchone()
@@ -103,9 +106,13 @@ def _maintain(_wake_hint):
     return ready
 
 
-def next_wake(now):
+def next_wake(now, *, defer_cleanup=False):
     """Read only scheduling metadata. An absent store or pre-channel schema needs no job."""
+    from storage import device_health_retirement as retire
     with get_cached_sqlite_engine().connect() as registry:
+        if (retire.pending(registry) is not None or retire.pending_withdrawal(registry) is not None
+                or (not defer_cleanup and retire.cleanup_due(registry))):
+            return now
         marker = service._incarnation(registry)
         if marker is None:
             return None
@@ -281,12 +288,25 @@ def _dispatch(store, caller, hint, rid):
 
 
 def recover(request_store):
+    from storage import device_health_retirement as retire
+    with get_cached_sqlite_engine().connect() as reg:
+        pending = retire.pending(reg)
+        withdrawal = retire.pending_withdrawal(reg)
+    health_unavailable = False
+    try:
+        retire.finish_erase(pending)
+        retire.finish_withdrawal(withdrawal)
+    except MobileError:
+        # The Health decision stays fenced. Scheduling proves its own queue
+        # incarnation below; a Health-only file mismatch is not its refusal.
+        health_unavailable = True
+    deferred = False if health_unavailable else retire.finish_cleanup()
     now = time.time()
     due = next_wake(now)
     if due is None or due > now:
         return due, False
     caller = service.Invocation(None, instance_owner_context())
-    delivered = health_unavailable = False
+    delivered = False
     for hint in _maintain(now):
         if hint['health'] and health_unavailable:
             continue
@@ -313,5 +333,7 @@ def recover(request_store):
     # Common proof and store failures propagate to periodic reconciliation. Held
     # waiters, local vetoes and temporarily unrestorable callbacks stay owed.
     now = time.time()
-    due = next_wake(now)
+    # An unprovable retired identity stays fenced for periodic reconciliation;
+    # it does not create a tight wake loop or suppress another link's deadline.
+    due = next_wake(now, defer_cleanup=True) if deferred else next_wake(now)
     return (now + 5 if due is not None and due <= now else due), delivered

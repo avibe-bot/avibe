@@ -86,6 +86,11 @@ def _incarnation(db):
     return db.scalar(select(state_meta.c.value_json).where(state_meta.c.key == _QUEUE_KEY))
 
 
+def _command_scope():
+    from core.handlers.devices import _scope
+    return _scope(V2Config.load())
+
+
 @contextmanager
 def _release(*, ctx=None, token=None, existing_queue=False, registry_write=False, registry_only=False, prepared=False, selected=None, callback=False, attachment=None, admission=None, receipt=None):
     from core.handlers.devices import _enabled, _scope
@@ -99,7 +104,7 @@ def _release(*, ctx=None, token=None, existing_queue=False, registry_write=False
             links.known_device(db, token, int(time.time()))
         else:
             _session(db, ctx.session_id, auth, edit=True)
-            instance, binding, pairing = _scope(V2Config.load())
+            instance, binding, pairing = _command_scope()
             if (links.device_registry.binding_retired(db, binding) or
                     (auth.is_remote and auth.instance_id != instance)):
                 raise MobileError('instance_access_forbidden', 403)
@@ -297,10 +302,10 @@ _wait_sleep = time.sleep
 
 
 def _finish_wait(ctx, rid, waiter, until, *, status_only=False, matched_item=False):
+    from core.handlers.device_health_commands import stored
     output = command_output()
     while True:
-        with _release(ctx=ctx, existing_queue=True) as (db, private, owner, now, _):
-            _, req = _stored_schedule(private, db, owner, now, rid)
+        with stored(ctx,rid) as (db, private, owner, now, _, req):
             terminal = req['state'] not in queue.PENDING
             remaining = until - time.monotonic()
             if terminal or remaining <= 0 or waiter != req['waiter']:
@@ -322,8 +327,7 @@ def _finish_wait(ctx, rid, waiter, until, *, status_only=False, matched_item=Fal
     # write and flush. Recovery can take the obligation as soon as this process dies.
     output.deliver(response)
     try:
-        with _release(ctx=ctx, existing_queue=True) as (db, private, owner, now, _):
-            _, req = _stored_schedule(private, db, owner, now, rid)
+        with stored(ctx,rid) as (db, private, owner, now, _, req):
             if req['session_id'] == ctx.session_id and req['state'] == response['request']['state']:
                 queue.update_request(private, written_request, "continuation='consumed',waiter=NULL,waiter_until=NULL",
                                      guard="waiter=? AND continuation='pending'", guard_args=(waiter,))
@@ -334,10 +338,10 @@ def _finish_wait(ctx, rid, waiter, until, *, status_only=False, matched_item=Fal
 
 
 def wait_request(ctx, request_id, seconds):
+    from core.handlers.device_health_commands import stored
     until = _wait_bound(seconds)
     with ExitStack() as stack:
-        with _release(ctx=ctx, existing_queue=True) as (db, private, owner, now, _):
-            row, req = _stored_schedule(private, db, owner, now, request_id)
+        with stored(ctx,request_id) as (db, private, owner, now, row, req):
             waiter = _reserve_wait(stack, private, row, req, ctx, until)
             if waiter is None:
                 return {'request': queue.public(req)}
@@ -345,6 +349,9 @@ def wait_request(ctx, request_id, seconds):
 
 
 def create_request(ctx, operation, args, *, device=None, wait=0):
+    if operation in wire.HEALTH:
+        from core.handlers.device_health_commands import create_command
+        return AcceptedReceipt.run(create_command, ctx, operation, args, device, _wait_bound(wait))
     return AcceptedReceipt.run(_create_command, ctx, operation, args, device, _wait_bound(wait))
 
 
@@ -354,13 +361,12 @@ def _create_command(receipt, ctx, operation, args, device, until):
         return receipt.observed(_follow_up(ctx, req, waiter, until))
 
 
-def _follow_up(ctx, request, waiter, until, *, status_only=False):
+def _follow_up(ctx, request, waiter, until, *, status_only=False, observation=None):
     _schedule_changed()
     if waiter:
         return _finish_wait(ctx, request['id'], waiter, until, status_only=status_only,
                             matched_item='item_state' in request)
-    return _after_enqueue(ctx, request)
-
+    return _after_enqueue(ctx, request, observation=observation) if observation else _after_enqueue(ctx, request)
 
 def _schedule_changed():
     from core.handlers.device_schedule_recovery import changed
@@ -371,20 +377,44 @@ def _encryption_target(sub):
     return tuple(sub[k] for k in ('id','_delivery_generation','user_key','endpoint','auth','p256dh'))
 
 
-def _after_enqueue(ctx, request):
-    if request['state'] not in queue.PENDING or request['notified']:
+def _after_enqueue(ctx, request, *, observation=None):
+    if request['state'] not in queue.PENDING or request['notified'] or request['operation'] == 'health.refresh':
         return {'request': request}
     from core.web_push import send_web_push, serialize_notification_payload
     from storage.device_push_registry import exact_native_target
     from vibe.i18n import t
 
-    # Pass only an ID from enqueue. Re-read all disclosure facts, including
-    # the exact target subscription and the title, under a fresh release.
-    with _release(ctx=ctx, existing_queue=True) as (db, private, owner, now, _):
-        row, req = _stored_schedule(private, db, owner, now, request['id'])
+    health = request['operation'] == 'health.connect'
+    live = observation
+
+    @contextmanager
+    def release(*, handoff=None):
+        nonlocal live
+        if not health:
+            with _release(ctx=ctx, existing_queue=True, prepared=handoff is not None, admission=handoff) as (db, private, owner, now, _):
+                row, req = _stored_schedule(private,db,owner,now,request['id'])
+                yield db, private, owner, now, row, req
+            return
+        from core.handlers.device_health_commands import alert_release
+        with alert_release(ctx,request['id'],live) as (db,private,owner,now,row,req,observation):
+            live = observation
+            yield db, private, owner, now, row, req
+            if handoff is not None:
+                handoff.ttl = int(req['deadline'] - time.time())
+                if handoff.ttl <= 0:
+                    raise MobileError('push_delivery_unavailable',409)
+
+    def deliverable(db, owner, row, req):
+        if health:
+            from core.handlers.device_native_delivery import _eligible
+            return req['operation'] == 'health.connect' and req['grant_revision'] == row['grant_revision'] and _eligible(db,row,req)
+        return _deliverable(db,owner,row,req)
+
+    # Re-read disclosure facts under the operation's admission, not from enqueue.
+    with release() as (db, private, owner, now, row, req):
         if (req['state'] not in queue.PENDING or req['lease_token'] or req['alert_reserved']
                 or req['deadline'] <= now or present(row, req['operation'], now)
-                or not _deliverable(db, owner, row, req)):
+                or not deliverable(db, owner, row, req)):
             return {'request': queue.public(req)}
         sub = exact_native_target(db, owner.binding, row['subject'], row['device_id'])
         if sub is None:
@@ -397,18 +427,18 @@ def _after_enqueue(ctx, request):
         reserved_target = (row['epoch'], row['credential_hash'], _encryption_target(sub))
     # The reservation commit may block. It prevents duplicate sends; it is not
     # permission to disclose the title. Prepare again without holding any lock.
-    with _release(ctx=ctx, existing_queue=True) as (db, private, owner, now, _):
-        row, req = _stored_schedule(private, db, owner, now, request['id'])
+    with release() as (db, private, owner, now, row, req):
         sub = exact_native_target(db, owner.binding, row['subject'], row['device_id'])
         if (sub is None or (row['epoch'], row['credential_hash'], _encryption_target(sub)) != reserved_target
                 or req['state'] not in queue.PENDING or req['lease_token'] or not req['alert_reserved']
                 or req['deadline'] <= now or present(row, req['operation'], now)
-                or not _deliverable(db, owner, row, req)):
+                or not deliverable(db, owner, row, req)):
             return {'request': queue.public(req)}
         payload = dict(kind='device.request', operation=req['operation'], request_id=req['id'],
                        device_id=row['device_id'], link_epoch=row['epoch'], instance_id=owner.instance,
-                       expires_at=queue._instant(req['deadline']), tag='device:' + req['id'],
-                       title='Avibe', body=t('mobile.health.notificationBody', getattr(V2Config.load(), 'language', 'en')))
+                       expires_at=queue._instant(req['deadline']), tag='device:' + req['id'])
+        if not health:
+            payload.update(title='Avibe', body=t('mobile.health.notificationBody', getattr(V2Config.load(), 'language', 'en')))
         if req['operation'].endswith('.create'):
             args = json.loads(req['args'])
             payload['intent'] = dict(kind=req['operation'].split('.')[0], title=args['title'], fire_at=args['fire_at'],
@@ -425,18 +455,17 @@ def _after_enqueue(ctx, request):
     # The transport receives no title until it calls admit at its local handoff.
     def admit():
         admission = Admission()
-        with _release(ctx=ctx, existing_queue=True, prepared=True, admission=admission) as (db, private, owner, now, _):
-            row, req = _stored_schedule(private, db, owner, now, request['id'])
+        with release(handoff=admission) as (db, private, owner, now, row, req):
             target = exact_native_target(db, owner.binding, row['subject'], row['device_id'])
             admission.push_deadline = req['deadline']
             if (not target or (row['epoch'], row['credential_hash'], _encryption_target(target)) != reserved_target
                     or (req['operation'], req['args'], req['session_id'], req['deadline']) != intent_facts
                     or req['state'] not in queue.PENDING or req['lease_token'] or not req['alert_reserved']
-                    or present(row, req['operation'], now) or not _deliverable(db, owner, row, req)):
+                    or present(row, req['operation'], now) or not deliverable(db, owner, row, req)):
                 raise MobileError('push_delivery_unavailable', 409)
         return encoded, admission.ttl
 
-    if mobile_read_proof.prepare_schedule_proof():
+    if health or mobile_read_proof.prepare_schedule_proof():
         try:
             send_web_push(subscription=sub, payload=None, admit_payload=admit)
         except Exception:
@@ -444,8 +473,7 @@ def _after_enqueue(ctx, request):
             pass
         else:
             try:
-                with _release(ctx=ctx, existing_queue=True) as (db, private, owner, now, _):
-                    _, req = _stored_schedule(private, db, owner, now, request['id'])
+                with release() as (db, private, owner, now, row, req):
                     queue.update_request(private, push_request, 'notified=1')
                     return {'request': {**queue.public(req), 'notified': True}}
             except Exception:
@@ -477,7 +505,10 @@ def _select_args(db, owner, now, device, capability, args, caller):
                 raise MobileError('instance_eligibility_unavailable', 503)
             continue
         manifest = json.loads(row['manifest']) if row['manifest'] else {}
-        if capability in manifest.get('capabilities', {}) and _on(db, row):
+        capabilities = manifest.get('capabilities', {})
+        eligible_capability = (capabilities.get('health') == 'available' if capability == 'health' else
+                               capability in capabilities and _on(db,row))
+        if eligible_capability:
             eligible.append((_used(row), manifest['timezone']))
         elif device is not None:
             _used(row)
@@ -490,7 +521,7 @@ def _select_args(db, owner, now, device, capability, args, caller):
         raise MobileError('device_required', 409, details={'candidates': [
             {'id': r['device_id'], 'name': r['display_name'] or 'iPhone'} for r, _ in eligible]})
     row, zone = eligible[0]
-    return row, wire.schedule_args(args, zone)
+    return row, (None if capability == 'health' else wire.schedule_args(args, zone))
 
 
 def list_items(ctx, capability, *, device=None):
@@ -535,8 +566,8 @@ def _stored_target(private, db, owner, now, request_id):
 
 
 def show_request(ctx, request_id):
-    with _release(ctx=ctx, existing_queue=True) as (db, private, owner, now, _):
-        _, request = _stored_schedule(private, db, owner, now, request_id)
+    from core.handlers.device_health_commands import stored
+    with stored(ctx,request_id) as (_, _, _, _, _, request):
         return {'request': queue.public(request)}
 
 
@@ -545,10 +576,20 @@ def cancel_request(ctx, request_id):
 
 
 def _withdraw_command(receipt, ctx, request_id):
-    with _release(ctx=ctx, existing_queue=True, receipt=receipt) as (db, private, owner, now, _):
-        row, _ = _stored_schedule(private, db, owner, now, request_id)
-        receipt.stage(queue.withdraw(private, _target(row), request_id, ctx.session_id, now, check=_check_for(row), metadata=metadata_with_resource_user_context(None, ctx.authority)))
-    _schedule_changed()
+    from core.handlers.device_health_commands import stored
+    with stored(ctx,request_id,receipt=receipt) as (db,private,owner,now,row,req):
+        health = req['operation'] in wire.HEALTH
+        receipt.stage(queue.withdraw(private, _target(row), request_id, ctx.session_id, now,
+            **({} if health else {'check':_check_for(row)}), metadata=metadata_with_resource_user_context(None, ctx.authority)))
+        if health and req['state'] in queue.PENDING:
+            c = links.codes.c
+            db.execute(links.codes.update().where(c.binding == owner.binding, c.subject == row['subject'],
+                c.device_id == row['device_id'], c.epoch == row['epoch'], c.request_id == request_id, c.kind == 'consent').values(digest=None))
+    if health:
+        from core.handlers.device_health_transaction import changed
+        changed()
+    else:
+        _schedule_changed()
     if 'cleanup_request' in receipt.accepted:
         cleanup = _after_enqueue(ctx, receipt.accepted['cleanup_request'])['request']
         receipt.observed({'cleanup_request':cleanup})

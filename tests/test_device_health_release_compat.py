@@ -70,3 +70,18 @@ def test_released_phone_continues_on_the_same_pairing(tmp_path, control, release
         run_phone(tree, home, 'resume')
         outputs.append(json.loads((home / 'observed.json').read_text()))
     assert outputs[0] == outputs[1]
+
+
+def test_pre_adoption_live_read_matches_released_command(tmp_path, control):
+    producer = tmp_path / 'producer'
+    original = tmp_path / 'produced'
+    producer.mkdir()
+    original.mkdir(mode=0o700)
+    run_phone(source(RELEASES[-1],producer),original,'pair')
+    outputs = []
+    for tree, phase in ((control,'legacy-read'),(ROOT,'channel-read')):
+        home = tmp_path / phase
+        shutil.copytree(original,home)
+        run_phone(tree,home,phase)
+        outputs.append(json.loads((home / 'observed.json').read_text()))
+    assert outputs[0] == outputs[1]
