@@ -973,6 +973,7 @@ final class DeviceLinkTests: XCTestCase {
     func testTheBridgeOffersTheMethodsOnlyWhenTheBuildShipsThem() async throws {
         XCTAssertFalse(DeviceChannelRelease.shipsV1, "switched on only with the last #4510 App PR")
         XCTAssertNil(NativeShellMetadata.capabilities["deviceLink"])
+        XCTAssertNil(NativeShellMetadata.capabilities["deviceHealthApproval"])
         var admitted = 0
         let webView = try await bridgeWebView(enabled: false) { _, _ in
             admitted += 1
@@ -984,11 +985,14 @@ final class DeviceLinkTests: XCTestCase {
             let code;
             try { await window.avibeNative.call("device.linkChallenge"); code = "ok"; }
             catch (error) { code = error.code; }
-            return JSON.stringify({capability: info.capabilities.deviceLink ?? null, code});
+            return JSON.stringify({
+              capability: info.capabilities.deviceLink ?? null, approval: info.capabilities.deviceHealthApproval ?? null, code
+            });
             """,
             in: webView
         )
         XCTAssertTrue(payload["capability"] is NSNull)
+        XCTAssertTrue(payload["approval"] is NSNull, "the page is not told to expose the approval function")
         XCTAssertEqual(payload["code"] as? String, "unsupported")
         XCTAssertEqual(admitted, 0)
     }
@@ -1018,6 +1022,7 @@ final class DeviceLinkTests: XCTestCase {
             };
             return JSON.stringify({
               capability: info.capabilities.deviceLink,
+              approval: info.capabilities.deviceHealthApproval,
               challenge: await outcome("device.linkChallenge"),
               extra: await outcome("device.linkChallenge", {x: 1}),
               shortCode: await outcome("device.linkRedeem", {attempt: "\(attempt)", code: "abc"}),
@@ -1028,6 +1033,7 @@ final class DeviceLinkTests: XCTestCase {
             in: webView
         )
         XCTAssertEqual(payload["capability"] as? Int, 1)
+        XCTAssertEqual(payload["approval"] as? Int, 1)
         XCTAssertEqual((payload["challenge"] as? [String: Any])?["state"] as? String, "challenge")
         XCTAssertEqual((payload["extra"] as? [String: Any])?["error"] as? String, "invalid_argument")
         XCTAssertEqual((payload["shortCode"] as? [String: Any])?["error"] as? String, "invalid_argument")
