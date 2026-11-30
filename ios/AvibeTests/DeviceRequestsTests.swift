@@ -1270,14 +1270,49 @@ final class DeviceRequestsTests: XCTestCase {
         XCTAssertEqual(bad, .unavailable)
         let none = await answer(200, [:])
         XCTAssertEqual(none, .unavailable)
-        // Link-level refusals and a retry floor consumed nothing.
+        // A retry floor consumed nothing, and the same consent may be sent again.
         let busy = await answer(503, typed("proof_unavailable"))
-        XCTAssertEqual(busy, .notSent)
+        XCTAssertEqual(busy, .notSentYet)
         let throttled = await answer(429, typed("throttled"))
-        XCTAssertEqual(throttled, .notSent)
+        XCTAssertEqual(throttled, .notSentYet)
+        // A link-level refusal consumed nothing either, and is final.
+        for status in [401, 403] {
+            let refused = await answer(status, nil)
+            XCTAssertEqual(refused, .notSent, "\(status)")
+        }
         // Any other failure after a send may have consumed it.
         let broken = await answer(500, nil)
         XCTAssertEqual(broken, .unavailable)
+    }
+
+    /// A consent sent again after a lost reply, or after a retry floor, is the
+    /// same request byte for byte: the same id, lease token, metrics and
+    /// approval, and nothing else.
+    func testAConsentSentAgainIsIdenticalAndBothAnswersAreTold() async throws {
+        let loop = makeLoop()
+        let claim = try connectClaim(loop)
+        let grant = "0123456789abcdef0123456789abcdef"
+        var lost = true
+        channel.respond = { request in
+            guard request.path == .consent else { return Self.ordinary(request) }
+            if lost { throw URLError(.timedOut) }
+            return DeviceChannelResponse(status: 200, body: ["grant_id": grant], retryAfter: nil)
+        }
+        let first = await loop.reporter.consent(claim, metrics: ["steps", "sleep"], approval: "approval-1", notAfter: .distantFuture)
+        XCTAssertEqual(first, .unavailable)
+        // The loop's own back-off floor is waited out by the caller.
+        let floor = try XCTUnwrap(loop.reporter.retryFloor(for: claim))
+        let held = await loop.reporter.consent(claim, metrics: ["steps", "sleep"], approval: "approval-1", notAfter: .distantFuture)
+        XCTAssertEqual(held, .notSentYet)
+        clock = floor.addingTimeInterval(1)
+        lost = false
+        let second = await loop.reporter.consent(claim, metrics: ["steps", "sleep"], approval: "approval-1", notAfter: .distantFuture)
+        XCTAssertEqual(second, .granted(grantID: grant))
+        let sent = channel.requests.filter { $0.path == .consent }
+        XCTAssertEqual(sent.count, 2, "the held attempt sent nothing")
+        XCTAssertEqual(sent[0].origin, sent[1].origin)
+        XCTAssertEqual(sent[0].bearer, sent[1].bearer)
+        XCTAssertTrue(NSDictionary(dictionary: try XCTUnwrap(sent[0].body)).isEqual(to: try XCTUnwrap(sent[1].body)))
     }
 
     func testAConsentAnswerThatRefusesTheLinkIsTheLoopsToHandle() async throws {
@@ -1302,11 +1337,11 @@ final class DeviceRequestsTests: XCTestCase {
                 : Self.ordinary(request)
         }
         let first = await loop.reporter.consent(claim, metrics: ["steps"], approval: "a", notAfter: .distantFuture)
-        XCTAssertEqual(first, .notSent)
+        XCTAssertEqual(first, .notSentYet)
         XCTAssertEqual(loop.reporter.retryFloor(for: claim), clock.addingTimeInterval(600))
         let before = channel.requests.filter { $0.path == .consent }.count
         let held = await loop.reporter.consent(claim, metrics: ["steps"], approval: "a", notAfter: .distantFuture)
-        XCTAssertEqual(held, .notSent, "under the instance's floor nothing goes out")
+        XCTAssertEqual(held, .notSentYet, "under the instance's floor nothing goes out")
         XCTAssertEqual(channel.requests.filter { $0.path == .consent }.count, before)
         // A reply that never came back after a send: the instance may have it.
         clock = clock.addingTimeInterval(7_200)
@@ -1400,7 +1435,7 @@ final class DeviceRequestsTests: XCTestCase {
         XCTAssertEqual(late, .notSent, "the proof, the lease or the request already ended")
         route = .unavailable
         let none = await loop.reporter.consent(claim, metrics: ["steps"], approval: "a", notAfter: .distantFuture)
-        XCTAssertEqual(none, .notSent, "no route: nothing went out")
+        XCTAssertEqual(none, .notSentYet, "no route: nothing went out, and it may be sent again")
         XCTAssertEqual(channel.requests.count, before)
         route = .normal
         XCTAssertTrue(loop.reporter.isOpen(claim))
