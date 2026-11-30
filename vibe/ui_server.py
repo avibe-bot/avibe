@@ -10163,12 +10163,13 @@ def _device_health_access(viewer, *, clearing=False):
     # config -> shared registry -> private store. No cloud lookup under either lock.
     with config_file_lock(), engine.begin() as conn:
         conn.exec_driver_sql('BEGIN IMMEDIATE')
-        after = fence(_load_remote_access_config())
+        locked_config = _load_remote_access_config()
+        after = fence(locked_config)
         if not after or after[0] != before[0]:
             raise DeviceError('remote_access_authorization_changed', 403)
         now = int(time.time())
         live_caller(conn, viewer, now)
-        if not remote_access.live_authorization_is_current(answer.payload, now=now):
+        if not remote_access.live_authorization_is_current(locked_config, answer.payload, now=now):
             raise DeviceError('remote_access_authorization_changed', 403)
         if after != before:
             # A legacy installation can discover its first durable kind during this very lookup.
@@ -10353,6 +10354,7 @@ def _device_owner_fields():
 
 @app.route('/api/devices', methods=['GET'])
 async def device_list():
+    from sqlalchemy.exc import SQLAlchemyError
     from storage import device_catalog
     from storage.device_functions import DeviceError
     from vibe import __version__
@@ -10381,7 +10383,6 @@ async def device_list():
 
     def load():
         import sqlite3
-        from sqlalchemy.exc import SQLAlchemyError
         from core.handlers.mobile_health import reconcile_live_owner
         from core.mobile_health_authority import require_health_authority
         from core.mobile_health_contract import MobileError
@@ -10425,11 +10426,15 @@ async def device_list():
         except DeviceError as exc:
             if exc.code != 'device_access_forbidden':
                 raise  # An explicitly revoked account or original SID no longer has a list.
-        except (MobileError, SQLAlchemyError):
+        except MobileError:
             pass
         return *ordinary({}), {}
     try:
         rows, _, unlinked, history, owner, health_fields = await asyncio.to_thread(load)
+    except SQLAlchemyError:
+        # A registry failure may follow a live downgrade, before the narrower viewer is yielded.
+        # Never retry the ordinary list under the role captured at ingress.
+        return jsonify({'error': 'device_access_forbidden'}), 403
     except DeviceError as exc:
         return jsonify({'error':exc.code}),exc.status
     if owner:

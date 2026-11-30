@@ -7815,11 +7815,13 @@ def session_identity_is_current(payload: Mapping[str, Any], *, now: int | None =
     return expires_at > current and not _browser_session_is_revoked(payload, now=current)
 
 
-def live_authorization_is_current(payload: Mapping[str, Any], *, now: int) -> bool:
-    """Recheck a live answer under the caller's registry write fence, without a refresh or migration."""
+def live_authorization_is_current(config: V2Config, payload: Mapping[str, Any], *, now: int) -> bool:
+    """Check the live answer under the pairing and registry write fences, without cloud I/O."""
     from storage import remote_access_authorization_service
 
-    if not session_identity_is_current(payload, now=now):
+    # Revision sync installs its watermark under the same config lock. It does not revoke
+    # every older subject row, so a still-current row alone cannot authorize this operation.
+    if not session_identity_is_current(payload, now=now) or session_authorization_revision_state(config, payload) != 'current':
         return False
     record = remote_access_authorization_service.load_reference_record(
         reference=payload[_SESSION_AUTHORIZATION_REFERENCE_KEY], instance_id=payload['instance_id'],

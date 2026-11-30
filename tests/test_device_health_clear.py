@@ -101,6 +101,42 @@ def test_fresh_role_downgrade_cannot_project_host_or_other_accounts(install, mon
     assert all(f['kind'] != 'health' for r in data['mine'] for f in r['functions'])
 
 
+def test_registry_failure_after_live_downgrade_cannot_restore_ingress_owner(install, monkeypatch):
+    from sqlalchemy import event
+    from sqlalchemy.exc import OperationalError
+
+    _, cookie, _ = seed(install)
+    login(install, 'other', 'member')
+    browser = client(cookie)
+    mock_device_access(monkeypatch, {'owner': ('viewer', 'email')})
+    engine = get_cached_sqlite_engine()
+    resolve = remote_access.resolve_current_authorization
+    proof = []
+    failures = []
+
+    def observe_answer(cfg, identity, **kwargs):
+        answer = resolve(cfg, identity, **kwargs)
+        if kwargs.get('require_live'):
+            assert answer.current and answer.payload['vibe_instance_role'] == 'viewer'
+            proof.append(True)
+        return answer
+
+    def unavailable(conn, cursor, statement, parameters, context, executemany):
+        if proof and statement == 'BEGIN IMMEDIATE':
+            failures.append(True)
+            raise OperationalError(statement, parameters, sqlite3.OperationalError('database is locked'))
+
+    monkeypatch.setattr(remote_access, 'resolve_current_authorization', observe_answer)
+    monkeypatch.setattr(mobile_store, 'existing_mobile_store_path', forbidden)
+    event.listen(engine, 'before_cursor_execute', unavailable)
+    try:
+        response = browser.get('/api/devices', base_url=ORIGIN)
+    finally:
+        event.remove(engine, 'before_cursor_execute', unavailable)
+    assert proof == failures == [True]
+    assert response.status_code == 403 and response.get_json() == {'error': 'device_access_forbidden'}
+
+
 def test_targeted_revoke_keeps_history_and_old_owner_is_not_an_erasure_fence(install, monkeypatch):
     store, cookie, target = seed(install)
     owner = client(cookie)
@@ -270,6 +306,43 @@ def test_changed_session_or_binding_between_cloud_proof_and_clear(install, monke
     monkeypatch.setattr(mobile_store, 'existing_mobile_store_path', forbidden)
     assert clear(browser).status_code == 403
     assert counts(store) == before
+
+
+@pytest.mark.parametrize('method', ['GET', 'POST'])
+def test_newly_synced_revision_invalidates_live_proof_before_private_io(install, monkeypatch, method):
+    from storage import remote_access_authorization_service as grants
+
+    store, cookie, _ = seed(install)
+    browser = client(cookie)
+    before = counts(store)
+    request = remote_access._device_json_request
+    resolve = remote_access.resolve_current_authorization
+    observations = []
+
+    def issuer(cfg, verb, suffix, payload=None, **kwargs):
+        observations.append((verb, suffix))
+        if (verb, suffix) == ('GET', 'authorization-revision'):
+            return {'authorization_revision': 2}
+        return request(cfg, verb, suffix, payload, **kwargs)
+
+    def resolve_then_sync(cfg, identity, **kwargs):
+        answer = resolve(cfg, identity, **kwargs)
+        if kwargs.get('require_live'):
+            assert answer.current and answer.payload['vibe_instance_authorization_revision'] == 1
+            assert remote_access.sync_authorization_revision_once(cfg) == {'ok': True, 'authorization_revision': 2}
+            row = grants.load_reference_record(reference=answer.payload['authorization_ref'],
+                                               instance_id=identity['instance_id'], subject=identity['sub'], now=int(time.time()))
+            # Sync advances the instance watermark; the old per-account grant still looks current.
+            assert row['authorization_state'] == 'current' and row['claims']['vibe_instance_authorization_revision'] == 1
+        return answer
+
+    monkeypatch.setattr(remote_access, '_device_json_request', issuer)
+    monkeypatch.setattr(remote_access, 'resolve_current_authorization', resolve_then_sync)
+    monkeypatch.setattr(mobile_store, 'existing_mobile_store_path', forbidden)
+    response = browser.get('/api/devices', base_url=ORIGIN) if method == 'GET' else clear(browser)
+    assert response.status_code == 403 and response.get_json() == {'error': 'remote_access_authorization_changed'}
+    assert counts(store) == before
+    assert observations == [('POST', 'authorization-context'), ('GET', 'authorization-revision')]
 
 
 def test_registry_writer_is_excluded_during_revoke_but_not_cloud_or_notification(install, monkeypatch):
