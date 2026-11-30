@@ -505,7 +505,7 @@ final class AppModel: ObservableObject {
                 capabilities: self.map {
                     DeviceChannelManifest.capabilities(
                         schedule: $0.systemScheduleCoordinator.capabilities(),
-                        healthAvailable: HKHealthStore.isHealthDataAvailable()
+                        healthAvailable: $0.healthSync != nil && HKHealthStore.isHealthDataAvailable()
                     )
                 } ?? [:]
             )
