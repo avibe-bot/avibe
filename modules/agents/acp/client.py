@@ -113,7 +113,6 @@ class AcpClient:
         self._write_lock = asyncio.Lock()
 
         self._reader_task: asyncio.Task[None] | None = None
-        self._stderr_task: asyncio.Task[None] | None = None
         self._notify_task: asyncio.Task[None] | None = None
         self._server_request_tasks: set[asyncio.Task[None]] = set()
 
@@ -166,7 +165,7 @@ class AcpClient:
         subprocess_kwargs: dict[str, Any] = {
             "stdin": asyncio.subprocess.PIPE,
             "stdout": asyncio.subprocess.PIPE,
-            "stderr": asyncio.subprocess.PIPE,
+            "stderr": asyncio.subprocess.DEVNULL,
             "limit": STREAM_BUFFER_LIMIT,
             "env": env,
             **isolated_subprocess_kwargs(),
@@ -190,7 +189,6 @@ class AcpClient:
         self._process_identity = capture_spawned_process_identity(self._process.pid, marker)
 
         self._reader_task = asyncio.create_task(self._reader_loop())
-        self._stderr_task = asyncio.create_task(self._stderr_reader())
         self._notify_task = asyncio.create_task(self._notify_worker())
 
     async def close(self, *, graceful_timeout: float = 5.0, terminate_timeout: float = 3.0) -> None:
@@ -221,7 +219,7 @@ class AcpClient:
             await asyncio.to_thread(_reap_process_tree, identity, fingerprint, terminate_timeout)
 
         tasks: list[asyncio.Task[None]] = []
-        for task in (self._reader_task, self._stderr_task, self._notify_task, *self._server_request_tasks):
+        for task in (self._reader_task, self._notify_task, *self._server_request_tasks):
             if task is not None and not task.done():
                 task.cancel()
                 tasks.append(task)
@@ -229,7 +227,6 @@ class AcpClient:
             await asyncio.gather(*tasks, return_exceptions=True)
 
         self._reader_task = None
-        self._stderr_task = None
         self._notify_task = None
         self._server_request_tasks.clear()
         self._fail_pending(AcpTransportError("ACP client closed"))
@@ -727,14 +724,6 @@ class AcpClient:
             await self._notify_cond.wait_for(
                 lambda: self._notify_completed >= barrier or self._notify_stopped
             )
-
-    async def _stderr_reader(self) -> None:
-        assert self._process is not None and self._process.stderr is not None
-        try:
-            while await self._process.stderr.read(4096):
-                pass
-        except asyncio.CancelledError:
-            return
 
     def _fail_pending(self, error: Exception) -> None:
         for fut, _ in self._pending.values():

@@ -713,31 +713,19 @@ def test_resume_picker_skips_disabled_antigravity_provider_before_limit(tmp_path
         def hydrate_preview(self, item: NativeResumeSession) -> NativeResumeSession:
             return item
 
-    codex_rows = [
-        NativeResumeSession(
-            agent="codex",
-            agent_prefix="cx",
-            native_session_id=f"cx{i:02}",
+    def _row(agent: str, prefix: str, sid: str, sort_ts: int) -> NativeResumeSession:
+        return NativeResumeSession(
+            agent=agent,
+            agent_prefix=prefix,
+            native_session_id=sid,
             working_path=str(tmp_path),
             created_at=None,
             updated_at=None,
-            sort_ts=100 + i,
+            sort_ts=sort_ts,
         )
-        for i in range(25)
-    ]
-    agy_rows = [
-        NativeResumeSession(
-            agent="antigravity",
-            agent_prefix="ag",
-            native_session_id="old-agy",
-            working_path=str(tmp_path),
-            created_at=None,
-            updated_at=None,
-            sort_ts=50,
-        )
-    ]
-    codex_provider = _StubProvider("codex", codex_rows)
-    agy_provider = _StubProvider("antigravity", agy_rows)
+
+    codex_provider = _StubProvider("codex", [_row("codex", "cx", f"cx{i:02}", 100 + i) for i in range(25)])
+    agy_provider = _StubProvider("antigravity", [_row("antigravity", "ag", "old-agy", 50)])
     service = AgentNativeSessionService(providers=[codex_provider, agy_provider])
 
     ctrl = SimpleNamespace(

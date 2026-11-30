@@ -1261,6 +1261,20 @@ async def test_session_lock_preserves_exclusion_across_teardown_and_queued_reope
         assert len(h.launches()) == 3  # S1(key_a) + S2(key_a) + S1(key_b); no duplicate activation
 
 
+def _gate_im_emit(harness: Any, match_text: str = "Checking.") -> tuple[asyncio.Event, asyncio.Event]:
+    entered, release = asyncio.Event(), asyncio.Event()
+    original_emit = harness.controller.emit_agent_message
+
+    async def _delayed_emit(context, kind, text, **kwargs):
+        if kind == "assistant" and text == match_text:
+            entered.set()
+            await release.wait()
+        return await original_emit(context, kind, text, **kwargs)
+
+    harness.controller.emit_agent_message = _delayed_emit
+    return entered, release
+
+
 @pytest.mark.asyncio
 async def test_steer_rejected_after_predecessor_wire_response_read_while_im_delivering(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1277,16 +1291,7 @@ async def test_steer_rejected_after_predecessor_wire_response_read_while_im_deli
     monkeypatch.setattr(agy_agent_module.AcpClient, "_dispatch", _observe_dispatch)
 
     async with make_agent_harness(tmp_path, record_rpc=True, name="item3") as h:
-        entered, release = asyncio.Event(), asyncio.Event()
-        original_emit = h.controller.emit_agent_message
-
-        async def _delayed_emit(context, kind, text, **kwargs):
-            if kind == "assistant" and text == "Checking.":
-                entered.set()
-                await release.wait()
-            return await original_emit(context, kind, text, **kwargs)
-
-        h.controller.emit_agent_message = _delayed_emit
+        entered, release = _gate_im_emit(h)
         req = make_request(message="thought_then_answer", workdir=h.workdir, platform_specific={"turn_token": "t1"})
         target = ActiveSteerTarget(req.composite_session_id, "t1", req.context, req, h.agent)
         task = h.start_turn(req)
@@ -1312,16 +1317,7 @@ async def test_transport_eof_delivers_partial_output_in_order_and_omits_raw_stde
 ) -> None:
     """Items #4 and #12: EOF delivers partial output in order before one failure, omitting raw child stderr."""
     async with make_agent_harness(tmp_path, name="item4") as h:
-        entered, release = asyncio.Event(), asyncio.Event()
-        original_emit = h.controller.emit_agent_message
-
-        async def _delayed_emit(context, kind, text, **kwargs):
-            if kind == "assistant" and text == "Checking.":
-                entered.set()
-                await release.wait()
-            return await original_emit(context, kind, text, **kwargs)
-
-        h.controller.emit_agent_message = _delayed_emit
+        entered, release = _gate_im_emit(h)
         req = make_request(message="thought_then_crash", workdir=h.workdir)
         with caplog.at_level("WARNING"):
             task = h.start_turn(req)
