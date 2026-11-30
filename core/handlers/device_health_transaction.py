@@ -54,10 +54,14 @@ def private_writer(reg, owner, *, started, attachment=None, token=None, receipt=
 
 
 @contextmanager
-def live_writer(*, attachment=None, token=None, callback=False, upload=None, receipt=None):
+def live_writer(*, attachment=None, token=None, callback=False, upload=None, receipt=None, observation=None):
     """Caller preflights credentials locally. Only a committed change may wake consumers."""
     try:
-        transaction = _live_transaction(callback=True) if callback else _live_transaction()
+        if observation is None:
+            transaction = _live_transaction(callback=True) if callback else _live_transaction()
+        else:
+            from core.handlers.devices import _observed_transaction
+            transaction = _observed_transaction(observation, callback=callback)
         with transaction as (reg, owner, now, started):
             if token is not None:
                 row = registry.known_device(reg, token, now)

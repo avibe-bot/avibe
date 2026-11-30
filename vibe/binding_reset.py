@@ -237,6 +237,7 @@ def _repair_reason(config):
 
 
 def _advance(record):
+    from core import device_channel_release
     from storage import device_registry
     from storage.models import (instance_address_clearings, instance_address_clearing_receipts,
                                 remote_access_authorizations, remote_device_sessions)
@@ -301,7 +302,7 @@ def _advance(record):
             present = False
         except OSError:
             raise ClaimError('reset_repair_required') from None  # Unknown is not absent: retry the purge.
-        if __import__('core.device_channel_release', fromlist=['SHIPS_V1']).SHIPS_V1:
+        if device_channel_release.SHIPS_V1:
             from storage.device_health_retirement import erase
             if not erase(caller='binding-reset').get('purged'):
                 raise ClaimError('reset_repair_required')

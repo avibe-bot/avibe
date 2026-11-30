@@ -219,7 +219,7 @@ def _stage(reservation, subject, store, observed):
 
 
 @_optional
-def publish_base(reservation, identity):
+def publish_base(reservation, identity, *, already_observed=False):
     if not reservation:
         return False
     prior = reservation.slot
@@ -232,9 +232,12 @@ def publish_base(reservation, identity):
             return False
         # The live answer is transfer evidence even when the slot was vetoed.
         # Commit this fence before trying to publish anything based on it.
-        with try_admitted_sqlite_writer() as reg:
-            accepted = registry.observe(reg, owner, reservation.ticket, int(time.time()))
-        if not accepted or not prior or owner.subject != prior['subject']:
+        if not already_observed:
+            with try_admitted_sqlite_writer() as reg:
+                accepted = registry.observe(reg, owner, reservation.ticket, int(time.time()))
+            if not accepted:
+                return False
+        if not prior or owner.subject != prior['subject']:
             return False
         with try_admitted_sqlite_writer() as reg:
             if (not registry.observation_current(reg, owner, reservation.ticket) or

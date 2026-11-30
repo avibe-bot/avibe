@@ -113,7 +113,8 @@ def begin_erase(reg, *, caller, session=None):
     identity, incarnation = _file_id(), _queue_id(reg)
     if identity is None and incarnation is not None:
         raise MobileError('private_storage_unavailable', 503)
-    intent = dict(nonce=secrets.token_hex(16), file=identity, queue=incarnation, caller=caller, session=session)
+    intent = dict(nonce=secrets.token_hex(16), file=identity, queue=incarnation, caller=caller, session=session,
+                  at=datetime.now(timezone.utc).isoformat())
     sources._set_meta(reg, sources.ERASE_ROOT, intent, time.time())
     # This user requested the entire data root, not just the present binding.
     # Only Health authority is withdrawn; links, installation codes and schedules survive.
@@ -138,13 +139,13 @@ def _cancel_health(db, now, *, instance=None, session=None):
         queue._end(db, req, 'canceled', 'withdrawn', now, consume=bool(session and session == req['session_id']))
 
 
-def _purge(store, intent):
+def _purge(store, intent, registered_queue):
     now = time.time()
     with store.transaction() as db:
-        if intent['queue'] is not None:
-            queue.require_incarnation(db, intent['queue'])
+        if registered_queue is not None:
+            queue.require_incarnation(db, registered_queue)
             _cancel_health(db, now, session=intent['session'])
-        store.revoke_locked(db, caller=intent['caller'], session_id=intent['session'])
+        store.revoke_locked(db, caller=intent['caller'], session_id=intent['session'], erase_at=intent['at'])
         # The released full revoke did not zero sequence/frontier evidence on
         # already-ended devices. Explicit erase must include these too.
         db.execute('UPDATE devices SET device_seq=0 WHERE device_seq!=0')
@@ -164,16 +165,24 @@ def finish_erase(expected):
             return
         try:
             intent = json.loads(expected)
-            valid = (set(intent) == {'nonce','file','queue','caller','session'} and links.usable_epoch(intent['nonce'])
+            valid = (set(intent) == {'nonce','file','queue','caller','session','at'} and links.usable_epoch(intent['nonce'])
+                     and datetime.fromisoformat(intent['at']).tzinfo is not None
+                     and (intent['queue'] is None or links.usable_epoch(intent['queue']))
                      and isinstance(intent['caller'], str) and (intent['session'] is None or isinstance(intent['session'],str))
                      and (intent['file'] is None or isinstance(intent['file'], list) and len(intent['file']) == 2
                           and all(type(n) is int and n >= 0 for n in intent['file'])))
         except (TypeError, ValueError, RecursionError, KeyError):
             valid = False
-        if not valid or intent['file'] != _file_id() or intent['queue'] != _queue_id(reg):
+        registered_queue = _queue_id(reg)
+        if not valid or (intent['queue'] is not None and intent['queue'] != registered_queue):
             raise MobileError('private_storage_unavailable', 503)
+        # A schedule command can install its first queue during a legacy-only
+        # erase. Never redirect a frozen file, or purge a newly created file
+        # when no file was in scope. Existing queues always match both markers.
         if intent['file'] is not None:
-            _purge(MobileStore(existing_only=True), intent)  # P commits while R still excludes new Health admission
+            if intent['file'] != _file_id():
+                raise MobileError('private_storage_unavailable', 503)
+            _purge(MobileStore(existing_only=True), intent, registered_queue)
         reg.execute(state_meta.delete().where(state_meta.c.key == sources.ERASE_ROOT, state_meta.c.value_json == expected))
 
 

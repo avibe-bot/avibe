@@ -135,8 +135,7 @@ def _read(ctx, operation, *, status=False):
     cached = proof.local_result(operation)
     if cached is not None:
         return cached
-    started = suspend_elapsed()
-    with devices._live_transaction() as (reg,owner,now):
+    with devices._live_transaction() as (reg,owner,now,started):
         _session(reg,ctx)
         store = _prepare(reg,owner,create=False)
         src = _source(reg,owner,store,now)

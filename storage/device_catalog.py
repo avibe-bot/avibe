@@ -80,12 +80,34 @@ def snapshot(conn, viewer, instance, owner_email, now, *, paths=None, health_ide
     return rows, active_ids, unlinked
 
 
+def _channel_withdraw(conn, instance, binding, *, device=None, mobile=None, now):
+    from core import device_channel_release
+    if not device_channel_release.SHIPS_V1:
+        return False
+    from config.v2_config import V2Config
+    from core.handlers.devices import _scope
+    from core.mobile_health_contract import MobileError
+    from storage import device_health_retirement as retire
+    try:
+        scope = _scope(V2Config.load())
+        if scope[:2] != (instance,binding):
+            raise DeviceError('device_access_forbidden',403)
+        owner = retire.observed_owner(conn,scope)
+        if owner is None:
+            return False  # authorized legacy-only pairing, without a channel grant
+        result = retire.withdraw(conn,owner,device=device,mobile=mobile,caller='devices')
+        return result.get('reason') != 'not_source'
+    except MobileError as exc:
+        raise DeviceError(exc.code,exc.status) from None
+
+
 def change(conn, viewer, instance, owner_email, device, kind, on, now, *, health_identity=None):
     rows, active, unlinked = snapshot(conn, viewer, instance, owner_email, now, health_identity=health_identity)
     if kind == "unlinkedHealth":
         if not viewer[2] or not any(h["pairing_id"] == device for h in unlinked):
             raise DeviceError("device_not_found", 404)
-        MobileStore().revoke(device_id=device, caller="devices")
+        if not _channel_withdraw(conn,instance,viewer[0],mobile=device,now=now):
+            MobileStore().revoke(device_id=device, caller="devices")
         return {"ok": True}
     row = rows.get(device)
     if not row:
@@ -98,9 +120,9 @@ def change(conn, viewer, instance, owner_email, device, kind, on, now, *, health
     if feature is None or not feature["can_change"]:
         raise DeviceError("device_enrollment_required", 409)
     if kind == "health":
-        store = MobileStore()
         for mid in active[device]:
-            store.revoke(device_id=mid, caller="devices")
+            if not _channel_withdraw(conn,instance,viewer[0],device=device,mobile=mid,now=now):
+                MobileStore(existing_only=True).revoke(device_id=mid, caller="devices")
         return {"function": {"kind": "health", "on": False, "data": [], "can_change": False}}
     gates.preference(conn, viewer[0], row["account"]["subject"], device, **{kind + "_on": int(on)})
     return {"function": {**feature, "on": on}}

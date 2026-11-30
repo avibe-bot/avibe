@@ -296,10 +296,10 @@ class MobileStore:
         }
 
     @staticmethod
-    def _audit(conn, operation, *, caller, session_id=None, names=(), start=None, end=None, device_id=None, grouping=None):
+    def _audit(conn, operation, *, caller, session_id=None, names=(), start=None, end=None, device_id=None, grouping=None, at=None):
         conn.execute(
             "INSERT INTO accesses(at,caller,session_id,operation,metrics,from_day,to_day,device_id,grouping) VALUES(?,?,?,?,?,?,?,?,?)",
-            (_now(), caller, session_id, operation, _json(list(names)), start, end, device_id, grouping),
+            (at or _now(), caller, session_id, operation, _json(list(names)), start, end, device_id, grouping),
         )
 
     @staticmethod
@@ -989,7 +989,7 @@ class MobileStore:
             publish_mobile_schedule_changed()
         return {"purged": device_id is None}
 
-    def revoke_locked(self, conn, *, device_id=None, caller, session_id=None):
+    def revoke_locked(self, conn, *, device_id=None, caller, session_id=None, erase_at=None):
         """Apply a previously authorized retirement inside the caller's private writer."""
         now = _now()
         ids = ([device_id] if device_id else [r[0] for r in conn.execute('SELECT id FROM devices WHERE revoked_at IS NULL')])
@@ -1000,7 +1000,13 @@ class MobileStore:
             conn.execute('DELETE FROM metric_sync')
             conn.execute("UPDATE requests SET state='canceled',ended_at=? WHERE state IN ('queued','claimed')", (now,))
             conn.execute('DELETE FROM pairings')
-        self._audit(conn, 'health.revoke', caller=caller, session_id=session_id)
+        # The registry can lose the acknowledgement of a committed root erase.
+        # Retry its mutations under the root fence, not its audit entry.
+        if erase_at is None or not conn.execute(
+            "SELECT 1 FROM accesses WHERE at=? AND operation='health.revoke' AND caller=? AND session_id IS ?",
+            (erase_at, caller, session_id),
+        ).fetchone():
+            self._audit(conn, 'health.revoke', caller=caller, session_id=session_id, at=erase_at)
 
     def cleanup(self) -> None:
         # Health days have no age limit. An unused credential is revoked, but its

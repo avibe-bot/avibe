@@ -61,8 +61,8 @@ def _scope_write(expected, *, callback=False):
         yield db
 
 
-@contextmanager
-def _live_transaction(*, callback=False):
+def _live_observation():
+    """Commit the ordered owner observation before trying any operation."""
     _enabled()
     config = V2Config.load()
     expected = _scope(config)
@@ -79,10 +79,23 @@ def _live_transaction(*, callback=False):
     if not accepted:
         # Refuse only after the observation transaction commits its revocations.
         raise MobileError('instance_eligibility_unavailable', 503)
+    return owner, ticket, started
+
+
+@contextmanager
+def _observed_transaction(observation, *, callback=False):
+    owner, ticket, started = observation
+    expected = owner.instance, owner.binding, owner.pairing_epoch
     with _scope_write(expected, callback=callback) as db:
         if not registry.observation_current(db, owner, ticket) or not 0 <= suspend_elapsed() - started < 180:
             raise MobileError('instance_eligibility_unavailable', 503)
         yield db, owner, int(time.time()), started
+
+
+@contextmanager
+def _live_transaction(*, callback=False):
+    with _observed_transaction(_live_observation(), callback=callback) as result:
+        yield result
 
 
 def run_with_output(write, command, *args, **kwargs):

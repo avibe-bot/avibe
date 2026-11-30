@@ -10465,11 +10465,22 @@ def device_function(device_id):
     try:
         channel_writer = request.method != 'GET' and device_channel_release.SHIPS_V1
         if channel_writer:
+            from contextlib import ExitStack
+            from config.v2_config import config_file_lock
             from storage.device_channel_registry import settings_writer
-            transaction = settings_writer()
+            transaction = ExitStack()
+            if kind in ('health','unlinkedHealth'):
+                transaction.enter_context(config_file_lock())
+            try:
+                channel_conn = transaction.enter_context(settings_writer())
+            except BaseException:
+                transaction.close()
+                raise
         else:
             transaction = get_cached_sqlite_engine().begin()
         with transaction as conn:
+            if channel_writer:
+                conn = channel_conn
             now = int(time.time())
             if not channel_writer:
                 conn.exec_driver_sql('BEGIN' if request.method=='GET' else 'BEGIN IMMEDIATE')

@@ -6,7 +6,7 @@ from core.handlers import devices, device_health_service as health, device_sched
 from core.mobile_health_contract import MobileError, object_fields, text
 from storage import device_request_store as queue
 from storage.resource_access_service import metadata_with_resource_user_context
-from config.v2_config import config_file_lock, V2Config
+from config.v2_config import config_file_lock
 from vibe.authorization import current_invocation_authority
 
 
@@ -19,7 +19,8 @@ def create_command(receipt, ctx, operation, args, device, until):
         health._preflight(ctx,connect=connect,device=device)
         # The incarnation must commit before the first accepted request. Do not
         # initialize the private file on a selector refusal or a refresh without a source.
-        with devices._live_transaction() as (reg, owner, now):
+        observation = devices._live_observation()
+        with devices._observed_transaction(observation) as (reg, owner, now, _):
             health._session(reg,ctx)
             if connect:
                 selected, _ = schedule._select_args(reg,owner,now,device,'health',{},ctx.authority)
@@ -28,7 +29,7 @@ def create_command(receipt, ctx, operation, args, device, until):
                 if selected is None:
                     raise MobileError('not_connected', 409)
             health._prepare(reg,owner,create=True)
-        with tx.live_writer(receipt=receipt) as w:
+        with tx.live_writer(receipt=receipt, observation=observation) as w:
             health._session(w.reg,ctx)
             if connect:
                 row, _ = schedule._select_args(w.reg,w.owner,w.now,device,'health',{},ctx.authority)
@@ -44,7 +45,7 @@ def create_command(receipt, ctx, operation, args, device, until):
             public = queue.public(req)
             receipt.stage({'request':public})
             waiter = schedule._reserve_wait(stack,w.private,row,req,ctx,until)
-        return receipt.observed(schedule._follow_up(ctx,public,waiter,until))
+        return receipt.observed(schedule._follow_up(ctx, public, waiter, until, observation=observation))
 
 
 def request_hint(ctx,rid):
@@ -54,7 +55,7 @@ def request_hint(ctx,rid):
     if not isinstance(ctx,schedule.Invocation) or (active is not None and ctx.authority != active):
         raise MobileError('instance_access_forbidden', 403)
     with config_file_lock(), devices._preflight_read() as reg:
-        scope = devices._scope(V2Config.load())
+        scope = schedule._command_scope()
         if ctx.authority.is_remote and ctx.authority.instance_id != scope[0]:
             raise MobileError('instance_access_forbidden',403)
         health._session(reg,ctx)
@@ -64,6 +65,22 @@ def request_hint(ctx,rid):
         with queue.snapshot(marker) as private:
             req = queue.find_request(private,rid,instance=scope[0])
             return req['operation'] if req is not None else None
+
+
+@contextmanager
+def alert_release(ctx, rid, prepared):
+    """At transport handoff use only the live observation captured before I/O."""
+    observation = prepared or devices._live_observation()
+    with health.admitted(ctx), devices._observed_transaction(observation) as (reg,owner,now,started):
+        health._session(reg,ctx)
+        with tx.private_writer(reg,owner,started=started) as w:
+            req = queue.find_request(w.private,rid,instance=owner.instance)
+            row = schedule._matching_link(reg,owner,w.now,req) if req and req['operation'] == 'health.connect' else None
+            if not row:
+                raise MobileError('request_not_found',404)
+            w.service_link = row
+            health.sources.validate_grant_fields(row)
+            yield reg,w.private,owner,w.now,row,req,observation
 
 
 @contextmanager
