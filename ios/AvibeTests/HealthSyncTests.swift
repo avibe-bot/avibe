@@ -4455,12 +4455,12 @@ final class HealthSyncTests: XCTestCase {
     func testHealthClaimArgsAreExactlyTheContractsAndTheNameNeverFailsThem() throws {
         let link = DeviceLinkUse(
             accountID: "account-1", instanceID: "instance-1", origin: "https://instance-one.example", bearer: "b",
-            deviceID: "dev_1", linkEpoch: 3, generation: 0
+            deviceID: "dev_1", linkEpoch: testEpoch(3), generation: 0
         )
         func claim(_ operation: String, _ args: [String: Any], display: Bool = true) -> DeviceRequestClaim? {
             var body: [String: Any] = [
                 "id": "dreq_0123456789abcdef0123456789abcdef", "operation": operation, "item_id": NSNull(),
-                "instance_id": "instance-1", "device_id": "dev_1", "link_epoch": 3, "session_id": NSNull(),
+                "instance_id": "instance-1", "device_id": "dev_1", "link_epoch": testEpoch(3), "session_id": NSNull(),
                 "generation": 1, "lease_token": "lease-1", "deadline_at": "2026-11-30T10:00:00Z",
                 "lease_expires_at": "2026-11-30T08:00:00Z", "args": args,
             ]

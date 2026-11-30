@@ -653,7 +653,7 @@ final class DirectPathAppTests: XCTestCase {
             switch request.path {
             case .manifest:
                 return DeviceChannelResponse(status: 200, body: [
-                    "device_channel": 1, "device_id": "dev_1", "link_epoch": epoch,
+                    "device_channel": 1, "device_id": "dev_1", "link_epoch": testEpoch(epoch),
                     "accepted_at": "2026-11-29T10:00:00Z",
                 ], retryAfter: nil)
             case .claim:
@@ -704,7 +704,7 @@ final class DirectPathAppTests: XCTestCase {
         DeviceLinkRecord(
             accountID: "account-1", instanceID: "instance-1", origin: "https://instance-one.example",
             installationID: "installation",
-            current: DeviceLinkCredential(bearer: bearer, deviceID: "dev_1", linkEpoch: epoch, shellVersion: "2.0 (100)"),
+            current: DeviceLinkCredential(bearer: bearer, deviceID: "dev_1", linkEpoch: testEpoch(epoch), shellVersion: "2.0 (100)"),
             candidate: nil
         )
     }
@@ -721,7 +721,7 @@ final class DirectPathAppTests: XCTestCase {
         }
         return [
             "id": id, "operation": operation, "item_id": item, "instance_id": "instance-1",
-            "device_id": "dev_1", "link_epoch": epoch, "session_id": "session-1",
+            "device_id": "dev_1", "link_epoch": testEpoch(epoch), "session_id": "session-1",
             "generation": 1, "lease_token": "lease-\(id)",
             "deadline_at": formatter.string(from: now.addingTimeInterval(deadline)),
             // The lease ends long before the deadline: that alone ends nothing.
