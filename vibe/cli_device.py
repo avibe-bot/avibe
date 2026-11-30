@@ -263,7 +263,8 @@ def page_items(body: dict, args, command: str) -> dict:
     except ValueError:
         raise InputError("invalid_page") from None
     result = page_sequence(body.get("items", []), request)
-    parts = [command, *(["--device", args.device] if args.device else []), "--page", str(result.next_page)]
+    parts = [command, *(["--device", args.device] if args.device else []),
+             *(["--limit", str(result.limit)] if args.limit is not None else []), "--page", str(result.next_page)]
     next_command = " ".join(parts) if result.has_more else None
     return {**body, "items": result.items, "pagination": pagination_payload(result, next_command=next_command)}
 

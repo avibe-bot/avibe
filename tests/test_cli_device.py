@@ -517,5 +517,8 @@ def test_item_lists_are_paged_like_every_other_list(monkeypatch, capsys):
     assert first["pagination"]["next_command"] == "vibe device alarm list --page 2"
     _code, second, _ = run(monkeypatch, capsys, "vibe device alarm list --page 2", service)
     assert [item["id"] for item in second["items"]] == [item["id"] for item in items[20:]]
+    _code, small, _ = run(monkeypatch, capsys, "vibe device alarm list --limit 10 --page 2", service)
+    assert small["pagination"]["next_command"] == "vibe device alarm list --limit 10 --page 3"
+    assert [item["id"] for item in small["items"]] == [item["id"] for item in items[10:20]]
     _code, bad, _ = run(monkeypatch, capsys, "vibe device alarm list --page 0", service)
     assert bad["code"] == "invalid_page"
