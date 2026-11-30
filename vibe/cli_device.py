@@ -520,6 +520,10 @@ REASON_NEXT = {
     **LINK_NEXT,
     "app_update_required": "Tell the user to update the Avibe App on {device}, then ask again.",
     "update_required": "Tell the user to update the Avibe App on {device}.",
+    "link_revoked": (
+        "This request was dropped because the iPhone's connection to Avibe ended. Tell the user; do not retry or "
+        "switch phones. If they want it back, they sign in to this instance in Avibe on that iPhone."
+    ),
     "permission_denied": "iOS does not allow Avibe this on {device}. The user can allow it in iOS Settings > Avibe.",
 }
 
@@ -536,6 +540,8 @@ ERROR_SENTENCE = {HEALTH_REFUSED: "Health commands are not available with this a
 
 ERROR_NEXT = {
     **LINK_NEXT,
+    # Targeting an iPhone whose old App cannot take requests (device_discovery.refuse_unlinked).
+    "app_update_required": "Tell the user to update the Avibe App on that iPhone, then ask again.",
     HEALTH_REFUSED: (
         "Tell the user plainly that Health on this Avibe is used from its owner's account. "
         "Do not suggest a workaround."
