@@ -133,7 +133,18 @@ class TerminalService:
         session_id = sanitize_session_id(raw_session_id)
         connection = await self.open(session_id, initial_cwd=initial_cwd)
         try:
+            os.set_blocking(connection.master_fd, False)
+            first_chunk = b""
+            if connection.persistent:
+                # Spawning tmux isn't attaching: wait for its first draw before accepting
+                # keystrokes. A silent client must not hold the handshake indefinitely.
+                try:
+                    first_chunk = await asyncio.wait_for(self._read_output(connection), timeout=1.5)
+                except asyncio.TimeoutError:
+                    pass
             await websocket.send_text(json.dumps({"type": "ready", "persistent": connection.persistent}))
+            if first_chunk:
+                await websocket.send_bytes(first_chunk)
         except BaseException:
             # The browser can drop right after accept; open() already registered the PTY, so
             # close it here or it leaks against max_sessions until the service restarts.
@@ -477,7 +488,7 @@ class TerminalService:
         connection.touch()
 
     async def _write_all(self, fd: int, data: bytes) -> None:
-        # master_fd is non-blocking (see _pump_output), so a single os.write can
+        # master_fd is non-blocking, so a single os.write can
         # accept only part of a large frame or raise EAGAIN (easy to hit by pasting
         # a long command). Loop until every byte is written.
         view = memoryview(data)
@@ -514,26 +525,25 @@ class TerminalService:
             return
         await self.resize(connection, cols, rows)
 
-    async def _pump_output(self, websocket: WebSocket, connection: TerminalConnection) -> None:
-        os.set_blocking(connection.master_fd, False)
+    async def _read_output(self, connection: TerminalConnection) -> bytes:
         while True:
             try:
                 chunk = os.read(connection.master_fd, 8192)
             except BlockingIOError:
-                if connection.process.returncode is not None:
-                    return
-                await asyncio.sleep(0.02)
-                continue
+                chunk = b""
             except OSError as err:
                 if err.errno == errno.EIO:
-                    return
+                    return b""
                 raise
-            if not chunk:
-                if connection.process.returncode is not None:
-                    return
-                await asyncio.sleep(0.02)
-                continue
-            connection.touch()
+            if chunk:
+                connection.touch()
+                return chunk
+            if connection.process.returncode is not None:
+                return b""
+            await asyncio.sleep(0.02)
+
+    async def _pump_output(self, websocket: WebSocket, connection: TerminalConnection) -> None:
+        while chunk := await self._read_output(connection):
             await websocket.send_bytes(chunk)
 
     async def _wait_for_process_exit(self, websocket: WebSocket, connection: TerminalConnection) -> None:

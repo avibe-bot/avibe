@@ -5,7 +5,9 @@ import errno
 import json
 import os
 import signal
+import socket
 import struct
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -131,6 +133,72 @@ async def _terminal_ephemeral_pty_round_trip(monkeypatch, tmp_path):
     output = b"".join(websocket.sent_bytes)
     assert b"READY" in output
     assert json.loads(websocket.sent_text[-1]) == {"type": "exit", "code": 7}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("draw", ["delayed", "already_drawn", "silent"])
+async def test_terminal_ready_and_first_io(monkeypatch, draw):
+    # Drive the two ends independently: the ASGI queue already has input, while the
+    # tmux peer can draw after spawn, immediately (reattach), or only after input.
+    service = TerminalService()
+    opened = asyncio.Event()
+    master, peer = socket.socketpair()
+    with master, peer:
+        peer.setblocking(False)
+        later_sent = asyncio.Event()
+
+        class Client(_FakeWebSocket):
+            async def send_text(self, payload):
+                await super().send_text(payload)
+                # Make the next chunk available as soon as ready is sent. A second
+                # reader must not overtake (or coalesce with) the handshake read.
+                peer.sendall(b"later")
+
+            async def send_bytes(self, payload):
+                assert self._sent("ready").is_set()
+                await super().send_bytes(payload)
+                if b"later" in payload:
+                    later_sent.set()
+
+        ws = Client(
+            [
+                {"type": "websocket.receive", "bytes": b"early-"},
+                {"type": "websocket.receive", "bytes": b"late\n", "after": "ready"},
+                {"type": "websocket.disconnect", "after": "finished"},
+            ]
+        )
+        conn = terminal_service.TerminalConnection(
+            "terminal", Mock(returncode=None, wait=asyncio.Event().wait), master.fileno(), True, 0, 0
+        )
+
+        async def open_connection(*args, **kwargs):
+            opened.set()
+            return conn
+
+        monkeypatch.setattr(service, "open", open_connection)
+        monkeypatch.setattr(service, "close", AsyncMock())  # the context owns the fds
+        if draw == "already_drawn":
+            peer.sendall(b"draw")
+        handler = asyncio.create_task(service.handle_websocket(ws, "terminal"))
+        try:
+            await asyncio.wait_for(opened.wait(), timeout=5)
+            if draw == "delayed":
+                assert ws.sent_text == []
+                with pytest.raises(BlockingIOError):
+                    peer.recv(100)
+                peer.sendall(b"draw")
+            await asyncio.wait_for(ws._sent("ready").wait(), timeout=5)
+            assert json.loads(ws.sent_text[0]) == {"type": "ready", "persistent": True}
+            # In the silent case the timeout lets both directions proceed without a draw.
+            received = b""
+            while len(received) < len(b"early-late\n"):
+                received += await asyncio.wait_for(asyncio.get_running_loop().sock_recv(peer, 100), timeout=5)
+            assert received == b"early-late\n"
+            await asyncio.wait_for(later_sent.wait(), timeout=5)
+            assert ws.sent_bytes == ([b"later"] if draw == "silent" else [b"draw", b"later"])
+        finally:
+            ws._sent("finished").set()
+            await asyncio.wait_for(handler, timeout=5)
 
 
 def test_terminal_websocket_cancels_siblings_on_pump_failure(monkeypatch, tmp_path):
