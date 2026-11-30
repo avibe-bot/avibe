@@ -92,7 +92,7 @@ def _standard_portfolio(paths: tuple[str, ...]) -> tuple[set[str], set[str]]:
     groups = set().union(*(path_groups(p) for p in paths))
     if desktop:
         groups.add('desktop')
-    if 'engine-publication' in named:
+    if named & {'engine-publication', 'manifest-guard'}:
         groups.add('shared')
     if 'ios-app' in named:
         groups.add('ios')
