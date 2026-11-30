@@ -121,4 +121,5 @@ Validate with hermetic ASGI/SQLite integration, fake native relay and interopera
 - `POST /api/device/v1/requests/result` answers `410 {"ok":false,"code":"request_terminal"}` for a request already terminal with no saved receipt, and `410` joins the fixed error-status list.
 - `POST /api/device/v1/requests/progress` answers `200 {"state":"<current state>"}` with the request's current state.
 - `409 {"ok":false,"code":"link_changed"}` is emitted only by `POST /api/device/v1/redeem`.
+- A `health.connect` alert's decrypted push payload carries no `title` or `body` (the App's notification extension always builds the Health text itself); schedule alerts keep the fallback `title` and `body`, and `health.refresh` is never pushed.
 - Generated wire fixtures under `tests/fixtures/device_channel_wire/` are the source of truth for concrete request, response, error, and decrypted push shapes.
