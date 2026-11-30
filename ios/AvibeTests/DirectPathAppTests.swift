@@ -679,12 +679,19 @@ final class DirectPathAppTests: XCTestCase {
         private let lock = NSLock()
         private var queue: [[String: Any]] = []
         private var epochValue = 3
+        private var retired = false
+        /// The row is over: the instance no longer knows this link, so the
+        /// App's held poll drops it and ends.
+        func retire() { lock.withLock { retired = true } }
         var epoch: Int {
             get { lock.withLock { epochValue } }
             set { lock.withLock { epochValue = newValue } }
         }
         func enqueue(_ claim: [String: Any]) { lock.withLock { queue.append(claim) } }
         func answer(_ request: FakeDeviceChannel.Request) -> DeviceChannelResponse {
+            if lock.withLock({ retired }) {
+                return DeviceChannelResponse(status: 401, body: ["ok": false, "code": "unknown_credential"], retryAfter: nil)
+            }
             switch request.path {
             case .manifest:
                 return DeviceChannelResponse(status: 200, body: [
@@ -726,8 +733,12 @@ final class DirectPathAppTests: XCTestCase {
         )
         let runtime = try await select("instance-1", in: app)
         let page = try await showRuntimePage(app, runtime)
-        // The held poll ends with the row: no instance stays open.
-        addTeardownBlock { @MainActor in app.showInstancePicker() }
+        // The held poll ends with the row, without holding the App (whose
+        // data store the fixture checks is released).
+        addTeardownBlock { @MainActor [weak app] in
+            app?.showInstancePicker()
+            instance.retire()
+        }
         return (app, instance, store, channel, page)
     }
 
@@ -8643,13 +8654,14 @@ final class DirectPathAppTests: XCTestCase {
             systemScheduleCapabilities: { [weak app] origin in
                 app?.systemScheduleCapabilities(origin: origin)
             },
+            // As the root view wires them: the old bridge's own entry points.
             systemScheduleRequest: { [weak app] request, admission in
                 onScheduleDelivery?(admission)
-                return await app?.requestSystemSchedule(request, admission: admission)
+                return await app?.requestPageSystemSchedule(request, admission: admission)
             },
             systemScheduleCancel: { [weak app] request, admission in
                 onScheduleDelivery?(admission)
-                return await app?.cancelSystemSchedule(request, admission: admission)
+                return await app?.cancelPageSystemSchedule(request, admission: admission)
             },
             didStartLoading: {},
             didFinishLoading: {},
