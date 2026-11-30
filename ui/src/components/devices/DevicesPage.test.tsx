@@ -492,12 +492,12 @@ describe('DevicesPage · devices', () => {
     await waitFor(() => expect(screen.queryByRole('button', { name: '清空健康数据' })).toBeNull());
   });
 
-  it('offers Clear Health data to a member in device detail and UnlinkedHealthPanel, and hides it when no Health data is reported', async () => {
+  it('offers Clear Health data to a member in device detail and UnlinkedHealthPanel when healthHistory is reported (including null)', async () => {
     toasts.show.mockClear();
     const clear = vi.spyOn(devicesApi, 'clearHealth').mockResolvedValue();
 
-    // 1. Device detail with an active changeable Health function (no healthHistory needed).
-    vi.spyOn(devicesApi, 'devices').mockResolvedValue(snapshot([iphone], { healthHistory: false }));
+    // 1. Device detail with an active changeable Health function when health_history is null (read failed, clear still allowed).
+    vi.spyOn(devicesApi, 'devices').mockResolvedValue(snapshot([iphone], { healthHistory: null }));
     const detailView = mount('/settings/remote-access', 'member');
     fireEvent.click(await screen.findByText('iPhone'));
     fireEvent.click(await screen.findByRole('button', { name: '清空健康数据' }));
@@ -505,9 +505,9 @@ describe('DevicesPage · devices', () => {
     await waitFor(() => expect(clear).toHaveBeenCalledTimes(1));
     detailView.unmount();
 
-    // 2. UnlinkedHealthPanel footer.
+    // 2. UnlinkedHealthPanel footer when health_history is null.
     vi.spyOn(devicesApi, 'devices').mockResolvedValue(
-      snapshot([chrome], { unlinkedHealth: [{ id: 'pairing-9', device: 'iPhone 13', data: ['sleep'] }] }),
+      snapshot([chrome], { healthHistory: null, unlinkedHealth: [{ id: 'pairing-9', device: 'iPhone 13', data: ['sleep'] }] }),
     );
     const unlinkedView = mount('/settings/remote-access', 'member');
     fireEvent.click(await screen.findByRole('button', { name: '清空健康数据' }));
@@ -515,10 +515,27 @@ describe('DevicesPage · devices', () => {
     await waitFor(() => expect(clear).toHaveBeenCalledTimes(2));
     unlinkedView.unmount();
 
-    // 3. No healthHistory, no unlinkedHealth, no Health function: no Clear Health button.
-    vi.spyOn(devicesApi, 'devices').mockResolvedValue(snapshot([chrome]));
+    // 3. Standalone no-phone card stays hidden when health_history is null (unknown history).
+    vi.spyOn(devicesApi, 'devices').mockResolvedValue(snapshot([chrome], { healthHistory: null }));
     mount('/settings/remote-access', 'member');
     await screen.findByText('Chrome');
+    expect(screen.queryByRole('button', { name: '清空健康数据' })).toBeNull();
+  });
+
+  it('hides Clear Health data in device detail and UnlinkedHealthPanel when health_history is omitted', async () => {
+    vi.spyOn(devicesApi, 'devices').mockResolvedValue(
+      snapshot([macbook, iphone], { unlinkedHealth: [{ id: 'pairing-9', device: 'iPhone 13', data: ['sleep'] }] }),
+    );
+    mount();
+
+    await screen.findByText('iPhone 13');
+    // UnlinkedHealthPanel renders its disconnect row, but no Clear Health footer without health_history.
+    expect(screen.getByRole('button', { name: '断开' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: '清空健康数据' })).toBeNull();
+
+    // Device detail with active Health also omits Clear Health when health_history is omitted.
+    fireEvent.click(screen.getByText('iPhone'));
+    expect(await screen.findByRole('switch', { name: '健康' })).toBeTruthy();
     expect(screen.queryByRole('button', { name: '清空健康数据' })).toBeNull();
   });
 
