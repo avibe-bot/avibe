@@ -298,6 +298,14 @@ enum DeviceChannelPath: String {
     case claim = "/api/device/v1/requests/claim"
     case progress = "/api/device/v1/requests/progress"
     case result = "/api/device/v1/requests/result"
+    /// Health's days, recent or history, under its grant (#4510 D7).
+    case healthDays = "/api/device/v1/health/days"
+
+    /// The largest body this App sends there: Health's upload body is the
+    /// Health client's, the rest are small.
+    var maxRequestBytes: Int {
+        self == .healthDays ? 256 * 1024 : DeviceChannelClient.maxBodyBytes
+    }
 }
 
 struct DeviceChannelResponse {
@@ -400,7 +408,7 @@ final class DeviceChannelClient: NSObject, DeviceChannelRequesting, URLSessionTa
         }
         if let body {
             let data = try JSONSerialization.data(withJSONObject: body)
-            guard data.count <= Self.maxBodyBytes else { throw URLError(.dataLengthExceedsMaximum) }
+            guard data.count <= path.maxRequestBytes else { throw URLError(.dataLengthExceedsMaximum) }
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.httpBody = data
         }
@@ -532,7 +540,9 @@ final class DeviceLinkCoordinator {
     private let shellVersion: String
     private let route: @MainActor (String) -> DeviceChannelRoute
     private let manifestBody: @MainActor () -> [String: Any]
-    private let adoption: @MainActor (_ accountID: String, _ instanceID: String) -> DeviceLinkAdoption
+    /// What a new link takes over, for exactly this account, instance and
+    /// the origin the link is made at.
+    private let adoption: @MainActor (_ accountID: String, _ instanceID: String, _ origin: String) -> DeviceLinkAdoption
     private let random: (Int) -> String?
     private let now: () -> Date
     /// Whether the App is in front: withdrawals go out only then, when the
@@ -582,7 +592,7 @@ final class DeviceLinkCoordinator {
         shellVersion: String,
         route: @escaping @MainActor (String) -> DeviceChannelRoute,
         manifestBody: @escaping @MainActor () -> [String: Any],
-        adoption: @escaping @MainActor (String, String) -> DeviceLinkAdoption,
+        adoption: @escaping @MainActor (String, String, String) -> DeviceLinkAdoption,
         random: @escaping (Int) -> String? = DeviceLinkEncoding.random(bytes:),
         now: @escaping () -> Date = Date.init,
         isActive: @escaping @MainActor () -> Bool = { true }
@@ -711,7 +721,7 @@ final class DeviceLinkCoordinator {
             }
             state = after
         }
-        if adoption(context.accountID, context.instanceID) == .blocked {
+        if adoption(context.accountID, context.instanceID, context.origin) == .blocked {
             return Self.unavailable("local_state_unavailable")
         }
         var record = state.links.first {
@@ -935,7 +945,7 @@ final class DeviceLinkCoordinator {
         if let current = record.current {
             authorization = current.bearer
         } else {
-            switch adoption(context.accountID, context.instanceID) {
+            switch adoption(context.accountID, context.instanceID, context.origin) {
             case .none: authorization = nil
             case .bearer(let bearer): authorization = bearer
             case .blocked: return Self.failed("unavailable")
@@ -994,7 +1004,7 @@ final class DeviceLinkCoordinator {
             outcome = Self.failed("code_invalid")
         case 409 where response.errorCode == DeviceChannelErrorCode.linkExists:
             // The instance still holds a link of this iPhone whose bearer is
-            // gone: the owner signs it out on the instance first.
+            // gone: the user signs it out on the instance first.
             outcome = Self.failed("link_exists")
         case 403, 409:
             outcome = Self.failed("ineligible")

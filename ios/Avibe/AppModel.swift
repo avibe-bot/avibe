@@ -459,11 +459,15 @@ final class AppModel: ObservableObject {
                 timeZone: TimeZone.current.identifier
             )
         },
-        adoption: { [weak self] accountID, instanceID in
-            // Health moves onto the link in its own change (#4510 D7); until
-            // then an instance it is paired with is not linked, and neither
-            // is any while its pairing cannot be read.
+        adoption: { [weak self] accountID, instanceID, origin in
             guard let self else { return .blocked }
+            // Once this App announces the channel, a link adopts Health's
+            // device there (#4510 D7).
+            if self.deviceChannelEnabled, let healthSync = self.healthSync {
+                return healthSync.linkAdoption(accountID: accountID, instanceID: instanceID, origin: origin)
+            }
+            // Before that an instance Health is paired with is not linked,
+            // and neither is any while its pairing cannot be read.
             let identity: HealthDeviceIdentity?
             do { identity = try self.healthCredentials.load() } catch { return .blocked }
             return identity?.accountID == accountID && identity?.instanceID == instanceID ? .blocked : .none
@@ -477,7 +481,11 @@ final class AppModel: ObservableObject {
         client: deviceChannelClient,
         route: { [weak self] origin in
             guard let url = URL(string: origin) else { return .unavailable }
-            return self?.directPathController?.nativeRoute(forInstanceURL: url) ?? .normal
+            let route = self?.directPathController?.nativeRoute(forInstanceURL: url) ?? .normal
+            // The native route is a foreground one: in the background the
+            // listener is closed and its port may be another process's.
+            if case .listener = route, UIApplication.shared.applicationState == .background { return .unavailable }
+            return route
         },
         results: deviceResultStore,
         accountID: { [weak self] in self?.sessionCoordinator.settledAccountID },
@@ -990,7 +998,117 @@ final class AppModel: ObservableObject {
             deviceRequests.register(SystemScheduleClaimHandler { [weak self] claim, reporter in
                 await self?.carryOutScheduleClaim(claim, reporter: reporter)
             })
+            // Health's device moves onto the link of its instance (#4510 D7):
+            // each accepted manifest there names its grant and history.
+            deviceRequests.onManifest = { [weak self] instanceID in
+                Task { await self?.deliverHealthProjection(instanceID: instanceID) }
+            }
+            healthSync?.onChannelManifestDue = { [weak self] in
+                // One manifest for Health's link (in front only): true only
+                // when this very reply was accepted and delivered to Health.
+                guard let self, let healthSync = self.healthSync, let device = healthSync.linkedDevice,
+                      let projection = await self.deviceRequests.refreshedHealth(
+                          accountID: device.accountID, instanceID: device.instanceID
+                      )
+                else {
+                    return false
+                }
+                // True only when Health recorded and applied this reply.
+                return await healthSync.channelManifest(
+                    accountID: device.accountID, instanceID: device.instanceID, origin: projection.link.origin,
+                    link: "\(projection.link.deviceID)#\(projection.link.linkEpoch)",
+                    grantID: projection.grantID, history: projection.history
+                )
+            }
+            healthSync?.onGrantRetired = { [weak self] in
+                guard let self, let device = self.healthSync?.linkedDevice else { return }
+                Task {
+                    // Sent only in front (the loop checks as it sends).
+                    _ = await self.deviceRequests.refreshedHealth(accountID: device.accountID, instanceID: device.instanceID)
+                }
+            }
+            healthSync?.linkTransport = { [weak self] origin, credential in
+                guard let self, let healthSync = self.healthSync, healthSync.isOnLink else { return .legacy }
+                guard let device = healthSync.linkedDevice, device.origin == origin, device.credential == credential,
+                      let accountID = self.sessionCoordinator.settledAccountID, accountID == device.accountID
+                else {
+                    return .unavailable
+                }
+                // Only a link its instance has confirmed (since this launch and
+                // any lapse) carries Health's data. One kept but unconfirmed is
+                // confirmed first: nothing goes until its manifest is answered.
+                guard let link = self.deviceLink.use(accountID: accountID, instanceID: device.instanceID) else {
+                    // Confirmed in the foreground only (one sweep at a time);
+                    // until then a background upload waits.
+                    if UIApplication.shared.applicationState != .background, self.healthLinkConfirmation == nil,
+                       self.deviceLink.confirmationUse(accountID: accountID, instanceID: device.instanceID) != nil {
+                        self.healthLinkConfirmation = Task { [weak self] in
+                            await self?.deviceRequests.manifestChanged()
+                            self?.healthLinkConfirmation = nil
+                        }
+                    }
+                    return .unavailable
+                }
+                // A link's credential goes only to its own address, and only
+                // the link Health accepted (a newer one waits for its own
+                // manifest), never one stopped for an update.
+                guard link.origin == origin, healthSync.adoptedLink == "\(link.deviceID)#\(link.linkEpoch)",
+                      !self.deviceRequests.isStopped(device.instanceID)
+                else {
+                    return .unavailable
+                }
+                // The public address only in the background (the contract's
+                // exception for background uploads); otherwise the instance's
+                // own route, for this exact link.
+                let foreground = UIApplication.shared.applicationState != .background
+                let accepted = "\(link.deviceID)#\(link.linkEpoch)"
+                return .link(HealthLinkTransport(
+                    bearer: link.bearer, foreground: foreground,
+                    authorizes: { [weak self] body in
+                        // Health's own authority for this body's frozen grant
+                        // (current, not retired, nothing held, owed or
+                        // suspended), on this exact link, current and not stopped.
+                        guard let self, let healthSync = self.healthSync, healthSync.isOnLink,
+                              let grant = body["grant_id"] as? String
+                        else {
+                            return false
+                        }
+                        return healthSync.linkAuthorizes(grant: grant) && healthSync.adoptedLink == accepted
+                            && self.deviceLink.isCurrent(link) && !self.deviceRequests.isStopped(link.instanceID)
+                    },
+                    send: { [weak self] body in
+                        await self?.deviceRequests.healthDays(link: link, body: body)
+                    }
+                ))
+            }
+            healthSync?.onLinkRefused = { [weak self] bearer, updateRequired in
+                // A background upload's answer about its exact credential: a
+                // typed refusal retires it, a 426 stops it, as the request loop
+                // does for its own requests.
+                guard let self, let accountID = self.sessionCoordinator.settledAccountID else { return }
+                for link in self.deviceLink.confirmationUses(accountID: accountID) where link.bearer == bearer {
+                    if updateRequired { self.deviceRequests.updateRequired(link) } else { self.deviceLink.linkRefused(link) }
+                }
+            }
         }
+    }
+
+    /// A confirming manifest sweep Health asked for, while it runs.
+    private var healthLinkConfirmation: Task<Void, Never>?
+
+    /// The current grant and history frontier of `instanceID`'s link, to
+    /// Health, rechecked against the link current when it is delivered.
+    private func deliverHealthProjection(instanceID: String) async {
+        guard let healthSync, let accountID = sessionCoordinator.settledAccountID,
+              let projection = deviceRequests.health(accountID: accountID, instanceID: instanceID)
+        else {
+            return
+        }
+        await healthSync.channelManifest(
+            accountID: accountID, instanceID: instanceID, origin: projection.link.origin,
+            link: "\(projection.link.deviceID)#\(projection.link.linkEpoch)",
+            grantID: projection.grantID, history: projection.history
+        )
     }
 
     deinit {

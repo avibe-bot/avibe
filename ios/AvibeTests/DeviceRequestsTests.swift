@@ -34,7 +34,7 @@ final class DeviceRequestsTests: XCTestCase {
         results = DeviceResultMemoryStore()
         links = DeviceLinkCoordinator(
             store: store, defaults: defaults, client: channel, shellVersion: "2.0 (100)",
-            route: { _ in .normal }, manifestBody: { [:] }, adoption: { _, _ in .none }
+            route: { _ in .normal }, manifestBody: { [:] }, adoption: { _, _, _ in .none }
         )
         links.authenticated(accountID: "account-1", instanceIDs: ["instance-1", "instance-2"])
         confirmLinks()
@@ -74,10 +74,12 @@ final class DeviceRequestsTests: XCTestCase {
         }
     }
 
+    private var route: DeviceChannelRoute = .normal
+
     private func makeLoop(handler: RecordingHandler?? = nil) -> DeviceRequestLoop {
         let handler: RecordingHandler? = handler ?? RecordingHandler()
         let loop = DeviceRequestLoop(
-            links: links, client: channel, route: { _ in .normal }, results: results,
+            links: links, client: channel, route: { [weak self] _ in self?.route ?? .unavailable }, results: results,
             accountID: { [weak self] in self?.account },
             openInstanceID: { [weak self] in self?.open },
             isActive: { [weak self] in self?.active ?? false },
@@ -571,7 +573,7 @@ final class DeviceRequestsTests: XCTestCase {
     func testNoClaimOrReceiptUsesALinkItsInstanceHasNotConfirmed() async throws {
         let fresh = DeviceLinkCoordinator(
             store: store, defaults: defaults, client: channel, shellVersion: "2.0 (100)",
-            route: { _ in .normal }, manifestBody: { [:] }, adoption: { _, _ in .none }
+            route: { _ in .normal }, manifestBody: { [:] }, adoption: { _, _, _ in .none }
         )
         links = fresh
         links.authenticated(accountID: "account-1", instanceIDs: ["instance-1", "instance-2"])
@@ -728,7 +730,7 @@ final class DeviceRequestsTests: XCTestCase {
     func testAColdLaunchConfirmsTheLinkOnceTheAccountIsConfirmed() async throws {
         let fresh = DeviceLinkCoordinator(
             store: store, defaults: defaults, client: channel, shellVersion: "2.0 (100)",
-            route: { _ in .normal }, manifestBody: { [:] }, adoption: { _, _ in .none }
+            route: { _ in .normal }, manifestBody: { [:] }, adoption: { _, _, _ in .none }
         )
         links = fresh
         let loop = makeLoop()
@@ -745,7 +747,7 @@ final class DeviceRequestsTests: XCTestCase {
     func testAConfirmationThatFailsOnceIsTriedAgainByThePoll() async throws {
         let fresh = DeviceLinkCoordinator(
             store: store, defaults: defaults, client: channel, shellVersion: "2.0 (100)",
-            route: { _ in .normal }, manifestBody: { [:] }, adoption: { _, _ in .none }
+            route: { _ in .normal }, manifestBody: { [:] }, adoption: { _, _, _ in .none }
         )
         links = fresh
         links.authenticated(accountID: "account-1", instanceIDs: ["instance-1", "instance-2"])
@@ -912,6 +914,89 @@ final class DeviceRequestsTests: XCTestCase {
         }
         XCTAssertTrue(try results.load().isEmpty, "instance-2's receipt went out: \(channel.requests.map { "\($0.path)" })")
         XCTAssertFalse(channel.requests.contains { $0.path == .claim && $0.bearer == (try? self.use())?.bearer })
+    }
+
+    /// Health's days go over the account's link with its bearer. Health's
+    /// own refusal (`409 grant_retired`) comes back untouched and holds
+    /// nothing back; the link's floor (503) holds the next upload until it
+    /// passes; a signed-out account sends nothing.
+    /// With the tunnel forbidden and no direct path (the route unavailable),
+    /// nothing is sent: the poll and a Health upload back off and wait, and
+    /// nothing goes out another way.
+    func testAnUnavailableRouteSendsNothingAndWaits() async throws {
+        route = .unavailable
+        let loop = makeLoop()
+        loop.refresh()
+        let body: [String: Any] = ["device_seq": 1]
+        let upload = await loop.healthDays(link: try use(), body: body)
+        XCTAssertNil(upload)
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertTrue(channel.requests.isEmpty, "\(channel.requests.map(\.path))")
+        XCTAssertTrue(loop.isPolling, "it waits")
+        // The route comes back: after the floor the poll goes on.
+        route = .normal
+        clock = clock.addingTimeInterval(61)
+        try await eventually { self.channel.requests.contains { $0.path == .claim } }
+    }
+
+    /// A manifest goes only with the App in front, checked as it is sent;
+    /// `refreshedHealth` answers only for its own accepted reply.
+    func testManifestsGoOnlyInFrontAndAnswerForThemselves() async throws {
+        let loop = makeLoop(handler: .some(nil))
+        active = false
+        await loop.manifestChanged()
+        let none = await loop.refreshedHealth(accountID: "account-1", instanceID: "instance-1")
+        XCTAssertNil(none)
+        XCTAssertTrue(channel.requests.isEmpty)
+        active = true
+        let fresh = await loop.refreshedHealth(accountID: "account-1", instanceID: "instance-1")
+        XCTAssertEqual(fresh?.link.bearer, try use().bearer)
+        // A reply about another device is no answer, whatever was cached.
+        channel.respond = { request in
+            request.path == .manifest
+                ? DeviceChannelResponse(status: 200, body: ["device_channel": 1, "device_id": "dev_other", "link_epoch": 3], retryAfter: nil)
+                : Self.ordinary(request)
+        }
+        let stale = await loop.refreshedHealth(accountID: "account-1", instanceID: "instance-1")
+        XCTAssertNil(stale)
+    }
+
+    func testHealthDaysGoOverTheLinkUnderItsFloors() async throws {
+        let loop = makeLoop(handler: .some(nil))
+        var next = DeviceChannelResponse(status: 409, body: ["ok": false, "code": "grant_retired"], retryAfter: nil)
+        channel.respond = { request in request.path == .healthDays ? next : Self.ordinary(request) }
+        let body: [String: Any] = ["device_seq": 3, "grant_id": String(repeating: "a", count: 32)]
+        let refused = await loop.healthDays(link: try use(), body: body)
+        XCTAssertEqual(refused?.status, 409)
+        let sent = try XCTUnwrap(channel.requests.last)
+        XCTAssertEqual(sent.path, .healthDays)
+        XCTAssertEqual(sent.method, "PUT")
+        XCTAssertEqual(sent.bearer, try use().bearer)
+        XCTAssertEqual(sent.body?["device_seq"] as? Int, 3)
+
+        next = DeviceChannelResponse(status: 503, body: nil, retryAfter: 30)
+        let busy = await loop.healthDays(link: try use(), body: body)
+        XCTAssertEqual(busy?.status, 503, "a 409 raised no floor")
+        let count = channel.requests.count
+        next = DeviceChannelResponse(status: 200, body: ["accepted_seq": 3], retryAfter: nil)
+        let held = await loop.healthDays(link: try use(), body: body)
+        XCTAssertNil(held)
+        XCTAssertEqual(channel.requests.count, count, "held by the floor")
+        clock = clock.addingTimeInterval(31)
+        let accepted = await loop.healthDays(link: try use(), body: body)
+        XCTAssertEqual(accepted?.body?["accepted_seq"] as? Int, 3)
+
+        // Only the exact link it was given: once replaced, nothing goes.
+        let captured = try use()
+        store.records = [record("instance-1", one, "bearer-new-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"), store.records[1]]
+        let count2 = channel.requests.count
+        let replaced = await loop.healthDays(link: captured, body: body)
+        XCTAssertNil(replaced)
+        XCTAssertEqual(channel.requests.count, count2)
+
+        account = nil
+        let signedOut = await loop.healthDays(link: captured, body: body)
+        XCTAssertNil(signedOut)
     }
 
     func testAReceiptOfASignedOutLinkIsRetiredAfterItsWithdrawal() async throws {

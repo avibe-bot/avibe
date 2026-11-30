@@ -278,6 +278,8 @@ final class DeviceRequestLoop {
     static let heldWaitSeconds = 25
     static let claimTimeout: TimeInterval = 35
     static let shortTimeout: TimeInterval = 10
+    /// A Health upload, as the Health client's own requests.
+    static let healthTimeout: TimeInterval = 35
     static let maxExclude = 64
     /// The longest an instance's Retry-After holds this App back.
     static let maxWait: TimeInterval = 3_600
@@ -523,6 +525,27 @@ final class DeviceRequestLoop {
             // A receipt that could not go out earlier goes now.
             if (try? results.load())?.isEmpty == false { await flushResults() }
         }
+    }
+
+    // MARK: Health over the link (#4510 D7)
+
+    /// One upload of Health's days over this account's link to `instanceID`,
+    /// under the link's floors and route. A link-level refusal (a retired
+    /// credential, an update required, a retry floor) is handled here as for
+    /// any request; Health's own answers (`409 grant_retired`, `stale_seq`,
+    /// `history_conflict`, `422`) are only returned. Nil: nothing was sent,
+    /// or no answer.
+    func healthDays(link: DeviceLinkUse, body: [String: Any]) async -> DeviceChannelResponse? {
+        guard accountID() == link.accountID, links.isCurrent(link),
+              stopped[link.instanceID]?.bearer != link.bearer,
+              let response = await exchange(
+                  link, method: "PUT", path: .healthDays, body: body, timeout: Self.healthTimeout
+              )
+        else {
+            return nil
+        }
+        if [401, 403, 426, 429, 503].contains(response.status) { handleFailure(link, response) }
+        return response
     }
 
     /// One zero-wait claim for a link whose instance is not open: cancels
@@ -806,10 +829,13 @@ final class DeviceRequestLoop {
     /// Sends the manifest over `link` (which may still need confirming).
     /// An answer for exactly this credential, device and epoch, the newest
     /// for its instance, confirms the link and gives Health its projection.
-    private func refreshManifest(_ link: DeviceLinkUse) async {
+    @discardableResult
+    private func refreshManifest(_ link: DeviceLinkUse) async -> Bool {
         // A link taken before an await may have been replaced meanwhile: it
-        // touches neither the order nor the newer link's debt.
-        guard links.isCurrentForConfirmation(link) else { return }
+        // touches neither the order nor the newer link's debt. A manifest goes
+        // only with the App in front (its route is a foreground one), checked
+        // as each one is sent.
+        guard links.isCurrentForConfirmation(link), isActive() else { return false }
         manifestOrder += 1
         let order = manifestOrder
         manifestLatest[link.instanceID] = order
@@ -819,7 +845,7 @@ final class DeviceRequestLoop {
             link, method: "PUT", path: .manifest, body: currentManifest(), timeout: Self.shortTimeout,
             confirming: true
         ) else {
-            return
+            return false
         }
         guard manifestLatest[link.instanceID] == order,
               links.isCurrentForConfirmation(link),
@@ -834,7 +860,7 @@ final class DeviceRequestLoop {
                (failures[link.instanceID] ?? 0) < failuresBefore {
                 failures[link.instanceID] = failuresBefore
             }
-            return
+            return false
         }
         links.confirm(link, epoch: link.linkEpoch)
         manifestSent.insert(link.bearer)
@@ -844,6 +870,27 @@ final class DeviceRequestLoop {
             link: link, grantID: grant, history: response["history"] as? [String: Any]
         )
         onManifest?(link.instanceID)
+        return true
+    }
+
+    /// One manifest for this account's link to `instanceID` (in front only):
+    /// its projection when this very reply was accepted, else nil.
+    func refreshedHealth(accountID: String, instanceID: String) async -> HealthProjection? {
+        guard self.accountID() == accountID,
+              let link = links.confirmationUse(accountID: accountID, instanceID: instanceID),
+              await refreshManifest(link)
+        else {
+            return nil
+        }
+        return health(accountID: accountID, instanceID: instanceID)
+    }
+
+    /// The instance answered a Health upload over `link` with 426: that
+    /// credential stops, as for any of its requests.
+    func updateRequired(_ link: DeviceLinkUse) {
+        guard links.isCurrentForConfirmation(link) else { return }
+        stopped[link.instanceID] = (link.bearer, .updateRequired)
+        if poll?.link == link { fencePoll() }
     }
 
     /// 128 bits in lowercase hex.

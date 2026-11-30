@@ -134,6 +134,18 @@ struct HealthSyncState: Codable {
     var committedDeviceID: String?
     /// History walk progress; nil until the instance first offers history.
     var history: HealthHistoryState?
+    /// The device link (`deviceID#linkEpoch`) that adopted this device
+    /// (#4510 D7): set once, durably, with `suspended` cleared. From then on
+    /// Health's traffic goes over that link, never to the legacy paths.
+    var channelLink: String?
+    /// The last grant the instance named on that link, restored at launch
+    /// before the first manifest reply (nil: none named yet).
+    var channelGrant: String?
+    /// Set with `channelLink` until the adoption's outbox reconciliation is
+    /// done.
+    var channelReconcilePending: Bool?
+    /// After adoption, the one fresh recent window, until it is queued.
+    var channelFreshWindowOwed: Bool?
 }
 
 /// Only health sync owns this directory; no payload is placed in app groups.

@@ -3533,6 +3533,332 @@ final class HealthSyncTests: XCTestCase {
         try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
     }
 
+    // MARK: Health onto the device link (#4510 D7)
+
+    /// A link adopts only this account's committed device at that instance:
+    /// its legacy bearer goes with the redeem. Another instance takes
+    /// nothing; an unreadable pairing blocks the link; a device a link has
+    /// already adopted gives the next link nothing.
+    @MainActor
+    func testALinkAdoptsOnlyThisAccountsPairedDevice() async throws {
+        let fixture = try coordinatorFixture(savedIdentity: true)
+        fixture.coordinator.accountIDProvider = { "account-1" }
+        XCTAssertEqual(fixture.coordinator.linkAdoption(accountID: "account-1", instanceID: "instance-1", origin: fixture.origin.serialized),
+                       .bearer("memory-only"))
+        XCTAssertEqual(fixture.coordinator.linkAdoption(accountID: "account-1", instanceID: "instance-2", origin: fixture.origin.serialized), .none)
+        XCTAssertEqual(fixture.coordinator.linkAdoption(accountID: "account-2", instanceID: "instance-1", origin: fixture.origin.serialized), .none)
+        // The instance moved: its bearer goes nowhere else, and no link is
+        // made there meanwhile.
+        XCTAssertEqual(fixture.coordinator.linkAdoption(accountID: "account-1", instanceID: "instance-1",
+                                                        origin: "https://elsewhere.example"), .blocked)
+        fixture.credentials.loadError = HealthSyncError.code("credential_unavailable")
+        XCTAssertEqual(fixture.coordinator.linkAdoption(accountID: "account-1", instanceID: "instance-1", origin: fixture.origin.serialized), .blocked)
+        fixture.credentials.loadError = nil
+        await fixture.coordinator.channelManifest(
+            accountID: "account-1", instanceID: "instance-1", origin: fixture.origin.serialized, link: "dev_1#3", grantID: String(repeating: "b", count: 32), history: nil
+        )
+        XCTAssertEqual(fixture.coordinator.linkAdoption(accountID: "account-1", instanceID: "instance-1", origin: fixture.origin.serialized), .none)
+    }
+
+    /// The first manifest on the link adopts the device durably and lifts a
+    /// suspension the legacy paths caused (their 426 after the instance moved
+    /// on); its work resumes on the link.
+    @MainActor
+    func testTheFirstLinkManifestAdoptsTheDeviceAndLiftsALegacySuspension() async throws {
+        let fixture = try coordinatorFixture(savedIdentity: true)
+        fixture.coordinator.accountIDProvider = { "account-1" }
+        let store = try HealthDeviceStore(directory: fixture.directory)
+        try store.update { $0.suspended = true }
+        await fixture.coordinator.resume(foreground: false)
+        XCTAssertNil(fixture.coordinator.linkedDevice, "suspended: nothing runs")
+        let grant = String(repeating: "a", count: 32)
+        await fixture.coordinator.channelManifest(
+            accountID: "account-1", instanceID: "instance-1", origin: fixture.origin.serialized, link: "dev_1#3", grantID: grant, history: nil
+        )
+        let adopted = try HealthDeviceStore(directory: fixture.directory).state
+        XCTAssertEqual(adopted.channelLink, "dev_1#3")
+        XCTAssertEqual(adopted.channelGrant, grant)
+        XCTAssertFalse(adopted.suspended)
+        XCTAssertTrue(fixture.coordinator.isOnLink)
+        XCTAssertEqual(fixture.coordinator.currentGrantID, grant)
+        try await eventually { fixture.coordinator.linkedDevice?.deviceID == "device-1" }
+
+        // Relaunched: the grant the link last named is assigned before any
+        // manifest reply, so queued entries are judged against it.
+        let relaunched = HealthSyncCoordinator(
+            credentials: fixture.credentials, reader: HealthFakeReader(), client: HealthFakeClient(),
+            uploader: HealthFakeUploader(), directory: fixture.directory
+        )
+        relaunched.accountIDProvider = { "account-1" }
+        relaunched.websiteDataStoreIDProvider = { UUID(uuidString: "10000000-0000-0000-0000-000000000002") }
+        await relaunched.resume(foreground: false)
+        XCTAssertEqual(relaunched.currentGrantID, grant)
+        await relaunched.logout()
+    }
+
+    /// An adoption whose outbox reconciliation did not happen (the process
+    /// ended right after its write) is finished at the next launch, before
+    /// anything is sent.
+    @MainActor
+    func testAnAdoptionInterruptedBeforeItsReconciliationFinishesItAtLaunch() async throws {
+        let fixture = try coordinatorFixture(savedIdentity: true)
+        fixture.coordinator.accountIDProvider = { "account-1" }
+        let store = try HealthDeviceStore(directory: fixture.directory)
+        try Data("{}".utf8).write(to: store.file("legacy-1"))
+        try store.update {
+            $0.uploads = ["legacy-1"]
+            $0.channelLink = "dev_1#3"
+            $0.channelGrant = String(repeating: "c", count: 32)
+            $0.channelReconcilePending = true
+        }
+        await fixture.coordinator.resume(foreground: false)
+        let state = try HealthDeviceStore(directory: fixture.directory).state
+        XCTAssertNil(state.channelReconcilePending)
+        XCTAssertFalse(state.uploads.contains("legacy-1"), "the legacy outbox is discarded")
+        XCTAssertTrue(fixture.uploader.uploads.allSatisfy { $0.id != "legacy-1" }, "and never sent")
+    }
+
+    /// The recent window owed after adoption is queued at the next launch
+    /// when the process ended before it was, and only then is it cleared.
+    @MainActor
+    func testTheFreshWindowOwedAfterAdoptionIsQueuedAtTheNextLaunch() async throws {
+        let fixture = try coordinatorFixture(savedIdentity: true)
+        fixture.coordinator.accountIDProvider = { "account-1" }
+        let store = try HealthDeviceStore(directory: fixture.directory)
+        try store.update {
+            $0.channelLink = "dev_1#3"
+            $0.channelGrant = String(repeating: "c", count: 32)
+            $0.channelFreshWindowOwed = true
+        }
+        await fixture.coordinator.resume(foreground: false)
+        try await eventually { (try? HealthDeviceStore(directory: fixture.directory).state.channelFreshWindowOwed) == nil }
+        let queued = try HealthDeviceStore(directory: fixture.directory).state.uploads
+        XCTAssertFalse(queued.isEmpty, "the window is queued before the obligation clears")
+    }
+
+    /// On the link without a grant (retired, or a new link not consented
+    /// yet) nothing is read or sent, and the pairing stays.
+    @MainActor
+    func testOnTheLinkWithoutAGrantNothingIsReadOrSent() async throws {
+        let fixture = try coordinatorFixture(savedIdentity: true)
+        fixture.coordinator.accountIDProvider = { "account-1" }
+        await fixture.coordinator.channelManifest(
+            accountID: "account-1", instanceID: "instance-1", origin: fixture.origin.serialized, link: "dev_1#3",
+            grantID: String(repeating: "b", count: 32), history: nil
+        )
+        try await eventually { fixture.reader.observer != nil }
+        await fixture.coordinator.channelManifest(
+            accountID: "account-1", instanceID: "instance-1", origin: fixture.origin.serialized, link: "dev_1#4",
+            grantID: nil, history: nil
+        )
+        XCTAssertNil(fixture.reader.observer, "observers stop")
+        let sent = fixture.uploader.uploads.count
+        await fixture.coordinator.resume(foreground: true)
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertNil(fixture.reader.observer)
+        XCTAssertEqual(fixture.uploader.uploads.count, sent)
+        XCTAssertNotNil(fixture.credentials.identity, "the pairing stays")
+
+        // A grant named again in the same launch brings the readers back.
+        await fixture.coordinator.channelManifest(
+            accountID: "account-1", instanceID: "instance-1", origin: fixture.origin.serialized, link: "dev_1#4",
+            grantID: String(repeating: "d", count: 32), history: nil
+        )
+        try await eventually { fixture.reader.observer != nil }
+    }
+
+    /// The link's version stop (426) is the request loop's, per credential:
+    /// Health's own row is not suspended for it; and a device a link adopted
+    /// is never revoked on the legacy paths at sign-out.
+    @MainActor
+    func testOnTheLinkA426DoesNotSuspendHealthAndSignOutSendsNoLegacyRevoke() async throws {
+        let fixture = try coordinatorFixture(savedIdentity: true)
+        fixture.coordinator.accountIDProvider = { "account-1" }
+        await fixture.coordinator.channelManifest(
+            accountID: "account-1", instanceID: "instance-1", origin: fixture.origin.serialized, link: "dev_1#3",
+            grantID: String(repeating: "b", count: 32), history: nil
+        )
+        try await eventually { !fixture.uploader.uploads.isEmpty }
+        let upload = try XCTUnwrap(fixture.uploader.uploads.first)
+        await fixture.uploader.fail(upload, HealthSyncError.http(426, "contract_unsupported", nil))
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertFalse(try HealthDeviceStore(directory: fixture.directory).state.suspended)
+        // Signed out at the next launch, before anything was restored.
+        let client = HealthFakeClient()
+        let relaunched = HealthSyncCoordinator(
+            credentials: fixture.credentials, reader: HealthFakeReader(), client: client,
+            uploader: HealthFakeUploader(), directory: fixture.directory
+        )
+        await relaunched.logout()
+        XCTAssertFalse(client.calls.contains { $0.method == "DELETE" }, "no legacy revoke at a fresh launch")
+        await fixture.coordinator.logout()
+        XCTAssertFalse(fixture.client.calls.contains { $0.method == "DELETE" }, "no legacy revoke")
+    }
+
+    /// Health's one authority on the link: only the exact current grant,
+    /// with nothing owed; off the link it never stands in the way.
+    @MainActor
+    func testTheLinkAuthorityIsTheExactCurrentGrant() async throws {
+        let fixture = try coordinatorFixture(savedIdentity: true)
+        fixture.coordinator.accountIDProvider = { "account-1" }
+        XCTAssertTrue(fixture.coordinator.linkAuthorizes(grant: nil), "off the link")
+        let grant = String(repeating: "e", count: 32)
+        await fixture.coordinator.channelManifest(
+            accountID: "account-1", instanceID: "instance-1", origin: fixture.origin.serialized, link: "dev_1#3",
+            grantID: grant, history: nil
+        )
+        XCTAssertTrue(fixture.coordinator.linkAuthorizes(grant: grant))
+        XCTAssertFalse(fixture.coordinator.linkAuthorizes(grant: nil))
+        XCTAssertFalse(fixture.coordinator.linkAuthorizes(grant: String(repeating: "f", count: 32)))
+        await fixture.coordinator.channelManifest(
+            accountID: "account-1", instanceID: "instance-1", origin: fixture.origin.serialized, link: "dev_1#3",
+            grantID: nil, history: nil
+        )
+        XCTAssertFalse(fixture.coordinator.linkAuthorizes(grant: grant), "withdrawn")
+    }
+
+    /// A link that names no grant did not adopt the device (it was made
+    /// without the legacy bearer): Health stays as it was.
+    @MainActor
+    func testALinkThatNamesNoGrantAdoptsNothing() async throws {
+        let fixture = try coordinatorFixture(savedIdentity: true)
+        fixture.coordinator.accountIDProvider = { "account-1" }
+        let store = try HealthDeviceStore(directory: fixture.directory)
+        try store.update { $0.suspended = true }
+        await fixture.coordinator.channelManifest(
+            accountID: "account-1", instanceID: "instance-1", origin: fixture.origin.serialized, link: "dev_1#3", grantID: nil, history: nil
+        )
+        let state = try HealthDeviceStore(directory: fixture.directory).state
+        XCTAssertNil(state.channelLink)
+        XCTAssertTrue(state.suspended, "nothing lifted without adoption")
+        XCTAssertFalse(fixture.coordinator.isOnLink)
+    }
+
+    /// On a link that cannot be used yet, nothing goes anywhere: never the
+    /// legacy paths with the adopted bearer.
+    @MainActor
+    func testOnALinkNotUsableYetNothingIsSent() async throws {
+        let client = HealthDeviceClient()
+        client.link = { _, _ in .unavailable }
+        for path in ["/api/mobile/device/v1/health/days", "/api/mobile/device/v1/manifest"] {
+            do {
+                _ = try await client.request(origin: "https://instance-one.example", credential: "legacy",
+                                             method: "PUT", path: path, body: ["device_seq": 1])
+                XCTFail("\(path) went out")
+            } catch let error as HealthSyncError {
+                XCTAssertEqual(error, .code("link_unavailable"), path)
+            }
+        }
+    }
+
+    /// On the link Health's own manifest, claim poll and results never go to
+    /// the legacy paths.
+    @MainActor
+    func testOnTheLinkNothingGoesToTheLegacyPaths() async throws {
+        let fixture = try coordinatorFixture(savedIdentity: true)
+        fixture.coordinator.accountIDProvider = { "account-1" }
+        await fixture.coordinator.channelManifest(
+            accountID: "account-1", instanceID: "instance-1", origin: fixture.origin.serialized, link: "dev_1#3", grantID: String(repeating: "b", count: 32), history: nil
+        )
+        await fixture.coordinator.resume(foreground: true)
+        try await Task.sleep(for: .milliseconds(200))
+        let legacy = fixture.client.calls.filter { !$0.path.hasSuffix("/health/days") }
+        XCTAssertTrue(legacy.isEmpty, "\(legacy.map(\.path))")
+    }
+
+    /// The link's own refusal of an upload (401 or 403) is the link layer's
+    /// to decide: Health keeps its device and its data.
+    @MainActor
+    func testALinkRefusalKeepsTheHealthDevice() async throws {
+        let fixture = try coordinatorFixture(savedIdentity: true)
+        fixture.coordinator.accountIDProvider = { "account-1" }
+        await fixture.coordinator.channelManifest(
+            accountID: "account-1", instanceID: "instance-1", origin: fixture.origin.serialized, link: "dev_1#3", grantID: String(repeating: "b", count: 32), history: nil
+        )
+        await fixture.coordinator.resume(foreground: true)
+        try await eventually { !fixture.uploader.uploads.isEmpty }
+        let upload = try XCTUnwrap(fixture.uploader.uploads.first)
+        let queued = try HealthDeviceStore(directory: fixture.directory).state.uploads
+        // As the link transport answers the link's own refusal (typed 401/403).
+        await fixture.uploader.fail(upload, HealthSyncError.code("link_refused"))
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertNotNil(fixture.credentials.identity)
+        XCTAssertNotNil(fixture.coordinator.linkedDevice)
+        XCTAssertEqual(try HealthDeviceStore(directory: fixture.directory).state.uploads, queued, "the data stays")
+        XCTAssertEqual(try HealthDeviceStore(directory: fixture.directory).state.committedDeviceID, "device-1")
+    }
+
+    /// Over the link only Health's days go out, and the answer reaches the
+    /// upload's completion as the legacy client's would.
+    @MainActor
+    func testOverTheLinkOnlyHealthDaysGoOutAndAnswersMapAsBefore() async throws {
+        var sent: [[String: Any]] = []
+        var answer: DeviceChannelResponse? = DeviceChannelResponse(
+            status: 200, body: ["accepted_seq": 4, "received_at": "2026-11-30T00:00:00Z"], retryAfter: nil
+        )
+        var authorized = true
+        let transport = HealthLinkTransport(
+            bearer: "link-bearer", foreground: true, authorizes: { _ in authorized },
+            send: { body in
+                sent.append(body)
+                return answer
+            }
+        )
+        let ack = try await HealthDeviceClient.overLink(
+            transport, method: "PUT", path: "/api/mobile/device/v1/health/days", body: ["device_seq": 4]
+        )
+        XCTAssertEqual(ack["accepted_seq"] as? Int, 4)
+        XCTAssertEqual(sent.count, 1)
+        answer = DeviceChannelResponse(status: 401, body: ["ok": false, "code": "unknown_credential"], retryAfter: nil)
+        do {
+            _ = try await HealthDeviceClient.overLink(
+                transport, method: "PUT", path: "/api/mobile/device/v1/health/days", body: ["device_seq": 5]
+            )
+            XCTFail("a refusal is an error")
+        } catch let error as HealthSyncError {
+            XCTAssertEqual(error, .code("link_refused"), "the link's refusal never drops Health's data")
+        }
+        answer = DeviceChannelResponse(status: 409, body: ["ok": false, "code": "grant_retired"], retryAfter: nil)
+        do {
+            _ = try await HealthDeviceClient.overLink(
+                transport, method: "PUT", path: "/api/mobile/device/v1/health/days", body: ["device_seq": 5]
+            )
+            XCTFail("a refusal is an error")
+        } catch let error as HealthSyncError {
+            XCTAssertEqual(error, .http(409, "grant_retired", nil))
+        }
+        answer = nil
+        do {
+            _ = try await HealthDeviceClient.overLink(
+                transport, method: "PUT", path: "/api/mobile/device/v1/health/days", body: ["device_seq": 5]
+            )
+            XCTFail("no answer is an error")
+        } catch let error as HealthSyncError {
+            XCTAssertEqual(error, .code("network_unavailable"))
+        }
+        for (method, path) in [("PUT", "/api/mobile/device/v1/manifest"), ("POST", "/api/mobile/device/v1/requests/claim"),
+                               ("DELETE", "/api/mobile/device/v1/")] {
+            do {
+                _ = try await HealthDeviceClient.overLink(transport, method: method, path: path, body: [:])
+                XCTFail("\(path) is closed on the link")
+            } catch {}
+        }
+        XCTAssertEqual(sent.count, 4, "nothing but Health's days was sent")
+        // A body whose grant is no longer the current one on this link is
+        // not sent, checked as it goes.
+        authorized = false
+        answer = DeviceChannelResponse(status: 200, body: ["accepted_seq": 6], retryAfter: nil)
+        do {
+            _ = try await HealthDeviceClient.overLink(
+                transport, method: "PUT", path: "/api/mobile/device/v1/health/days", body: ["device_seq": 6]
+            )
+            XCTFail("an unauthorized body went out")
+        } catch let error as HealthSyncError {
+            XCTAssertEqual(error, .code("link_unavailable"))
+        }
+        XCTAssertEqual(sent.count, 4)
+    }
+
     private func pendingResult() -> HealthPendingResult {
         HealthPendingResult(id: "request-1", claimToken: "claim-1", outcome: "failed",
                             states: ["steps": "internal"], error: "internal", uploadID: nil)
