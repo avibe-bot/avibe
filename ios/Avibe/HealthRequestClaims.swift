@@ -24,16 +24,18 @@ enum HealthRequestClaim {
     static func request(from claim: DeviceRequestClaim) -> HealthLinkRequest? {
         let replaces: String?
         let requested: [String]
+        var confirmed: [String] = []
         switch claim.operation {
         case .healthConnect:
             let keys = Set(claim.args.keys)
             guard keys == ["metrics", "confirmed_metrics"] || keys == ["metrics", "confirmed_metrics", "replaces_device_name"],
-                  let list = metrics(claim.args["metrics"]), metrics(claim.args["confirmed_metrics"], allowEmpty: true) != nil,
+                  let list = metrics(claim.args["metrics"]), let already = metrics(claim.args["confirmed_metrics"], allowEmpty: true),
                   claim.displayID != nil
             else {
                 return nil
             }
             requested = list
+            confirmed = already
             replaces = claim.args["replaces_device_name"] as? String
         case .healthRefresh:
             guard Set(claim.args.keys) == ["metrics"], let list = metrics(claim.args["metrics"]), claim.displayID == nil
@@ -50,7 +52,7 @@ enum HealthRequestClaim {
             displayID: claim.displayID, replacesName: replaces, expiresAt: min(claim.deadlineAt, claim.leaseExpiresAt),
             accountID: claim.link.accountID,
             instanceID: claim.link.instanceID, origin: claim.link.origin, deviceID: claim.link.deviceID,
-            link: "\(claim.link.deviceID)#\(claim.link.linkEpoch)"
+            link: "\(claim.link.deviceID)#\(claim.link.linkEpoch)", confirmedMetrics: confirmed
         )
     }
 }

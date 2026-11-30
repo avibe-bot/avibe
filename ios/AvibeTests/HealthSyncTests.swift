@@ -3880,6 +3880,43 @@ final class HealthSyncTests: XCTestCase {
         XCTAssertEqual(fixture.reader.queriedMetrics.last, ["steps"], "the reader was asked for the approved scope only")
     }
 
+    /// An expansion whose reply was lost, then approved again, keeps what the
+    /// instance still confirms: the earlier metrics do not silently stop.
+    @MainActor
+    func testAnExpansionApprovedAgainAfterALostReplyKeepsWhatIsStillConfirmed() async throws {
+        let fixture = try coordinatorFixture(savedIdentity: true)
+        fixture.coordinator.accountIDProvider = { "account-1" }
+        fixture.uploader.autoAcknowledge = true
+        await fixture.coordinator.channelManifest(
+            accountID: "account-1", instanceID: "instance-1", origin: fixture.origin.serialized, link: "dev_1#3",
+            grantID: Self.linkGrant, history: nil
+        )
+        try await eventually { fixture.coordinator.linkedDevice?.deviceID == "device-1" }
+        try await eventually { (try? HealthDeviceStore(directory: fixture.directory).state.channelFreshWindowOwed) == nil }
+        let expansion = HealthLinkRequest(
+            id: "dreq_0123456789abcdef0123456789abcdef", operation: .healthConnect, leaseToken: "lease-1",
+            metrics: ["heart_rate"], displayID: Self.linkDisplay, replacesName: nil,
+            expiresAt: Date().addingTimeInterval(600), accountID: "account-1", instanceID: "instance-1",
+            origin: fixture.origin.serialized, deviceID: "dev_1", link: "dev_1#3",
+            confirmedMetrics: ["steps", "activity", "workouts", "sleep"]
+        )
+        _ = try await runConnect(fixture, expansion, linkHooks(LinkProbe(), consent: .unavailable))
+        // The instance consumed it: a new incarnation is named.
+        await fixture.coordinator.channelManifest(
+            accountID: "account-1", instanceID: "instance-1", origin: fixture.origin.serialized, link: "dev_1#3",
+            grantID: Self.secondGrant, history: nil
+        )
+        answerManifests(fixture, grant: Self.secondGrant)
+        let (outcome, _) = try await runConnect(
+            fixture, expansion, linkHooks(LinkProbe(), consent: .granted(grantID: Self.secondGrant))
+        )
+        XCTAssertEqual(receipt(outcome)?["outcome"] as? String, "succeeded")
+        XCTAssertEqual(
+            try HealthDeviceStore(directory: fixture.directory).state.confirmedMetrics,
+            ["steps", "activity", "workouts", "sleep", "heart_rate"]
+        )
+    }
+
     /// An existing device is never replaced when its second read fails after a
     /// first that succeeded: one inconclusive read decides nothing.
     @MainActor
@@ -3918,6 +3955,23 @@ final class HealthSyncTests: XCTestCase {
         XCTAssertNil(fixture.coordinator.consent)
         XCTAssertTrue(probe.asked.isEmpty)
         XCTAssertEqual(fixture.credentials.identity?.credential, "memory-only")
+    }
+
+    /// A replacement whose new identity cannot be saved keeps the consent's
+    /// recovery record (the cleanup removed the old device and its journal).
+    @MainActor
+    func testAReplacementThatCannotSaveItsIdentityKeepsItsRecoveryRecord() async throws {
+        let fixture = try coordinatorFixture(savedIdentity: true)
+        fixture.coordinator.accountIDProvider = { "account-1" }
+        elsewhere(fixture)
+        let request = linkRequest(origin: fixture.origin.serialized)
+        let probe = LinkProbe()
+        let (outcome, _) = try await runConnect(fixture, request, linkHooks(probe, whileConsenting: {
+            fixture.credentials.saveError = HealthSyncError.code("credential_unavailable")
+        }))
+        XCTAssertTrue(isLeave(outcome))
+        XCTAssertEqual(HealthConsentJournal.read(in: fixture.directory)?.requestID, request.id)
+        XCTAssertNil(try HealthDeviceStore(directory: fixture.directory).state.committedDeviceID)
     }
 
     /// A first device whose identity cannot be saved leaves nothing behind.
@@ -4273,6 +4327,7 @@ final class HealthSyncTests: XCTestCase {
         let connect: [String: Any] = ["metrics": ["steps", "heart_rate"], "confirmed_metrics": ["steps"]]
         let request = try XCTUnwrap(HealthRequestClaim.request(from: try XCTUnwrap(claim("health.connect", connect))))
         XCTAssertEqual(request.metrics, ["steps", "heart_rate"])
+        XCTAssertEqual(request.confirmedMetrics, ["steps"])
         XCTAssertEqual(request.displayID, Self.linkDisplay)
         XCTAssertNil(request.replacesName)
         XCTAssertEqual(request.link, "dev_1#3")

@@ -73,6 +73,8 @@ struct HealthLinkRequest {
     /// The link's device, and `deviceID#linkEpoch`.
     let deviceID: String
     let link: String
+    /// `health.connect`: what the instance still confirms for this phone.
+    var confirmedMetrics: [String] = []
 }
 
 /// What the page's approval gave: the proof to send, and when it ends.
@@ -2633,11 +2635,15 @@ final class HealthSyncCoordinator: ObservableObject {
         // 6. Granted: the approved scope, the grant and the request's record
         // are one write; nothing is widened from what the instance reports. A
         // scope belongs to the grant it was approved under: another
-        // incarnation's (a retired grant, a lost reply) is no base for this
-        // one, nor is its queued backfill.
+        // incarnation's is no base for this one beyond what the instance still
+        // confirms, nor is its queued backfill.
+        // What the instance still confirms for this phone is the most of the old
+        // scope that can stand under a grant this phone did not approve (a lost
+        // expansion's reply); after a retirement it confirms nothing.
         var before: [String] = []
-        if let device, let grant = device.store.state.channelGrant, device.store.state.channelScopeGrant == grant {
-            before = device.store.state.confirmedMetrics ?? HealthQueryWindow.legacyMetrics
+        if let device, let grant = device.store.state.channelGrant {
+            let old = device.store.state.confirmedMetrics ?? HealthQueryWindow.legacyMetrics
+            before = device.store.state.channelScopeGrant == grant ? old : old.filter { request.confirmedMetrics.contains($0) }
         }
         let confirmed = HealthQueryWindow.metrics.filter { before.contains($0) || request.metrics.contains($0) }
         let added = confirmed.filter { !before.contains($0) }
@@ -2648,6 +2654,11 @@ final class HealthSyncCoordinator: ObservableObject {
             connecting = attempt
             await cleanupTask?.value
             guard current(), hooks.isOpen(), !cleanupPending else { return .leave }
+            // The cleanup removed the journal with the old device: it is the
+            // recovery record of this consent until the new device stands.
+            try? HealthConsentJournal(
+                requestID: request.id, metrics: request.metrics, link: request.link, priorGrant: priorGrant
+            ).write(in: directory)
             do {
                 device = try makeLinkOnlyDevice(
                     request, target: target, binding: binding, confirmed: confirmed, grant: grantID
