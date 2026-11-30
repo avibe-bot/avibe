@@ -8,6 +8,7 @@ GATE_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 GATE_PARSER="${GATE_LIB_DIR}/gate_parse.py"
 
 # --- Configurable environment defaults (no operational specifics) ---
+: "${AVIBE_GATE_GUEST_CONFIRM:=}"
 : "${AVIBE_GATE_PYTHON:=python3}"
 : "${AVIBE_GATE_APP_BUNDLE:=/Applications/Avibe.app}"
 : "${AVIBE_GATE_RECORD_PATH:=${HOME}/Library/Application Support/bot.avibe.desktop/instance-client.json}"
@@ -45,6 +46,14 @@ GATE_FAILED_NAMES=""
 GATE_LAST_ERR_RAW=""
 GATE_LAST_ERR_TS=""
 GATE_LAST_LAUNCH_T0=""
+
+gate_require_guest_confirm() {
+  if [ "${AVIBE_GATE_GUEST_CONFIRM:-}" != "1" ]; then
+    printf 'Refusing to run: Desktop gate scripts are for the isolated macOS guest only (set AVIBE_GATE_GUEST_CONFIRM=1 in the guest).\n' >&2
+    return 1
+  fi
+  return 0
+}
 
 gate_reset_counters() {
   GATE_TOTAL_CHECKS=0

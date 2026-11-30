@@ -46,6 +46,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+gate_require_guest_confirm || exit 1
 gate_reset_counters
 
 PLIST_PATH="${APP_BUNDLE}/Contents/Info.plist"

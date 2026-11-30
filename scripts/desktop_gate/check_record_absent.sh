@@ -9,6 +9,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=scripts/desktop_gate/lib.sh
 . "${SCRIPT_DIR}/lib.sh"
 
+gate_require_guest_confirm || exit 1
 gate_reset_counters
 gate_ensure_workdir || {
   gate_emit_result "record_absent_setup" "false" "\"workdir_error\"" "\"writable_workdir\"" "could not create workdir"

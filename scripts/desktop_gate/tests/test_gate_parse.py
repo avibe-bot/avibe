@@ -8,9 +8,11 @@ strictly against local fixture files with zero GUI, VM, clipboard, or keychain a
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import unittest
 
 GATE_DIR = Path(__file__).resolve().parents[1]
@@ -410,6 +412,7 @@ class TestShellScriptsPureIntegration(unittest.TestCase):
 
     def test_check_account_record_script_on_fixtures(self) -> None:
         script = GATE_DIR / "check_account_record.sh"
+        confirmed_env = dict(os.environ, AVIBE_GATE_GUEST_CONFIRM="1")
 
         # 1. Signed-out fixture passes --expect signed-out.
         proc_out = subprocess.run(
@@ -421,6 +424,7 @@ class TestShellScriptsPureIntegration(unittest.TestCase):
                 "--record",
                 str(FIXTURES_DIR / "record_local_signed_out.json"),
             ],
+            env=confirmed_env,
             capture_output=True,
             text=True,
             check=False,
@@ -444,6 +448,7 @@ class TestShellScriptsPureIntegration(unittest.TestCase):
                 "--record",
                 str(FIXTURES_DIR / "record_remote_signed_in.json"),
             ],
+            env=confirmed_env,
             capture_output=True,
             text=True,
             check=False,
@@ -462,6 +467,7 @@ class TestShellScriptsPureIntegration(unittest.TestCase):
                 "--record",
                 str(FIXTURES_DIR / "record_remote_signed_in.json"),
             ],
+            env=confirmed_env,
             capture_output=True,
             text=True,
             check=False,
@@ -474,8 +480,13 @@ class TestShellScriptsPureIntegration(unittest.TestCase):
 
     def test_run_all_list_and_unknown_check(self) -> None:
         runner = GATE_DIR / "run_all.sh"
+        unconfirmed_env = {k: v for k, v in os.environ.items() if k != "AVIBE_GATE_GUEST_CONFIRM"}
+        confirmed_env = dict(unconfirmed_env, AVIBE_GATE_GUEST_CONFIRM="1")
+
+        # --list is read-only and works without AVIBE_GATE_GUEST_CONFIRM.
         proc_list = subprocess.run(
             ["bash", str(runner), "--list"],
+            env=unconfirmed_env,
             capture_output=True,
             text=True,
             check=False,
@@ -498,11 +509,57 @@ class TestShellScriptsPureIntegration(unittest.TestCase):
 
         proc_bad = subprocess.run(
             ["bash", str(runner), "--only", "nonexistent_check"],
+            env=confirmed_env,
             capture_output=True,
             text=True,
             check=False,
         )
         self.assertEqual(proc_bad.returncode, 2)
+
+    def test_guest_confirm_guard_refuses_without_side_effects(self) -> None:
+        base_env = {k: v for k, v in os.environ.items() if k != "AVIBE_GATE_GUEST_CONFIRM"}
+        with tempfile.TemporaryDirectory() as tmp:
+            work_dir = Path(tmp) / "should_not_be_created"
+            record_file = Path(tmp) / "instance-client.json"
+            record_file.write_text('{"sentinel":true}\n', encoding="utf-8")
+            test_env = dict(
+                base_env,
+                AVIBE_GATE_WORK_DIR=str(work_dir),
+                AVIBE_GATE_RECORD_PATH=str(record_file),
+            )
+            commands = [
+                ["bash", str(GATE_DIR / "run_all.sh"), "--only", "account_signed_in"],
+                ["bash", str(GATE_DIR / "check_relaunch.sh")],
+                ["bash", str(GATE_DIR / "check_record_absent.sh")],
+                ["bash", str(GATE_DIR / "check_4496_unreachable.sh")],
+                ["bash", str(GATE_DIR / "check_direct_toggle.sh")],
+                ["bash", str(GATE_DIR / "check_link_recovery.sh")],
+                ["bash", str(GATE_DIR / "check_cold_start_quit.sh")],
+                [
+                    "bash",
+                    str(GATE_DIR / "check_account_record.sh"),
+                    "--expect",
+                    "signed-out",
+                    "--record",
+                    str(record_file),
+                ],
+                ["bash", str(GATE_DIR / "check_self_update.sh")],
+            ]
+            for cmd in commands:
+                proc = subprocess.run(
+                    cmd,
+                    env=test_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                    check=False,
+                )
+                self.assertNotEqual(proc.returncode, 0, msg=f"expected refusal for {cmd}")
+                self.assertIn("isolated macOS guest only", proc.stderr)
+                self.assertIn("AVIBE_GATE_GUEST_CONFIRM=1", proc.stderr)
+                self.assertEqual(proc.stdout.strip(), "", msg=f"unexpected stdout for {cmd}")
+            self.assertFalse(work_dir.exists(), "guard must exit before creating workdir")
+            self.assertEqual(record_file.read_text(encoding="utf-8"), '{"sentinel":true}\n')
 
     def test_missing_option_values_exit_nonzero_without_hanging(self) -> None:
         cases = [

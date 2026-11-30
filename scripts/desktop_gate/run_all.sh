@@ -12,6 +12,8 @@
 set -u
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=scripts/desktop_gate/lib.sh
+. "${SCRIPT_DIR}/lib.sh"
 
 DEFAULT_CHECKS="relaunch record_absent 4496_unreachable direct_toggle link_recovery cold_start_quit account_signed_in"
 ALL_CHECKS="${DEFAULT_CHECKS} 4496_local_relaunch account_signed_out self_update"
@@ -85,6 +87,8 @@ if [ "${LIST_ONLY}" -eq 1 ]; then
   done
   exit 0
 fi
+
+gate_require_guest_confirm || exit 1
 
 csv_contains() {
   local csv="$1"

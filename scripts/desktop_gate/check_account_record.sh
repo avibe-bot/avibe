@@ -49,6 +49,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+gate_require_guest_confirm || exit 1
 gate_reset_counters
 
 if [ "${EXPECT_MODE}" != "signed-in" ] && [ "${EXPECT_MODE}" != "signed-out" ]; then

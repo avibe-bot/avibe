@@ -17,14 +17,15 @@ Every check script in `scripts/desktop_gate/`:
 
 ## Guest Prerequisites
 
-Run these scripts **inside the macOS guest** (never on the operator's host Mac):
+Never run these scripts on a live desktop. Run them **inside the isolated macOS guest only**:
 
-1. **Shell and Python:** macOS system `/bin/bash` (GNU bash 3.2 compatible; no associative arrays) and `python3` (standard library only; override with `AVIBE_GATE_PYTHON`).
-2. **Desktop app bundle:** target `Avibe.app` installed on the guest and pointed to by `AVIBE_GATE_APP_BUNDLE`.
-3. **Signed-in remote instance precondition (for checks 1, 3, 4, 5, 6):** the Agent has signed in and opened the guest's paired remote instance so `instance-client.json` has `last_committed.kind == "remote"` and the guest `vibe` instance is running.
-4. **Accessibility permission for Quit ("Keep Runtime"):** checks 1, 2, 3, and 6 drive `Cmd-Q` and click the `"Keep Runtime running"` (or `"保持运行时运行"`) dialog via `osascript` (System Events).
+1. **Guest-only confirmation guard:** set `AVIBE_GATE_GUEST_CONFIRM=1` in the guest environment. `run_all.sh` and every check script refuse to run without it (printing one error line and exiting non-zero before quitting apps, moving records, or stopping services); only read-only `run_all.sh --list` and `--help` work without it.
+2. **Shell and Python:** macOS system `/bin/bash` (GNU bash 3.2 compatible; no associative arrays) and `python3` (standard library only; override with `AVIBE_GATE_PYTHON`).
+3. **Desktop app bundle:** target `Avibe.app` installed on the guest and pointed to by `AVIBE_GATE_APP_BUNDLE`.
+4. **Signed-in remote instance precondition (for checks 1, 3, 4, 5, 6):** the Agent has signed in and opened the guest's paired remote instance so `instance-client.json` has `last_committed.kind == "remote"` and the guest `vibe` instance is running.
+5. **Accessibility permission for Quit ("Keep Runtime"):** checks 1, 2, 3, and 6 drive `Cmd-Q` and click the `"Keep Runtime running"` (or `"保持运行时运行"`) dialog via `osascript` (System Events).
    - If the guest SSH session does not have macOS Accessibility permission (or `AVIBE_GATE_QUIT_MODE=manual`), the scripts fail cleanly with `accessibility_unavailable` instead of inventing a `kill`/`pkill` workaround; in that case the Quit ("Keep Runtime") dialog step stays with the Agent.
-5. **Private-network block/lift hook (for check 5):** either `AVIBE_GATE_NET_BLOCK_CMD` and `AVIBE_GATE_NET_LIFT_CMD` (pointing to the guest's `pfctl` anchor helper), or `AVIBE_GATE_USE_PFCTL=1` with passwordless `sudo -n pfctl` permission for the configured anchor (`AVIBE_GATE_PF_ANCHOR`).
+6. **Private-network block/lift hook (for check 5):** either `AVIBE_GATE_NET_BLOCK_CMD` and `AVIBE_GATE_NET_LIFT_CMD` (pointing to the guest's `pfctl` anchor helper), or `AVIBE_GATE_USE_PFCTL=1` with passwordless `sudo -n pfctl` permission for the configured anchor (`AVIBE_GATE_PF_ANCHOR`).
 
 ## Environment Variables
 
@@ -32,6 +33,7 @@ No hostnames, IPs, account names, passwords, tunnel IDs, or team IDs live in the
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
+| `AVIBE_GATE_GUEST_CONFIRM` | *(unset)* | Required (`1`) in the isolated macOS guest to authorize running `run_all.sh` or any check script. |
 | `AVIBE_GATE_APP_BUNDLE` | `/Applications/Avibe.app` | Path to the `Avibe.app` bundle under test on the guest. |
 | `AVIBE_GATE_RECORD_PATH` | `~/Library/Application Support/bot.avibe.desktop/instance-client.json` | Desktop connection record file path. |
 | `AVIBE_GATE_WORK_DIR` | `/tmp/avibe-desktop-gate` | Temporary directory on the guest for timestamped stderr logs and record backups. |
@@ -65,7 +67,7 @@ No hostnames, IPs, account names, passwords, tunnel IDs, or team IDs live in the
 Run the default automated suite inside the guest:
 
 ```bash
-bash scripts/desktop_gate/run_all.sh
+AVIBE_GATE_GUEST_CONFIRM=1 bash scripts/desktop_gate/run_all.sh
 ```
 
 Select or exclude specific checks with `--only <csv>`, `--skip <csv>`, `--include <csv>`, or inspect all check IDs with `--list`.
