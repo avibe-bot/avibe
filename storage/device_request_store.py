@@ -17,7 +17,7 @@ import sqlite3
 
 from core import device_channel_contract as wire
 from core.mobile_health_contract import METRICS, MobileError, object_fields, text, timezone_name
-from storage.mobile_store import MobileStore, existing_mobile_store_path
+from storage.mobile_store import MobileStore, existing_mobile_store_path, open_mobile_reader
 
 PENDING = ("waiting_for_device", "waiting_for_user")
 LEASE_SECONDS = 60
@@ -113,16 +113,17 @@ def marker_identity(marker):
 
 
 @contextmanager
-def snapshot(marker):
+def snapshot(marker, *, source=None):
     """Non-creating, non-migrating queue snapshot for hints. Never open MobileStore here."""
     expected = marker_identity(marker)
-    path = existing_mobile_store_path()
+    path = existing_mobile_store_path(source=source)
     if path is None:
         raise MobileError('private_storage_unavailable', 503)
     try:
-        with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
+        with closing(open_mobile_reader(path, source=source)) as db:
             db.row_factory = sqlite3.Row
-            db.execute('BEGIN')
+            if not db.in_transaction:
+                db.execute('BEGIN')
             require_incarnation(db, expected)
             yield db
     except sqlite3.Error:

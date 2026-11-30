@@ -7,7 +7,7 @@ import XCTest
 final class SystemScheduleClaimsTests: XCTestCase {
     private let link = DeviceLinkUse(
         accountID: "account-1", instanceID: "instance-1", origin: "https://instance-one.example",
-        bearer: "bearer", deviceID: "dev_1", linkEpoch: 3, generation: 0
+        bearer: "bearer", deviceID: "dev_1", linkEpoch: testEpoch(3), generation: 0
     )
 
     private func claim(
@@ -16,7 +16,7 @@ final class SystemScheduleClaimsTests: XCTestCase {
     ) throws -> DeviceRequestClaim {
         try XCTUnwrap(DeviceRequestClaim.parse([
             "id": id, "operation": operation, "item_id": item ?? id, "instance_id": "instance-1",
-            "device_id": "dev_1", "link_epoch": 3, "session_id": session, "generation": 1,
+            "device_id": "dev_1", "link_epoch": testEpoch(3), "session_id": session, "generation": 1,
             "lease_token": "lease", "deadline_at": deadline,
             "lease_expires_at": "2026-11-30T02:00:00Z", "args": args,
         ], link: link))

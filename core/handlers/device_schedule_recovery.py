@@ -18,7 +18,7 @@ from core.mobile_health_contract import MobileError
 from storage import device_channel_registry as links, device_request_store as queue
 from storage.db import get_cached_sqlite_engine
 from storage.lock import probe_lock_holder
-from storage.mobile_store import MobileStore, mobile_store_path
+from storage.mobile_store import MobileStore, existing_mobile_store_path, mobile_store_path, open_mobile_reader
 from storage.models import agent_runs
 from storage.resource_access_service import ResourceAccessError, resource_user_context_from_metadata
 from vibe.authorization import instance_owner_context
@@ -106,7 +106,7 @@ def _maintain(_wake_hint):
     return ready
 
 
-def next_wake(now, *, defer_cleanup=False):
+def next_wake(now, *, defer_cleanup=False, source=None):
     """Read only scheduling metadata. An absent store or pre-channel schema needs no job."""
     from storage import device_health_retirement as retire
     with get_cached_sqlite_engine().connect() as registry:
@@ -116,14 +116,16 @@ def next_wake(now, *, defer_cleanup=False):
         marker = service._incarnation(registry)
         if marker is None:
             return None
-    path = mobile_store_path()
+    path = existing_mobile_store_path(source=source) if source is not None else mobile_store_path()
+    if path is None:
+        raise MobileError('private_storage_unavailable', 503)
     try:
         info = path.lstat()
     except FileNotFoundError:
         raise MobileError('private_storage_unavailable', 503) from None
     if path.parent.is_symlink() or info.st_nlink != 1 or not stat.S_ISREG(info.st_mode):
         raise MobileError('private_storage_unavailable', 503)
-    with get_cached_sqlite_engine().connect() as registry, closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
+    with get_cached_sqlite_engine().connect() as registry, closing(open_mobile_reader(path, source=source)) as db:
         marker = service._incarnation(registry)
         if marker is None:
             return None

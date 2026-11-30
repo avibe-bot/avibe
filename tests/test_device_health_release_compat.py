@@ -20,7 +20,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 PROBE = ROOT / 'tests/fixtures/released_health_phone.py'
 CONTROL = 'e235353b85c7c543a088732d1300c5475a6b8ffe'
-RELEASES = ('v3.2.9', 'gh-v3.2.10rc1', 'gh-v3.2.10rc2', 'gh-v3.2.10rc3')
+RELEASES = ('v3.2.9', 'gh-v3.2.10rc1', 'gh-v3.2.10rc2', 'gh-v3.2.10rc3', 'gh-v3.2.10rc4')
 
 
 def source(revision, dest):
@@ -45,15 +45,18 @@ def control(tmp_path_factory):
     return source(CONTROL, tmp_path_factory.mktemp('pre-slice-master'))
 
 
-def run_phone(tree, home, phase):
-    # No real caller, credentials, IPC routes, CLI profiles or service. An
-    # isolated interpreter imports product code only from the selected tree.
-    env = {**{k: os.environ[k] for k in ('PATH', 'SYSTEMROOT') if k in os.environ},
+def phone_env(home):
+    return {**{k: os.environ[k] for k in ('PATH', 'SYSTEMROOT') if k in os.environ},
            'HOME': str(home), 'USERPROFILE': str(home), 'AVIBE_HOME': str(home / 'instance'),
            **{f'XDG_{k}_HOME': str(home / k.lower()) for k in ('CACHE', 'CONFIG', 'STATE', 'DATA')},
            'CLAUDE_CONFIG_DIR': str(home / '.claude'), 'CODEX_HOME': str(home / '.codex')}
+
+
+def run_phone(tree, home, phase):
+    # No real caller, credentials, IPC routes, CLI profiles or service. An
+    # isolated interpreter imports product code only from the selected tree.
     subprocess.run([sys.executable, '-IB', str(PROBE), str(tree), str(home), phase],
-                   cwd=home, env=env, timeout=90, check=True)
+                   cwd=home, env=phone_env(home), timeout=90, check=True)
 
 
 @pytest.mark.parametrize('release', RELEASES)
