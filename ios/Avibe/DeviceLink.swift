@@ -48,14 +48,52 @@ enum DeviceLinkEncoding {
     }
 }
 
+/// The instance's link epoch: an opaque string (32 lowercase hex today).
+/// Compared for equality only, never parsed, ordered, truncated or shown.
+enum LinkEpoch {
+    /// A reply's `link_epoch`: a nonempty string of at most 128 characters of
+    /// `[0-9a-zA-Z_-]`. A number, null or an object is refused.
+    static func valid(_ value: Any?) -> String? {
+        DeviceRequestClaim.validIdentifier(value)
+    }
+
+    /// A stored epoch. A record an older build wrote holds an integer; it
+    /// reads as its decimal string, so the record still loads.
+    static func decode<Key: CodingKey>(_ container: KeyedDecodingContainer<Key>, _ key: Key) throws -> String {
+        if let text = try? container.decode(String.self, forKey: key) { return text }
+        return String(try container.decode(Int.self, forKey: key))
+    }
+
+    static func decodeIfPresent<Key: CodingKey>(_ container: KeyedDecodingContainer<Key>, _ key: Key) throws -> String? {
+        try container.contains(key) && !container.decodeNil(forKey: key) ? decode(container, key) : nil
+    }
+}
+
 /// A link this iPhone holds with one instance.
 struct DeviceLinkCredential: Codable, Equatable {
     let bearer: String
     let deviceID: String
-    let linkEpoch: Int
+    let linkEpoch: String
     /// The App version that made it. The first open after an update links
     /// again, with this bearer, and the instance rotates it.
     let shellVersion: String
+
+    private enum CodingKeys: String, CodingKey { case bearer, deviceID, linkEpoch, shellVersion }
+
+    init(bearer: String, deviceID: String, linkEpoch: String, shellVersion: String) {
+        self.bearer = bearer
+        self.deviceID = deviceID
+        self.linkEpoch = linkEpoch
+        self.shellVersion = shellVersion
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        bearer = try c.decode(String.self, forKey: .bearer)
+        deviceID = try c.decode(String.self, forKey: .deviceID)
+        linkEpoch = try LinkEpoch.decode(c, .linkEpoch)
+        shellVersion = try c.decode(String.self, forKey: .shellVersion)
+    }
 }
 
 /// A bearer offered to the instance (its challenge went to the page) and
@@ -79,7 +117,20 @@ struct DeviceLinkCandidate: Codable, Equatable {
 
 struct DeviceLinkIdentity: Codable, Equatable {
     let deviceID: String
-    let linkEpoch: Int
+    let linkEpoch: String
+
+    private enum CodingKeys: String, CodingKey { case deviceID, linkEpoch }
+
+    init(deviceID: String, linkEpoch: String) {
+        self.deviceID = deviceID
+        self.linkEpoch = linkEpoch
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        deviceID = try c.decode(String.self, forKey: .deviceID)
+        linkEpoch = try LinkEpoch.decode(c, .linkEpoch)
+    }
 }
 
 struct DeviceLinkRecord: Codable, Equatable {
@@ -101,12 +152,40 @@ struct DeviceLinkRevoke: Codable, Equatable {
     let origin: String
     let installationID: String
     /// The ended link's epoch; nil for a candidate the instance may hold.
-    let linkEpoch: Int?
+    let linkEpoch: String?
     let bearer: String
     /// For a candidate: the code of the redeem that carried it. Its
     /// withdrawal closes that exact admission as well, so it can no longer
     /// install the bearer, whichever reaches the instance first.
     let code: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case accountID, instanceID, origin, installationID, linkEpoch, bearer, code
+    }
+
+    init(
+        accountID: String, instanceID: String, origin: String, installationID: String,
+        linkEpoch: String?, bearer: String, code: String?
+    ) {
+        self.accountID = accountID
+        self.instanceID = instanceID
+        self.origin = origin
+        self.installationID = installationID
+        self.linkEpoch = linkEpoch
+        self.bearer = bearer
+        self.code = code
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        accountID = try c.decode(String.self, forKey: .accountID)
+        instanceID = try c.decode(String.self, forKey: .instanceID)
+        origin = try c.decode(String.self, forKey: .origin)
+        installationID = try c.decode(String.self, forKey: .installationID)
+        linkEpoch = try LinkEpoch.decodeIfPresent(c, .linkEpoch)
+        bearer = try c.decode(String.self, forKey: .bearer)
+        code = try c.decodeIfPresent(String.self, forKey: .code)
+    }
 }
 
 /// Evidence that one link's epoch is over (retired here, or refused by its
@@ -114,7 +193,22 @@ struct DeviceLinkRevoke: Codable, Equatable {
 struct DeviceLinkEnded: Codable, Hashable {
     let accountID: String
     let instanceID: String
-    let linkEpoch: Int
+    let linkEpoch: String
+
+    private enum CodingKeys: String, CodingKey { case accountID, instanceID, linkEpoch }
+
+    init(accountID: String, instanceID: String, linkEpoch: String) {
+        self.accountID = accountID
+        self.instanceID = instanceID
+        self.linkEpoch = linkEpoch
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        accountID = try c.decode(String.self, forKey: .accountID)
+        instanceID = try c.decode(String.self, forKey: .instanceID)
+        linkEpoch = try LinkEpoch.decode(c, .linkEpoch)
+    }
 }
 
 struct DeviceLinkState: Codable, Equatable {
@@ -126,7 +220,7 @@ struct DeviceLinkState: Codable, Equatable {
 
     var isEmpty: Bool { links.isEmpty && revokes.isEmpty && (ended ?? []).isEmpty }
 
-    mutating func noteEnded(accountID: String, instanceID: String, epoch: Int) {
+    mutating func noteEnded(accountID: String, instanceID: String, epoch: String) {
         let entry = DeviceLinkEnded(accountID: accountID, instanceID: instanceID, linkEpoch: epoch)
         var list = ended ?? []
         guard !list.contains(entry) else { return }
@@ -134,7 +228,7 @@ struct DeviceLinkState: Codable, Equatable {
         ended = list
     }
 
-    func hasEnded(accountID: String, instanceID: String, epoch: Int) -> Bool {
+    func hasEnded(accountID: String, instanceID: String, epoch: String) -> Bool {
         (ended ?? []).contains(DeviceLinkEnded(accountID: accountID, instanceID: instanceID, linkEpoch: epoch))
     }
 
@@ -147,7 +241,7 @@ struct DeviceLinkState: Codable, Equatable {
         if let epoch = record.current?.linkEpoch ?? record.candidate.flatMap({ $0.sent ? $0.rotates?.linkEpoch : nil }) {
             noteEnded(accountID: record.accountID, instanceID: record.instanceID, epoch: epoch)
         }
-        var ended: [(bearer: String, epoch: Int?, code: String?)] =
+        var ended: [(bearer: String, epoch: String?, code: String?)] =
             record.current.map { [($0.bearer, $0.linkEpoch, nil)] } ?? []
         // A candidate a redeem carried may be live, or become live while
         // that redeem is still on its way: it is withdrawn as well, with the
@@ -495,7 +589,7 @@ struct DeviceLinkContext: Equatable {
 struct DeviceLinkConfirmation: Equatable {
     let bearer: String
     let deviceID: String
-    let linkEpoch: Int
+    let linkEpoch: String
 }
 
 struct DeviceLinkUse: Equatable {
@@ -504,7 +598,7 @@ struct DeviceLinkUse: Equatable {
     let origin: String
     let bearer: String
     let deviceID: String
-    let linkEpoch: Int
+    let linkEpoch: String
     /// The coordinator's erase generation when it was taken.
     let generation: Int
 }
@@ -860,7 +954,7 @@ final class DeviceLinkCoordinator {
     }
 
     private enum Verified {
-        case linked(deviceID: String, epoch: Int)
+        case linked(deviceID: String, epoch: String)
         /// Refused (401/403); `retired` when the instance said in its own
         /// typed words that the credential is unknown or revoked.
         case rejected(retired: Bool)
@@ -901,16 +995,14 @@ final class DeviceLinkCoordinator {
         return response?.closesAdmission ?? false
     }
 
-    private static func linkFields(_ body: [String: Any]) -> (deviceID: String, epoch: Int)? {
+    private static func linkFields(_ body: [String: Any]) -> (deviceID: String, epoch: String)? {
         guard let deviceID = body["device_id"] as? String,
               !deviceID.isEmpty, deviceID.utf8.count <= 128,
-              let epoch = body["link_epoch"] as? NSNumber,
-              CFGetTypeID(epoch) == CFNumberGetTypeID(),
-              epoch.doubleValue == epoch.doubleValue.rounded(), epoch.intValue >= 0
+              let epoch = LinkEpoch.valid(body["link_epoch"])
         else {
             return nil
         }
-        return (deviceID, epoch.intValue)
+        return (deviceID, epoch)
     }
 
     // MARK: device.linkRedeem
@@ -1042,7 +1134,7 @@ final class DeviceLinkCoordinator {
         /// The link of that epoch is positively over: refused by its
         /// instance, retired, another epoch is current, or the binding left
         /// avibe.bot's confirmed list.
-        case ended(epoch: Int?)
+        case ended(epoch: String?)
         /// Nothing can be concluded: unreadable, suspended, or no confirmed
         /// account list yet.
         case unknown
@@ -1089,7 +1181,7 @@ final class DeviceLinkCoordinator {
         case drop
     }
 
-    func receiptDisposition(accountID: String, instanceID: String, epoch: Int) -> ReceiptDisposition {
+    func receiptDisposition(accountID: String, instanceID: String, epoch: String) -> ReceiptDisposition {
         guard !suspended, let membership, case .state(let state) = load() else { return .keep }
         if state.hasEnded(accountID: accountID, instanceID: instanceID, epoch: epoch) { return .drop }
         switch Self.state(of: state, accountID: accountID, instanceID: instanceID, membership: membership,
@@ -1148,7 +1240,7 @@ final class DeviceLinkCoordinator {
 
     /// Its instance answered the manifest for exactly this credential and
     /// epoch: claims and receipts may use it from now on.
-    func confirm(_ use: DeviceLinkUse, epoch: Int) {
+    func confirm(_ use: DeviceLinkUse, epoch: String) {
         guard epoch == use.linkEpoch, use.generation == eraseGeneration,
               confirmationUse(accountID: use.accountID, instanceID: use.instanceID) == use
         else {
