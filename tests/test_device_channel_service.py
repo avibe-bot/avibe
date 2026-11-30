@@ -32,7 +32,7 @@ def enrollment(monkeypatch):
             email='fixture@example.invalid',login_role='owner',device_id='phone',identity_source='installation',
             kind='iphone_app',signed_in_at=now,last_active_at=now,cookie_exp=now+900,expires_at=now+900))
     # Keep all lookups and both transactions; do not invoke real Cloud credentials or networking.
-    config = SimpleNamespace(remote_access=SimpleNamespace(vibe_cloud=SimpleNamespace(instance_id='instance',
+    config = SimpleNamespace(remote_access=SimpleNamespace(vibe_cloud=SimpleNamespace(instance_id='instance', instance_kind='personal',
                                 runtime_credentials=lambda: ('fixture',)*3)))
     monkeypatch.setattr(devices, 'V2Config', SimpleNamespace(load=lambda:config))
     monkeypatch.setattr(devices, 'device_binding', lambda c: 'binding')

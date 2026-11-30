@@ -1493,13 +1493,26 @@ def _backup_config_file(
     return backup
 
 
-def _config_file_lock(path: Path):
+def _config_file_lock(path: Path, *, timeout_seconds=CONFIG_FILE_LOCK_TIMEOUT_SECONDS):
     """The shared cross-process lock guarding one config file."""
 
     return _path_file_lock(
         path.with_name(f".{path.name}.lock"),
-        timeout_seconds=CONFIG_FILE_LOCK_TIMEOUT_SECONDS,
+        timeout_seconds=timeout_seconds,
     )
+
+
+@contextmanager
+def try_config_file_lock(config_path: Optional[Path] = None) -> Iterator[None]:
+    """The same two reentrant locks as config_file_lock, without waiting for either."""
+    if not CONFIG_LOCK.acquire(blocking=False):
+        raise TimeoutError('config is busy')
+    try:
+        path = config_path or paths.get_config_path()
+        with _config_file_lock(path, timeout_seconds=0):
+            yield
+    finally:
+        CONFIG_LOCK.release()
 
 
 @contextmanager

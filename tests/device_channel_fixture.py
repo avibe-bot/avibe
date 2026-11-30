@@ -21,6 +21,6 @@ def accept_instance_account(instance, subject, role):
     now = int(time.time())
     return upsert_scoped(reference=None, instance_id=instance, subject=subject, email=subject+'@example.invalid',
                          scope_kind='instance', scope_ref=instance, authorization_state='current',
-                         claims=dict(vibe_instance_id=instance, vibe_instance_role=role,
+                         claims=dict(vibe_instance_id=instance, vibe_instance_role=role, vibe_instance_kind='personal',
                                      vibe_instance_access_source='owner' if role == 'owner' else 'email',
                                      vibe_instance_authorization_revision=1), last_checked_at=now, updated_at=now)

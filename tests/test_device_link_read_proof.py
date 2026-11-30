@@ -358,6 +358,63 @@ def flight_registered(monkeypatch):
     return lambda: completed.acquire(timeout=5)
 
 
+def test_unstaged_slot_still_commits_health_get_transfer(channel, store, monkeypatch):
+    from tests.test_device_instance_pool import installation
+    cfg, _, calls = channel
+    phones = [enroll(channel)[0], enroll(installation(channel, 'member', 'member-phone'))[0]]
+    assert proof.prepare_schedule_proof()
+    new_pair(store, subject_identity())
+    get = permissions._get_current_permissions
+    failures = []
+    def no_slot(*args):
+        failures.append(True)
+        raise OSError('unwritable test proof')
+    def transfer(config):
+        result = get(config)
+        result.projection['access']['owner']['user_id'] = 'member'
+        return result
+    monkeypatch.setattr(proof, 'write_atomic', no_slot)
+    monkeypatch.setattr(permissions, '_get_current_permissions', transfer)
+    calls.clear()
+    assert not proof.refresh_service_proof(store) and failures and len(calls) == 1
+    assert validated(cfg) is None and not store.active_device()
+    with get_cached_sqlite_engine().connect() as db:
+        for phone in phones:
+            with pytest.raises(MobileError, match='link_revoked'):
+                registry.known_device(db, phone, int(time.time()))
+
+
+def test_refused_observation_factory_does_not_abort_live_health(channel, store, monkeypatch):
+    from storage.migrations import IncompatibleDatabaseRevisionError
+    cfg, _, calls = channel
+    enroll(channel)
+    new_pair(store, subject_identity())
+    def refused():
+        raise IncompatibleDatabaseRevisionError('not admitted')
+    monkeypatch.setattr(links, 'try_admitted_sqlite_writer', refused)
+    calls.clear()
+    assert not proof.refresh_service_proof(store)
+    assert len(calls) == 1 and store.active_device() and not validated(cfg)
+
+
+def test_proof_observation_never_checks_out_from_full_application_pool(channel, monkeypatch):
+    from sqlalchemy.pool import QueuePool
+    from storage import db as storage_db
+    cfg, _, _ = channel
+    enroll(channel)
+    engine = get_cached_sqlite_engine()
+    # A single borrowed connection exhausts this test-owned application pool.
+    pool = QueuePool(engine.pool._creator, pool_size=1, max_overflow=0, timeout=0.01)
+    monkeypatch.setattr(engine, 'pool', pool)
+    assert storage_db.get_cached_sqlite_engine() is engine
+    try:
+        with engine.connect():
+            assert proof.prepare_schedule_proof()
+    finally:
+        pool.dispose()
+    assert validated(cfg)
+
+
 def test_health_first_shares_this_observation(channel, store, monkeypatch, flight_registered):
     cfg, _, _ = channel
     enroll(channel)

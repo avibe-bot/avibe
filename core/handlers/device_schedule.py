@@ -676,35 +676,27 @@ def _deliverable(db, owner, row, request):
 def _target_can_read(db, row, session_id):
     from sqlalchemy.exc import SQLAlchemyError
     from storage.remote_access_authorization_service import instance_binding_generation, load_scoped_in_transaction
-    from vibe.authorization import context_from_session_payload
-    from vibe.remote_access import OAuthCodeExchangeError, session_claims_from_oidc
+    from vibe.remote_access import accepted_link_account_context
 
     instance = row['instance_id']
     try:
-        if instance_binding_generation(instance_id=instance, instance_kind='personal', conn=db) is None:
-            return False
+        ready = instance_binding_generation(instance_id=instance, instance_kind='personal', conn=db) is not None
         record = load_scoped_in_transaction(db, instance_id=instance, subject=row['subject'],
                                             scope_kind='instance', scope_ref=instance)
-        if not record or record['authorization_state'] != 'current':
-            return False
-        cfg = V2Config.load()
-        claims = record['claims']
-        kind = claims.get('vibe_instance_kind')
-        if kind is not None and kind != cfg.remote_access.vibe_cloud.instance_kind:
-            return False
-        accepted = session_claims_from_oidc(cfg, claims)
-        phone = context_from_session_payload({**accepted, 'sub': record['subject'], 'email': record['email'],
-                                              'claims_issued_at': claims.get('claims_issued_at'),
-                                              'vibe_instance_kind': kind})
-        _session(db, session_id, phone)
-    except OAuthCodeExchangeError:
+        phone = accepted_link_account_context(V2Config.load(), record, binding_gate=ready)
+    except SQLAlchemyError:
+        raise MobileError('instance_eligibility_unavailable', 503) from None
+    except Exception:
+        # Uninterpretable local account evidence grants nothing; a later row can admit this same request.
         return False
+    if phone is None:
+        return False
+    try:
+        _session(db, session_id, phone)
     except MobileError as exc:
         if exc.code != 'session_not_found':
             raise
         return False
-    except (SQLAlchemyError, RecursionError):
-        raise MobileError('instance_eligibility_unavailable', 503) from None
     return True
 
 
@@ -719,11 +711,11 @@ def progress(token, data):
     _lease_input(data['lease_token'])
     if data['phase'] != 'waiting_for_user':
         raise MobileError('invalid_payload')
-    with _release(token=token, existing_queue=True) as (db, private, owner, now, row):
+    with _release(token=token, existing_queue=True) as (_, private, _, now, row):
         queue.expire(private, _target(row), now, schedule_only=True)
         def progress_target():
             req = queue.require_lease(private, _target(row), data['id'], data['lease_token'])
-            if not _deliverable(db, owner, row, req):
+            if req['operation'] not in wire.SCHEDULE:
                 raise MobileError('request_not_found', 404)
             return req
         req = checked(progress_target)

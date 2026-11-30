@@ -131,7 +131,8 @@ def test_disclosure_and_callback_use_target_and_initiator_not_witness(channel, t
         assert (saved['sub'], saved['vibe_instance_role']) == ('C', 'editor')
 
 
-@pytest.mark.parametrize('bad', ['missing', 'revoked', 'wrong_scope', 'malformed_claims', 'wrong_claim_instance'])
+@pytest.mark.parametrize('bad', ['missing', 'revoked', 'wrong_scope', 'malformed_claims', 'wrong_claim_instance',
+                                 'kindless', 'unreadable_time'])
 def test_no_title_lease_without_accepted_target_account(channel, monkeypatch, bad):
     cfg, _, _ = channel
     instance = cfg.remote_access.vibe_cloud.instance_id
@@ -144,9 +145,15 @@ def test_no_title_lease_without_accepted_target_account(channel, monkeypatch, ba
         ref = accept_instance_account(instance, 'B', 'viewer')
         with get_cached_sqlite_engine().begin() as db:
             key = authorizations.c.id == ref
-            if bad == 'wrong_claim_instance':
+            if bad in ('wrong_claim_instance', 'kindless', 'unreadable_time'):
                 claims = json.loads(db.scalar(authorizations.select().with_only_columns(authorizations.c.claims_json).where(key)))
-                values = {'claims_json': json.dumps({**claims, 'vibe_instance_id': 'another-instance'})}
+                if bad == 'wrong_claim_instance':
+                    claims['vibe_instance_id'] = 'another-instance'
+                elif bad == 'kindless':
+                    claims.pop('vibe_instance_kind')
+                else:
+                    claims['claims_issued_at'] = float('inf')
+                values = {'claims_json': json.dumps(claims)}
             else:
                 values = {'revoked': {'authorization_state': 'revoked'}, 'wrong_scope': {'scope_kind': 'show_page'},
                           'malformed_claims': {'claims_json': '{'}}[bad]
