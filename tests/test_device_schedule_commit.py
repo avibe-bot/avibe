@@ -21,6 +21,41 @@ from tests.test_device_schedule_admission import POLL
 from vibe import ui_device_channel_routes as routes
 
 
+@pytest.mark.parametrize('entry', ['inline', 'standalone'])
+@pytest.mark.parametrize('boundary,exit_code,wrote,owed', [
+    ('prewrite', 70, False, True), ('postwrite', 71, True, True),
+    ('precommit', 72, True, True), ('postcommit', 73, True, False), ('return', 0, True, False),
+])
+def test_wait_output_or_recovered_run_after_process_death(flow, tmp_path, entry, boundary, exit_code, wrote, owed):
+    from pathlib import Path
+    import subprocess
+    from core.scheduled_tasks import TaskExecutionStore
+    from storage.models import agent_runs
+    ctx, _, _, _ = flow
+    rid = create(ctx)['id'] if entry == 'standalone' else ''
+    private_path = mobile_store_path().resolve()
+    main_path = Path(get_cached_sqlite_engine().url.database).resolve()
+    assert private_path.is_relative_to(tmp_path.resolve()) and main_path.is_relative_to(tmp_path.resolve())
+    worker = subprocess.run([sys.executable, '-m', 'tests.device_schedule_output_worker', str(private_path),
+                             str(main_path), entry, boundary, rid], capture_output=True, text=True, timeout=25)
+    assert worker.returncode == exit_code, worker.stderr
+    with MobileStore(existing_only=True).transaction(read_only=True) as db:
+        row, = db.execute('SELECT id,state,continuation,callback_run FROM channel_requests')
+        assert row['state'] == 'expired' and row['continuation'] == ('pending' if owed else 'consumed')
+        if rid:
+            assert rid == row['id']
+        rid = row['id']
+    written = [json.loads(line)['request'] for line in worker.stdout.splitlines()]
+    assert [(r['id'], r['state']) for r in written] == ([(rid, 'expired')] if wrote else [])
+    store = TaskExecutionStore()
+    recovery.recover(store)
+    recovery.recover(store)
+    with get_cached_sqlite_engine().connect() as db:
+        runs = db.execute(agent_runs.select().where(agent_runs.c.source_actor == 'device:'+rid)).mappings().all()
+        assert [(r['id'], r['session_id']) for r in runs] == ([(row['callback_run'], 'source')] if owed else [])
+    assert devices.show_request(ctx, rid)['request']['state'] == 'expired'
+
+
 def test_exclusive_private_admission_cannot_outlive_clock(flow, monkeypatch):
     ctx, proof, _, post = flow
     create(ctx)
