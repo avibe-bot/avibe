@@ -36,6 +36,7 @@ from storage.resource_access_service import (
 )
 from vibe import cli
 from vibe.authorization import (
+    INSTANCE_ROLES,
     AuthorizationContext,
     current_invocation_authority,
     default_authorization_context,
@@ -209,8 +210,8 @@ def test_permissions_026_health_commands_answer_every_role_as_the_owner(role, in
         owner = run(command, _caller_env("owner"))
         assert _HEALTH_REFUSAL["code"] not in owner[1]
         assert run(command, _caller_env(role)) == owner
-    # The same account through a Watch or Task shell job.
-    watch = background_command_env(session_id="shell-job", source="watch",
+    # The same account through a Watch or Task shell job with no callback Session.
+    watch = background_command_env(session_id=None, source="watch",
                                    metadata={"resource_user_context": _snapshot(role)})
     assert run(["health", "read", "--metric", "steps", "--period", "today"], watch) == run(
         ["health", "read", "--metric", "steps", "--period", "today"], _caller_env("owner"))
@@ -243,6 +244,8 @@ def test_permissions_026_health_commands_refuse_an_unproven_caller_before_health
     monkeypatch.setattr(cli_mobile, "live_owner", unexpected)
     monkeypatch.setattr(mobile_read_proof, "_slot", unexpected)
     malformed = {**_caller_env("owner"), AVIBE_CALLER_RESOURCE_CONTEXT_ENV: "{not json"}
+    roleless = {key: value for key, value in _snapshot("member").items() if key != "vibe_instance_role"}
+    unknown_role = {**_snapshot("member"), "vibe_instance_role": "admin"}
     outputs = []
     for command, caller in [
         (["health", "status"], {"AVIBE_CALLER_REMOTE": "1"}),
@@ -253,9 +256,9 @@ def test_permissions_026_health_commands_refuse_an_unproven_caller_before_health
         (["health", "connect", "--wait", "not-a-number"], _caller_env("viewer", instance_kind="personal")),
         (["requests", "await", request_id], _caller_env("owner", instance_kind="personal")),
         (["health", "read", "--period", "not-a-period"], background_command_env(
-            session_id="shell-job", source="watch",
-            metadata={"resource_user_context": _snapshot("editor", instance_id="previous")},
+            session_id=None, source="watch", metadata={"resource_user_context": roleless},
         )),
+        (["health", "status"], {"AVIBE_CALLER_REMOTE": "1", AVIBE_CALLER_RESOURCE_CONTEXT_ENV: json.dumps(unknown_role)}),
     ]:
         assert invoke(["mobile", *command], caller=caller) == 1
         outputs.append(capsys.readouterr().out)
@@ -313,7 +316,7 @@ def test_permissions_026_health_explicit_context_matches_current_binding_kind():
     from core.mobile_health_authority import require_health_authority
     from core.mobile_health_contract import MobileError
 
-    for role in ('owner', 'member', 'viewer'):
+    for role in sorted(INSTANCE_ROLES):
         def account(kind):
             return AuthorizationContext(is_remote=True, subject=role, instance_id=_INSTANCE_ID,
                                         instance_role=role, instance_kind=kind)
@@ -325,6 +328,31 @@ def test_permissions_026_health_explicit_context_matches_current_binding_kind():
         with pytest.raises(MobileError) as denied:
             require_health_authority(account('personal'))
         assert (denied.value.code, denied.value.status, denied.value.details) == ('health_owner_session_required', 403, None)
+
+
+def test_permissions_026_health_admits_only_a_context_with_a_recognized_role():
+    """PERMISSIONS-026: an account carries a recognized role; a blank or role-less context is not one."""
+    from core.mobile_health_authority import require_health_authority
+    from core.mobile_health_contract import MobileError
+    from storage.mobile_store import MobileStore
+    from vibe.authorization import instance_owner_context, invocation_authority
+
+    require_health_authority(instance_owner_context())
+    store = MobileStore()
+    for context in (
+        AuthorizationContext(),
+        AuthorizationContext(instance_role='admin'),
+        AuthorizationContext(is_remote=True, subject='member', instance_id=_INSTANCE_ID, instance_kind='organization'),
+        AuthorizationContext(is_remote=True, subject='member', instance_id=_INSTANCE_ID, instance_kind='organization',
+                             instance_role='admin'),
+    ):
+        with pytest.raises(MobileError) as denied:
+            require_health_authority(context)
+        assert (denied.value.code, denied.value.status, denied.value.details) == ('health_owner_session_required', 403, None)
+        # The store guards apply the same rule to an already constructed invocation context.
+        with invocation_authority(context), pytest.raises(MobileError) as guarded:
+            store.status()
+        assert guarded.value.code == 'health_owner_session_required'
 
 
 def test_permissions_026_kindless_organization_owner_without_binding_cannot_erase(invoke, capsys):
