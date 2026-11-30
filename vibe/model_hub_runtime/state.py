@@ -1141,7 +1141,8 @@ class EngineStateStore:
         return _oauth_account_label(bound[1]) if bound else None
 
     def subscription_renewal_mark(
-        self, credential_ref: str, *, source_id: str, vendor: str, grant_identity: str, confirm: bool,
+        self, credential_ref: str, *, source_id: str, vendor: str, grant_identity: str, confirm: bool = False,
+        receipt: str | None = None, observed_clear: bool = False, acknowledge: bool = False,
     ) -> bool:
         """Read or confirm terminal renewal on Avibe's private grant record, never CPA's watched file.
 
@@ -1154,12 +1155,34 @@ class EngineStateStore:
                 "oauth", source_id, vendor,
             ):
                 return False
-            if record.get("renewal_failed_identity") == grant_identity:
-                return True
-            if not confirm:
-                return False
-            self._secure_write_json(self._credential_path(credential_ref), {**record, "renewal_failed_identity": grant_identity})
-            return True
+            same = record.get("renewal_failed_identity") == grant_identity
+            previous = record.get("renewal_receipt") if same else None
+            acknowledged = same and record.get("renewal_acknowledged") is True
+            updated = dict(record)
+            if acknowledge:
+                if same and not acknowledged:
+                    if previous is None:  # Legacy mark: no incident to suppress on a later read.
+                        updated.pop("renewal_failed_identity", None)
+                    else:
+                        updated["renewal_acknowledged"] = True
+            elif observed_clear:
+                # Missing/unreadable inventory never enters here. Forget the episode,
+                # not the Source health mark: only a Test or reauth may restore it.
+                if same:
+                    updated.pop("renewal_receipt", None)
+                    updated.pop("renewal_acknowledged", None)
+                    if acknowledged:
+                        updated.pop("renewal_failed_identity", None)
+            elif confirm:
+                if same and previous == receipt:
+                    return False  # An identical observation is not a new settlement.
+                updated.update(renewal_failed_identity=grant_identity, renewal_receipt=receipt)
+                updated.pop("renewal_acknowledged", None)
+            else:
+                return same and not acknowledged
+            if updated != record:
+                self._secure_write_json(self._credential_path(credential_ref), updated)
+            return confirm
 
     def bound_oauth_filename(
         self, credential_ref: str, *, source_id: str, vendor: str, auth_provider: str,

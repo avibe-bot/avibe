@@ -883,14 +883,15 @@ class EngineAdapter(Protocol):
 
     async def subscription_renewal_mark(
         self, source_id: str, vendor: str, credential_ref: str, identity: str, *, confirm: bool = False,
+        receipt: str | None = None, observed_clear: bool = False, acknowledge: bool = False,
     ) -> bool:
         """Check, or persist, v8 provenance on this grant's Avibe-owned metadata."""
         ...
 
     async def subscription_sign_in_required(
         self, bindings: Mapping[str, tuple[str, str]],
-    ) -> dict[str, SignInRequired]:
-        """Read terminal renewal flags for the supplied Source → (vendor, grant ref) bindings without starting an engine."""
+    ) -> dict[str, SignInRequired | None]:
+        """Bound v8 observations: None is an explicit clear; an absent key carries no evidence."""
         ...
 
     async def subscription_quota(self, source_id: str, vendor: str, credential_ref: str) -> dict[str, Any]:

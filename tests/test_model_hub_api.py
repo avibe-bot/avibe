@@ -356,6 +356,7 @@ class FakeAdapter:
         return FakeInvokeHandle(
             RawCallOutcome(
                 kind=RawOutcomeKind.SUCCESS,
+                recovery_verified=True,
                 http_status=200,
                 error_code=None,
                 redacted_message=None,
@@ -8225,6 +8226,76 @@ def _v8_renewal_fixture(tmp_path):
     runtime = CLIProxyEngineAdapter(supervisor=SimpleNamespace(state_store=grant_store), state_store=grant_store)
     adapter.subscription_renewal_mark = runtime.subscription_renewal_mark
     return service, store, adapter, source
+
+
+@pytest.mark.parametrize("dated", [True, False])
+@pytest.mark.parametrize("new_evidence", ["different_receipt", "clear_then_repeat", "same_ref_reauth"])
+async def test_manual_test_acknowledges_only_the_observed_renewal_episode(tmp_path, dated, new_evidence):
+    from core.handlers.model_hub.adapter import SignInRequired
+
+    service, store, adapter, source = _v8_renewal_fixture(tmp_path)
+    at = datetime(2026, 7, 22, 18, tzinfo=timezone.utc) if dated else None
+    incident = SignInRequired("invalid_grant", at)
+    reports = {source.id: incident}
+
+    async def read(_bindings):
+        return reports.copy()
+
+    adapter.subscription_sign_in_required = read
+
+    async def status():
+        return (await service.read_sources())[0]["state"]["status"]
+
+    assert await status() == "needs_action"
+    result = await service.probe_source(source.id, {"model": source.models[0].id})
+    assert result["reachable"] and await status() == "standby"
+    snapshot = store.config.to_payload()
+    service, store, _ = _service(tmp_path, adapter)
+    store.config = ModelHubConfig.from_payload(snapshot)
+    reports.clear()  # An unreachable engine or missing row is not a positive clear.
+    assert await status() == "standby"
+    reports[source.id] = incident
+    assert await status() == "standby"
+    if new_evidence == "same_ref_reauth":
+        service._mark_source_unverified(store.config.sources[0])
+    elif new_evidence == "clear_then_repeat":
+        reports[source.id] = None
+        assert await status() == "standby"
+        reports[source.id] = incident
+    else:
+        reports[source.id] = SignInRequired("refresh_token_expired", at)
+    assert await status() == "needs_action"
+    assert len([e for e in service.events.list() if e["kind"] == "recover"]) == 1
+
+
+@pytest.mark.parametrize("change", ["duplicate", "fresh"])
+async def test_renewal_observed_during_manual_test_competes_only_if_new(tmp_path, change):
+    from core.handlers.model_hub.adapter import SignInRequired
+
+    service, store, adapter, source = _v8_renewal_fixture(tmp_path)
+    first = SignInRequired("invalid_grant", None)
+    report = first
+
+    async def read(_bindings):
+        return {source.id: report}
+
+    adapter.subscription_sign_in_required = read
+    await service.read_sources()
+    invoke = adapter.invoke
+
+    async def while_admitted(*args, **kwargs):
+        nonlocal report
+        handle = await invoke(*args, **kwargs)
+        if change == "fresh":
+            report = SignInRequired("refresh_token_expired", None)
+        await service.read_sources()
+        return handle
+
+    adapter.invoke = while_admitted
+    result = await service.probe_source(source.id, {"model": source.models[0].id})
+    assert result["reachable"]
+    assert store.config.sources[0].state.status == ("standby" if change == "duplicate" else "needs_action")
+    assert len([e for e in service.events.list() if e["kind"] == "recover"]) == (change == "duplicate")
 
 
 @pytest.mark.asyncio

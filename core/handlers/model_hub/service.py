@@ -824,10 +824,11 @@ class UnavailableEngineAdapter:
 
     async def subscription_renewal_mark(
         self, source_id: str, vendor: str, credential_ref: str, identity: str, *, confirm: bool = False,
+        receipt: str | None = None, observed_clear: bool = False, acknowledge: bool = False,
     ) -> bool:
         return False
 
-    async def subscription_sign_in_required(self, bindings: Mapping[str, tuple[str, str]]) -> dict[str, SignInRequired]:
+    async def subscription_sign_in_required(self, bindings: Mapping[str, tuple[str, str]]) -> dict[str, SignInRequired | None]:
         return {}
 
     async def subscription_quota(self, source_id: str, vendor: str, credential_ref: str) -> dict[str, Any]:
@@ -1795,6 +1796,8 @@ class ModelHubService:
         self._local_fetch_engine = None
         self._next_settlement_generation = PRE_ATTEMPT_SETTLEMENT_GENERATION
         self._latest_source_attempt_generation: dict[str, int] = {}
+        self._latest_manual_test: dict[str, int] = {}
+        self._renewal_read_lock = asyncio.Lock()
         self._source_attempt_identities: dict[str, tuple | None] = {}
         self._engine_synced = False
         self._engine_preparation_failed = False
@@ -4389,7 +4392,8 @@ class ModelHubService:
         )
 
     async def read_sources(self) -> list[dict]:
-        await self._reconcile_subscription_sign_in()
+        async with self._renewal_read_lock:
+            await self._reconcile_subscription_sign_in()
         self.request_inventory_refresh()
         return self.list_sources()
 
@@ -4414,10 +4418,22 @@ class ModelHubService:
             for source_id, report in reports.items():
                 config = self.store.load()
                 current = next((s for s in config.sources if s.id == source_id), None)
-                if (
-                    current is not None and identities.get(source_id) == source_identity(current)
-                    and await self._confirmed_subscription_expiry(current, confirm=True)
-                ):
+                if current is None or identities.get(source_id) != source_identity(current):
+                    continue
+                mark = getattr(self.adapter, "subscription_renewal_mark", None)
+                if not callable(mark):
+                    continue
+                binding = (source_id, current.vendor, current.credential_ref, identity_digest(current))
+                if report is None:
+                    await mark(*binding, observed_clear=True)
+                    continue
+                timestamp = report.occurred_at.astimezone(timezone.utc).isoformat() if report.occurred_at else ""
+                receipt = f"{report.provider_code or ''}|{timestamp}"
+                newly_observed = await mark(*binding, confirm=True, receipt=receipt)
+                # Retry a failed configuration save on a repeat, but don't let a
+                # reread of a blocker already on disk outrank an in-flight Test.
+                repair = not newly_observed and current.state.detail_key != "models.source.needs_action.oauth_expired"
+                if newly_observed or (repair and await mark(*binding)):
                     self._latest_source_attempt_generation[source_id] = self._mint_settlement_generation()
                     await self._write_source_blocker_locked(
                         config, current, backend="system", model_id=None, reason="credential_expired",
@@ -9875,7 +9891,7 @@ class ModelHubService:
             consume=drain,
             timeout=_SOURCE_PROBE_TIMEOUT_SECONDS,
         )
-        succeeded = outcome.kind is RawOutcomeKind.SUCCESS
+        succeeded = self._verified_source_test(outcome, source.id, model_id)
         return {
             "source_id": source.id,
             "model_id": model_id,
@@ -9884,6 +9900,10 @@ class ModelHubService:
             "latency_ms": elapsed_ms,
             "error": None if succeeded else self._test_call_failure(outcome),
         }
+
+    @classmethod
+    def _verified_source_test(cls, outcome: RawCallOutcome, source_id: str, model_id: str) -> bool:
+        return cls._verified_recovery_outcome(outcome) and (outcome.source_id, outcome.model_id) == (source_id, model_id)
 
     def _test_call_failure(self, outcome: RawCallOutcome) -> str:
         """A failed user test call's detail key, for display only: it blocks nothing and changes no route state."""
@@ -9945,12 +9965,9 @@ class ModelHubService:
                     # Ordered at admission but not reserved: a failed test must
                     # not displace another attempt's verdict, while a successful
                     # one supersedes attempts admitted before it.
-                    if source.state.detail_key == _REVOKED_DETAIL:
-                        # Only the latest Test of a blocked grant may restore it,
-                        # even if a newer Test failed and left no health write.
-                        attempt_generation = self._reserve_settlement_generation(source.id, source=source)
-                    else:
-                        attempt_generation = self._mint_settlement_generation()
+                    # Fence older Tests without displacing real in-flight inference on a failed Test.
+                    attempt_generation = self._mint_settlement_generation()
+                    self._latest_manual_test[source.id] = attempt_generation
                     release_owner()
 
                 try:
@@ -9989,17 +10006,11 @@ class ModelHubService:
             try:
                 if source is not None and outcome is not None:
                     # The explicit test is the retry a cooldown waits for.
-                    if (
-                        self._verified_recovery_outcome(outcome)
-                        and (outcome.source_id, outcome.model_id) == (source.id, model_id)
-                    ):
+                    if self._verified_source_test(outcome, source.id, model_id):
                         await self._record_recovery_success(
                             source.id, attempt_generation, backend="system", model_id=model_id,
                             tested_source=source,
                         )
-                    await self._verify_successful_source(
-                        source.id, source.credential_ref, source.verification_pending, outcome,
-                    )
             finally:
                 try:
                     if handle is not None:
@@ -11042,37 +11053,42 @@ class ModelHubService:
         async with self._mutation_lock:
             config = self.store.load()
             source = next((item for item in config.sources if item.id == source_id), None)
-            if (
-                source is None or not self._settlement_current(source, generation)
-                or source.supply_channel != "hub"
-                or (tested_source is not None and source_identity(tested_source) != source_identity(source))
-            ):
+            if source is None or generation is None or source.supply_channel != "hub":
                 return
-            # Only the saved Source's own manual Test can disprove a legacy
-            # revoked mark; neither routine traffic nor another grant can.
-            tested_revocation = (
-                tested_source is not None and tested_source.state == source.state
-                and source.state.status == "needs_action" and source.state.detail_key == _REVOKED_DETAIL
-            )
-            if tested_revocation and await self._confirmed_subscription_expiry(source, check_grant=True):
+            if tested_source is not None:
+                if (
+                    source_identity(tested_source) != source_identity(source)
+                    or tested_source.state != source.state
+                    or generation != self._latest_manual_test.get(source_id)
+                    or generation < self._latest_source_attempt_generation.get(source_id, generation)
+                    or not any(model.id == model_id and not model.retired for model in source.models)
+                ):
+                    return
+                self._source_attempt_identities[source_id] = source_identity(source)
+                mark = getattr(self.adapter, "subscription_renewal_mark", None)
+                if source.kind == "subscription" and callable(mark):
+                    await mark(source.id, source.vendor, source.credential_ref, identity_digest(source), acknowledge=True)
+            elif not self._settlement_current(source, generation) or source.state.status in {"needs_action", "error"}:
                 return
-            if source.state.status in {"needs_action", "error"} and not tested_revocation:
-                return
+            tested_blocker = tested_source is not None and source.state.status in {"needs_action", "error", "cooldown"}
+            verified_pending = tested_source is not None and source.verification_pending == tested_source.verification_pending and bool(source.verification_pending)
             # A current success outranks every attempt admitted before it.
             self._latest_source_attempt_generation[source_id] = generation
             recovered = self.recovery.succeeded(source)
-            if tested_revocation or (recovered and source.state.status == "cooldown"):
-                updated = self._replace_source(
-                    config, replace(source, state=ModelHubSourceStateConfig(status="standby")),
-                )
+            lift_blocker = tested_blocker or (recovered and source.state.status == "cooldown")
+            if lift_blocker or verified_pending:
+                updated = self._replace_source(config, replace(
+                    source, state=ModelHubSourceStateConfig(status="standby") if lift_blocker else source.state,
+                    verification_pending=None if verified_pending else source.verification_pending,
+                ))
                 try:
                     persisted = await self._save_runtime_config(config, updated)
-                    if tested_revocation:
+                    if tested_blocker:
                         recovered = persisted
                 except OSError:
                     # Inference is authoritative; the policy remembers exactly
                     # which stale persisted cooldown must not be imported again.
-                    if tested_revocation:
+                    if tested_blocker:
                         recovered = False
                     logger.warning("Could not persist Model Hub recovered state")
             if recovered:

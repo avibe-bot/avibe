@@ -1431,8 +1431,15 @@ closed live key and validates only as `channel: hub`, `reachable: false`, and
 It never reports the removed persistent network/timeout cooldown keys.
 
 The independently selected saved-Source model test (`probe_source`) is not an
-Agent probe or recovery request: it calls once without changing Source health
-or scheduling retry. Its legacy `models.source.cooldown.network` and
+Agent probe or recovery request. It calls once. Only protocol-verified success on the
+selected model and still-current grant can clear Source-wide health and pending verification;
+failed Tests, including unrecognized HTTP 200 responses, change neither. A later grant or
+blocker wins. A Test never verifies other models, efforts, hosted tools, or token renewal.
+For Hub subscriptions, it acknowledges only the exact previously observed terminal renewal
+warning of that grant. An identical observation (even undated) stays acknowledged across
+reads and restarts. A different receipt, or a fresh positive after a bound explicit clear,
+is new evidence. Missing inventory is not a clear. The engine cannot distinguish two
+identical incidents without an observable transition. Its legacy `models.source.cooldown.network` and
 `models.source.cooldown.timeout` error identities remain display-only results,
 not persisted cooldowns. It must not use the live backoff copy that promises
 a forthcoming retry. This distinction is explicit at the shared probe-result
