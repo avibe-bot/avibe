@@ -10,6 +10,27 @@ struct HealthDeviceIdentity: Codable, Equatable {
     let deviceID: String
     let credential: String
     var websiteDataStoreID: UUID? = nil
+
+    /// A device that exists only on a device link (#4510 D7, part b): its
+    /// phone was never paired on the legacy paths, so it has no legacy
+    /// bearer. Its `credential` is this marker, never a bearer: every legacy
+    /// path refuses it, and it never becomes an Authorization header.
+    static let linkOnlyPrefix = "link-only:"
+
+    var isLinkOnly: Bool { Self.isLinkOnly(credential: credential) }
+
+    static func isLinkOnly(credential: String) -> Bool { credential.hasPrefix(linkOnlyPrefix) }
+
+    static func linkOnly(
+        installationID: String, accountID: String, instanceID: String, instanceName: String, origin: String,
+        deviceID: String, websiteDataStoreID: UUID?
+    ) -> HealthDeviceIdentity {
+        HealthDeviceIdentity(
+            installationID: installationID, accountID: accountID, instanceID: instanceID, instanceName: instanceName,
+            origin: origin, deviceID: deviceID, credential: linkOnlyPrefix + deviceID,
+            websiteDataStoreID: websiteDataStoreID
+        )
+    }
 }
 
 protocol HealthCredentialStoring {
@@ -146,6 +167,16 @@ struct HealthSyncState: Codable {
     var channelReconcilePending: Bool?
     /// After adoption, the one fresh recent window, until it is queued.
     var channelFreshWindowOwed: Bool?
+    /// The scope the person approved for a consent sent over the link and not
+    /// yet answered (#4510 D7, part b): written before the consent goes out,
+    /// so a lost answer is reconciled by the next manifest naming the grant.
+    /// Never widened from what the instance reports.
+    var channelIntent: HealthChannelIntent?
+}
+
+struct HealthChannelIntent: Codable, Equatable {
+    let requestID: String
+    let metrics: [String]
 }
 
 /// Only health sync owns this directory; no payload is placed in app groups.
