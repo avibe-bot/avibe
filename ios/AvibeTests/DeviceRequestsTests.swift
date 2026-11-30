@@ -56,7 +56,7 @@ final class DeviceRequestsTests: XCTestCase {
     private func record(_ instance: String, _ origin: String, _ bearer: String) -> DeviceLinkRecord {
         DeviceLinkRecord(
             accountID: "account-1", instanceID: instance, origin: origin, installationID: "installation",
-            current: DeviceLinkCredential(bearer: bearer, deviceID: "dev_1", linkEpoch: 3, shellVersion: "2.0 (100)"),
+            current: DeviceLinkCredential(bearer: bearer, deviceID: "dev_1", linkEpoch: testEpoch(3), shellVersion: "2.0 (100)"),
             candidate: nil
         )
     }
@@ -68,7 +68,7 @@ final class DeviceRequestsTests: XCTestCase {
         case .result: return DeviceChannelResponse(status: 200, body: ["state": "done"], retryAfter: nil)
         case .manifest:
             return DeviceChannelResponse(status: 200, body: [
-                "device_channel": 1, "device_id": "dev_1", "link_epoch": 3, "accepted_at": "2026-11-29T10:00:00Z",
+                "device_channel": 1, "device_id": "dev_1", "link_epoch": testEpoch(3), "accepted_at": "2026-11-29T10:00:00Z",
             ], retryAfter: nil)
         default: return DeviceChannelResponse(status: 200, body: ["requests": []], retryAfter: nil)
         }
@@ -105,7 +105,7 @@ final class DeviceRequestsTests: XCTestCase {
     ) -> [String: Any] {
         var body: [String: Any] = [
             "id": id, "operation": operation, "instance_id": instance, "device_id": "dev_1",
-            "link_epoch": 3, "session_id": "ses123", "generation": 1, "lease_token": lease,
+            "link_epoch": testEpoch(3), "session_id": "ses123", "generation": 1, "lease_token": lease,
             "deadline_at": "2026-11-30T10:00:00Z", "lease_expires_at": "2026-11-30T08:00:00Z",
             "args": ["title": "Stretch", "fire_at": "2026-11-30T09:00:00Z", "time_zone": "Asia/Shanghai"],
         ]
@@ -170,7 +170,9 @@ final class DeviceRequestsTests: XCTestCase {
         healthNoItem["item_id"] = nil
         XCTAssertNil(DeviceRequestClaim.parse(healthNoItem, link: link))
         for (key, value) in [
-            ("instance_id", "instance-2" as Any), ("device_id", "dev_2"), ("link_epoch", 4),
+            ("instance_id", "instance-2" as Any), ("device_id", "dev_2"), ("link_epoch", testEpoch(4)),
+            // A number is no epoch, however it matches.
+            ("link_epoch", 3), ("link_epoch", NSNull()), ("link_epoch", ["e": 3]),
             ("operation", "alarm.snooze"), ("lease_token", ""), ("deadline_at", "tomorrow"), ("lease_expires_at", "soon"), ("id", "../x"),
             ("generation", -1), ("args", "x"), ("generation", 1.5), ("link_epoch", 3.0), ("generation", true),
             // A new create's request ID is its item ID.
@@ -580,7 +582,7 @@ final class DeviceRequestsTests: XCTestCase {
             var record = record
             if record.instanceID == "instance-1", let current = record.current {
                 record.current = DeviceLinkCredential(
-                    bearer: current.bearer, deviceID: current.deviceID, linkEpoch: 4, shellVersion: current.shellVersion
+                    bearer: current.bearer, deviceID: current.deviceID, linkEpoch: testEpoch(4), shellVersion: current.shellVersion
                 )
             }
             return record
@@ -826,7 +828,7 @@ final class DeviceRequestsTests: XCTestCase {
         channel.respond = { request in
             guard request.path == .manifest else { return Self.ordinary(request) }
             return DeviceChannelResponse(
-                status: 200, body: ["device_channel": 1, "device_id": "dev_other", "link_epoch": 3], retryAfter: nil
+                status: 200, body: ["device_channel": 1, "device_id": "dev_other", "link_epoch": testEpoch(3)], retryAfter: nil
             )
         }
         let loop = makeLoop()
@@ -893,7 +895,7 @@ final class DeviceRequestsTests: XCTestCase {
                 return DeviceChannelResponse(status: 503, body: nil, retryAfter: 1)
             }
             return DeviceChannelResponse(status: 200, body: [
-                "device_channel": 1, "device_id": "dev_1", "link_epoch": 5,
+                "device_channel": 1, "device_id": "dev_1", "link_epoch": testEpoch(5),
             ], retryAfter: nil)
         }
         let loop = makeLoop()
@@ -904,11 +906,11 @@ final class DeviceRequestsTests: XCTestCase {
         // instance-2 is linked anew meanwhile (a redeem confirms it) and its
         // first manifest fails.
         var relinked = record("instance-2", two, newBearer)
-        relinked.current = DeviceLinkCredential(bearer: newBearer, deviceID: "dev_1", linkEpoch: 5, shellVersion: "2.0 (100)")
+        relinked.current = DeviceLinkCredential(bearer: newBearer, deviceID: "dev_1", linkEpoch: testEpoch(5), shellVersion: "2.0 (100)")
         store.records = [store.records[0], relinked]
         let fresh = try XCTUnwrap(links.confirmationUse(accountID: "account-1", instanceID: "instance-2"))
-        XCTAssertEqual(fresh.linkEpoch, 5)
-        links.confirm(fresh, epoch: 5)
+        XCTAssertEqual(fresh.linkEpoch, testEpoch(5))
+        links.confirm(fresh, epoch: testEpoch(5))
         open = "instance-2"
         await loop.linked(instanceID: "instance-2")
 
@@ -987,7 +989,7 @@ final class DeviceRequestsTests: XCTestCase {
         // A reply about another device is no answer, whatever was cached.
         channel.respond = { request in
             request.path == .manifest
-                ? DeviceChannelResponse(status: 200, body: ["device_channel": 1, "device_id": "dev_other", "link_epoch": 3], retryAfter: nil)
+                ? DeviceChannelResponse(status: 200, body: ["device_channel": 1, "device_id": "dev_other", "link_epoch": testEpoch(3)], retryAfter: nil)
                 : Self.ordinary(request)
         }
         let stale = await loop.refreshedHealth(accountID: "account-1", instanceID: "instance-1")
@@ -1110,7 +1112,7 @@ final class DeviceRequestsTests: XCTestCase {
         store.records = store.records.map { record in
             var record = record
             if record.instanceID == "instance-1" {
-                record.current = DeviceLinkCredential(bearer: "renewed-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", deviceID: "dev_1", linkEpoch: 3, shellVersion: "2.0 (100)")
+                record.current = DeviceLinkCredential(bearer: "renewed-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", deviceID: "dev_1", linkEpoch: testEpoch(3), shellVersion: "2.0 (100)")
             }
             return record
         }
@@ -1124,7 +1126,7 @@ final class DeviceRequestsTests: XCTestCase {
         channel.respond = { request in
             guard request.path == .manifest else { return Self.ordinary(request) }
             return DeviceChannelResponse(status: 200, body: [
-                "device_channel": 1, "device_id": "dev_1", "link_epoch": 23, "grant_id": "0123456789abcdef0123456789abcdef",
+                "device_channel": 1, "device_id": "dev_1", "link_epoch": testEpoch(23), "grant_id": "0123456789abcdef0123456789abcdef",
             ], retryAfter: nil)
         }
         await loop.manifestChanged()
@@ -1135,7 +1137,7 @@ final class DeviceRequestsTests: XCTestCase {
         channel.respond = { request in
             guard request.path == .manifest else { return Self.ordinary(request) }
             return DeviceChannelResponse(status: 200, body: [
-                "device_channel": 1, "device_id": "dev_1", "link_epoch": 3, "grant_id": grant,
+                "device_channel": 1, "device_id": "dev_1", "link_epoch": testEpoch(3), "grant_id": grant,
             ], retryAfter: nil)
         }
         let before = channel.requests.count
@@ -1182,7 +1184,7 @@ final class DeviceRequestsTests: XCTestCase {
             }
             let grant = request.origin == self.one ? "0123456789abcdef0123456789abcdef" : "NOT-HEX"
             return DeviceChannelResponse(status: 200, body: [
-                "device_channel": 1, "device_id": "dev_1", "link_epoch": 3, "accepted_at": "2026-11-29T10:00:00Z",
+                "device_channel": 1, "device_id": "dev_1", "link_epoch": testEpoch(3), "accepted_at": "2026-11-29T10:00:00Z",
                 "grant_id": grant, "history": ["oldest": "2025-01-01"],
             ], retryAfter: nil)
         }

@@ -27,10 +27,12 @@ from core.agent_core.tools.edit_diff import (
     apply_edits,
     display_diff,
 )
+from core.live_database_files import LiveDatabaseRead, require_non_database_file
 from core.agent_core.tools.paths import (
     NotRegularFile,
     errno_name,
     file_mutation_lock,
+    database_refusal,
     open_regular,
     read_at_most,
     resolve_to_cwd,
@@ -232,7 +234,10 @@ class EditTool:
                 return error_result("Operation aborted")
             # Pi's access check, extended to every kind of file and checked without opening it (a FIFO would block).
             try:
+                await asyncio.to_thread(require_non_database_file, absolute)
                 kind = target_kind(absolute)
+            except LiveDatabaseRead as exc:
+                return error_result(database_refusal(exc, 'edit', path))
             except OSError as exc:
                 return error_result(f"Could not edit file: {path}. Error code: {errno_name(exc)}.")
             if kind == "directory":
@@ -280,6 +285,8 @@ class EditTool:
             except NotRegularFile as exc:
                 detail = "Error code: EISDIR." if exc.kind == "directory" else "It is not a regular file."
                 return error_result(f"Could not edit file: {path}. {detail}")
+            except LiveDatabaseRead as exc:
+                return error_result(database_refusal(exc, 'edit', path))
             except OSError as exc:
                 return error_result(f"Could not edit file: {path}. Error code: {errno_name(exc)}.")
 
