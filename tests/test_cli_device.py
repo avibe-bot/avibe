@@ -91,7 +91,7 @@ def test_success_and_error_use_the_standard_envelope(monkeypatch, capsys):
         ("alarm", {"operation": "alarm.cancel", "state": "waiting_for_device", "notified": False},
          "stays set until My iPhone receives the cancel"),
         ("alarm", {"operation": "alarm.cancel", "state": "expired", "notified": False},
-         "expired before it started the removal, so the item keeps its state"),
+         "expired before it started the removal, so the item keeps its state: see `vibe device alarm list`"),
         ("alarm", {"operation": "alarm.create", "state": "declined", "reason": "permission_denied", "notified": True},
          "iOS Settings > Avibe"),
         ("reminder", {"operation": "reminder.create", "state": "failed", "reason": "app_update_required",
@@ -100,7 +100,7 @@ def test_success_and_error_use_the_standard_envelope(monkeypatch, capsys):
          "chooses in iOS what to share"),
         ("alarm", {"operation": "alarm.create", "state": "done", "notified": True}, None),
         ("alarm", {"operation": "alarm.create", "state": "canceled", "notified": False},
-         "check `vibe device alarm list` before telling the user it is gone"),
+         "check `vibe device alarm list` before telling the user whether it is still there"),
         ("alarm", {"operation": "alarm.create", "state": "failed", "notified": False},
          "may have set it anyway: check `vibe device alarm list`"),
         ("reminder", {"operation": "reminder.create", "state": "expired", "notified": True},
@@ -470,3 +470,37 @@ def test_withdrawing_a_create_the_phone_already_claimed_does_not_say_it_is_gone(
     _code, body, _ = run(monkeypatch, capsys, "vibe device request cancel dreq_1", service)
     assert "gone only when that removal is done" in body["request"]["next"]
     assert "stays set until" in body["cleanup_request"]["next"]
+
+
+#: Reasons the service sets with each terminal state of an alarm or reminder request.
+TIMED_REASONS = {
+    "declined": (None, "user_denied", "permission_denied"),
+    "failed": (None, "unsupported", "failed", "stale_context", "app_update_required"),
+    "expired": (None, "expired", "deadline_elapsed"),
+    "canceled": (None, "withdrawn", "cancelled", "link_revoked"),
+}
+CLAIMS_ABSENT = ("nothing is on", "nothing was set", "is gone", "was removed", "it is removed", "did not happen")
+CLAIMS_SET = (" it is set", "is still set")
+
+
+def test_terminal_texts_claim_no_more_about_the_phone_than_the_service_knows():
+    """For every terminal alarm/reminder request, the next asserts absence or presence only where the service
+    established it (ITEM_AFTER, from device_request_store._end), and points to the list where it is unknown."""
+
+    assert {verb for verb, _state in cli_device.ITEM_AFTER} == {"create", "cancel"}
+    for capability in (cli_device.ALARM, cli_device.REMINDER):
+        for (verb, state), possible in cli_device.ITEM_AFTER.items():
+            for reason in TIMED_REASONS.get(state, (None,)):
+                for notified in (True, False):
+                    request = {"operation": f"{capability.name}.{verb}", "capability": capability.name,
+                               "state": state, "notified": notified, "device": "My iPhone",
+                               **({"reason": reason} if reason else {})}
+                    text = (cli_device.next_for_request(capability, request) or "").lower()
+                    claims = re.sub(r"whether [^.:;,]*", "", text)  # "check whether it is set" asserts nothing
+                    where = (capability.name, verb, state, reason)
+                    if possible != {"absent"}:
+                        assert not any(claim in claims for claim in CLAIMS_ABSENT), (where, text)
+                    if possible != {"set"}:
+                        assert not any(claim in claims for claim in CLAIMS_SET), (where, text)
+                    if "unknown" in possible and reason in (None, "link_revoked"):
+                        assert f"vibe device {capability.name} list" in text, (where, text)

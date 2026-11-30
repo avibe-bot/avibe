@@ -163,9 +163,11 @@ _TIMED_REQUEST_NEXT = {
         "This Session is called back when it ends; it is not set yet."
     ),
     "waiting_for_user": "The user confirms on {device}. This Session is called back when it ends; it is not set yet.",
-    "declined": "The user declined on {device}. Do not ask again unless they bring it up.",
-    # A create the phone had already claimed is also withdrawn, with a removal sent after it, so this cannot
-    # promise the item is absent; `present` says more when the removal is in the same output.
+    # Terminal texts claim no more about the phone than ITEM_AFTER allows (tests/test_cli_device.py).
+    "create:declined": (
+        "The user declined on {device}. Do not ask again unless they bring it up; if they ask whether it was set, "
+        "check `vibe device {capability} list`."
+    ),
     # A failed or expired create can still have left an item on the phone (the service marks it unknown).
     "create:failed": (
         "It did not go through, but {device} may have set it anyway: check `vibe device {capability} list` before "
@@ -175,9 +177,11 @@ _TIMED_REQUEST_NEXT = {
         "Nobody confirmed it in time. {device} may still have set it: check `vibe device {capability} list` "
         "before telling the user nothing is set; ask again only if they want."
     ),
+    # A create the phone had already claimed is also withdrawn, with a removal sent after it, so this cannot
+    # promise the item is absent; `present` says more when the removal is in the same output.
     "create:canceled": (
         "Withdrawn. If {device} had already received it, a removal follows: check `vibe device {capability} "
-        "list` before telling the user it is gone."
+        "list` before telling the user whether it is still there."
     ),
     "cancel:waiting_for_device": (
         "It stays set until {device} receives the cancel. Ask the user to open Avibe on {device} if they want "
@@ -190,10 +194,42 @@ _TIMED_REQUEST_NEXT = {
         "It stays set until {device} receives the cancel; a notification was sent there. This Session is "
         "called back when it ends."
     ),
-    "cancel:expired": (
-        "This cancel attempt expired before it started the removal, so the item keeps its state (set or "
-        "unknown in its list). Run the same cancel again if the user still wants it gone."
+    "link_revoked": (
+        "This request was dropped because the phone's connection to Avibe ended, so whether it is on {device} is "
+        "unknown: check `vibe device {capability} list`. Tell the user, and ask before using another linked phone."
     ),
+    "cancel:declined": (
+        "{device} did not confirm the removal, so whether it remains is unknown: check `vibe device {capability} list` "
+        "and tell the user."
+    ),
+    "cancel:failed": (
+        "The removal did not complete, so it may still be on {device}: check `vibe device {capability} list` and "
+        "tell the user; run the same cancel again only if they want."
+    ),
+    "cancel:canceled": (
+        "This cancel was withdrawn, so the item keeps its state: check `vibe device {capability} list` before "
+        "telling the user whether it is set."
+    ),
+    "cancel:expired": (
+        "This cancel attempt expired before it started the removal, so the item keeps its state: see "
+        "`vibe device {capability} list`. Run the same cancel again if the user still wants it removed."
+    ),
+}
+
+
+#: What an alarm or reminder can be on the phone after its request ends, as storage/device_request_store.py
+#: (``_end``) records it. The ``next`` for each claims no more than this: tests/test_cli_device.py holds the rule.
+ITEM_AFTER = {
+    ("create", "done"): {"set"},
+    ("create", "declined"): {"absent", "unknown"},
+    ("create", "failed"): {"absent", "unknown"},
+    ("create", "expired"): {"absent", "unknown"},
+    ("create", "canceled"): {"absent", "unknown"},
+    ("cancel", "done"): {"absent"},
+    ("cancel", "declined"): {"unknown"},
+    ("cancel", "failed"): {"unknown"},
+    ("cancel", "expired"): {"set", "unknown"},
+    ("cancel", "canceled"): {"set", "unknown"},
 }
 
 
