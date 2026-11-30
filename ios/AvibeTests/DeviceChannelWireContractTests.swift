@@ -156,6 +156,7 @@ final class DeviceChannelWireContractTests: XCTestCase {
         "push_health_connect": "push parser is added by #4628",
         "error_409_link_changed": "redeem answers it as 'ineligible' until the wire-refusals PR gives it its own reason; tested there",
         "error_409_claim_mismatch": "a result's lease mismatch is retained by the wire-refusals PR; tested there",
+        "error_410_request_terminal_stale_lease": "a stale lease on a terminal request: settled by the wire-refusals PR; tested there",
         "error_410_request_terminal_result": "a terminal 410 on a result settles in the wire-refusals PR; tested there",
     ]
 
