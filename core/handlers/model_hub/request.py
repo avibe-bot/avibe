@@ -48,6 +48,7 @@ class ModelHubRequest(dict[str, Any]):
         primary_origin: HopOrigin | None = None,
         pinned_hop: tuple[str, str | None] | None = None,
         pin_identity_claim: Callable[[str, bool], bool] | None = None,
+        source_probe: bool = False,
         speed: str | None = None,
         thread_calls: frozenset[tuple[str,str]] = frozenset(),
     ) -> None:
@@ -68,6 +69,7 @@ class ModelHubRequest(dict[str, Any]):
         self.pin_identity_claim = pin_identity_claim
         # The turn's processing tier: ``"fast"`` asks each attempt for its
         # vendor's fast tier where that exact hop offers one (fast_mode.py).
+        self.source_probe = source_probe  # local-only; not part of the wire payload
         self.speed = speed
         self.thread_calls = thread_calls
 
@@ -78,6 +80,7 @@ class ModelHubRequest(dict[str, Any]):
             payload, protocol=self.protocol, headers=self.headers,
             primary_origin=self.primary_origin, pinned_hop=self.pinned_hop,
             pin_identity_claim=self.pin_identity_claim, speed=self.speed, thread_calls=self.thread_calls,
+            source_probe=self.source_probe,
         )
 
 

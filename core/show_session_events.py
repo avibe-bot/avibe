@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, select, tuple_, update
 
 from config import paths
 from config.v2_config import V2Config
@@ -474,11 +474,7 @@ class ShowSessionEventStore:
                 ).scalar_one_or_none()
                 if anchor is not None:
                     query = query.where(
-                        (show_session_events.c.created_at > anchor)
-                        | (
-                            (show_session_events.c.created_at == anchor)
-                            & (show_session_events.c.id > after_id)
-                        )
+                        tuple_(show_session_events.c.created_at, show_session_events.c.id) > (anchor, after_id)
                     )
             query = query.order_by(show_session_events.c.created_at.asc(), show_session_events.c.id.asc()).limit(
                 effective_limit

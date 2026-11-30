@@ -122,7 +122,7 @@ def test_provider_auth_refusal_copy_does_not_assert_revocation(tmp_path, languag
     source = _source('src_auth0001', (MODEL,))
     service, _store, adapter = _service(tmp_path, _loaded_catalog_config('claude', MODEL, source))
     adapter.outcomes.append(RawCallOutcome(
-        kind=RawOutcomeKind.HTTP_ERROR, http_status=status, error_code=None,
+        kind=RawOutcomeKind.HTTP_ERROR, http_status=status, error_code='api_key_revoked' if status == 403 else None,
         redacted_message=None, stream_started=False, model_id=MODEL, source_id=source.id,
     ))
     with pytest.raises(ModelHubError) as raised:

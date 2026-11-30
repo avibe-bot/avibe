@@ -59,6 +59,7 @@ export function BotHoldProvider({ children }: { children: ReactNode }) {
     // The system taking the press (blur, background, a lost pointer) keeps what was heard, as the
     // composer's hold does: the card offers to send, retry, or discard it.
     onSystemInterrupt: 'interrupt',
+    holdSurface: 'bot_avatar',
   });
   // A Bot does not move under the avatar being held (D13), nor while its take waits on the reader.
   useBotOrderHold(hold.phase !== 'idle');

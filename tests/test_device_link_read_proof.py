@@ -68,6 +68,70 @@ def validated(cfg):
         return proof.validate_schedule_proof_locked(cfg, reg)
 
 
+def test_decision_shares_provider_wall_sample(channel):
+    from core.handlers.device_schedule_admission import Admission
+    cfg, _, _ = channel
+    enroll(channel)
+    assert proof.prepare_schedule_proof()
+    p = validated(cfg)
+    cutoff = p.witness_idle_until
+    decision = Admission()
+    decision.bearer_until = decision.idle_until = decision.first_deadline = cutoff
+    decision.push_deadline = cutoff + 5
+    samples = iter([cutoff - .25, cutoff])
+    decide = lambda: decision.decide(wall=lambda:next(samples), monotonic=lambda:p.verified+1, proof=p, started=p.verified)
+    assert decide() == cutoff - .25 and decision.ttl == 5
+    with pytest.raises(MobileError, match='instance_eligibility_unavailable'):
+        decide()
+
+
+@pytest.mark.parametrize('dependency', ['witness', 'bearer', 'second-target'])
+def test_final_wall_before_activity_is_unavailable(channel, dependency):
+    from core.handlers.device_schedule_admission import Admission
+    cfg, _, _ = channel
+    enroll(channel)
+    assert proof.prepare_schedule_proof()
+    p = validated(cfg)
+    start = registry.idle_window_start(p.witness_idle_until)
+    decision = Admission()
+    if dependency == 'bearer':
+        decision.bearer_until = p.witness_idle_until + 10
+    if dependency == 'second-target':
+        decision.target(p.witness_idle_until)
+        decision.target(p.witness_idle_until + 10)
+    floor = start if dependency == 'witness' else start + 10
+    def decide(now):
+        return decision.decide(wall=lambda: now, monotonic=lambda: p.verified + 1, proof=p, started=p.verified)
+    assert decide(floor) == floor
+    with pytest.raises(MobileError, match='instance_eligibility_unavailable') as denied:
+        decide(floor - .25)
+    assert denied.value.status == 503
+
+
+@pytest.mark.parametrize('bad_seen', ['not-a-timestamp', -1, 2**60])
+def test_unusable_witness_time_is_no_proof(channel, bad_seen):
+    cfg, _, _ = channel
+    enroll(channel)
+    assert proof.prepare_schedule_proof() and validated(cfg)
+    with get_cached_sqlite_engine().begin() as db:
+        db.execute(registry.links.update().values(last_seen=bad_seen))
+    assert validated(cfg) is None
+
+
+def test_refresh_selects_usable_witness_without_substituting_on_validation(channel):
+    cfg, viewer, calls = channel
+    enroll(channel)
+    assert proof.prepare_schedule_proof() and validated(cfg).witness_device == 'phone'
+    with get_cached_sqlite_engine().begin() as db:
+        sid = db.execute(registry.sessions.select().where(registry.sessions.c.session_id==viewer[3])).mappings().one()
+        db.execute(registry.sessions.insert().values({**dict(sid), 'session_id':'signed-second', 'device_id':'second'}))
+    enroll((cfg, (*viewer[:3], 'signed-second'), calls))
+    with get_cached_sqlite_engine().begin() as db:
+        db.execute(registry.links.update().where(registry.links.c.device_id=='phone').values(last_seen=2**60))
+    assert validated(cfg) is None
+    assert proof.prepare_schedule_proof() and validated(cfg).witness_device == 'second'
+
+
 def test_link_only_refresh_and_rotation_never_open_health(channel, monkeypatch):
     cfg, _, calls = channel
     assert not mobile_store_path().exists()
@@ -238,16 +302,19 @@ def test_recorded_veto_brackets_schedule_admission(channel, monkeypatch, when):
     cfg, _, _ = channel
     enroll(channel)
     assert proof.prepare_schedule_proof()
-    select = links.base_admits
+    select = links.witness_idle_cutoff
+    samples = []
     def around_select(reg, record):
+        samples.append(tuple(record['witness']))
         if when == 'before_select':
             proof.observe('other')
         admitted = select(reg, record)
         if when == 'after_select':
             proof.observe('other')
         return admitted
-    monkeypatch.setattr(links, 'base_admits', around_select)
+    monkeypatch.setattr(links, 'witness_idle_cutoff', around_select)
     assert bool(validated(cfg)) is (when == 'after_admission')
+    assert len(samples) == 1
     if when == 'after_admission':
         proof.observe('other')
     assert validated(cfg) is None
@@ -358,8 +425,15 @@ def test_link_first_elects_only_one_health_followup(channel, store, monkeypatch,
 def test_witness_selection_is_scoped_index_range(channel):
     cfg, _, _ = channel
     with get_cached_sqlite_engine(read_only=True).connect() as db:
-        details = ' '.join(r[-1] for r in db.exec_driver_sql('EXPLAIN QUERY PLAN ' + links._WITNESS,
-            (device_binding(cfg), cfg.remote_access.vibe_cloud.instance_id, pairing_epoch(cfg), 0)))
+        seen = []
+        raw = db.connection.driver_connection
+        raw.set_trace_callback(seen.append)
+        try:
+            links._select(db, (cfg.remote_access.vibe_cloud.instance_id, pairing_epoch(cfg), device_binding(cfg)))
+        finally:
+            raw.set_trace_callback(None)
+        stmt, = [sql for sql in seen if 'FROM device_channel_links' in sql]
+        details = ' '.join(r[-1] for r in db.exec_driver_sql('EXPLAIN QUERY PLAN ' + stmt))
     assert ('SEARCH device_channel_links USING INDEX ix_dcl_proof_witness '
-            '(binding=? AND instance_id=? AND pairing_epoch=? AND revoked_at=? AND last_seen>?)') in details
+            '(binding=? AND instance_id=? AND pairing_epoch=? AND revoked_at=? AND last_seen>?') in details
     assert 'TEMP B-TREE' not in details

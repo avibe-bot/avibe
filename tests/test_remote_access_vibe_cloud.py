@@ -13,6 +13,7 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
 from sqlalchemy import func, select
 
+import vibe
 from config import paths
 from config.v2_config import AgentsConfig, PlatformsConfig, RemoteAccessConfig, RuntimeConfig, SlackConfig, UiConfig, V2Config
 from storage.db import create_sqlite_engine
@@ -1221,6 +1222,7 @@ def test_pair_rejects_backend_hostname_that_resolves_private(monkeypatch) -> Non
 
 
 def test_pair_uses_validated_backend_address_for_request(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(vibe, "__version__", "3.2.10rc2")
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     config = _config()
     config.remote_access.vibe_cloud.enabled = False
@@ -1232,6 +1234,7 @@ def test_pair_uses_validated_backend_address_for_request(monkeypatch, tmp_path) 
         captured["url"] = url
         captured["hostname"] = target.hostname
         captured["host_header"] = target.host_header
+        captured["local_version"] = payload["local_version"]
         captured["connect_host"] = target.connect_host
         return {
             "instance_id": "inst_123",
@@ -1258,6 +1261,7 @@ def test_pair_uses_validated_backend_address_for_request(monkeypatch, tmp_path) 
         "url": "https://backend.test/api/v1/pairing/redeem",
         "hostname": "backend.test",
         "host_header": "backend.test",
+        "local_version": "3.2.10rc2",
         "connect_host": "93.184.216.34",
     }
 
@@ -1760,7 +1764,19 @@ def test_observed_cloudflared_origin_service_uses_latest_mixed_log_format(monkey
     assert remote_access._observed_cloudflared_origin_service() == "http://127.0.0.1:5123"
 
 
-def test_report_runtime_status_posts_to_backend(monkeypatch, tmp_path) -> None:
+def test_prepared_redeem_request_records_installed_version(monkeypatch):
+    monkeypatch.setattr(vibe, "__version__", "3.2.10rc2")
+    monkeypatch.setattr(remote_access, "origin_service_for_pairing", lambda: "http://127.0.0.1:5123")
+    claim = remote_access._with_redeem_request({"session_secret": "fixture"}, "https://backend.test", "test", "key")
+    assert claim["redeem_request"]["local_version"] == "3.2.10rc2"
+
+
+@pytest.mark.parametrize(("installed", "reported"), [
+    ("3.2.10", "3.2.10"), ("3.2.10rc2", "3.2.10rc2"), (vibe.UNKNOWN_VERSION, "dev"),
+    ("1+" + "a" * 78, "1+" + "a" * 78), ("1+" + "a" * 79, "1+" + "a" * 75 + "..."),
+])
+def test_report_runtime_status_posts_to_backend(monkeypatch, tmp_path, installed, reported) -> None:
+    monkeypatch.setattr(vibe, "__version__", installed)
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     config = _config()
     cloud = config.remote_access.vibe_cloud
@@ -1788,7 +1804,7 @@ def test_report_runtime_status_posts_to_backend(monkeypatch, tmp_path) -> None:
             {
                 "instance_secret": "instance-secret",
                 "event": "stop",
-                "local_version": "dev",
+                "local_version": reported,
                 "ui_healthy": True,
                 "tunnel_running": False,
                 "cloudflared_found": True,

@@ -52,6 +52,7 @@ def test_asr_status_exposes_the_configured_file_limit(monkeypatch):
         "app_hold": True,
         "app_hold_main_at_touch": True,
         "app_hold_start_ms": None,
+        "mouse_hold_start_ms": None,
         "app_hold_prepare_at_touch": True,
         "client_message_id_hours": 24,
     }
@@ -65,6 +66,7 @@ def test_asr_status_exposes_the_configured_file_limit(monkeypatch):
         "app_hold": True,
         "app_hold_main_at_touch": True,
         "app_hold_start_ms": None,
+        "mouse_hold_start_ms": None,
         "app_hold_prepare_at_touch": True,
         "client_message_id_hours": 24,
     }
@@ -81,6 +83,7 @@ def test_asr_status_exposes_the_configured_file_limit(monkeypatch):
         "app_hold": False,
         "app_hold_main_at_touch": True,
         "app_hold_start_ms": None,
+        "mouse_hold_start_ms": None,
         "app_hold_prepare_at_touch": True,
         "client_message_id_hours": 24,
     }
@@ -97,6 +100,7 @@ def test_asr_status_exposes_the_configured_file_limit(monkeypatch):
         "app_hold": True,
         "app_hold_main_at_touch": False,
         "app_hold_start_ms": None,
+        "mouse_hold_start_ms": None,
         "app_hold_prepare_at_touch": True,
         "client_message_id_hours": 24,
     }
@@ -105,13 +109,18 @@ def test_asr_status_exposes_the_configured_file_limit(monkeypatch):
     # said as set, and a time out of 0..500 as null (the App's own default).
     config.audio_asr.app_hold_main_at_touch = True
     config.audio_asr.app_hold_start_ms = 80
+    config.audio_asr.mouse_hold_start_ms = 180
     config.audio_asr.app_hold_prepare_at_touch = False
     body = client.get("/api/asr/status").get_json()
     assert body["app_hold_start_ms"] == 80
+    assert body["mouse_hold_start_ms"] == 180
     assert body["app_hold_prepare_at_touch"] is False
     for out_of_range in (-1, 501):
         config.audio_asr.app_hold_start_ms = out_of_range
-        assert client.get("/api/asr/status").get_json()["app_hold_start_ms"] is None
+        config.audio_asr.mouse_hold_start_ms = out_of_range
+        out_body = client.get("/api/asr/status").get_json()
+        assert out_body["app_hold_start_ms"] is None
+        assert out_body["mouse_hold_start_ms"] is None
 
 
 def test_asr_transcribe_preserves_compatibility_timeout(monkeypatch):

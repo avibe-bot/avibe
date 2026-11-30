@@ -102,8 +102,9 @@ export type DevicesPageViewProps = DevicesPageActions & {
    *  every remote device. Null: nothing to sign out in bulk. */
   bulk?: 'other_sessions' | 'all_remote' | null;
   unlinkedHealth?: UnlinkedHealth[];
-  /** The owner only: whether synced Health history is kept on this Avibe. */
-  healthHistory?: boolean;
+  /** Whether synced Health history is kept on this Avibe: boolean when read, `null` when the read
+   *  failed (clearing is still available), omitted when clearing is unavailable. */
+  healthHistory?: boolean | null;
   /** The address was changed somewhere else, with this computer's device key. */
   unrecognizedChange?: { hostname: string };
   /** 「解除绑定」 as the Devices page says it: running (it continues by itself), or just done, with
@@ -393,7 +394,7 @@ function ActivityRow({ item, wide }: { item: DeviceActivity; wide?: boolean }) {
 
 /** A device's detail: where it is, what it offers, what it did lately, one way out. */
 function DeviceDetail({ device, account, member, healthHistory, actions }: {
-  device: Device; account?: string; member: boolean; healthHistory?: boolean; actions: DevicesPageActions;
+  device: Device; account?: string; member: boolean; healthHistory?: boolean | null; actions: DevicesPageActions;
 }) {
   const { t, i18n } = useTranslation();
   const Icon = deviceIcon[device.kind];
@@ -455,7 +456,7 @@ function DeviceDetail({ device, account, member, healthHistory, actions }: {
             {functions.map((each) => {
               const FunctionIcon = functionIcon[each.kind];
               const name = t(functionKeys[each.kind]);
-              const showClearHealth = each.kind === 'health' && !member && ((each.on && each.canChange) || healthHistory === true);
+              const showClearHealth = each.kind === 'health' && healthHistory !== undefined && ((each.on && each.canChange) || healthHistory === true);
               return (
                 <div key={each.kind} className="px-6 py-2.5 max-md:px-5">
                   <div className="flex items-center gap-3">
@@ -841,13 +842,13 @@ export function DevicesPageView({
       {unlinkedHealth.length > 0 && (
         <UnlinkedHealthPanel
           items={unlinkedHealth}
-          canClear={owner}
+          canClear={healthHistory !== undefined}
           onDisconnect={actions.onDisconnectHealth}
-          onClearHealth={owner ? actions.onClearHealth : undefined}
+          onClearHealth={healthHistory !== undefined ? actions.onClearHealth : undefined}
         />
       )}
 
-      {owner && healthHistory && unlinkedHealth.length === 0 && !devices.some((each) => each.functions.some((fn) => fn.kind === 'health' && fn.on)) && (
+      {healthHistory === true && unlinkedHealth.length === 0 && !devices.some((each) => each.functions.some((fn) => fn.kind === 'health' && fn.on)) && (
         <SettingsPanel>
           <div className="flex flex-col gap-2 px-5 py-3 md:flex-row md:items-center md:gap-3.5">
             <div className="flex min-w-0 flex-1 items-center gap-3.5">
