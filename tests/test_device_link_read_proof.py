@@ -428,8 +428,9 @@ def test_health_first_shares_this_observation(channel, store, monkeypatch, fligh
         assert leader.result(5) is False and waiter.result(5) is False
     assert len(calls) == 1 and not store.active_device()
     assert validated(cfg) is None  # The ordered observation fenced the old pool even without the optional veto.
-    from tests.test_mobile_health_read_proof import run
-    status = run('status')
+    # `vibe device health status` through the active service: the live path, never the old source.
+    from core.handlers import device_schedule, devices
+    status = devices.health_status(device_schedule.invocation())
     assert len(calls) > 1 and status['read_allowed'] and not status['connected']
 
 

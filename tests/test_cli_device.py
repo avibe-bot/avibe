@@ -97,7 +97,7 @@ def test_success_and_error_use_the_standard_envelope(monkeypatch, capsys):
         ("alarm", {"operation": "alarm.create", "state": "declined", "reason": "permission_denied", "notified": True},
          "iOS Settings > Avibe"),
         ("reminder", {"operation": "reminder.create", "state": "failed", "reason": "app_update_required",
-                      "notified": False}, "update the Avibe App on My iPhone"),
+                      "notified": False}, "My iPhone needs the newer Avibe App; tell the user to update it"),
         ("health", {"operation": "health.connect", "state": "waiting_for_user", "notified": True},
          "chooses in iOS what to share"),
         ("alarm", {"operation": "alarm.create", "state": "done", "notified": True}, None),
@@ -165,7 +165,7 @@ def test_create_echoes_the_resolved_clock_time_in_the_device_zone(monkeypatch, c
         ("alarm", "device_not_linked", None, "open this instance once in Avibe"),
         ("alarm", "link_revoked", None, "to use that iPhone again, they sign in"),
         ("health", "link_revoked", None, "connected again from a linked phone"),
-        ("reminder", "app_update_required", None, "update the Avibe App on the iPhone you asked for"),
+        ("reminder", "app_update_required", None, "The iPhone named in --device needs the newer Avibe App"),
         ("reminder", "execution_unknown", None, "Run `vibe device reminder list` before anything else"),
         ("alarm", "a_code_added_later", None, "It did not go through (a_code_added_later)"),
     ],
@@ -344,7 +344,7 @@ SERVICE_SOURCES = (
 )
 #: Raised only on the phone's routes (link, claim, receipt, push), never to a CLI caller; each with its reason.
 NATIVE_ONLY = {
-    "admission_closed": "redeem", "claim_mismatch": "claim lease", "contract_unsupported": "manifest",
+    "admission_closed": "redeem", "claim_mismatch": "claim lease",
     "credential_reused": "link issue", "device_revoked": "link issue/redeem", "device_unauthorized": "bearer",
     "incomplete_window": "health receipt", "invalid_receipt": "receipt", "link_changed": "redeem",
     "link_rate_limited": "link issue", "poll_detached": "held poll", "push_delivery_unavailable": "alert handoff",
@@ -356,7 +356,7 @@ NATIVE_ONLY = {
 #: Request reasons the service can set: native receipt states, phone errors, and its own.
 REASONS = ("user_denied", "permission_denied", "unsupported", "failed", "expired", "stale_context", "cancelled",
            "withdrawn", "link_revoked", "app_update_required", "user_declined", "protected_data_unavailable",
-           "capability_unavailable", "internal", "already_connected", "deadline_elapsed")
+           "capability_unavailable", "internal", "already_connected", "deadline_elapsed", "contract_unsupported")
 OPERATIONS = ("alarm.create", "alarm.cancel", "reminder.create", "reminder.cancel", "health.connect", "health.refresh")
 
 
@@ -563,3 +563,102 @@ def test_a_health_connect_that_did_not_finish_may_still_have_connected(state):
                "device": "My iPhone"}
     text = cli_device.next_for_request(cli_device.HEALTH, request)
     assert "vibe device health status" in text and "nothing changed" not in text
+
+
+
+#: The phone-route functions each native-only code may be raised in. A raise anywhere else may reach a CLI
+#: caller, so the code needs its own `next` instead (contract_unsupported was listed here wrongly once).
+NATIVE_SITES = {
+    "admission_closed": {"precheck_redeem"},
+    "binding_ticket_rate_limited": {"issue"},
+    "claim_mismatch": {"_request", "_scope", "consume", "require_lease", "_record_result"},
+    "credential_reused": {"issue"},
+    "device_revoked": {"_install_link", "issue", "legacy_device", "_ensure_active", "authenticate",
+                       "lookup_credential"},
+    "device_unauthorized": {"_install_link", "digest", "known_code", "precheck_redeem", "_known", "adopt",
+                            "check_issued", "consume", "issue_pairing", "pair", "legacy_device", "authenticate",
+                            "lookup_credential", "precheck_pairing"},
+    "grant_retired": {"exact"},
+    "history_conflict": {"accept"},
+    "incomplete_window": {"health_outcome", "validate_upload", "_record_result"},
+    "invalid_receipt": {"parse_schedule_receipt"},
+    "link_changed": {"_install_link", "precheck_redeem"},
+    "link_rate_limited": {"issue"},
+    "poll_detached": {"private_writer", "_claim_scan", "_release", "_scan_reply", "claim_once", "decide"},
+    "push_delivery_unavailable": {"_after_enqueue", "admit", "release", "decide"},
+    "receipt_conflict": {"check_settlement"},
+    "receipt_mismatch": {"schedule_outcome", "_result_evidence", "result"},
+    "recovery_required": {"schedule_outcome"},
+    "source_changed": {"_recover_link", "_request", "_scope", "approve", "consume", "publish"},
+    "stale_seq": {"accept", "upload"},
+    "unknown_credential": {"known_device"},
+}
+
+
+def test_native_only_codes_are_raised_only_in_their_phone_route_functions():
+    import ast
+
+    assert set(NATIVE_SITES) == set(NATIVE_ONLY)
+    for source in SERVICE_SOURCES:
+        text = (ROOT / source).read_text()
+        for function in ast.walk(ast.parse(text)):
+            if not isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            for call in ast.walk(function):
+                if isinstance(call, ast.Call) and getattr(call.func, "id", None) == "MobileError" and call.args:
+                    argument = ast.get_source_segment(text, call.args[0]) or ""
+                    for code in first_argument_codes(argument, 0):
+                        if code in NATIVE_SITES:
+                            assert function.name in NATIVE_SITES[code], (code, source, function.name)
+
+
+@pytest.mark.parametrize("state", ["failed", "expired", "canceled"])
+def test_every_reason_on_an_unfinished_health_connect_keeps_the_hedge(state):
+    """Approval publishes the grant before the request ends: a reason text must not hide that (read first)."""
+
+    from core.mobile_health_contract import PHONE_ERRORS
+
+    # What a Health request can carry: the phone's error codes, the App/contract mismatch, and the service's own.
+    connect_reasons = {*PHONE_ERRORS, "contract_unsupported", "withdrawn", "link_revoked", "already_connected",
+                       "deadline_elapsed", "app_update_required"}
+    assert connect_reasons <= set(REASONS)
+    different = {"link_revoked", "already_connected", "app_update_required"}  # never reached approval
+    for reason in (None, *sorted(connect_reasons)):
+        request = {"capability": "health", "operation": "health.connect", "state": state, "notified": True,
+                   "device": "My iPhone", **({"reason": reason} if reason else {})}
+        text = cli_device.next_for_request(cli_device.HEALTH, request)
+        assert "nothing changed" not in text and "stored data" not in text, (state, reason, text)
+        if reason not in different:
+            assert "vibe device health status" in text, (state, reason, text)
+
+
+def test_only_read_refresh_says_to_use_the_data_returned(monkeypatch, capsys):
+    refresh = {"capability": "health", "operation": "health.refresh", "state": "waiting_for_device",
+               "notified": False, "device": "My iPhone"}
+    service = FakeService(create_request={"request": refresh},
+                          health_read={"metrics": {"steps": {"items": [], "confirmation_required": False}}})
+    _code, connect, _ = run(monkeypatch, capsys, "vibe device health connect --wait 0", service)
+    assert "data returned" not in connect["request"]["next"] and "already connected" in connect["request"]["next"]
+    _code, read, _ = run(monkeypatch, capsys, "vibe device health read --metric steps --refresh --wait 0", service)
+    assert "Use the data returned" in read["refresh"]["next"]
+
+
+def test_a_long_item_list_says_more_follow(monkeypatch, capsys):
+    items = [{"id": f"dreq_{index:032x}", "capability": "alarm", "state": "set", "fire_at": "2099-01-01T00:00:00Z",
+              "time_zone": "UTC"} for index in range(21)]
+    _code, body, _ = run(monkeypatch, capsys, "vibe device alarm list", FakeService(list_items={"items": items}))
+    assert "More items follow: run `vibe device alarm list --page 2`" in body["next"]
+
+
+def test_every_app_too_old_text_says_the_same_plain_thing():
+    """Product, 11-30: the gap people meet at the switch gets one wording everywhere."""
+
+    texts = [cli_device.next_for_error(None, "app_update_required", {}),
+             cli_device.next_for_request(cli_device.ALARM, {"capability": "alarm", "operation": "alarm.create",
+                                                           "state": "failed", "reason": "app_update_required",
+                                                           "device": "My iPhone"}),
+             cli_device.present("device_list", {"devices": [{"id": "dev_1", "kind": "iphone", "name": "My iPhone",
+                                                             "update_required": True, "capabilities": {}}]})
+             ["devices"][0]["next"]]
+    for text in texts:
+        assert "needs the newer Avibe App; tell the user to update it" in text, text

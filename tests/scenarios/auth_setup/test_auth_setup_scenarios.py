@@ -324,45 +324,89 @@ def test_terminal_rebind_resets_on_a_typed_yes_then_binds_the_accepted_account(b
                                                  bound_terminal.peer.key, bound_terminal.peer.calls[-1][1]["code_verifier"]))
 
 
-def test_device_health_connect_read_and_erase_closed_loop(phones):
-    """AUTH-SETUP-186: `vibe device health` from connect to erase against a linked phone's real consent.
+def test_device_health_connect_read_and_erase_closed_loop(phones, monkeypatch, capsys):
+    """AUTH-SETUP-186: signed-in owner -> caller environment -> `vibe device health`, against a linked phone.
 
-    The CLI and the device service run for real; the phone side is the channel test phone
-    (link, claim, approval, consent, upload) from tests/test_device_health_consent.py.
+    The real authority chain (session cookie, resource-user snapshot, Agent caller environment, CLI entry
+    point) drives connect, a nonempty read and erase; a caller of another instance is refused on
+    `vibe device request show|wait`. The phone side is the channel test phone with real consent
+    (tests/test_device_health_consent.py).
     """
-    import shlex
+    from core.caller_context import CALLER_CONTEXT_ENV_NAMES, caller_env_for_platform_payload
+    from core.handlers.device_health_transaction import live_writer
+    from modules.im import MessageContext
+    from storage import resource_access_service
+    from tests.test_instance_device_registry import login
+    from tests.test_mobile_health import upload_payload
 
-    from vibe import cli_device
-    from vibe.authorization import invocation_authority
+    from storage.db import get_cached_sqlite_engine
+    from storage.models import agent_sessions
+    from storage.settings_service import upsert_scope
 
     store, add = phones
     phone = add("owner", "closed-loop").enroll()
+    cfg = V2Config.load()
+    session_id = "ses_device_closed_loop"
+    now = datetime.now(timezone.utc).isoformat()
+    with get_cached_sqlite_engine().begin() as conn:
+        scope_id = upsert_scope(conn, platform="avibe", scope_type="project", native_id="proj_device_loop", now=now)
+        conn.execute(agent_sessions.insert().values(
+            id=session_id, scope_id=scope_id, agent_backend="codex", agent_variant="default",
+            session_anchor="anchor_device_loop", native_session_id="", status="active", metadata_json="{}",
+            created_at=now, updated_at=now, last_active_at=now,
+        ))
 
-    def vibe_device(line):
-        outputs = []
-        with invocation_authority(phone.ctx):
-            cli_device.execute(cli.build_parser().parse_args(shlex.split(line)[1:]), outputs.append)
-        (output,) = outputs
-        return output
+    def caller_env(subject, instance_id=None):
+        signed = remote_access.parse_session_cookie(cfg, login(cfg, subject, "owner"))
+        actor = resource_access_service.current_resource_context(signed, is_remote=True)
+        if instance_id is not None:
+            actor = replace(actor, instance_id=instance_id)
+        return caller_env_for_platform_payload(
+            {"agent_session_id": session_id,
+             "message_metadata": resource_access_service.metadata_with_resource_user_context({}, actor)},
+            message=MessageContext(platform="avibe", channel_id=session_id, user_id=f"remote:{actor.subject}"),
+        )
 
-    asked = vibe_device("vibe device health connect --wait 0")
+    def vibe(line, env):
+        for name in CALLER_CONTEXT_ENV_NAMES:
+            monkeypatch.delenv(name, raising=False)
+        for name, value in env.items():
+            monkeypatch.setenv(name, value)
+        monkeypatch.setattr(sys, "argv", line.split())
+        with pytest.raises(SystemExit) as exited:
+            cli.main()
+        out = capsys.readouterr()
+        return int(exited.value.code or 0), json.loads(out.out or out.err)
+
+    owner = caller_env("owner")
+    assert owner["AVIBE_CALLER_REMOTE"] == "1" and "AVIBE_CALLER_RESOURCE_CONTEXT" in owner
+    code, asked = vibe("vibe device health connect --wait 0", owner)
     request = asked["request"]
-    assert asked["ok"] and request["operation"] == "health.connect" and request["next"]
+    assert code == 0 and request["operation"] == "health.connect" and request["next"]
+
     names = ["steps", "sleep"]
     claim = phone.claim(request["id"])
     grant = phone.consume(claim, names, phone.approve(claim, names))
-    phone.upload(grant, 1, names)
+    with live_writer() as w:
+        day = datetime.fromtimestamp(w.now, timezone.utc).date().isoformat()
+        w.upload(phone.token, dict(upload_payload(seq=1, day=day, names=tuple(names)), stream="recent", grant_id=grant))
 
-    status = vibe_device("vibe device health status")
-    assert status["ok"] and status["connected"] and status["device"]["id"] == phone.device
-    read = vibe_device("vibe device health read --metric steps,sleep --period today")
-    assert read["ok"] and {item["availability"] for item in read["metrics"]["steps"]["items"]} == {"empty"}
+    code, status = vibe("vibe device health status", owner)
+    assert code == 0 and status["connected"] and status["device"]["id"] == phone.device
+    code, read = vibe("vibe device health read --metric steps --period today", owner)
+    assert code == 0 and read["metrics"]["steps"]["items"][0]["value"] == {"count": 987654321}
 
-    erased = vibe_device("vibe device health disconnect --erase")
-    assert erased["ok"] and erased["purged"] is True
+    # A caller of another instance learns nothing about this request.
+    outsider = caller_env("owner", instance_id="another-instance")
+    for line in (f"vibe device request show {request['id']}", f"vibe device request wait {request['id']} --wait 0"):
+        code, refused = vibe(line, outsider)
+        assert code == 1 and refused["ok"] is False and request["id"] not in json.dumps(refused)
+
+    code, erased = vibe("vibe device health disconnect --erase", owner)
+    assert code == 0 and erased["purged"] is True
     with store.transaction(read_only=True) as db:
         assert db.execute("SELECT count(*) FROM health_days").fetchone()[0] == 0
-    after = vibe_device("vibe device health status")
+    code, after = vibe("vibe device health status", owner)
     assert after["connected"] is False and "vibe device health connect" in after["next"]
 
 

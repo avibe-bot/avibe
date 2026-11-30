@@ -61,7 +61,8 @@ class Capability:
     add_verbs: Callable[[argparse._SubParsersAction], None]
     #: ``next`` for this capability's request states, over ``REQUEST_NEXT``; an
     #: ``"<action>:<state>"`` key applies to one action only, ``"<state>+notified"``
-    #: when the device was sent a notification, and ``"reason:<reason>"`` over ``REASON_NEXT``.
+    #: when the device was sent a notification, ``"reason:<reason>"`` over ``REASON_NEXT``, and
+    #: ``"<action>:reason:<reason>"`` over both, for one action only.
     request_next: dict[str, str] = field(default_factory=dict)
     #: ``next`` for errors only this capability raises, over ``ERROR_NEXT``; an
     #: ``"<code>:<reason>"`` key applies to one reason only.
@@ -127,8 +128,8 @@ def _timed_item(noun: str, *, example: str, at_help: str, title_help: str):
                 f"{noun.capitalize()}s Avibe set on the device, from any conversation. state: pending (the user "
                 "has not confirmed), set, canceling, or unknown (the device did not report back; do not "
                 f"say it is set or gone). An item whose at has passed already rang or was due; it stays listed "
-                f"until it ages out. {noun.capitalize()}s Avibe did not set, or set before it recorded the device, "
-                "may not be listed."
+                f"as set. {noun.capitalize()}s Avibe did not set, or set before it recorded the device, may not be "
+                "listed."
             ),
             error_help_command=f"vibe device {noun} list --help",
         )
@@ -426,7 +427,7 @@ def _health_verbs(verbs) -> None:
             "that can: they approve in Avibe there, then "
             "choose in iOS which data to share. If another phone is the source, approving replaces it, and "
             "the data stays. It covers every metric not yet connected; asking again while one is open "
-            "returns that request."
+            "returns that request. If Health is already connected, it asks the phone to sync instead."
         ),
         error_help_command="vibe device health connect --help",
     )
@@ -548,11 +549,36 @@ HEALTH = Capability(
         # (withdrawn, failed, expired) may still have connected Health.
         "connect:failed": (
             "The connect did not complete. If the user had already approved on {device}, Health may still be "
-            "connected: check `vibe device health status` before telling the user."
+            "connected: check `vibe device health status` before telling the user. Do not connect on another "
+            "phone unless the user asks."
         ),
         "connect:expired": (
             "The connect did not complete in time. If the user had already approved on {device}, Health may still "
-            "be connected: check `vibe device health status` before telling the user."
+            "be connected: check `vibe device health status` before telling the user. Ask again only if they want."
+        ),
+        # A failed connect usually carries the phone's reason; these keep the same hedge.
+        "connect:reason:protected_data_unavailable": (
+            "The phone was locked, so iOS did not let Avibe read Health. If the user had already approved on "
+            "{device}, Health may still be connected: check `vibe device health status`; ask them to unlock the "
+            "phone and open Avibe."
+        ),
+        "connect:reason:capability_unavailable": (
+            "Health is not available on {device}. If the user had already approved there, Health may still be "
+            "connected: check `vibe device health status` and tell the user."
+        ),
+        "connect:reason:stale_context": (
+            "{device} turned it down because something changed since it was asked. If the user had already "
+            "approved there, Health may still be connected: check `vibe device health status`; ask again only if "
+            "they want."
+        ),
+        "connect:reason:unsupported": (
+            "{device} cannot do this on its iOS version. If the user had already approved there, Health may still "
+            "be connected: check `vibe device health status` and tell the user."
+        ),
+        "connect:reason:contract_unsupported": (
+            "The Avibe App on {device} does not match this Avibe. If the user had already approved there, Health "
+            "may still be connected: check `vibe device health status`; tell the user to update the Avibe App and "
+            "Avibe."
         ),
         "connect:canceled": (
             "This connect request was withdrawn. If the user had already approved on {device}, Health may still "
@@ -575,8 +601,10 @@ HEALTH = Capability(
             "The user approves on {device}, then chooses in iOS what to share. "
             "This Session is called back when it ends."
         ),
+        # A connect for a phone already connected comes back as a refresh: it carries no data.
         "refresh:waiting_for_device": (
-            "{device} has not sent newer data yet. Use the data returned and say how old it is (queried_at)."
+            "Health is already connected; {device} was asked to sync and nothing has arrived yet. This Session is "
+            "called back when it ends; then read with `vibe device health read`."
         ),
     },
     error_next={
@@ -625,7 +653,10 @@ LINK_NEXT = {
 #: ``reason`` values whose ``next`` says more than the state's.
 REASON_NEXT = {
     **LINK_NEXT,
-    "app_update_required": "Tell the user to update the Avibe App on {device}, then ask again.",
+    "app_update_required": "{device} needs the newer Avibe App; tell the user to update it, then ask again.",
+    "contract_unsupported": (
+        "The Avibe App on {device} does not match this Avibe. Tell the user to update the Avibe App and Avibe."
+    ),
     "link_revoked": (
         "This request was dropped because the iPhone's connection to Avibe ended. Tell the user; to use that "
         "iPhone again, they sign in to this instance in Avibe there."
@@ -637,7 +668,8 @@ REASON_NEXT = {
         "Tell the user; ask again only if they want."
     ),
     "protected_data_unavailable": (
-        "{device} was locked, so iOS did not let Avibe read Health. Use the stored data and say how old it is."
+        "{device} was locked, so iOS did not let Avibe read Health. `vibe device health read` gives the stored "
+        "data with its age; or ask the user to unlock the phone and open Avibe."
     ),
     "capability_unavailable": "Health is not available on {device}. Tell the user.",
 }
@@ -658,7 +690,13 @@ ERROR_SENTENCE = {HEALTH_REFUSED: "Sign in to this Avibe again to use Health."}
 ERROR_NEXT = {
     **LINK_NEXT,
     # Targeting an iPhone whose old App cannot take requests (device_discovery.refuse_unlinked).
-    "app_update_required": "Tell the user to update the Avibe App on the iPhone you asked for, then ask again.",
+    "app_update_required": (
+        "The iPhone named in --device needs the newer Avibe App; tell the user to update it, then ask again."
+    ),
+    "contract_unsupported": (
+        "The Health data on this instance was written by a newer Avibe, or the phone's App does not match this "
+        "one. Tell the user it needs an Avibe update."
+    ),
     HEALTH_REFUSED: "Health was not used. Tell the user to sign in to this Avibe again to use Health.",
     "device_required": (
         "Several devices can do this: {candidates}. Ask the user which one, then rerun with --device ID."
@@ -748,6 +786,11 @@ ERROR_NEXT = {
     ),
 }
 
+#: The stored data a `read --refresh` returns is in the same output; only there may the next say to use it.
+READ_REFRESH_NEXT = "{device} has not sent newer data yet. Use the data returned and say how old it is (queried_at)."
+
+MORE_ITEMS_NEXT = "More items follow: run `{command}`. Do not tell the user nothing is set until you have read them all."
+
 #: Guidance on an ``alarm list`` / ``reminder list`` body when an item is in one of these states.
 ITEM_STATE_NEXT = {
     "pending": "pending: the user has not confirmed it yet.",
@@ -761,9 +804,15 @@ CAPABILITY_STATE_NEXT = {
         "iOS has refused {capability} for Avibe; the user allows it in iOS Settings > Avibe. A request still "
         "goes out."
     ),
-    "not_connected": "{capability}: run `vibe device {capability} connect` if the user wants it.",
+    "not_connected": (
+        "{capability}: `vibe device {capability} connect --device {id}` asks on {device}; if another phone is the "
+        "source, approving there replaces it and the data stays."
+    ),
     "off": "{capability} is switched off in Settings > Devices; only the user can turn it on.",
 }
+
+#: A device that `vibe device list` marks update_required: the same plain words as every "App too old" text.
+UPDATE_REQUIRED_NEXT = "{device} needs the newer Avibe App; tell the user to update it."
 
 NO_PHONE_NEXT = (
     "No iPhone is linked. To add one, the user installs the Avibe App, signs in, and opens this instance in it."
@@ -786,7 +835,8 @@ def next_for_request(capability: Capability | None, request: dict) -> str | None
     action = str(request.get("operation", "")).rpartition(".")[2]
     notified = bool(request.get("notified"))
     template = (
-        (reason and own.get(f"reason:{reason}"))
+        (reason and own.get(f"{action}:reason:{reason}"))
+        or (reason and own.get(f"reason:{reason}"))
         or REASON_NEXT.get(reason)
         or (notified and own.get(f"{action}:{state}+notified"))
         or own.get(f"{action}:{state}")
@@ -823,11 +873,13 @@ def next_for_capability_state(capability: str, state: str, fields: dict) -> str 
     return template.format_map(_Fields({**fields, "capability": capability})) if template else None
 
 
-def next_for_items(items: list[dict]) -> str | None:
-    """One ``next`` for an ``alarm list`` / ``reminder list`` body, from the states its items are in."""
+def next_for_items(items: list[dict], pagination: dict | None = None) -> str | None:
+    """One ``next`` for an ``alarm list`` / ``reminder list`` body, from its items' states and its paging."""
 
     states = {item.get("state") for item in items}
     texts = [text for state, text in ITEM_STATE_NEXT.items() if state in states]
+    if pagination and pagination.get("has_more"):
+        texts.append(MORE_ITEMS_NEXT.format(command=pagination.get("next_command") or "the same list with --page"))
     return " ".join(texts) or None
 
 
@@ -1081,7 +1133,7 @@ def present(kind: str, body: dict) -> dict:
     if kind == "device_items":
         items = [_with_local_time(item) for item in body.get("items", [])]
         shown = {**body, "items": items}
-        text = next_for_items(items)
+        text = next_for_items(items, body.get("pagination"))
         return {**shown, "next": text} if text else shown
     if kind == "health":
         return present_health(body)
@@ -1114,7 +1166,11 @@ def _with_local_time(item: dict) -> dict:
 def present_health(body: dict) -> dict:
     shown = dict(body)
     if "refresh" in shown:
-        shown["refresh"] = present_request(shown["refresh"])
+        refresh = present_request(shown["refresh"])
+        if refresh.get("state") not in FINAL_STATES:
+            # Inside `read --refresh` the stored data is in this same output.
+            refresh["next"] = READ_REFRESH_NEXT.format_map(_Fields(refresh))
+        shown["refresh"] = refresh
     texts = []
     diagnostic = shown.get("diagnostic") if isinstance(shown.get("diagnostic"), dict) else None
     if shown.get("read_allowed") is False and diagnostic:
@@ -1136,13 +1192,13 @@ def present_health(body: dict) -> dict:
 def present_devices(body: dict) -> dict:
     devices = []
     for device in body.get("devices", []):
-        fields = {"device": device.get("name") or "the device"}
+        fields = {"device": device.get("name") or "the device", "id": device.get("id")}
         texts = []
         if device.get("linked") is False:
             reason = device.get("reason") if device.get("reason") in LINK_NEXT else "device_not_linked"
             texts.append(next_for_error(None, reason, fields))
         if device.get("update_required"):
-            texts.append(next_for_error(None, "app_update_required", fields))
+            texts.append(UPDATE_REQUIRED_NEXT.format_map(_Fields(fields)))
         for name, state in (device.get("capabilities") or {}).items():
             text = next_for_capability_state(name, state, fields)
             if text:

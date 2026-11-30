@@ -12,10 +12,10 @@ from storage.models import device_health_links
 from tests.test_mobile_health import (  # noqa: F401
     IDENTITY, clock, device_for, mobile_http, pair_device, store, upload_payload,
 )
+from tests.fixtures import retired_mobile_cli as cli_mobile
 from vibe import cli, permissions
 from vibe.remote_access import device_binding
 from config.v2_config import V2Config
-
 
 SUBJECT = "owner-SUBJECT"
 
@@ -187,6 +187,28 @@ def test_bound_store_never_downgrades_to_old_cloud(store, mobile_http):
     assert counts(store) == before and store.active_device()
 
 
+def test_unavailable_status_does_not_open_private_store(monkeypatch, tmp_path, capsys):
+    from tests.ui_server_test_helpers import _save_config
+    _save_config(tmp_path)
+    monkeypatch.setattr(cli_mobile, 'MobileStore', lambda: pytest.fail('private store opened'))
+    args = cli_mobile.parse(['mobile', 'health', 'status'])
+    assert cli_mobile.cmd_mobile(args) == 0
+    import json
+    result = json.loads(capsys.readouterr().out)
+    assert result['read_allowed'] is False and result['sync_state'] == 'unknown'
+    assert 'devices' not in result and 'metrics' not in result
+
+
+def test_live_subject_status_after_upload_without_read(store, mobile_http):
+    _, projection = mobile_http
+    projection['access']['owner'] = {'user_id': SUBJECT, 'email': None}
+    paired, _ = new_pair(store, subject_identity(''))
+    store.upload(store.authenticate(paired['credential'], subject_identity('')), upload_payload())
+    args = cli_mobile.parse(['mobile', 'health', 'status'])
+    result = cli_mobile.execute(args)
+    assert result['read_allowed'] is True and result['connected']
+
+
 def test_browser_and_push_owner_checks_use_subject_with_null_email():
     context = SimpleNamespace(is_instance_owner=True, is_remote=True, instance_id=IDENTITY['id'],
                               subject=SUBJECT, email=None)
@@ -315,6 +337,31 @@ def test_malformed_subject_never_falls_back_to_matching_email(store, mobile_http
     assert counts(store)[:2] == (2, 2)
 
 
+@pytest.mark.parametrize('language', ['en', 'zh'])
+def test_owner_cli_is_english_while_http_uses_ui_language(store, mobile_http, capsys, language):
+    import json
+    from vibe.i18n import t
+    from vibe.ui_mobile_routes import mobile_error_response
+    _, projection = mobile_http
+    config = V2Config.load()
+    config.language = language
+    config.save()
+    projection['access']['owner']['user_id'] = None
+    args = cli_mobile.parse(['mobile', 'health', 'read', '--metric', 'steps'])
+    assert cli_mobile.cmd_mobile(args) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result['code'] == 'instance_eligibility_unavailable'
+    assert result['details']['reason'] == 'owner_record_missing'
+    assert result['error'] == t('mobile.health.owner.owner_record_missing', 'en')
+    assert 'next_action' not in result
+    error = MobileError(result['code'], 503, details=result['details'])
+    assert json.loads(mobile_error_response(error).body)['error'] == t('mobile.health.owner.owner_record_missing', language)
+    status_args = cli_mobile.parse(['mobile', 'health', 'status'])
+    assert cli_mobile.cmd_mobile(status_args) == 0
+    status = json.loads(capsys.readouterr().out)
+    assert status['diagnostic']['error'] == result['error']
+
+
 @pytest.mark.parametrize('legacy', [False, True])
 @pytest.mark.parametrize('answer', ['same', 'other', 'old-cloud', 'offline'])
 def test_deferred_signout_owner_proof_preserves_or_revokes_exact_pairing(store, mobile_http, monkeypatch, legacy, answer):
@@ -414,6 +461,66 @@ def test_released_projection_parser_accepts_additive_owner_subject_and_null_emai
     assert parsed['access']['owner']['email'] is None
 
 
+def test_real_cli_browser_pair_upload_and_devices_share_subject(install, monkeypatch, clock):
+    from tests.test_device_health_cleanup import pair_health_install, phone
+    from tests.test_instance_device_registry import client, listing, ORIGIN
+    from tests.ui_server_test_helpers import csrf_headers
+    pair_health_install(install, monkeypatch)
+    projection = {'instance': {'id': IDENTITY['id']}, 'access': {'owner': {'user_id': 'owner', 'email': None}}}
+    monkeypatch.setattr(permissions, 'get_current_permissions', lambda *_: SimpleNamespace(source='live', projection=projection))
+    cookie, _, target = phone(install, 'real-flow-phone')
+    c = client(cookie)
+    connect = cli_mobile.execute(cli_mobile.parse(['mobile', 'health', 'connect', '--no-callback']))
+    request = connect['request']
+    response = c.get('/api/mobile/requests/' + request['id'], base_url=ORIGIN)
+    assert response.status_code == 200
+    approval = c.post('/api/mobile/pairings', json={'request_id': request['id']}, base_url=ORIGIN,
+                      headers=csrf_headers(c, ORIGIN))
+    assert approval.status_code == 200
+    paired = c.post('/api/mobile/device/v1/pair', json=dict(pairing_code=approval.get_json()['pairing_code'],
+                    device_name='Synthetic phone', platform='ios', app_version='1', metrics=['steps', 'sleep']))
+    assert paired.status_code == 200
+    bearer = {'Authorization': 'Bearer ' + paired.get_json()['credential']}
+    uploaded = c.put('/api/mobile/device/v1/health/days', json=upload_payload(), headers=bearer)
+    assert uploaded.status_code == 200
+    # No health read precedes status or the Devices projection.
+    status = cli_mobile.execute(cli_mobile.parse(['mobile', 'health', 'status']))
+    assert status['read_allowed'] and status['connected']
+    projection['access']['owner']['email'] = 'changed@example.test'
+    row = next(r for r in listing(c)['mine'] if r['id'] == target)
+    assert any(f['kind'] == 'health' and f['on'] for f in row['functions'])
+    assert c.get('/api/mobile/requests/' + request['id'], base_url=ORIGIN).status_code == 200
+    projection['access']['owner']['user_id'] = 'next-owner'
+    refused = c.put('/api/mobile/device/v1/health/days', json=upload_payload(seq=2), headers=bearer)
+    assert refused.status_code == 403 and refused.get_json()['code'] == 'device_revoked'
+    assert counts(MobileStore())[:2] == (0, 0)
+
+
+@pytest.mark.parametrize('command', ['read', 'connect', 'status', 'upload'])
+def test_unproven_owner_blocks_consumers_and_status_hides_metadata(store, mobile_http, command):
+    c, projection = mobile_http
+    paired, _ = pair_device(store)
+    store.upload(device_for(store, paired), upload_payload())
+    projection['access']['owner']['user_id'] = SUBJECT
+    if command == 'upload':
+        result = c.put('/api/mobile/device/v1/health/days', json=upload_payload(seq=2),
+                       headers={'Authorization': 'Bearer ' + paired['credential']})
+        assert result.status_code == 503
+        assert result.get_json()['details']['reason'] == 'legacy_owner_unproven'
+    else:
+        args = cli_mobile.parse(['mobile', 'health', command])
+        if command == 'status':
+            result = cli_mobile.execute(args)
+            assert result['read_allowed'] is False and result['sync_state'] == 'unknown'
+            assert set(result) == {'kind', 'read_allowed', 'sync_state', 'diagnostic'}
+            assert paired['device_id'] not in str(result) and '987654321' not in str(result)
+        else:
+            with pytest.raises(MobileError) as exc:
+                cli_mobile.execute(args)
+            assert (exc.value.code, exc.value.status) == ('instance_eligibility_unavailable', 503)
+    assert counts(store)[:2] == (2, 2)
+
+
 def test_read_audit_projection_matches_subject_after_email_change(install):
     from storage import device_activity_feed as feed, device_health_tickets as tickets
     from tests.test_device_health_cleanup import phone
@@ -434,6 +541,27 @@ def test_read_audit_projection_matches_subject_after_email_change(install):
                                 raw_cursor=None, device=target, health_identity={})
     assert any(x['kind'] == 'healthRead' for x in page['items'])
     assert not any(x['kind'] == 'healthRead' for x in denied['items'])
+
+
+def test_verified_status_never_queries_health_value_rows(store, mobile_http, monkeypatch):
+    _, projection = mobile_http
+    projection['access']['owner']['user_id'] = SUBJECT
+    paired, _ = new_pair(store, subject_identity())
+    store.upload(store.authenticate(paired['credential'], subject_identity()), upload_payload())
+    import contextlib
+    original = MobileStore.transaction
+    statements = []
+
+    @contextlib.contextmanager
+    def traced(self):
+        with original(self) as conn:
+            conn.set_trace_callback(statements.append)
+            yield conn
+
+    monkeypatch.setattr(MobileStore, 'transaction', traced)
+    result = cli_mobile.execute(cli_mobile.parse(['mobile', 'health', 'status']))
+    assert statements and not any('health_days' in sql and not sql.lstrip().startswith('DELETE') for sql in statements)
+    assert result['read_allowed'] and result['metrics']['steps']['synced_at']
 
 
 @pytest.mark.parametrize('live_email', [None, 'changed@example.test'])
@@ -483,6 +611,78 @@ def test_deferred_signout_retries_subject_absence_until_live_proof_returns(store
     monkeypatch.setattr(worker.time, 'time', lambda: now + 31)
     assert worker.run_once(lambda: config)
     assert store.active_device() is None
+
+
+def test_unswept_expired_legacy_request_does_not_block_subject_status(store, mobile_http, clock):
+    from datetime import timedelta
+    _, projection = mobile_http
+    req, _ = store.create_request('health.connect', IDENTITY)
+    clock[0] += timedelta(days=2)
+    projection['access']['owner']['user_id'] = SUBJECT
+    result = cli_mobile.execute(cli_mobile.parse(['mobile', 'health', 'status']))
+    assert result['read_allowed'] and not result['connected']
+    assert store.show_request(req['id'])['state'] == 'expired'
+
+
+def test_unproven_legacy_phone_disconnect_is_blocked_but_cli_revoke_recovers(store, mobile_http):
+    from datetime import date, timedelta
+    client, projection = mobile_http
+    paired, _ = pair_device(store)
+    store.upload(device_for(store, paired), upload_payload())
+    projection['access']['owner']['user_id'] = SUBJECT
+    bearer = {'Authorization': 'Bearer ' + paired['credential']}
+    response = client.delete('/api/mobile/device/v1/', headers=bearer)
+    assert response.status_code == 503
+    assert response.get_json()['details']['reason'] == 'legacy_owner_unproven'
+    assert store.active_device() and counts(store)[:2] == (2, 2)
+    with pytest.raises(MobileError) as error:
+        cli_mobile.execute(cli_mobile.parse(['mobile', 'health', 'connect', '--no-callback']))
+    assert error.value.details['reason'] == 'legacy_owner_unproven'
+    result = cli_mobile.execute(cli_mobile.parse(['mobile', 'health', 'revoke']))
+    assert result['purged']
+    connect = cli_mobile.execute(cli_mobile.parse(['mobile', 'health', 'connect', '--no-callback']))
+    identity = mobile_health.current_identity(store)
+    code = store.issue_pairing(connect['request']['id'], identity)
+    response = client.post('/api/mobile/device/v1/pair', json=dict(
+        pairing_code=code['pairing_code'], device_name='Recovered synthetic phone',
+        platform='ios', app_version='1', metrics=['steps']))
+    assert response.status_code == 200
+    bearer = {'Authorization': 'Bearer ' + response.get_json()['credential']}
+    backfill = upload_payload(names=['steps'])
+    start, end = date(2026, 10, 20), date(2026, 11, 18)
+    backfill['window']['from'] = start.isoformat()
+    backfill['items'] = []
+    for offset in range(30):
+        day = (start + timedelta(days=offset)).isoformat()
+        item = upload_payload(names=['steps'], day=day)['items'][0]
+        item['latest_sample_end_at'] = day + 'T07:00:00+08:00'
+        item['closed'] = day != end.isoformat()
+        backfill['items'].append(item)
+    assert client.put('/api/mobile/device/v1/health/days', json=backfill, headers=bearer).status_code == 200
+    status = cli_mobile.execute(cli_mobile.parse(['mobile', 'health', 'status']))
+    assert status['read_allowed'] and status['connected']
+    read = cli_mobile.execute(cli_mobile.parse([
+        'mobile', 'health', 'read', '--metric', 'steps', '--from', start.isoformat(), '--to', end.isoformat()]))
+    items = read['metrics']['steps']['items']
+    assert len(items) == 30 and all(item['availability'] == 'ok' for item in items)
+
+
+@pytest.mark.parametrize('command', ['status', 'read'])
+def test_legacy_owner_cli_has_explicit_recovery_action(store, mobile_http, capsys, command):
+    import json
+    from vibe.i18n import t
+    _, projection = mobile_http
+    pair_device(store)
+    projection['access']['owner']['user_id'] = SUBJECT
+    config = V2Config.load()
+    config.language = 'zh'
+    config.save()
+    args = ['mobile', 'health', command] + (['--metric', 'steps'] if command == 'read' else [])
+    assert cli_mobile.cmd_mobile(cli_mobile.parse(args)) == (1 if command == 'read' else 0)
+    result = json.loads(capsys.readouterr().out)
+    diagnostic = result['diagnostic'] if command == 'status' else result
+    assert diagnostic['next_action'] == 'revoke_then_connect'
+    assert diagnostic['error'] == t('mobile.health.owner.legacy_owner_unproven', 'en')
 
 
 @pytest.mark.parametrize('history', [0, 3000])
