@@ -75,8 +75,8 @@ async def test_idle_fallback_neither_writes_nor_loads_config(paired, monkeypatch
     try:
         lock = Mock(wraps=v2_config.config_file_lock)
         load = Mock(wraps=v2_config.V2Config.load)
-        parse = Mock(wraps=v2_config.V2Config._from_file_snapshot)
-        monkeypatch.setattr(v2_config.V2Config, '_from_file_snapshot', parse)
+        parse = Mock(wraps=v2_config.V2Config._parse_bytes)
+        monkeypatch.setattr(v2_config.V2Config, '_parse_bytes', parse)
         monkeypatch.setattr(v2_config, 'config_file_lock', lock)
         monkeypatch.setattr(v2_config.V2Config, 'load', load)
         async with serving() as next_sweep:

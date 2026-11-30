@@ -867,7 +867,7 @@ async def test_idle_terminal_closes_on_first_tick_and_host_terminal_stays_open(m
             def failed_read(*args):
                 raise RuntimeError("snapshot reader unavailable")
 
-            monkeypatch.setattr(network_position, "_config_revision", failed_read)
+            monkeypatch.setattr(network_position.V2Config, "read_network", failed_read)
             response = ui_server.app.test_client().get("/api/session", base_url=LAN, environ_base=LAN_PEER)
             assert response.status_code == 503 and response.get_json()["error"] == "remote_access_config_unavailable"
         else:

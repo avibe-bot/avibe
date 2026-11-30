@@ -343,6 +343,23 @@ const designFrames = frames([
     { ...remote, devices: all('safari'), activity, detail: 'iphone' }),
   frame('detail-health-off', '设备详情 · 健康没有连接：只说状态和去哪连，没有开关', TALL,
     { reach: on, activity, detail: 'iphone', devices: [macbook({ self: true }), iphone({ functions: [iphoneFunctions[0], { kind: 'health', on: false, canChange: false, data: [] }, iphoneFunctions[2]] })] }),
+  ...(() => {
+    const iphoneUpdateRequired = iphone({
+      functions: [
+        iphoneFunctions[0],
+        { kind: 'health', on: true, canChange: true, data: ['steps', 'activity', 'workouts', 'sleep'], syncedAt: ago(468), awaitingAdoption: true },
+        iphoneFunctions[2],
+      ],
+    });
+    const withUpdateRequired = (self: string): Device[] =>
+      [macbook(), iphoneUpdateRequired, macMini, safari, chrome].map((each) => (each.id === self ? { ...each, self: true } : each));
+    return [
+      frame('health-update-required', '设备详情 · 旧版 App 手机：健康行副文案换为更新提示（纯次要文字，无徽章/红字/按钮）', TALL,
+        { reach: on, devices: withUpdateRequired('host'), activity, detail: 'iphone', healthHistory: true }),
+      frame('health-update-required-phone', '设备详情 · 旧版 App 手机 · 390 宽', { width: 390, height: 900 },
+        { ...remote, devices: withUpdateRequired('safari'), activity, detail: 'iphone', healthHistory: true }),
+    ];
+  })(),
   frame('detail-browser', '设备详情 · 浏览器：退出不需要确认，和所有设备一样', at(860),
     { reach: on, devices: all('host'), activity, detail: 'chrome' }),
   frame('detail-host', '设备详情 · 运行 Avibe 的电脑：没有「退出」；电脑操作只读', at(860),

@@ -1,0 +1,43 @@
+{
+  "request": {
+    "body": {
+      "allow_create": true,
+      "exclude": [],
+      "wait_seconds": 0
+    },
+    "method": "POST",
+    "path": "/api/device/v1/requests/claim"
+  },
+  "response": {
+    "requests": [
+      {
+        "args": {
+          "confirmed_metrics": [],
+          "metrics": [
+            "steps",
+            "activity",
+            "workouts",
+            "sleep",
+            "heart_rate",
+            "resting_heart_rate",
+            "hrv"
+          ],
+          "replaces_device_name": "Fixture iPhone"
+        },
+        "deadline_at": "2026-12-01T12:00:00.000Z",
+        "device_id": "98fc5adb83c3c1679d9d1702ba961d500cbb446e5b61715e0c59ea8e6af324e3",
+        "display_id": "37f142195953030176d5b9cd13f41ec7",
+        "generation": 1,
+        "id": "dreq_dfd9382a712fa4a2a10096a5a41f0f35",
+        "instance_id": "inst_fixture_001",
+        "item_id": null,
+        "lease_expires_at": "2026-11-30T12:01:00.000Z",
+        "lease_token": "ClF6EN_85czRRIpKBFhKrYCr2DBnjBP5iGH0OE7iuEQ",
+        "link_epoch": "a6b32344ae5cc07b0b365e82f320aebd",
+        "operation": "health.connect",
+        "session_id": "ses_fixture_001"
+      }
+    ]
+  },
+  "status": 200
+}

@@ -43,6 +43,7 @@ export type TerminalStatus = 'connecting' | 'ready' | 'closed' | 'disabled' | 'e
 
 const ENC = new TextEncoder();
 const MAX_BUSY_RETRIES = 3; // auto-retry a transient "busy" (1013) close this many times
+const MAX_PRE_READY_INPUT_BYTES = 4096; // cap initial keystrokes held before 'ready'
 const AUTHORIZATION_LOGIN_REQUIRED_CLOSE_CODE = 4401;
 const AUTHORIZATION_REVOKED_CLOSE_CODE = 4403;
 const AUTHORIZATION_UNAVAILABLE_CLOSE_CODE = 4503;
@@ -182,6 +183,15 @@ export const TerminalView: React.FC<{
   const persistentSessionRef = useRef(false);
   const persistentSessionIdRef = useRef(sessionId);
   const settledRef = useRef(false);
+  // Shared input hooks wired by the active socket effect so typed data and key bar taps share one
+  // pre-ready buffer and drop lifecycle, while paste only runs once the session is 'ready' (before
+  // 'ready', no shell output has arrived to enable bracketed-paste framing). `sessionHadDropRef`
+  // tracks whether the current sessionId has already ended or reconnected so pre-ready buffering
+  // only applies to the initial attach (nothing is ever buffered or replayed after a drop).
+  const sendInputRef = useRef<((data: string) => void) | null>(null);
+  const isInputReadyRef = useRef<(() => boolean) | null>(null);
+  const inputSessionIdRef = useRef(sessionId);
+  const sessionHadDropRef = useRef(false);
   // Auto-dismiss timer for the mobile Paste key's "clipboard blocked" hint.
   const pasteHintTimerRef = useRef<number | null>(null);
   // Report actual session persistence (from the backend 'ready' frame) up to the tab bar, so its
@@ -237,11 +247,12 @@ export const TerminalView: React.FC<{
   // shell, or a session the server never confirmed as persistent, is left alone: a live plain
   // shell dies with its socket, and one already lost keeps the overlay that tells the user its
   // process is gone. A confirmed session stays eligible while its replacement connects. Input
-  // typed while there is no open socket is dropped, never queued, so nothing is replayed.
+  // typed while a replacement connects after a drop is dropped, never queued, so nothing is replayed.
   useEffect(
     () =>
       onNativeDirectClosure(() => {
         if (settledRef.current || !persistentSessionRef.current) return;
+        sessionHadDropRef.current = true;
         busyRetriesRef.current = 0;
         setReconnectKey((key) => key + 1);
       }),
@@ -383,16 +394,6 @@ export const TerminalView: React.FC<{
       refit();
     });
 
-    const onData = term.onData((data: string) => {
-      const ws = wsRef.current;
-      if (!ws || ws.readyState !== WebSocket.OPEN) return;
-      let out = data;
-      if (ctrlStickyRef.current && data.length === 1) {
-        out = String.fromCharCode(data.toUpperCase().charCodeAt(0) & 0x1f);
-        ctrlStickyRef.current = false;
-      }
-      ws.send(ENC.encode(out));
-    });
     setStatus('connecting');
     setExitCode(null);
     setMatches({ index: -1, count: 0 }); // a reconnect rebuilds the SearchAddon; drop the stale count
@@ -404,7 +405,127 @@ export const TerminalView: React.FC<{
       persistentSessionIdRef.current = sessionId;
       persistentSessionRef.current = false;
     }
+    if (inputSessionIdRef.current !== sessionId) {
+      inputSessionIdRef.current = sessionId;
+      sessionHadDropRef.current = false;
+    }
     settledRef.current = false;
+
+    // Buffer input typed while the initial socket is still CONNECTING or waiting for the backend's
+    // 'ready' frame (up to 4 KB), then flush it once on 'ready'. After any close, error, exit, or
+    // drop-triggered reconnect, input is dropped rather than buffered so nothing replays after a drop.
+    let inputPhase: 'buffering' | 'dropping' | 'ready' | 'ended' = sessionHadDropRef.current
+      ? 'dropping'
+      : 'buffering';
+    const pendingInputChunks: Uint8Array[] = [];
+    let pendingInputBytes = 0;
+    let pendingInputCapped = false;
+
+    const clearPendingInput = () => {
+      pendingInputChunks.length = 0;
+      pendingInputBytes = 0;
+      pendingInputCapped = false;
+    };
+
+    const appendPendingInput = (data: string) => {
+      if (pendingInputCapped || !data) return;
+      const encoded = ENC.encode(data);
+      const remaining = MAX_PRE_READY_INPUT_BYTES - pendingInputBytes;
+      if (encoded.byteLength <= remaining) {
+        pendingInputChunks.push(encoded);
+        pendingInputBytes += encoded.byteLength;
+        return;
+      }
+      pendingInputCapped = true;
+      if (remaining <= 0 || data.startsWith('\x1b')) return;
+      // Fit whole Unicode code points so truncation stays valid UTF-8 within the byte cap.
+      let fit = '';
+      let fitBytes = 0;
+      for (const ch of data) {
+        const chBytes = ENC.encode(ch).byteLength;
+        if (fitBytes + chBytes > remaining) break;
+        fit += ch;
+        fitBytes += chBytes;
+      }
+      if (fit) {
+        pendingInputChunks.push(ENC.encode(fit));
+        pendingInputBytes += fitBytes;
+      }
+    };
+
+    const flushPendingInput = () => {
+      if (pendingInputBytes === 0) {
+        clearPendingInput();
+        return;
+      }
+      const merged = new Uint8Array(pendingInputBytes);
+      let offset = 0;
+      for (const chunk of pendingInputChunks) {
+        merged.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+      clearPendingInput();
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(merged);
+      }
+    };
+
+    const endInput = () => {
+      inputPhase = 'ended';
+      clearPendingInput();
+      sessionHadDropRef.current = true;
+    };
+
+    const isInputReady = (): boolean => {
+      if (inputPhase !== 'ready') return false;
+      if (ws.readyState === WebSocket.OPEN) return true;
+      endInput();
+      return false;
+    };
+
+    const canAcceptInput = (): boolean => {
+      if (inputPhase === 'ready') return isInputReady();
+      if (inputPhase === 'buffering') {
+        if (ws.readyState === WebSocket.CONNECTING || ws.readyState === WebSocket.OPEN) return true;
+        endInput();
+        return false;
+      }
+      return false;
+    };
+
+    const sendInput = (data: string) => {
+      if (!data || !canAcceptInput()) return;
+      if (inputPhase === 'ready') {
+        ws.send(ENC.encode(data));
+        return;
+      }
+      appendPendingInput(data);
+    };
+    isInputReadyRef.current = isInputReady;
+    sendInputRef.current = sendInput;
+
+    // Drop browser/hardware paste events (e.g. Cmd+V) until 'ready': before the shell has attached
+    // and emitted its setup output, bracketed-paste mode is not active, so buffering a multi-line
+    // paste would flush it unframed and execute it line by line. Capture on the terminal container
+    // (which excludes the sibling search input) so xterm's textarea/element paste listeners never
+    // run before 'ready'.
+    const pasteContainer = containerRef.current;
+    const onContainerPaste = (ev: ClipboardEvent) => {
+      if (isInputReady()) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+    };
+    pasteContainer?.addEventListener('paste', onContainerPaste, true);
+
+    const onData = term.onData((data: string) => {
+      if (!canAcceptInput()) return;
+      let out = data;
+      if (ctrlStickyRef.current && data.length === 1) {
+        out = String.fromCharCode(data.toUpperCase().charCodeAt(0) & 0x1f);
+        ctrlStickyRef.current = false;
+      }
+      sendInput(out);
+    });
     ws.onopen = () => {
       try {
         refit();
@@ -417,14 +538,18 @@ export const TerminalView: React.FC<{
         try {
           const msg = JSON.parse(ev.data) as { type?: string; persistent?: boolean; code?: number };
           if (msg.type === 'ready') {
+            if (inputPhase === 'ended') return;
             busyRetriesRef.current = 0; // a successful attach resets the transient-retry budget
             persistentSessionRef.current = !!msg.persistent;
+            inputPhase = 'ready';
+            flushPendingInput();
             setStatus('ready');
             onPersistentRef.current?.(!!msg.persistent);
             // The shell is live and about to paint its first content — settle the fit again so a
             // late cell-metric correction doesn't leave the terminal a few rows tall.
             settle();
           } else if (msg.type === 'exit') {
+            endInput();
             settledRef.current = true;
             persistentSessionRef.current = false;
             setExitCode(typeof msg.code === 'number' ? msg.code : null);
@@ -437,7 +562,11 @@ export const TerminalView: React.FC<{
       }
       term.write(new Uint8Array(ev.data as ArrayBuffer));
     };
+    ws.onerror = () => {
+      endInput();
+    };
     ws.onclose = (ev: CloseEvent) => {
+      endInput();
       // An authorization or disabled close ends this session's eligibility for a closure
       // reattach. Whatever reopens it afterwards (recovery, Reconnect, a re-created terminal),
       // its socket must confirm persistence with its own 'ready'.
@@ -500,6 +629,11 @@ export const TerminalView: React.FC<{
     if (containerRef.current) ro.observe(containerRef.current);
 
     return () => {
+      inputPhase = 'ended';
+      clearPendingInput();
+      pasteContainer?.removeEventListener('paste', onContainerPaste, true);
+      isInputReadyRef.current = null;
+      sendInputRef.current = null;
       if (listeningWindowFocus) window.removeEventListener('focus', focusIfUnfocused);
       if (retryTimerRef.current != null) window.clearTimeout(retryTimerRef.current);
       if (resizeSendTimer != null) window.clearTimeout(resizeSendTimer);
@@ -515,6 +649,7 @@ export const TerminalView: React.FC<{
       // frames are moot — dropping them at this single chokepoint is the root fix.
       ws.onopen = null;
       ws.onmessage = null;
+      ws.onerror = null;
       ws.onclose = null;
       try {
         ws.close();
@@ -541,8 +676,7 @@ export const TerminalView: React.FC<{
       ctrlStickyRef.current = !ctrlStickyRef.current;
       return;
     }
-    const ws = wsRef.current;
-    if (k.seq && ws && ws.readyState === WebSocket.OPEN) ws.send(ENC.encode(k.seq));
+    if (k.seq) sendInputRef.current?.(k.seq);
     termRef.current?.focus();
   };
 
@@ -554,11 +688,15 @@ export const TerminalView: React.FC<{
   // catch and surfaces a brief hint, rather than failing silently.
   const pasteFromClipboard = async () => {
     const term = termRef.current;
+    const isReady = isInputReadyRef.current;
     try {
       const text = await navigator.clipboard.readText();
-      const ws = wsRef.current;
-      if (text && term && ws && ws.readyState === WebSocket.OPEN) term.paste(text);
-      term?.focus();
+      // Proceed only once this originating terminal/connection is 'ready': pre-ready pastes lack
+      // bracketed-paste framing, and a replaced/unmounted connection must discard stale reads.
+      if (term && termRef.current === term && isReady && isInputReadyRef.current === isReady) {
+        if (text && isReady()) term.paste(text);
+        term.focus();
+      }
     } catch {
       setPasteBlocked(true);
       if (pasteHintTimerRef.current != null) window.clearTimeout(pasteHintTimerRef.current);
@@ -574,6 +712,7 @@ export const TerminalView: React.FC<{
       retryNativeDirectBaseline();
       return;
     }
+    sessionHadDropRef.current = true;
     setReconnectKey((k) => k + 1);
   };
 

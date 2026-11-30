@@ -24,7 +24,18 @@ export type HealthData = 'steps' | 'activity' | 'workouts' | 'sleep' | 'heart_ra
  *  the page never infers it from the group or the kind). */
 export type DeviceFunction =
   | { kind: 'notifications' | 'schedule'; on: boolean; canChange: boolean }
-  | { kind: 'health'; on: boolean; canChange: boolean; data: HealthData[]; syncedAt?: string }
+  | {
+    kind: 'health';
+    on: boolean;
+    canChange: boolean;
+    data: HealthData[];
+    syncedAt?: string;
+    /** Set only when `GET /api/devices` marks this phone's active Health enrollment with
+     *  `legacy_health_awaiting_adoption: true` (released App Health pairing awaiting adoption after
+     *  device-channel cutover). Display-only; never inferred from app version, sync time, or
+     *  unlinked Health rows. */
+    awaitingAdoption?: boolean;
+  }
   /** The computer that runs Avibe only, and never changed from this page. */
   | { kind: 'computerUse'; status: 'ready' | 'needs_permission' | 'off' | 'unavailable' };
 export type FunctionKind = DeviceFunction['kind'];

@@ -49,6 +49,8 @@ def observe(conn, owner, sequence, now):
     current = conn.execute(select(observations).where(key)).mappings().one()
     contrary = (current['subject'], current['pairing_epoch']) != (owner.subject, owner.pairing_epoch)
     if contrary:
+        from storage.device_health_source import fence_legacy_interval
+        fence_legacy_interval(conn,owner,now)
         revoke(conn, and_(links.c.binding == owner.binding, links.c.instance_id == owner.instance), now)
         conn.execute(codes.update().where(codes.c.binding == owner.binding, codes.c.instance_id == owner.instance)
                      .values(digest=None))
@@ -124,12 +126,8 @@ def require_idle_cutoff(last_seen, now):
 _UNSPECIFIED = object()
 
 
-def read_links(conn, predicate, now, *, expected_epoch=_UNSPECIFIED, witness=False):
-    """Classify on the caller's physical snapshot; never decode an unclassified epoch.
-
-    An exact lookup is keyed by the credential or device, not its expected epoch.
-    The witness scan alone may discard non-usable rows before its ordered LIMIT.
-    """
+def link_state(now, expected_epoch=_UNSPECIFIED):
+    """SQL classification; callers can match a state without decoding link evidence."""
     c = links.c
     epoch_ok = literal_column('(' + USABLE_EPOCH_SQL + ')')
     from storage.models import state_meta
@@ -142,9 +140,18 @@ def read_links(conn, predicate, now, *, expected_epoch=_UNSPECIFIED, witness=Fal
             ended = or_(ended, and_(epoch_ok, c.epoch != expected_epoch))
         else:
             invalid = True
-    state = case((ended, 'ended'), (invalid, 'indeterminate'),
-                 (c.last_seen <= now - IDLE, 'idle-expired'), else_='usable').label('link_state')
-    classified = select(*c, state).where(predicate)
+    return case((ended, 'ended'), (invalid, 'indeterminate'),
+                (c.last_seen <= now - IDLE, 'idle-expired'), else_='usable').label('link_state')
+
+
+def read_links(conn, predicate, now, *, expected_epoch=_UNSPECIFIED, witness=False):
+    """Classify on the caller's physical snapshot; never decode an unclassified epoch.
+
+    An exact lookup is keyed by the credential or device, not its expected epoch.
+    The witness scan alone may discard non-usable rows before its ordered LIMIT.
+    """
+    c = links.c
+    classified = select(*c, link_state(now, expected_epoch)).where(predicate)
     if witness:
         classified = classified.with_hint(links, 'INDEXED BY ix_dcl_proof_witness', dialect_name='sqlite').where(
             c.revoked_at.is_(None), c.credential_hash.is_not(None), c.last_seen > now-IDLE)
@@ -234,7 +241,7 @@ def known_device(conn, credential, now):
         state = conn.scalar(select(digests.c.state).where(digests.c.digest == key))
         if state == 'retired':
             raise MobileError('link_revoked', 403)
-        if state not in {None, 'open', 'closed'}:
+        if state not in {None, 'open', 'closed', 'adoptable', 'adoption_spent'}:
             # A missing link with an installed (or unreadable) ledger state
             # proves neither revocation nor an unknown credential.
             raise MobileError('instance_eligibility_unavailable', 503)
@@ -276,8 +283,6 @@ def issuer(conn, binding, subject, sid, now):
 
 def issue(conn, owner, subject, sid, now, *, challenge=None, consent=None, rotate=False):
     installation = issuer(conn, owner.binding, subject, sid, now)
-    if consent is not None and subject != owner.subject:
-        raise MobileError('instance_not_eligible', 403)
     device = installation['device_id']
     link_scope = scoped(links, owner, device, link_subject=subject)
     rows = read_links(conn, link_scope, now)
@@ -324,12 +329,18 @@ def _consume(conn, code):
     conn.execute(codes.update().where(codes.c.digest == code['digest']).values(digest=None))
 
 
-def precheck_redeem(conn, code_value, candidate, prior, now):
+def precheck_redeem(conn, code_value, candidate, prior, now, *, adoption=False):
     code = known_code(conn, code_value, now)
     candidate_digest = digest(candidate)
     challenge = base64.urlsafe_b64encode(bytes.fromhex(candidate_digest)).decode().rstrip('=')
+    if not isinstance(code['challenge'], str) or not TOKEN.fullmatch(code['challenge']):
+        raise MobileError('registry_unavailable', 503)
     if not secrets.compare_digest(challenge, code['challenge']):
         raise MobileError('device_unauthorized', 401)
+    reservation = conn.execute(select(digests.c.state, digests.c.admission_hash).where(
+        digests.c.digest == candidate_digest)).first()
+    if reservation != ('open', code['digest']):
+        raise MobileError('admission_closed', 409)
     expected = code['prior_digest']
     if expected is not None:
         if prior is None or not secrets.compare_digest(digest(prior), expected):
@@ -343,13 +354,22 @@ def precheck_redeem(conn, code_value, candidate, prior, now):
         if exact['link_state'] != 'usable' or active['pairing_epoch'] != code['pairing_epoch']:
             raise MobileError('link_changed', 409)
     elif prior is not None:
-        # Legacy adoption is not available until the old credential consumer is retired.
-        raise MobileError('device_unauthorized', 401)
+        # Only an explicitly admitted adoption may continue past this check.
+        from storage.models import device_health_links as provenance
+        if not adoption or not conn.scalar(select(digests.c.adoption_id).join(provenance,
+                provenance.c.mobile_id == digests.c.adoption_id).where(digests.c.digest == digest(prior),
+                digests.c.state == 'adoptable', provenance.c.binding == code['binding'],
+                provenance.c.subject == code['subject'], provenance.c.device_id == code['device_id'])):
+            raise MobileError('device_unauthorized', 401)
     return code, candidate_digest
 
 
 def redeem(conn, owner, code_value, candidate, prior, now):
     code, candidate_digest = precheck_redeem(conn, code_value, candidate, prior, now)
+    return _install_link(conn, owner, code, candidate_digest, now)
+
+
+def _install_link(conn, owner, code, candidate_digest, now):
     require_pairing(code, owner)
     subject = code['subject']
     installation = issuer(conn, owner.binding, subject, code['issuer_sid'], now)
@@ -366,9 +386,7 @@ def redeem(conn, owner, code_value, candidate, prior, now):
         old = None
     if (old['epoch'] if old else None, old['credential_hash'] if old else None) != (code['epoch'], code['prior_digest']):
         raise MobileError('link_changed', 409)
-    reservation = conn.execute(select(digests).where(digests.c.digest == candidate_digest)).mappings().first()
-    if not reservation or reservation['state'] != 'open' or reservation['admission_hash'] != code['digest']:
-        raise MobileError('admission_closed', 409)
+    # precheck_redeem checked the challenge-bound reservation on this same writer.
     active = old is not None
     if active:
         require_pairing(old, owner)
@@ -431,6 +449,8 @@ def revoke(conn, predicate, now):
     """Registry write commits before private cleanup. Returned epochs identify only the retired work."""
     match = and_(predicate, links.c.revoked_at.is_(None))
     rows = read_links(conn, match, now)
+    from storage.device_health_retirement import record_end
+    record_end(conn, match, now, rows)
     # Invalidate the paired codes even when no private cleanup epoch can be trusted.
     affected = select(links.c.device_id).where(match, links.c.binding == codes.c.binding,
                     links.c.subject == codes.c.subject, links.c.device_id == codes.c.device_id).exists()

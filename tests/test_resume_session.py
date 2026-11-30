@@ -71,8 +71,10 @@ class _StubNativeSessionService:
         self.sessions = sessions or []
         self.calls = []
 
-    def list_recent_sessions(self, working_path: str, limit: int = 100):
+    def list_recent_sessions(self, working_path: str, limit: int = 100, *, allowed_agents=None):
         self.calls.append((working_path, limit))
+        if allowed_agents is not None:
+            return [item for item in self.sessions if item.agent in allowed_agents]
         return list(self.sessions)
 
     def get_session(self, working_path: str, agent: str, native_session_id: str):

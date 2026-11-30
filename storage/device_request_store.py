@@ -5,6 +5,7 @@ OS write. The create's immutable result is distinct from its item's lifetime.
 """
 from __future__ import annotations
 
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
@@ -16,16 +17,15 @@ import sqlite3
 
 from core import device_channel_contract as wire
 from core.mobile_health_contract import METRICS, MobileError, object_fields, text, timezone_name
-from storage.mobile_store import MobileStore
+from storage.mobile_store import MobileStore, existing_mobile_store_path
 
 PENDING = ("waiting_for_device", "waiting_for_user")
 LEASE_SECONDS = 60
 _WORK_SCOPE = 'epoch=? AND device_id=? AND instance_id=? AND subject=?'
 _WORK_KEY = 'id=? AND ' + _WORK_SCOPE
-_RETIRING = ("operation IN ('alarm.create','reminder.create','alarm.cancel','reminder.cancel') "
-             "AND (ended IS NULL OR continuation IN ('pending','claimed'))")
-_RETIRE_BATCH = ('SELECT * FROM channel_requests INDEXED BY chq_retiring WHERE epoch=? AND ' + _RETIRING + ' LIMIT 100')
-SCHEMA = f"""
+_RETIRING = "(ended IS NULL OR continuation IN ('pending','claimed'))"
+_RETIRE_BATCH = 'SELECT * FROM channel_requests WHERE epoch=? AND ' + _RETIRING + ' LIMIT 100'
+SCHEMA = """
 CREATE TABLE IF NOT EXISTS channel_requests (
  id TEXT PRIMARY KEY, epoch TEXT NOT NULL, device_id TEXT NOT NULL,
  device_name TEXT NOT NULL, instance_id TEXT NOT NULL, subject TEXT NOT NULL,
@@ -39,10 +39,6 @@ CREATE TABLE IF NOT EXISTS channel_requests (
 );
 CREATE INDEX IF NOT EXISTS chq_ready ON channel_requests(epoch,state,created);
 CREATE INDEX IF NOT EXISTS chq_due ON channel_requests(epoch,state,deadline);
-CREATE INDEX IF NOT EXISTS chq_retiring ON channel_requests(epoch) WHERE {_RETIRING};
-CREATE INDEX IF NOT EXISTS chq_callback_ready ON channel_requests(epoch,ended,id)
- WHERE ended IS NOT NULL AND continuation IN ('pending','claimed')
- AND operation IN ('alarm.create','alarm.cancel','reminder.create','reminder.cancel');
 CREATE TABLE IF NOT EXISTS channel_epochs (epoch TEXT PRIMARY KEY, binding TEXT NOT NULL, instance TEXT NOT NULL,
  subject TEXT NOT NULL, device TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS channel_identity (singleton INTEGER PRIMARY KEY CHECK(singleton=1), incarnation TEXT NOT NULL);
@@ -59,6 +55,20 @@ CREATE INDEX IF NOT EXISTS chi_device ON channel_items(epoch,capability,state,up
 CREATE TABLE IF NOT EXISTS channel_pushes (device_id TEXT NOT NULL, at REAL NOT NULL);
 CREATE INDEX IF NOT EXISTS chp_budget ON channel_pushes(device_id,at);
 """
+
+
+def install_mixed_queue_objects(db):
+    # A schedule-only store can already own the old object names. Distinct partial indexes
+    # preserve its old plans; the single disposition trigger covers both families.
+    db.execute('CREATE INDEX IF NOT EXISTS chq_retiring_mixed ON channel_requests(epoch) WHERE ' + _RETIRING)
+    db.execute("CREATE INDEX IF NOT EXISTS chq_callback_ready_mixed ON channel_requests(epoch,ended,id) "
+               "WHERE ended IS NOT NULL AND continuation IN ('pending','claimed')")
+    db.execute('DROP TRIGGER IF EXISTS chq_disposition')
+    db.execute("""CREATE TRIGGER IF NOT EXISTS chq_disposition_mixed AFTER UPDATE OF ended,continuation ON channel_requests
+                WHEN NEW.collect_at IS NULL AND NEW.ended IS NOT NULL AND NEW.continuation IN ('sent','consumed','none')
+                BEGIN UPDATE channel_requests SET collect_at=max(NEW.ended, CAST(strftime('%s','now') AS REAL))+604800
+                WHERE id=NEW.id AND epoch=NEW.epoch AND device_id=NEW.device_id
+                  AND instance_id=NEW.instance_id AND subject=NEW.subject; END""")
 
 
 def install(store: MobileStore) -> str:
@@ -88,14 +98,35 @@ def install(store: MobileStore) -> str:
                    "WHERE origin_intent IS NOT NULL AND state IN ('pending','set','unknown','canceling')")
         db.execute("CREATE INDEX IF NOT EXISTS chi_ensure ON channel_items(origin_intent) WHERE state!='absent'")
         db.execute('CREATE INDEX IF NOT EXISTS chq_collect ON channel_requests(collect_at,id) WHERE collect_at IS NOT NULL')
-        db.execute("""CREATE TRIGGER IF NOT EXISTS chq_disposition AFTER UPDATE OF ended,continuation ON channel_requests
-                    WHEN NEW.collect_at IS NULL AND NEW.ended IS NOT NULL AND NEW.continuation IN ('sent','consumed','none')
-                    AND NEW.operation IN ('alarm.create','alarm.cancel','reminder.create','reminder.cancel')
-                    BEGIN UPDATE channel_requests SET collect_at=max(NEW.ended, CAST(strftime('%s','now') AS REAL))+604800
-                    WHERE id=NEW.id AND epoch=NEW.epoch AND device_id=NEW.device_id
-                      AND instance_id=NEW.instance_id AND subject=NEW.subject; END""")
+        install_mixed_queue_objects(db)
         db.execute('INSERT OR IGNORE INTO channel_identity VALUES (1,?)', (secrets.token_hex(16),))
         return db.execute('SELECT incarnation FROM channel_identity WHERE singleton=1').fetchone()[0]
+
+
+def marker_identity(marker):
+    try:
+        expected = json.loads(marker)
+        _need(_HEX32.fullmatch(expected))
+        return expected
+    except (ValueError, TypeError, RecursionError):
+        raise MobileError('private_storage_unavailable', 503) from None
+
+
+@contextmanager
+def snapshot(marker):
+    """Non-creating, non-migrating queue snapshot for hints. Never open MobileStore here."""
+    expected = marker_identity(marker)
+    path = existing_mobile_store_path()
+    if path is None:
+        raise MobileError('private_storage_unavailable', 503)
+    try:
+        with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
+            db.row_factory = sqlite3.Row
+            db.execute('BEGIN')
+            require_incarnation(db, expected)
+            yield db
+    except sqlite3.Error:
+        raise MobileError('private_storage_unavailable', 503) from None
 
 
 def require_incarnation(db, expected):
@@ -205,8 +236,9 @@ def _decode_item(row, args):
 
 
 def _decode_request(row, args):
-    _need(_REQUEST_ID.fullmatch(row['id']) and _HEX32.fullmatch(row['callback_run']))
     op = row['operation']
+    _need((_REQUEST_ID.fullmatch(row['id']) or (op in wire.HEALTH and re.fullmatch('mreq_[0-9a-f]{32}', row['id'])))
+          and _HEX32.fullmatch(row['callback_run']))
     _need(op in wire.SCHEDULE | wire.HEALTH and row['state'] in {*PENDING, *_TERMINAL})
     _need((row['state'] in PENDING) == (row['ended'] is None))
     text(row['device_name'])
@@ -245,7 +277,7 @@ def _decode_request(row, args):
         for k in keys:
             _need(isinstance(args[k], list) and len(set(args[k])) == len(args[k]) and set(args[k]) <= set(METRICS))
     if row['collect_at'] is not None:
-        _need(op in wire.SCHEDULE and row['ended'] is not None and row['continuation'] in {'none', 'consumed', 'sent'})
+        _need(row['ended'] is not None and row['continuation'] in {'none', 'consumed', 'sent'})
     _need(row['state'] not in {'done', 'failed', 'declined'} or row['receipt'] is not None)
     if row['receipt'] is not None:
         _need(row['lease_token'] is not None)
@@ -256,7 +288,7 @@ def _decode_request(row, args):
             schedule = args if op.endswith('.create') else {'fire_at': canonical['fireAt'], 'time_zone': canonical['timeZone']}
             _, state, _ = wire.schedule_outcome(row, schedule, canonical)
         else:
-            _, state, _ = wire.health_outcome(row, args, saved, recent_acked=True)
+            _, state, _ = wire.health_outcome(row, args, saved, recent_acked=True, settled=True)
         _need(row['state'] == state or (row['state'] == 'canceled' and op.endswith('.create')))
 
 
@@ -380,8 +412,9 @@ def _end(db, row, state, reason, now, *, consume=False, os_identifier=None):
                    (_json(final), *item_key))
 
 
-def expire(db, target: Target, now, *, schedule_only=False):
-    scope = " AND operation IN ('alarm.create','reminder.create','alarm.cancel','reminder.cancel')" if schedule_only else ''
+def expire(db, target: Target, now, *, schedule_only=False, health_only=False):
+    scope = (" AND operation IN ('alarm.create','reminder.create','alarm.cancel','reminder.cancel')" if schedule_only else
+             " AND operation IN ('health.connect','health.refresh')" if health_only else '')
     rows = list(_rows(db, f"SELECT * FROM channel_requests WHERE {_WORK_SCOPE} AND state IN (?,?) AND deadline<=? "
                       "AND (lease_token IS NULL OR item_id IS NULL)" + scope, (*target.work_scope, *PENDING, now)))
     for row in rows:
@@ -391,9 +424,8 @@ def expire(db, target: Target, now, *, schedule_only=False):
 
 def _enqueue(db, target, operation, args, session, now, deadline, *, request_id, item_id, generation,
              dedup=None, waiter=None, waiter_until=None, removal_prior_state=None, metadata=None):
-    if item_id is not None:
-        db.execute('INSERT OR IGNORE INTO channel_epochs VALUES (?,?,?,?,?)',
-                   (target.epoch, target.binding, target.instance, target.subject, target.device_id))
+    db.execute('INSERT OR IGNORE INTO channel_epochs VALUES (?,?,?,?,?)',
+               (target.epoch, target.binding, target.instance, target.subject, target.device_id))
     db.execute("INSERT INTO channel_requests (id,epoch,device_id,device_name,instance_id,subject,operation,"
                "item_id,generation,session_id,invocation_metadata,args,dedup,grant_revision,state,created,deadline,callback_run,"
                "continuation,waiter,waiter_until,removal_prior_state) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,'waiting_for_device',?,?,?,?,?,?,?)",
@@ -407,10 +439,27 @@ def _direct(predicate):
     return predicate()
 
 
+def pending_connects_at_revision(db, target, revision):
+    """Read the exact link's pending offers through the normal queue decoder."""
+    return list(_rows(db, f"SELECT * FROM channel_requests WHERE {_WORK_SCOPE} AND state IN (?,?) "
+                      "AND operation='health.connect' AND grant_revision=?",
+                      (*target.work_scope, *PENDING, revision), **_scope(target)))
+
+
+def request_dedup(target, operation, args, session):
+    if not session:
+        return None
+    identity = [target.binding, target.instance, target.subject, target.device_id, target.epoch, session, operation, args]
+    if operation in wire.HEALTH:
+        # A pending request bound to a retired revision cannot satisfy a new
+        # caller or collide with a freshly presented connect on the same phone.
+        identity.append(target.grant_revision)
+    return hashlib.sha256(_json(identity).encode()).hexdigest()
+
+
 def _create_decision(db, target, operation, args, session, now):
     managed = operation.endswith('.create') and session is not None
-    identity = [target.binding, target.instance, target.subject, target.device_id, target.epoch, session, operation, args]
-    dedup = hashlib.sha256(_json(identity).encode()).hexdigest() if session else None
+    dedup = request_dedup(target, operation, args, session)
     if managed:
         match = next(_rows(db, "SELECT * FROM channel_items WHERE origin_intent=? AND state!='absent'", (dedup,)), None)
         if match:
@@ -449,7 +498,7 @@ def create(db, target: Target, operation: str, args: dict, session: str | None, 
            *, waiter=None, waiter_until=None, check=_direct, metadata=None):
     if operation not in {'alarm.create', 'reminder.create', 'health.connect', 'health.refresh'}:
         raise MobileError('invalid_operation')
-    expire(db, target, now, schedule_only=operation.endswith('.create'))
+    expire(db, target, now, schedule_only=operation in wire.SCHEDULE, health_only=operation in wire.HEALTH)
     old, dedup, deadline = check(lambda: _create_decision(db, target, operation, args, session, now))
     if old is not None:
         return old, False
@@ -528,7 +577,7 @@ def withdraw(db, target, rid, session, now, *, check=_direct, metadata=None):
             raise MobileError('removal_in_flight', 409)
         return row
     operation = check(read)['operation']
-    expire(db, target, now, schedule_only=not operation.startswith('health.'))
+    expire(db, target, now, schedule_only=operation in wire.SCHEDULE, health_only=operation in wire.HEALTH)
     row = check(decision)
     if row["state"] not in PENDING:
         return {"request": public(row)}
@@ -553,9 +602,8 @@ def _instant(stamp: float) -> str:
     return datetime.fromtimestamp(stamp, timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
-def claim(db, target, now, *, allow_create, exclude, request_id=None, allowed, schedule_only=False, first_lease=None):
-    """allowed(row) rechecks current capability/grant and originating Session ACL, under registry lock."""
-    expire(db, target, now, schedule_only=schedule_only)
+def candidates(db, target, *, allow_create, exclude, request_id=None):
+    """Read only. In particular, do not expire work or filter unreconciled grant revisions."""
     # A request-id poll must classify that exact row even if its stored epoch/state
     # would otherwise keep it out of the ready index.
     if request_id is not None:
@@ -567,6 +615,19 @@ def claim(db, target, now, *, allow_create, exclude, request_id=None, allowed, s
         candidates = _rows(db, sql, (target.epoch, *PENDING), **_scope(target))
     for row in candidates:
         if (not allow_create and not row['operation'].endswith('.cancel')) or row['lease_token'] in exclude:
+            continue
+        yield row
+
+
+def claim(db, target, now, *, allow_create, exclude, request_id=None, allowed, schedule_only=False, health_only=False,
+          first_lease=None, select_head=None):
+    expire(db, target, now, schedule_only=schedule_only, health_only=health_only)
+    rows = candidates(db, target, allow_create=allow_create, exclude=exclude, request_id=request_id)
+    if select_head is not None:
+        head = select_head(rows)  # one mixed selection after this family's expiry, never skip to a successor
+        rows = (head,) if head is not None else ()
+    for row in rows:
+        if (schedule_only and row['operation'] not in wire.SCHEDULE) or (health_only and row['operation'] not in wire.HEALTH):
             continue
         if row['item_id'] is None and row['grant_revision'] != target.grant_revision:
             continue
@@ -593,18 +654,40 @@ def leased(db, target, rid, token, now, *, schedule_only=False):
     return require_lease(db, target, rid, token)
 
 
+def _matches_lease(row, token):
+    return (isinstance(token, str) and token.isascii() and row['lease_token'] is not None
+            and secrets.compare_digest(row['lease_token'], token))
+
+
 def require_lease(db, target, rid, token):
-    row = lookup(db, target.epoch, rid, instance=target.instance, subject=target.subject, device_id=target.device_id)
-    if not isinstance(token, str) or not token.isascii() or not row["lease_token"] or not secrets.compare_digest(row["lease_token"], token):
-        raise MobileError("claim_mismatch", 409)
+    row = lookup(db, request_id=rid, **_scope(target))
+    if not _matches_lease(row, token):
+        raise MobileError('claim_mismatch', 409)
     return row
 
 
-def schedule_deadline(db, epoch):
-    """Only unclaimed schedule work has a server-enforced admission deadline."""
+def require_result_lease(row, data):
+    """Only a committed, scoped row can tell the phone to discard a stale receipt."""
+    same_attempt = all(row[k] == data[k] for k in ('id', 'operation', 'item_id', 'generation'))
+    if not _matches_lease(row, data['lease_token']):
+        if same_attempt and row['state'] in _TERMINAL:
+            raise MobileError('request_terminal', 410)
+        raise MobileError('claim_mismatch', 409)
+    if not same_attempt:
+        raise MobileError('receipt_mismatch', 409)
+
+
+def due_health(db, target, now):
+    return next(_rows(db, f'SELECT * FROM channel_requests WHERE {_WORK_SCOPE} AND state IN (?,?) '
+                      "AND deadline<=? AND operation IN ('health.connect','health.refresh') LIMIT 1",
+                      (*target.work_scope, *PENDING, now), **_scope(target)), None)
+
+
+def next_deadline(db, epoch, *, health=None):
+    """Health expires even when leased. Only schedule has sticky post-deadline recovery."""
+    family = {True: ' AND item_id IS NULL', False: ' AND item_id IS NOT NULL', None: ''}[health]
     return db.execute("SELECT MIN(deadline) FROM channel_requests WHERE epoch=? AND state IN (?,?) "
-                      "AND operation IN ('alarm.create','reminder.create','alarm.cancel','reminder.cancel') "
-                      "AND lease_token IS NULL", (epoch, *PENDING)).fetchone()[0]
+                      "AND (lease_token IS NULL OR item_id IS NULL)" + family, (epoch, *PENDING)).fetchone()[0]
 
 
 def collection_due(db):

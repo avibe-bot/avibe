@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import json
+from pathlib import Path
 import time
 from types import SimpleNamespace
 
@@ -42,6 +43,41 @@ def pair(flow):
     with MobileStore(existing_only=True).transaction() as db:
         db.execute('UPDATE channel_requests SET deadline=0')
     return ids
+
+
+@pytest.fixture
+def parent_channel_store(flow):
+    store = MobileStore()
+    with store.transaction() as db:
+        db.executescript((Path(__file__).parent / 'fixtures' / 'channel_queue_7eaaa5cb.sql').read_text())
+    queue.install(store)
+    return store
+
+
+def test_parent_store_retirement_leaves_other_due_work_deliverable(parent_channel_store, pair):
+    first, second = pair
+    with get_cached_sqlite_engine().connect() as db:
+        link = db.execute(registry.links.select().where(registry.links.c.device_id == 'phone')).mappings().one()
+        target = service._target(link)
+    with parent_channel_store.transaction() as db:
+        health, _ = queue.create(db, target, 'health.connect', {'metrics':['steps'], 'confirmed_metrics':[]},
+                                 'source', time.time())
+    with get_cached_sqlite_engine().begin() as db:
+        db.execute(registry.links.update().where(registry.links.c.epoch == target.epoch).values(revoked_at=1))
+    assert recovery.recover(scheduled_tasks.TaskExecutionStore())[1]
+    saved = states()
+    for rid in (first, health['id']):
+        assert saved[rid][:2] == ('canceled', 'consumed')
+    assert saved[second][:2] == ('expired', 'sent') and set(runs()) == {saved[second][2]}
+    with parent_channel_store.transaction(read_only=True) as db:
+        assert queue.lookup(db, target.epoch, health['id'])['collect_at'] is not None
+        plan = [r[3] for r in db.execute('EXPLAIN QUERY PLAN ' + queue._RETIRE_BATCH, (target.epoch,))]
+        assert any('USING INDEX chq_retiring_mixed (epoch=?)' in step for step in plan), plan
+        callback_sql = ('SELECT id FROM channel_requests WHERE ' + recovery._OWED + recovery._FAMILY[True] +
+                        ' ORDER BY ended,id')
+        plan = [r[3] for r in db.execute('EXPLAIN QUERY PLAN ' + callback_sql, (target.epoch,))]
+        assert any('USING INDEX chq_callback_ready_mixed (epoch=?' in step for step in plan), plan
+        assert not any('TEMP B-TREE' in step for step in plan), plan
 
 
 @pytest.mark.parametrize('boundary', ['scan', 'final', 'dispatch', 'enqueue_final', 'common_proof', 'store'])

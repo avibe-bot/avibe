@@ -11,6 +11,8 @@ import math
 import re
 from typing import Any
 
+from core.agent_core.harness.cache_detail import cause_detail
+
 
 def object_value(raw: Any) -> dict[str, Any]:
     try:
@@ -114,7 +116,9 @@ def observation(
     causes = cache.get("causes", []) if observed else []
     if not isinstance(causes, list):
         causes = []
-    causes = [{"kind": item["kind"], **({"reason": item["reason"]} if isinstance(item.get("reason"), str) else {})}
+    causes = [{"kind": item["kind"], **cause_detail(item),
+               **({"reason": item["reason"]} if isinstance(item.get("reason"), str) and item["kind"] not in
+                  ("route_changed", "tools_changed") else {})}
               for item in causes if isinstance(item, dict) and isinstance(item.get("kind"), str)]
     active = [item for item in causes if item["kind"] != "fork_start"
               and not (item["kind"] == "prompt_applied" and item.get("reason") == "session_start")]
@@ -159,6 +163,7 @@ def observation(
         "expected_read": expected,
         "expected_read_basis": cache.get("expected_read_basis", "unknown") if observed else "timestamp_inferred",
         "data_basis": "observed" if observed else "timestamp_inferred",
+        "temperature": ("unknown" if not observed or idle is None else "warm" if idle <= lifetime else "cold"),
         "classification": classification,
         "reusable_tokens": reusable,
         "reusable_static_tokens": reusable_static,
@@ -192,7 +197,7 @@ _EVENT = (
 )
 
 _FIELDS = (
-    "idle_s", "lifetime_s", "expected_read", "expected_read_basis", "data_basis", "classification",
+    "idle_s", "lifetime_s", "expected_read", "expected_read_basis", "data_basis", "classification", "temperature",
     "reusable_tokens", "reusable_static_tokens", "static_tokens", "previous_input_tokens", "missed_prefix_tokens",
     "writes_by_ttl", "cache_write_basis", "causes", "prompt_pending", "prompt_notice", "token_reported", "fresh_input_tokens",
     "cache_read_tokens", "cache_write_tokens", "input_tokens", "output_tokens",

@@ -61,6 +61,13 @@ struct HealthConsentView: View {
                 }
                 Section {
                     Text(String.localizedStringWithFormat(String(localized: "health.summary"), request.target.name))
+                    // The phone this one replaces as the Health source, only
+                    // when the instance named one; its name is plain text.
+                    if let replaces = request.replacesName {
+                        // Isolated, so a right-to-left name cannot reorder the sentence.
+                        Text(String.localizedStringWithFormat(String(localized: "health.replaces"), "\u{2068}" + replaces + "\u{2069}"))
+                            .accessibilityIdentifier("health.replaces")
+                    }
                 }
                 ForEach(Self.disclosures, id: \.self) { key in
                     Section {
@@ -153,7 +160,10 @@ struct HealthConsentHost: ViewModifier {
                 presentedConsentID = nil
             }) { request in
                 HealthConsentView(request: request, answer: { health.answerConsent($0, afterDismissal: true) })
-                    .onAppear { presentedConsentID = request.id }
+                    .onAppear {
+                        presentedConsentID = request.id
+                        health.consentAppeared(id: request.id)
+                    }
             }
             .alert(String(localized: "health.title"), isPresented: Binding(
                 get: { health.notice != nil }, set: { if !$0 { health.dismissNotice() } }

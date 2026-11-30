@@ -4,10 +4,22 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
-from core.mobile_health_contract import METRICS, MobileError, metrics, object_fields, text, timezone_name, validate_result
+from core.mobile_health_contract import METRICS, PHONE_ERRORS, MobileError, metrics, object_fields, text, timezone_name, validate_result
 
 SCHEDULE = frozenset({'alarm.create', 'alarm.cancel', 'reminder.create', 'reminder.cancel'})
 HEALTH = frozenset({'health.connect', 'health.refresh'})
+ALREADY_CONNECTED = 'already_connected'
+_CALLBACK_REASONS = frozenset({'deadline_elapsed', 'withdrawn', 'permission_denied', 'user_denied',
+                               'failed', 'expired', 'cancelled'})
+
+
+def callback_facts(req):
+    facts = {k: req[k] for k in ('id', 'operation', 'state')}
+    reason = req['reason']
+    if reason in _CALLBACK_REASONS or (req['operation'] in HEALTH and reason in PHONE_ERRORS) or (req['operation'],req['state'],reason) == (
+            'health.connect','canceled',ALREADY_CONNECTED):
+        facts['reason'] = reason
+    return facts
 
 
 def manifest(body: dict) -> dict:
@@ -99,10 +111,38 @@ def schedule_outcome(row, item, receipt):
     return receipt, mapped, None if mapped == 'done' else state
 
 
-def health_outcome(row, args, receipt, *, recent_acked):
+def parse_health_receipt(receipt, lease):
+    """Validate the status-only wire grammar before any lookup or terminal conflict."""
+    object_fields(receipt, {'outcome'}, {'result', 'error'})
+    scope = METRICS
+    if receipt['outcome'] == 'succeeded':
+        values = object_fields(receipt.get('result'), {'metrics'})['metrics']
+        if not isinstance(values, dict):
+            raise MobileError('invalid_payload')
+        scope = metrics(list(values))
+    validate_result({**receipt, 'claim_token': lease}, scope)
+    return receipt
+
+
+def health_outcome(row, args, receipt, *, recent_acked, approved=None, settled=False):
     # Existing value-safe result grammar includes a claim_token; the new wire carries it outside the receipt.
     object_fields(receipt,{'outcome'},{'result','error'})
-    validate_result({**receipt, 'claim_token':row['lease_token']}, args['metrics'])
+    scope = args['metrics']
+    if row['operation'] == 'health.connect' and receipt['outcome'] == 'succeeded':
+        # The immutable offer can be larger than this decision. At admission the
+        # exact approved additions come from the published grant, never the phone.
+        # A persisted success has already passed that check. Replay validates
+        # its bounded shape against the offer without consulting a newer grant.
+        if settled:
+            values = object_fields(receipt.get('result'), {'metrics'})['metrics']
+            if not isinstance(values, dict):
+                raise MobileError('invalid_payload')
+            scope = list(values)
+        elif approved is not None:
+            scope = approved
+        if not scope or not set(scope) <= set(args['metrics']):
+            raise MobileError('invalid_payload')
+    validate_result({**receipt, 'claim_token':row['lease_token']}, scope)
     if receipt['outcome']=='succeeded':
         if not recent_acked:
             raise MobileError('incomplete_window',409)

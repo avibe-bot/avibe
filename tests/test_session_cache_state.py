@@ -65,6 +65,48 @@ async def _restore(backend, session_id=SESSION):
     return tracker
 
 
+async def test_break_details_survive_compact_restart_and_the_cache_report(backend, monkeypatch):
+    from datetime import datetime, timezone
+
+    from config.paths import get_sqlite_state_path
+    from core.agent_core.ai.provider import HostedToolRoute
+    from core.agent_core.tools.base import ToolSpec
+    from core.handlers.cache_metrics import report
+    from vibe.authorization import instance_owner_context
+
+    monkeypatch.setattr("storage.compatibility.VERIFIED_PREDECESSOR_EPOCH", 3)
+    candidate, message, _ = _record()
+    marker = "PRIVATE_FIXTURE_PAYLOAD"
+    def tool(name):
+        return ToolSpec(name, marker, {"properties": {marker: {"type": "string"}}})
+
+    old = replace(candidate, tools=tuple(tool(name) for name in ("read", "search", "gone", "unchanged")),
+                  system=marker, endpoint=replace(candidate.endpoint, cache_ttl="5m", token=marker,
+                  request_headers={"X-Fixture": marker}, source_identity=marker, base_url="https://fixture.invalid/" + marker))
+    new = replace(old, tools=tuple(tool(name) for name in ("added", "search", "read", "unchanged")),
+                  reasoning_effort="high", endpoint=replace(old.endpoint, source_identity="next-" + marker,
+                  base_url=old.endpoint.base_url + "2", hosted_tools={"search": HostedToolRoute("native", False, {"type": marker})}))
+    for now, req in ((100, old), (400, old), (701, new)):
+        tracker = await _restore(backend)
+        cache = tracker.begin(req, (), now=now)
+        tracker.finish(cache, message)
+        assert marker not in json.dumps(cache)
+        entry = await backend.store.append_response(SESSION, message, final=True, cache=cache)
+        assert "unchanged" not in json.dumps(entry.payload["cache"])
+    result = report(since=datetime.fromtimestamp(0, timezone.utc), until=datetime.fromtimestamp(702, timezone.utc),
+                    model=None, session_id=SESSION, user_context=instance_owner_context(), db_path=get_sqlite_state_path())
+    assert marker not in json.dumps(result) and "unchanged" not in json.dumps(result)
+    route, = result["routes"]
+    assert route["route_dimensions"] == {"base_url": 1, "source_identity": 1, "reasoning_effort": 1}
+    assert route["tool_changes"] == {"added": {"added": 1}, "removed": {"gone": 1},
+                                     "declaration_changed": {"search": 1}, "reordered": {"search": 1, "read": 1}}
+    buckets = route["temperatures"]
+    assert {key: b["requests"] for key, b in buckets.items()} == {"unknown": 1, "warm": 1, "cold": 1}
+    assert sum(b["input_tokens"] for b in buckets.values()) == route["input_tokens"] == 300
+    assert buckets["cold"]["classes"]["active_break"]["missed_prefix_tokens"] == 100
+    assert set(buckets["cold"]["causes"]) == {"tools_changed", "route_changed"}
+
+
 async def test_latest_route_state_restores_new_history_and_yields_to_newer_legacy_writer(backend):
     candidate, message, record = _record()
     prefixless = {key: value for key, value in record.items() if key != "prefix"}

@@ -362,6 +362,7 @@ final class WebViewFactory {
         SystemScheduleAdmission
     ) async -> [String: Any]?
     private let deviceLinkAdmission: (WKWebView, WebOrigin) -> DeviceLinkAdmission?
+    private let deviceLinkEnabled: Bool
     private var outerScrollLockControllers: [
         ObjectIdentifier: OuterScrollLockController
     ] = [:]
@@ -441,7 +442,8 @@ final class WebViewFactory {
         },
         deviceLinkAdmission: { [weak self] webView, origin in
             self?.deviceLinkAdmission(webView, origin)
-        }
+        },
+        deviceLinkEnabled: deviceLinkEnabled
     )
 
     init(
@@ -482,6 +484,7 @@ final class WebViewFactory {
             SystemScheduleAdmission
         ) async -> [String: Any]? = { _, _, _ in nil },
         deviceLinkAdmission: @escaping (WKWebView, WebOrigin) -> DeviceLinkAdmission? = { _, _ in nil },
+        deviceLinkEnabled: Bool = DeviceChannelRelease.shipsV1,
         pushCoordinator: NativePushCoordinator? = nil
     ) {
         self.instanceOrigin = instanceOrigin
@@ -510,6 +513,7 @@ final class WebViewFactory {
         self.systemScheduleRequest = systemScheduleRequest
         self.systemScheduleCancel = systemScheduleCancel
         self.deviceLinkAdmission = deviceLinkAdmission
+        self.deviceLinkEnabled = deviceLinkEnabled
         self.pushCoordinator = pushCoordinator
     }
 
@@ -728,6 +732,52 @@ final class WebViewController: UIViewController {
     /// Whether a service worker controls the primary document, asked in the
     /// App's own content world so the page cannot answer for itself.
     private static let controlledScript = "return Boolean(navigator.serviceWorker && navigator.serviceWorker.controller);"
+
+    /// The instance's own version answer, fresh and uncached, read from the
+    /// primary document in the App's content world.
+    private static let versionScript = """
+        if (navigator.serviceWorker && navigator.serviceWorker.controller) return null;
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 5000);
+        try {
+          const response = await fetch('/api/version', {
+            cache: 'no-store', credentials: 'same-origin', redirect: 'manual', signal: controller.signal
+          });
+          if (response.status !== 200 || response.redirected || response.type !== 'basic') return null;
+          const body = await response.json();
+          if (!body || typeof body !== 'object' || Array.isArray(body) || typeof body.current !== 'string') return null;
+          return Object.prototype.hasOwnProperty.call(body, 'device_channel') ? 'v1' : 'legacy';
+        } catch (error) {
+          return null;
+        } finally {
+          clearTimeout(timer);
+        }
+        """
+
+    /// The navigation generation the primary document is in, while it is a
+    /// verified live document of the instance; nil otherwise.
+    var verifiedDocumentEpoch: Int? {
+        hasLivePrimaryDocument && !isInvalidatedForAccountTransition ? systemScheduleNavigationEpoch : nil
+    }
+
+    /// Positive evidence that the instance behind the verified primary
+    /// document speaks no device channel (#4510 D1): its own fresh version
+    /// answer, a 200 JSON object naming its version and no `device_channel`.
+    /// True for that evidence, false for a v1 answer, nil when there is no
+    /// answer to trust (silence, a timeout, a redirect, an error, a cached
+    /// or unverified document, a worker, or a change of document meanwhile).
+    func legacyVersionEvidence() async -> Bool? {
+        guard let epoch = verifiedDocumentEpoch, let webView = retainedWebView else { return nil }
+        let answer = try? await webView.callAsyncJavaScript(
+            Self.versionScript, contentWorld: Self.pageCacheWorld
+        ) as? String
+        guard retainedWebView === webView, verifiedDocumentEpoch == epoch else { return nil }
+        switch answer {
+        case "legacy": return true
+        case "v1": return false
+        default: return nil
+        }
+    }
     /// Whether the primary WebView has had a live document of the instance.
     private var hasLoadedLive = false
     /// The cache serves only a runtime's first load (not a reload after the
@@ -814,6 +864,9 @@ final class WebViewController: UIViewController {
         SystemScheduleAdmission
     ) async -> [String: Any]?
     private let deviceLinkAdmission: (WebOrigin) -> DeviceLinkAdmission?
+    /// Whether this App announces the device channel: the App's own switch
+    /// (`AppModel.deviceChannelEnabled`), so the bridge never differs from it.
+    let deviceLinkEnabled: Bool
     private var popupRecords: [ObjectIdentifier: PopupRecord] = [:]
     private var activeDownloads: [ObjectIdentifier: WKDownload] = [:]
     private var downloadContexts: [ObjectIdentifier: DownloadContext] = [:]
@@ -949,6 +1002,7 @@ final class WebViewController: UIViewController {
                 }
                 return self.deviceLinkAdmission(origin)
             },
+            deviceLinkEnabled: deviceLinkEnabled,
             pushCoordinator: pushCoordinator
         )
         retainedWebViewFactory = factory
@@ -976,6 +1030,75 @@ final class WebViewController: UIViewController {
             return nil
         }
         return systemScheduleNavigationEpoch
+    }
+
+    /// A document is asked for Health's approval once at a time: a call whose
+    /// promise never settles is not asked again in the same navigation.
+    private var healthApprovalOutstanding: Int?
+
+    /// The page's own half of Health's signed approval (#4510 D7, part b):
+    /// `window.avibeDevice.healthApproval({id, metrics, display_id})`, asked of
+    /// the live verified primary document of this instance, in its own world,
+    /// and answered within `timeout` or not at all. The document, its
+    /// navigation generation and the WebView must be the ones the caller
+    /// captured, at the moment the call is handed to WebKit (the same actor
+    /// turn as the check) and again when it returns; anything else is no
+    /// answer. Only a small, bounded answer leaves the page (the wrapper
+    /// returns one bounded string: the approval as JSON,
+    /// `source_changed`, or null); the caller validates it again. It is
+    /// untrusted and never logged.
+    func askPageForHealthApproval(
+        origin: WebOrigin, navigationEpoch: Int, webViewIdentity: UUID,
+        id: String, metrics: [String], displayID: String, timeout: TimeInterval
+    ) async -> Any? {
+        func stillTheDocument() -> Bool {
+            hasLivePrimaryDocument && primaryScheduleWebViewIdentity == webViewIdentity
+                && trustedPrimaryScheduleNavigationEpoch(origin: origin) == navigationEpoch
+        }
+        guard stillTheDocument(), let webView = retainedWebView, timeout > 0,
+              healthApprovalOutstanding != navigationEpoch
+        else {
+            return nil
+        }
+        healthApprovalOutstanding = navigationEpoch
+        let answer: Any? = await withCheckedContinuation { continuation in
+            let once = HealthApprovalOnce(continuation)
+            // Handed to WebKit now, in the turn that checked the document.
+            webView.callAsyncJavaScript(
+                """
+                const api = window.avibeDevice;
+                if (!api || typeof api.healthApproval !== 'function') { return null; }
+                const answer = await api.healthApproval({ id: id, metrics: metrics, display_id: displayID });
+                if (answer === null || typeof answer !== 'object') { return null; }
+                // Each property is read once, and only a bounded string leaves.
+                const keys = Object.keys(answer);
+                if (keys.length === 1 && keys[0] === 'error') {
+                    return answer.error === 'source_changed' ? 'source_changed' : null;
+                }
+                if (keys.length !== 2 || !keys.includes('approval') || !keys.includes('expires_at')) { return null; }
+                const approval = answer.approval;
+                const expiresAt = answer.expires_at;
+                if (typeof approval !== 'string' || typeof expiresAt !== 'string'
+                    || approval.length > 512 || expiresAt.length > 64) { return null; }
+                return JSON.stringify({ approval: approval, expires_at: expiresAt });
+                """,
+                arguments: ["id": id, "metrics": metrics, "displayID": displayID],
+                in: nil, in: .page
+            ) { [weak self] result in
+                let value = try? result.get()
+                Task { @MainActor in
+                    if self?.healthApprovalOutstanding == navigationEpoch { self?.healthApprovalOutstanding = nil }
+                    once.finish(value)
+                }
+            }
+            // A page that never answers does not hold the caller's lease.
+            Task { @MainActor in
+                try? await Task.sleep(for: .seconds(timeout))
+                once.finish(nil)
+            }
+        }
+        guard stillTheDocument(), retainedWebView === webView else { return nil }
+        return answer
     }
 
     func hasTrustedPrimaryScheduleSource(origin: WebOrigin) -> Bool {
@@ -1037,6 +1160,7 @@ final class WebViewController: UIViewController {
             SystemScheduleAdmission
         ) async -> [String: Any]? = { _, _ in nil },
         deviceLinkAdmission: @escaping (WebOrigin) -> DeviceLinkAdmission? = { _ in nil },
+        deviceLinkEnabled: Bool = DeviceChannelRelease.shipsV1,
         accountFallbackVisibilityChanged: @escaping (Bool) -> Void = { _ in },
         pageColorSchemeChanged: @escaping (PageColorScheme?) -> Void = { _ in },
         runtimeNavigationChanged: @escaping (RuntimeNavigationEvent) -> Void = { _ in },
@@ -1080,6 +1204,7 @@ final class WebViewController: UIViewController {
         self.systemScheduleRequest = systemScheduleRequest
         self.systemScheduleCancel = systemScheduleCancel
         self.deviceLinkAdmission = deviceLinkAdmission
+        self.deviceLinkEnabled = deviceLinkEnabled
         self.didStartLoading = didStartLoading
         self.didFinishLoading = didFinishLoading
         self.didFailLoading = didFailLoading
@@ -3625,5 +3750,17 @@ private final class PopupWebViewController: UIViewController {
         }
         didRequestClose = true
         onClose()
+    }
+}
+
+/// One result for a continuation, from whichever of an answer or a deadline
+/// comes first.
+@MainActor
+private final class HealthApprovalOnce {
+    private var continuation: CheckedContinuation<Any?, Never>?
+    init(_ continuation: CheckedContinuation<Any?, Never>) { self.continuation = continuation }
+    func finish(_ value: Any?) {
+        continuation?.resume(returning: value)
+        continuation = nil
     }
 }

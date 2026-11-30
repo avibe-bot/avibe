@@ -1,0 +1,2 @@
+/Applications/Avibe.app: com.apple.quarantine: 0083;00000000;Safari;00000000-0000-4000-8000-000000000009
+/Applications/Avibe.app/Contents/MacOS/avibe-desktop: com.apple.provenance: 01 00 00

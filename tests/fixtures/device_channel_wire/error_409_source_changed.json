@@ -1,0 +1,19 @@
+{
+  "request": {
+    "body": {
+      "approval": "B-hTBG8sOG1zh7Iu1-Ivkcd_qFGVqWTw8RAmY0UKtdI",
+      "id": "dreq_ef5b2e9a44c22e08340c9ed3365f443e",
+      "lease_token": "yZ4OiVOB-0_LP_mOXDNm1vtl9O5yR7x_9XQTo1sGMes",
+      "metrics": [
+        "sleep"
+      ]
+    },
+    "method": "POST",
+    "path": "/api/device/v1/requests/consent"
+  },
+  "response": {
+    "code": "source_changed",
+    "ok": false
+  },
+  "status": 409
+}

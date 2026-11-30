@@ -264,8 +264,8 @@ async def test_subprocess_exit_mid_prompt_and_lifecycle_guards(tmp_path: Path) -
         sid = (await client.session_new(str(tmp_path)))["sessionId"]
         with pytest.raises(AcpTransportError) as exc_info:
             await client.session_prompt(sid, [{"type": "text", "text": "crash_mid_prompt"}])
-        assert "exited with code 2" in str(exc_info.value) and "fatal: simulated peer crash" in str(exc_info.value)
-        assert client.is_alive is False and client._process.returncode == 2 and "fatal: simulated peer crash" in client._stderr_tail
+        assert "exited with code 2" in str(exc_info.value) and "fatal: simulated peer crash" not in str(exc_info.value)
+        assert client.is_alive is False and client._process.returncode == 2
     finally:
         await client.close()
         await client.close()

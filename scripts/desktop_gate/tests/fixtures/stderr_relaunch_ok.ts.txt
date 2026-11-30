@@ -1,0 +1,3 @@
++0.4s desktop shell starting
++4.8s desktop direct: a session started
++5.1s desktop ready

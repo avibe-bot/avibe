@@ -32,8 +32,9 @@ BOUNDARIES = {
         'vibe/direct_ingress.py', 'vibe/ui_compat.py', 'vibe/network_position.py',
         'vibe/declared_proxy.py', 'vibe/instance_address.py',
         # Browser issuance and revocation check the account reference, binding key and persisted fences.
-        'vibe/account_session_revoke.py', 'vibe/device_metadata.py',
+        'vibe/account_session_revoke.py', 'vibe/account_signout_worker.py', 'vibe/device_metadata.py',
         'storage/device_registry.py', 'storage/device_account_signout.py', 'storage/device_activity.py',
+        'storage/device_health_owner_checks.py',
         # Whole files: pairing locks and atomic watermark publication; scoped-row keys and writer transactions.
         'config/v2_config.py', 'storage/lock.py', 'vibe/runtime.py', 'config/atomic_io.py',
         'core/agent_core/tools/windows_files.py', 'storage/models.py', 'storage/db.py',

@@ -32,6 +32,10 @@ struct DeviceRequestClaim {
     /// request.
     let leaseExpiresAt: Date
     let args: [String: Any]
+    /// `health.connect` only: the opaque commitment (32 lowercase hex) to the
+    /// decision this claim asks to show. The sheet that is shown freezes it,
+    /// and the signed approval carries exactly it.
+    let displayID: String?
     /// The link it was claimed over.
     let link: DeviceLinkUse
 
@@ -107,10 +111,27 @@ struct DeviceRequestClaim {
         "generation", "lease_token", "deadline_at", "lease_expires_at", "args",
     ]
 
+    /// The key set of one operation's envelope: the common keys, and for
+    /// `health.connect` alone a top-level `display_id` (required there,
+    /// refused on every other operation).
+    static func keys(for operation: DeviceRequestOperation) -> Set<String> {
+        operation == .healthConnect ? keys.union(["display_id"]) : keys
+    }
+
+    /// 128 bits in lowercase hex.
+    static func validDisplayID(_ value: Any?) -> String? {
+        guard let value = value as? String, DeviceRequestLoop.isGrantID(value) else { return nil }
+        return value
+    }
+
     static func parse(_ object: [String: Any], link: DeviceLinkUse) -> DeviceRequestClaim? {
         // Exactly these keys: a field the envelope has may be null, but is
         // never left out.
-        guard Set(object.keys) == keys else { return nil }
+        guard let named = (object["operation"] as? String).flatMap(DeviceRequestOperation.init(rawValue:)),
+              Set(object.keys) == keys(for: named)
+        else {
+            return nil
+        }
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         let plain = ISO8601DateFormatter()
@@ -131,6 +152,11 @@ struct DeviceRequestClaim {
         else {
             return nil
         }
+        var displayID: String?
+        if operation == .healthConnect {
+            guard let valid = validDisplayID(object["display_id"]) else { return nil }
+            displayID = valid
+        }
         let itemID = validItemIdentifier(object["item_id"])
         guard operation.hasItem ? itemID != nil : object["item_id"] is NSNull
         else {
@@ -148,7 +174,8 @@ struct DeviceRequestClaim {
         }
         return DeviceRequestClaim(
             id: id, operation: operation, itemID: itemID, sessionID: sessionID, generation: generation,
-            leaseToken: leaseToken, deadlineAt: deadlineAt, leaseExpiresAt: leaseExpiresAt, args: args, link: link
+            leaseToken: leaseToken, deadlineAt: deadlineAt, leaseExpiresAt: leaseExpiresAt, args: args,
+            displayID: displayID, link: link
         )
     }
 }
@@ -257,6 +284,31 @@ final class DeviceRequestReporter {
         await loop?.sendProgress(claim)
     }
 
+    /// The decision this claim showed was overtaken (the instance's
+    /// `source_changed`): the claim is handed back without a receipt and the
+    /// exact request is claimed again once the handler returns, for a fresh
+    /// decision. Never settles anything.
+    func claimAgain(_ claim: DeviceRequestClaim) {
+        loop?.markClaimAgain(claim)
+    }
+
+    /// Health's signed approval for the request, consumed by its instance.
+    func consent(
+        _ claim: DeviceRequestClaim, metrics: [String], approval: String, notAfter: Date
+    ) async -> DeviceConsentOutcome {
+        await loop?.consent(claim, metrics: metrics, approval: approval, notAfter: notAfter) ?? .notSent
+    }
+
+    /// The claim's own link and account are still the current, usable ones.
+    func isOpen(_ claim: DeviceRequestClaim) -> Bool {
+        loop?.isOpen(claim) ?? false
+    }
+
+    /// The claim's instance retry floor, if one currently delays claims.
+    func retryFloor(for claim: DeviceRequestClaim) -> Date? {
+        loop?.retryFloor(for: claim)
+    }
+
     /// The request's receipt: kept until its instance has it. False when
     /// it could not be kept (the handler then keeps its own record).
     @discardableResult
@@ -266,6 +318,29 @@ final class DeviceRequestReporter {
 }
 
 // MARK: - The loop
+
+/// What the instance answered to a Health consent.
+enum DeviceConsentOutcome: Equatable {
+    /// Consumed: the grant incarnation it issued (first consent or an
+    /// expansion, or an identical retry while that incarnation is current).
+    case granted(grantID: String)
+    /// `409 source_changed`: the source the shown decision named is no
+    /// longer current. The decision and approval are dropped.
+    case sourceChanged
+    /// `409 link_changed`: a link admission changed; not the same as above.
+    case linkChanged
+    /// Another definite refusal (the request is over or invisible, the
+    /// approval unusable): nothing was consumed for this attempt.
+    case refused
+    /// Definitely not applied: nothing was sent (a floor, no route, the link
+    /// or account not current), or the instance answered with a link-level
+    /// refusal or a retry floor (401/403/426/429/503) that consumed nothing.
+    case notSent
+    /// Sent, and no answer to act on (a lost reply, a reply that is not a
+    /// grant, a link or account that changed meanwhile): the instance may or
+    /// may not have consumed the approval.
+    case unavailable
+}
 
 /// Why claiming over a link stopped until something changes.
 enum DeviceRequestStop: Equatable {
@@ -278,11 +353,20 @@ final class DeviceRequestLoop {
     static let heldWaitSeconds = 25
     static let claimTimeout: TimeInterval = 35
     static let shortTimeout: TimeInterval = 10
+    /// A Health upload, as the Health client's own requests.
+    static let healthTimeout: TimeInterval = 35
     static let maxExclude = 64
     /// The longest an instance's Retry-After holds this App back.
     static let maxWait: TimeInterval = 3_600
     /// How long a lease handed back (or unreadable) is left out of claims.
     static let heldBackSeconds: TimeInterval = 30
+    /// Earliest deadline a Health connect request must outlive to return
+    /// after its hold-back and any instance retry floor with room to ask the
+    /// page for approval.
+    static func healthReturnCutoff(now: Date, retryFloor: Date?) -> Date {
+        let earliestClaim = max(now.addingTimeInterval(heldBackSeconds), retryFloor ?? .distantPast)
+        return earliestClaim.addingTimeInterval(HealthRequestClaim.approvalHeadroomSeconds)
+    }
     /// The terminal result states (contract L46): a receipt answered with
     /// one of them is settled.
     static let resultStates: Set<String> = ["done", "declined", "failed", "expired", "canceled"]
@@ -525,6 +609,90 @@ final class DeviceRequestLoop {
         }
     }
 
+    // MARK: Health over the link (#4510 D7)
+
+    /// Claims to be claimed again once their handler returns.
+    private var claimAgain: Set<DeviceLeaseKey> = []
+
+    fileprivate func markClaimAgain(_ claim: DeviceRequestClaim) {
+        claimAgain.insert(claim.leaseKey)
+    }
+
+    /// `POST /requests/consent {id, lease_token, metrics, approval}` over the
+    /// claim's own link, under its floors and route. The approval never goes
+    /// anywhere else and is never logged.
+    fileprivate func isOpen(_ claim: DeviceRequestClaim) -> Bool {
+        accountID() == claim.link.accountID && links.isCurrent(claim.link)
+            && stopped[claim.link.instanceID]?.bearer != claim.link.bearer
+    }
+
+    fileprivate func retryFloor(for claim: DeviceRequestClaim) -> Date? {
+        notBefore[claim.link.instanceID]?.until
+    }
+
+    fileprivate func consent(
+        _ claim: DeviceRequestClaim, metrics: [String], approval: String, notAfter: Date
+    ) async -> DeviceConsentOutcome {
+        let link = claim.link
+        // The last look before it goes out: the claim's own link and account,
+        // no retry floor, a route, and the proof, the lease and the request
+        // still open. Whatever fails here, nothing was sent.
+        guard claim.operation == .healthConnect, isOpen(claim), notAfter > now() else { return .notSent }
+        if let wait = notBefore[link.instanceID]?.until, wait > now() { return .notSent }
+        guard route(link.origin) != .unavailable else {
+            backOff(link)
+            return .notSent
+        }
+        let sent = await exchangeDetailed(
+            link, method: "POST", path: .consent,
+            body: ["id": claim.id, "lease_token": claim.leaseToken, "metrics": metrics, "approval": approval],
+            timeout: min(Self.shortTimeout, notAfter.timeIntervalSince(now()))
+        )
+        guard let response = sent.response else { return sent.sent ? .unavailable : .notSent }
+        // An answer about a link or account that is no longer this claim's is
+        // not applied to anything.
+        guard isOpen(claim) else { return .unavailable }
+        if (200..<300).contains(response.status) {
+            guard let grant = response.body?["grant_id"] as? String, Self.isGrantID(grant) else {
+                // Not an answer to act on.
+                backOff(link)
+                return .unavailable
+            }
+            return .granted(grantID: grant)
+        }
+        let typed = (response.body?["ok"] as? NSNumber).map { CFGetTypeID($0) == CFBooleanGetTypeID() && !$0.boolValue } == true
+        switch response.status {
+        case 409 where typed && response.errorCode == "source_changed": return .sourceChanged
+        case 409 where typed && response.errorCode == "link_changed": return .linkChanged
+        case 404, 409, 410, 413, 422: return typed ? .refused : .unavailable
+        case 401, 403, 426, 429, 503:
+            handleFailure(link, response)
+            return .notSent
+        default:
+            handleFailure(link, response)
+            return .unavailable
+        }
+    }
+
+    /// One upload of Health's days over this account's link to `instanceID`,
+    /// under the link's floors and route. A link-level refusal (a retired
+    /// credential, an update required, a retry floor) is handled here as for
+    /// any request; Health's own answers (`409 grant_retired`, `stale_seq`,
+    /// `history_conflict`, `422`) are only returned. Nil: nothing was sent,
+    /// or no answer.
+    func healthDays(link: DeviceLinkUse, body: [String: Any]) async -> DeviceChannelResponse? {
+        guard accountID() == link.accountID, links.isCurrent(link),
+              stopped[link.instanceID]?.bearer != link.bearer,
+              let response = await exchange(
+                  link, method: "PUT", path: .healthDays, body: body, timeout: Self.healthTimeout
+              )
+        else {
+            return nil
+        }
+        if [401, 403, 426, 429, 503].contains(response.status) { handleFailure(link, response) }
+        return response
+    }
+
     /// One zero-wait claim for a link whose instance is not open: cancels
     /// and recovery, and new work only if it could be shown for it now.
     private func catchUp(_ link: DeviceLinkUse) async {
@@ -552,6 +720,16 @@ final class DeviceRequestLoop {
             return false
         }
         return await dispatch(exact, still: { [weak self] in self?.isActive() == true })
+    }
+
+    /// How long a lease handed back is left out of claims: not past its
+    /// expiry, and a lease already past (the instance redelivers an unchanged
+    /// offer under the same token and expiry) is still left out for a while, so
+    /// it is never claimed again in a loop.
+    private func holdBackUntil(_ claim: DeviceRequestClaim) -> Date {
+        let now = now()
+        let ceiling = now.addingTimeInterval(Self.heldBackSeconds)
+        return claim.leaseExpiresAt > now ? min(claim.leaseExpiresAt, ceiling) : ceiling
     }
 
     /// The leases `link` issued that a claim to it excludes: running ones
@@ -609,7 +787,7 @@ final class DeviceRequestLoop {
             } else if let claim = parsed {
                 // Nothing here carries it out: left to its lease, not asked
                 // for again before the lease or the hold-back ends.
-                heldBack[claim.leaseKey] = min(claim.leaseExpiresAt, now().addingTimeInterval(Self.heldBackSeconds))
+                heldBack[claim.leaseKey] = holdBackUntil(claim)
             } else if let token = object["lease_token"] as? String, (1...256).contains(token.utf8.count) {
                 // Leased to this iPhone but not something it can carry out:
                 // left to its lease, and not asked for again meanwhile.
@@ -644,11 +822,19 @@ final class DeviceRequestLoop {
                 handedOver.resume(returning: true)
                 await handler.handle(claim, reporter: reporter)
                 self.inFlight.remove(key)
+                if self.claimAgain.remove(key) != nil {
+                    // Overtaken decision: asked for again as new, never held
+                    // back; only over the link and account it was claimed on.
+                    if self.links.isCurrent(claim.link), self.accountID() == claim.link.accountID {
+                        _ = await self.claimExact(requestID: claim.id, instanceID: claim.link.instanceID)
+                    }
+                    return
+                }
                 // Handed back without a receipt: not asked for again for a
                 // while (it stays this iPhone's lease), then offered again.
                 let settled = (try? self.results.load())?.contains { $0.leaseKey == key } ?? true
                 if !settled {
-                    self.heldBack[key] = min(claim.leaseExpiresAt, self.now().addingTimeInterval(Self.heldBackSeconds))
+                    self.heldBack[key] = self.holdBackUntil(claim)
                 }
             }
         }
@@ -806,10 +992,13 @@ final class DeviceRequestLoop {
     /// Sends the manifest over `link` (which may still need confirming).
     /// An answer for exactly this credential, device and epoch, the newest
     /// for its instance, confirms the link and gives Health its projection.
-    private func refreshManifest(_ link: DeviceLinkUse) async {
+    @discardableResult
+    private func refreshManifest(_ link: DeviceLinkUse) async -> Bool {
         // A link taken before an await may have been replaced meanwhile: it
-        // touches neither the order nor the newer link's debt.
-        guard links.isCurrentForConfirmation(link) else { return }
+        // touches neither the order nor the newer link's debt. A manifest goes
+        // only with the App in front (its route is a foreground one), checked
+        // as each one is sent.
+        guard links.isCurrentForConfirmation(link), isActive() else { return false }
         manifestOrder += 1
         let order = manifestOrder
         manifestLatest[link.instanceID] = order
@@ -819,7 +1008,7 @@ final class DeviceRequestLoop {
             link, method: "PUT", path: .manifest, body: currentManifest(), timeout: Self.shortTimeout,
             confirming: true
         ) else {
-            return
+            return false
         }
         guard manifestLatest[link.instanceID] == order,
               links.isCurrentForConfirmation(link),
@@ -834,7 +1023,7 @@ final class DeviceRequestLoop {
                (failures[link.instanceID] ?? 0) < failuresBefore {
                 failures[link.instanceID] = failuresBefore
             }
-            return
+            return false
         }
         links.confirm(link, epoch: link.linkEpoch)
         manifestSent.insert(link.bearer)
@@ -844,10 +1033,31 @@ final class DeviceRequestLoop {
             link: link, grantID: grant, history: response["history"] as? [String: Any]
         )
         onManifest?(link.instanceID)
+        return true
+    }
+
+    /// One manifest for this account's link to `instanceID` (in front only):
+    /// its projection when this very reply was accepted, else nil.
+    func refreshedHealth(accountID: String, instanceID: String) async -> HealthProjection? {
+        guard self.accountID() == accountID,
+              let link = links.confirmationUse(accountID: accountID, instanceID: instanceID),
+              await refreshManifest(link)
+        else {
+            return nil
+        }
+        return health(accountID: accountID, instanceID: instanceID)
+    }
+
+    /// The instance answered a Health upload over `link` with 426: that
+    /// credential stops, as for any of its requests.
+    func updateRequired(_ link: DeviceLinkUse) {
+        guard links.isCurrentForConfirmation(link) else { return }
+        stopped[link.instanceID] = (link.bearer, .updateRequired)
+        if poll?.link == link { fencePoll() }
     }
 
     /// 128 bits in lowercase hex.
-    static func isGrantID(_ value: String) -> Bool {
+    nonisolated static func isGrantID(_ value: String) -> Bool {
         value.utf8.count == 32 && value.utf8.allSatisfy {
             ($0 >= 0x30 && $0 <= 0x39) || ($0 >= 0x61 && $0 <= 0x66)
         }
@@ -881,12 +1091,21 @@ final class DeviceRequestLoop {
         _ link: DeviceLinkUse, method: String, path: DeviceChannelPath, body: [String: Any]?,
         timeout: TimeInterval, confirming: Bool = false
     ) async -> DeviceChannelResponse? {
-        guard confirming ? links.isCurrentForConfirmation(link) : links.isCurrent(link) else { return nil }
-        if let wait = notBefore[link.instanceID]?.until, wait > now() { return nil }
+        await exchangeDetailed(link, method: method, path: path, body: body, timeout: timeout, confirming: confirming).response
+    }
+
+    /// `exchange`, also saying whether anything was handed to the network:
+    /// false when it was refused before (no link, a floor, no route).
+    private func exchangeDetailed(
+        _ link: DeviceLinkUse, method: String, path: DeviceChannelPath, body: [String: Any]?,
+        timeout: TimeInterval, confirming: Bool = false
+    ) async -> (response: DeviceChannelResponse?, sent: Bool) {
+        guard confirming ? links.isCurrentForConfirmation(link) : links.isCurrent(link) else { return (nil, false) }
+        if let wait = notBefore[link.instanceID]?.until, wait > now() { return (nil, false) }
         let route = route(link.origin)
         guard route != .unavailable else {
             backOff(link)
-            return nil
+            return (nil, false)
         }
         let floor = notBefore[link.instanceID]?.version
         do {
@@ -898,10 +1117,10 @@ final class DeviceRequestLoop {
                 failures[link.instanceID] = nil
                 notBefore[link.instanceID] = nil
             }
-            return response
+            return (response, true)
         } catch {
             if !Task.isCancelled { backOff(link) }
-            return nil
+            return (nil, true)
         }
     }
 

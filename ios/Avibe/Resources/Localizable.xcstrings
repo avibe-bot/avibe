@@ -372,6 +372,22 @@
         }
       }
     },
+    "health.replaces" : {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This replaces %@ as the Health source for this Avibe."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "将替换「%@」，成为这个 Avibe 的健康数据来源。"
+          }
+        }
+      }
+    },
     "health.access_summary" : {
       "extractionState" : "manual",
       "localizations": {
@@ -465,6 +481,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "未能完成 Apple 健康连接，请从会话中重试。"
+          }
+        }
+      }
+    },
+    "health.connection_failed_will_ask_again" : {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn't finish connecting. Avibe will ask again shortly."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "没能完成连接，稍后会再问你。"
           }
         }
       }

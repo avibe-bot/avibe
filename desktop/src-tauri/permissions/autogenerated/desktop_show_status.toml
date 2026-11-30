@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-desktop-show-status"
+description = "Enables the desktop_show_status command without any pre-configured scope."
+commands.allow = ["desktop_show_status"]
+
+[[permission]]
+identifier = "deny-desktop-show-status"
+description = "Denies the desktop_show_status command without any pre-configured scope."
+commands.deny = ["desktop_show_status"]

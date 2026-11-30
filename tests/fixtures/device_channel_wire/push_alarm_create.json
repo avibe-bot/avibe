@@ -1,0 +1,23 @@
+{
+  "payload": {
+    "body": "Open Avibe on iPhone to handle this request.",
+    "device_id": "7df2a31cc48c244bc6e3914e103166ecfec5dff3f7fdc07b716a002a93564ccf",
+    "expires_at": "2026-11-30T13:00:00.000Z",
+    "instance_id": "inst_fixture_001",
+    "intent": {
+      "fire_at": "2026-11-30T13:00:00.000Z",
+      "instance_id": "inst_fixture_001",
+      "kind": "alarm",
+      "link_epoch": "750ac853d220ba33ac1eb72f4280cc10",
+      "session_id": "ses_fixture_001",
+      "time_zone": "America/Los_Angeles",
+      "title": "Take medicine"
+    },
+    "kind": "device.request",
+    "link_epoch": "750ac853d220ba33ac1eb72f4280cc10",
+    "operation": "alarm.create",
+    "request_id": "dreq_a72396740f1077fc9b24c27f507c6ea3",
+    "tag": "device:dreq_a72396740f1077fc9b24c27f507c6ea3",
+    "title": "Avibe"
+  }
+}

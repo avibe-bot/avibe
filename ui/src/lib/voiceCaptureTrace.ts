@@ -279,6 +279,11 @@ export type VoiceCaptureAttempt = {
    *  touch-down: when it gave the cue, when the microphone was live, its first audio, when the
    *  page took the take, and the release. `early`: the microphone opened at touch-down. */
   hold?: 'early' | 'quiet' | 'late';
+  /** Why the App deferred a hold's microphone until recognition (`other` audio playing, or
+   *  `bluetooth` output route; ios/Avibe/NativeHoldCapture.swift). */
+  holdWhy?: VoiceHoldWhy;
+  /** The audio output port when the hold began (`AVAudioSession.Port` raw value, or `none`). */
+  holdRoute?: VoiceHoldRoute;
   holdRecMs?: number;
   holdLiveMs?: number;
   holdBufMs?: number;
@@ -324,6 +329,23 @@ export type VoiceCaptureAttempt = {
   holdCfgToHz?: number;
   holdCfgToCh?: number;
 };
+
+export type VoiceHoldWhy = 'other' | 'bluetooth' | 'unknown';
+
+export type VoiceHoldRoute =
+  | 'Speaker'
+  | 'Receiver'
+  | 'Headphones'
+  | 'BluetoothA2DPOutput'
+  | 'BluetoothHFP'
+  | 'BluetoothLE'
+  | 'AirPlay'
+  | 'CarAudio'
+  | 'USBAudio'
+  | 'LineOut'
+  | 'HDMIOutput'
+  | 'none'
+  | 'unknown';
 
 export type VoiceInputPort =
   'MicrophoneBuiltIn' | 'MicrophoneWired' | 'BluetoothHFP' | 'USBAudio' | 'CarAudio' | 'LineIn' | 'none' | 'other';

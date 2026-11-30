@@ -222,10 +222,34 @@ class AuthorizationResolution:
     policy: str | None = None
     refreshed: bool = False
     reason: str | None = None
+    refresh_pending: bool = False
+
+    def live_retry_deadline(self, *, decided_at: float) -> float | None:
+        """Revisit an unfinished refresh, never extend a positive grant."""
+        return decided_at + AUTHORIZATION_REFRESH_FAILURE_BACKOFF_SECONDS if self.refresh_pending else None
 
     @property
     def current(self) -> bool:
         return self.state == "current" and self.payload is not None
+
+    def live_deadline(self, config, identity, record, *, now):
+        """Next instant this decision may change without any storage change.
+
+        Revision freshness is sampled separately: an equal watermark can be
+        renewed without shortening or extending the signed identity lifetime.
+        """
+        deadlines = [_session_identity_deadline(config, identity)]
+        if record.get('scope_kind') is None:
+            deadlines.append(int(record['expires_at']))
+        if self.policy == 'organization' or (self.policy is None and _authorization_revision_sync_configured(config)):
+            due = session_authorization_refresh_deadline(self.payload or {})
+            if due is None:
+                raise ValueError('missing claims deadline')
+            if due > now:
+                deadlines.append(due)
+            if self.reason in {'authorization_grace', 'authorization_refresh_scheduled'}:
+                deadlines.append(_authorization_grace_end(record))
+        return min(deadlines)
 
 
 @dataclass(frozen=True)
@@ -959,11 +983,14 @@ def current_authorization_revision(
     """Return the current fresh device-synchronized authorization revision."""
 
     snapshot = _load_authorization_revision_snapshot(config)
+    return _fresh_authorization_revision(snapshot, now=time.time() if now is None else now)
+
+
+def _fresh_authorization_revision(snapshot: tuple[int, float] | None, *, now: float) -> int | None:
     if snapshot is None:
         return None
     revision, source_updated_at = snapshot
-    current = time.time() if now is None else now
-    age = current - source_updated_at
+    age = now - source_updated_at
     if age < 0 or age > AUTHORIZATION_REVISION_MAX_AGE_SECONDS:
         return None
     return revision
@@ -7726,6 +7753,13 @@ def _browser_session_is_revoked(payload: Mapping[str, Any], *, now: int) -> bool
         return True
 
 
+def _session_identity_deadline(config, payload):
+    expiry = int(payload['exp'])
+    if _normalized_instance_kind(config.remote_access.vibe_cloud.instance_kind) == 'organization':
+        expiry = min(expiry, int(payload['iat']) + ORGANIZATION_SESSION_TTL_SECONDS)
+    return expiry
+
+
 def parse_session_identity(
     config: V2Config,
     cookie_value: str | None,
@@ -7772,10 +7806,7 @@ def parse_session_identity(
     # A cookie keeps the exp it was issued under. Once the instance is an
     # organization, one idle past the organization limit (a Personal cookie
     # from before a reclassification) is no longer accepted.
-    if (
-        _normalized_instance_kind(cloud.instance_kind) == "organization"
-        and current - issued_at >= ORGANIZATION_SESSION_TTL_SECONDS
-    ):
+    if current >= _session_identity_deadline(config, payload):
         return None
     if "auth_time" in payload:
         auth_time = _positive_int(payload.get("auth_time"))
@@ -7998,17 +8029,17 @@ def _validated_authorization_payload(
     return payload
 
 
+def _authorization_grace_end(record: Mapping[str, Any]) -> int:
+    # The canonical decision uses integer time and includes the last second.
+    return int(record.get('last_checked_at') or record.get('created_at') or 0) + ORGANIZATION_AUTHORIZATION_OUTAGE_GRACE_SECONDS + 1
+
+
 def _authorization_within_grace(record: Mapping[str, Any], *, now: int) -> bool:
     try:
-        last_checked_at = int(
-            record.get("last_checked_at")
-            or record.get("created_at")
-            or 0
-        )
+        end = _authorization_grace_end(record)
     except (TypeError, ValueError):
         return False
-    age = now - last_checked_at
-    return 0 <= age <= ORGANIZATION_AUTHORIZATION_OUTAGE_GRACE_SECONDS
+    return end - ORGANIZATION_AUTHORIZATION_OUTAGE_GRACE_SECONDS - 1 <= now < end
 
 
 def _authorization_refresh_due(payload: Mapping[str, Any], *, now: int) -> bool:
@@ -8482,6 +8513,7 @@ def resolve_current_authorization(
             and allow_refresh
         ):
             _schedule_authorization_refresh(config, identity, record, now=current)
+            return AuthorizationResolution("current", payload=payload, policy="personal", refresh_pending=True)
         return AuthorizationResolution("current", payload=payload, policy="personal")
 
     if instance_kind == "organization":
@@ -8506,6 +8538,7 @@ def resolve_current_authorization(
                 payload=payload,
                 policy="organization",
                 reason="authorization_refresh_scheduled",
+                refresh_pending=True,
             )
         if (revision_changed or scheduled_refresh) and allow_refresh:
             refreshed = _refresh_authorization_context(config, identity, record, now=current)
@@ -8518,6 +8551,7 @@ def resolve_current_authorization(
                     payload=payload,
                     policy="organization",
                     reason="authorization_grace",
+                    refresh_pending=allow_refresh and (revision_changed or scheduled_refresh),
                 )
             return AuthorizationResolution(
                 "unavailable",

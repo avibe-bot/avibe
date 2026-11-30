@@ -1,0 +1,32 @@
+{
+  "request": {
+    "body": {
+      "allow_create": true,
+      "exclude": [],
+      "wait_seconds": 0
+    },
+    "method": "POST",
+    "path": "/api/device/v1/requests/claim"
+  },
+  "response": {
+    "requests": [
+      {
+        "args": {
+          "purpose": "user"
+        },
+        "deadline_at": "2026-12-01T12:00:00.000Z",
+        "device_id": "7df2a31cc48c244bc6e3914e103166ecfec5dff3f7fdc07b716a002a93564ccf",
+        "generation": 1,
+        "id": "dreq_737276975f99b6ba478c35d2c7c6a4f5",
+        "instance_id": "inst_fixture_001",
+        "item_id": "dreq_8ed64b58fea40ac6e741f432be2c7b76",
+        "lease_expires_at": "2026-11-30T12:01:00.000Z",
+        "lease_token": "je4rN_AU0azXxfLuJX5sNXqVmOZvhAV9EsTgD4kAFzE",
+        "link_epoch": "750ac853d220ba33ac1eb72f4280cc10",
+        "operation": "reminder.cancel",
+        "session_id": "ses_fixture_001"
+      }
+    ]
+  },
+  "status": 200
+}

@@ -35,7 +35,7 @@ export interface AssistantRowProps {
   routeError?: string;
   configuringDisabled?: boolean;
   /** Presentation only. The connection owner must supply confirmed state. */
-  connection?: 'subscription' | 'api_key' | 'external' | 'hub';
+  connection?: 'subscription' | 'api_key' | 'agent_platform' | 'external' | 'hub';
   /** Model Hub is where this setup's models come from, whatever this card's own
       state is — including one whose CLI is not on disk yet. */
   hubManaged?: boolean;
