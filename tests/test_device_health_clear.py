@@ -345,6 +345,51 @@ def test_newly_synced_revision_invalidates_live_proof_before_private_io(install,
     assert observations == [('POST', 'authorization-context'), ('GET', 'authorization-revision')]
 
 
+@pytest.mark.parametrize('method', ['GET', 'POST'])
+def test_device_health_does_not_use_cached_revision_if_another_process_updates_disk(install, monkeypatch, tmp_path, method):
+    import subprocess
+    import sys
+
+    store, cookie, _ = seed(install)
+    before = counts(store)
+    browser = client(cookie)
+    resolve = remote_access.resolve_current_authorization
+    path = remote_access._authorization_revision_state_path()
+    assert path.resolve().is_relative_to(tmp_path.resolve())
+    read = remote_access.runtime.read_json
+    failed_reads = []
+
+    def resolve_then_publish(cfg, identity, **kwargs):
+        answer = resolve(cfg, identity, **kwargs)
+        if not kwargs.get('require_live'):
+            return answer
+        assert answer.current and remote_access.current_authorization_revision(cfg) == 1
+        # A separate process publishes under the production config lock. It cannot update the
+        # request process's cache. Both use only the pytest installation checked above.
+        subprocess.run([sys.executable, '-c',
+                        'from pathlib import Path\nimport sys\nfrom config.v2_config import V2Config\n'
+                        'from vibe import remote_access as ra\n'
+                        'assert ra._authorization_revision_state_path() == Path(sys.argv[1])\n'
+                        'ra._replace_authorization_revision(V2Config.load(), 2)', str(path)], check=True, timeout=20)
+        assert read(path)['authorization_revision'] == 2
+        assert remote_access._AUTHORIZATION_REVISION_CACHE.revision == 1
+
+        def read_with_one_fault(file):
+            if file == path and not failed_reads:
+                failed_reads.append(file)
+                raise OSError('fixture watermark read unavailable')
+            return read(file)
+        monkeypatch.setattr(remote_access.runtime, 'read_json', read_with_one_fault)
+        return answer
+
+    monkeypatch.setattr(remote_access, 'resolve_current_authorization', resolve_then_publish)
+    monkeypatch.setattr(mobile_store, 'existing_mobile_store_path', forbidden)
+    response = browser.get('/api/devices', base_url=ORIGIN) if method == 'GET' else clear(browser)
+    assert failed_reads == [path]
+    assert response.status_code == 403 and response.get_json() == {'error': 'remote_access_authorization_changed'}
+    assert 'health_history' not in response.get_json() and counts(store) == before
+
+
 def test_registry_writer_is_excluded_during_revoke_but_not_cloud_or_notification(install, monkeypatch):
     from config.paths import get_sqlite_state_path
 

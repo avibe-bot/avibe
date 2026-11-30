@@ -7815,13 +7815,32 @@ def session_identity_is_current(payload: Mapping[str, Any], *, now: int | None =
     return expires_at > current and not _browser_session_is_revoked(payload, now=current)
 
 
+def _device_health_revision_matches(config: V2Config, payload: Mapping[str, Any]) -> bool:
+    """Read the persisted watermark under config_file_lock; never consult or update the session cache."""
+    try:
+        saved = _read_authorization_revision_payload(_authorization_revision_state_path())
+    except (OSError, RecursionError):
+        return False
+    if (not isinstance(saved, dict) or type(saved.get('schema_version')) is not int or saved['schema_version'] != 1
+            or saved.get('instance_id') != config.remote_access.vibe_cloud.instance_id):
+        return False
+    try:
+        revision = _normalize_authorization_revision(saved.get('authorization_revision'))
+    except ValueError:
+        return False
+    checked = saved.get('source_updated_at')
+    now = time.time()
+    return (type(checked) in (int, float) and now - AUTHORIZATION_REVISION_MAX_AGE_SECONDS <= checked <= now
+            and revision == _authorization_revision_from_claims(payload))
+
+
 def live_authorization_is_current(config: V2Config, payload: Mapping[str, Any], *, now: int) -> bool:
     """Check the live answer under the pairing and registry write fences, without cloud I/O."""
     from storage import remote_access_authorization_service
 
     # Revision sync installs its watermark under the same config lock. It does not revoke
     # every older subject row, so a still-current row alone cannot authorize this operation.
-    if not session_identity_is_current(payload, now=now) or session_authorization_revision_state(config, payload) != 'current':
+    if not session_identity_is_current(payload, now=now) or not _device_health_revision_matches(config, payload):
         return False
     record = remote_access_authorization_service.load_reference_record(
         reference=payload[_SESSION_AUTHORIZATION_REFERENCE_KEY], instance_id=payload['instance_id'],
