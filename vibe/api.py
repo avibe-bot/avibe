@@ -56,6 +56,7 @@ from config.v2_settings import (
 from config.v2_sessions import SessionsStore
 from config.platform_registry import get_platform_descriptor
 from core import latest_version_cache
+from core.live_database_files import require_non_database_file
 from core.backend_restart import NativeCredentialLease, NativeMigrationBlockedError, finish_native_operation
 from core.install_integrity import verify_python_environment
 from core.services import scope_settings
@@ -248,6 +249,7 @@ def _native_auth_write(
 
 def _parse_agent_import_file(path: Path, *, backend: str):
     try:
+        require_non_database_file(path)
         return parse_agent_file(path, backend=backend)
     except (OSError, ValueError, TypeError, AttributeError, yaml.YAMLError) as exc:
         raise ValueError(f"Unable to read or parse agent import file: {exc}") from exc
@@ -261,6 +263,7 @@ def _validate_direct_agent_import_path(path: Path) -> Path:
     if resolved.suffix.lower() != ".md":
         raise ValueError("Agent import file must be a Markdown (.md) file")
     try:
+        require_non_database_file(resolved)
         raw = resolved.read_text(encoding="utf-8")
     except (OSError, UnicodeError) as exc:
         raise ValueError(f"Unable to read or parse agent import file: {exc}") from exc
@@ -8585,7 +8588,9 @@ def parse_claude_agent_file(agent_path: str) -> Optional[dict]:
         or None on parse failure
     """
     try:
-        content = Path(agent_path).read_text(encoding="utf-8")
+        selected = Path(agent_path)
+        require_non_database_file(selected)
+        content = selected.read_text(encoding="utf-8")
 
         # Check for YAML frontmatter
         if not content.startswith("---"):

@@ -56,6 +56,7 @@ from vibe.ui_compat import (
 
 from config import paths
 from config.v2_config import CONFIG_LOCK, V2Config
+from core.live_database_files import require_non_database_file
 from core.computer_use import (
     ComputerUseStatus,
     desktop_computer_use_shell_is_live,
@@ -15412,6 +15413,10 @@ def _registered_media_response(
     from core.media_types import is_inline_safe_type, resolve_media_row_type
 
     mime_type = resolve_media_row_type(row.get("content_type"), str(candidate))
+    try:
+        require_non_database_file(candidate)
+    except OSError:
+        return jsonify({"error": "not_found"}), 404
     response = send_file(candidate, mimetype=mime_type)
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Referrer-Policy"] = "no-referrer"
@@ -19096,6 +19101,10 @@ def _show_page_file_response(root: Path, asset_path: str):
     if not candidate.exists() or not candidate.is_file():
         return _show_page_file_not_found_response()
     mime_type, _ = mimetypes.guess_type(str(candidate))
+    try:
+        require_non_database_file(candidate)
+    except OSError:
+        return _show_page_file_not_found_response()
     response = send_file(candidate, mimetype=mime_type or "application/octet-stream")
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Referrer-Policy"] = "no-referrer"
@@ -21432,8 +21441,8 @@ async def serve_private_show_page(session_id, asset_path):
                 reason, failure_class, recovery_action = _show_page_runtime_failure_evidence(exc)
                 if _is_show_api_asset(asset_path) or _is_show_annotation_asset(asset_path):
                     return _show_page_runtime_error_response(asset_path, exc)
-                response = _show_page_runtime_failure_response(
-                    page_dir,
+                response = await asyncio.to_thread(
+                    _show_page_runtime_failure_response, page_dir,
                     page.session_id,
                     asset_path,
                     request._request,
@@ -21444,7 +21453,7 @@ async def serve_private_show_page(session_id, asset_path):
                 )
                 _log_show_runtime_unavailable(reason, public=False, fallback=response is not None)
         if response is None:
-            response = _show_page_file_response(page_dir, asset_path)
+            response = await asyncio.to_thread(_show_page_file_response, page_dir, asset_path)
         if request.method in {"GET", "HEAD"}:
             if _is_show_runtime_immutable_asset_path(asset_path):
                 return response
@@ -22025,8 +22034,8 @@ async def serve_public_show_page(share_id, asset_path):
             token = asset_path.strip("/").removeprefix("__show/media/")
             if not token or "/" in token:
                 return _show_page_file_not_found_response()
-            return _registered_media_response(
-                token,
+            return await asyncio.to_thread(
+                _registered_media_response, token,
                 expected_session_id=page.session_id,
                 expected_source="show_annotation",
                 public_show_page=True,
@@ -22108,8 +22117,8 @@ async def serve_public_show_page(share_id, asset_path):
                 reason, failure_class, recovery_action = _show_page_runtime_failure_evidence(exc)
                 if _is_show_api_asset(asset_path) or _is_show_annotation_asset(asset_path):
                     return _show_page_runtime_error_response(asset_path, exc)
-                response = _show_page_runtime_failure_response(
-                    page_dir,
+                response = await asyncio.to_thread(
+                    _show_page_runtime_failure_response, page_dir,
                     page.session_id,
                     asset_path,
                     request._request,
@@ -22120,7 +22129,7 @@ async def serve_public_show_page(share_id, asset_path):
                 )
                 _log_show_runtime_unavailable(reason, public=True, fallback=response is not None)
         if response is None:
-            response = _show_page_file_response(page_dir, asset_path)
+            response = await asyncio.to_thread(_show_page_file_response, page_dir, asset_path)
         if limited_guest:
             return _with_limited_show_policy(response)
         if request.method in {"GET", "HEAD"}:

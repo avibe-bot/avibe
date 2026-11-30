@@ -32,6 +32,7 @@ from typing import Optional
 from sqlalchemy import select
 from sqlalchemy.engine import Engine
 
+from core.live_database_files import read_non_database_bytes, require_non_database_file
 from core.agent_core.messages import IMAGE_MIME_TYPES, HostedImage, ImageBlock
 from core.agent_core.tools.read import detect_supported_image_mime_type
 from storage import media_service
@@ -71,7 +72,7 @@ class MediaSnapshots:
             raise MediaUnavailable(f"media {media_token} is not available")
         path = Path(row["local_path"])
         try:
-            data = path.read_bytes()
+            data = read_non_database_bytes(path)
         except OSError as exc:
             raise MediaUnavailable(f"media {media_token} cannot be read") from exc
         if path.parent == self._root and path.stem != hashlib.sha256(data).hexdigest():
@@ -87,7 +88,7 @@ class MediaSnapshots:
     async def snapshot_file(
         self, path: str, mime_type: str, *, session_id: str, name: Optional[str] = None
     ) -> ImageBlock:
-        data = await asyncio.to_thread(Path(path).read_bytes)
+        data = await asyncio.to_thread(read_non_database_bytes, path)
         token = await self.snapshot(data, mime_type, session_id=session_id, name=name or Path(path).name)
         return ImageBlock(mime_type=mime_type, media_token=token, name=name or Path(path).name)
 
@@ -129,6 +130,8 @@ class MediaSnapshots:
     def _store_locked(self, data: bytes, mime_type: str) -> Path:
         digest = hashlib.sha256(data).hexdigest()
         path = self._root / f"{digest}.{_EXTENSIONS[mime_type]}"
+        # A refusal must not fall through to repair/replacement.
+        require_non_database_file(path)
         try:
             info = os.lstat(path)
             if stat.S_ISREG(info.st_mode) and hashlib.sha256(path.read_bytes()).hexdigest() == digest:
