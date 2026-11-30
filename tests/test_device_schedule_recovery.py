@@ -1,0 +1,178 @@
+"""One phone, one callback, one admission. All registry/private stores are fixture-local."""
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+import json
+import time
+from types import SimpleNamespace
+
+import pytest
+
+from core import scheduled_tasks
+from core.handlers import device_schedule as service, device_schedule_recovery as recovery, devices
+from core.mobile_health_contract import MobileError
+from storage import device_channel_registry as registry, device_request_store as queue
+from storage.db import get_cached_sqlite_engine
+from storage.mobile_store import MobileStore
+from storage.models import agent_runs, agent_sessions
+from tests.test_device_channel_schedule_flow import create, flow as flow
+from tests.test_device_channel_service import enrollment as enrollment
+from vibe.authorization import AuthorizationContext
+
+
+def states():
+    with MobileStore(existing_only=True).transaction(read_only=True) as db:
+        return {r['id']: (r['state'], r['continuation'], r['callback_run']) for r in db.execute('SELECT * FROM channel_requests')}
+
+
+def runs():
+    with get_cached_sqlite_engine().connect() as db:
+        return {r.id: (r.session_id, r.source_actor, json.loads(r.metadata_json), r.status) for r in db.execute(agent_runs.select())}
+
+
+@pytest.fixture
+def pair(flow):
+    ctx = flow[0]
+    with get_cached_sqlite_engine().begin() as db:
+        row = db.execute(registry.links.select()).mappings().one()
+        db.execute(registry.links.insert().values({**dict(row), 'device_id':'second', 'epoch':'b'*32,
+                                                   'credential_hash':'b'*64}))
+    when = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+    ids = [devices.create_request(ctx, 'alarm.create', {'title':device, 'at':when}, device=device)['request']['id']
+           for device in ('phone', 'second')]
+    with MobileStore(existing_only=True).transaction() as db:
+        db.execute('UPDATE channel_requests SET deadline=0')
+    return ids
+
+
+@pytest.mark.parametrize('boundary', ['scan', 'final', 'dispatch', 'enqueue_final', 'common_proof', 'store'])
+def test_two_phone_recovery_boundaries(flow, pair, monkeypatch, boundary):
+    first, second = pair
+    a_run, b_run = (states()[rid][2] for rid in pair)
+    engine = get_cached_sqlite_engine()
+    base = int(time.time())
+    wall = [base]
+    monkeypatch.setattr(service, 'time', SimpleNamespace(time=lambda:wall[0], monotonic=time.monotonic))
+    with engine.begin() as db:
+        db.execute(registry.links.update().where(registry.links.c.device_id == 'phone').values(last_seen=base-registry.IDLE+2))
+        epoch = db.scalar(registry.links.select().with_only_columns(registry.links.c.epoch).where(registry.links.c.device_id=='phone'))
+    seen = []
+    if boundary == 'scan':
+        with engine.begin() as db:
+            db.execute(registry.links.update().where(registry.links.c.device_id=='phone').values(last_seen='bad'))
+    elif boundary in ('final', 'common_proof'):
+        expire = queue.expire
+        def cross_after_stage(db, target, *args, **kwargs):
+            updated = expire(db, target, *args, **kwargs)
+            if target == epoch:
+                assert updated == 1
+                seen.append('expiry')
+                wall[0] += 3
+                if boundary == 'common_proof':
+                    flow[1].age_seconds = 180
+            return updated
+        monkeypatch.setattr(queue, 'expire', cross_after_stage)
+    elif boundary == 'dispatch':
+        dispatch = recovery._dispatch
+        def invalidate_before_dispatch(store, caller, hint, rid):
+            if rid == first:
+                with engine.begin() as db:
+                    db.execute(registry.links.update().where(registry.links.c.device_id=='phone').values(epoch='broken'))
+                seen.append('dispatch')
+            return dispatch(store, caller, hint, rid)
+        monkeypatch.setattr(recovery, '_dispatch', invalidate_before_dispatch)
+    elif boundary == 'enqueue_final':
+        enqueue = scheduled_tasks.enqueue_session_callback
+        def cross_after_insert(*args, **kwargs):
+            result = enqueue(*args, **kwargs)
+            if kwargs['run_id'] == a_run:
+                assert kwargs['serving_conn'].scalar(agent_runs.select().with_only_columns(agent_runs.c.id)
+                                                     .where(agent_runs.c.id == a_run)) == a_run
+                seen.append('enqueue')
+                wall[0] += 3
+            return result
+        monkeypatch.setattr(scheduled_tasks, 'enqueue_session_callback', cross_after_insert)
+    else:
+        with MobileStore(existing_only=True).transaction() as db:
+            db.execute("UPDATE channel_requests SET callback_run='broken' WHERE id=?", (first,))
+    store = scheduled_tasks.TaskExecutionStore()
+    if boundary in ('common_proof', 'store'):
+        with pytest.raises(MobileError) as exc:
+            recovery.recover(store)
+        assert exc.value.status == 503
+        assert states()[second] == ('waiting_for_device', 'pending', b_run) and not runs()
+        assert states()[first][:2] == ('waiting_for_device', 'pending')
+        if boundary == 'common_proof':
+            assert seen == ['expiry']
+        return
+    assert recovery.recover(store)[1]
+    assert states()[first] == ('expired' if boundary in ('dispatch','enqueue_final') else 'waiting_for_device', 'pending', a_run)
+    assert states()[second] == ('expired', 'sent', b_run)
+    assert set(runs()) == {b_run} and runs()[b_run][1] == 'device:' + second
+    assert seen == {'scan': [], 'final': ['expiry'], 'dispatch': ['dispatch'], 'enqueue_final': ['enqueue']}[boundary]
+
+
+@pytest.mark.parametrize('denied', [False, True])
+def test_unready_binding_then_ready_preserves_obligation(flow, monkeypatch, tmp_path, denied):
+    from storage import remote_access_authorization_service as binding, resource_access_service as access
+    from storage import project_access_service as acl, projects_service
+    origin = flow[0]
+    with get_cached_sqlite_engine().begin() as db:
+        project = projects_service.create_project(db, str(tmp_path))['id']
+        db.execute(agent_sessions.update().values(scope_id=acl.project_scope_id(project)))
+    ctx = service.Invocation(origin.session_id, AuthorizationContext(instance_role='editor', subject='editor',
+        email='editor@example.invalid', instance_access_source='email', instance_id='instance', organization_id='org',
+        instance_kind='organization', is_remote=True))
+    remote = create(ctx)['id']
+    local = create(origin)['id']
+    with MobileStore(existing_only=True).transaction() as db:
+        db.execute('UPDATE channel_requests SET deadline=0')
+    monkeypatch.setattr(access, '_configured_resource_instance', lambda: ('instance','organization'))
+    generation = binding.begin_instance_binding_transition(instance_id='instance', instance_kind='organization')['generation']
+    a, b = (states()[rid][2] for rid in (remote, local))
+    store = scheduled_tasks.TaskExecutionStore()
+    due, delivered = recovery.recover(store)
+    assert delivered and due > time.time()
+    assert states()[remote] == ('expired', 'pending', a) and states()[local] == ('expired', 'sent', b)
+    assert set(runs()) == {b}
+    if denied:
+        from tests.test_projects_service import _restrict_project_to
+        with get_cached_sqlite_engine().begin() as db:
+            _restrict_project_to(db, project, 'other@example.invalid')
+    assert binding.complete_instance_binding_transition(instance_id='instance', instance_kind='organization', generation=generation)
+    assert recovery.recover(store)[1] is not denied
+    if denied:
+        assert states()[remote] == ('expired', 'consumed', a) and set(runs()) == {b}
+    else:
+        assert states()[remote] == ('expired', 'sent', a) and set(runs()) == {a,b}
+        assert runs()[a][2][access.RESOURCE_USER_CONTEXT_METADATA_KEY]['sub'] == 'editor'
+
+
+@pytest.mark.parametrize('already_committed', [False, True])
+def test_archived_session_suppressed_unless_run_already_committed(flow, monkeypatch, already_committed):
+    req = create(flow[0])['id']
+    with MobileStore(existing_only=True).transaction() as db:
+        db.execute('UPDATE channel_requests SET deadline=0')
+    stable = states()[req][2]
+    store = scheduled_tasks.TaskExecutionStore()
+    if already_committed:
+        release = service._release
+        @contextmanager
+        def interrupt(**kwargs):
+            with release(**kwargs) as serving:
+                yield serving
+            if kwargs.get('callback'):
+                raise InterruptedError
+        with monkeypatch.context() as patch:
+            patch.setattr(service, '_release', interrupt)
+            with pytest.raises(InterruptedError):
+                recovery.recover(store)
+        assert states()[req] == ('expired','claimed',stable)
+    with get_cached_sqlite_engine().begin() as db:
+        db.execute(agent_sessions.update().values(status='archived'))
+        db.execute(agent_runs.update().values(status='completed'))
+    monkeypatch.setattr(scheduled_tasks,'enqueue_session_callback',lambda *a,**kw: pytest.fail('must not enqueue'))
+    assert recovery.recover(store)[1] is already_committed
+    assert states()[req] == ('expired', 'sent' if already_committed else 'consumed', stable)
+    assert set(runs()) == ({stable} if already_committed else set())
+    if already_committed:
+        assert runs()[stable][3] == 'completed'

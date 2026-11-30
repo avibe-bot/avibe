@@ -39,6 +39,12 @@ def command_output():
     return _output.get()
 
 
+class TargetVeto(MobileError):
+    """Only the selected target lost its admitted activity window, not the owner proof."""
+    def __init__(self):
+        super().__init__('instance_eligibility_unavailable', 503)
+
+
 class LeaseDeadline(Exception):
     """Internal rollback: do not publish the staged first lease."""
 
@@ -95,10 +101,11 @@ class Admission:
         if now is None:
             raise MobileError('instance_eligibility_unavailable', 503)
         from storage.device_channel_registry import idle_window_start
-        if (self.bearer_until is not None and not idle_window_start(self.bearer_until) <= now < self.bearer_until
-                or self.idle_from is not None and now < self.idle_from
-                or self.idle_until is not None and now >= self.idle_until):
+        if self.bearer_until is not None and not idle_window_start(self.bearer_until) <= now < self.bearer_until:
             raise MobileError('instance_eligibility_unavailable', 503)
+        if ((self.idle_from is not None and now < self.idle_from) or
+                (self.idle_until is not None and now >= self.idle_until)):
+            raise TargetVeto()
         if self.first_deadline is not None and now >= self.first_deadline:
             raise LeaseDeadline
         if self.push_deadline is not None:
