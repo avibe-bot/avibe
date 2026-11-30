@@ -3533,29 +3533,32 @@ final class HealthSyncTests: XCTestCase {
 
     private func linkRequest(
         _ operation: DeviceRequestOperation = .healthConnect, id: String = "dreq_0123456789abcdef0123456789abcdef",
-        metrics: [String] = ["steps", "sleep"], replaces: String? = nil, origin: String
+        metrics: [String] = ["steps", "sleep"], replaces: String? = nil, origin: String, lasts: TimeInterval = 600
     ) -> HealthLinkRequest {
         HealthLinkRequest(
             id: id, operation: operation, leaseToken: "lease-1", metrics: metrics,
             displayID: operation == .healthConnect ? Self.linkDisplay : nil, replacesName: replaces,
-            accountID: "account-1", instanceID: "instance-1", origin: origin, deviceID: "dev_1", link: "dev_1#3"
+            expiresAt: Date().addingTimeInterval(lasts), accountID: "account-1", instanceID: "instance-1", origin: origin, deviceID: "dev_1", link: "dev_1#3"
         )
     }
 
     @MainActor
     private func linkHooks(
-        _ probe: LinkProbe, approval: HealthPageApproval? = HealthPageApproval(
+        _ probe: LinkProbe, approval: HealthPageAnswer? = .approval(HealthPageApproval(
             approval: "approval-1", expiresAt: Date().addingTimeInterval(120)
-        ), consent: DeviceConsentOutcome = .granted(grantID: HealthSyncTests.linkGrant)
+        )), consent: DeviceConsentOutcome = .granted(grantID: HealthSyncTests.linkGrant),
+        whileAsked: @escaping @MainActor () -> Void = {}, whileConsenting: @escaping @MainActor () async -> Void = {}
     ) -> HealthLinkHooks {
         HealthLinkHooks(
             presented: { probe.presented += 1 },
             approval: { display in
                 probe.asked.append(display)
+                whileAsked()
                 return approval
             },
-            consent: { value in
-                probe.consents.append(value)
+            consent: { page in
+                probe.consents.append(page.approval)
+                await whileConsenting()
                 return consent
             }
         )
@@ -3563,10 +3566,11 @@ final class HealthSyncTests: XCTestCase {
 
     /// Names the grant on the link's manifest, as the App's hook does.
     @MainActor
-    private func answerManifests(_ fixture: HealthCoordinatorFixture, grant: String?) {
+    private func answerManifests(_ fixture: HealthCoordinatorFixture, grant: String?, observed: @escaping @MainActor () -> Void = {}) {
         let origin = fixture.origin.serialized
         fixture.coordinator.onChannelManifestDue = { [weak coordinator = fixture.coordinator] in
-            await coordinator?.channelManifest(
+            observed()
+            return await coordinator?.channelManifest(
                 accountID: "account-1", instanceID: "instance-1", origin: origin, link: "dev_1#3",
                 grantID: grant, history: nil
             ) ?? false
@@ -3675,7 +3679,7 @@ final class HealthSyncTests: XCTestCase {
     /// nothing stays; the request is left to its lease.
     @MainActor
     func testWithoutAUsablePageApprovalNothingIsSentAndNoDeviceStays() async throws {
-        for approval in [nil, HealthPageApproval(approval: "a", expiresAt: Date().addingTimeInterval(-1))] {
+        for approval in [nil, HealthPageAnswer.approval(HealthPageApproval(approval: "a", expiresAt: Date().addingTimeInterval(-1)))] {
             let fixture = try coordinatorFixture()
             fixture.coordinator.accountIDProvider = { "account-1" }
             let probe = LinkProbe()
@@ -3694,7 +3698,9 @@ final class HealthSyncTests: XCTestCase {
     /// again; any other refusal leaves it to its lease the same way.
     @MainActor
     func testAnOvertakenDecisionLeavesNoDeviceAndIsClaimedAgain() async throws {
-        for (answer, again) in [(DeviceConsentOutcome.sourceChanged, true), (.linkChanged, false), (.refused, false)] {
+        for (answer, again) in [
+            (DeviceConsentOutcome.sourceChanged, true), (.linkChanged, false), (.refused, false), (.notSent, false),
+        ] {
             let fixture = try coordinatorFixture()
             fixture.coordinator.accountIDProvider = { "account-1" }
             let probe = LinkProbe()
@@ -3728,7 +3734,9 @@ final class HealthSyncTests: XCTestCase {
         )
         XCTAssertTrue(isLeave(outcome))
         var state = try HealthDeviceStore(directory: fixture.directory).state
-        XCTAssertEqual(state.channelIntent, HealthChannelIntent(requestID: "dreq_0123456789abcdef0123456789abcdef", metrics: ["steps", "heart_rate"]))
+        XCTAssertEqual(state.channelIntent, HealthChannelIntent(
+            requestID: "dreq_0123456789abcdef0123456789abcdef", metrics: ["steps", "heart_rate"], link: "dev_1#3", priorGrant: nil
+        ))
         XCTAssertNil(state.channelGrant)
         XCTAssertEqual(state.confirmedMetrics, [], "nothing is confirmed by an intent")
         XCTAssertTrue(fixture.credentials.identity?.isLinkOnly == true)
@@ -3742,6 +3750,285 @@ final class HealthSyncTests: XCTestCase {
         XCTAssertEqual(state.channelGrant, Self.linkGrant)
         XCTAssertEqual(state.confirmedMetrics, ["steps", "heart_rate"])
         XCTAssertNil(state.channelIntent)
+    }
+
+    /// A consent is reconciled only by a manifest of its own link naming a
+    /// grant other than the one current when it was written: another link's
+    /// manifest ends it, and a later grant there takes up nothing.
+    @MainActor
+    func testALostConsentIsBoundToItsLinkAndPriorGrant() async throws {
+        let fixture = try coordinatorFixture()
+        fixture.coordinator.accountIDProvider = { "account-1" }
+        let (outcome, _) = try await runConnect(
+            fixture, linkRequest(metrics: ["steps", "heart_rate"], origin: fixture.origin.serialized),
+            linkHooks(LinkProbe(), consent: .unavailable)
+        )
+        XCTAssertTrue(isLeave(outcome))
+        var state = try HealthDeviceStore(directory: fixture.directory).state
+        XCTAssertEqual(state.channelIntent?.link, "dev_1#3")
+        XCTAssertNil(state.channelIntent?.priorGrant)
+        // The same link, still no grant: the intent stands.
+        await fixture.coordinator.channelManifest(
+            accountID: "account-1", instanceID: "instance-1", origin: fixture.origin.serialized, link: "dev_1#3",
+            grantID: nil, history: nil
+        )
+        XCTAssertNotNil(try HealthDeviceStore(directory: fixture.directory).state.channelIntent)
+        // A replacement epoch (no grant), then a grant named there: nothing taken up.
+        await fixture.coordinator.channelManifest(
+            accountID: "account-1", instanceID: "instance-1", origin: fixture.origin.serialized, link: "dev_1#4",
+            grantID: nil, history: nil
+        )
+        state = try HealthDeviceStore(directory: fixture.directory).state
+        XCTAssertNil(state.channelIntent, "a new link needs a fresh consent")
+        await fixture.coordinator.channelManifest(
+            accountID: "account-1", instanceID: "instance-1", origin: fixture.origin.serialized, link: "dev_1#4",
+            grantID: Self.linkGrant, history: nil
+        )
+        state = try HealthDeviceStore(directory: fixture.directory).state
+        XCTAssertEqual(state.channelGrant, Self.linkGrant)
+        XCTAssertEqual(state.confirmedMetrics, [], "nothing approved over another link is taken up")
+    }
+
+    /// A refusal that was never sent (a floor, a link-level refusal) leaves no
+    /// intent behind that a later, unrelated grant could promote.
+    @MainActor
+    func testAConsentThatWasNotSentLeavesNoIntent() async throws {
+        let fixture = try coordinatorFixture()
+        fixture.coordinator.accountIDProvider = { "account-1" }
+        let (outcome, _) = try await runConnect(
+            fixture, linkRequest(origin: fixture.origin.serialized), linkHooks(LinkProbe(), consent: .notSent)
+        )
+        XCTAssertTrue(isLeave(outcome))
+        XCTAssertNil(try HealthDeviceStore(directory: fixture.directory).state.committedDeviceID)
+        await fixture.coordinator.channelManifest(
+            accountID: "account-1", instanceID: "instance-1", origin: fixture.origin.serialized, link: "dev_1#3",
+            grantID: Self.linkGrant, history: nil
+        )
+        XCTAssertNil(try HealthDeviceStore(directory: fixture.directory).state.confirmedMetrics)
+    }
+
+    /// The consent's reply is applied only if the approval still owns the
+    /// device: a manifest that moved the link or grant while it was out wins,
+    /// and a late success or refusal changes and undoes nothing.
+    @MainActor
+    func testALateConsentReplyChangesNothingOnAReplacedLink() async throws {
+        for answer in [DeviceConsentOutcome.granted(grantID: Self.secondGrant), .refused, .sourceChanged] {
+            let fixture = try coordinatorFixture()
+            fixture.coordinator.accountIDProvider = { "account-1" }
+            let origin = fixture.origin.serialized
+            let (outcome, _) = try await runConnect(
+                fixture, linkRequest(origin: origin),
+                linkHooks(LinkProbe(), consent: answer, whileConsenting: {
+                    await fixture.coordinator.channelManifest(
+                        accountID: "account-1", instanceID: "instance-1", origin: origin, link: "dev_1#4",
+                        grantID: Self.linkGrant, history: nil
+                    )
+                })
+            )
+            XCTAssertTrue(isLeave(outcome), "\(answer): no re-claim, no undo")
+            let state = try HealthDeviceStore(directory: fixture.directory).state
+            XCTAssertEqual(state.channelLink, "dev_1#4", "\(answer)")
+            XCTAssertEqual(state.channelGrant, Self.linkGrant, "\(answer)")
+            XCTAssertNotNil(fixture.credentials.identity, "\(answer): the device is not removed")
+            XCTAssertNil(state.confirmedMetrics?.first, "\(answer): the old approval widens nothing")
+        }
+    }
+
+    /// An existing device is never replaced on an inconclusive credential read.
+    @MainActor
+    func testAnUnreadableCredentialNeverReplacesAnExistingDevice() async throws {
+        let fixture = try coordinatorFixture(savedIdentity: true)
+        fixture.coordinator.accountIDProvider = { "account-1" }
+        await fixture.coordinator.channelManifest(
+            accountID: "account-1", instanceID: "instance-1", origin: fixture.origin.serialized, link: "dev_1#3",
+            grantID: Self.linkGrant, history: nil
+        )
+        try await eventually { fixture.coordinator.linkedDevice?.deviceID == "device-1" }
+        try await eventually { (try? HealthDeviceStore(directory: fixture.directory).state.channelFreshWindowOwed) == nil }
+        let probe = LinkProbe()
+        let (outcome, _) = try await runConnect(
+            fixture, linkRequest(origin: fixture.origin.serialized),
+            linkHooks(probe, whileAsked: { fixture.credentials.loadError = HealthSyncError.code("credential_unavailable") })
+        )
+        XCTAssertTrue(isLeave(outcome))
+        XCTAssertTrue(probe.consents.isEmpty)
+        fixture.credentials.loadError = nil
+        XCTAssertEqual(fixture.credentials.identity?.deviceID, "device-1")
+        let state = try HealthDeviceStore(directory: fixture.directory).state
+        XCTAssertEqual(state.committedDeviceID, "device-1")
+        XCTAssertEqual(state.channelGrant, Self.linkGrant)
+    }
+
+    /// The page may say the decision was overtaken before any approval was
+    /// issued: that is never authority, only a fresh claim.
+    @MainActor
+    func testAPageThatSaysTheDecisionWasOvertakenClaimsAgainAndApprovesNothing() async throws {
+        let fixture = try coordinatorFixture()
+        fixture.coordinator.accountIDProvider = { "account-1" }
+        let probe = LinkProbe()
+        let (outcome, _) = try await runConnect(
+            fixture, linkRequest(origin: fixture.origin.serialized), linkHooks(probe, approval: .sourceChanged)
+        )
+        XCTAssertTrue(isClaimAgain(outcome))
+        XCTAssertTrue(probe.consents.isEmpty)
+        XCTAssertNil(fixture.credentials.identity)
+        XCTAssertNil(try HealthDeviceStore(directory: fixture.directory).state.committedDeviceID)
+    }
+
+    /// Declining the re-claimed request ends its older approval too.
+    @MainActor
+    func testDecliningAReclaimedRequestEndsItsOlderApproval() async throws {
+        let fixture = try coordinatorFixture()
+        fixture.coordinator.accountIDProvider = { "account-1" }
+        _ = try await runConnect(fixture, linkRequest(origin: fixture.origin.serialized), linkHooks(LinkProbe(), consent: .unavailable))
+        XCTAssertNotNil(try HealthDeviceStore(directory: fixture.directory).state.channelIntent)
+        let (outcome, _) = try await runConnect(
+            fixture, linkRequest(origin: fixture.origin.serialized), linkHooks(LinkProbe()), allow: false
+        )
+        XCTAssertEqual(receipt(outcome)?["outcome"] as? String, "failed")
+        XCTAssertNil(try HealthDeviceStore(directory: fixture.directory).state.channelIntent)
+    }
+
+    /// A Health device that is already here is not replaced by a consent that
+    /// may be refused: it stays until the new grant is in hand, and then goes.
+    @MainActor
+    func testADifferentDeviceIsReplacedOnlyOnceTheGrantIsInHand() async throws {
+        for answer in [DeviceConsentOutcome.refused, .notSent, .unavailable, .sourceChanged] {
+            let fixture = try coordinatorFixture(savedIdentity: true)
+            fixture.coordinator.accountIDProvider = { "account-1" }
+            _ = try await runConnect(fixture, linkRequest(origin: fixture.origin.serialized), linkHooks(LinkProbe(), consent: answer))
+            XCTAssertEqual(fixture.credentials.identity?.credential, "memory-only", "\(answer): the old device stays")
+            let state = try HealthDeviceStore(directory: fixture.directory).state
+            XCTAssertEqual(state.committedDeviceID, "device-1", "\(answer)")
+            XCTAssertNil(state.channelLink, "\(answer)")
+        }
+        let fixture = try coordinatorFixture(savedIdentity: true)
+        fixture.coordinator.accountIDProvider = { "account-1" }
+        fixture.uploader.autoAcknowledge = true
+        answerManifests(fixture, grant: Self.linkGrant)
+        let (outcome, _) = try await runConnect(fixture, linkRequest(origin: fixture.origin.serialized), linkHooks(LinkProbe()))
+        XCTAssertEqual(receipt(outcome)?["outcome"] as? String, "succeeded")
+        XCTAssertTrue(fixture.credentials.identity?.isLinkOnly == true, "replaced by the new device")
+        let state = try HealthDeviceStore(directory: fixture.directory).state
+        XCTAssertEqual(state.committedDeviceID, "dev_1")
+        XCTAssertEqual(state.channelGrant, Self.linkGrant)
+        XCTAssertEqual(state.confirmedMetrics, ["steps", "sleep"])
+        XCTAssertFalse(fixture.client.calls.contains { $0.method == "DELETE" }, "no legacy revoke")
+    }
+
+    /// A retired grant's scope is no base for the next one.
+    @MainActor
+    func testAFreshConsentIsNotWidenedByARetiredGrantsScope() async throws {
+        let fixture = try coordinatorFixture(savedIdentity: true)
+        fixture.coordinator.accountIDProvider = { "account-1" }
+        fixture.uploader.autoAcknowledge = true
+        await fixture.coordinator.channelManifest(
+            accountID: "account-1", instanceID: "instance-1", origin: fixture.origin.serialized, link: "dev_1#3",
+            grantID: Self.linkGrant, history: nil
+        )
+        try await eventually { fixture.coordinator.linkedDevice?.deviceID == "device-1" }
+        try await eventually { (try? HealthDeviceStore(directory: fixture.directory).state.channelFreshWindowOwed) == nil }
+        // Health-off on the instance: the grant is retired, the link kept.
+        await fixture.coordinator.channelManifest(
+            accountID: "account-1", instanceID: "instance-1", origin: fixture.origin.serialized, link: "dev_1#3",
+            grantID: nil, history: nil
+        )
+        answerManifests(fixture, grant: Self.secondGrant)
+        let (outcome, _) = try await runConnect(
+            fixture, linkRequest(metrics: ["steps"], origin: fixture.origin.serialized),
+            linkHooks(LinkProbe(), consent: .granted(grantID: Self.secondGrant))
+        )
+        XCTAssertEqual(receipt(outcome)?["outcome"] as? String, "succeeded")
+        XCTAssertEqual(try HealthDeviceStore(directory: fixture.directory).state.confirmedMetrics, ["steps"])
+    }
+
+    /// `waiting_for_user` is reported when the sheet appears, not when it is
+    /// set; a stale id reports nothing; a decision answered before it appeared
+    /// reports nothing.
+    @MainActor
+    func testTheSheetIsReportedOnlyWhenItAppears() async throws {
+        let fixture = try coordinatorFixture()
+        fixture.coordinator.accountIDProvider = { "account-1" }
+        let probe = LinkProbe()
+        let task = Task { @MainActor in
+            await fixture.coordinator.connectOnLink(self.linkRequest(origin: fixture.origin.serialized), hooks: self.linkHooks(probe))
+        }
+        try await eventually { fixture.coordinator.consent != nil }
+        XCTAssertEqual(probe.presented, 0, "set, not yet shown")
+        fixture.coordinator.consentAppeared(id: UUID())
+        XCTAssertEqual(probe.presented, 0, "another sheet's id")
+        fixture.coordinator.answerConsent(false)
+        _ = await task.value
+        XCTAssertEqual(probe.presented, 0, "answered before it appeared")
+        fixture.coordinator.consentAppeared(id: UUID())
+        XCTAssertEqual(probe.presented, 0)
+    }
+
+    /// The sheet withdraws itself when the request or its lease ends; nothing
+    /// is asked, sent or settled.
+    @MainActor
+    func testTheSheetWithdrawsWhenTheRequestEnds() async throws {
+        let fixture = try coordinatorFixture()
+        fixture.coordinator.accountIDProvider = { "account-1" }
+        let probe = LinkProbe()
+        let outcome = await fixture.coordinator.connectOnLink(
+            linkRequest(origin: fixture.origin.serialized, lasts: 0.3), hooks: linkHooks(probe)
+        )
+        XCTAssertTrue(isLeave(outcome))
+        XCTAssertNil(fixture.coordinator.consent)
+        XCTAssertTrue(probe.asked.isEmpty)
+        XCTAssertEqual(fixture.reader.authorizations, 0)
+        XCTAssertFalse(fixture.coordinator.consentInProgress)
+    }
+
+    /// The grant is assigned, then the manifest asked for, then the recent
+    /// window sent; and the receipt waits for the window's ACK.
+    @MainActor
+    func testTheReceiptWaitsForTheRecentWindowsAckAfterTheManifest() async throws {
+        let fixture = try coordinatorFixture()
+        fixture.coordinator.accountIDProvider = { "account-1" }
+        var uploadsAtManifest: [Int] = []
+        var grantAtManifest: [String?] = []
+        answerManifests(fixture, grant: Self.linkGrant, observed: {
+            uploadsAtManifest.append(fixture.uploader.uploads.count)
+            grantAtManifest.append(fixture.coordinator.currentGrantID)
+        })
+        var finished = false
+        let task = Task { @MainActor () -> HealthLinkOutcome in
+            let outcome = await fixture.coordinator.connectOnLink(
+                self.linkRequest(origin: fixture.origin.serialized), hooks: self.linkHooks(LinkProbe())
+            )
+            finished = true
+            return outcome
+        }
+        _ = try await answerSheet(fixture, allow: true)
+        try await eventually { !fixture.uploader.uploads.isEmpty }
+        XCTAssertEqual(uploadsAtManifest.first, 0, "the manifest comes before the window is sent")
+        XCTAssertEqual(grantAtManifest.first ?? nil, Self.linkGrant, "the grant is assigned before its manifest")
+        try await Task.sleep(for: .milliseconds(150))
+        XCTAssertFalse(finished, "no receipt before the window's ACK")
+        let upload = try XCTUnwrap(fixture.uploader.uploads.first)
+        await fixture.uploader.acknowledge(upload)
+        let outcome = await task.value
+        XCTAssertEqual(receipt(outcome)?["outcome"] as? String, "succeeded")
+    }
+
+    /// Failures after Allow are told; a fresh sheet and a lost answer are not.
+    @MainActor
+    func testADefiniteFailureAfterAllowIsToldAndAnOvertakenDecisionIsNot() async throws {
+        for (answer, told) in [
+            (DeviceConsentOutcome.refused, true), (.linkChanged, true), (.notSent, true),
+            (.sourceChanged, false), (.unavailable, false),
+        ] {
+            let fixture = try coordinatorFixture()
+            fixture.coordinator.accountIDProvider = { "account-1" }
+            _ = try await runConnect(fixture, linkRequest(origin: fixture.origin.serialized), linkHooks(LinkProbe(), consent: answer))
+            XCTAssertEqual(fixture.coordinator.notice == "health.connection_failed", told, "\(answer)")
+        }
+        let fixture = try coordinatorFixture()
+        fixture.coordinator.accountIDProvider = { "account-1" }
+        _ = try await runConnect(fixture, linkRequest(origin: fixture.origin.serialized), linkHooks(LinkProbe(), approval: nil))
+        XCTAssertEqual(fixture.coordinator.notice, "health.connection_failed", "no approval from the page")
     }
 
     /// A phone already on this link keeps its device (its legacy bearer too),
@@ -3803,13 +4090,13 @@ final class HealthSyncTests: XCTestCase {
         let base = linkRequest(origin: origin)
         for other in [
             HealthLinkRequest(id: base.id, operation: .healthConnect, leaseToken: "l", metrics: base.metrics,
-                              displayID: Self.linkDisplay, replacesName: nil, accountID: "account-2",
+                              displayID: Self.linkDisplay, replacesName: nil, expiresAt: Date().addingTimeInterval(600), accountID: "account-2",
                               instanceID: "instance-1", origin: origin, deviceID: "dev_1", link: "dev_1#3"),
             HealthLinkRequest(id: base.id, operation: .healthConnect, leaseToken: "l", metrics: base.metrics,
-                              displayID: Self.linkDisplay, replacesName: nil, accountID: "account-1",
+                              displayID: Self.linkDisplay, replacesName: nil, expiresAt: Date().addingTimeInterval(600), accountID: "account-1",
                               instanceID: "instance-2", origin: origin, deviceID: "dev_1", link: "dev_1#3"),
             HealthLinkRequest(id: base.id, operation: .healthConnect, leaseToken: "l", metrics: base.metrics,
-                              displayID: Self.linkDisplay, replacesName: nil, accountID: "account-1",
+                              displayID: Self.linkDisplay, replacesName: nil, expiresAt: Date().addingTimeInterval(600), accountID: "account-1",
                               instanceID: "instance-1", origin: "https://elsewhere.example", deviceID: "dev_1", link: "dev_1#3"),
         ] {
             let outcome = await fixture.coordinator.connectOnLink(other, hooks: linkHooks(LinkProbe()))
@@ -3903,7 +4190,7 @@ final class HealthSyncTests: XCTestCase {
         var otherLink = linkRequest(.healthRefresh, id: id, metrics: ["steps"], origin: fixture.origin.serialized)
         otherLink = HealthLinkRequest(
             id: otherLink.id, operation: .healthRefresh, leaseToken: "lease-1", metrics: ["steps"], displayID: nil,
-            replacesName: nil, accountID: "account-1", instanceID: "instance-1", origin: fixture.origin.serialized,
+            replacesName: nil, expiresAt: Date().addingTimeInterval(600), accountID: "account-1", instanceID: "instance-1", origin: fixture.origin.serialized,
             deviceID: "dev_9", link: "dev_9#1"
         )
         let other = await fixture.coordinator.refreshOnLink(otherLink)
@@ -4014,6 +4301,22 @@ final class HealthSyncTests: XCTestCase {
         XCTAssertNotNil(HealthPageApproval.parse(
             ["approval": String(repeating: "a", count: HealthPageApproval.maxApprovalBytes), "expires_at": later], now: now
         ))
+        // A complete, calendar-valid RFC 3339 time and nothing else.
+        for time in [
+            "2099-12-31T23:59:59.123456Z", "2099-12-31T23:59:59+01:00", "2099-12-31T23:59:59.5-08:00", "2099-02-28T00:00:00Z",
+        ] { XCTAssertNotNil(HealthPageApproval.rfc3339(time), time) }
+        XCTAssertEqual(HealthPageApproval.rfc3339("2099-12-31T23:59:59.5Z")?.timeIntervalSince(HealthPageApproval.rfc3339("2099-12-31T23:59:59Z")!), 0.5)
+        for time in [
+            "2099-12-31T23:59:59Zjunk", "x2099-12-31T23:59:59Z", "2099-02-30T00:00:00Z", "2099-12-31T23:59:59+01",
+            "2099-13-01T00:00:00Z", "2099-12-31T24:00:00Z", "2099-12-31T23:60:00Z", "2099-12-31T23:59:60Z",
+            "2099-12-31 23:59:59Z", "2099-12-31T23:59:59", "2099-12-31T23:59:59+24:00", "2099-12-31T23:59:59+01:60",
+            "2099-12-31T23:59:59.Z", "2099-12-31", "", "2100-02-29T00:00:00Z",
+        ] { XCTAssertNil(HealthPageApproval.rfc3339(time), time) }
+        // The typed overtaken answer, and nothing mixed with an approval.
+        if case .sourceChanged = HealthPageAnswer.parse(["error": "source_changed"], now: now) {} else { XCTFail("source_changed") }
+        XCTAssertNil(HealthPageAnswer.parse(["error": "other"], now: now))
+        XCTAssertNil(HealthPageAnswer.parse(["error": "source_changed", "approval": "a", "expires_at": later], now: now))
+        if case .approval = HealthPageAnswer.parse(good, now: now) {} else { XCTFail("approval") }
     }
 
     /// The replaced phone's name is the instance's text: made safe, or no
@@ -4031,6 +4334,7 @@ final class HealthSyncTests: XCTestCase {
         let long = String(repeating: "a", count: 80)
         XCTAssertEqual(safe(long), long, "80 is kept")
         XCTAssertEqual(safe(long + "b"), long + "\u{2026}", "more is cut to 80 with an ellipsis")
+        XCTAssertEqual(safe(String(repeating: "a", count: 79) + " bcd"), String(repeating: "a", count: 79) + "\u{2026}", "no space before the ellipsis")
         // Counted in graphemes, never splitting one.
         let man = "\u{1F468}\u{1F3FD}"
         XCTAssertEqual(safe(String(repeating: "e\u{301}", count: 80)), String(repeating: "e\u{301}", count: 80))

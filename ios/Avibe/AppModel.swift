@@ -1000,6 +1000,7 @@ final class AppModel: ObservableObject {
             })
             deviceRequests.register(HealthRequestClaimHandler(
                 health: { [weak self] in self?.healthSync },
+                canPresent: { [weak self] instanceID in self?.canPresentHealthDecision(instanceID: instanceID) ?? false },
                 approval: { [weak self] claim, displayID in await self?.askHealthApproval(claim, displayID: displayID) }
             ))
             // Health's device moves onto the link of its instance (#4510 D7):
@@ -1116,7 +1117,7 @@ final class AppModel: ObservableObject {
     /// deadline inside the request's lease. The answer is the page's: only
     /// exactly `{approval, expires_at}` counts, and it goes nowhere but the
     /// consent over the link.
-    private func askHealthApproval(_ claim: DeviceRequestClaim, displayID: String) async -> HealthPageApproval? {
+    private func askHealthApproval(_ claim: DeviceRequestClaim, displayID: String) async -> HealthPageAnswer? {
         guard let url = URL(string: claim.link.origin), let origin = WebOrigin(url: url, requiresHTTPS: false),
               let request = HealthRequestClaim.request(from: claim),
               let context = currentDeviceLinkContext(origin: origin),
@@ -1125,15 +1126,22 @@ final class AppModel: ObservableObject {
         else {
             return nil
         }
-        let budget = min(Self.healthApprovalSeconds, claim.leaseExpiresAt.timeIntervalSinceNow - 5)
+        let budget = min(
+            Self.healthApprovalSeconds, claim.leaseExpiresAt.timeIntervalSinceNow - 5,
+            claim.deadlineAt.timeIntervalSinceNow - 5
+        )
         guard budget >= 1 else { return nil }
+        // The page's time ends here, on the wall clock, whatever else ran.
+        let asked = Date()
         let answer = await controller.askPageForHealthApproval(
             origin: origin, navigationEpoch: context.document.navigationEpoch,
             webViewIdentity: context.document.webViewIdentity, id: claim.id, metrics: request.metrics,
             displayID: displayID, timeout: budget
         )
         guard currentDeviceLinkContext(origin: origin) == context, deviceLink.isCurrent(claim.link) else { return nil }
-        return HealthPageApproval.parse(answer, now: Date())
+        let now = Date()
+        guard now.timeIntervalSince(asked) <= budget, now < claim.leaseExpiresAt, now < claim.deadlineAt else { return nil }
+        return HealthPageAnswer.parse(answer, now: now)
     }
 
     /// A confirming manifest sweep Health asked for, while it runs.
@@ -1441,6 +1449,15 @@ final class AppModel: ObservableObject {
                 state: .failed,
                 code: "confirmation_in_progress",
                 message: "Confirm or cancel the system schedule already shown on this iPhone."
+            ).jsonObject
+        }
+        // One decision at a time: not while a Health one is up (the channel's).
+        if deviceChannelEnabled, healthSync?.consentInProgress == true {
+            return systemScheduleReceipt(
+                request,
+                state: .failed,
+                code: "confirmation_in_progress",
+                message: "Answer the Health request already shown on this iPhone."
             ).jsonObject
         }
         if systemScheduleCoordinator.requiresRecovery(request, context: context) {

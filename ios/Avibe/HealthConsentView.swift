@@ -64,7 +64,8 @@ struct HealthConsentView: View {
                     // The phone this one replaces as the Health source, only
                     // when the instance named one; its name is plain text.
                     if let replaces = request.replacesName {
-                        Text(String.localizedStringWithFormat(String(localized: "health.replaces"), replaces))
+                        // Isolated, so a right-to-left name cannot reorder the sentence.
+                        Text(String.localizedStringWithFormat(String(localized: "health.replaces"), "\u{2068}" + replaces + "\u{2069}"))
                             .accessibilityIdentifier("health.replaces")
                     }
                 }

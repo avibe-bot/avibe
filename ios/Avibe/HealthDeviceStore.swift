@@ -177,6 +177,12 @@ struct HealthSyncState: Codable {
 struct HealthChannelIntent: Codable, Equatable {
     let requestID: String
     let metrics: [String]
+    /// The link (`deviceID#linkEpoch`) the consent goes over, and the grant
+    /// that was current when it was written (nil: none): only a manifest of
+    /// that same link naming a different grant is evidence the consent was
+    /// consumed.
+    let link: String
+    let priorGrant: String?
 }
 
 /// Only health sync owns this directory; no payload is placed in app groups.

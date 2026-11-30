@@ -1032,14 +1032,21 @@ final class WebViewController: UIViewController {
         return systemScheduleNavigationEpoch
     }
 
+    /// A document is asked for Health's approval once at a time: a call whose
+    /// promise never settles is not asked again in the same navigation.
+    private var healthApprovalOutstanding: Int?
+
     /// The page's own half of Health's signed approval (#4510 D7, part b):
     /// `window.avibeDevice.healthApproval({id, metrics, display_id})`, asked of
     /// the live verified primary document of this instance, in its own world,
     /// and answered within `timeout` or not at all. The document, its
     /// navigation generation and the WebView must be the ones the caller
-    /// captured, before the call and again when it returns; anything else is
-    /// no answer. The result is the page's, untrusted: it is returned for the
-    /// caller to validate and is never logged.
+    /// captured, at the moment the call is handed to WebKit (the same actor
+    /// turn as the check) and again when it returns; anything else is no
+    /// answer. Only a small, bounded answer leaves the page (the wrapper
+    /// returns `{approval, expires_at}` of bounded text, `{error:
+    /// "source_changed"}`, or null); the caller validates it again. It is
+    /// untrusted and never logged.
     func askPageForHealthApproval(
         origin: WebOrigin, navigationEpoch: Int, webViewIdentity: UUID,
         id: String, metrics: [String], displayID: String, timeout: TimeInterval
@@ -1048,30 +1055,43 @@ final class WebViewController: UIViewController {
             hasLivePrimaryDocument && primaryScheduleWebViewIdentity == webViewIdentity
                 && trustedPrimaryScheduleNavigationEpoch(origin: origin) == navigationEpoch
         }
-        guard stillTheDocument(), let webView = retainedWebView, timeout > 0 else { return nil }
+        guard stillTheDocument(), let webView = retainedWebView, timeout > 0,
+              healthApprovalOutstanding != navigationEpoch
+        else {
+            return nil
+        }
+        healthApprovalOutstanding = navigationEpoch
         let answer: Any? = await withCheckedContinuation { continuation in
-            var finished = false
-            let finish: @MainActor (Any?) -> Void = { value in
-                guard !finished else { return }
-                finished = true
-                continuation.resume(returning: value)
-            }
-            Task { @MainActor in
-                let value = try? await webView.callAsyncJavaScript(
-                    """
-                    const api = window.avibeDevice;
-                    if (!api || typeof api.healthApproval !== 'function') { return null; }
-                    return await api.healthApproval({ id: id, metrics: metrics, display_id: displayID });
-                    """,
-                    arguments: ["id": id, "metrics": metrics, "displayID": displayID],
-                    in: nil, contentWorld: .page
-                )
-                finish(value)
+            let once = HealthApprovalOnce(continuation)
+            // Handed to WebKit now, in the turn that checked the document.
+            webView.callAsyncJavaScript(
+                """
+                const api = window.avibeDevice;
+                if (!api || typeof api.healthApproval !== 'function') { return null; }
+                const answer = await api.healthApproval({ id: id, metrics: metrics, display_id: displayID });
+                if (!answer || typeof answer !== 'object') { return null; }
+                const keys = Object.keys(answer);
+                if (keys.length === 1 && keys[0] === 'error' && answer.error === 'source_changed') {
+                    return { error: 'source_changed' };
+                }
+                if (keys.length !== 2 || typeof answer.approval !== 'string'
+                    || typeof answer.expires_at !== 'string' || answer.approval.length > 512
+                    || answer.expires_at.length > 64) { return null; }
+                return { approval: answer.approval, expires_at: answer.expires_at };
+                """,
+                arguments: ["id": id, "metrics": metrics, "displayID": displayID],
+                in: nil, in: .page
+            ) { [weak self] result in
+                let value = try? result.get()
+                Task { @MainActor in
+                    if self?.healthApprovalOutstanding == navigationEpoch { self?.healthApprovalOutstanding = nil }
+                    once.finish(value)
+                }
             }
             // A page that never answers does not hold the caller's lease.
             Task { @MainActor in
                 try? await Task.sleep(for: .seconds(timeout))
-                finish(nil)
+                once.finish(nil)
             }
         }
         guard stillTheDocument(), retainedWebView === webView else { return nil }
@@ -3727,5 +3747,17 @@ private final class PopupWebViewController: UIViewController {
         }
         didRequestClose = true
         onClose()
+    }
+}
+
+/// One result for a continuation, from whichever of an answer or a deadline
+/// comes first.
+@MainActor
+private final class HealthApprovalOnce {
+    private var continuation: CheckedContinuation<Any?, Never>?
+    init(_ continuation: CheckedContinuation<Any?, Never>) { self.continuation = continuation }
+    func finish(_ value: Any?) {
+        continuation?.resume(returning: value)
+        continuation = nil
     }
 }

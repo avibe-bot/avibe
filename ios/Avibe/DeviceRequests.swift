@@ -320,8 +320,13 @@ enum DeviceConsentOutcome: Equatable {
     /// Another definite refusal (the request is over or invisible, the
     /// approval unusable): nothing was consumed for this attempt.
     case refused
-    /// Nothing was sent, or no answer to act on (a floor, a transient
-    /// failure, a link-level refusal handled by the loop).
+    /// Definitely not applied: nothing was sent (a floor, no route, the link
+    /// or account not current), or the instance answered with a link-level
+    /// refusal or a retry floor (401/403/426/429/503) that consumed nothing.
+    case notSent
+    /// Sent, and no answer to act on (a lost reply, a reply that is not a
+    /// grant, a link or account that changed meanwhile): the instance may or
+    /// may not have consumed the approval.
     case unavailable
 }
 
@@ -599,16 +604,28 @@ final class DeviceRequestLoop {
     /// anywhere else and is never logged.
     fileprivate func consent(_ claim: DeviceRequestClaim, metrics: [String], approval: String) async -> DeviceConsentOutcome {
         let link = claim.link
+        // Not sent unless the request can go now: the claim's own link and
+        // account, no retry floor, a route.
         guard claim.operation == .healthConnect, accountID() == link.accountID, links.isCurrent(link),
-              stopped[link.instanceID]?.bearer != link.bearer,
-              let response = await exchange(
-                  link, method: "POST", path: .consent,
-                  body: ["id": claim.id, "lease_token": claim.leaseToken, "metrics": metrics, "approval": approval],
-                  timeout: Self.shortTimeout
-              )
+              stopped[link.instanceID]?.bearer != link.bearer
         else {
+            return .notSent
+        }
+        if let wait = notBefore[link.instanceID]?.until, wait > now() { return .notSent }
+        guard route(link.origin) != .unavailable else {
+            backOff(link)
+            return .notSent
+        }
+        guard let response = await exchange(
+            link, method: "POST", path: .consent,
+            body: ["id": claim.id, "lease_token": claim.leaseToken, "metrics": metrics, "approval": approval],
+            timeout: Self.shortTimeout
+        ) else {
             return .unavailable
         }
+        // An answer about a link or account that is no longer this claim's is
+        // not applied to anything.
+        guard accountID() == link.accountID, links.isCurrentForConfirmation(link) else { return .unavailable }
         if (200..<300).contains(response.status) {
             guard let grant = response.body?["grant_id"] as? String, Self.isGrantID(grant) else {
                 // Not an answer to act on.
@@ -622,6 +639,9 @@ final class DeviceRequestLoop {
         case 409 where typed && response.errorCode == "source_changed": return .sourceChanged
         case 409 where typed && response.errorCode == "link_changed": return .linkChanged
         case 404, 409, 410, 413, 422: return typed ? .refused : .unavailable
+        case 401, 403, 426, 429, 503:
+            handleFailure(link, response)
+            return .notSent
         default:
             handleFailure(link, response)
             return .unavailable
@@ -767,8 +787,11 @@ final class DeviceRequestLoop {
                 await handler.handle(claim, reporter: reporter)
                 self.inFlight.remove(key)
                 if self.claimAgain.remove(key) != nil {
-                    // Overtaken decision: asked for again as new, never held back.
-                    _ = await self.claimExact(requestID: claim.id, instanceID: claim.link.instanceID)
+                    // Overtaken decision: asked for again as new, never held
+                    // back; only over the link and account it was claimed on.
+                    if self.links.isCurrent(claim.link), self.accountID() == claim.link.accountID {
+                        _ = await self.claimExact(requestID: claim.id, instanceID: claim.link.instanceID)
+                    }
                     return
                 }
                 // Handed back without a receipt: not asked for again for a

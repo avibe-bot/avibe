@@ -1227,16 +1227,16 @@ final class DeviceRequestsTests: XCTestCase {
         let loop = makeLoop()
         let refresh = try XCTUnwrap(DeviceRequestClaim.parse(claimBody(operation: "health.refresh"), link: try use()))
         let none = await loop.reporter.consent(refresh, metrics: ["steps"], approval: "a")
-        XCTAssertEqual(none, .unavailable)
+        XCTAssertEqual(none, .notSent)
         // Another account, or a link replaced meanwhile: nothing is sent.
         let claim = try connectClaim(loop)
         account = "account-2"
         let other = await loop.reporter.consent(claim, metrics: ["steps"], approval: "a")
-        XCTAssertEqual(other, .unavailable)
+        XCTAssertEqual(other, .notSent)
         account = "account-1"
         links.signedOut()
         let ended = await loop.reporter.consent(claim, metrics: ["steps"], approval: "a")
-        XCTAssertEqual(ended, .unavailable)
+        XCTAssertEqual(ended, .notSent)
         XCTAssertTrue(channel.requests.filter { $0.path == .consent }.isEmpty)
     }
 
@@ -1270,8 +1270,14 @@ final class DeviceRequestsTests: XCTestCase {
         XCTAssertEqual(bad, .unavailable)
         let none = await answer(200, [:])
         XCTAssertEqual(none, .unavailable)
+        // Link-level refusals and a retry floor consumed nothing.
         let busy = await answer(503, typed("proof_unavailable"))
-        XCTAssertEqual(busy, .unavailable)
+        XCTAssertEqual(busy, .notSent)
+        let throttled = await answer(429, typed("throttled"))
+        XCTAssertEqual(throttled, .notSent)
+        // Any other failure after a send may have consumed it.
+        let broken = await answer(500, nil)
+        XCTAssertEqual(broken, .unavailable)
     }
 
     func testAConsentAnswerThatRefusesTheLinkIsTheLoopsToHandle() async throws {
@@ -1283,14 +1289,55 @@ final class DeviceRequestsTests: XCTestCase {
                 : Self.ordinary(request)
         }
         let outcome = await loop.reporter.consent(claim, metrics: ["steps"], approval: "a")
-        XCTAssertEqual(outcome, .unavailable)
+        XCTAssertEqual(outcome, .notSent)
         XCTAssertTrue(loop.isStopped("instance-1"))
+    }
+
+    func testAConsentUnderAFloorIsNotSentAndALostReplyIsUncertain() async throws {
+        let loop = makeLoop()
+        let claim = try connectClaim(loop)
+        channel.respond = { request in
+            request.path == .consent
+                ? DeviceChannelResponse(status: 429, body: ["ok": false, "code": "throttled"], retryAfter: 600)
+                : Self.ordinary(request)
+        }
+        let first = await loop.reporter.consent(claim, metrics: ["steps"], approval: "a")
+        XCTAssertEqual(first, .notSent)
+        let before = channel.requests.filter { $0.path == .consent }.count
+        let held = await loop.reporter.consent(claim, metrics: ["steps"], approval: "a")
+        XCTAssertEqual(held, .notSent, "under the instance's floor nothing goes out")
+        XCTAssertEqual(channel.requests.filter { $0.path == .consent }.count, before)
+        // A reply that never came back after a send: the instance may have it.
+        clock = clock.addingTimeInterval(7_200)
+        channel.respond = { request in
+            if request.path == .consent { throw URLError(.timedOut) }
+            return Self.ordinary(request)
+        }
+        let lost = await loop.reporter.consent(claim, metrics: ["steps"], approval: "a")
+        XCTAssertEqual(lost, .unavailable)
+    }
+
+    func testAReplyAboutALinkThatChangedMeanwhileIsNotApplied() async throws {
+        let loop = makeLoop()
+        let claim = try connectClaim(loop)
+        let grant = "0123456789abcdef0123456789abcdef"
+        channel.respond = { request in
+            if request.path == .consent {
+                self.links.signedOut()
+                return DeviceChannelResponse(status: 200, body: ["grant_id": grant], retryAfter: nil)
+            }
+            return Self.ordinary(request)
+        }
+        let outcome = await loop.reporter.consent(claim, metrics: ["steps"], approval: "a")
+        XCTAssertEqual(outcome, .unavailable)
     }
 
     func testAnOvertakenDecisionIsClaimedAgainAsNewNeverHeldBack() async throws {
         var handled: [String] = []
+        var displays: [String?] = []
         let handler = ClosureHandler(operations: [.healthConnect]) { claim, reporter in
             handled.append(claim.leaseToken)
+            displays.append(claim.displayID)
             if handled.count == 1 { reporter.claimAgain(claim) }
         }
         let loop = makeLoop(handler: nil)
@@ -1314,7 +1361,8 @@ final class DeviceRequestsTests: XCTestCase {
         loop.refresh()
         try await eventually { handled.count == 2 }
         XCTAssertEqual(handled, ["lease-1", "lease-2"])
-        let exact = try XCTUnwrap(channel.requests.filter { $0.path == .claim }.dropFirst().first)
+        XCTAssertEqual(displays, [Self.displayID, "00000000000000000000000000000001"], "the second handling saw the new decision")
+        let exact = try XCTUnwrap(channel.requests.first { $0.path == .claim && $0.body?["request_id"] != nil })
         XCTAssertEqual(exact.body?["request_id"] as? String, "dreq_0123456789abcdef0123456789abcdef")
         XCTAssertEqual(exact.body?["wait_seconds"] as? Int, 0)
         XCTAssertFalse((exact.body?["exclude"] as? [String] ?? []).contains("lease-1"), "the handed-back lease is not excluded")
