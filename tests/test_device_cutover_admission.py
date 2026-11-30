@@ -1,5 +1,6 @@
 """Only a live grant for this holder, acquisition and this registry may touch either store."""
 from concurrent.futures import ThreadPoolExecutor
+import threading
 from contextlib import closing
 import os
 import sqlite3
@@ -8,7 +9,7 @@ import pytest
 
 from config import paths
 from storage import device_cutover as cut
-from storage.device_cutover_admission import _completed_handoff
+from storage.device_cutover_admission import CutoverUILease, _completed_handoff
 from storage.db import get_cached_sqlite_engine
 from storage.importer import ensure_sqlite_state
 from tests.fixtures.cutover_admission import admitted, registry, seal_main
@@ -30,11 +31,52 @@ def test_unissued_and_missing_never_enter_storage(monkeypatch):
                 fn(*args, guard=invalid)
 
 
+def test_service_is_born_pinned_then_becomes_the_same_ordinary_acquisition(monkeypatch):
+    ensure_sqlite_state()
+    acquired, publish = threading.Event(), threading.Event()
+    active, leave = threading.Event(), threading.Event()
+    record = runtime._write_service_instance_lock_record
+    def before_publication(file, phase):
+        record(file, phase)
+        acquired.set()
+        assert publish.wait(10)
+    monkeypatch.setattr(runtime, '_write_service_instance_lock_record', before_publication)
+    def candidate():
+        with runtime.borrow_service_instance_lock() as token:
+            assert runtime.service_borrow_is_live(token)
+            active.set()
+            assert leave.wait(10)
+        assert not runtime.service_borrow_is_live(token)
+        return runtime.current_process_owns_service_instance()
+    try:
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            job = worker.submit(candidate)
+            try:
+                assert acquired.wait(10)
+                runtime.release_service_instance_lock()  # no published handle yet
+                assert runtime.service_instance_lock_available()[0] is False
+                publish.set()
+                assert active.wait(10)
+                with pytest.raises(RuntimeError, match='is borrowed'):
+                    runtime.release_service_instance_lock()
+                assert runtime.service_instance_lock_available()[0] is False
+            finally:
+                publish.set()
+                leave.set()
+            assert job.result(timeout=10)
+        assert runtime.service_instance_lock_available()[0] is False
+        with pytest.raises(RuntimeError, match='fresh service acquisition'):
+            with runtime.borrow_service_instance_lock():
+                pytest.fail('promoted a published ordinary handle')
+    finally:
+        runtime.release_service_instance_lock()
+    assert runtime.service_instance_lock_available()[0] is True
+
+
 def test_process_thread_lease_and_registry_binding(monkeypatch, tmp_path):
     ensure_sqlite_state()
-    runtime.acquire_service_instance_lock()
     try:
-        with runtime.ui_start_exclusion(timeout_seconds=0) as gate, admitted(gate) as guard:
+        with CutoverUILease() as gate, admitted(gate) as guard:
             with get_cached_sqlite_engine(tmp_path/'another.sqlite').begin() as wrong:
                 wrong.exec_driver_sql('BEGIN IMMEDIATE')
                 with monkeypatch.context() as m, pytest.raises(cut.CutoverNotReady):
@@ -59,6 +101,12 @@ def test_process_thread_lease_and_registry_binding(monkeypatch, tmp_path):
             if hasattr(os,'fork'):
                 pid = os.fork()
                 if pid == 0:
+                    for release in (gate.release, runtime.release_service_instance_lock):
+                        try:
+                            release()
+                        except RuntimeError:
+                            continue
+                        os._exit(2)
                     try:
                         guard.require_live()
                     except cut.CutoverNotReady:
@@ -81,7 +129,9 @@ def test_process_thread_lease_and_registry_binding(monkeypatch, tmp_path):
             with monkeypatch.context() as m, pytest.raises(cut.CutoverNotReady):
                 forbid_io(m)
                 cut.verify_sealed_source(guard=guard)
-        with runtime.ui_start_exclusion(timeout_seconds=0) as fresh, admitted(fresh) as new:
+        assert runtime.current_process_owns_service_instance()  # same handle, now ordinary
+        runtime.release_service_instance_lock()
+        with CutoverUILease() as fresh, admitted(fresh) as new:
             with pytest.raises(cut.CutoverNotReady):
                 cut.verify_sealed_source(guard=guard)
             assert _completed_handoff.get() is new

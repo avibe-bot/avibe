@@ -79,8 +79,8 @@ def main(tree, home, role):
         if role in ('v1-upgrade','pair-copy-prepare'):
             from storage.importer import ensure_sqlite_state
             ensure_sqlite_state()
-        with runtime.ui_start_exclusion(timeout_seconds=0) as gate:
-            runtime.acquire_service_instance_lock()
+        from storage.device_cutover_admission import CutoverUILease
+        with CutoverUILease() as gate:
             predecessors = [(int(pid), start) for pid,start in zip(sys.argv[4::2],sys.argv[5::2],strict=True)]
             if role == 'main-after-ui':
                 assert predecessors

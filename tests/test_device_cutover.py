@@ -10,7 +10,7 @@ from storage import device_cutover as cut
 from storage.db import get_cached_sqlite_engine
 from storage.importer import ensure_sqlite_state
 from storage.mobile_store import MobileStore, mobile_store_path
-from storage.device_cutover_admission import _completed_handoff
+from storage.device_cutover_admission import CutoverUILease, _completed_handoff
 from tests.fixtures.cutover_admission import admitted, seal_main
 from vibe import runtime
 
@@ -18,10 +18,9 @@ from vibe import runtime
 @pytest.fixture
 def service():
     ensure_sqlite_state()
-    runtime.acquire_service_instance_lock()
     with ExitStack() as lifetime:
         lifetime.callback(runtime.release_service_instance_lock)
-        gate = lifetime.enter_context(runtime.ui_start_exclusion(timeout_seconds=0))
+        gate = lifetime.enter_context(CutoverUILease())
         lifetime.enter_context(admitted(gate))
         yield lifetime
 

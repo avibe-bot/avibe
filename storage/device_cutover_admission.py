@@ -12,11 +12,12 @@ import os
 import sqlite3
 import stat
 import threading
+import time
 
 from sqlalchemy import Connection
 
 from config import paths
-from storage.lock import MigrationFileLock, migration_lock_path_for
+from storage.lock import MigrationFileLock, _acquire_file_lock, _release_file_lock, migration_lock_path_for
 from vibe import runtime
 
 
@@ -40,10 +41,60 @@ def _location():
             _inode(runtime.get_service_lock_path()), _inode(paths.get_sqlite_state_path()))
 
 
+class CutoverUILease:
+    """Fresh OS acquisition of the released gate, never a borrowed ordinary RLock.
+
+    A candidate takes this before discovery. No published MigrationFileLock
+    object (including an inherited or adopted one) refers to this descriptor.
+    Each acquisition has a fresh token bound to its actual open handle.
+    """
+    def __init__(self):
+        self._held = None
+
+    def acquire(self):
+        if self._held is not None:
+            raise RuntimeError('cutover UI lease already held')
+        path = paths.get_runtime_dir() / 'ui-start.lock'
+
+        def matches(file):
+            info = path.lstat()
+            return stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and os.path.samestat(info, os.fstat(file.fileno()))
+
+        file = _acquire_file_lock(path, time.monotonic(), handle_validator=matches)
+        self._held = ((os.getpid(), threading.current_thread()), file, object())
+
+    def held_acquisition(self, path):
+        held = self._held
+        if held is not None and held[0] == (os.getpid(), threading.current_thread()) and _inode(path) == _handle_inode(held[1]):
+            return held[2]
+        return None
+
+    def release(self):
+        held = self._held
+        if held is None:
+            return
+        if held[0] != (os.getpid(), threading.current_thread()):
+            raise RuntimeError('only the UI borrower may end its scope')
+        self._held = None
+        _release_file_lock(held[1])
+
+    def __enter__(self):
+        self.acquire()
+        return self
+
+    def __exit__(self, *_):
+        self.release()
+
+
+def _handle_inode(file):
+    info = os.fstat(file.fileno())
+    return info.st_dev, info.st_ino
+
+
 @dataclass(frozen=True, eq=False)
 class CutoverAdmissionGuard:
     """Borrowed only. No public factory, serializable proof or caller-supplied checker."""
-    _gate: MigrationFileLock
+    _gate: CutoverUILease
     _acquisition: object
     _service_borrow: object
     _holder: tuple
@@ -58,7 +109,7 @@ class CutoverAdmissionGuard:
                     or self._holder[:2] != (os.getpid(), threading.current_thread())
                     or not self._holder[2] or self._holder[2] != runtime.process_start_token(os.getpid())
                     or self._location != _location() or not runtime.service_borrow_is_live(self._service_borrow)
-                    or type(self._gate) is not MigrationFileLock or self._acquisition is None
+                    or type(self._gate) is not CutoverUILease or self._acquisition is None
                     or self._gate.held_acquisition(paths.get_runtime_dir() / 'ui-start.lock') is not self._acquisition):
                 _reject()
         except (OSError, ValueError, AttributeError, TypeError, IndexError):

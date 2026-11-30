@@ -179,8 +179,6 @@ ROOT_DIR = get_project_root()  # For backward compatibility
 MAIN_PATH = get_service_main_path()
 _SERVICE_LOCK = threading.Lock()
 _SERVICE_INSTANCE_LOCK_HANDLE = None
-_SERVICE_BORROW_MUTEX = threading.Lock()
-_SERVICE_BORROWS: set[object] = set()
 _SERVICE_INSTANCE_LOCK_OWNER_PID: int | None = None
 _PENDING_SQLITE_BACKUP_READINESS: tuple[Path, str, tuple[str, ...], datetime] | None = None
 _SERVICE_START_PROCESSES: dict[int, subprocess.Popen] = {}
@@ -476,6 +474,11 @@ def acquire_service_instance_lock() -> None:
     global _SERVICE_INSTANCE_LOCK_HANDLE, _SERVICE_INSTANCE_LOCK_OWNER_PID
     if _SERVICE_INSTANCE_LOCK_HANDLE is not None:
         return
+    _SERVICE_INSTANCE_LOCK_HANDLE = _open_service_instance_lock()
+    _SERVICE_INSTANCE_LOCK_OWNER_PID = os.getpid()
+
+
+def _open_service_instance_lock():
     ensure_dirs()
     lock_path = get_service_lock_path()
     lock_path.parent.mkdir(parents=True, exist_ok=True)
@@ -486,8 +489,7 @@ def acquire_service_instance_lock() -> None:
         raise ServiceAlreadyRunningError(lock_path=lock_path, holder_pid=holder_pid)
     _write_service_instance_lock_record(lock_file, SERVICE_PHASE_STARTING)
     paths.get_runtime_pid_path().write_text(str(os.getpid()), encoding="utf-8")
-    _SERVICE_INSTANCE_LOCK_HANDLE = lock_file
-    _SERVICE_INSTANCE_LOCK_OWNER_PID = os.getpid()
+    return lock_file
 
 
 def _write_service_instance_lock_record(lock_file, phase: str) -> None:
@@ -657,40 +659,57 @@ def service_instance_still_starting(pid: int) -> bool:
     return record.get("pid") == pid and record.get("phase") in {SERVICE_PHASE_STARTING, SERVICE_PHASE_MIGRATING}
 
 
+class _BorrowedServiceHandle:
+    """First published already pinned. Never promote a previously exposed handle."""
+
+    def __init__(self, file):
+        self.file = file
+        self.token = object()
+        self.owner = (os.getpid(), threading.current_thread())
+
+    def __getattr__(self, name):
+        # Existing readiness/phase reporting still writes the actual held file.
+        if name in {'fileno', 'seek', 'truncate', 'write', 'flush'}:
+            return getattr(self.file, name)
+        raise AttributeError(name)
+
+
 @contextmanager
 def borrow_service_instance_lock():
-    """Keep the actual service acquisition alive across a synchronous storage handoff."""
-    token = object()
-    owner = (os.getpid(), threading.current_thread())
-    with _SERVICE_BORROW_MUTEX:
-        if not current_process_owns_service_instance():
-            raise RuntimeError('service lifetime lock is not held')
-        _SERVICE_BORROWS.add(token)
+    """Acquire a fresh, already-borrowed service generation for the handoff.
+
+    At scope exit the same locked descriptor becomes the ordinary lifetime
+    handle; the caller owns normal final teardown. No unlock/relock or mutex.
+    A service already started the ordinary way cannot be upgraded in place.
+    """
+    global _SERVICE_INSTANCE_LOCK_HANDLE, _SERVICE_INSTANCE_LOCK_OWNER_PID
+    if _SERVICE_INSTANCE_LOCK_HANDLE is not None:
+        raise RuntimeError('cutover requires a fresh service acquisition')
+    pinned = _BorrowedServiceHandle(_open_service_instance_lock())
+    _SERVICE_INSTANCE_LOCK_OWNER_PID = os.getpid()
+    _SERVICE_INSTANCE_LOCK_HANDLE = pinned
     try:
-        yield token
+        yield pinned.token
     finally:
-        if owner != (os.getpid(), threading.current_thread()):
+        if pinned.owner != (os.getpid(), threading.current_thread()) or _SERVICE_INSTANCE_LOCK_HANDLE is not pinned:
             raise RuntimeError('only the service borrower may end its scope')
-        with _SERVICE_BORROW_MUTEX:
-            _SERVICE_BORROWS.remove(token)
+        _SERVICE_INSTANCE_LOCK_HANDLE = pinned.file
 
 
 def service_borrow_is_live(token: object) -> bool:
-    with _SERVICE_BORROW_MUTEX:
-        return token in _SERVICE_BORROWS and current_process_owns_service_instance()
+    handle = _SERVICE_INSTANCE_LOCK_HANDLE
+    return (type(handle) is _BorrowedServiceHandle and handle.token is token
+            and handle.owner == (os.getpid(), threading.current_thread()) and current_process_owns_service_instance())
 
 
 def release_service_instance_lock() -> None:
-    with _SERVICE_BORROW_MUTEX:
-        if _SERVICE_BORROWS:
-            raise RuntimeError('service lifetime lock is borrowed')
-        _release_service_instance_lock()
-
-
-def _release_service_instance_lock() -> None:
     global _SERVICE_INSTANCE_LOCK_HANDLE, _SERVICE_INSTANCE_LOCK_OWNER_PID, _PENDING_SQLITE_BACKUP_READINESS
-    _PENDING_SQLITE_BACKUP_READINESS = None
     lock_file = _SERVICE_INSTANCE_LOCK_HANDLE
+    # Test the very object this call would release. There is no mutable
+    # borrow flag to race: ordinary handles are never promoted in place.
+    if type(lock_file) is _BorrowedServiceHandle:
+        raise RuntimeError('service lifetime lock is borrowed')
+    _PENDING_SQLITE_BACKUP_READINESS = None
     if lock_file is None:
         return
     _SERVICE_INSTANCE_LOCK_HANDLE = None
@@ -2810,8 +2829,8 @@ def ui_start_exclusion(*, timeout_seconds: float | None = None):
     """Serialize UI admission with offline maintenance, not the UI's lifetime."""
     from storage.lock import MigrationFileLock
 
-    with MigrationFileLock(paths.get_runtime_dir() / "ui-start.lock", timeout_seconds=timeout_seconds) as lease:
-        yield lease
+    with MigrationFileLock(paths.get_runtime_dir() / "ui-start.lock", timeout_seconds=timeout_seconds):
+        yield
 
 
 def register_ui_start() -> None:
