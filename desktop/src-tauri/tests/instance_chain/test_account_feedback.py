@@ -60,6 +60,8 @@ def account_native(tmp_path, request):
                     value["instance_id"] = ("local" if policy.get("paired") else None) if headers["host"].startswith("127.0.0.1:") else headers["host"].split(".")[0]
                 elif path.startswith("/api/show-pages/") and options.get("show_visibility"):
                     value.update(visibility=options["show_visibility"], share_id="original-share")
+                if path.startswith("/api/show-pages/") and isinstance(value, dict) and "title" in value and policy.get("show_title"):
+                    value["title"] = policy["show_title"]
             elif path == "/api/config/auth":
                 value = {"supabase_url": "https://provider.fixture.test", "supabase_anon_key": "public-fixture"}
                 if policy.get("failure") == "config":
@@ -2595,6 +2597,60 @@ def test_show_entry_legacy_shared_receipt_rejects_before_instance_selection(acco
     assert active(f)["label"] == runtime
     assert w1_windows(f) == []
     assert not any(event["event"] == "show_entry_opened" for event in f["history"][start:])
+
+
+@pytest.mark.parametrize("account_native", [{"shell": True, "actual_ui": True, "install_entry": True}], indirect=True)
+def test_show_entry_multibyte_basename_install_status_and_reveal_keep_receipt_target(account_native):
+    """Use the actual installer; only the final Finder process is observed."""
+    f = account_native
+    f["policy"]["show_title"] = title = "测" * 79
+    f["send"](action="escape")
+    assert f["wait"]("escaped")["ok"]
+    runtime = active(f)["label"]
+    home = f["root"] / "home"
+
+    def invoke(command, **fields):
+        return f["js"](
+            "try {return await window.__TAURI_INTERNALS__.invoke(" + json.dumps(command) +
+            ",{request:" + json.dumps({"sessionId": "fixture-session", **fields}) +
+            "});}catch(error){return {error:String(error)};}", runtime,
+        )
+
+    result = invoke("desktop_show_install", reveal=False)
+    records = list(home.rglob("show-entries/*.json"))
+    receipt = json.loads(records[0].read_text()) if records else None
+    application = Path(receipt["application"]) if receipt else None
+    # Retain the OS observation even when the old code violates the byte budget.
+    boundary = {
+        "title_bytes": len(title.encode()), "legacy_basename_bytes": len(title.encode()) + 19,
+        "install_result": result,
+        "actual_basename_bytes": len(application.name.encode()) if application else None,
+    }
+    (f["root"] / "filename-boundary.json").write_text(json.dumps(boundary, indent=2))
+    assert result == {"installed": True}
+    assert application.is_relative_to(home) and application.exists()
+    assert len(application.name.encode()) <= 255
+    key = records[0].stem
+    assert application.name.endswith(f" ({key[:12]}).app")
+    info = plistlib.loads((application / "Contents/Info.plist").read_bytes())
+    assert info["CFBundleDisplayName"] == title and receipt["entry"]["title"] == title
+    assert info["AvibeShowEntryKey"] == key
+    assert invoke("desktop_show_status") == {"installed": True}
+    sealed = {str(p.relative_to(application)): [hashlib.sha256(p.read_bytes()).hexdigest(), p.stat().st_mtime_ns]
+              for p in application.rglob("*") if p.is_file()}
+    # A changed title must not recompute the destination of an existing receipt.
+    f["policy"]["show_title"] = "Renamed fixture Show"
+    assert invoke("desktop_show_install", reveal=True) == {"installed": True}
+    revealed = f["wait"]("show_entry_reveal")
+    assert Path(revealed["application"]) == application
+    assert invoke("desktop_show_status") == {"installed": True}
+    assert json.loads(records[0].read_text())["application"] == str(application)
+    assert len(list(home.rglob("show-entries/*.json"))) == len(list(home.rglob("*.app"))) == 1
+    assert {str(p.relative_to(application)): [hashlib.sha256(p.read_bytes()).hexdigest(), p.stat().st_mtime_ns]
+            for p in application.rglob("*") if p.is_file()} == sealed
+    boundary.update(status_installed=True, reveal_same_target=True, existing_receipt_path_retained=True,
+                    existing_application_unchanged=True, finder_launched=False)
+    (f["root"] / "filename-boundary.json").write_text(json.dumps(boundary, indent=2))
 
 
 @pytest.mark.parametrize("account_native", [{"shell": True, "actual_ui": True, "install_entry": True}], indirect=True)

@@ -16,27 +16,38 @@ export function ShowPageMacAppEntry({ sessionId, open }: { sessionId: string; op
   const sequence = useRef(0);
   const operation = useRef(0);
   const status = app.status;
-
-  const refresh = useCallback(async () => {
-    const current = ++sequence.current;
-    setInstalled(null);
-    setReadFailed(false);
-    try {
-      const value = await status(sessionId);
-      if (sequence.current === current) setInstalled(value);
-    } catch {
-      if (sequence.current === current) setReadFailed(true);
+  const [previousOpen, setPreviousOpen] = useState(open);
+  // Adjust on the existing visibility input before committing the reopened
+  // panel; keep the closing frame and any user operation intact.
+  if (previousOpen !== open) {
+    setPreviousOpen(open);
+    if (open) {
+      setInstalled(null);
+      setReadFailed(false);
     }
+  }
+
+  const refresh = useCallback(() => {
+    const current = ++sequence.current;
+    return status(sessionId).then((value) => {
+      if (sequence.current === current) {
+        setInstalled(value);
+        setFailed(false);
+      }
+    }, () => {
+      if (sequence.current === current) {
+        setReadFailed(true);
+        setFailed(false);
+      }
+    });
   }, [sessionId, status]);
 
   useEffect(() => {
-    setBusy(false);
     return () => { ++operation.current; };
   }, [sessionId]);
 
   useEffect(() => {
     if (open) {
-      setFailed(false);
       void refresh();
     }
     return () => { ++sequence.current; };
@@ -62,7 +73,15 @@ export function ShowPageMacAppEntry({ sessionId, open }: { sessionId: string; op
   const loading = installed === null && !readFailed;
   const action = <Button type="button" variant="outline" size="sm"
         className={installed ? 'h-auto min-h-7 whitespace-normal px-2.5' : 'h-7 px-2.5'}
-        disabled={busy || loading} onClick={() => { void (readFailed ? refresh() : install()); }}>
+        disabled={busy || loading} onClick={() => {
+          if (readFailed) {
+            setInstalled(null);
+            setReadFailed(false);
+            void refresh();
+          } else {
+            void install();
+          }
+        }}>
         {busy || loading ? <Loader2 aria-hidden className="mr-1.5 size-3.5 animate-spin" /> : null}
         {t(loading ? 'common.loading' : readFailed ? 'common.retry' : busy ? 'chat.showPage.macAppInstalling'
           : installed ? 'chat.showPage.macAppReveal' : 'chat.showPage.macAppInstall')}
@@ -80,7 +99,7 @@ export function ShowPageMacAppEntry({ sessionId, open }: { sessionId: string; op
         <p className="text-xs leading-relaxed text-muted">{t('chat.showPage.macAppBody')}</p>
         {action}
       </>}
-      {failed ? <p role="alert" className="text-xs leading-relaxed text-destructive-ink">
+      {failed && !loading ? <p role="alert" className="text-xs leading-relaxed text-destructive-ink">
         {t('chat.showPage.macAppInstallFailed')}
       </p> : null}
       {readFailed ? <p role="alert" className="text-xs leading-relaxed text-destructive-ink">

@@ -811,6 +811,13 @@ def adapt_app_windows(source):
     entry_text = entry_text.replace(needle, '''    let host = std::env::var_os("AVIBE_FIXTURE_SHOW_HOST")
         .map(PathBuf::from).ok_or(std::io::Error::other("fixture host absent"))
 ''')
+    # Observe the actual reveal destination without opening Finder. The original
+    # arguments, installer, receipt lookup and result handling remain in place.
+    needle = '            let status = Command::new("/usr/bin/open")\n'
+    assert entry_text.count(needle) == 1
+    entry_text = entry_text.replace(needle, '''            println!("{}",serde_json::json!({"event":"show_entry_reveal","application":application}));
+            let status = Command::new("/usr/bin/true")
+''')
     start = entry_text.index("fn fail(app:")
     end = entry_text.index("\n/// Event-driven continuation", start)
     entry_text = entry_text[:start] + '''fn fail(_app: &AppHandle, error: &str) {
@@ -958,6 +965,7 @@ pub(crate) async fn fixture_open_installed(app: &AppHandle, key: String) {
                        "popup construction excluded before parent attachment",
                        "optional one-shot Account destroy_completed failure before OS removal",
                        "no visibility/foreground/minimize acceptance; role WebView show remains real",
+                       "Show entry reveal records the exact path; /usr/bin/true substitutes only the Finder process",
                        "no product startup or system URL handler"]}
 
 

@@ -23,6 +23,13 @@ An earlier read cannot overwrite a successful explicit installation.
 Errors reuse the existing load-error/retry
 presentation instead of claiming that an entry is missing.
 
+New application basenames keep the existing character substitutions and
+80-character cap, then reserve a UTF-8 byte budget for the complete stable-key
+suffix so the full component is at most 255 bytes. Truncation keeps complete
+Unicode scalars. The Show title, displayed bundle title and stable key are
+unchanged; an existing receipt continues to select its recorded application
+path even after the title changes.
+
 Recipients opening a shared `/p/<share>/` URL retain the existing Safari
 **Add to Dock** guidance and that exact URL. Their system entry is a Safari
 web app, not an Avibe instance launcher. Native installation rejects shared

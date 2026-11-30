@@ -446,6 +446,22 @@ fn host_application() -> Result<PathBuf, String> {
 }
 
 #[cfg(target_os = "macos")]
+fn application_basename(entry: &Entry) -> String {
+    let suffix = format!(" ({}).app", &entry.key()[..12]);
+    let mut name = String::new();
+    // Keep existing short/ASCII names while budgeting the complete component.
+    for c in entry.title.chars().take(80) {
+        let c = if matches!(c, '/' | ':' | '\\') { '-' } else { c };
+        if name.len() + c.len_utf8() + suffix.len() > 255 {
+            break;
+        }
+        name.push(c);
+    }
+    name.push_str(&suffix);
+    name
+}
+
+#[cfg(target_os = "macos")]
 async fn install(webview: Webview, request: InstallRequest) -> Result<Value, String> {
     let source = installation_source(&webview, &request.session_id)?;
     let app = webview.app_handle();
@@ -455,12 +471,6 @@ async fn install(webview: Webview, request: InstallRequest) -> Result<Value, Str
     let storage = root(app)?;
     let host = host_application()?;
     let home = app.path().home_dir().map_err(|_| "entry_storage_unavailable")?;
-    let name: String = entry
-        .title
-        .chars()
-        .map(|c| if matches!(c, '/' | ':' | '\\') { '-' } else { c })
-        .take(80)
-        .collect();
     let record = storage.join(format!("{}.json", entry.key()));
     let application = if let Ok(bytes) = std::fs::read(&record) {
         let installed: Installed = serde_json::from_slice(&bytes).map_err(|_| "entry_invalid")?;
@@ -469,8 +479,7 @@ async fn install(webview: Webview, request: InstallRequest) -> Result<Value, Str
         }
         installed.application
     } else {
-        home.join("Applications/Avibe Shows")
-            .join(format!("{name} ({}).app", &entry.key()[..12]))
+        home.join("Applications/Avibe Shows").join(application_basename(&entry))
     };
     let installed = Installed {
         entry: entry.clone(),
@@ -567,6 +576,44 @@ async fn read(source: &crate::app_windows::ShareSource, session: &str) -> Option
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn basename_budgets_utf8_after_sanitizing_without_changing_identity_or_suffix() {
+        let mut entry = Entry {
+            version: 1,
+            instance: Instance::Local { instance_id: None },
+            session_id: "show:one".into(),
+            show: Show::Owner {
+                session_id: "show:one".into(),
+            },
+            title: "Short Show".into(),
+        };
+        let key = entry.key();
+        let suffix = format!(" ({}).app", &key[..12]);
+        let boundary = format!("{}aa", "测".repeat(78));
+        let cases = [
+            ("Short Show".to_owned(), "Short Show".to_owned()),
+            ("a".repeat(100), "a".repeat(80)),
+            ("A/B:C\\D".to_owned(), "A-B-C-D".to_owned()),
+            ("测".repeat(79), "测".repeat(78)),
+            ("测".repeat(170), "测".repeat(78)),
+            ("🧪".repeat(59), "🧪".repeat(59)),
+            ("🧪".repeat(60), "🧪".repeat(59)),
+            (boundary.clone(), boundary.clone()),
+            (format!("{boundary}测"), boundary),
+            (format!("{}a测", "测".repeat(78)), format!("{}a", "测".repeat(78))),
+        ];
+        for (title, expected) in cases {
+            entry.title = title.clone();
+            assert!(entry.validate());
+            let name = application_basename(&entry);
+            assert_eq!(name, format!("{expected}{suffix}"));
+            assert!(name.len() <= 255);
+            assert!(name.ends_with(&suffix));
+            assert_eq!(entry.title, title);
+            assert_eq!(entry.key(), key);
+        }
+    }
 
     #[test]
     fn status_distinguishes_absence_from_unreadable_or_invalid_receipts_without_writes() {

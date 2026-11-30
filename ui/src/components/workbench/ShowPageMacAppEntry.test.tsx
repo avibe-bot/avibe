@@ -99,22 +99,59 @@ it.each(['show', 'instance'])('ignores an old %s query even after the new target
   expect(install).toHaveBeenCalledTimes(1);
 });
 
-it('does not project a late installation completion onto another target', async () => {
+it.each([
+  ['show', 'success'], ['show', 'failure'], ['instance', 'success'], ['instance', 'failure'],
+] as const)('does not project a late installation %s/%s onto another target key', async (change, result) => {
   const oldInstall = deferred<void>();
   const actions = { supported: true, status: vi.fn().mockResolvedValue(false),
     install: vi.fn(() => oldInstall.promise) };
-  const content = (session: string) => <I18nextProvider i18n={i18n}>
+  const content = (session: string, instance: string) => <I18nextProvider i18n={i18n}>
     <MacShowAppActionsContext.Provider value={actions}>
-      <ShowPageMacAppEntry open sessionId={session} />
+      <ShowPageMacAppEntry open key={JSON.stringify([session, instance])} sessionId={session} />
     </MacShowAppActionsContext.Provider>
   </I18nextProvider>;
-  const view = render(content('show-a'));
+  const view = render(content('show-a', 'instance-a'));
   fireEvent.click(await screen.findByRole('button', { name: 'Install as App' }));
-  view.rerender(content('show-b'));
+  view.rerender(content(change === 'show' ? 'show-b' : 'show-a', 'instance-b'));
   await screen.findByRole('button', { name: 'Install as App' });
-  await act(async () => { oldInstall.resolve(); });
+  await act(async () => {
+    if (result === 'success') oldInstall.resolve();
+    else oldInstall.reject(new Error('entry_install_failed'));
+  });
   expect(screen.queryByText('Installed')).toBeNull();
+  expect(screen.queryByRole('alert')).toBeNull();
   expect(screen.getByRole('button', { name: 'Install as App' })).toBeTruthy();
+});
+
+it.each(['success', 'failure'])('replaces an old operation error only with the reopened read %s', async (result) => {
+  const read = deferred<boolean>();
+  const actions = { supported: true,
+    status: vi.fn().mockResolvedValueOnce(false).mockImplementationOnce(() => read.promise),
+    install: vi.fn().mockRejectedValue(new Error('entry_install_failed')) };
+  const content = (open: boolean) => <I18nextProvider i18n={i18n}>
+    <MacShowAppActionsContext.Provider value={actions}>
+      <ShowPageMacAppEntry sessionId="show-a" open={open} />
+    </MacShowAppActionsContext.Provider>
+  </I18nextProvider>;
+  const view = render(content(true));
+  fireEvent.click(await screen.findByRole('button', { name: 'Install as App' }));
+  await screen.findByText(en.chat.showPage.macAppInstallFailed);
+  view.rerender(content(false));
+  view.rerender(content(true));
+  expect(screen.queryByRole('alert')).toBeNull();
+  await act(async () => {
+    if (result === 'success') read.resolve(false);
+    else read.reject(new Error('entry_status_unavailable'));
+  });
+  expect(screen.queryByText(en.chat.showPage.macAppInstallFailed)).toBeNull();
+  if (result === 'success') {
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect((screen.getByRole('button', { name: 'Install as App' }) as HTMLButtonElement).disabled).toBe(false);
+  } else {
+    expect(screen.getByRole('alert').textContent).toBe(en.chat.showPage.loadError);
+    expect(screen.getByRole('button', { name: 'Retry' })).toBeTruthy();
+  }
+  expect(actions.install).toHaveBeenCalledTimes(1);
 });
 
 it('reads on visibility and each reopen while retaining the same component', async () => {
