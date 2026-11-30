@@ -589,6 +589,114 @@ def test_named_files_and_manual_request_select_real_proofs():
     assert selected(scope('tests/test_config_snapshots.py')) == ({'windows-config'}, LINUX | {'windows-model-hub'})
 
 
+def test_sensitive_request_markers_match_legacy_and_single_level_directory_additively():
+    from scripts.ci_fast_pr import EXTRA, LINUX, PROOFS, selected
+
+    legacy = '.github/request-sensitive-checks.md'
+    scoped = '.github/sensitive-requests/pr-123.md'
+    slugged = '.github/sensitive-requests/fix-auth-race.md'
+    expected_standard = (set(PROOFS), set(LINUX | EXTRA))
+    expected_windows_config = (set(PROOFS) | {'windows-config'}, set(LINUX | EXTRA | {'windows-model-hub'}))
+
+    assert selected(scope(legacy)) == expected_standard
+    assert selected(scope(scoped)) == expected_standard
+    assert selected(scope(slugged)) == expected_standard
+    assert selected(scope('core/unrelated.py', scoped)) == expected_standard
+    assert selected(scope(legacy, scoped)) == expected_standard
+    assert selected(scope(legacy, scoped, slugged)) == expected_standard
+
+    for config_path in ('config/v2_config.py', 'tests/test_config_snapshots.py'):
+        assert selected(scope(legacy, config_path)) == expected_windows_config
+        assert selected(scope(scoped, config_path)) == expected_windows_config
+        assert selected(scope(legacy, scoped, config_path)) == expected_windows_config
+
+
+@pytest.mark.parametrize('path', [
+    '.github/sensitive-requests/sub/pr-123.md',
+    '.github/sensitive-requests/a/b/pr-123.md',
+    '.github/sensitive-requests/pr-123.txt',
+    '.github/sensitive-requests/pr-123.md.bak',
+    '.github/sensitive-requests/pr-123.MD',
+    '.github/sensitive-requests/.md',
+    '.github/sensitive-requests/..md',
+    '.github/sensitive-requests/.hidden.md',
+    '.github/sensitive-requests-extra/pr-123.md',
+    '.github/request-sensitive-checks.md.bak',
+    'docs/.github/sensitive-requests/pr-123.md',
+])
+def test_non_matching_or_nested_sensitive_request_paths_do_not_select_all_proofs(path):
+    from scripts.ci_fast_pr import LINUX, selected
+
+    assert selected(scope(path)) == (set(), LINUX)
+    assert selected(scope(path, 'tests/test_config_snapshots.py')) == (
+        {'windows-config'}, LINUX | {'windows-model-hub'},
+    )
+
+
+def test_base_sensitive_request_files_do_not_trigger_other_prs_and_parallel_files_merge_cleanly(tmp_path):
+    from scripts.ci_fast_pr import EXTRA, LINUX
+    from tests.test_ci_docs_only import commit, make_repo, synthetic_pr, write, writes
+
+    def make_base_repo(path):
+        repo = make_repo(path)
+        write(repo, '.github/request-sensitive-checks.md', 'old request\n')
+        write(repo, '.github/sensitive-requests/pr-999.md', 'another PR request\n')
+        write(repo, 'core/unrelated.py', 'x = 1\n')
+        write(repo, 'tests/test_config_snapshots.py', 'y = 1\n')
+        return repo, commit(repo)
+
+    def run_scope(repo, event, sha, name):
+        payload = tmp_path / f'{name}-event.json'
+        output = tmp_path / f'{name}-scope.out'
+        payload.write_text(json.dumps(event))
+        env = {**os.environ, 'GITHUB_EVENT_NAME': 'pull_request', 'GITHUB_REF': 'refs/pull/1/merge',
+               'GITHUB_EVENT_PATH': str(payload), 'GITHUB_SHA': sha, 'GITHUB_OUTPUT': str(output),
+               'FAST_PR_ENABLED': 'true'}
+        subprocess.run([sys.executable, str(ROOT / 'scripts/ci_scope.py')], cwd=repo, env=env, check=True)
+        outputs = dict(line.split('=', 1) for line in output.read_text().splitlines())
+        dispatch = {k for k, v in json.loads(outputs['dispatch_jobs']).items() if v == 'run'}
+        return outputs, dispatch
+
+    # Ordinary PR: untouched marker files already on base must not select sensitive proofs.
+    repo_ordinary, _ = make_base_repo(tmp_path / 'ordinary')
+    event_ordinary, sha_ordinary = synthetic_pr(repo_ordinary, writes('core/unrelated.py'))
+    out_ordinary, jobs_ordinary = run_scope(repo_ordinary, event_ordinary, sha_ordinary, 'ordinary')
+    assert out_ordinary['portfolio'] == 'true' and out_ordinary['sensitive'] == 'false'
+    assert jobs_ordinary == LINUX
+
+    # Windows-config PR: selects only its own additive windows-config proof, not all EXTRA.
+    repo_win, _ = make_base_repo(tmp_path / 'win-config')
+    event_win, sha_win = synthetic_pr(repo_win, writes('tests/test_config_snapshots.py'))
+    out_win, jobs_win = run_scope(repo_win, event_win, sha_win, 'win-config')
+    assert out_win['portfolio'] == 'true' and out_win['sensitive'] == 'true'
+    assert jobs_win == LINUX | {'windows-model-hub'}
+
+    # Per-PR request file added in this PR's diff selects the full sensitive portfolio.
+    repo_req, _ = make_base_repo(tmp_path / 'requested')
+    event_req, sha_req = synthetic_pr(
+        repo_req,
+        lambda root: (write(root, 'core/unrelated.py', 'x = 2\n'),
+                      write(root, '.github/sensitive-requests/pr-1000.md', 'need native proofs\n')),
+    )
+    out_req, jobs_req = run_scope(repo_req, event_req, sha_req, 'requested')
+    assert out_req['portfolio'] == 'true' and out_req['sensitive'] == 'true'
+    assert jobs_req == LINUX | EXTRA
+
+    # Two parallel branches adding distinct per-PR request files merge without conflict.
+    repo_merge, base = make_base_repo(tmp_path / 'merge-check')
+    subprocess.run(['git', 'checkout', '-q', '-b', 'branch-a', base], cwd=repo_merge, check=True)
+    write(repo_merge, '.github/sensitive-requests/pr-1001.md', 'branch a\n')
+    commit(repo_merge)
+    subprocess.run(['git', 'checkout', '-q', '-b', 'branch-b', base], cwd=repo_merge, check=True)
+    write(repo_merge, '.github/sensitive-requests/pr-1002.md', 'branch b\n')
+    commit(repo_merge)
+    merge_tree = subprocess.run(
+        ['git', 'merge-tree', '--write-tree', 'branch-a', 'branch-b'],
+        cwd=repo_merge, capture_output=True, text=True,
+    )
+    assert merge_tree.returncode == 0, merge_tree.stdout + merge_tree.stderr
+
+
 @pytest.mark.parametrize('path', [
     'ios/Avibe/DirectPathController.swift', 'ios/AvibeTests/LiveActivityTests.swift',
     '.github/workflows/ios-shell.yml', 'ui/src/lib/native.ts', 'ui/src/mobile/bridge.ts',

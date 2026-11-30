@@ -3166,7 +3166,6 @@ def enforce_project_role_capabilities():
         return None
 
     from storage import project_access_service
-    from storage.db import create_sqlite_engine
     from vibe.authorization import required_instance_role
 
     minimum_instance_role = getattr(
@@ -3196,8 +3195,7 @@ def enforce_project_role_capabilities():
         # as a project id and rejects valid pages (including pages without a
         # live session).
         return None
-    engine = create_sqlite_engine()
-    with engine.connect() as conn:
+    with _projects_engine().connect() as conn:
         role = (
             project_access_service.get_effective_project_role(conn, context, resource_id)
             if kind == "project"
@@ -5520,7 +5518,7 @@ def _routing_name_for_backend(backend: str) -> str:
     """A modal's backend choice saved as routing names that backend's built-in Agent."""
     from core.vibe_agents import VibeAgentStore
 
-    store = VibeAgentStore()
+    store = VibeAgentStore(track_changes=False)
     try:
         return store.routing_name_for_backend(backend)
     finally:
@@ -8397,23 +8395,19 @@ async def _live_activity_http(operation: str, activity_id: str = ""):
         isinstance(payload.get("session_id"), str) and 0 < len(payload["session_id"]) <= 200
     ):
         return jsonify({"ok": False, "error": "invalid_request"}), 400
-    owner = _web_push_user_key()
+    owner = await asyncio.to_thread(_web_push_user_key)
     context = getattr(g, "authorization_context", None)
 
     def authorize():
-        engine = _projects_engine()
-        try:
-            with engine.connect() as conn:
-                sid = payload.get("session_id")
-                if operation == "get":
-                    row = live_activity_service.get(conn, activity_id)
-                    if row is None or row["owner_user_key"] != owner:
-                        raise LookupError("not_found")
-                    sid = row["session_id"]
-                if sid:
-                    workbench_sessions_service.get_session(conn, sid, authorization_context=context)
-        finally:
-            engine.dispose()
+        with _projects_engine().connect() as conn:
+            sid = payload.get("session_id")
+            if operation == "get":
+                row = live_activity_service.get(conn, activity_id)
+                if row is None or row["owner_user_key"] != owner:
+                    raise LookupError("not_found")
+                sid = row["session_id"]
+            if sid:
+                workbench_sessions_service.get_session(conn, sid, authorization_context=context)
 
     try:
         await asyncio.to_thread(authorize)
@@ -12176,9 +12170,18 @@ def browse_favorites():
 
 
 def _projects_engine():
-    from storage.db import create_sqlite_engine
+    from storage.db import get_cached_sqlite_engine
 
-    return create_sqlite_engine()
+    return get_cached_sqlite_engine()
+
+
+async def _session_db(connection_scope, operation, *args, **kwargs):
+    """Open, use and return the connection on one worker; never carry it across an await."""
+    def run():
+        with connection_scope() as conn:
+            return operation(conn, *args, **kwargs)
+
+    return await asyncio.to_thread(run)
 
 
 def _reader_access_digest(context) -> str | None:
@@ -13155,7 +13158,7 @@ def desktop_mini_session_ensure():
     from storage.workbench_sessions_service import NoChatProjectError, ensure_desktop_mini_session
     from vibe.sse_broker import broker
 
-    store = VibeAgentStore()
+    store = VibeAgentStore(track_changes=False)
     try:
         vibey = store.get_builtin_default_agent_for_backend("vibey")
     finally:
@@ -13720,13 +13723,33 @@ async def sessions_bootstrap(session_id: str):
     Reconnect/gap recovery still uses the smaller dedicated endpoints so those
     reads can bypass cache precisely.
     """
+    from vibe import internal_client
+
+    authorization_context = getattr(g, "authorization_context", None)
+    payload = await asyncio.to_thread(_read_session_bootstrap, session_id, authorization_context)
+    if not isinstance(payload, dict):
+        return payload  # session not found
+    try:
+        turn_result = await internal_client.turn_state(session_id)
+        turn_body = turn_result.get("body") or {}
+        controller_available = True
+    except internal_client.InternalServerUnavailable:
+        turn_body, controller_available = None, False
+    except internal_client.InternalServerTimeout:
+        turn_body, controller_available = None, None
+    payload["turn_state"] = _session_runtime_projection(
+        turn_body, pending_input_count=len(payload["queued"]),
+        controller_available=controller_available, authorization_context=authorization_context,
+    )
+    return jsonify(payload)
+
+
+def _read_session_bootstrap(session_id, authorization_context):
     from core.services import sessions as workbench_sessions_service
     from core.services import settings as settings_service
     from storage import messages_service
     from vibe import api as vibe_api
-    from vibe import internal_client
 
-    authorization_context = getattr(g, "authorization_context", None)
     engine = _projects_engine()
     with engine.connect() as conn:
         try:
@@ -13787,51 +13810,18 @@ async def sessions_bootstrap(session_id: str):
         logger.exception("sessions_bootstrap: failed to load config")
         config_payload = None
 
-    visible_queued = queued
-    visible_draft = draft
-
-    try:
-        turn_result = await internal_client.turn_state(session_id)
-        turn_body = turn_result.get("body") or {}
-        turn_state = _session_runtime_projection(
-            turn_body,
-            pending_input_count=len(visible_queued),
-            authorization_context=authorization_context,
-        )
-    except internal_client.InternalServerUnavailable:
-        turn_state = _session_runtime_projection(
-            None,
-            pending_input_count=len(visible_queued),
-            controller_available=False,
-            authorization_context=authorization_context,
-        )
-    except internal_client.InternalServerTimeout:
-        turn_state = _session_runtime_projection(
-            None,
-            pending_input_count=len(visible_queued),
-            controller_available=None,
-            authorization_context=authorization_context,
-        )
-
-    return jsonify(
-        {
-            "session": session,
-            "capabilities": {"can_chat": can_chat},
-            "agents": agents_payload.get("agents") or [],
-            "default_agent_name": agents_payload.get("default_agent_name"),
-            "config": config_payload,
-            "messages": messages_result["messages"],
-            "next_after_id": messages_result.get("next_after_id"),
-            "next_before_id": messages_result.get("next_before_id"),
-            "queued": visible_queued,
-            "draft": (
-                _session_draft_payload(visible_draft)
-                if can_access_draft
-                else {"text": ""}
-            ),
-            "turn_state": turn_state,
-        }
-    )
+    return {
+        "session": session,
+        "capabilities": {"can_chat": can_chat},
+        "agents": agents_payload.get("agents") or [],
+        "default_agent_name": agents_payload.get("default_agent_name"),
+        "config": config_payload,
+        "messages": messages_result["messages"],
+        "next_after_id": messages_result.get("next_after_id"),
+        "next_before_id": messages_result.get("next_before_id"),
+        "queued": queued,
+        "draft": _session_draft_payload(draft) if can_access_draft else {"text": ""},
+    }
 
 
 def _session_archived_response():
@@ -13932,7 +13922,7 @@ def _builtin_agent_for_backend(backend: str):
     """The backend's enabled built-in Agent, or None. Blocking."""
     from core.vibe_agents import VibeAgentStore
 
-    store = VibeAgentStore()
+    store = VibeAgentStore(track_changes=False)
     try:
         return store.get_builtin_default_agent_for_backend(backend)
     finally:
@@ -13955,10 +13945,14 @@ async def _backend_switch_preflight(engine, session_id: str, requested_backend, 
     from core.services import sessions as workbench_sessions_service
     from vibe import internal_client
 
+    def read_watermark(conn):
+        return (
+            workbench_sessions_service.get_session(conn, session_id),
+            workbench_sessions_service.latest_session_turn_id(conn, session_id),
+        )
+
     try:
-        with engine.connect() as conn:
-            current = workbench_sessions_service.get_session(conn, session_id)
-            runtime_idle_through_turn = workbench_sessions_service.latest_session_turn_id(conn, session_id)
+        current, runtime_idle_through_turn = await _session_db(engine.connect, read_watermark)
     except LookupError as err:
         return (jsonify({"error": str(err)}), 404), None
     if str(requested_backend or "") == str(current.get("agent_backend") or "") and not require_controller:
@@ -14112,13 +14106,13 @@ async def sessions_update(session_id: str):
     }
     if not updatable:
         return jsonify({"error": "no updatable fields supplied"}), 400
-    if not set(updatable).issubset(BOT_SESSION_UPDATABLE_FIELDS) and _is_bot_session(session_id):
+    if not set(updatable).issubset(BOT_SESSION_UPDATABLE_FIELDS) and await asyncio.to_thread(_is_bot_session, session_id):
         return _reserved_session_response(
             MAIN_SESSION_PROTECTED_I18N_KEY,
             code="reserved_session",
         )
 
-    engine = _projects_engine()
+    engine = await asyncio.to_thread(_projects_engine)
     # Archive is TERMINAL, so it outranks every transient conflict below — most
     # importantly the cross-backend lock preflight, which consults the controller
     # and would answer a retryable ``backend_locked`` for an archived row whose
@@ -14132,9 +14126,8 @@ async def sessions_update(session_id: str):
     # Same shared write-guard the messages POST uses. A MISSING session reads
     # ``False``, so the 404s below are unchanged, and every non-archived PATCH pays
     # only one indexed read and keeps its existing preflight ordering.
-    with engine.connect() as conn:
-        if workbench_sessions_service.is_session_archived(conn, session_id):
-            return _session_archived_response()
+    if await _session_db(engine.connect, workbench_sessions_service.is_session_archived, session_id):
+        return _session_archived_response()
     should_check_backend_lock = "agent_backend" in updatable
     requested_backend = updatable.get("agent_backend")
     identity_requested = "agent_id" in updatable or "agent_name" in updatable
@@ -14142,17 +14135,16 @@ async def sessions_update(session_id: str):
         updatable["agent_id"] = None
         updatable["agent_name"] = None
     if identity_requested and (updatable.get("agent_id") or updatable.get("agent_name")):
-        try:
-            with engine.begin() as conn:
-                from storage.agent_session_rows import reserve_write_lock
+        def read_backend(conn):
+            from storage.agent_session_rows import reserve_write_lock
 
-                reserve_write_lock(conn)
-                identity = workbench_sessions_service.require_enabled_agent_identity(
-                    conn,
-                    agent_id=updatable.get("agent_id"),
-                    agent_name=updatable.get("agent_name"),
-                )
-                requested_backend = identity["backend"]
+            reserve_write_lock(conn)
+            return workbench_sessions_service.require_enabled_agent_identity(
+                conn, agent_id=updatable.get("agent_id"), agent_name=updatable.get("agent_name"),
+            )["backend"]
+
+        try:
+            requested_backend = await _session_db(engine.begin, read_backend)
             should_check_backend_lock = True
         except LookupError as err:
             return jsonify({"error": str(err)}), 404
@@ -14169,7 +14161,7 @@ async def sessions_update(session_id: str):
         if refusal is not None:
             return refusal
 
-    try:
+    def commit_update():
         with engine.begin() as conn:
             from storage.agent_session_rows import reserve_write_lock
 
@@ -14196,6 +14188,10 @@ async def sessions_update(session_id: str):
                 authorization_context=getattr(g, "authorization_context", None),
                 **updatable,
             )
+        return session, previous_session
+
+    try:
+        session, previous_session = await asyncio.to_thread(commit_update)
     except LookupError as err:
         return jsonify({"error": str(err)}), 404
     except workbench_sessions_service.SessionArchivedError:
@@ -14211,7 +14207,7 @@ async def sessions_update(session_id: str):
         # route's 403 + localized copy so the two guards read as one contract.
         return _reserved_session_response(
             MAIN_SESSION_PROTECTED_I18N_KEY
-            if _is_bot_session(session_id)
+            if await asyncio.to_thread(_is_bot_session, session_id)
             else RESERVED_SESSION_PROTECTED_I18N_KEY,
             code=getattr(err, "code", "reserved_session"),
         )
@@ -14413,18 +14409,19 @@ async def sessions_archive(session_id: str):
     from storage.models import show_pages
     from vibe.sse_broker import broker
 
-    engine = _projects_engine()
+    engine = await asyncio.to_thread(_projects_engine)
     if str(session_id) == WORKSPACE_NOTICE_SESSION_ID:
         return _reserved_session_response(
             RESERVED_SESSION_PROTECTED_I18N_KEY,
             code="reserved_session",
         )
-    if _is_reserved_bot_session(session_id):
+    if await asyncio.to_thread(_is_reserved_bot_session, session_id):
         return _reserved_session_response(
             MAIN_SESSION_PROTECTED_I18N_KEY,
             code="reserved_session",
         )
-    try:
+
+    def read_existing():
         with engine.connect() as conn:
             existing_session = workbench_sessions_service.get_session(
                 conn,
@@ -14442,18 +14439,20 @@ async def sessions_archive(session_id: str):
                     session_id,
                     user_context=getattr(g, "authorization_context", None),
                 )
+        return existing_session
+
+    try:
+        existing_session = await asyncio.to_thread(read_existing)
     except LookupError as err:
         return jsonify({"error": str(err)}), 404
     except ShowPageError as err:
         return _coded_error_response(err.code, str(err), 403)
     if existing_session.get("status") == "archived":
         try:
-            with engine.begin() as conn:
-                session = workbench_sessions_service.archive_session(
-                    conn,
-                    session_id,
-                    authorization_context=getattr(g, "authorization_context", None),
-                )
+            session = await _session_db(
+                engine.begin, workbench_sessions_service.archive_session, session_id,
+                authorization_context=getattr(g, "authorization_context", None),
+            )
         except LookupError as err:
             return jsonify({"error": str(err)}), 404
         except PermissionError as err:
@@ -14461,7 +14460,7 @@ async def sessions_archive(session_id: str):
             if code == "reserved_session":
                 return _reserved_session_response(
                     MAIN_SESSION_PROTECTED_I18N_KEY
-                    if _is_bot_session(session_id)
+                    if await asyncio.to_thread(_is_bot_session, session_id)
                     else RESERVED_SESSION_PROTECTED_I18N_KEY,
                     code=code,
                 )
@@ -14492,7 +14491,7 @@ async def sessions_archive(session_id: str):
         if status_code == 403 and body.get("error") == "reserved_session":
             return _reserved_session_response(
                 MAIN_SESSION_PROTECTED_I18N_KEY
-                if _is_bot_session(session_id)
+                if await asyncio.to_thread(_is_bot_session, session_id)
                 else RESERVED_SESSION_PROTECTED_I18N_KEY,
                 code="reserved_session",
             )
@@ -16329,46 +16328,33 @@ async def sessions_messages_create(session_id: str):
     message_kind = workbench_message_kind(payload, quick_reply_for)
     if retry_for:
         message_kind = "quick_reply"
-    web_push_user_key = _web_push_user_key()
-    workbench_author_id = _workbench_author_id()
+    from core.vibe_agents import ensure_session_agent_access
+
+    def request_identity():
+        return _web_push_user_key(), _workbench_author_id(), _projects_engine()
+
+    web_push_user_key, workbench_author_id, engine = await asyncio.to_thread(request_identity)
     web_push_authorization_context = web_push_authorization_context_record(
         web_push_user_key,
         getattr(g, "authorization_context", None),
     )
 
-    engine = _projects_engine()
-    try:
+    def load_session():
         with engine.connect() as conn:
             session = workbench_sessions_service.get_session(
                 conn,
                 session_id,
                 authorization_context=getattr(g, "authorization_context", None),
             )
-            from core.vibe_agents import ensure_session_agent_access
-
             _config, _session_payload, user_context = _remote_resource_access_context()
             # Continuing on another Agent never runs the session's current one,
             # which may be deleted; the target Agent's access is checked below.
             if continue_on_backend is None:
                 ensure_session_agent_access(conn, session, user_context=user_context)
-            # Archived sessions are terminal + inert: refuse to start a turn on one
-            # even via a stale/direct request (the workbench hides them from the
-            # list, so this only fires on a leftover tab or a hand-crafted call).
-            if session.get("status") == "archived":
-                if native_answer:
-                    return jsonify({"answer": answer.receipt("stale")}), 409
-                return _session_archived_response()
-            # A runtime-owned session accepts NO turn. The reserved workspace-notifications
-            # row is ``visibility='system'``, which keeps it in the inbox on purpose — so
-            # its card links into this chat, and a chat's composer POSTs here. Archive and
-            # PATCH already refuse that row; this is the third door, and the only one that
-            # could put a real agent turn (against an empty ``agent_backend``) and a user's
-            # conversation into the machine's failure-notice transcript. The UI hides the
-            # composer for the same fact (``sessionReadOnlyReason``); this guard is what
-            # makes it true for a hand-crafted call. Free here — the payload just loaded
-            # carries ``visibility``.
-            if session_is_runtime_owned(session_id=session_id, visibility=session.get("visibility")):
-                return _reserved_session_response(RESERVED_SESSION_READ_ONLY_I18N_KEY)
+        return session, user_context
+
+    try:
+        session, user_context = await asyncio.to_thread(load_session)
     except LookupError as err:
         if native_answer:
             return jsonify({"answer": answer.receipt("not_found")}), 404
@@ -16377,6 +16363,15 @@ async def sessions_messages_create(session_id: str):
         if native_answer:
             return jsonify({"answer": answer.receipt("forbidden")}), 403
         return _coded_error_response("agent_access_forbidden", str(err), 403)
+
+    # A stale tab cannot start a turn in an archived or runtime-owned Session,
+    # even though the reserved workspace-notifications row appears in the inbox.
+    if session.get("status") == "archived":
+        if native_answer:
+            return jsonify({"answer": answer.receipt("stale")}), 409
+        return _session_archived_response()
+    if session_is_runtime_owned(session_id=session_id, visibility=session.get("visibility")):
+        return _reserved_session_response(RESERVED_SESSION_READ_ONLY_I18N_KEY)
 
     continue_agent = None
     continue_idle_through_turn = None
@@ -16394,8 +16389,7 @@ async def sessions_messages_create(session_id: str):
                 409,
             )
         try:
-            with engine.connect() as conn:
-                ensure_agent_selection_access(conn, agent_id=continue_agent.id, user_context=user_context)
+            await _session_db(engine.connect, ensure_agent_selection_access, agent_id=continue_agent.id, user_context=user_context)
         except VibeAgentAccessError as err:
             return _coded_error_response("agent_access_forbidden", str(err), 403)
         # The switch commits only with the controller there to run the input it
@@ -16421,10 +16415,9 @@ async def sessions_messages_create(session_id: str):
     if raw_attachments:
         from core.workbench_media import resolve_attachment_specs
 
-        with engine.connect() as conn:
-            attachment_specs = resolve_attachment_specs(
-                conn, session_id=session_id, attachments=raw_attachments
-            )
+        attachment_specs = await _session_db(
+            engine.connect, resolve_attachment_specs, session_id=session_id, attachments=raw_attachments,
+        )
 
     switched: dict[str, Any] = {}
 
@@ -16608,7 +16601,7 @@ async def sessions_messages_create(session_id: str):
     from core.backend_failure_retry import RetryUnavailable
 
     try:
-        message = _persist_user_row()
+        message = await asyncio.to_thread(_persist_user_row)
     except RetryUnavailable as error:
         return _coded_error_response(error.code, error.code, 409)
     except workbench_sessions_service.SessionArchivedError:
@@ -16634,7 +16627,7 @@ async def sessions_messages_create(session_id: str):
     if message is not None and "_response" in message:
         result = message["_response"]
         if result.get("publish_answer"):
-            _publish_answered_message()
+            await asyncio.to_thread(_publish_answered_message)
         return jsonify(result["body"]), result["status"]
     if message is None:
         # Archived between the pre-flight check and the reservation — stay terminal.
@@ -16652,10 +16645,9 @@ async def sessions_messages_create(session_id: str):
         dispatch_text = message.get("dispatch_text") or message.get("text") or ""
         from core.workbench_media import resolve_attachment_specs
 
-        with engine.connect() as conn:
-            attachment_specs = resolve_attachment_specs(
-                conn, session_id=session_id, attachments=content.get("attachments") or []
-            )
+        attachment_specs = await _session_db(
+            engine.connect, resolve_attachment_specs, session_id=session_id, attachments=content.get("attachments") or [],
+        )
     from storage import message_deliveries
 
     internal_resume = bool(
@@ -16669,13 +16661,9 @@ async def sessions_messages_create(session_id: str):
     ):
         from storage import message_deliveries
 
-        with engine.begin() as conn:
-            message_deliveries.retire_reserved(
-                conn,
-                session_id,
-                str(message["id"]),
-                reason="empty_submission",
-            )
+        await _session_db(
+            engine.begin, message_deliveries.retire_reserved, session_id, str(message["id"]), reason="empty_submission",
+        )
         return jsonify({"error": "empty submission"}), 400
     # Session/page-scoped model (the web Chat): fire-and-forget the turn; the
     # reply arrives over ``message.new``. The controller atomically either lets
@@ -16753,7 +16741,7 @@ async def sessions_messages_create(session_id: str):
     try:
         result = await internal_client.dispatch_async(dispatch_payload)
     except internal_client.InternalServerTimeout as exc:
-        current = _current_delivery_response()
+        current = await asyncio.to_thread(_current_delivery_response)
         return jsonify(
             {
                 **current,
@@ -16762,7 +16750,7 @@ async def sessions_messages_create(session_id: str):
             }
         ), 504
     except internal_client.InternalServerUnavailable as exc:
-        current = _retire_unclaimed_delivery("internal_dispatch_unavailable")
+        current = await asyncio.to_thread(_retire_unclaimed_delivery, "internal_dispatch_unavailable")
         return jsonify(
             {
                 **current,
@@ -16777,7 +16765,7 @@ async def sessions_messages_create(session_id: str):
             exc,
             exc_info=True,
         )
-        current = _current_delivery_response()
+        current = await asyncio.to_thread(_current_delivery_response)
         return jsonify(
             {
                 **current,
@@ -16789,18 +16777,20 @@ async def sessions_messages_create(session_id: str):
     body = result.get("body") or {}
     answer_receipt = None
     if status == 202 and reserved_answer is not None:
-        with engine.begin() as conn:
+        def acknowledge(conn):
             from storage.agent_session_rows import reserve_write_lock
 
             reserve_write_lock(conn)
-            answer_receipt, newly_acknowledged = message_answers.acknowledge(
+            return message_answers.acknowledge(
                 conn, session_id, web_push_user_key, reserved_answer, str(message["id"]),
             )
+
+        answer_receipt, newly_acknowledged = await _session_db(engine.begin, acknowledge)
         if newly_acknowledged:
-            _publish_answered_message()
+            await asyncio.to_thread(_publish_answered_message)
     if status == 202:
         delivery_state = str(body.get("delivery_state") or "")
-        current = _current_delivery_response()
+        current = await asyncio.to_thread(_current_delivery_response)
         if retry_for and current.get("state") == "retired":
             return jsonify({**current, "code": "retry_stale", "error": "retry_stale"}), 409
         if delivery_state == "accepted":
@@ -16809,8 +16799,7 @@ async def sessions_messages_create(session_id: str):
                 or current.get("message_id")
                 or message["id"]
             )
-            with engine.connect() as conn:
-                accepted = messages_service.get_message(conn, accepted_message_id)
+            accepted = await _session_db(engine.connect, messages_service.get_message, accepted_message_id)
             if accepted is None:
                 return jsonify(
                     {
@@ -16830,7 +16819,7 @@ async def sessions_messages_create(session_id: str):
                 }
             ), 201
         return jsonify({**current, **body, **({"answer": answer_receipt} if answer_receipt else {})}), 202
-    current = _retire_unclaimed_delivery(f"internal_dispatch_rejected_{status}")
+    current = await asyncio.to_thread(_retire_unclaimed_delivery, f"internal_dispatch_rejected_{status}")
     if retry_for and status == 409:
         return jsonify({**current, **body}), 409
     return jsonify(
@@ -17768,14 +17757,11 @@ def inbox_list():
 
 @contextmanager
 def _harness_store():
-    # ``SQLiteBackgroundTaskStore`` opens a dedicated ``SqliteInvalidationProbe``
-    # connection in __init__ that only closes when ``store.close()`` is
-    # called. Harness routes are polled frequently from the workbench UI,
-    # so leaking a connection per request exhausts the SQLite pool. The
-    # context manager makes ownership explicit at every call site.
+    # Each request reads current rows; unlike the scheduler it doesn't keep a
+    # mirror or need a dedicated data_version connection from the shared pool.
     from storage.background import SQLiteBackgroundTaskStore
 
-    store = SQLiteBackgroundTaskStore(include_private_metadata=False)
+    store = SQLiteBackgroundTaskStore(include_private_metadata=False, track_changes=False)
     try:
         yield store
     finally:
@@ -19589,17 +19575,13 @@ def _retire_show_event_reservation(
         or referenced_delivery_id != delivery_id
     ):
         return False
-    engine = _projects_engine()
-    try:
-        with engine.begin() as conn:
-            retired = message_deliveries.retire_reserved(
-                conn,
-                session_id,
-                delivery_id,
-                reason=reason,
-            )
-    finally:
-        engine.dispose()
+    with _projects_engine().begin() as conn:
+        retired = message_deliveries.retire_reserved(
+            conn,
+            session_id,
+            delivery_id,
+            reason=reason,
+        )
     if retired:
         _settle_show_event_message(event_payload)
     return retired
