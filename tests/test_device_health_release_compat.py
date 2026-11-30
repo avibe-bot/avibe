@@ -21,7 +21,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 PROBE = ROOT / 'tests/fixtures/released_health_phone.py'
 CONTROL = 'e235353b85c7c543a088732d1300c5475a6b8ffe'
-RELEASES = ('v3.2.9', 'gh-v3.2.10rc1', 'gh-v3.2.10rc2', 'gh-v3.2.10rc3')
+RELEASES = ('v3.2.9', 'gh-v3.2.10rc1', 'gh-v3.2.10rc2', 'gh-v3.2.10rc3', 'gh-v3.2.10rc4')
 
 
 def source(revision, dest, *extra_paths):
@@ -46,7 +46,7 @@ def control(tmp_path_factory):
     return source(CONTROL, tmp_path_factory.mktemp('pre-slice-master'))
 
 
-def isolated_env(home):
+def phone_env(home):
     return {**{k: os.environ[k] for k in ('PATH', 'SYSTEMROOT') if k in os.environ},
            'HOME': str(home), 'USERPROFILE': str(home), 'AVIBE_HOME': str(home / 'instance'),
            **{f'XDG_{k}_HOME': str(home / k.lower()) for k in ('CACHE', 'CONFIG', 'STATE', 'DATA')},
@@ -54,8 +54,10 @@ def isolated_env(home):
 
 
 def run_phone(tree, home, phase):
+    # No real caller, credentials, IPC routes, CLI profiles or service. An
+    # isolated interpreter imports product code only from the selected tree.
     subprocess.run([sys.executable, '-IB', str(PROBE), str(tree), str(home), phase],
-                   cwd=home, env=isolated_env(home), timeout=90, check=True)
+                   cwd=home, env=phone_env(home), timeout=90, check=True)
 
 
 @pytest.mark.parametrize('release', RELEASES)
@@ -83,7 +85,7 @@ def test_service_start_does_not_replace_a_released_ui_listener(tmp_path, monkeyp
     source('gh-v3.2.10rc4', tree, 'tests/test_instance_address.py')
     home = tmp_path / 'home'
     home.mkdir(mode=0o700)
-    env = isolated_env(home)
+    env = phone_env(home)
     monkeypatch.setenv('AVIBE_HOME', env['AVIBE_HOME'])
     assert runtime.get_service_lock_path().resolve().is_relative_to(home.resolve())
     assert not runtime.current_process_owns_service_instance()
