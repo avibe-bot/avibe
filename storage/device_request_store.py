@@ -24,8 +24,8 @@ LEASE_SECONDS = 60
 _WORK_SCOPE = 'epoch=? AND device_id=? AND instance_id=? AND subject=?'
 _WORK_KEY = 'id=? AND ' + _WORK_SCOPE
 _RETIRING = "(ended IS NULL OR continuation IN ('pending','claimed'))"
-_RETIRE_BATCH = ('SELECT * FROM channel_requests INDEXED BY chq_retiring WHERE epoch=? AND ' + _RETIRING + ' LIMIT 100')
-SCHEMA = f"""
+_RETIRE_BATCH = 'SELECT * FROM channel_requests WHERE epoch=? AND ' + _RETIRING + ' LIMIT 100'
+SCHEMA = """
 CREATE TABLE IF NOT EXISTS channel_requests (
  id TEXT PRIMARY KEY, epoch TEXT NOT NULL, device_id TEXT NOT NULL,
  device_name TEXT NOT NULL, instance_id TEXT NOT NULL, subject TEXT NOT NULL,
@@ -39,9 +39,6 @@ CREATE TABLE IF NOT EXISTS channel_requests (
 );
 CREATE INDEX IF NOT EXISTS chq_ready ON channel_requests(epoch,state,created);
 CREATE INDEX IF NOT EXISTS chq_due ON channel_requests(epoch,state,deadline);
-CREATE INDEX IF NOT EXISTS chq_retiring ON channel_requests(epoch) WHERE {_RETIRING};
-CREATE INDEX IF NOT EXISTS chq_callback_ready ON channel_requests(epoch,ended,id)
- WHERE ended IS NOT NULL AND continuation IN ('pending','claimed');
 CREATE TABLE IF NOT EXISTS channel_epochs (epoch TEXT PRIMARY KEY, binding TEXT NOT NULL, instance TEXT NOT NULL,
  subject TEXT NOT NULL, device TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS channel_identity (singleton INTEGER PRIMARY KEY CHECK(singleton=1), incarnation TEXT NOT NULL);
@@ -58,6 +55,20 @@ CREATE INDEX IF NOT EXISTS chi_device ON channel_items(epoch,capability,state,up
 CREATE TABLE IF NOT EXISTS channel_pushes (device_id TEXT NOT NULL, at REAL NOT NULL);
 CREATE INDEX IF NOT EXISTS chp_budget ON channel_pushes(device_id,at);
 """
+
+
+def install_mixed_queue_objects(db):
+    # A schedule-only store can already own the old object names. Distinct partial indexes
+    # preserve its old plans; the single disposition trigger covers both families.
+    db.execute('CREATE INDEX IF NOT EXISTS chq_retiring_mixed ON channel_requests(epoch) WHERE ' + _RETIRING)
+    db.execute("CREATE INDEX IF NOT EXISTS chq_callback_ready_mixed ON channel_requests(epoch,ended,id) "
+               "WHERE ended IS NOT NULL AND continuation IN ('pending','claimed')")
+    db.execute('DROP TRIGGER IF EXISTS chq_disposition')
+    db.execute("""CREATE TRIGGER IF NOT EXISTS chq_disposition_mixed AFTER UPDATE OF ended,continuation ON channel_requests
+                WHEN NEW.collect_at IS NULL AND NEW.ended IS NOT NULL AND NEW.continuation IN ('sent','consumed','none')
+                BEGIN UPDATE channel_requests SET collect_at=max(NEW.ended, CAST(strftime('%s','now') AS REAL))+604800
+                WHERE id=NEW.id AND epoch=NEW.epoch AND device_id=NEW.device_id
+                  AND instance_id=NEW.instance_id AND subject=NEW.subject; END""")
 
 
 def install(store: MobileStore) -> str:
@@ -87,11 +98,7 @@ def install(store: MobileStore) -> str:
                    "WHERE origin_intent IS NOT NULL AND state IN ('pending','set','unknown','canceling')")
         db.execute("CREATE INDEX IF NOT EXISTS chi_ensure ON channel_items(origin_intent) WHERE state!='absent'")
         db.execute('CREATE INDEX IF NOT EXISTS chq_collect ON channel_requests(collect_at,id) WHERE collect_at IS NOT NULL')
-        db.execute("""CREATE TRIGGER IF NOT EXISTS chq_disposition AFTER UPDATE OF ended,continuation ON channel_requests
-                    WHEN NEW.collect_at IS NULL AND NEW.ended IS NOT NULL AND NEW.continuation IN ('sent','consumed','none')
-                    BEGIN UPDATE channel_requests SET collect_at=max(NEW.ended, CAST(strftime('%s','now') AS REAL))+604800
-                    WHERE id=NEW.id AND epoch=NEW.epoch AND device_id=NEW.device_id
-                      AND instance_id=NEW.instance_id AND subject=NEW.subject; END""")
+        install_mixed_queue_objects(db)
         db.execute('INSERT OR IGNORE INTO channel_identity VALUES (1,?)', (secrets.token_hex(16),))
         return db.execute('SELECT incarnation FROM channel_identity WHERE singleton=1').fetchone()[0]
 

@@ -47,6 +47,8 @@ class Grant:
 
 def install(db):
     # Created only by the release-gated workflow, never by a legacy store open.
+    # An existing queue incarnation need not pass through queue.install again.
+    queue.install_mixed_queue_objects(db)
     db.execute('''CREATE TABLE IF NOT EXISTS channel_health_proposals (
         id TEXT PRIMARY KEY, identity TEXT NOT NULL, metrics TEXT NOT NULL,
         previous_mobile TEXT, mode TEXT NOT NULL, request_id TEXT, applied INTEGER NOT NULL DEFAULT 0)''')

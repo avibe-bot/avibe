@@ -190,7 +190,7 @@ def test_retirement_search_skips_disposed_history_even_on_empty_pass(flow):
             sql, = (stmt for stmt in traced if stmt.lstrip().upper().startswith('SELECT * FROM CHANNEL_REQUESTS')
                     and 'LIMIT 100' in stmt.upper())
             plan = ' '.join(r[3] for r in db.execute('EXPLAIN QUERY PLAN ' + sql))
-            assert 'SEARCH channel_requests USING INDEX chq_retiring (epoch=?)' in plan, plan
+            assert 'SEARCH channel_requests USING INDEX chq_retiring_mixed (epoch=?)' in plan, plan
             assert 'TEMP B-TREE' not in plan
             assert db.execute('SELECT count(*) FROM channel_requests WHERE ended IS NULL').fetchone()[0] == 0
             assert sum(stmt.startswith('UPDATE channel_requests SET state=') for stmt in set(traced)) == expected
