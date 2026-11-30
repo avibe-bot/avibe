@@ -2766,6 +2766,10 @@ final class HealthSyncCoordinator: ObservableObject {
             guard pause < timeLeft() else { break }
             try? await Task.sleep(for: pause)
         }
+        // An earlier send with no answer may have been applied, and a later
+        // refusal only describes its own attempt: the journal and the device
+        // stay for the re-claim, whatever else comes back.
+        if ambiguous, case .granted = answer {} else if ambiguous { return .leave }
         let grantID: String
         switch answer {
         case .granted(let grant):
@@ -2773,9 +2777,6 @@ final class HealthSyncCoordinator: ObservableObject {
         case .sourceChanged:
             return await undo() ? .claimAgain : .leave
         case .notSent, .notSentYet:
-            // An earlier send with no answer may have been applied: its
-            // journal and device stay for the re-claim.
-            if ambiguous { return .leave }
             _ = await undo()
             failed(willAskAgain: true)
             return .leave

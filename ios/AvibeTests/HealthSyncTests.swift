@@ -4013,10 +4013,10 @@ final class HealthSyncTests: XCTestCase {
     }
 
     /// A lost reply may have been applied: nothing a later attempt answers
-    /// (not sent for now, a floor) erases its journal or the device it made.
+    /// (not sent for now, a floor, a typed refusal of that attempt) erases its journal or the device it made.
     @MainActor
     func testALaterNotSentDoesNotEraseTheEvidenceOfAnEarlierLostReply() async throws {
-        for later in [DeviceConsentOutcome.notSentYet, .notSent] {
+        for later in [DeviceConsentOutcome.notSentYet, .notSent, .refused, .linkChanged, .sourceChanged] {
             let fixture = try coordinatorFixture(consentRetry: Self.fastRetry())
             fixture.coordinator.accountIDProvider = { "account-1" }
             let probe = LinkProbe()
@@ -4030,6 +4030,8 @@ final class HealthSyncTests: XCTestCase {
             XCTAssertNotNil(fixture.credentials.identity, "\(later): the device it made stays")
             XCTAssertNil(fixture.coordinator.notice, "\(later)")
             XCTAssertGreaterThanOrEqual(probe.consents.count, 2, "\(later)")
+            if later != .notSentYet { XCTAssertEqual(probe.consents.count, 2, "\(later): none after a definite answer") }
+            XCTAssertFalse(isClaimAgain(outcome), "\(later)")
         }
     }
 
