@@ -68,15 +68,13 @@ export function useDesktopPetSettings(): Snapshot & {
     }
     let alive = true;
     const hasCachedState = snapshotInvoke === invokeToken && snapshot.supported && snapshot.state !== null;
-    let probeSucceeded = hasCachedState;
     const readId = ++revision;
     const applyState = (state: DesktopPetSettings) => {
       if (currentInvoke() !== invokeToken) return;
-      probeSucceeded = true;
       setSnapshot({ supported: true, state, loading: false, error: null }, invokeToken);
     };
     const stop = listenDesktopPetSettings((state) => {
-      if (alive && probeSucceeded) {
+      if (alive && snapshotInvoke === invokeToken && snapshot.supported) {
         revision += 1;
         applyState(state);
       }
@@ -92,7 +90,6 @@ export function useDesktopPetSettings(): Snapshot & {
       applyState(state);
     }).catch(() => {
       if (readId !== revision || currentInvoke() !== invokeToken) return;
-      probeSucceeded = false;
       stop();
       // A refused read (e.g. a remote instance window) means this window cannot
       // configure Desktop Mini; report unsupported rather than a save error.

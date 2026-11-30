@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import en from '../../i18n/en.json';
 import type { DesktopPetSettings } from '../../lib/desktopShell';
 import { defaultActionShortcuts, readActionShortcuts, writeActionShortcuts } from '../../lib/actionShortcuts';
+import { useDesktopPetSettings } from '../../lib/useDesktopPetSettings';
 import { SettingsShortcutsPage } from './SettingsShortcutsPage';
 
 const i18n = createInstance();
@@ -260,6 +261,103 @@ describe('SettingsShortcutsPage', () => {
     expect(readActionShortcuts()).toEqual(defaultActionShortcuts());
     expect(invoke).not.toHaveBeenCalledWith('pet_reset_shortcuts');
     expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('keeps Desktop Mini hidden and Restore defaults disabled while the first read is in flight', async () => {
+    let resolveRead!: (state: DesktopPetSettings) => void;
+    Object.defineProperty(window, '__AVIBE_DESKTOP_SHELL__', { configurable: true, value: true });
+    Object.defineProperty(window, '__AVIBE_DESKTOP_PET_SETTINGS__', { configurable: true, value: true });
+    const invoke = vi.fn(() => new Promise<DesktopPetSettings>((resolve) => {
+      resolveRead = resolve;
+    }));
+    Object.defineProperty(window, '__TAURI_INTERNALS__', { configurable: true, value: { invoke } });
+
+    renderPage();
+    expect(invoke).toHaveBeenCalledWith('pet_settings');
+    expect(screen.queryByText('Desktop Mini')).toBeNull();
+    expect(screen.queryByText(en.settings.shortcuts.loading)).toBeNull();
+    expect(screen.getByRole('button', { name: 'Restore defaults' }).hasAttribute('disabled')).toBe(true);
+    expect(screen.queryByRole('alert')).toBeNull();
+
+    await act(async () => {
+      resolveRead(nativePetState());
+    });
+
+    expect(await screen.findByText('Desktop Mini')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Restore defaults' }).hasAttribute('disabled')).toBe(false);
+    expect(screen.getByRole('button', { name: 'Change Voice conversation shortcut' }).textContent)
+      .toContain('Ctrl+Alt+Space');
+  });
+
+  it('drops cached local Desktop Mini state when swapped to a refusing remote invoke', async () => {
+    installDesktopPet();
+    const localView = renderPage();
+    expect(await screen.findByText('Desktop Mini')).toBeTruthy();
+    localView.unmount();
+
+    let rejectRemote!: (error: Error) => void;
+    const remoteInvoke = vi.fn(() => new Promise<DesktopPetSettings>((_, reject) => {
+      rejectRemote = reject;
+    }));
+    Object.defineProperty(window, '__TAURI_INTERNALS__', { configurable: true, value: { invoke: remoteInvoke } });
+
+    renderPage();
+    expect(remoteInvoke).toHaveBeenCalledWith('pet_settings');
+    expect(screen.queryByText('Desktop Mini')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Restore defaults' }).hasAttribute('disabled')).toBe(true);
+
+    await act(async () => {
+      rejectRemote(new Error('This command is only available to the Avibe Workbench.'));
+    });
+
+    expect(screen.queryByText('Desktop Mini')).toBeNull();
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Restore defaults' }).hasAttribute('disabled')).toBe(false);
+  });
+
+  it('keeps applying tray events in an earlier subscriber after a second mount supersedes its first read', async () => {
+    let resolveFirst!: (state: DesktopPetSettings) => void;
+    let resolveSecond!: (state: DesktopPetSettings) => void;
+    let calls = 0;
+    Object.defineProperty(window, '__AVIBE_DESKTOP_SHELL__', { configurable: true, value: true });
+    Object.defineProperty(window, '__AVIBE_DESKTOP_PET_SETTINGS__', { configurable: true, value: true });
+    const invoke = vi.fn(() => {
+      calls += 1;
+      return new Promise<DesktopPetSettings>((resolve) => {
+        if (calls === 1) resolveFirst = resolve;
+        else resolveSecond = resolve;
+      });
+    });
+    Object.defineProperty(window, '__TAURI_INTERNALS__', { configurable: true, value: { invoke } });
+
+    function Companion() {
+      const pet = useDesktopPetSettings();
+      return <output data-testid="companion-voice">{pet.state?.voice_shortcut ?? ''}</output>;
+    }
+
+    const first = render(<Companion />);
+    expect(invoke).toHaveBeenCalledTimes(1);
+
+    // Second mount supersedes the first read before it settles, resolves, then unmounts.
+    const second = renderPage();
+    expect(invoke).toHaveBeenCalledTimes(2);
+    await act(async () => {
+      resolveSecond(nativePetState());
+    });
+    expect(await screen.findByText('Desktop Mini')).toBeTruthy();
+    expect(first.getByTestId('companion-voice').textContent).toBe('Control+Alt+Space');
+    second.unmount();
+
+    // Late resolution of the superseded read is ignored; tray events still apply.
+    await act(async () => {
+      resolveFirst({ ...nativePetState(), voice_shortcut: 'Alt+Shift+KeyA' });
+    });
+    expect(first.getByTestId('companion-voice').textContent).toBe('Control+Alt+Space');
+
+    act(() => window.dispatchEvent(new CustomEvent('avibe:desktop-pet-settings', {
+      detail: { ...nativePetState(), voice_shortcut: 'Alt+Shift+KeyZ' },
+    })));
+    expect(first.getByTestId('companion-voice').textContent).toBe('Alt+Shift+KeyZ');
   });
 
   it('loads Desktop Mini controls only when the shell grants the settings capability', async () => {
