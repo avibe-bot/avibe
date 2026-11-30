@@ -71,6 +71,39 @@ def _real_route_service(tmp_path, adapter, mocks, protocol, inventory, *, backen
     return service, menu, target, sources
 
 
+@pytest.mark.parametrize("backup", [False, True])
+def test_recorded_403_through_pinned_engine(tmp_path, monkeypatch, backup):
+    """The real CPA must preserve the raw refusal, not manufacture a credential diagnosis."""
+    async def exercise(adapter, first, second):
+        mocks = [first, second] if backup else [first]
+        service, menu, target, sources = _real_route_service(tmp_path, adapter, mocks, "anthropic", ["vendor/unlisted-route-target"])
+        agent = service.store.load().agents["opencode"]
+        agent.sources.order = [s.id for s in sources]
+        agent.routes[menu] = ModelHubRouteConfig(tuple(ModelHubRouteHopConfig(s.id, target) for s in sources))
+        await service.runtime_start()
+        first.configure(auth="403_refused")
+        gateway = ModelHubTurnGateway(service)
+        try:
+            base, token = await gateway.endpoint("opencode", process_scope="fixture", turn_id="turn-refused",
+                                                 requested_model_id=menu, resolved_model_id=target, source_id=sources[0].id)
+            async with aiohttp.ClientSession(trust_env=False) as client:
+                async with client.post(f"{base}/v1/messages", headers={"Authorization": f"Bearer {token}"}, json={
+                    "model": menu, "messages": [{"role": "user", "content": "ping"}], "max_tokens": 32,
+                }) as response:
+                    assert response.status == (200 if backup else 400), await response.text()
+                    if not backup:
+                        body = await response.json()
+                        assert body["error"]["code"] == "request_refused"
+                        assert sources[0].display_name in body["error"]["message"]
+            assert all(s.state.status == "standby" for s in service.store.load().sources)
+            assert [sum(r["path"] == "/v1/messages" for r in m.requests()) for m in (first, second)] == [1, int(backup)]
+        finally:
+            await gateway.close()
+
+    with MockLLMUpstream() as first, MockLLMUpstream() as second, _isolated_engine_adapter(tmp_path, monkeypatch) as adapter:
+        asyncio.run(exercise(adapter, first, second))
+
+
 @pytest.mark.parametrize("protocol", ["openai_responses", "openai_chat", "anthropic"])
 @pytest.mark.parametrize("inventory", [[], ["unrelated-listed-model"]], ids=["empty", "incomplete"])
 @pytest.mark.parametrize("stream", [False, True], ids=["buffered", "streaming"])

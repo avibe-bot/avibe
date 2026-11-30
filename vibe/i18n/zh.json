@@ -1228,6 +1228,7 @@
         "upstream_tiers": "上游模型元数据",
         "catalog_tiers": "Avibe 内置模型目录",
         "credential_expired": "凭证已过期",
+        "request_refused": "请求被拒绝",
         "credential_revoked": "凭据无效或无权限",
         "balance_exhausted": "余额不足",
         "account_banned": "账户不可用",
@@ -1259,6 +1260,7 @@
       "last_connection_failure": "最后一次连接错误（{source}）：{detail}",
       "passthrough_model_unlisted": "供应商的模型列表里没有 {model}，换一个模型试试。",
       "model_unlisted": "模型 {model} 不在 {backend} 的模型列表中。请选择其他模型后继续。",
+      "request_refused": "{source} 拒绝了这次请求。可以重试，或换一个模型。",
       "request_incompatible": "此请求不兼容；切换模型供应商也无法解决。",
       "request_incompatible_detail": "供应商拒绝了此请求，切换模型供应商也无法解决。供应商返回：{detail}"
     },

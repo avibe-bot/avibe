@@ -296,6 +296,14 @@ ends that request without fallback or retry; §4.3 defines machine-code and tran
 precedence.
 No underlying engine expansion or OAuth alias substitution is part of this change.
 
+## Request-only provider refusals (2026-11-30)
+
+An unclassified HTTP 403 extends the attempt/switch reason vocabulary (`request_refused`), not
+Source health. A single-request fallback needs no configuration migration. Historical marks stay
+intact until a manual Test on that saved Source proves the current grant serves the selected model;
+an ordinary success, probe of another Source, or unverified 200 cannot clear a revoked mark.
+Earlier readers do not know the new attempt reason; the Source configuration remains compatible.
+
 ## Invariants
 
 1. Plaintext upstream credentials never appear in config, API payloads, events, logs,

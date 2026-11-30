@@ -48,7 +48,7 @@ runtime open. Once models are configured it participates in the runtime Stop gua
 | DELETE `/api/models/sources/<id>?force=<bool>` | `{would_remove_hops?: RouteHopRef[], would_interrupt?: SupplyGap[]}` → guarded `409` or `{removed_hops, interrupted}` | A confirmed delete removes the Source from every backend Source order and Route chain in one transaction. A nonempty destructive plan commits only when the body exactly echoes the current refusal plan. |
 | POST `/api/models/sources/<id>/refresh` | `{force?: boolean, would_remove_hops?: RouteHopRef[], would_interrupt?: SupplyGap[]}` → guarded Source-mutation envelope | The sole saved connectivity/discovery/recovery mutation. |
 | POST `/api/models/sources/<id>/reenable` | `{}` → `{source: Source, removed_hops: [], interrupted: [], trial_armed?: boolean}` | Tool-only `search` Source recovery. It advances the Source settlement generation without interrupting work. When the catalog's free check can classify the current blocker, `pass` clears the state, `invalid` moves to the existing invalid-key state, and `balance`, `limit` or `unknown` keep or reclassify the current state without arming a trial. Without a check that can classify that blocker, the Source keeps persisted `needs_action` and arms a process-local one-shot trial, reported as `trial_armed: true`; `Source.trial_pending` is true while that trial is armed or in flight, and a repeated request returns the current trial without advancing the generation. S2's search gate owns its admission and settlement. No paid search is sent. |
-| POST `/api/models/sources/<id>/probe` | `{model}` → `{probe: SourceProbeResult}` | Explicit API-key test through the managed invocation adapter, using this exact Source/model/protocol. The model must be a non-retired saved inventory row. No Agent routing, fallback, discovery, credential refresh or Source-health change. Only a successful matching credential invocation clears pending verification. Usage is metered; the total invocation deadline is 60 seconds. |
+| POST `/api/models/sources/<id>/probe` | `{model}` → `{probe: SourceProbeResult}` | Explicit test of the saved Hub API key or subscription through the managed invocation adapter, using this exact Source/model/protocol. The model must be a non-retired saved inventory row. No Agent routing, fallback, discovery or credential refresh. A protocol-verified success can lift a cooldown or the tested current grant’s `credential_revoked` mark; a stale attempt or another blocker does not recover. No upgrade reset. Only a successful matching credential invocation clears pending verification. Usage is metered; the total invocation deadline is 60 seconds. |
 | POST `/api/models/sources/<source_id>/models` | `{model_id, display_name?, reasoning_efforts}` → `{source: Source}` | Creates one user-authored model entry. The Source identity comes only from the path. |
 | PATCH `/api/models/sources/<source_id>/models/<model_id>` | `{reasoning_efforts}` → `{source: Source}` | Replaces the complete capability list only when `reasoning_efforts_source` is `user` or null, without changing identity, origin, or Routes. An `upstream` or `catalog` declaration returns HTTP 409 `source_model_tiers_managed` with its provenance in the `reasoning_efforts_source` sibling. |
 | DELETE `/api/models/sources/<source_id>/models/<model_id>` | `{force?: boolean, would_remove_hops?: RouteHopRef[], would_interrupt?: SupplyGap[]}` → guarded `409` or Source-mutation success | Deletes a manual entry; for a discovered entry it persists `retired: true` without deleting the row. Both outcomes use the same exact-hop and supply guards. |
@@ -813,8 +813,11 @@ manual target therefore receives the unchanged hint, while a listed manual targe
 does not. Raw HTML/text is not promoted into a code, detail key or log.
 
 Recognized machine codes retain precedence (including a named billing error and the
-existing 408 plus recognized request-code timeout rule). 401/403 retain credential
-handling; 429, 5xx, and actual network failures retain their existing recovery policy,
+existing 408 plus recognized request-code timeout rule). A provider 403 with no closed
+classification falls through **only for this request** (`request_refused`), without
+Source state or backoff. If every attempted Source refused, return downstream 400
+and name the Sources; never replay output. 401 retains its credential handling;
+429, 5xx, and actual network failures retain their existing recovery policy,
 except the unlisted-target server refusal below.
 `unclassified_error` remains for residual Source-level unknown failures outside this
 request-status rule. Unrecognized error frames inside 2xx still follow the existing
@@ -2165,8 +2168,8 @@ Removed: `invalid_priority_order`.
 JSON Schema draft-07 cannot express cross-document or live-state relations. The
 contract harness and API-boundary tests enforce:
 
-<!-- authority-consumer: credential.refresh_once credential.refresh_failed credential.refresh_rejected credential.static_unauthorized credential.account_classified credential.request_nonfallback -->
-<!-- authority-consumer: turn.served turn.exhausted turn.request_nonfallback turn.engine_down turn.streamed_fallback turn.no_candidate.unconfigured turn.no_candidate.unlisted turn.no_candidate.blocked turn.canceled -->
+<!-- authority-consumer: credential.refresh_once credential.refresh_failed credential.refresh_rejected credential.static_unauthorized credential.account_classified credential.request_refused credential.request_nonfallback -->
+<!-- authority-consumer: turn.served turn.exhausted turn.refused turn.streamed_refusal turn.request_nonfallback turn.engine_down turn.streamed_fallback turn.no_candidate.unconfigured turn.no_candidate.unlisted turn.no_candidate.blocked turn.canceled -->
 <!-- authority-consumer: mutation.source_metadata mutation.credential_replace mutation.source_refresh mutation.model_create mutation.model_efforts mutation.model_delete mutation.source_delete mutation.route_replace mutation.route_restore mutation.default_sources -->
 <!-- authority-consumer: import.keep_native import.copy_key import.reauth import.controlled -->
 <!-- authority-consumer: protocol anthropic openai_responses openai_chat google search -->

@@ -4370,10 +4370,12 @@ class ModelHubService:
             raise ModelHubError("flow_not_found", status=404)
         return completed, None
 
-    async def _confirmed_subscription_expiry(self, source: ModelHubSourceConfig, *, confirm: bool = False) -> bool:
+    async def _confirmed_subscription_expiry(
+        self, source: ModelHubSourceConfig, *, confirm: bool = False, check_grant: bool = False,
+    ) -> bool:
         if source.kind != "subscription" or source.supply_channel != "hub" or not source.credential_ref:
             return False
-        if not confirm and (
+        if not confirm and not check_grant and (
             source.state.status != "needs_action" or source.state.detail_key != "models.source.needs_action.oauth_expired"
         ):
             return False
@@ -9940,7 +9942,12 @@ class ModelHubService:
                     # Ordered at admission but not reserved: a failed test must
                     # not displace another attempt's verdict, while a successful
                     # one supersedes attempts admitted before it.
-                    attempt_generation = self._mint_settlement_generation()
+                    if source.state.detail_key == "models.source.needs_action.credential_revoked":
+                        # Only the latest Test of a blocked grant may restore it,
+                        # even if a newer Test failed and left no health write.
+                        attempt_generation = self._reserve_settlement_generation(source.id, source=source)
+                    else:
+                        attempt_generation = self._mint_settlement_generation()
                     release_owner()
 
                 try:
@@ -9979,9 +9986,13 @@ class ModelHubService:
             try:
                 if source is not None and outcome is not None:
                     # The explicit test is the retry a cooldown waits for.
-                    if self._verified_recovery_outcome(outcome):
+                    if (
+                        self._verified_recovery_outcome(outcome)
+                        and (outcome.source_id, outcome.model_id) == (source.id, model_id)
+                    ):
                         await self._record_recovery_success(
                             source.id, attempt_generation, backend="system", model_id=model_id,
+                            tested_source=source,
                         )
                     await self._verify_successful_source(
                         source.id, source.credential_ref, source.verification_pending, outcome,
@@ -10035,6 +10046,8 @@ class ModelHubService:
         *,
         recovery_managed: bool,
     ) -> tuple[str, Optional[EventReason]]:
+        if decision.reason == "request_refused":
+            return "models.probe.request_refused", None
         if decision.action == "surface":
             return "models.source.error.unclassified", None
         if outcome.kind == RawOutcomeKind.NETWORK_ERROR:
@@ -10064,8 +10077,6 @@ class ModelHubService:
             return "models.source.needs_action.plan_excludes_product", "plan_excludes_product"
         if decision.reason == "spend_limit_reached":
             return "models.source.needs_action.spend_limit_reached", "spend_limit_reached"
-        if outcome.http_status == 403:
-            return "models.source.needs_action.credential_revoked", "credential_revoked"
         if decision.reason == "unclassified_error":
             return "models.source.error.unclassified", "unclassified_error"
         if decision.action == "fallback" and decision.reason is not None:
@@ -11023,6 +11034,7 @@ class ModelHubService:
 
     async def _record_recovery_success(
         self, source_id: str, generation: int | None, *, backend: EventAgent, model_id: str,
+        tested_source: ModelHubSourceConfig | None = None,
     ) -> None:
         async with self._mutation_lock:
             config = self.store.load()
@@ -11030,21 +11042,36 @@ class ModelHubService:
             if (
                 source is None or not self._settlement_current(source, generation)
                 or source.supply_channel != "hub"
-                or source.state.status in {"needs_action", "error"}
+                or (tested_source is not None and source_identity(tested_source) != source_identity(source))
             ):
+                return
+            # Only the saved Source's own manual Test can disprove a legacy
+            # revoked mark; neither routine traffic nor another grant can.
+            revoked = "models.source.needs_action.credential_revoked"
+            tested_revocation = (
+                tested_source is not None and tested_source.state == source.state
+                and source.state.status == "needs_action" and source.state.detail_key == revoked
+            )
+            if tested_revocation and await self._confirmed_subscription_expiry(source, check_grant=True):
+                return
+            if source.state.status in {"needs_action", "error"} and not tested_revocation:
                 return
             # A current success outranks every attempt admitted before it.
             self._latest_source_attempt_generation[source_id] = generation
             recovered = self.recovery.succeeded(source)
-            if recovered and source.state.status == "cooldown":
+            if tested_revocation or (recovered and source.state.status == "cooldown"):
                 updated = self._replace_source(
                     config, replace(source, state=ModelHubSourceStateConfig(status="standby")),
                 )
                 try:
-                    await self._save_runtime_config(config, updated)
+                    persisted = await self._save_runtime_config(config, updated)
+                    if tested_revocation:
+                        recovered = persisted
                 except OSError:
                     # Inference is authoritative; the policy remembers exactly
                     # which stale persisted cooldown must not be imported again.
+                    if tested_revocation:
+                        recovered = False
                     logger.warning("Could not persist Model Hub recovered state")
             if recovered:
                 self._record_event(
@@ -11120,6 +11147,10 @@ class ModelHubService:
         if decision.reason is None:
             raise AssertionError("fallback-class outcome must retain its Source reason")
         event_reason = cast(EventReason, decision.reason)
+        if decision.reason == "request_refused":
+            # No health verdict or retry timer. Give a half-open slot back.
+            self.recovery.release(source.id, settlement_generation)
+            return event_reason, False
         settlement_rule = source_settlement_rule(event_reason)
         if decision.reason == "network" and outcome is not None and outcome.stream_started:
             return event_reason, False
@@ -11257,6 +11288,10 @@ class ModelHubService:
             # A refresh-capable credential remains usable for a later turn,
             # while replay after output is still forbidden for this turn.
             return None
+        if decision.reason == "request_refused" and outcome.stream_started:
+            return produce_turn_outcome(
+                "turn.streamed_refusal", refused_sources=(self._source_label(self.store.load(), source_id),),
+            )
         category = terminal_outcome_category(outcome, decision)
         if category == "served":
             return produce_turn_outcome("turn.served")
@@ -12198,6 +12233,8 @@ class ModelHubService:
         window_closed = False
         non_retryable_failure = False
         attempted = False
+        refused_sources: dict[str, str] = {}
+        only_refusals = not (recovery_request and recovery_request.attempt_count)
         globally_blocked_source_ids: set[str] = set()
         unsupported_hops: set[tuple[str, str]] = set()
         unsupported_reason: str | None = None
@@ -12574,6 +12611,10 @@ class ModelHubService:
                     settlement_generation=settlement_generation,
                     outcome=outcome,
                 )
+                if event_reason == "request_refused":
+                    refused_sources[source.id] = source.display_name
+                else:
+                    only_refusals = False
                 globally_blocked_source_ids.add(source.id)
                 failed_source = source
                 failed_reason = event_reason
@@ -12609,6 +12650,14 @@ class ModelHubService:
                     }
                     if unsupported_reason == "effort_unsupported"
                     else None
+                ),
+            )
+        if only_refusals and refused_sources:
+            raise ModelHubError(
+                "request_refused", status=400,
+                turn_outcome=produce_turn_outcome(
+                    "turn.refused", refused_sources=tuple(refused_sources.values()),
+                    last_upstream_failure=last_upstream_failure,
                 ),
             )
         final_config, final_resolution = self._inspect_terminal_chain(
