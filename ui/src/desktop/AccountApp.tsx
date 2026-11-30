@@ -204,6 +204,7 @@ export function AccountApp() {
   // "Use a different account" that could not forget the stored account: shown until the next step.
   const [forgetFailure, setForgetFailure] = useState<{ code: string; generation: number } | null>(null);
   const epoch = useRef(0);
+  const returnAttempt = useRef(0);
   const requestBusy = useRef(false);
   // Synchronous eligibility spans the request and direct result before React
   // commits material. Native still owns authoritative invalidation/cleanup.
@@ -225,7 +226,7 @@ export function AccountApp() {
   useLayoutEffect(() => {
     if (recoveryProtection.current && recoveryProtection.current.generation !== state?.generation) recoveryProtection.current = null;
   }, [state?.generation]);
-  useEffect(() => () => { epoch.current += 1; recoveryProtection.current = null; }, []);
+  useEffect(() => () => { epoch.current += 1; returnAttempt.current += 1; recoveryProtection.current = null; }, []);
   useEffect(() => {
     if (popover) return;
     const present = (event: Event) => {
@@ -245,6 +246,7 @@ export function AccountApp() {
   const act = useCallback(async (action: DesktopClientAction): Promise<boolean> => {
     if (requestBusy.current) return false;
     setInstanceAction(action.type.startsWith('instance_update_') ? Date.now() : null);
+    returnAttempt.current += 1;
     setCompletedSignIn(null);
     requestBusy.current = true;
     setBusy(true);
@@ -291,7 +293,9 @@ export function AccountApp() {
     // Only the saved-codes action acknowledges; native invalidation remains independent.
     if ((recoveryProtection.current || claimCodesShown.current) && !recoveryAcknowledged) return Promise.resolve(null);
     epoch.current += 1;
+    returnAttempt.current += 1;
     recoveryProtection.current = null;
+    setCompletedSignIn(null);
     setMaterial(null);
     setCode('');
     setSelection(null);
@@ -311,26 +315,30 @@ export function AccountApp() {
   }, [send]);
   useEffect(() => {
     if (completedSignIn === null || !state) return;
-    if (completedSignIn.retryAfter && state.account.status !== 'signed_in') {
+    const blockedView = view === 'updates' || view === 'sign-out' || view === 'setup-complete' || view === 'add';
+    const eligible = !claimDocument && !popover && !blockedView
+      && !busy && !recoveryProtection.current && !claimCodesShown.current && !awaitingRecoveryAcknowledgement
+      && state.account.status === 'signed_in' && !state.consent && !state.connection.pending
+      && ['local', 'remote_connected'].includes(state.connection.status)
+      && !['registering', 'conflict', 'failed'].includes(state.enrollment.status)
+      && !state.enrollment.error_code;
+    if (completedSignIn.retryAfter) {
+      // A retired return_home gets one shot on the first newer generation; any other view or blocked state drops it.
+      if (state.account.status !== 'signed_in' || blockedView || view === 'profile') {
+        setCompletedSignIn(null);
+        return;
+      }
+      if (state.generation <= completedSignIn.generation) return;
       setCompletedSignIn(null);
-      return;
+      if (!eligible || (state.account.identity?.id ?? null) !== completedSignIn.accountId) return;
+    } else {
+      if (completedSignIn.generation !== state.generation || !eligible) return;
+      setCompletedSignIn(null);
     }
-    const generationMatches = completedSignIn.retryAfter
-      ? state.generation > completedSignIn.generation
-        && (state.account.identity?.id ?? null) === completedSignIn.accountId
-      : completedSignIn.generation === state.generation;
-    if (!generationMatches || claimDocument
-      || popover || view === 'updates' || view === 'sign-out' || view === 'setup-complete' || view === 'add'
-      || busy || recoveryProtection.current || claimCodesShown.current || awaitingRecoveryAcknowledgement
-      || state.account.status !== 'signed_in' || state.consent || state.connection.pending
-      || !['local', 'remote_connected'].includes(state.connection.status)
-      || ['registering', 'conflict', 'failed'].includes(state.enrollment.status)
-      || state.enrollment.error_code) return;
-    setCompletedSignIn(null);
     const pending = leave('return_home');
-    const ticket = epoch.current;
+    const attempt = returnAttempt.current;
     void pending.then((reply) => {
-      if (ticket !== epoch.current) return;
+      if (attempt !== returnAttempt.current) return;
       if (reply === null) {
         setCompletedSignIn({ generation: state.generation, accountId: state.account.identity?.id ?? null, retryAfter: true });
       } else if ('ok' in reply && !reply.ok && reply.error.code === 'stale_generation'
