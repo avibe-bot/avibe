@@ -69,8 +69,14 @@ def _known(reg, owner, link, proof, now):
             return None, saved['replay'][1]
     code = registry.known_code(reg,proof,now,kind='consent')
     check_issued(code, now)
-    if (code['binding'],code['subject'],code['device_id'],code['instance_id'],code['epoch'],code['pairing_epoch']) != (
-            owner.binding,link['subject'],link['device_id'],owner.instance,link['epoch'],owner.pairing_epoch):
+    if (code['binding'],code['subject'],code['device_id'],code['instance_id'],code['pairing_epoch']) != (
+            owner.binding,link['subject'],link['device_id'],owner.instance,owner.pairing_epoch):
+        raise MobileError('device_unauthorized', 401)
+    exact, = registry.read_links(reg,registry.links.c.credential_hash == link['credential_hash'],now,
+                                 expected_epoch=code['epoch'])
+    if exact['link_state'] == 'indeterminate':
+        raise MobileError('instance_eligibility_unavailable', 503)
+    if exact['link_state'] != 'usable':
         raise MobileError('device_unauthorized', 401)
     return code, None
 
@@ -175,12 +181,12 @@ class _HealthWriter:
         link = self._native(token)
         req = _request(self.private,link,claim['id'],self.now,lease=claim['lease_token'])
         src = self._source()
-        lease = data.display(self.private,req,src.stamp)
+        lease, display_id = data.display(self.private,req,src.stamp)
         args = json.loads(req['args'])
         name = sources.replacement_name(self.reg, self.owner, src, link)
         if name is not None:
             args['replaces_device_name'] = name
-        return {**claim,'args':args,'lease_token':lease}
+        return {**claim,'args':args,'lease_token':lease,'display_id':display_id}
 
     def _scope(self, src, link, req, names):
         attempt = data.attempt(self.private,req)
@@ -196,7 +202,7 @@ class _HealthWriter:
         intent = _key(self.owner,link,req,names)
         return sources.fingerprint(intent,src.stamp,link['grant_revision']), intent, existing
 
-    def approve(self, context, viewer, rid, additions):
+    def approve(self, context, viewer, rid, additions, display_id):
         require_health_authority(context)
         # Only the page's signed Session/installation; neither an Agent's local
         # authority nor a bearer can manufacture this admission.
@@ -208,8 +214,13 @@ class _HealthWriter:
         link = sources.scoped_link(self.reg,self.owner,context.subject,issuer['device_id'],self.now)
         if not link or link['link_state'] != 'usable':
             raise MobileError('instance_not_eligible', 403)
+        if not registry.usable_epoch(display_id):
+            raise MobileError('invalid_payload')
         req = _request(self.private,link,rid,self.now)
-        digest, _, _ = self._scope(self._source(),link,req,_names(additions))
+        src = self._source()
+        if not secrets.compare_digest(display_id,data.display_id(rid,req['lease_token'],src.stamp)):
+            raise MobileError('source_changed', 409)
+        digest, _, _ = self._scope(src,link,req,_names(additions))
         return registry.issue(self.reg,self.owner,context.subject,sid,int(self.now),consent=(rid,digest))
 
     def consume(self, token, rid, lease, additions, approval):
@@ -229,7 +240,7 @@ class _HealthWriter:
         if replay:
             if not self._same(src,link) or not secrets.compare_digest(replay,_key(self.owner,link,req,names)):
                 raise MobileError('claim_mismatch', 409)
-            self._active(src)
+            self._recover_link(link,src.grant.id)
             return {'grant_id':src.grant.id}
         scope, intent, existing = self._scope(src,link,req,names)
         if code['challenge'] is not None or type(code['grant_revision']) is not int or not sources.valid_digest(code['scope_digest']):
@@ -237,6 +248,8 @@ class _HealthWriter:
         if code['grant_revision'] != link['grant_revision'] or not secrets.compare_digest(code['scope_digest'],scope):
             raise MobileError('device_unauthorized', 401)
         mine = self._same(src,link)
+        if mine:
+            data.touch_source(self.private,src.grant,self.now)
         grant = sources.new_grant(self.owner,link,src.grant.mobile if mine else None)
         grant = data.stage(self.private,grant,[n for n in METRICS if n in set(names+existing)],previous=src.prior_mobile,
                    mode='expand' if mine else 'new',request=rid)
@@ -257,6 +270,7 @@ class _HealthWriter:
         result = registry._install_link(self.reg,self.owner,record,candidate_digest,int(self.now))
         link = self._native(candidate)
         grant = sources.new_grant(self.owner,link,old['id'])
+        data.touch_source(self.private,grant,self.now)  # actual legacy credential, not a service-side observation
         data.install(self.private)
         grant = data.stage(self.private,grant,data.stored_metrics(old['metrics']),previous=old['id'],mode='adopt')
         sources.publish(self.reg,self.owner,link,src,grant,self.now)
@@ -264,9 +278,14 @@ class _HealthWriter:
         return result
 
     def _recover_link(self, link, grant_id):
+        """Native traffic only; service reads/enqueue use _active without a heartbeat."""
         self._check_unpublished()
         grant = sources.exact(self.reg,self.owner,link,grant_id,self.now)
         device = data.activate(self.private,grant,link,self.now)
+        data.touch_source(self.private,grant,self.now)
+        match = sources._link_key(self.owner,link) & (registry.links.c.grant_id == grant.id)
+        if self.reg.execute(registry.links.update().where(match).values(last_seen=int(self.now))).rowcount != 1:
+            raise MobileError('source_changed', 409)
         return grant, link, device
 
     def recover(self, token, grant_id):

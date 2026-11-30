@@ -49,6 +49,8 @@ def observe(conn, owner, sequence, now):
     current = conn.execute(select(observations).where(key)).mappings().one()
     contrary = (current['subject'], current['pairing_epoch']) != (owner.subject, owner.pairing_epoch)
     if contrary:
+        from storage.device_health_source import fence_legacy_interval
+        fence_legacy_interval(conn,owner,now)
         revoke(conn, and_(links.c.binding == owner.binding, links.c.instance_id == owner.instance), now)
         conn.execute(codes.update().where(codes.c.binding == owner.binding, codes.c.instance_id == owner.instance)
                      .values(digest=None))

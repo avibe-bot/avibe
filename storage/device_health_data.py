@@ -94,6 +94,13 @@ def _device(db, grant):
                       (grant.mobile, grant.instance, grant.owner)).fetchone()
 
 
+def touch_source(db, grant, now):
+    stamp = datetime.fromtimestamp(now, timezone.utc).isoformat()
+    if db.execute('UPDATE devices SET last_seen=? WHERE id=? AND instance_id=? AND owner_subject=? AND revoked_at IS NULL',
+                  (stamp,grant.mobile,grant.instance,grant.owner)).rowcount != 1:
+        raise unavailable()
+
+
 def activate(db, grant, link, now):
     """Called only AFTER the registry accepted and rechecked this exact incarnation."""
     p = db.execute('SELECT * FROM channel_health_proposals WHERE id=? AND identity=?',
@@ -183,7 +190,7 @@ def display(db, req, generation):
         # is recovering the same decision, not asking to replace that grant.
         if db.execute('SELECT 1 FROM channel_health_proposals WHERE id=? AND request_id=? AND applied=1',
                       (generation, req['id'])).fetchone():
-            return lease
+            return lease, display_id(req['id'],lease,a['displayed'])
         # Signed page requests do not carry a lease. A stale native sheet must
         # never be able to consume the replacement sheet's approval.
         if a['display_lease'] == lease:
@@ -191,7 +198,11 @@ def display(db, req, generation):
             queue.update_request(db, req, 'lease_token=?', (lease,))
     db.execute('UPDATE channel_health_attempts SET displayed=?,display_lease=? WHERE '+_ATTEMPT,
                (generation, lease, *attempt_key(req)))
-    return lease
+    return lease, display_id(req['id'],lease,generation)
+
+
+def display_id(rid, lease, predecessor):
+    return hashlib.sha256(encode(['health.connect.display.v1',rid,lease,predecessor]).encode()).hexdigest()[:32]
 
 
 def reconcile_connects(db, target, now, *, confirmed, seq_floor):

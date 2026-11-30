@@ -10,12 +10,13 @@ import pytest
 from sqlalchemy import select
 
 from core import device_channel_contract as wire, device_channel_release
-from core.handlers import devices
+from core.handlers import device_schedule, devices
 from core.handlers.device_health_transaction import live_writer
 from core.mobile_health_contract import METRICS, MobileError
 from storage import device_channel_registry as registry, device_health_source as sources
 from storage import device_request_store as queue, mobile_health_history as history
 from storage.db import get_cached_sqlite_engine
+from storage.models import state_meta
 from storage.mobile_store import MobileStore
 from tests.test_device_health_cleanup import install, pair_health_install  # noqa: F401
 from tests.test_instance_device_registry import login, mock_device_access
@@ -65,7 +66,7 @@ class Phone:
 
     def approve(self, claim, names):
         with live_writer() as w:
-            return w.approve(self.ctx,self.viewer,claim['id'],names)['approval']
+            return w.approve(self.ctx,self.viewer,claim['id'],names,claim.get('display_id'))['approval']
 
     def consume(self, claim, names, proof):
         with live_writer() as w:
@@ -95,7 +96,10 @@ def phones(install, monkeypatch):
     mock_device_access(monkeypatch,{'owner':('owner','owner'),'member':('viewer','direct')})
     monkeypatch.setattr(device_channel_release,'SHIPS_V1',True)
     store = MobileStore()
-    queue.install(store)
+    incarnation = queue.install(store)
+    with get_cached_sqlite_engine().begin() as db:
+        db.execute(state_meta.insert().values(key=device_schedule._QUEUE_KEY,value_json=json.dumps(incarnation),
+                   updated_at=datetime.now(timezone.utc).isoformat()))
     instance = install.remote_access.vibe_cloud.instance_id
     store.retire_other_identities(instance=instance,owner='owner@test.invalid',owner_subject='owner',expected_device=None)
 
@@ -182,7 +186,16 @@ def test_published_sibling_refuses_stale_sheet_after_another_observer_recovers(p
     new = p.claim(other['id'])
     with pytest.raises(MobileError,match='source_changed'):
         p.consume(new,['sleep'],stale)
-    assert p.consume(new,['sleep'],second_page.approve(new,['sleep'])) != gid
+    fresh = second_page.approve(new,['sleep'])
+    assert new['display_id'] != other['display_id'] and registry.usable_epoch(new['display_id'])
+    assert p.claim(new['id'])['display_id'] == new['display_id']
+    # A delayed page call must not replace the outstanding approval on the same SID.
+    with pytest.raises(MobileError,match='source_changed'):
+        second_page.approve(other,['sleep'])
+    for bad in (None, '', 'F'*32):
+        with pytest.raises(MobileError,match='invalid_payload'):
+            second_page.approve({**new,'display_id':bad},['sleep'])
+    assert p.consume(new,['sleep'],fresh) != gid
 
 
 def test_fully_covered_sibling_cancels_without_receipt_or_operation_change(phones):
@@ -210,6 +223,9 @@ def test_fully_covered_sibling_cancels_without_receipt_or_operation_change(phone
         assert 'reason' not in wire.callback_facts({**dict(row),'operation':'alarm.create'})
     assert not p.acked(old) and p.consume(winner,names,proof) == gid
     refresh = p.claim(p.enqueue(session='second'))
+    base_keys = {'id','operation','item_id','instance_id','device_id','link_epoch','session_id','generation',
+                 'lease_token','deadline_at','lease_expires_at','args'}
+    assert set(refresh) == base_keys and set(winner) == base_keys | {'display_id'}
     assert refresh['id'] != old['id'] and refresh['operation'] == 'health.refresh'
     p.upload(gid,1,names)
     assert p.acked(winner) and p.acked(refresh) and not p.acked(old)
@@ -362,6 +378,41 @@ def test_ungranted_revision_alone_cannot_reopen_a_connect(phones):
         assert not queue.claim(w.private,target,w.now,allow_create=True,exclude=[],request_id=expansion['id'],
                                allowed=lambda req: True)['requests']
     assert p.enqueue(session='origin') != expansion['id']
+
+
+@pytest.mark.parametrize('bad_marker',[None,'{',json.dumps('wrong'),json.dumps('1'*32)])
+def test_health_writer_requires_registered_private_queue_before_any_work(phones,bad_marker):
+    store,add = phones
+    p = add('member','queue-identity').enroll()
+    rid = p.enqueue()
+    with get_cached_sqlite_engine().begin() as db:
+        key = state_meta.c.key == device_schedule._QUEUE_KEY
+        if bad_marker is None:
+            db.execute(state_meta.delete().where(key))
+        else:
+            db.execute(state_meta.update().where(key).values(value_json=bad_marker))
+    with pytest.raises(MobileError,match='private_storage_unavailable') as err:
+        p.claim(rid)
+    assert err.value.status == 503
+    with store.transaction(read_only=True) as db:
+        assert queue.lookup(db,p.epoch,rid)['lease_token'] is None
+
+
+@pytest.mark.parametrize('epoch,status',[(None,503),('damaged',503),('1'*32,401)])
+def test_consent_classifies_saved_epoch_without_spending(phones,epoch,status):
+    _, add = phones
+    p = add('member','expected-epoch').enroll()
+    claim = p.claim(p.enqueue())
+    code = p.approve(claim,['steps'])
+    key = registry.codes.c.digest == registry.digest(code)
+    with get_cached_sqlite_engine().begin() as reg:
+        reg.execute(registry.codes.update().where(key).values(epoch=epoch))
+    with pytest.raises(MobileError) as err:
+        p.consume(claim,['steps'],code)
+    assert err.value.status == status
+    with get_cached_sqlite_engine().begin() as reg:
+        assert reg.execute(registry.codes.update().where(key).values(epoch=p.epoch)).rowcount == 1
+    assert registry.usable_epoch(p.consume(claim,['steps'],code))
 
 
 def test_approval_needs_exact_signed_installation_lease_scope_and_live_window(phones):

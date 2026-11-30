@@ -20,7 +20,7 @@ from core import device_channel_release
 from core.mobile_health_contract import MobileError
 from storage import device_channel_registry as registry
 from storage import device_health_data as data
-from storage.models import device_health_links as associations, state_meta
+from storage.models import device_health_links as associations, device_health_owner_checks as owner_checks, state_meta
 
 
 def fingerprint(*parts):
@@ -49,6 +49,17 @@ def admit(reg, owner):
 
 def _slot_key(owner):
     return 'device.health.source.v1:' + fingerprint(owner.instance,owner.binding,owner.pairing_epoch,owner.subject)
+
+
+def _interval_key(owner):
+    return 'device.health.legacy-interval.v1:' + fingerprint(owner.binding,owner.instance)
+
+
+def fence_legacy_interval(reg, owner, now):
+    # No private read (or decoding of a possibly damaged old slot) can stop
+    # the transfer barrier. No row exists until explicit cutover indexing.
+    reg.execute(state_meta.update().where(state_meta.c.key == _interval_key(owner)).values(
+        value_json=data.encode('retired'),updated_at=datetime.fromtimestamp(now,timezone.utc).isoformat()))
 
 
 def _set_meta(reg, key, value, now):
@@ -97,7 +108,8 @@ def slot(reg, owner):
                 raise ValueError
         elif value['kind'] in {'legacy', 'ended_legacy'}:
             if not (re.fullmatch('mdev_[a-f0-9]{32}',value['mobile']) and re.fullmatch('[a-f0-9]{64}',value['digest'])
-                    and value['account'] == owner.subject and isinstance(value['device'],str) and value['device']):
+                    and registry.usable_epoch(value['interval']) and value['account'] == owner.subject
+                    and isinstance(value['device'],str) and value['device']):
                 raise ValueError
         else:
             raise ValueError
@@ -147,6 +159,15 @@ def current(reg, owner, now):
     if value['kind'] == 'ended_legacy':
         return Source('retired-legacy:'+value['digest'], prior_mobile=value['mobile'])
     if value['kind'] == 'legacy':
+        raw = reg.scalar(select(state_meta.c.value_json).where(state_meta.c.key == _interval_key(owner)))
+        try:
+            interval = json.loads(raw)
+        except (TypeError, ValueError, RecursionError):
+            raise MobileError('registry_unavailable', 503) from None
+        if interval != 'retired' and not registry.usable_epoch(interval):
+            raise MobileError('registry_unavailable', 503)
+        if interval != value['interval']:
+            return Source('retired-legacy:'+value['digest'], prior_mobile=value['mobile'])
         return Source('legacy:'+value['digest'], legacy=value, prior_mobile=value['mobile'])
     grant = data.Grant(**value['grant'])
     link = scoped_link(reg,owner,grant.account,grant.device,now,epoch=grant.epoch)
@@ -199,6 +220,8 @@ def _link_key(owner, row):
 def legacy_device(reg, private, owner, old, now, *, allow_ended=False):
     """Classify the indexed row, never substitute an older surviving enrollment."""
     row = private.execute('SELECT * FROM devices WHERE id=?',(old['mobile'],)).fetchone()
+    if reg.scalar(select(owner_checks.c.mobile_id).where(owner_checks.c.mobile_id == old['mobile'])):
+        raise MobileError('instance_eligibility_unavailable', 503)
     if (not row or (row['instance_id'],row['owner_subject'],row['credential_hash']) !=
             (owner.instance, owner.subject,old['digest'])):
         raise MobileError('instance_eligibility_unavailable', 503)
@@ -237,7 +260,9 @@ def index_legacy(reg, private, owner, now):
     assoc = reg.execute(select(associations).where(associations.c.mobile_id == row['id'])).mappings().first()
     if not assoc or not assoc['device_id'] or assoc['subject'] != owner.subject:
         raise MobileError('instance_eligibility_unavailable', 503)
-    value = dict(kind='legacy',mobile=row['id'],digest=row['credential_hash'],account=assoc['subject'],device=assoc['device_id'])
+    value = dict(kind='legacy',mobile=row['id'],digest=row['credential_hash'],account=assoc['subject'],
+                 device=assoc['device_id'],interval=secrets.token_hex(16))
+    _set_meta(reg,_interval_key(owner),value['interval'],now)
     reg.execute(registry.digests.insert().values(digest=value['digest'],adoption_id=value['mobile'],state='adoptable'))
     if legacy_device(reg,private,owner,value,now,allow_ended=True) is None:
         end_legacy(reg,owner,value,now)
@@ -272,7 +297,7 @@ def publish(reg, owner, link, source, grant, now, *, replay=None):
     if source.legacy:
         _spend_legacy(reg,source.legacy)
     changed = reg.execute(registry.links.update().where(_link_key(owner,link)).values(
-        health_device_id=grant.mobile, grant_id=grant.id, grant_revision=grant.revision))
+        health_device_id=grant.mobile, grant_id=grant.id, grant_revision=grant.revision, last_seen=int(now)))
     if changed.rowcount != 1:
         raise MobileError('source_changed', 409)
     if not reg.scalar(select(associations.c.mobile_id).where(associations.c.mobile_id == grant.mobile)):

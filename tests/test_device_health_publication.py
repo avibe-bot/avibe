@@ -1,6 +1,7 @@
 """Verify both commit cuts and continuation of an actual legacy phone enrollment."""
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 import json
 import secrets
 
@@ -10,7 +11,9 @@ from sqlalchemy import select
 from core.handlers import device_health_transaction as tx, devices, mobile_health
 from core.mobile_health_contract import MobileError
 from storage import device_channel_registry as registry, device_health_registry as legacy
-from storage import device_health_source as source, mobile_health_history as history
+from storage import device_health_source as source, device_health_owner_checks as checks, mobile_health_history as history
+from storage import mobile_store
+from storage.db import get_cached_sqlite_engine
 from storage.models import state_meta
 from tests.test_device_health_cleanup import code_for, install  # noqa: F401
 from tests.test_device_health_consent import phones  # noqa: F401
@@ -80,6 +83,102 @@ def test_only_current_proven_legacy_installation_can_be_adopted(phones, replace_
     with tx.live_writer() as w:
         assert w.reg.scalar(select(registry.digests.c.state).where(
             registry.digests.c.digest == registry.digest(current['credential']))) == 'adoption_spent'
+
+
+@pytest.mark.parametrize('adopted',[True,False])
+def test_native_activity_preserves_exact_source_through_normal_cleanup(phones,monkeypatch,adopted):
+    store, add = phones
+    p = add('owner','active-source')
+    if adopted:
+        old, _ = legacy_phone(store,p)
+        index(store)
+        raw, code = p.admission()
+        with tx.live_writer() as w:
+            reply = w.adopt(code,raw,old['credential'])
+        p.token,p.epoch = raw,reply['link_epoch']
+        manifest = devices.report_manifest(raw,dict(contract=1,app_version='1',os_version='1',timezone='UTC',
+                                                    capabilities={'health':'available'}))
+        gid = manifest['grant_id']
+    else:
+        p.enroll()
+        _, _, gid = p.setup(['steps'])
+    now = datetime.now(timezone.utc)
+    last = (now-timedelta(days=59)).isoformat()
+    with tx.live_writer() as w:
+        grant,link,_ = w.recover(p.token,gid)
+        w.private.execute('UPDATE devices SET last_seen=? WHERE id=?',(last,grant.mobile))
+        w.reg.execute(registry.links.update().where(source._link_key(w.owner,link)).values(
+            last_seen=int(datetime.fromisoformat(last).timestamp())))
+    assert p.enqueue('health.refresh',['steps'])  # service-side, not contact with this phone
+    with pytest.raises(MobileError):
+        p.upload(gid,1,['sleep'])  # a rejected upload commits no activity
+    with store.transaction(read_only=True) as db:
+        assert db.execute('SELECT last_seen FROM devices WHERE id=?',(grant.mobile,)).fetchone()[0] == last
+    p.upload(gid,1,['steps'])
+    with monkeypatch.context() as patch:
+        patch.setattr(mobile_store,'_now',lambda:(now+timedelta(days=2)).isoformat())
+        store.cleanup()
+    with store.transaction(read_only=True) as db:
+        seen,revoked = db.execute('SELECT last_seen,revoked_at FROM devices WHERE id=?',(grant.mobile,)).fetchone()
+        assert seen > last and revoked is None
+    assert p.upload(gid,2,['steps'])['accepted_seq'] == 2
+
+
+def test_pending_owner_check_preserves_code_and_adoption_right(phones):
+    store, add = phones
+    p = add('owner','checked-installation')
+    old, _ = legacy_phone(store,p)
+    index(store)
+    raw,code = p.admission()
+    with tx.live_writer() as w:
+        checks.queue(w.reg,binding=w.owner.binding,epoch=w.owner.pairing_epoch,subject=w.owner.subject,
+                     device=p.device,email='',now=int(w.now))
+        assert w.reg.scalar(select(checks.checks.c.operation).where(checks.checks.c.mobile_id == old['device_id']))
+    with pytest.raises(MobileError) as exc, tx.live_writer() as w:
+        w.adopt(code,raw,old['credential'])
+    assert exc.value.status == 503
+    with tx.live_writer() as w:
+        w.reg.execute(checks.checks.delete().where(checks.checks.c.mobile_id == old['device_id']))
+        assert w.adopt(code,raw,old['credential'])['device_id'] == p.device
+
+
+@pytest.mark.parametrize('observations',['same','transfer-and-return','delayed-contrary'])
+def test_adoption_requires_one_unbroken_observed_owner_interval(phones, observations):
+    store, add = phones
+    p = add('owner','indexed')
+    old, _ = legacy_phone(store,p)
+    index(store)
+    with tx.live_writer() as w:
+        owner,now = w.owner,int(w.now)
+    other = replace(owner,subject='other-owner')
+    engine = get_cached_sqlite_engine()
+
+    def reserve():
+        with engine.begin() as db:
+            return registry.reserve_observation(db,owner.binding,owner.instance)
+
+    def observe(actor,ticket):
+        with engine.begin() as db:
+            return registry.observe(db,actor,ticket,now)
+
+    if observations == 'delayed-contrary':
+        late = reserve()
+        assert observe(owner,reserve()) and not observe(other,late)
+    elif observations == 'transfer-and-return':
+        assert observe(other,reserve()) and observe(owner,reserve())
+    for _ in range(3):
+        assert observe(owner,reserve())
+    raw,code = p.admission()
+    if observations == 'same':
+        with tx.live_writer() as w:
+            assert w.adopt(code,raw,old['credential'])['device_id'] == p.device
+    else:
+        with pytest.raises(MobileError,match='device_unauthorized'), tx.live_writer() as w:
+            w.adopt(code,raw,old['credential'])
+        with tx.live_writer() as w:
+            assert registry.known_code(w.reg,code,w.now)['digest'] == registry.digest(code)
+            src = w._source()
+            assert src.grant is None and src.legacy is None
 
 
 @pytest.mark.parametrize('end', ['withdraw', 'idle'])

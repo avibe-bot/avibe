@@ -1,13 +1,15 @@
 """Live admission for channel Health mutations. No route or release switch consumer in C1."""
 from contextlib import contextmanager
+import json
 import sqlite3
 import time
 
 from sqlalchemy.exc import SQLAlchemyError
 
+from core.handlers.device_schedule import _incarnation
 from core.handlers.devices import _live_transaction
 from core.mobile_health_contract import MobileError
-from storage import device_health_source as sources
+from storage import device_channel_registry as registry, device_health_source as sources, device_request_store as queue
 from storage.device_health_consent import _HealthWriter
 from storage.mobile_store import MobileStore
 
@@ -25,8 +27,16 @@ def live_writer():
     try:
         with _live_transaction() as (reg, owner, _):
             sources.admit(reg, owner)
+            marker = _incarnation(reg)
+            try:
+                expected = json.loads(marker)
+            except (TypeError, ValueError, RecursionError):
+                raise MobileError('private_storage_unavailable', 503) from None
+            if not registry.usable_epoch(expected):
+                raise MobileError('private_storage_unavailable', 503)
             store = MobileStore(existing_only=True)
             with store.transaction() as private:
+                queue.require_incarnation(private,expected)
                 if not 0 <= time.monotonic() - started < 180:
                     raise MobileError('instance_eligibility_unavailable', 503)
                 yield _HealthWriter(reg, private, store, owner, time.time())
