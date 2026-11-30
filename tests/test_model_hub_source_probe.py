@@ -94,6 +94,9 @@ def test_probe_invokes_selected_source_even_without_agent_routes_and_isolates_fa
         after = store.config.to_payload()
         if answer["reachable"]:
             assert not store.config.sources[0].verification_pending
+            from core.handlers.model_hub.capability_evidence import identity_digest
+
+            assert after["sources"][0].pop("manual_test_identity") == identity_digest(store.config.sources[0])
             before["sources"][0].pop("verification_pending", None)
             after["sources"][0].pop("verification_pending", None)
         assert before == after

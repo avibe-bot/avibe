@@ -1169,8 +1169,7 @@ class EngineStateStore:
         return _oauth_account_label(bound[1]) if bound else None
 
     def subscription_renewal_mark(
-        self, credential_ref: str, *, source_id: str, vendor: str, grant_identity: str, confirm: bool = False,
-        receipt: str | None = None, observed_clear: bool = False, acknowledge: bool = False,
+        self, credential_ref: str, *, source_id: str, vendor: str, grant_identity: str, confirm: bool,
     ) -> bool:
         """Read or confirm terminal renewal on Avibe's private grant record, never CPA's watched file.
 
@@ -1183,49 +1182,12 @@ class EngineStateStore:
                 "oauth", source_id, vendor,
             ):
                 return False
-            same = record.get("renewal_failed_identity") == grant_identity
-            previous = record.get("renewal_receipt") if same else None
-            seen = list(record.get("renewal_test_receipts", [])) if same else []
-            acknowledged = same and record.get("renewal_acknowledged") is True
-            if acknowledged and previous is not None and previous not in seen:
-                seen.append(previous)
-            updated = dict(record)
-            if acknowledge:
-                if same and not acknowledged:
-                    # With shipped identity-only metadata the only additional
-                    # evidence is the exact bound receipt sampled at admission.
-                    prior = previous if previous is not None else receipt
-                    # Write acknowledgement before the Source transition. Keep the
-                    # original provenance: if the Source save fails/crashes, a
-                    # listing must still respect its durable expiry blocker.
-                    updated['renewal_acknowledged'] = True
-                    if prior is not None:
-                        updated["renewal_receipt"] = prior
-                        if prior not in seen:
-                            seen.append(prior)
-                        updated["renewal_test_receipts"] = seen
-            elif observed_clear:
-                # Missing/unreadable inventory never enters here. Forget the episode,
-                # not the Source health mark: only a Test or reauth may restore it.
-                if same:
-                    updated.pop("renewal_receipt", None)
-                    updated.pop("renewal_test_receipts", None)
-                    updated.pop("renewal_acknowledged", None)
-                    # Reset incident matching, not the provenance of a persisted
-                    # blocker. The next positive, even identical, is new.
-            elif confirm:
-                if receipt in seen or (same and previous == receipt):
-                    return False  # A replay cannot replace the active incident.
-                updated.update(renewal_failed_identity=grant_identity, renewal_receipt=receipt,
-                               renewal_test_receipts=seen)
-                updated.pop("renewal_acknowledged", None)
-            else:
-                # With no receipt this is the listing guard for a Source that
-                # is still durably expired, not an instruction to re-block it.
-                return same if receipt is None else same and receipt == previous and not acknowledged
-            if updated != record:
-                self._secure_write_json(self._credential_path(credential_ref), updated)
-            return confirm
+            if record.get("renewal_failed_identity") == grant_identity:
+                return True
+            if not confirm:
+                return False
+            self._secure_write_json(self._credential_path(credential_ref), {**record, "renewal_failed_identity": grant_identity})
+            return True
 
     def bound_oauth_filename(
         self, credential_ref: str, *, source_id: str, vendor: str, auth_provider: str,

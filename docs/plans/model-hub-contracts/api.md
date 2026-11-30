@@ -1435,19 +1435,17 @@ Agent probe or recovery request. It calls once. Only protocol-verified success o
 selected model and still-current grant can clear Source-wide health and pending verification;
 failed Tests, including unrecognized HTTP 200 responses, change neither. A later grant or
 blocker wins. A Test never verifies other models, efforts, hosted tools, or token renewal.
-For Hub subscriptions, it acknowledges only the exact previously observed terminal renewal
-warning of that grant. An identical observation (even undated) stays acknowledged across
-reads and restarts, including a replay after another acknowledged warning. A previously
-unseen receipt, or a positive after a bound explicit clear, is new evidence. Missing
-inventory is not a clear. On upgrade, older marks identify only the grant. If a bounded
-local engine read cannot identify a warning before the Test, verified inference may
-restore the Source but acknowledges no warning. The next bound positive can block it
-again. A matched undated warning, by contrast, is an identifiable receipt.
+A successful manual Test records private proof for that exact credential generation in the same
+Source write as health and verification, even if it was already available. Subsequent inventory
+warnings alone cannot block that grant, regardless of their date, including across restart.
+Untested and replacement grants retain the normal bound terminal sign-in warning behavior.
+A verified result reports inference even if the save is refused; in that case the proof,
+health and verification do not change and no recovery event is emitted.
 
-A verified result reports inference, even if a bookkeeping write fails. A persisted
-renewal blocker is not cleared by listing; a failed recovery save emits no recovery
-history. The engine cannot distinguish consecutive identical incidents with no observable
-transition. The Test's legacy `models.source.cooldown.network` and
+Later classified Source-wide failures on actual routed calls can still block the Source.
+A failed manual Test remains diagnostic, even for an explicit upstream revocation or 401.
+Without qualifying traffic, availability can remain stale indefinitely; no polling, expiry
+estimate, or synthetic probe bounds that interval. The Test's legacy `models.source.cooldown.network` and
 `models.source.cooldown.timeout` error identities remain display-only results,
 not persisted cooldowns. It must not use the live backoff copy that promises
 a forthcoming retry. This distinction is explicit at the shared probe-result

@@ -8228,14 +8228,16 @@ def _v8_renewal_fixture(tmp_path):
     return service, store, adapter, source
 
 
-@pytest.mark.parametrize('writer', ['discovery', 'reauth'])
+@pytest.mark.parametrize('writer', ['discovery', 'reauth', 'reauth_sync_failure'])
 async def test_same_reason_health_write_after_test_admission_wins(tmp_path, writer):
     service, store, adapter, source = _renewal_fixture(tmp_path)
     source.models = [ModelHubModelConfig(id='fixture-model', provenance='manual')]
     source.state = (ModelHubSourceStateConfig(status='error', detail_key='models.source.error.unclassified')
                     if writer == 'discovery' else ModelHubSourceStateConfig(
                         status='needs_action', detail_key='models.source.needs_action.oauth_expired'))
-    if writer == 'reauth':
+    if writer == 'reauth_sync_failure':
+        source.models.append(ModelHubModelConfig(id='old-model', provenance='discovered'))
+    if writer.startswith('reauth'):
         flow = (await service.reauth_source(source.id, {'acknowledge_irreversible': True}))['flow']['flow_id']
         adapter.flows[flow] = replace(adapter.flows[flow], state='failed', channel='hub',
                                       retained_material_disposition=RetainedMaterialDisposition.FLOW_SOURCE_REF,
@@ -8249,6 +8251,11 @@ async def test_same_reason_health_write_after_test_admission_wins(tmp_path, writ
             adapter.discover_models = fail
             with pytest.raises(ModelHubError, match='discovery_failed'):
                 await service.refresh_source(source.id)
+        elif writer == 'reauth_sync_failure':
+            adapter.fail_sync = True
+            with pytest.raises(ModelHubError, match='engine_down'):
+                await service.oauth_status(flow)
+            assert [m.id for m in store.config.sources[0].models] == ['fixture-model']
         else:
             await service.oauth_status(flow)
         return handle
@@ -8258,166 +8265,109 @@ async def test_same_reason_health_write_after_test_admission_wins(tmp_path, writ
     assert not [e for e in service.events.list() if e['kind'] == 'recover']
 
 
-async def test_acknowledged_receipt_replay_does_not_reopen_or_overwrite_a_different_incident(tmp_path):
+@pytest.mark.parametrize("initially_blocked", [False, True])
+async def test_manual_pass_owns_grant_across_restart_and_snapshots(tmp_path, initially_blocked):
     from core.handlers.model_hub.adapter import SignInRequired
+    from core.handlers.model_hub.capability_evidence import identity_digest
 
     service, store, adapter, source = _v8_renewal_fixture(tmp_path)
-    first = SignInRequired('invalid_grant', datetime(2026, 7, 22, 18, tzinfo=timezone.utc))
-    second = replace(first, occurred_at=first.occurred_at.replace(hour=19))
-    current = first
-    async def read(_bindings):
-        return {source.id: current}
+    report = SignInRequired("invalid_grant", None)
+    reads = []
+
+    async def read(bindings):
+        reads.append(bindings)
+        return {source.id: report} if report else {}
+
     adapter.subscription_sign_in_required = read
-    for current in (first, second):
-        assert (await service.read_sources())[0]['state']['status'] == 'needs_action'
-        assert (await service.probe_source(source.id, {'model': source.models[0].id}))['reachable']
+    if initially_blocked:
+        assert (await service.read_sources())[0]["state"]["status"] == "needs_action"
+    assert (await service.probe_source(source.id, {"model": source.models[0].id}))["reachable"]
+    saved = store.config.sources[0]
+    assert saved.manual_test_identity == identity_digest(saved)
+    assert "manual_test_identity" not in service._source_creation_result(saved.to_payload())["source"]
     snapshot = store.config.to_payload()
     service, store, _ = _service(tmp_path, adapter)
     store.config = ModelHubConfig.from_payload(snapshot)
-    for current in (first, second):
-        assert (await service.read_sources())[0]['state']['status'] == 'standby'
-    current = None
-    await service.read_sources()
-    current = first
-    assert (await service.read_sources())[0]['state']['status'] == 'needs_action'
-    assert len([e for e in service.events.list() if e['kind'] == 'recover']) == 2
+    for report in (None, SignInRequired("refresh_token_expired", datetime.now(timezone.utc))):
+        row, = await service.read_sources()
+        assert row["state"]["status"] == "standby" and "manual_test_identity" not in row
+    assert len(reads) == int(initially_blocked)  # No Test admission or later inventory read.
+    assert len([e for e in service.events.list() if e["kind"] == "recover"]) == int(initially_blocked)
+    service._mark_source_unverified(store.config.sources[0])  # Same credential_ref, different generation.
+    assert (await service.read_sources())[0]["state"]["status"] == "needs_action"
 
 
-@pytest.mark.parametrize('failed_write', ['grant', 'source'])
-async def test_failed_manual_recovery_save_cannot_let_inventory_recover_the_grant(tmp_path, monkeypatch, failed_write):
+async def test_snapshot_started_before_pass_cannot_settle_after_it(tmp_path):
     from core.handlers.model_hub.adapter import SignInRequired
 
     service, store, adapter, source = _v8_renewal_fixture(tmp_path)
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def stalled(_bindings):
+        entered.set()
+        await release.wait()
+        return {source.id: SignInRequired("invalid_grant", None)}
+
+    adapter.subscription_sign_in_required = stalled
+    pending = asyncio.create_task(service.read_sources())
+    await asyncio.wait_for(entered.wait(), 2)
+    try:
+        assert (await service.probe_source(source.id, {"model": source.models[0].id}))["reachable"]
+    finally:
+        release.set()
+        rows = await pending
+    assert rows[0]["state"]["status"] == "standby"
+    assert not [e for e in service.events.list() if e["kind"] in {"needs_action", "recover"}]
+
+
+@pytest.mark.parametrize("error", [OSError("full"), ModelHubError("config_recovery", status=409)])
+async def test_manual_pass_save_refusal_then_retry(tmp_path, monkeypatch, error):
+    from core.handlers.model_hub.adapter import SignInRequired
+
+    service, store, adapter, source = _v8_renewal_fixture(tmp_path)
+    service._mark_source_unverified(source)
+
     async def read(_bindings):
-        return {source.id: SignInRequired('invalid_grant', None)}
+        return {source.id: SignInRequired("invalid_grant", None)}
+
     adapter.subscription_sign_in_required = read
-    await service.read_sources()
+    assert (await service.read_sources())[0]["state"]["status"] == "needs_action"
+    before = store.config.to_payload()
+
+    def refuse(*args, **kwargs):
+        raise error
+
     with monkeypatch.context() as patch:
-        if failed_write == 'grant':
-            def fail(*args):
-                raise OSError('fixture: grant write failed')
-            patch.setattr(adapter.subscription_renewal_mark.__self__.state_store, '_secure_write_json', fail)
-        else:
-            async def fail(*args):
-                raise OSError('fixture: Source save failed')
-            patch.setattr(service, '_save_runtime_config', fail)
-        assert (await service.probe_source(source.id, {'model': source.models[0].id}))['reachable']
-    snapshot = store.config.to_payload()
+        patch.setattr(store, "save", refuse)
+        assert (await service.probe_source(source.id, {"model": source.models[0].id}))["reachable"]
+    assert store.config.to_payload() == before
+    assert not [e for e in service.events.list() if e["kind"] == "recover"]
     service, store, _ = _service(tmp_path, adapter)
-    store.config = ModelHubConfig.from_payload(snapshot)
-    assert (await service.read_sources())[0]['state']['status'] == 'needs_action'
+    store.config = ModelHubConfig.from_payload(before)
     await service.refresh_source(source.id)
-    assert store.config.sources[0].state.status == 'needs_action'
-    assert not [e for e in service.events.list() if e['kind'] == 'recover']
-    assert (await service.probe_source(source.id, {'model': store.config.sources[0].models[0].id}))['reachable']
-    assert (await service.read_sources())[0]['state']['status'] == 'standby'
-    assert len([e for e in service.events.list() if e['kind'] == 'recover']) == 1
-
-
-@pytest.mark.parametrize("available_at_admission", [False, True])
-async def test_identity_only_upgrade_does_not_acknowledge_an_unseen_receipt(tmp_path, available_at_admission):
-    from core.handlers.model_hub.adapter import SignInRequired
-    from core.handlers.model_hub.service import identity_digest
-
-    service, store, adapter, source = _v8_renewal_fixture(tmp_path)
-    # Released #4499 wrote just renewal_failed_identity. No v8 receipt has
-    # been reconciled by this service since the upgrade.
-    runtime = adapter.subscription_renewal_mark.__self__
-    grant_store = runtime.state_store
-    path = grant_store._credential_path(source.credential_ref)
-    metadata = grant_store.credential_metadata(source.credential_ref)
-    grant_store._secure_write_json(path, {**metadata, 'renewal_failed_identity': identity_digest(source)})
-    source.state = ModelHubSourceStateConfig(status='needs_action', detail_key='models.source.needs_action.oauth_expired')
-    warning = SignInRequired('invalid_grant', None)
-    reports = {source.id: warning} if available_at_admission else {}
-
-    async def read(_bindings):
-        return dict(reports)
-
-    adapter.subscription_sign_in_required = read
-    assert (await service.probe_source(source.id, {'model': source.models[0].id}))['reachable']
-    assert store.config.sources[0].state.status == 'standby'
-    reports[source.id] = warning
-    first_read = (await service.read_sources())[0]['state']['status']
-    if available_at_admission:
-        assert first_read == 'standby'  # A matched but undated receipt is a real receipt.
-    else:
-        assert first_read == 'needs_action'  # First positive observation after the Test.
-        assert (await service.probe_source(source.id, {'model': source.models[0].id}))['reachable']
-    snapshot = store.config.to_payload()
-    service, store, _ = _service(tmp_path, adapter)
-    store.config = ModelHubConfig.from_payload(snapshot)
-    assert (await service.read_sources())[0]['state']['status'] == 'standby'
-
-
-@pytest.mark.parametrize("dated", [True, False])
-@pytest.mark.parametrize("new_evidence", ["different_receipt", "clear_then_repeat", "same_ref_reauth"])
-async def test_manual_test_acknowledges_only_the_observed_renewal_episode(tmp_path, dated, new_evidence):
-    from core.handlers.model_hub.adapter import SignInRequired
-
-    service, store, adapter, source = _v8_renewal_fixture(tmp_path)
-    at = datetime(2026, 7, 22, 18, tzinfo=timezone.utc) if dated else None
-    incident = SignInRequired("invalid_grant", at)
-    reports = {source.id: incident}
-
-    async def read(_bindings):
-        return reports.copy()
-
-    adapter.subscription_sign_in_required = read
-
-    async def status():
-        return (await service.read_sources())[0]["state"]["status"]
-
-    assert await status() == "needs_action"
-    result = await service.probe_source(source.id, {"model": source.models[0].id})
-    assert result["reachable"] and await status() == "standby"
-    snapshot = store.config.to_payload()
-    service, store, _ = _service(tmp_path, adapter)
-    store.config = ModelHubConfig.from_payload(snapshot)
-    reports.clear()  # An unreachable engine or missing row is not a positive clear.
-    assert await status() == "standby"
-    reports[source.id] = incident
-    assert await status() == "standby"
-    if new_evidence == "same_ref_reauth":
-        service._mark_source_unverified(store.config.sources[0])
-    elif new_evidence == "clear_then_repeat":
-        reports[source.id] = None
-        assert await status() == "standby"
-        reports[source.id] = incident
-    else:
-        reports[source.id] = SignInRequired("refresh_token_expired", at)
-    assert await status() == "needs_action"
+    assert (await service.read_sources())[0]["state"]["status"] == "needs_action"
+    assert (await service.probe_source(source.id, {"model": source.models[0].id}))["reachable"]
+    assert (await service.read_sources())[0]["state"]["status"] == "standby"
+    assert store.config.sources[0].verification_pending is None
     assert len([e for e in service.events.list() if e["kind"] == "recover"]) == 1
 
 
-@pytest.mark.parametrize("change", ["duplicate", "fresh"])
-async def test_renewal_observed_during_manual_test_competes_only_if_new(tmp_path, change):
+async def test_inventory_write_io_error_does_not_hide_sources(tmp_path, monkeypatch):
     from core.handlers.model_hub.adapter import SignInRequired
 
-    service, store, adapter, source = _v8_renewal_fixture(tmp_path)
-    first = SignInRequired("invalid_grant", None)
-    report = first
+    service, _, adapter, source = _v8_renewal_fixture(tmp_path)
 
     async def read(_bindings):
-        return {source.id: report}
+        return {source.id: SignInRequired("invalid_grant", None)}
+
+    def refuse(*args):
+        raise OSError("fixture: disk full")
 
     adapter.subscription_sign_in_required = read
-    await service.read_sources()
-    invoke = adapter.invoke
-
-    async def while_admitted(*args, **kwargs):
-        nonlocal report
-        handle = await invoke(*args, **kwargs)
-        if change == "fresh":
-            report = SignInRequired("refresh_token_expired", None)
-        await service.read_sources()
-        return handle
-
-    adapter.invoke = while_admitted
-    result = await service.probe_source(source.id, {"model": source.models[0].id})
-    assert result["reachable"]
-    assert store.config.sources[0].state.status == ("standby" if change == "duplicate" else "needs_action")
-    assert len([e for e in service.events.list() if e["kind"] == "recover"]) == (change == "duplicate")
+    with monkeypatch.context() as patch:
+        patch.setattr(adapter.subscription_renewal_mark.__self__.state_store, "_secure_write_json", refuse)
+        assert (await service.read_sources())[0]["state"]["status"] == "standby"
+    assert (await service.read_sources())[0]["state"]["status"] == "needs_action"
 
 
 @pytest.mark.asyncio

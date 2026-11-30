@@ -825,11 +825,10 @@ class UnavailableEngineAdapter:
 
     async def subscription_renewal_mark(
         self, source_id: str, vendor: str, credential_ref: str, identity: str, *, confirm: bool = False,
-        receipt: str | None = None, observed_clear: bool = False, acknowledge: bool = False,
     ) -> bool:
         return False
 
-    async def subscription_sign_in_required(self, bindings: Mapping[str, tuple[str, str]]) -> dict[str, SignInRequired | None]:
+    async def subscription_sign_in_required(self, bindings: Mapping[str, tuple[str, str]]) -> dict[str, SignInRequired]:
         return {}
 
     async def subscription_quota(self, source_id: str, vendor: str, credential_ref: str) -> dict[str, Any]:
@@ -1798,7 +1797,6 @@ class ModelHubService:
         self._next_settlement_generation = PRE_ATTEMPT_SETTLEMENT_GENERATION
         self._latest_source_attempt_generation: dict[str, int] = {}
         self._latest_manual_test: dict[str, int] = {}
-        self._renewal_read_lock = asyncio.Lock()
         self._source_attempt_identities: dict[str, tuple | None] = {}
         self._engine_synced = False
         self._engine_preparation_failed = False
@@ -2091,7 +2089,9 @@ class ModelHubService:
         if self.migration_reconcile_auth is not None:
             self.migration_reconcile_auth(snapshot)
 
-    async def _save_config(self, config: ModelHubConfig) -> ModelHubConfig:
+    async def _save_config(
+        self, config: ModelHubConfig, *, fence_test: str | None = None,
+    ) -> ModelHubConfig:
         """Persist the Model Hub section; the one door every config write goes through.
 
         The file work (the migration journal check, the cross-process config
@@ -2101,6 +2101,11 @@ class ModelHubService:
         save, so writes stay serialized. The recovery reconcile and its waiters'
         wake-up are loop state and stay on the loop.
         """
+
+        def publish(canonical: ModelHubConfig) -> ModelHubConfig:
+            if fence_test is not None:
+                self._latest_manual_test.pop(fence_test, None)
+            return self._publish_saved(canonical)
 
         worker = asyncio.create_task(asyncio.to_thread(self._persist_config, config.to_payload()))
         try:
@@ -2113,9 +2118,9 @@ class ModelHubService:
                 canonical = await await_owned_task(worker)
             except BaseException:
                 raise cancelled from None
-            self._publish_saved(canonical)
+            publish(canonical)
             raise cancelled
-        return self._publish_saved(canonical)
+        return publish(canonical)
 
     def _publish_saved(self, canonical: ModelHubConfig) -> ModelHubConfig:
         """The loop-side half of a save: recovery follows the saved Sources and its waiters wake."""
@@ -2419,6 +2424,7 @@ class ModelHubService:
         updated: ModelHubConfig,
         *,
         rollback_on_sync_failure: bool = True,
+        fence_test: str | None = None,
     ) -> None:
         """Persist the authoritative config before updating its engine projection."""
 
@@ -2428,11 +2434,12 @@ class ModelHubService:
         # SourceBinding order is the engine-config serialization order. Agent
         # Route target order is not part of this projection, so a pure chain reorder
         # compares equal and does not touch the engine.
-        if previous_bindings == updated_bindings:
-            await self._save_config(updated)
+        changed = previous_bindings != updated_bindings
+        if changed:
+            self._engine_synced = False
+        await self._save_config(updated, fence_test=fence_test)
+        if not changed:
             return
-        self._engine_synced = False
-        await self._save_config(updated)
         try:
             await self._sync_sources(updated, force_empty=bool(previous_bindings))
         except asyncio.CancelledError:
@@ -3572,6 +3579,7 @@ class ModelHubService:
         return self._source_account_payload(payload)
 
     def _source_account_payload(self, payload: dict) -> dict:
+        payload.pop("manual_test_identity", None)
         # Resolve from the current binding on every presentation, including
         # pre-existing subscriptions and grants changed by re-authentication.
         # Adapters without this optional metadata surface retain persisted labels.
@@ -4242,10 +4250,8 @@ class ModelHubService:
             previous,
             config,
             rollback_on_sync_failure=False,
+            fence_test=source.id,
         )
-        # A failed reauthorization is fresh evidence even when the same grant
-        # reference, manual model and blocker detail all survive.
-        self._latest_manual_test.pop(source.id, None)
         self.quota.forget(source.id)
         return config
 
@@ -4379,31 +4385,13 @@ class ModelHubService:
             raise ModelHubError("flow_not_found", status=404)
         return completed, None
 
-    async def _test_admission_receipt(self, source: ModelHubSourceConfig) -> str | None:
-        """Sample local v8 only for a saved subscription blocked by renewal; never force a refresh."""
-        if (source.kind != "subscription" or not source.credential_ref
-                or source.state.detail_key != "models.source.needs_action.oauth_expired"):
-            return None
-        reader = getattr(self.adapter, "subscription_sign_in_required", None)
-        if not callable(reader):
-            return None
-        try:
-            reports = await asyncio.wait_for(reader({source.id: (source.vendor, source.credential_ref)}), timeout=2)
-        except Exception:
-            return None  # Missing evidence cannot stand for an undated receipt.
-        report = reports.get(source.id)
-        return self._renewal_receipt(report) if report is not None else None
-
-    @staticmethod
-    def _renewal_receipt(report: SignInRequired) -> str:
-        timestamp = report.occurred_at.astimezone(timezone.utc).isoformat() if report.occurred_at else ""
-        return f"{report.provider_code or ''}|{timestamp}"
-
     async def _confirmed_subscription_expiry(
         self, source: ModelHubSourceConfig, *, confirm: bool = False, check_grant: bool = False,
     ) -> bool:
         if source.kind != "subscription" or source.supply_channel != "hub" or not source.credential_ref:
             return False
+        if source.manual_test_identity == identity_digest(source):
+            return False  # A passive warning has no settlement authority for this tested grant.
         if not confirm and not check_grant and (
             source.state.status != "needs_action" or source.state.detail_key != "models.source.needs_action.oauth_expired"
         ):
@@ -4416,8 +4404,7 @@ class ModelHubService:
         )
 
     async def read_sources(self) -> list[dict]:
-        async with self._renewal_read_lock:
-            await self._reconcile_subscription_sign_in()
+        await self._reconcile_subscription_sign_in()
         self.request_inventory_refresh()
         return self.list_sources()
 
@@ -4425,7 +4412,11 @@ class ModelHubService:
         reader = getattr(self.adapter, "subscription_sign_in_required", None)
         if not callable(reader):
             return
-        sources = [s for s in self.store.load().sources if s.kind == "subscription" and s.supply_channel == "hub" and s.credential_ref]
+        sources = [
+            s for s in self.store.load().sources
+            if s.kind == "subscription" and s.supply_channel == "hub" and s.credential_ref
+            and s.manual_test_identity != identity_digest(s)
+        ]
         if not sources:
             return
         # Capture the generation *before* requesting a fresh inventory. OAuth may complete
@@ -4442,26 +4433,20 @@ class ModelHubService:
             for source_id, report in reports.items():
                 config = self.store.load()
                 current = next((s for s in config.sources if s.id == source_id), None)
-                if current is None or identities.get(source_id) != source_identity(current):
-                    continue
-                mark = getattr(self.adapter, "subscription_renewal_mark", None)
-                if not callable(mark):
-                    continue
-                binding = (source_id, current.vendor, current.credential_ref, identity_digest(current))
-                if report is None:
-                    await mark(*binding, observed_clear=True)
-                    continue
-                receipt = self._renewal_receipt(report)
-                newly_observed = await mark(*binding, confirm=True, receipt=receipt)
-                # Retry a failed configuration save on a repeat, but don't let a
-                # reread of a blocker already on disk outrank an in-flight Test.
-                repair = not newly_observed and current.state.detail_key != "models.source.needs_action.oauth_expired"
-                if newly_observed or (repair and await mark(*binding, receipt=receipt)):
-                    self._latest_source_attempt_generation[source_id] = self._mint_settlement_generation()
-                    await self._write_source_blocker_locked(
-                        config, current, backend="system", model_id=None, reason="credential_expired",
-                        detail_key="models.source.needs_action.oauth_expired", renewal=report,
-                    )
+                try:
+                    if (
+                        current is not None and identities.get(source_id) == source_identity(current)
+                        and await self._confirmed_subscription_expiry(current, confirm=True)
+                    ):
+                        self._latest_source_attempt_generation[source_id] = self._mint_settlement_generation()
+                        await self._write_source_blocker_locked(
+                            config, current, backend="system", model_id=None, reason="credential_expired",
+                            detail_key="models.source.needs_action.oauth_expired", renewal=report,
+                        )
+                except (OSError, ModelHubError) as exc:
+                    if isinstance(exc, ModelHubError) and exc.code != "config_recovery":
+                        raise
+                    logger.warning("Could not persist Model Hub subscription warning")
 
     def list_sources(self) -> list[dict]:
         config = self.store.load()
@@ -5865,9 +5850,7 @@ class ModelHubService:
                     status="error",
                     detail_key="models.source.error.unclassified",
                 )
-                await self._commit_synced(previous, config)
-                # Repeating the same discovery failure is still a newer observation.
-                self._latest_manual_test.pop(source.id, None)
+                await self._commit_synced(previous, config, fence_test=source.id)
                 self._record_event(
                     agent="system",
                     kind="needs_action",
@@ -9980,11 +9963,10 @@ class ModelHubService:
         source = None
         admitted_at = None
         attempt_generation = PRE_ATTEMPT_SETTLEMENT_GENERATION
-        admission_receipt: str | None = None
         cancelled_observed: ProtocolSSEState | None = None
 
         async def invoke_selected() -> None:
-            nonlocal source, handle, outcome, admitted_at, attempt_generation, cancelled_observed, admission_receipt
+            nonlocal source, handle, outcome, admitted_at, attempt_generation, cancelled_observed
             # Bound local waiting too, but never call it a model failure before
             # the adapter has actually admitted this Source/model invocation.
             async with self._mutation_lock:
@@ -10017,7 +9999,6 @@ class ModelHubService:
                     )
                     if not self._engine_synced:
                         continue
-                    admission_receipt = await self._test_admission_receipt(source)
                     # No Agent resolver is involved: the adapter binds this exact Source.
                     try:
                         handle = await self._engine_call(self.adapter.invoke(
@@ -10056,7 +10037,7 @@ class ModelHubService:
                     if self._verified_source_test(outcome, source.id, model_id):
                         await self._record_recovery_success(
                             source.id, attempt_generation, backend="system", model_id=model_id,
-                            tested_source=source, admission_receipt=admission_receipt,
+                            tested_source=source,
                         )
             finally:
                 try:
@@ -11105,7 +11086,7 @@ class ModelHubService:
 
     async def _record_recovery_success(
         self, source_id: str, generation: int | None, *, backend: EventAgent, model_id: str,
-        tested_source: ModelHubSourceConfig | None = None, admission_receipt: str | None = None,
+        tested_source: ModelHubSourceConfig | None = None,
     ) -> None:
         async with self._mutation_lock:
             config = self.store.load()
@@ -11121,39 +11102,34 @@ class ModelHubService:
                     or not any(model.id == model_id and not model.retired for model in source.models)
                 ):
                     return
-                self._source_attempt_identities[source_id] = source_identity(source)
-                mark = getattr(self.adapter, "subscription_renewal_mark", None)
-                if source.kind == "subscription" and callable(mark):
+                blocked = source.state.status in {"needs_action", "error", "cooldown"}
+                updated_source = replace(
+                    source, manual_test_identity=identity_digest(source), verification_pending=None,
+                    state=ModelHubSourceStateConfig(status="standby") if blocked else source.state,
+                )
+                if updated_source != source:
                     try:
-                        await mark(source.id, source.vendor, source.credential_ref, identity_digest(source),
-                                   acknowledge=True, receipt=admission_receipt)
-                    except (OSError, RuntimeError):
-                        # Keep the Source blocked without turning verified inference into a failed RPC.
-                        logger.warning("Could not persist Model Hub renewal acknowledgement")
+                        if not await self._save_runtime_config(config, self._replace_source(config, updated_source)):
+                            return
+                    except (OSError, ModelHubError) as exc:
+                        if isinstance(exc, ModelHubError) and exc.code != "config_recovery":
+                            raise
+                        logger.warning("Could not persist Model Hub manual Test result")
                         return
-            elif not self._settlement_current(source, generation) or source.state.status in {"needs_action", "error"}:
-                return
-            tested_blocker = tested_source is not None and source.state.status in {"needs_action", "error", "cooldown"}
-            verified_pending = tested_source is not None and source.verification_pending == tested_source.verification_pending and bool(source.verification_pending)
-            # A current success outranks every attempt admitted before it.
-            self._latest_source_attempt_generation[source_id] = generation
-            recovered = self.recovery.succeeded(source)
-            lift_blocker = tested_blocker or (recovered and source.state.status == "cooldown")
-            if lift_blocker or verified_pending:
-                updated = self._replace_source(config, replace(
-                    source, state=ModelHubSourceStateConfig(status="standby") if lift_blocker else source.state,
-                    verification_pending=None if verified_pending else source.verification_pending,
-                ))
-                try:
-                    persisted = await self._save_runtime_config(config, updated)
-                    if tested_blocker:
-                        recovered = persisted
-                except OSError:
-                    # Inference is authoritative; the policy remembers exactly
-                    # which stale persisted cooldown must not be imported again.
-                    if tested_blocker:
-                        recovered = False
-                    logger.warning("Could not persist Model Hub recovered state")
+                self._source_attempt_identities[source_id] = source_identity(source)
+                self._latest_source_attempt_generation[source_id] = generation
+                recovered = self.recovery.succeeded(source) or blocked
+            else:
+                if not self._settlement_current(source, generation) or source.state.status in {"needs_action", "error"}:
+                    return
+                self._latest_source_attempt_generation[source_id] = generation
+                recovered = self.recovery.succeeded(source)
+                if recovered and source.state.status == "cooldown":
+                    updated = self._replace_source(config, replace(source, state=ModelHubSourceStateConfig(status="standby")))
+                    try:
+                        await self._save_runtime_config(config, updated)
+                    except OSError:
+                        logger.warning("Could not persist Model Hub recovered state")
             if recovered:
                 self._record_event(
                     agent=backend, kind="recover", model_id=model_id,
@@ -11514,6 +11490,7 @@ class ModelHubService:
         marker = f"vp_{uuid.uuid4().hex}"
         source.verification_pending = marker
         source.credential_generation = marker
+        source.manual_test_identity = None
 
     async def _verify_successful_source(
         self,

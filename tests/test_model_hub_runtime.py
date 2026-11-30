@@ -814,9 +814,7 @@ async def test_v8_renewal_evidence_is_bound_and_closed(tmp_path, monkeypatch):
     assert "never-record-this" not in repr(result)
     row["refresh_error"]["code"] = "untrusted-provider-text"
     assert (await read())[src].provider_code is None
-    row["requires_sign_in"] = False
-    assert await read() == {src: None}  # Affirmative clear on the bound grant.
-    for flag in (None, "true"):
+    for flag in (False, None, "true"):
         row["requires_sign_in"] = flag
         assert await read() == {}
     row["requires_sign_in"] = True

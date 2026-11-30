@@ -2417,6 +2417,7 @@ class ModelHubSourceConfig(ModelHubSnapshotNode):
     # marker: the Source's identity follows it, so an identity never returns to one an earlier credential had, even
     # when OAuth reauthentication keeps the credential's handle. Absent until the first such change.
     credential_generation: Optional[str] = None
+    manual_test_identity: Optional[str] = None
 
     def __post_init__(self) -> None:
         if self.credential_generation is None and self.verification_pending:
@@ -2448,6 +2449,7 @@ class ModelHubSourceConfig(ModelHubSnapshotNode):
             "masked_credential",
             "verification_pending",
             "credential_generation",
+            "manual_test_identity",
         }
         if set(payload) - allowed_fields:
             raise ValueError("Config 'model_hub.sources' contains unknown fields")
@@ -2504,6 +2506,13 @@ class ModelHubSourceConfig(ModelHubSnapshotNode):
             or re.fullmatch(r"vp_[0-9a-f]{32}", verification_pending) is None
         ):
             raise ValueError("Config 'model_hub.sources.verification_pending' must be a verification marker")
+        manual_test_identity = payload.get("manual_test_identity")
+        if manual_test_identity is not None and (
+            not isinstance(manual_test_identity, str)
+            or re.fullmatch(r"sha256:[0-9a-f]{64}", manual_test_identity) is None
+            or supply_channel != "hub" or protocol == "search"
+        ):
+            raise ValueError("Config 'model_hub.sources.manual_test_identity' is invalid")
         credential_generation = payload.get("credential_generation")
         if credential_generation is not None and (
             not isinstance(credential_generation, str)
@@ -2570,6 +2579,7 @@ class ModelHubSourceConfig(ModelHubSnapshotNode):
             masked_credential=masked_credential,
             verification_pending=verification_pending,
             credential_generation=credential_generation,
+            manual_test_identity=manual_test_identity,
         )
 
     def to_payload(self) -> dict:
@@ -2594,6 +2604,8 @@ class ModelHubSourceConfig(ModelHubSnapshotNode):
             payload["client_nonce"] = self.client_nonce
         if self.verification_pending:
             payload["verification_pending"] = self.verification_pending
+        if self.manual_test_identity is not None:
+            payload["manual_test_identity"] = self.manual_test_identity
         if self.credential_generation:
             payload["credential_generation"] = self.credential_generation
         if self.usage is not None:

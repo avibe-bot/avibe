@@ -3839,16 +3839,15 @@ class CLIProxyEngineAdapter:
 
     async def subscription_renewal_mark(
         self, source_id: str, vendor: str, credential_ref: str, identity: str, *, confirm: bool = False,
-        receipt: str | None = None, observed_clear: bool = False, acknowledge: bool = False,
     ) -> bool:
         return await run_owned_in_thread(
             self.state_store.subscription_renewal_mark, credential_ref, source_id=source_id, vendor=vendor,
-            grant_identity=identity, confirm=confirm, receipt=receipt, observed_clear=observed_clear, acknowledge=acknowledge,
+            grant_identity=identity, confirm=confirm,
         )
 
     async def subscription_sign_in_required(
         self, bindings: Mapping[str, tuple[str, str]],
-    ) -> dict[str, SignInRequired | None]:
+    ) -> dict[str, SignInRequired]:
         # Don't let a passive status read enter lifecycle recovery. Only a running,
         # already-admitted generation can have a current renewal report.
         if self.lifecycle is not None and not self.lifecycle.recovered:
@@ -3856,10 +3855,10 @@ class CLIProxyEngineAdapter:
         return await self._running_subscription_failures(bindings)
 
     @engine_operation
-    async def _running_subscription_failures(self, bindings: Mapping[str, tuple[str, str]]) -> dict[str, SignInRequired | None]:
+    async def _running_subscription_failures(self, bindings: Mapping[str, tuple[str, str]]) -> dict[str, SignInRequired]:
         return await run_owned_in_thread(self._read_renewal_failures, bindings)
 
-    def _read_renewal_failures(self, bindings: Mapping[str, tuple[str, str]]) -> dict[str, SignInRequired | None]:
+    def _read_renewal_failures(self, bindings: Mapping[str, tuple[str, str]]) -> dict[str, SignInRequired]:
         client = self.supervisor.client_if_running()
         if client is None:
             return {}
@@ -3888,7 +3887,7 @@ class CLIProxyEngineAdapter:
                 matched.setdefault((provider, name), []).append(row)
         failures = {}
         for key, rows in matched.items():
-            if len(rows) != 1 or len(names[key]) != 1 or type(rows[0].get("requires_sign_in")) is not bool:
+            if len(rows) != 1 or len(names[key]) != 1 or rows[0].get("requires_sign_in") is not True:
                 continue
             source_id = names[key][0]
             vendor, ref = bindings[source_id]
@@ -3897,9 +3896,6 @@ class CLIProxyEngineAdapter:
             if self.state_store.bound_oauth_filename(ref, source_id=source_id, vendor=vendor, auth_provider=provider) != name:
                 continue
             row = rows[0]
-            if row["requires_sign_in"] is False:
-                failures[source_id] = None  # Positive observation of clear, not missing inventory.
-                continue
             error, event = row.get("refresh_error"), row.get("renewal_event")
             code = error.get("code") if isinstance(error, dict) else None
             timestamp = event.get("occurred_at") if isinstance(event, dict) else None
