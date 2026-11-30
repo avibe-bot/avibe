@@ -99,7 +99,7 @@ final class DeviceRequestExactClaimTests: XCTestCase {
             isActive: { true },
             // Only the open instance's poll and catch-up may lease a create.
             presentable: { [weak self] id in self?.open == id },
-            exactPresentable: { [weak self] _ in self?.exactAllows ?? false },
+            exactPresentable: { [weak self] _, _ in self?.exactAllows ?? false },
             manifestBody: { ["capabilities": ["alarm": "authorized"]] },
             now: { [weak self] in self?.clock ?? Date() },
             sleep: { _ in try await Task.sleep(for: .milliseconds(10)) }
@@ -118,7 +118,7 @@ final class DeviceRequestExactClaimTests: XCTestCase {
         let handler = RecordingHandler()
         let loop = makeLoop(handler)
         // Another instance than the open one.
-        let taken = await loop.claimExact(requestID: pending, instanceID: "instance-1")
+        let taken = await loop.claimExact(requestID: pending, instanceID: "instance-1", operation: .alarmCreate)
         XCTAssertTrue(taken)
         let sent = try XCTUnwrap(claims().first)
         XCTAssertEqual(sent.body?["wait_seconds"] as? Int, 0, "a held poll would mark the link live")
@@ -135,12 +135,12 @@ final class DeviceRequestExactClaimTests: XCTestCase {
         let handler = RecordingHandler()
         let loop = makeLoop(handler)
         exactAllows = false
-        let refused = await loop.claimExact(requestID: pending, instanceID: "instance-1")
+        let refused = await loop.claimExact(requestID: pending, instanceID: "instance-1", operation: .alarmCreate)
         XCTAssertFalse(refused)
         XCTAssertEqual(claims().last?.body?["allow_create"] as? Bool, false)
         XCTAssertTrue(handler.claims.isEmpty, "not leased: nothing is held for a decision nobody can see")
         exactAllows = true
-        let taken = await loop.claimExact(requestID: pending, instanceID: "instance-1")
+        let taken = await loop.claimExact(requestID: pending, instanceID: "instance-1", operation: .alarmCreate)
         XCTAssertTrue(taken)
         XCTAssertEqual(claims().last?.body?["allow_create"] as? Bool, true)
     }
@@ -150,7 +150,7 @@ final class DeviceRequestExactClaimTests: XCTestCase {
         exactAllows = false
         let handler = RecordingHandler()
         let loop = makeLoop(handler)
-        let taken = await loop.claimExact(requestID: pending, instanceID: "instance-1")
+        let taken = await loop.claimExact(requestID: pending, instanceID: "instance-1", operation: .alarmCancel)
         XCTAssertTrue(taken)
         XCTAssertEqual(claims().last?.body?["allow_create"] as? Bool, false)
         try await eventually { handler.claims.map(\.operation) == [.alarmCancel] }
@@ -164,7 +164,7 @@ final class DeviceRequestExactClaimTests: XCTestCase {
         // The instance holds another request (a different alarm's removal),
         // and the notification names one it does not hold.
         held = [other: ("alarm.cancel", "lease-2")]
-        let taken = await loop.claimExact(requestID: pending, instanceID: "instance-1")
+        let taken = await loop.claimExact(requestID: pending, instanceID: "instance-1", operation: .alarmCreate)
         XCTAssertFalse(taken)
         XCTAssertTrue(handler.claims.isEmpty)
         XCTAssertEqual(claims().count, 1, "it asked for its own ID alone and never drained the other")
@@ -180,7 +180,7 @@ final class DeviceRequestExactClaimTests: XCTestCase {
                 "requests": [self.claimBody(id: self.other, operation: "alarm.cancel", lease: "lease-2")],
             ], retryAfter: nil)
         }
-        let mismatched = await loop.claimExact(requestID: pending, instanceID: "instance-1")
+        let mismatched = await loop.claimExact(requestID: pending, instanceID: "instance-1", operation: .alarmCreate)
         XCTAssertFalse(mismatched)
         try await Task.sleep(for: .milliseconds(50))
         XCTAssertTrue(handler.claims.isEmpty)
@@ -190,14 +190,14 @@ final class DeviceRequestExactClaimTests: XCTestCase {
         let handler = SettlingHandler()
         let loop = makeLoop(handler)
         held = [pending: ("alarm.cancel", "lease-9")]
-        let first = await loop.claimExact(requestID: pending, instanceID: "instance-1")
+        let first = await loop.claimExact(requestID: pending, instanceID: "instance-1", operation: .alarmCancel)
         XCTAssertTrue(first)
         try await eventually { handler.finished == 1 }
 
         // The instance has the request settled (withdrawn or done): it holds
         // nothing for it any more.
         held = [:]
-        let old = await loop.claimExact(requestID: pending, instanceID: "instance-1")
+        let old = await loop.claimExact(requestID: pending, instanceID: "instance-1", operation: .alarmCancel)
         XCTAssertFalse(old)
         XCTAssertEqual(handler.handled, 1, "an old tap does not act again")
         XCTAssertEqual(claims().filter { ($0.body?["request_id"] as? String) == pending }.count, 2)
@@ -212,7 +212,7 @@ final class DeviceRequestExactClaimTests: XCTestCase {
         channel.respond = { request in
             request.path == .result ? DeviceChannelResponse(status: 503, body: nil, retryAfter: 1) : try base(request)
         }
-        let first = await loop.claimExact(requestID: pending, instanceID: "instance-1")
+        let first = await loop.claimExact(requestID: pending, instanceID: "instance-1", operation: .alarmCancel)
         XCTAssertTrue(first)
         try await eventually { handler.finished == 1 }
         try await Task.sleep(for: .milliseconds(20))
@@ -220,7 +220,7 @@ final class DeviceRequestExactClaimTests: XCTestCase {
         XCTAssertEqual(kept.leaseToken, "lease-9")
 
         clock = clock.addingTimeInterval(5)
-        let again = await loop.claimExact(requestID: pending, instanceID: "instance-1")
+        let again = await loop.claimExact(requestID: pending, instanceID: "instance-1", operation: .alarmCancel)
         XCTAssertFalse(again, "the instance honours the exclusion of a lease already settled here")
         XCTAssertEqual(claims().last?.body?["exclude"] as? [String], ["lease-9"])
         XCTAssertEqual(handler.handled, 1)
@@ -230,10 +230,10 @@ final class DeviceRequestExactClaimTests: XCTestCase {
         let handler = RecordingHandler()
         handler.holds = true
         let loop = makeLoop(handler)
-        let first = await loop.claimExact(requestID: pending, instanceID: "instance-1")
+        let first = await loop.claimExact(requestID: pending, instanceID: "instance-1", operation: .alarmCreate)
         XCTAssertTrue(first)
         try await eventually { handler.claims.count == 1 }
-        let duplicate = await loop.claimExact(requestID: pending, instanceID: "instance-1")
+        let duplicate = await loop.claimExact(requestID: pending, instanceID: "instance-1", operation: .alarmCreate)
         XCTAssertFalse(duplicate)
         XCTAssertEqual(claims().last?.body?["exclude"] as? [String], ["lease-1"], "the lease being shown is excluded")
         XCTAssertEqual(handler.claims.count, 1)
@@ -245,7 +245,7 @@ final class DeviceRequestExactClaimTests: XCTestCase {
         // the handler hands it back unsettled.
         let handler = RecordingHandler()
         let loop = makeLoop(handler)
-        let first = await loop.claimExact(requestID: pending, instanceID: "instance-1")
+        let first = await loop.claimExact(requestID: pending, instanceID: "instance-1", operation: .alarmCreate)
         XCTAssertTrue(first)
         try await eventually { handler.finished == 1 }
         try await Task.sleep(for: .milliseconds(20))
@@ -257,11 +257,43 @@ final class DeviceRequestExactClaimTests: XCTestCase {
         XCTAssertEqual(claims().count > before, true)
         XCTAssertEqual(catchUp?.body?["exclude"] as? [String], ["lease-1"])
         // ... but the tap, which names it, does, with the same token still valid.
-        let tapped = await loop.claimExact(requestID: pending, instanceID: "instance-1")
+        let tapped = await loop.claimExact(requestID: pending, instanceID: "instance-1", operation: .alarmCreate)
         XCTAssertTrue(tapped, "the banner's tap is not stranded by the hold-back")
         XCTAssertEqual(claims().last?.body?["exclude"] as? [String], [])
         try await eventually { handler.claims.count == 2 }
         XCTAssertEqual(handler.claims.map(\.leaseToken), ["lease-1", "lease-1"])
+    }
+
+    func testAClaimOfAnotherOperationThanTheNotificationNamedIsNotActedOn() async throws {
+        // The notification said a create; the instance holds a removal for that ID.
+        held = [pending: ("alarm.cancel", "lease-9")]
+        let handler = RecordingHandler()
+        let loop = makeLoop(handler)
+        let taken = await loop.claimExact(requestID: pending, instanceID: "instance-1", operation: .alarmCreate)
+        XCTAssertFalse(taken)
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertTrue(handler.claims.isEmpty)
+    }
+
+    func testTheGateIsAskedAboutTheNotificationsOperation() async throws {
+        var asked: [DeviceRequestOperation] = []
+        let handler = RecordingHandler()
+        let loop = DeviceRequestLoop(
+            links: links, client: channel, route: { _ in .normal }, results: results,
+            accountID: { "account-1" }, openInstanceID: { nil }, isActive: { true },
+            presentable: { _ in false },
+            exactPresentable: { _, operation in asked.append(operation); return operation == .reminderCreate },
+            manifestBody: { [:] }, now: { Date(timeIntervalSince1970: 1_000_000) },
+            sleep: { _ in try await Task.sleep(for: .milliseconds(10)) }
+        )
+        loop.register(handler)
+        held = [pending: ("reminder.create", "lease-3")]
+        let reminder = await loop.claimExact(requestID: pending, instanceID: "instance-1", operation: .reminderCreate)
+        XCTAssertTrue(reminder)
+        held = [pending: ("health.connect", "lease-4")]
+        let health = await loop.claimExact(requestID: pending, instanceID: "instance-1", operation: .healthConnect)
+        XCTAssertFalse(health, "Health connect has its own gate: it needs its instance open")
+        XCTAssertEqual(asked, [.reminderCreate, .healthConnect])
     }
 
     func testNothingIsAskedForAnUnsafeIDOrAnUnlinkedInstance() async throws {

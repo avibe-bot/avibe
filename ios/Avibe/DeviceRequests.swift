@@ -428,9 +428,10 @@ final class DeviceRequestLoop {
     private let openInstanceID: @MainActor () -> String?
     private let isActive: @MainActor () -> Bool
     private let presentable: @MainActor (String) -> Bool
-    /// Whether an exact claim may lease a create for this instance: a
-    /// notification named it, so the instance need not be the open one.
-    private let exactPresentable: @MainActor (String) -> Bool
+    /// Whether an exact claim of this operation may lease new work for this
+    /// instance: a notification named it, so the instance need not be the
+    /// open one for a schedule decision.
+    private let exactPresentable: @MainActor (String, DeviceRequestOperation) -> Bool
     private let manifestBody: @MainActor () -> [String: Any]
     private let now: () -> Date
     private let sleep: (Duration) async throws -> Void
@@ -497,7 +498,7 @@ final class DeviceRequestLoop {
         openInstanceID: @escaping @MainActor () -> String?,
         isActive: @escaping @MainActor () -> Bool,
         presentable: @escaping @MainActor (String) -> Bool,
-        exactPresentable: (@MainActor (String) -> Bool)? = nil,
+        exactPresentable: (@MainActor (String, DeviceRequestOperation) -> Bool)? = nil,
         manifestBody: @escaping @MainActor () -> [String: Any],
         now: @escaping () -> Date = Date.init,
         sleep: @escaping (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
@@ -510,7 +511,7 @@ final class DeviceRequestLoop {
         self.openInstanceID = openInstanceID
         self.isActive = isActive
         self.presentable = presentable
-        self.exactPresentable = exactPresentable ?? presentable
+        self.exactPresentable = exactPresentable ?? { instanceID, _ in presentable(instanceID) }
         self.manifestBody = manifestBody
         self.now = now
         self.sleep = sleep
@@ -764,15 +765,18 @@ final class DeviceRequestLoop {
     /// regardless. A lease it takes and the handler hands back unsettled is
     /// not held back from the next exact claim of the same ID, so a banner
     /// that follows a decision that did not come up leaves it claimable by
-    /// the tap. True only when it was handed to its handler.
-    func claimExact(requestID: String, instanceID: String) async -> Bool {
+    /// the tap. `operation` is the notification's: the gate depends on it
+    /// and the claim must be of it. True only when it was handed to its handler.
+    func claimExact(requestID: String, instanceID: String, operation: DeviceRequestOperation? = nil) async -> Bool {
         guard requestID.hasPrefix("dreq_") || requestID.hasPrefix("ssr_") || requestID.hasPrefix("mreq_"),
               DeviceRequestClaim.validIdentifier(requestID) != nil,
               let accountID = accountID(),
               let link = links.use(accountID: accountID, instanceID: instanceID),
               stopped[instanceID]?.bearer != link.bearer,
-              let claims = await claim(link, wait: 0, allowCreate: exactPresentable(instanceID), requestID: requestID),
-              let exact = claims.first(where: { $0.id == requestID })
+              let claims = await claim(link, wait: 0, allowCreate: operation.map { exactPresentable(instanceID, $0) } ?? presentable(instanceID), requestID: requestID),
+              // Exactly the request named, of the operation the notification
+              // named: anything else the instance answers with is not acted on.
+              let exact = claims.first(where: { $0.id == requestID && (operation == nil || $0.operation == operation) })
         else {
             return false
         }
