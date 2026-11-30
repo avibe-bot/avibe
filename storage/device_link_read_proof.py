@@ -68,7 +68,7 @@ def producing_link(reg, scope, subject, mid):
     from storage.models import device_channel_observations
     owner = registry.Owner(scope[2], scope[0], subject, scope[1])
     execute = getattr(reg, 'exec_driver_sql', None) or reg.execute
-    if execute('SELECT 1 FROM state_meta WHERE key IN (?,?)', (sources.ERASE_ROOT, sources.erase_key(scope[0]))).fetchone():
+    if execute('SELECT 1 FROM state_meta WHERE key IN (?,?,?)', (sources.ERASE_ROOT, sources.WITHDRAW_ROOT, sources.erase_key(scope[0]))).fetchone():
         return None
     table = device_channel_observations.name
     if not execute(f'SELECT 1 FROM {table} WHERE binding=? AND instance_id=? AND subject=? AND pairing_epoch=? AND applied>0',
@@ -89,7 +89,7 @@ def producing_link(reg, scope, subject, mid):
                 'AND binding=? AND subject=? AND device_id=? AND cleanup_pending IS NULL AND linked_at IS NOT NULL',
                 (mid, owner.binding, g['account'], g['device'])).fetchone()):
         return None
-    return row
+    return {**row, 'published_identity': sources.data.encode(g)}
 
 
 def _grant_key(row):
@@ -200,7 +200,10 @@ def _stage(reservation, subject, store, observed):
             if producer and not proof._pending(reg, mid):
                 with store.transaction(read_only=True, timeout=0) as db:
                     dev = store.read_enrollment(db)
-                    if dev and (dev['id'], dev['instance_id'], dev['owner_subject']) == (mid, scope[0], subject):
+                    if (dev and (dev['id'], dev['instance_id'], dev['owner_subject']) == (mid, scope[0], subject)
+                            and db.execute('SELECT 1 FROM channel_health_proposals p JOIN devices d ON d.id=? '
+                                           'WHERE p.id=? AND p.identity=? AND p.applied=1 AND p.metrics=d.metrics',
+                                           (mid, producer['grant_id'], producer['published_identity'])).fetchone()):
                         candidate = dict(device=mid, grant=dev['grant'], channel_grant=_grant_key(producer),
                                          intent=proof._intent_generation(reg, mid), association=proof._association(reg, mid))
         # An outage can retain only the original deadline and exact authority.

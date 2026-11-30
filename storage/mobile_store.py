@@ -1152,7 +1152,13 @@ class MobileStore:
                 if proof:
                     proof.check_producer(conn, device)
                     if window is not None:
-                        start, end = window(self._calendar_today(conn))
+                        zone = getattr(proof, 'source_zone', None)
+                        if zone:
+                            from zoneinfo import ZoneInfo
+                            today = datetime.fromisoformat(_now()).astimezone(ZoneInfo(zone)).date()
+                        else:
+                            today = self._calendar_today(conn)
+                        start, end = window(today)
                     first, last = day(start), day(end)
                     selected = health_reads.grouping(by, (last - first).days + 1)
                 if not device:

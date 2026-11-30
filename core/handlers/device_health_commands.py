@@ -63,9 +63,12 @@ def request_hint(ctx,rid):
         admission = health.admitted(ctx)
     with admission, config_file_lock(), devices._preflight_read() as reg:
         scope = schedule._command_scope()
-        if ctx.authority.is_remote and ctx.authority.instance_id != scope[0]:
+        if (schedule.links.device_registry.binding_retired(reg, scope[1])
+                or (ctx.authority.is_remote and ctx.authority.instance_id != scope[0])):
             raise MobileError('instance_access_forbidden',403)
         health._session(reg,ctx)
+        if not schedule._local_links(reg, *scope, int(schedule.time.time())):
+            raise MobileError('device_unavailable',409)
         marker = schedule._incarnation(reg)
         if marker is None:
             return None

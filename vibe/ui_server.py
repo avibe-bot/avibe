@@ -10484,9 +10484,18 @@ def device_function(device_id):
                 result = {'function':feature}
             else:
                 result = device_catalog.change(conn,viewer,*scope,device_id,kind,request.json['on'] if request.method=='PUT' else False,now,health_identity=health_identity)
+                if channel_health:
+                    from storage import device_health_retirement as retire
+                    obligation = retire.pending_withdrawal(conn)
         if channel_health:
             from core.handlers.device_health_transaction import changed
-            changed()
+            from core.mobile_health_contract import MobileError
+            try:
+                retire.finish_withdrawal(obligation)
+            except MobileError as exc:
+                raise DeviceError(exc.code, exc.status) from None
+            finally:
+                changed()
         return jsonify(result)
     except DeviceError as exc:
         return jsonify({'error':exc.code}),exc.status

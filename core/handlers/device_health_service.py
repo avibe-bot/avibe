@@ -1,7 +1,7 @@
 """Health command admission. Never use a scheduling witness to establish consent."""
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from datetime import timedelta
 import os
 import sqlite3
@@ -27,9 +27,14 @@ def admitted(ctx):
     active = current_invocation_authority()
     if not isinstance(ctx, schedule.Invocation) or active is not None and active != ctx.authority:
         raise MobileError('health_owner_session_required', 403)
-    with admitted_health_command(ctx.authority):
+    with ExitStack() as admission:
+        with config_file_lock() if ctx.authority.is_remote else nullcontext():
+            admission.enter_context(admitted_health_command(ctx.authority))
+            expected = devices._scope(V2Config.load()) if ctx.authority.is_remote else None
+            if expected and expected[0] != ctx.authority.instance_id:
+                raise MobileError('health_owner_session_required',403)
         try:
-            yield
+            yield expected
         except (sqlite3.Error, OSError):
             raise MobileError('private_storage_unavailable', 503) from None
         except SQLAlchemyError:
@@ -40,14 +45,22 @@ def _caller():
     return os.environ.get('AVIBE_AGENT_NAME') or os.environ.get('AVIBE_CALLER_BACKEND') or 'local'
 
 
+def _check_scope(expected, actual):
+    if expected is not None and expected != actual:
+        raise MobileError('health_owner_session_required',403)
+
+
 def _session(reg, ctx):
     schedule._session(reg, ctx.session_id, ctx.authority)
 
 
-def _preflight(ctx, *, connect=False, device=None):
+def _preflight(ctx, *, connect=False, device=None, expected=None):
     with config_file_lock(), devices._preflight_read() as reg:
+        if expected is not None:
+            _check_scope(expected, devices._scope(V2Config.load()))
         _session(reg, ctx)
         intent = retire.pending(reg)
+        withdrawal = retire.pending_withdrawal(reg)
         if connect:
             scope = devices._scope(V2Config.load())
             if ctx.authority.is_remote and ctx.authority.instance_id != scope[0]:
@@ -63,6 +76,7 @@ def _preflight(ctx, *, connect=False, device=None):
                        data.stored_manifest(r).get('capabilities',{}).get('health') == 'available' for r in selected):
                 raise MobileError('device_unavailable',409)
     retire.finish_erase(intent)
+    retire.finish_withdrawal(withdrawal)
 
 
 def _prepare(reg, owner, *, create):
@@ -97,7 +111,9 @@ def _source(reg, owner, store, now):
             raise MobileError('instance_eligibility_unavailable', 503)
         if src.grant:
             queue.require_incarnation(private, queue.marker_identity(schedule._incarnation(reg)))
-            data.activate(private, src.grant, src.link, now)
+            # Queue creation uses fractional seconds. The registry's integer
+            # activity stamp can predate a request created in this same second.
+            data.activate(private, src.grant, src.link, time.time())
         elif src.legacy:
             if not sources.legacy_device(reg, private, owner, src.legacy, now, allow_ended=True):
                 return sources.end_legacy(reg,owner,src.legacy,now)
@@ -110,6 +126,7 @@ class LiveRead:
     """Released optimistic reducer and final private audit, without an optional schedule witness."""
     def __init__(self, owner, src, dev, started):
         self.owner, self.src, self.dev, self.started = owner, src, dev, started
+        self.source_zone = data.stored_manifest(src.link).get('timezone') if src.grant else None
         self.source_device = ((src.grant.device, src.link['display_name'] or 'iPhone') if src.grant else None)
 
     def check_external(self):
@@ -121,6 +138,8 @@ class LiveRead:
             if current.stamp != self.src.stamp or proof._pending(reg,self.dev['id']) or proof._retired(reg,o.binding):
                 raise MobileError('instance_eligibility_unavailable', 503)
             if current.grant:
+                if data.stored_manifest(current.link).get('timezone') != self.source_zone:
+                    raise MobileError('health_read_changed',503)
                 self.source_device = (current.grant.device, current.link['display_name'] or 'iPhone')
             elif current.legacy:
                 sources._association(reg,o,current.legacy['account'],current.legacy['device'],self.dev['id'])
@@ -144,12 +163,17 @@ class LiveRead:
         self._age()
 
 
-def _read(ctx, operation, *, status=False):
-    _preflight(ctx)
-    cached = proof.local_result(operation)
+def _read(ctx, operation, expected, *, status=False):
+    _preflight(ctx, expected=expected)
+    def cached_read(store, admission):
+        instance, pairing, binding = admission.record['scope']
+        _check_scope(expected, (instance,binding,pairing))
+        return operation(store,admission)
+    cached = proof.local_result(cached_read)
     if cached is not None:
         return cached
     with devices._live_transaction() as (reg,owner,now,started):
+        _check_scope(expected, (owner.instance,owner.binding,owner.pairing_epoch))
         _session(reg,ctx)
         store = _prepare(reg,owner,create=False)
         src = _source(reg,owner,store,now)
@@ -175,8 +199,8 @@ def status(ctx):
             result['device'] = {**result['device'], 'id':device, 'name':name or result['device']['name']}
         return {'read_allowed': True, **result}
     try:
-        with admitted(ctx):
-            return _read(ctx,snapshot,status=True)
+        with admitted(ctx) as expected:
+            return _read(ctx,snapshot,expected,status=True)
     except MobileError as error:
         if error.code not in {'instance_eligibility_unavailable','instance_not_eligible','registry_unavailable','private_storage_unavailable',
                               'contract_unsupported','health_read_changed'}:
@@ -198,29 +222,35 @@ def read(ctx,names,*,period=None,start=None,end=None,by=None,max_age=None):
             raise MobileError('invalid_window')
         last = today - timedelta(days=int(period == 'yesterday'))
         return (last - timedelta(days=periods[period]-1)).isoformat(), last.isoformat()
-    with admitted(ctx):
+    with admitted(ctx) as expected:
         names = metrics(names)
         return _read(ctx, lambda store, admission: store.read(names,None,None,caller=_caller(),session_id=ctx.session_id,
-                     by=by,max_age=max_age,proof=admission,window=window))
+                     by=by,max_age=max_age,proof=admission,window=window), expected)
 
 
 def disconnect(ctx, *, device=None):
-    with admitted(ctx), retire.writer() as reg:
-        _session(reg,ctx)
-        scope = devices._scope(V2Config.load())
-        owner = retire.observed_owner(reg,scope)
-        result = retire.withdraw(reg,owner,scope=scope,device=device,session=ctx.session_id,caller=_caller())
+    with admitted(ctx) as expected:
+        with retire.writer() as reg:
+            _session(reg,ctx)
+            scope = devices._scope(V2Config.load())
+            _check_scope(expected, scope)
+            owner = retire.observed_owner(reg,scope)
+            result = retire.withdraw(reg,owner,scope=scope,device=device,session=ctx.session_id,caller=_caller())
+            obligation = retire.pending_withdrawal(reg) if 'reason' not in result else None
+        retire.finish_withdrawal(obligation)
     if result.get('reason') != 'not_source':
         tx.changed()
     return result
 
 
 def erase(ctx, *, device=None):
-    with admitted(ctx):
+    with admitted(ctx) as expected:
         if device is not None:
             raise MobileError('invalid_payload')
         with retire.writer() as reg:
             _session(reg,ctx)
+            if expected is not None:
+                _check_scope(expected, devices._scope(V2Config.load()))
             intent = retire.begin_erase(reg,caller=_caller(),session=ctx.session_id)
         retire.finish_erase(intent)
     tx.changed()

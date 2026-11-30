@@ -110,7 +110,8 @@ def next_wake(now, *, defer_cleanup=False):
     """Read only scheduling metadata. An absent store or pre-channel schema needs no job."""
     from storage import device_health_retirement as retire
     with get_cached_sqlite_engine().connect() as registry:
-        if retire.pending(registry) is not None or (not defer_cleanup and retire.cleanup_due(registry)):
+        if (retire.pending(registry) is not None or retire.pending_withdrawal(registry) is not None
+                or (not defer_cleanup and retire.cleanup_due(registry))):
             return now
         marker = service._incarnation(registry)
         if marker is None:
@@ -290,14 +291,22 @@ def recover(request_store):
     from storage import device_health_retirement as retire
     with get_cached_sqlite_engine().connect() as reg:
         pending = retire.pending(reg)
-    retire.finish_erase(pending)
-    deferred = retire.finish_cleanup()
+        withdrawal = retire.pending_withdrawal(reg)
+    health_unavailable = False
+    try:
+        retire.finish_erase(pending)
+        retire.finish_withdrawal(withdrawal)
+    except MobileError:
+        # The Health decision stays fenced. Scheduling proves its own queue
+        # incarnation below; a Health-only file mismatch is not its refusal.
+        health_unavailable = True
+    deferred = False if health_unavailable else retire.finish_cleanup()
     now = time.time()
     due = next_wake(now)
     if due is None or due > now:
         return due, False
     caller = service.Invocation(None, instance_owner_context())
-    delivered = health_unavailable = False
+    delivered = False
     for hint in _maintain(now):
         if hint['health'] and health_unavailable:
             continue

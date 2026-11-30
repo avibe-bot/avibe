@@ -281,6 +281,11 @@ class ReadAdmission:
                 if not evidence or _slot() != record or _age(record) is None:
                     raise _Miss
                 if enabled:
+                    from storage.device_health_data import stored_manifest
+                    zone = stored_manifest(evidence).get('timezone')
+                    if hasattr(self, 'source_zone') and self.source_zone != zone:
+                        raise _Miss  # do not audit a window reduced in the previous zone
+                    self.source_zone = zone
                     self.source_device = (evidence['device_id'], evidence['display_name'] or 'iPhone')
 
     def check_producer(self, db, device):

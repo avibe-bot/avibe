@@ -119,12 +119,12 @@ def _checked_identity(store, *, retire, service_sweep):
                 or pairing_epoch(current) != pairing_epoch(config) or device_binding(current) != device_binding(config)):
             raise owner_unavailable("cloud_unavailable")
         if channel and ticket is not None:
-            if not identity['owner_subject'] or not 0 <= suspend_elapsed()-started < 180:
+            if not identity['owner_subject']:
                 raise owner_unavailable('cloud_unavailable')
             owner = registry.Owner(binding, instance, identity['owner_subject'], pairing_epoch(current))
             with retirement.writer() as reg:
                 accepted = registry.observe(reg, owner, ticket, int(time.time()))
-            if not accepted:
+            if not accepted or not 0 <= suspend_elapsed()-started < 180:
                 raise owner_unavailable('cloud_unavailable')
             if reservation:
                 from storage.device_link_read_proof import publish_base

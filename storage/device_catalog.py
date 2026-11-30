@@ -77,7 +77,38 @@ def snapshot(conn, viewer, instance, owner_email, now, *, paths=None, health_ide
                     existing["data"] = sorted(set(existing["data"]) | set(func["data"]))
                     if func.get("syncedAt", "") > existing.get("syncedAt", ""):
                         existing["syncedAt"] = func["syncedAt"]
+    if owner and health_scope.get('owner_subject') and health_scope.get('id') == instance:
+        _published_health(conn, rows, active_ids, viewer, instance, owner_email, health_scope, now)
     return rows, active_ids, unlinked
+
+
+def _published_health(conn, rows, active, viewer, instance, owner_email, identity, now):
+    """Consent is published before the first private enrollment row exists."""
+    from core import device_channel_release
+    if not device_channel_release.SHIPS_V1:
+        return
+    from config.v2_config import V2Config
+    from core.handlers.devices import _scope
+    from core.mobile_health_contract import MobileError
+    from storage import device_health_retirement as retire, device_health_source as sources
+    try:
+        scope = _scope(V2Config.load())
+        if scope[:2] != (instance, viewer[0]):
+            return
+        owner = retire.observed_owner(conn, scope)
+        if owner is None or owner.subject != identity['owner_subject']:
+            return
+        grant = sources.current(conn, owner, now).grant
+    except MobileError:
+        return  # no new Settings authority on unavailable evidence
+    row = rows.get(grant.device) if grant else None
+    if (not row or row['push_only'] or not row['account'] or row['account']['subject'] != grant.account
+            or not _owns_health(row, viewer, owner_email, identity)):
+        return
+    if grant.mobile not in active.setdefault(grant.device, []):
+        active[grant.device].append(grant.mobile)
+    if not any(f['kind'] == 'health' for f in row['functions']):
+        row['functions'].append({'kind':'health', 'on':True, 'data':[], 'can_change':True})
 
 
 def _channel_withdraw(conn, instance, binding, *, device=None, mobile=None):
@@ -120,8 +151,8 @@ def change(conn, viewer, instance, owner_email, device, kind, on, now, *, health
     if feature is None or not feature["can_change"]:
         raise DeviceError("device_enrollment_required", 409)
     if kind == "health":
-        for mid in active[device]:
-            if not _channel_withdraw(conn,instance,viewer[0],device=device,mobile=mid):
+        if not _channel_withdraw(conn,instance,viewer[0],device=device):
+            for mid in active[device]:
                 MobileStore(existing_only=True).revoke(device_id=mid, caller="devices")
         return {"function": {"kind": "health", "on": False, "data": [], "can_change": False}}
     gates.preference(conn, viewer[0], row["account"]["subject"], device, **{kind + "_on": int(on)})

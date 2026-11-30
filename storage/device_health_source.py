@@ -33,6 +33,8 @@ def valid_digest(value):
 
 # One registry accompanies one private Health file, even when the binding changes.
 ERASE_ROOT = 'device.health.erase-root.v1'
+WITHDRAW_ROOT = 'device.health.withdraw-root.v1'
+SLOT_PREFIX = 'device.health.source.v1:'
 
 
 def erase_key(instance):
@@ -43,7 +45,7 @@ def erase_key(instance):
 def admit(reg, owner):
     if not device_channel_release.SHIPS_V1:
         raise MobileError('not_found', 404)
-    if reg.scalar(select(state_meta.c.key).where(state_meta.c.key.in_((ERASE_ROOT, erase_key(owner.instance))))):
+    if reg.scalar(select(state_meta.c.key).where(state_meta.c.key.in_((ERASE_ROOT, WITHDRAW_ROOT, erase_key(owner.instance))))):
         raise MobileError('instance_eligibility_unavailable', 503)
     obs = registry.observations.c
     if not reg.scalar(select(obs.applied).where(obs.binding == owner.binding, obs.instance_id == owner.instance,
@@ -52,7 +54,7 @@ def admit(reg, owner):
 
 
 def _slot_key(owner):
-    return 'device.health.source.v1:' + fingerprint(owner.instance,owner.binding,owner.pairing_epoch,owner.subject)
+    return SLOT_PREFIX + fingerprint(owner.instance,owner.binding,owner.pairing_epoch,owner.subject)
 
 
 def _interval_key(owner):
@@ -92,6 +94,19 @@ def take_displacement(reg, owner, link):
                                                 state_meta.c.value_json == data.encode(stamp))).rowcount == 1
 
 
+def published_grant(value):
+    grant = data.Grant(**value['grant'])
+    if (not all(isinstance(v,str) and v for v in (grant.instance,grant.binding,grant.pairing,
+                grant.owner,grant.account,grant.device)) or not re.fullmatch('mdev_[a-f0-9]{32}',grant.mobile)
+            or not registry.usable_epoch(grant.epoch) or not registry.usable_epoch(grant.id)
+            or not valid_digest(grant.proposal_digest) or type(grant.revision) is not int or grant.revision < 1):
+        raise ValueError
+    if value['replay'] is not None and (not isinstance(value['replay'], list) or len(value['replay']) != 2
+            or not all(re.fullmatch('[a-f0-9]{64}',v) for v in value['replay'])):
+        raise ValueError
+    return grant
+
+
 def slot(reg, owner):
     execute = getattr(reg, 'exec_driver_sql', None) or reg.execute
     item = execute('SELECT value_json FROM state_meta WHERE key=?', (_slot_key(owner),)).fetchone()
@@ -100,16 +115,9 @@ def slot(reg, owner):
     try:
         value = json.loads(item[0])
         if value['kind'] == 'grant':
-            grant = data.Grant(**value['grant'])
-            if ((grant.instance,grant.binding,grant.pairing,grant.owner) != (
-                    owner.instance,owner.binding,owner.pairing_epoch,owner.subject) or
-                    not all(isinstance(v,str) and v for v in (grant.account,grant.device)) or
-                    not re.fullmatch('mdev_[a-f0-9]{32}',grant.mobile) or not registry.usable_epoch(grant.epoch) or
-                    not registry.usable_epoch(grant.id) or not valid_digest(grant.proposal_digest) or
-                    type(grant.revision) is not int or grant.revision < 1):
-                raise ValueError
-            if value['replay'] is not None and (not isinstance(value['replay'], list) or len(value['replay']) != 2
-                    or not all(re.fullmatch('[a-f0-9]{64}',v) for v in value['replay'])):
+            grant = published_grant(value)
+            if (grant.instance,grant.binding,grant.pairing,grant.owner) != (
+                    owner.instance,owner.binding,owner.pairing_epoch,owner.subject):
                 raise ValueError
         elif value['kind'] in {'legacy', 'ended_legacy'}:
             if not (re.fullmatch('mdev_[a-f0-9]{32}',value['mobile']) and re.fullmatch('[a-f0-9]{64}',value['digest'])
