@@ -9,6 +9,7 @@ import subprocess
 import sys
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -64,6 +65,7 @@ finally:
     assert observer() == 'free'
 
 
+@pytest.mark.skipif(os.name != 'posix', reason='Unix process-owned record locks')
 def test_first_construction_publishes_only_after_raw_close(tmp_path, monkeypatch):
     path = tmp_path / 'private' / 'mobile.sqlite3'
     start = threading.Barrier(3)
@@ -98,6 +100,32 @@ def test_first_construction_publishes_only_after_raw_close(tmp_path, monkeypatch
         with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as hint:
             hint.execute('PRAGMA user_version').fetchone()
         assert all(os.path.samestat(public, call.result(timeout=10)) for call in constructors)
+
+
+def test_windows_keeps_released_read_write_open_for_admission(tmp_path, monkeypatch):
+    # Exercise the Windows branch on every host, without pretending Unix has
+    # NTFS ACLs. Denial at the data open must still be a constructor 503.
+    from storage import mobile_store_file
+
+    path = tmp_path / 'private' / 'mobile.sqlite3'
+    windows = SimpleNamespace(**vars(os))
+    windows.name = 'nt'
+    calls = []
+
+    def data_open(target, flags, mode):
+        assert target == path
+        calls.append((flags, mode))
+        if len(calls) == 2:
+            raise PermissionError('data access denied')
+        return os.open(target, flags, mode)
+
+    windows.open = data_open
+    monkeypatch.setattr(mobile_store_file, 'os', windows)
+    MobileStore(path)
+    with pytest.raises(MobileError, match='private_storage_unavailable') as caught:
+        MobileStore(path, existing_only=True)
+    flags = os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0)
+    assert calls == [(os.O_CREAT | flags, 0o600), (flags, 0o600)] and caught.value.status == 503
 
 
 @pytest.mark.skipif(os.name != 'posix', reason='POSIX permission bits')

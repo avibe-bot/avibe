@@ -1,6 +1,7 @@
-"""Admit the Health database without opening its inode outside SQLite."""
+"""Admit the Health database without disturbing SQLite's locks."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 import errno
 import os
 from pathlib import Path
@@ -10,13 +11,44 @@ import sys
 import tempfile
 
 from core.mobile_health_contract import MobileError
+from storage.lock import MigrationFileLock
 
 
-def _private_mode(info: os.stat_result, mode: int) -> bool:
-    # On Windows chmod only controls the read-only attribute, not the ACL.
+@contextmanager
+def store_file_admission(path: Path, *, existing_only: bool):
     if os.name == 'nt':
-        return bool(info.st_mode & stat.S_IWRITE)
-    return stat.S_IMODE(info.st_mode) == mode
+        # SQLite's Windows VFS uses LockFileEx on its own handle. Closing a
+        # separate handle cannot cancel those locks. Keep released admission:
+        # the actual O_RDWR open checks data access against the Windows ACL.
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if path.parent.is_symlink() or not path.parent.is_dir():
+            raise MobileError("private_storage_unavailable", 503)
+        path.parent.chmod(0o700)
+        with MigrationFileLock(path.with_suffix(".migration.lock")):
+            try:
+                if path.is_symlink():
+                    raise MobileError("private_storage_unavailable", 503)
+                fd = os.open(path, (0 if existing_only else os.O_CREAT) | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+                try:
+                    if not stat.S_ISREG(os.fstat(fd).st_mode) or os.fstat(fd).st_nlink != 1:
+                        raise MobileError("private_storage_unavailable", 503)
+                    if hasattr(os, "fchmod"):
+                        os.fchmod(fd, 0o600)
+                    else:
+                        # Windows Python before 3.13 lacks descriptor chmod.
+                        path.chmod(0o600)
+                finally:
+                    os.close(fd)
+            except OSError:
+                raise MobileError("private_storage_unavailable", 503) from None
+            yield
+        return
+
+    lock_path = path.with_suffix('.migration.lock')
+    parent = _prepare_lock_directory(lock_path, existing_only=existing_only)
+    with MigrationFileLock(lock_path):
+        _prepare_database(path, parent, existing_only=existing_only)
+        yield
 
 
 def _validate(info: os.stat_result, mode: int) -> None:
@@ -45,7 +77,7 @@ def _require_existing_access(path: Path, info: os.stat_result) -> None:
 
 def _ensure_mode(path: Path, info: os.stat_result, mode: int) -> None:
     _validate(info, mode)
-    if _private_mode(info, mode):
+    if stat.S_IMODE(info.st_mode) == mode:
         return
     if sys.platform.startswith('linux'):
         # Older libc/Python combinations lack no-follow chmod, or implement it
@@ -67,11 +99,11 @@ os.chmod(f'/proc/self/fd/{fd}', mode)
         os.chmod(path, mode, follow_symlinks=False)
     after = path.lstat()
     _validate(after, mode)
-    if not os.path.samestat(info, after) or not _private_mode(after, mode):
+    if not os.path.samestat(info, after) or stat.S_IMODE(after.st_mode) != mode:
         raise MobileError('private_storage_unavailable', 503)
 
 
-def prepare_lock_directory(lock_path: Path, *, existing_only: bool) -> os.stat_result:
+def _prepare_lock_directory(lock_path: Path, *, existing_only: bool) -> os.stat_result:
     path = lock_path.parent
     try:
         if not existing_only:
@@ -104,33 +136,30 @@ def _create(path: Path) -> None:
     fd, staged = tempfile.mkstemp(dir=path.parent)
     try:
         os.close(fd)
-        if os.name == 'nt':
-            os.rename(staged, path)  # Windows rename never replaces.
+        # An exclusive rename (unlike link + unlink) cannot strand a
+        # two-link database that the next constructor must refuse.
+        import ctypes
+        libc = ctypes.CDLL(None, use_errno=True)
+        src, dst = os.fsencode(staged), os.fsencode(path.absolute())
+        if sys.platform == 'darwin':
+            result = libc.renamex_np(src, dst, 0x4)  # RENAME_EXCL
+        elif sys.platform.startswith('linux') and hasattr(libc, 'renameat2'):
+            result = libc.renameat2(-1, src, -1, dst, 1)  # absolute names; RENAME_NOREPLACE
         else:
-            # An exclusive rename (unlike link + unlink) cannot strand a
-            # two-link database that the next constructor must refuse.
-            import ctypes
-            libc = ctypes.CDLL(None, use_errno=True)
-            src, dst = os.fsencode(staged), os.fsencode(path.absolute())
-            if sys.platform == 'darwin':
-                result = libc.renamex_np(src, dst, 0x4)  # RENAME_EXCL
-            elif sys.platform.startswith('linux') and hasattr(libc, 'renameat2'):
-                result = libc.renameat2(-1, src, -1, dst, 1)  # absolute names; RENAME_NOREPLACE
-            else:
-                raise OSError('Exclusive publication unavailable')
-            if result != 0:
-                err = ctypes.get_errno()
-                raise OSError(err, os.strerror(err))
+            raise OSError('Exclusive publication unavailable')
+        if result != 0:
+            err = ctypes.get_errno()
+            raise OSError(err, os.strerror(err))
     finally:
         Path(staged).unlink(missing_ok=True)
 
 
-def prepare_database(path: Path, parent: os.stat_result, *, existing_only: bool) -> None:
+def _prepare_database(path: Path, parent: os.stat_result, *, existing_only: bool) -> None:
     """Called under the constructor lock, before entering SQLite."""
     try:
         current = path.parent.lstat()
         _validate(current, 0o700)
-        if not os.path.samestat(parent, current) or not _private_mode(current, 0o700):
+        if not os.path.samestat(parent, current) or stat.S_IMODE(current.st_mode) != 0o700:
             raise MobileError('private_storage_unavailable', 503)
         try:
             info = path.lstat()

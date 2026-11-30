@@ -21,8 +21,8 @@ from core.mobile_health_contract import (
 )
 from storage import mobile_health_history as history
 from storage import mobile_health_reads as health_reads
-from storage.lock import MigrationFileLock, probe_lock_holder
-from storage.mobile_store_file import prepare_database, prepare_lock_directory
+from storage.lock import probe_lock_holder
+from storage.mobile_store_file import store_file_admission
 
 SCHEMA_VERSION = 2
 
@@ -189,10 +189,7 @@ def has_health_history() -> bool | None:
 class MobileStore:
     def __init__(self, path: Path | None = None, *, existing_only: bool = False):
         self.path = path or mobile_store_path()
-        lock_path = self.path.with_suffix(".migration.lock")
-        parent = prepare_lock_directory(lock_path, existing_only=existing_only)
-        with MigrationFileLock(lock_path):
-            prepare_database(self.path, parent, existing_only=existing_only)
+        with store_file_admission(self.path, existing_only=existing_only):
             with self.transaction() as conn:
                 version = conn.execute("PRAGMA user_version").fetchone()[0]
                 if version > SCHEMA_VERSION:
