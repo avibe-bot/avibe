@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -66,28 +67,42 @@ def show_home_env(required, env, temp):
                 subprocess.run(["xcrun", "simctl", "keychain", owned, "add-root-cert", str(cert)], check=True, timeout=30)
                 proc = subprocess.Popen(["node", "ios/scripts/show_home_fixture.mjs", "--cert", str(cert),
                                          "--key", str(key), "--report", str(ready), "--cache", str(root / "vite")])
-                try:
-                    deadline = time.monotonic() + 60
-                    while proc.poll() is None and time.monotonic() < deadline:
-                        try:
-                            report = json.loads(ready.read_text())
-                        except (FileNotFoundError, json.JSONDecodeError):
-                            time.sleep(0.1)
-                            continue
-                        if report.get("pid") != proc.pid or not re.fullmatch(
-                            r"https://127\.0\.0\.1:[1-9]\d{0,4}/e2e/show-home-native/fixture\.html", report.get("url", "")
-                        ):
-                            raise ValueError("Invalid Show Home fixture readiness")
-                        yield {**env, "SIMULATOR_ID": owned, "TEST_RUNNER_AVIBE_FIXTURE_SHOW_HOME_URL": report["url"]}
-                        break
-                    else:
-                        raise RuntimeError("Show Home fixture did not become ready")
-                finally:
-                    stop_process(proc)
+                deadline = time.monotonic() + 60
+                while proc.poll() is None and time.monotonic() < deadline:
+                    try:
+                        report = json.loads(ready.read_text())
+                    except (FileNotFoundError, json.JSONDecodeError):
+                        time.sleep(0.1)
+                        continue
+                    if report.get("pid") != proc.pid or not re.fullmatch(
+                        r"https://127\.0\.0\.1:[1-9]\d{0,4}/e2e/show-home-native/fixture\.html", report.get("url", "")
+                    ):
+                        raise ValueError("Invalid Show Home fixture readiness")
+                    yield {**env, "SIMULATOR_ID": owned, "TEST_RUNNER_AVIBE_FIXTURE_SHOW_HOME_URL": report["url"]}
+                    break
+                else:
+                    raise RuntimeError("Show Home fixture did not become ready")
             finally:
-                # Deleting the owned simulator removes its trust store as well.
-                # Never reset the caller's simulator, keychain, or certificate store.
-                subprocess.run(["xcrun", "simctl", "shutdown", owned], check=False, timeout=60)
-                subprocess.run(["xcrun", "simctl", "delete", owned], check=True, timeout=60)
+                # Cleanup failures must neither skip another owned resource nor
+                # replace the original setup/consumer failure (including signals).
+                primary = sys.exc_info()[1]
+                cleanup_errors = []
+                if proc is not None:
+                    try:
+                        stop_process(proc)
+                    except Exception as error:
+                        print(f"Show Home server cleanup failed: {error}", file=sys.stderr, flush=True)
+                        cleanup_errors.append(error)
+                for operation in ("shutdown", "delete"):
+                    try:
+                        subprocess.run(["xcrun", "simctl", operation, owned], check=True, timeout=60)
+                    except Exception as error:
+                        print(f"Show Home simulator {owned} {operation} failed: {error}", file=sys.stderr, flush=True)
+                        cleanup_errors.append(error)
+                    else:
+                        if operation == "delete":
+                            print(f"Deleted owned simulator {owned}", flush=True)
+                if primary is None and cleanup_errors:
+                    raise cleanup_errors[0]
     finally:
         signal.signal(signal.SIGTERM, previous)

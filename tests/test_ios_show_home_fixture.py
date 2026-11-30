@@ -24,16 +24,43 @@ def test_unselected_fixture_does_not_start_anything(tmp_path, monkeypatch):
     assert not list(tmp_path.iterdir())
 
 
-@pytest.mark.parametrize("failure", [None, "trust", "readiness", "consumer", "interrupt"])
-def test_selected_fixture_owns_lifecycle_and_cleans_every_exit(tmp_path, monkeypatch, failure):
-    calls = []
-    files = []
+@pytest.mark.parametrize("failure,shutdown_error,delete_error,stop_error", [
+    (failure, None, None, False)
+    for failure in (None, "certificate", "create", "boot", "bootstatus", "trust", "spawn", "readiness", "consumer", "interrupt")
+] + [
+    ("bootstatus", "timeout", None, False),
+    ("bootstatus", "timeout", "timeout", False),
+    ("boot", "error", "error", False),
+    ("consumer", None, "error", False),
+    ("consumer", "timeout", "error", True),
+    (None, "timeout", None, False),
+    (None, None, "error", False),
+    (None, None, "timeout", False),
+    (None, None, None, True),
+])
+def test_selected_fixture_owns_lifecycle_and_cleans_every_exit(
+    tmp_path, monkeypatch, capsys, failure, shutdown_error, delete_error, stop_error,
+):
+    calls, files, cleanup_failures = [], [], []
+    primary = (subprocess.TimeoutExpired(["xcrun", "simctl", "bootstatus", OWNED, "-b"], 180)
+               if failure == "bootstatus" else RuntimeError(f"{failure} failure"))
+    if failure == "interrupt":
+        primary = None  # The actual installed signal handler creates SystemExit.
+
+    def cleanup_error(kind, command):
+        error = (subprocess.TimeoutExpired(command, 60) if kind == "timeout"
+                 else subprocess.CalledProcessError(1, command))
+        cleanup_failures.append(error)
+        raise error
+
     class Child:
         pid = 1357
         closed = False
         def poll(self):
             return None
         def terminate(self):
+            if stop_error:
+                cleanup_error("error", ["terminate", str(self.pid)])
             self.closed = True
         def wait(self, timeout):
             assert self.closed
@@ -43,17 +70,30 @@ def test_selected_fixture_owns_lifecycle_and_cleans_every_exit(tmp_path, monkeyp
         if args[2] == "list":
             return json.dumps({"devices": {"runtime": [{"udid": SOURCE, "deviceTypeIdentifier": "phone"}]}}).encode()
         assert args == ["xcrun", "simctl", "create", "Avibe Show Home CI", "phone", "runtime"]
+        if failure == "create":
+            raise primary
         return OWNED + "\n"
     def run(args, **kwargs):
         calls.append(args)
         if args[0] == "openssl":
             for flag in ("-keyout", "-out"):
                 path = Path(args[args.index(flag) + 1]); path.write_text("synthetic"); files.append(path)
-        if "add-root-cert" in args and failure == "trust":
-            raise RuntimeError("trust failure")
+            if failure == "certificate":
+                raise primary
+        elif args[2] in ("shutdown", "delete"):
+            assert kwargs["timeout"] == 60
+            kind = shutdown_error if args[2] == "shutdown" else delete_error
+            if kind:
+                cleanup_error(kind, args)
+        elif ((args[2] == "boot" and failure == "boot")
+              or (args[2] == "bootstatus" and failure == "bootstatus")
+              or ("add-root-cert" in args and failure == "trust")):
+            raise primary
     def spawn(args):
         calls.append(args)
         assert args[:2] == ["node", "ios/scripts/show_home_fixture.mjs"]
+        if failure == "spawn":
+            raise primary
         Path(args[args.index("--report") + 1]).write_text(json.dumps({
             "pid": -1 if failure == "readiness" else child.pid,
             "url": "https://127.0.0.1:8765/e2e/show-home-native/fixture.html",
@@ -69,19 +109,39 @@ def test_selected_fixture_owns_lifecycle_and_cleans_every_exit(tmp_path, monkeyp
             assert env["TEST_RUNNER_AVIBE_FIXTURE_SHOW_HOME_URL"].endswith("/fixture.html")
             assert all(path.exists() for path in files)
             if failure == "consumer":
-                raise RuntimeError("consumer failure")
+                raise primary
             if failure == "interrupt":
                 signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
-    if failure:
-        with pytest.raises((RuntimeError, ValueError, SystemExit)):
+    if failure or shutdown_error or delete_error or stop_error:
+        with pytest.raises((RuntimeError, ValueError, SystemExit, subprocess.SubprocessError)) as caught:
             consume()
+        if failure == "readiness":
+            assert isinstance(caught.value, ValueError)
+        elif failure == "interrupt":
+            assert isinstance(caught.value, SystemExit)
+        elif failure:
+            assert caught.value is primary
+        else:
+            assert caught.value is cleanup_failures[0]
     else:
         consume()
-    assert calls[-2:] == [["xcrun", "simctl", "shutdown", OWNED], ["xcrun", "simctl", "delete", OWNED]]
+    created = failure not in ("certificate", "create")
+    if created:
+        assert calls[-2:] == [["xcrun", "simctl", "shutdown", OWNED], ["xcrun", "simctl", "delete", OWNED]]
+    else:
+        assert not any(call[2] in ("shutdown", "delete") for call in calls if call[0] == "xcrun")
     assert not any("reset" in call for call in calls)
-    assert child.closed == (failure != "trust")
+    started = failure in (None, "readiness", "consumer", "interrupt")
+    assert child.closed == (started and not stop_error)
     assert signal.getsignal(signal.SIGTERM) == original
     assert not list(tmp_path.iterdir())
+    captured = capsys.readouterr()
+    for error in cleanup_failures:
+        assert str(error) in captured.err
+    if delete_error or not created:
+        assert "Deleted owned simulator" not in captured.out
+    else:
+        assert f"Deleted owned simulator {OWNED}" in captured.out
 
 
 @pytest.mark.parametrize("destination", [SOURCE, OWNED])
