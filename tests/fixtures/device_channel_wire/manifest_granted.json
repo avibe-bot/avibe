@@ -1,0 +1,13 @@
+{
+  "device_channel": 1,
+  "device_id": "mdev_c41b7e09d2a85f3e6b10a97d4c2e8f15",
+  "link_epoch": "5f0c1d8e3a7b49d2a6e4f1b09c3d7a28",
+  "accepted_at": "2026-11-30T13:00:00.123456+00:00",
+  "grant_id": "9b1e04d7c2a3685f1e0d94b7a3c6f280",
+  "history": {
+    "version": 1,
+    "accepted_seq": 7,
+    "from": "2026-10-01",
+    "complete": false
+  }
+}

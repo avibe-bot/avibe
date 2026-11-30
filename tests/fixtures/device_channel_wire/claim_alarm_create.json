@@ -1,0 +1,18 @@
+{
+  "id": "dreq_0a1b2c3d4e5f60718293a4b5c6d7e8f9",
+  "operation": "alarm.create",
+  "item_id": "dreq_0a1b2c3d4e5f60718293a4b5c6d7e8f9",
+  "instance_id": "inst_7d2e9a41b0c3",
+  "device_id": "mdev_c41b7e09d2a85f3e6b10a97d4c2e8f15",
+  "link_epoch": "5f0c1d8e3a7b49d2a6e4f1b09c3d7a28",
+  "session_id": "ses9axjpdb5ct",
+  "generation": 1,
+  "lease_token": "Zk3v8mQ1xT0pL5nR2cY7aB4dE6fG9hJ_kMwNsUoPqIc",
+  "deadline_at": "2026-11-30T14:00:00.000Z",
+  "lease_expires_at": "2026-11-30T13:02:00.000Z",
+  "args": {
+    "title": "Stretch",
+    "fire_at": "2026-11-30T01:00:00.000Z",
+    "time_zone": "Asia/Shanghai"
+  }
+}
