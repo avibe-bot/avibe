@@ -2,10 +2,21 @@
 
 ## Behavior
 
-The Desktop Show share panel offers **Install as App** on macOS. Installation
+The Desktop Show share panel offers **Install as App** for its authenticated
+`/show/<session>/` surface on macOS, including instance viewers without management
+access. The host supplies the route it actually opens; generic access and
+management flags do not select an installation route. Installation
 creates a local application entry bound to the native instance identity and
 Show identity. Repeating installation is idempotent; deleting an entry does
 not delete its Show. The installed state offers **Show in Finder**.
+
+Recipients opening a shared `/p/<share>/` URL retain the existing Safari
+**Add to Dock** guidance and that exact URL. Their system entry is a Safari
+web app, not an Avibe instance launcher. Native installation rejects shared
+documents before creating files; old shared receipts are rejected before
+instance selection. No link is published and no sharing permission changes.
+Safari manifest identity, start URL and scope retain the original route, whose
+existing online admission and revocation checks still apply.
 
 The entry starts its Avibe host and delivers a nonsecret target key. Avibe
 owns the independent Show window, menu bar and running application indicator.
@@ -71,8 +82,10 @@ approval remains owned by its existing approver.
   actual AccountApp login follows a different consumer path.
 - Synthetic owner verification does not establish real-account/provider login,
   revocation, or a production Controller/Runtime deployment.
-- Shared/Limited recipient identity continuation and fresh share admission are
-  unresolved and are not covered by the private owner acceptance.
+- Native Shared/Limited identity continuation is outside this PR. Recipients
+  use the existing Safari route. Synthetic server/browser checks cover its
+  metadata and revocation; actual Safari Add to Dock, quit/cold launch and
+  real-account authorization/revocation remain unverified.
 - Dock clicking, minimized-window recovery, and signed distribution acceptance
   remain unverified. Generated entries use local ad-hoc seals; this is not
   Developer ID signing or notarization. No system safety settings were changed.

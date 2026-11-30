@@ -54,7 +54,10 @@ def account_native(tmp_path, request):
             if app_response is not None:
                 status, content_type, value = app_response
                 if path.startswith("/api/show-pages/") and path.endswith("/access"):
+                    value["can_manage"] = options.get("show_manage", True)
                     value["instance_id"] = ("local" if policy.get("paired") else None) if headers["host"].startswith("127.0.0.1:") else headers["host"].split(".")[0]
+                elif path.startswith("/api/show-pages/") and options.get("show_visibility"):
+                    value.update(visibility=options["show_visibility"], share_id="original-share")
             elif path == "/api/config/auth":
                 value = {"supabase_url": "https://provider.fixture.test", "supabase_anon_key": "public-fixture"}
                 if policy.get("failure") == "config":
@@ -2431,6 +2434,65 @@ def show_entry_click(f, session="fixture-session", instance=None):
         "title": "Fixture Show",
     })
     return f["wait"]("show_entry_received")
+
+
+@pytest.mark.parametrize("account_native", [
+    {"shell": True, "actual_ui": True, "install_entry": True, "show_visibility": visibility, "show_manage": False}
+    for visibility in ("public", "limited")
+], indirect=True)
+def test_show_entry_shared_route_rejects_without_writes_but_instance_viewer_installs(account_native):
+    """Direct native IPC follows the document route, never a management flag."""
+    f = account_native
+    f["send"](action="escape")
+    assert f["wait"]("escaped")["ok"]
+    runtime = active(f)["label"]
+    home = f["root"] / "home"
+    assert not list(home.rglob("show-entries/*.json")) and not list(home.rglob("*.app"))
+    for reveal in (False, True):
+        result = f["js"](
+            "history.replaceState(null,'','/p/original-share/');"
+            "try { return {value:await window.__TAURI_INTERNALS__.invoke('desktop_show_install',"
+            "{request:{sessionId:'fixture-session',reveal:" + json.dumps(reveal) + "}})}; }"
+            "catch(error) { return {error:String(error)}; }", runtime,
+        )
+        assert result == {"error": "entry_share_admission_unavailable"}
+        assert not list(home.rglob("show-entries/*.json")) and not list(home.rglob("*.app"))
+    # The same non-manager has the authenticated Workbench route. Audience is
+    # unchanged; installation neither publishes a link nor changes permission.
+    result = f["js"]("history.replaceState(null,'','/');"
+                     "return await window.__TAURI_INTERNALS__.invoke('desktop_show_install',"
+                     "{request:{sessionId:'fixture-session',reveal:false}});", runtime)
+    assert result == {"installed": True}
+    records = list(home.rglob("show-entries/*.json"))
+    assert len(records) == 1 and len(list(home.rglob("*.app"))) == 1
+    receipt = json.loads(records[0].read_text())
+    assert receipt["entry"]["show"] == {"kind": "owner", "session_id": "fixture-session"}
+    assert all(method == "GET" for method, path, *_ in f["calls"] if path.startswith("/api/show-pages/"))
+    f["send"](action="app_control", operation="open-installed-entry", key=records[0].stem)
+    f["wait"]("show_entry_opened")
+    assert len(w1_windows(f)) == 1
+    assert w1_windows(f)[0]["snapshot"]["sessionId"] == "fixture-session"
+
+
+@pytest.mark.parametrize("account_native", [{"shell": True, "actual_ui": True}], indirect=True)
+def test_show_entry_legacy_shared_receipt_rejects_before_instance_selection(account_native):
+    f = account_native
+    f["send"](action="escape")
+    assert f["wait"]("escaped")["ok"]
+    runtime = active(f)["label"]
+    before = f["state"]()["state"]["connection"]["committed"]
+    start = len(f["history"])
+    f["send"](action="app_control", operation="show-entry", entry={
+        "version": 1, "instance": {"kind": "remote", "instance_id": "studio", "canonical_origin": "https://studio.avibe.bot"},
+        "session_id": "fixture-session", "show": {"kind": "shared", "share_id": "original-share"},
+        "title": "Fixture Show",
+    })
+    assert f["wait"]("show_entry_failed")["error"] == "entry_share_admission_unavailable"
+    f["wait"]("show_entry_received")
+    assert f["state"]()["state"]["connection"]["committed"] == before
+    assert active(f)["label"] == runtime
+    assert w1_windows(f) == []
+    assert not any(event["event"] == "show_entry_opened" for event in f["history"][start:])
 
 
 @pytest.mark.parametrize("account_native", [{"shell": True, "actual_ui": True, "install_entry": True}], indirect=True)

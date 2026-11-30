@@ -213,6 +213,50 @@ describe('ShowPageShareControl installation guidance', () => {
     expect(openNativeExternal).toHaveBeenCalledWith(showUrl);
   });
 
+  it.each(['limited', 'public'])('keeps the %s recipient Safari guide identical with native capability present', async (visibility) => {
+    platform.safari = true;
+    const shareUrl = 'https://alice.avibe.bot/p/original-share/';
+    const invoke = vi.fn();
+    const received = { ...payload, visibility, share_id: 'original-share', active_url: shareUrl, public_url: shareUrl };
+    api.getShowPage.mockResolvedValue(received);
+    // Even management access must not change the route being offered.
+    api.getShowPageAccess.mockResolvedValue(showPageAccess({ can_manage: true }));
+    const renderRecipient = async () => {
+      render(<I18nextProvider i18n={i18n}>
+        <ShowPageShareControl sessionId="ses-1" showRoute="/p/original-share/" />
+      </I18nextProvider>);
+      fireEvent.click(screen.getByRole('button', { name: 'Share' }));
+      await screen.findByDisplayValue(shareUrl);
+      expect(screen.queryByRole('button', { name: 'Install as App' })).toBeNull();
+      expect(screen.getByRole('link', { name: 'Open Show Page' }).getAttribute('href')).toBe(shareUrl);
+      return screen.getByText('Add to Dock').parentElement!.outerHTML;
+    };
+    const previousGuide = await renderRecipient();
+    cleanup();
+    Object.assign(window, { __AVIBE_DESKTOP_SHOW_ENTRY__: 1, __TAURI_INTERNALS__: { invoke } });
+    expect(await renderRecipient()).toBe(previousGuide);
+    expect(invoke).not.toHaveBeenCalled();
+    expect(api.ensureShowPage).not.toHaveBeenCalled();
+    expect(api.applyShowAccess).not.toHaveBeenCalled();
+  });
+
+  it('keeps an unbound native recipient on the original browser handoff', async () => {
+    native.shell = true;
+    const invoke = vi.fn();
+    Object.assign(window, { __AVIBE_DESKTOP_SHOW_ENTRY__: 1, __TAURI_INTERNALS__: { invoke } });
+    const shareUrl = 'https://alice.avibe.bot/p/limited-recipient/';
+    api.getShowPage.mockResolvedValue({ ...payload, visibility: 'limited', share_id: 'limited-recipient', active_url: null, public_url: shareUrl });
+    api.getShowPageAccess.mockResolvedValue(showPageAccess());
+    render(<I18nextProvider i18n={i18n}><ShowPageShareControl sessionId="ses-1" /></I18nextProvider>);
+    fireEvent.click(screen.getByRole('button', { name: 'Share' }));
+    await screen.findByDisplayValue(shareUrl);
+    expect(screen.queryByRole('button', { name: 'Install as App' })).toBeNull();
+    expect(screen.getByText(/default browser.*not Safari/i)).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Open in browser' }));
+    expect(openNativeExternal).toHaveBeenCalledWith(shareUrl);
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
   it('shows macOS Safari Dock guidance without using the Avibe Dock pin control', async () => {
     platform.ios = false;
     platform.safari = true;
@@ -471,7 +515,7 @@ describe('ShowPageShareControl payload sequencing without prior access', () => {
 
     render(
       <I18nextProvider i18n={i18n}>
-        <ShowPageShareControl sessionId="ses-1" />
+        <ShowPageShareControl sessionId="ses-1" showRoute="/show/ses-1/" />
       </I18nextProvider>,
     );
     fireEvent.click(screen.getByRole('button', { name: 'Share' }));

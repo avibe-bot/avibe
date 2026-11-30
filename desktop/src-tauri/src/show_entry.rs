@@ -73,6 +73,11 @@ pub(crate) fn receive(app: &AppHandle, raw: &str) -> bool {
         if !installed.entry.validate() || installed.entry.key() != key {
             return Err("entry_missing".into());
         }
+        // Pre-existing shared receipts must not select an instance or resume
+        // windows before failing. Recipients use their original Safari URL.
+        if matches!(installed.entry.show, Show::Shared { .. }) {
+            return Err("entry_share_admission_unavailable".into());
+        }
         Ok(installed)
     });
     match result {
@@ -288,6 +293,9 @@ async fn install(webview: Webview, request: InstallRequest) -> Result<Value, Str
     if !model::identifier(&request.session_id) {
         return Err("invalid_request".into());
     }
+    if webview.url().is_ok_and(|url| url.path().starts_with("/p/")) {
+        return Err("entry_share_admission_unavailable".into());
+    }
     let source = crate::app_windows::entry_source(&webview).ok_or("forbidden")?;
     if source.bound_show().is_some_and(|bound| bound != request.session_id) {
         return Err("forbidden".into());
@@ -318,6 +326,9 @@ async fn install(webview: Webview, request: InstallRequest) -> Result<Value, Str
     };
     if !entry.validate() {
         return Err("entry_invalid".into());
+    }
+    if matches!(entry.show, Show::Shared { .. }) {
+        return Err("entry_share_admission_unavailable".into());
     }
     let storage = root(app)?;
     let host = std::env::current_exe()

@@ -12,9 +12,9 @@ const page = {
 };
 const access = { can_use: true, can_manage: false, instance_id: 'instance-a' };
 
-async function read({ actualOrigin = origin, permissions = access, metadata = page, status = 200, id = session } = {}) {
+async function read({ actualOrigin = origin, pathname = '/', permissions = access, metadata = page, status = 200, id = session } = {}) {
   const calls = [];
-  const answer = await evaluate({ origin: actualOrigin }, origin, id, async (path, options) => {
+  const answer = await evaluate({ origin: actualOrigin, pathname }, origin, id, async (path, options) => {
     calls.push({ path, options });
     return {
       ok: status === 200, url: origin + path,
@@ -25,7 +25,7 @@ async function read({ actualOrigin = origin, permissions = access, metadata = pa
 }
 
 test('a recipient keeps the share route and native-checked instance identity', async () => {
-  const { answer, calls } = await read();
+  const { answer, calls } = await read({ pathname: '/p/recipient-route/' });
   assert.equal(answer.route, '/p/recipient-route/');
   assert.equal(answer.instanceId, 'instance-a');
   assert.equal(answer.title, 'Project board');
@@ -35,11 +35,21 @@ test('a recipient keeps the share route and native-checked instance identity', a
   }
 });
 
-test('an owner keeps the author route without publishing the Show', async () => {
-  const { answer, calls } = await read({ permissions: { ...access, can_manage: true } });
+test('an instance viewer on the author surface keeps its route without publishing or management', async () => {
+  const { answer, calls } = await read();
   assert.equal(answer.route, '/show/same-show/');
   assert.equal(calls.length, 2);
   assert.ok(calls.every(({ options }) => !('method' in options)));
+});
+
+test('a shared document never upgrades to an author target because of management access', async () => {
+  for (const visibility of ['limited', 'public']) {
+    const { answer } = await read({
+      pathname: '/p/recipient-route/', permissions: { ...access, can_manage: true },
+      metadata: { ...page, visibility },
+    });
+    assert.equal(answer.route, '/p/recipient-route/');
+  }
 });
 
 test('a colon remains literal in the native target while HTTP reads stay encoded', async () => {
