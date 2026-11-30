@@ -8317,7 +8317,7 @@
       "computerUseNeedsPermission": "需要授权",
       "computerUseUnavailable": "暂时不可用",
       "healthOff": "没有连接。要用的话，在 iPhone 的 Avibe App 里连接健康。",
-      "healthUpdateRequired": "请在这台 iPhone 上更新 Avibe，才能继续同步。"
+      "healthUpdateRequired": "请在这台 iPhone 上更新并打开一次 Avibe，才能继续同步。"
     },
     "health": {
       "steps": "步数",

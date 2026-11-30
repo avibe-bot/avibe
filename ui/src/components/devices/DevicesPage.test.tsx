@@ -1136,7 +1136,7 @@ describe('DevicesPageView · health update required line', () => {
   it.each([
     [
       'zh',
-      '请在这台 iPhone 上更新 Avibe，才能继续同步。',
+      '请在这台 iPhone 上更新并打开一次 Avibe，才能继续同步。',
       '步数、活动、锻炼和睡眠 · 今天 00:12 同步',
       '健康',
       '清空健康数据',
@@ -1144,7 +1144,7 @@ describe('DevicesPageView · health update required line', () => {
     ],
     [
       'en',
-      'Update Avibe on this iPhone to keep syncing.',
+      'Update Avibe on this iPhone and open it once to keep syncing.',
       'Steps, activity, workouts, and sleep · synced today at 00:12',
       'Health',
       'Clear Health data',

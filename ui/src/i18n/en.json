@@ -8317,7 +8317,7 @@
       "computerUseNeedsPermission": "Needs permission",
       "computerUseUnavailable": "Unavailable right now",
       "healthOff": "Not connected. To use it, connect Health in the Avibe App on the iPhone.",
-      "healthUpdateRequired": "Update Avibe on this iPhone to keep syncing."
+      "healthUpdateRequired": "Update Avibe on this iPhone and open it once to keep syncing."
     },
     "health": {
       "steps": "steps",
