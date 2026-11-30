@@ -4,6 +4,7 @@ import {
   WorkbenchEventReconnectLoop,
   WORKBENCH_EVENT_HEARTBEAT_FALLBACK_MS,
   WORKBENCH_EVENT_OPEN_TIMEOUT_MS,
+  WORKBENCH_EVENT_PING_COOLDOWN_MS,
   WORKBENCH_EVENT_WAKE_PROOF_MS,
   declaredWorkbenchHeartbeatInterval,
   heartbeatCoversGap,
@@ -11,6 +12,7 @@ import {
   parseWorkbenchHeartbeatInterval,
   pingWorkbenchEventSource,
   streamCoveredGap,
+  workbenchEventPingCooldownRemainingMs,
   workbenchEventStaleAfterMs,
   workbenchEventWakeProofDelayMs,
   type WorkbenchControllerLegState,
@@ -340,5 +342,31 @@ describe('streamCoveredGap', () => {
     const ping = vi.fn(() => true);
     expect(pingWorkbenchEventSource({ ping } as unknown as EventSource)).toBe(true);
     expect(ping).toHaveBeenCalledOnce();
+
+    // Ping cooldown anchors on the later of send and reply so back-to-back
+    // wakes stay strictly outside the server's 1s per-socket rate limit.
+    expect(workbenchEventPingCooldownRemainingMs({ lastPingAt: null, lastHeartbeatAt: null, now })).toBe(0);
+    expect(
+      workbenchEventPingCooldownRemainingMs({
+        lastPingAt: now - 50,
+        lastHeartbeatAt: now - 30,
+        now,
+      }),
+    ).toBe(WORKBENCH_EVENT_PING_COOLDOWN_MS - 30);
+    expect(
+      workbenchEventPingCooldownRemainingMs({
+        lastPingAt: now - WORKBENCH_EVENT_PING_COOLDOWN_MS,
+        lastHeartbeatAt: now - WORKBENCH_EVENT_PING_COOLDOWN_MS,
+        now,
+      }),
+    ).toBe(0);
+    // Clock moving backwards holds the full cooldown instead of firing early.
+    expect(
+      workbenchEventPingCooldownRemainingMs({
+        lastPingAt: now + 50,
+        lastHeartbeatAt: null,
+        now,
+      }),
+    ).toBe(WORKBENCH_EVENT_PING_COOLDOWN_MS);
   });
 });

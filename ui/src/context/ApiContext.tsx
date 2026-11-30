@@ -75,6 +75,7 @@ import {
   parseWorkbenchHeartbeatInterval,
   pingWorkbenchEventSource,
   streamCoveredGap,
+  workbenchEventPingCooldownRemainingMs,
   workbenchEventStaleAfterMs,
   workbenchEventWakeProofDelayMs,
   type WorkbenchControllerLegState,
@@ -3098,9 +3099,12 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     timer: null,
   });
   // Whether the active browser stream advertised opt-in WS `"ping"` support in
-  // its `connected` frame, and the single in-flight wake-proof timer (if any).
+  // its `connected` frame, the single in-flight wake-proof timer (if any), and
+  // when we last sent `"ping"` on this socket (to stay outside the server's 1 s
+  // per-socket rate limit on back-to-back wakes).
   const eventPingSupportedRef = useRef(false);
   const eventWakeProofTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const eventLastPingAtRef = useRef<number | null>(null);
   const sessionArchivedHandlersRef = useRef(new Set<(sessionId: string) => void>());
   const sessionDraftPersistence = useMemo(() => new SessionDraftPersistence(), []);
 
@@ -3466,6 +3470,7 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     eventHeartbeatAtRef.current = null;
     eventHeartbeatClockAtRef.current = null;
     eventPingSupportedRef.current = false;
+    eventLastPingAtRef.current = null;
     clearWorkbenchWakeProof();
     clearWorkbenchHeartbeatWatchdog();
     invalidateInFlightGets();
@@ -3615,7 +3620,6 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     ) return;
     const now = Date.now();
     const lastHeartbeatAt = eventHeartbeatAtRef.current;
-    const lastClockAt = lastHeartbeatAt ?? eventHeartbeatClockAtRef.current;
     const canPing = eventPingSupportedRef.current;
     // If a heartbeat literally just landed (within the proof window), the
     // socket already proved itself right now; otherwise probe on WS, or on an
@@ -3624,20 +3628,54 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (survivedTheGap && (!canPing || (lastHeartbeatAt !== null && now - lastHeartbeatAt < WORKBENCH_EVENT_WAKE_PROOF_MS))) {
       return;
     }
-    const pingSent = canPing && pingWorkbenchEventSource(source);
-    if (!pingSent && (survivedTheGap || lastClockAt === null)) return;
-    const delayMs = workbenchEventWakeProofDelayMs({
-      pingSent,
-      lastClockAt,
-      intervalMs: eventHeartbeatIntervalRef.current,
-      now,
-    });
-    eventWakeProofTimerRef.current = setTimeout(() => {
-      eventWakeProofTimerRef.current = null;
-      if (eventSourceRef.current !== source || document.visibilityState !== 'visible') return;
-      failWorkbenchEventStream();
-      getWorkbenchEventReconnectLoop().wake();
-    }, delayMs);
+    const scheduleProofDeadline = (pingSent: boolean, atNow: number) => {
+      const clockAt = eventHeartbeatAtRef.current ?? eventHeartbeatClockAtRef.current;
+      if (!pingSent && (survivedTheGap || clockAt === null)) return;
+      const delayMs = workbenchEventWakeProofDelayMs({
+        pingSent,
+        lastClockAt: clockAt,
+        intervalMs: eventHeartbeatIntervalRef.current,
+        now: atNow,
+      });
+      eventWakeProofTimerRef.current = setTimeout(() => {
+        eventWakeProofTimerRef.current = null;
+        if (eventSourceRef.current !== source || document.visibilityState !== 'visible') return;
+        failWorkbenchEventStream();
+        getWorkbenchEventReconnectLoop().wake();
+      }, delayMs);
+    };
+
+    if (canPing) {
+      const cooldownMs = workbenchEventPingCooldownRemainingMs({
+        lastPingAt: eventLastPingAtRef.current,
+        lastHeartbeatAt,
+        now,
+      });
+      if (cooldownMs > 0) {
+        // Stay outside the server's 1 s per-socket ping rate limit when a
+        // second wake (e.g. delayed `online`) arrives right after a ping reply.
+        // Any frame delivered during the cooldown cancels this timer cleanly.
+        eventWakeProofTimerRef.current = setTimeout(() => {
+          eventWakeProofTimerRef.current = null;
+          if (
+            eventSourceRef.current !== source
+            || source.readyState !== EventSource.OPEN
+            || document.visibilityState !== 'visible'
+          ) return;
+          const pingNow = Date.now();
+          const pingSent = pingWorkbenchEventSource(source);
+          if (pingSent) eventLastPingAtRef.current = pingNow;
+          scheduleProofDeadline(pingSent, pingNow);
+        }, cooldownMs);
+        return;
+      }
+      const pingSent = pingWorkbenchEventSource(source);
+      if (pingSent) eventLastPingAtRef.current = now;
+      scheduleProofDeadline(pingSent, now);
+      return;
+    }
+
+    scheduleProofDeadline(false, now);
   };
 
   function reconnectWorkbenchEventSource(): void {

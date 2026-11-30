@@ -5,6 +5,13 @@ export const WORKBENCH_EVENT_RETRY_MAX_MS = 15_000;
 export const WORKBENCH_EVENT_OPEN_TIMEOUT_MS = 20_000;
 /** How long a kept stream has to answer a wake liveness ping (or grace past the next heartbeat). */
 export const WORKBENCH_EVENT_WAKE_PROOF_MS = 3_000;
+/**
+ * Minimum spacing after the last sent wake ping (or its reply) before sending
+ * another `"ping"`, kept safely above the server's 1 s per-socket rate limit so
+ * back-to-back wakes (e.g. a delayed `online` after a ping reply) are never
+ * silently dropped by the server.
+ */
+export const WORKBENCH_EVENT_PING_COOLDOWN_MS = 1_200;
 
 /**
  * Heartbeat cadence to assume when the server has not declared a usable one.
@@ -84,6 +91,30 @@ export function workbenchEventWakeProofDelayMs({
   if (pingSent || lastClockAt === null) return WORKBENCH_EVENT_WAKE_PROOF_MS;
   const fallbackDeadline = lastClockAt + intervalMs + WORKBENCH_EVENT_WAKE_PROOF_MS;
   return Math.max(WORKBENCH_EVENT_WAKE_PROOF_MS, fallbackDeadline - now);
+}
+
+/**
+ * Remaining wait before sending another WS `"ping"` so the server's 1 s
+ * per-socket rate limit cannot silently drop it. Anchoring on the later of
+ * `lastPingAt` and a subsequent heartbeat reply guarantees > 1 s has elapsed
+ * on the server regardless of one-way latency.
+ */
+export function workbenchEventPingCooldownRemainingMs({
+  lastPingAt,
+  lastHeartbeatAt,
+  now,
+}: {
+  lastPingAt: number | null;
+  lastHeartbeatAt: number | null;
+  now: number;
+}): number {
+  if (lastPingAt === null) return 0;
+  const anchor = lastHeartbeatAt !== null && lastHeartbeatAt >= lastPingAt
+    ? lastHeartbeatAt
+    : lastPingAt;
+  const elapsed = now - anchor;
+  if (elapsed >= WORKBENCH_EVENT_PING_COOLDOWN_MS) return 0;
+  return elapsed < 0 ? WORKBENCH_EVENT_PING_COOLDOWN_MS : WORKBENCH_EVENT_PING_COOLDOWN_MS - elapsed;
 }
 
 /** Send one wake-liveness ping if `source` supports WebSocket ping probing. */

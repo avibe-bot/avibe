@@ -29,6 +29,7 @@ vi.mock('react-i18next', () => ({
 import { onPageReactivated } from '../lib/pageActivity';
 import {
   WORKBENCH_EVENT_HEARTBEAT_FALLBACK_MS,
+  WORKBENCH_EVENT_PING_COOLDOWN_MS,
   WORKBENCH_EVENT_RETRY_INITIAL_MS,
   WORKBENCH_EVENT_WAKE_PROOF_MS,
   workbenchEventStaleAfterMs,
@@ -762,5 +763,64 @@ describe('ApiProvider kept-stream wake liveness proof', () => {
     vi.advanceTimersByTime(WORKBENCH_EVENT_WAKE_PROOF_MS + 5_000);
     expect(FakeEventSource.instances).toHaveLength(2);
     expect(second.closed).toBe(true);
+  });
+
+  it('defers a back-to-back online ping past the server rate-limit cooldown so healthy streams are not falsely recycled', () => {
+    render(<ApiProvider><Subscriber /></ApiProvider>);
+    emitHandshake(1, { ping: true });
+    emitControllerLeg(true);
+    emitHeartbeat();
+
+    const first = FakeEventSource.latest();
+    setVisibility('hidden');
+    vi.advanceTimersByTime(5_000);
+    setVisibility('visible');
+    expect(first.pings).toBe(1);
+
+    // Ping #1 is answered quickly (20 ms), clearing the first proof timer.
+    vi.advanceTimersByTime(20);
+    emitHeartbeat();
+
+    // 30 ms later (50 ms after wake), a delayed `online` event arrives (undated
+    // network wake -> survivedTheGap is false). Must NOT immediately re-ping
+    // inside the server's 1s rate-limit window.
+    vi.advanceTimersByTime(30);
+    window.dispatchEvent(new Event('online'));
+    expect(first.pings).toBe(1);
+
+    // Still waiting out the cooldown just before WORKBENCH_EVENT_PING_COOLDOWN_MS.
+    vi.advanceTimersByTime(WORKBENCH_EVENT_PING_COOLDOWN_MS - 31);
+    expect(first.pings).toBe(1);
+    expect(first.closed).toBe(false);
+
+    // Once cooldown elapses, the deferred ping fires outside the server's 1s
+    // rate-limit window; when the server answers it, the healthy stream stays open.
+    vi.advanceTimersByTime(1);
+    expect(first.pings).toBe(2);
+    vi.advanceTimersByTime(20);
+    emitHeartbeat();
+    vi.advanceTimersByTime(WORKBENCH_EVENT_WAKE_PROOF_MS + 5_000);
+    expect(FakeEventSource.instances).toHaveLength(1);
+    expect(first.closed).toBe(false);
+
+    // And if a second `online` arrives right after a reply on a socket that
+    // actually died during the network change, the deferred ping still catches
+    // it at cooldown + 3s instead of waiting 45s.
+    vi.advanceTimersByTime(50);
+    window.dispatchEvent(new Event('online'));
+    expect(first.pings).toBe(3);
+    vi.advanceTimersByTime(20);
+    emitHeartbeat();
+    vi.advanceTimersByTime(30);
+    window.dispatchEvent(new Event('online'));
+    expect(first.pings).toBe(3);
+
+    vi.advanceTimersByTime(WORKBENCH_EVENT_PING_COOLDOWN_MS - 30);
+    expect(first.pings).toBe(4);
+    vi.advanceTimersByTime(WORKBENCH_EVENT_WAKE_PROOF_MS - 1);
+    expect(FakeEventSource.instances).toHaveLength(1);
+    vi.advanceTimersByTime(1);
+    expect(first.closed).toBe(true);
+    expect(FakeEventSource.instances).toHaveLength(2);
   });
 });
