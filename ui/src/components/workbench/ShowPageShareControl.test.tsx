@@ -494,8 +494,48 @@ describe('ShowPageShareControl payload sequencing without prior access', () => {
     expect(screen.queryByDisplayValue(/\/p\/stable-link\/$/)).toBeNull();
   });
 
+  it('restores the installed Mac entry when the normal share panel is reopened', async () => {
+    let installed = false;
+    const invoke = vi.fn(async (command: string) => {
+      if (command === 'desktop_show_install') installed = true;
+      return { installed };
+    });
+    Object.assign(window, { __AVIBE_DESKTOP_SHOW_ENTRY__: 1, __TAURI_INTERNALS__: { invoke } });
+    api.getShowPageAccess.mockResolvedValue(showPageAccess());
+    api.getShowPage.mockResolvedValue({
+      session_id: 'ses-1', visibility: 'private', offline: false,
+      active_url: null, public_url: null, url_available: false, title: 'Private Show',
+    });
+    const content = <I18nextProvider i18n={i18n}>
+      <ShowPageShareControl sessionId="ses-1" showRoute="/show/ses-1/" />
+    </I18nextProvider>;
+    const view = render(content);
+    fireEvent.click(screen.getByRole('button', { name: 'Share' }));
+    const install = await screen.findByRole('button', { name: 'Install as App' });
+    await waitFor(() => expect((install as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(install);
+    await screen.findByText('Installed');
+    fireEvent.click(screen.getByRole('button', { name: 'Share' }));
+    await waitFor(() => expect(screen.queryByText('Installed')).toBeNull());
+    fireEvent.click(screen.getByRole('button', { name: 'Share' }));
+    await screen.findByText('Installed');
+    expect(screen.getByRole('button', { name: 'Show in Finder' })).toBeTruthy();
+    expect(invoke.mock.calls.filter(([command]) => command === 'desktop_show_install')).toHaveLength(1);
+    // A fresh page/component has no in-memory installation state.
+    view.unmount();
+    render(content);
+    fireEvent.click(screen.getByRole('button', { name: 'Share' }));
+    await screen.findByText('Installed');
+    fireEvent.click(screen.getByRole('button', { name: 'Share' }));
+    installed = false; // The native receipt's application was removed in Finder.
+    fireEvent.click(screen.getByRole('button', { name: 'Share' }));
+    await screen.findByRole('button', { name: 'Install as App' });
+    expect(screen.queryByText('Installed')).toBeNull();
+    expect(invoke.mock.calls.filter(([command]) => command === 'desktop_show_install')).toHaveLength(1);
+  });
+
   it('offers Mac installation without a public sharing URL', async () => {
-    const invoke = vi.fn().mockResolvedValue({ installed: true });
+    const invoke = vi.fn(async (command: string) => ({ installed: command === 'desktop_show_install' }));
     Object.assign(window, { __AVIBE_DESKTOP_SHOW_ENTRY__: 1, __TAURI_INTERNALS__: { invoke } });
     api.getShowPageAccess.mockResolvedValue(showPageAccess({
       can_use: true,
@@ -526,7 +566,7 @@ describe('ShowPageShareControl payload sequencing without prior access', () => {
       true,
     );
     expect(screen.queryByDisplayValue(/\/p\/stable-link\/$/)).toBeNull();
-    fireEvent.click(screen.getByRole('button', { name: 'Install as App' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Install as App' }));
     await screen.findByText('Installed');
     expect(invoke).toHaveBeenCalledWith('desktop_show_install', {
       request: { sessionId: 'ses-1', reveal: false },

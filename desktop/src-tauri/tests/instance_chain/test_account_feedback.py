@@ -7,11 +7,13 @@ admission/cleanup execute. This does not claim a live provider or installed app.
 """
 
 import http.server
+import hashlib
 import json
 import os
 from pathlib import Path
 import plistlib
 import queue
+import shutil
 import subprocess
 import threading
 import time
@@ -2457,6 +2459,12 @@ def test_show_entry_shared_route_rejects_without_writes_but_instance_viewer_inst
         )
         assert result == {"error": "entry_share_admission_unavailable"}
         assert not list(home.rglob("show-entries/*.json")) and not list(home.rglob("*.app"))
+    result = f["js"](
+        "try { return await window.__TAURI_INTERNALS__.invoke('desktop_show_status',"
+        "{request:{sessionId:'fixture-session'}}); } catch(error) { return {error:String(error)}; }", runtime,
+    )
+    assert result == {"error": "entry_share_admission_unavailable"}
+    assert not list(home.rglob("show-entries/*.json")) and not list(home.rglob("*.app"))
     # The same non-manager has the authenticated Workbench route. Audience is
     # unchanged; installation neither publishes a link nor changes permission.
     result = f["js"]("history.replaceState(null,'','/');"
@@ -2472,6 +2480,93 @@ def test_show_entry_shared_route_rejects_without_writes_but_instance_viewer_inst
     f["wait"]("show_entry_opened")
     assert len(w1_windows(f)) == 1
     assert w1_windows(f)[0]["snapshot"]["sessionId"] == "fixture-session"
+
+
+@pytest.mark.parametrize("account_native", [{"shell": True, "actual_ui": True, "install_entry": True}], indirect=True)
+def test_show_entry_status_restores_actual_panel_without_mutating_installed_files(account_native):
+    """Real share component, native status and installer; no Finder/foreground."""
+    f = account_native
+    f["send"](action="escape")
+    assert f["wait"]("escaped")["ok"]
+    runtime = active(f)["label"]
+    assert w1_launch(f, "showpage", {}, request_id="status-share")["status"] == "opened"
+    show = next(w for w in w1_windows(f) if w["snapshot"]["appId"] == "showpage")["label"]
+    w1_dom(f, "Boolean(document.querySelector('[data-native-share-anchor] button'))", show)
+    home = f["root"] / "home"
+    assert not list(home.rglob("show-entries/*.json")) and not list(home.rglob("*.app"))
+
+    def toggle():
+        f["js"]("window.dispatchEvent(new Event('avibe:show-share-open'));return true;", show)
+
+    def button(name):
+        return "[...document.querySelectorAll('button')].some(b=>b.textContent.trim()===" + json.dumps(name) + "&&!b.disabled)"
+
+    def read_status(session="fixture-session", label=runtime):
+        return f["js"]("try {return await window.__TAURI_INTERNALS__.invoke('desktop_show_status',"
+                       "{request:{sessionId:" + json.dumps(session) + "}});}catch(error){return {error:String(error)};}", label)
+
+    def snapshot(paths):
+        return {str(p.relative_to(f["root"])): [hashlib.sha256(p.read_bytes()).hexdigest(), p.stat().st_mtime_ns]
+                for p in paths if p.is_file()}
+
+    assert read_status() == {"installed": False}
+    toggle()
+    w1_dom(f, button("Install as App"), show)
+    f["js"]("[...document.querySelectorAll('button')].find(b=>b.textContent.trim()==='Install as App').click();return true;", show)
+    w1_dom(f, button("Show in Finder"), show)
+    record = next(home.rglob("show-entries/*.json"))
+    receipt = json.loads(record.read_text())
+    application = Path(receipt["application"])
+    assert application.is_relative_to(home)
+    paths = [record, *application.rglob("*")]
+    installed_files = snapshot(paths)
+    assert read_status() == {"installed": True}
+    assert read_status("other-show") == {"installed": False}
+    assert read_status("other-show", show) == {"error": "forbidden"}
+    assert read_status("foo%bar") == {"error": "invalid_request"}
+    toggle()
+    w1_dom(f, "!document.querySelector('[role=dialog]')", show)
+    toggle()
+    w1_dom(f, button("Show in Finder"), show)
+    assert f["js"]("return document.body.innerText.includes('Installed');", show)
+    # The loaded product page, not a persisted JavaScript boolean, restores it.
+    f["js"]("window.statusOldDocument=true;return true;", show)
+    f["send"](action="eval", label=show, script="location.reload();")
+    w1_dom(f, "!window.statusOldDocument && Boolean(document.querySelector('[data-native-share-anchor] button'))", show)
+    toggle()
+    w1_dom(f, button("Show in Finder"), show)
+    assert snapshot(paths) == installed_files
+    assert len(list(home.rglob("show-entries/*.json"))) == 1
+
+    # A corrupt/mismatched receipt or existing bundle is an error, never missing.
+    original = record.read_bytes()
+    record.write_text("invalid")
+    assert read_status() == {"error": "entry_invalid"}
+    assert record.read_text() == "invalid"
+    record.write_bytes(original)
+    info = application / "Contents/Info.plist"
+    original_info = info.read_bytes()
+    wrong = plistlib.loads(original_info)
+    wrong["AvibeShowEntryKey"] = "0" * 64
+    info.write_bytes(plistlib.dumps(wrong))
+    assert read_status() == {"error": "entry_invalid"}
+    assert plistlib.loads(info.read_bytes())["AvibeShowEntryKey"] == "0" * 64
+    info.write_bytes(original_info)
+    assert read_status() == {"installed": True}
+    toggle()
+    w1_dom(f, "!document.querySelector('[role=dialog]')", show)
+    shutil.rmtree(application)  # Only the exact app this fixture just installed.
+    deleted_receipt = snapshot([record])
+    assert read_status() == {"installed": False}
+    toggle()
+    w1_dom(f, button("Install as App"), show)
+    assert not f["js"]("return document.body.innerText.includes('Installed');", show)
+    assert snapshot([record]) == deleted_receipt and not application.exists()
+    (f["root"] / "status-result.json").write_text(json.dumps({
+        "installed_file_count": len(installed_files), "reads_unchanged": True,
+        "reopen_installed": True, "reload_installed": True, "deleted_not_installed": True,
+        "other_show_not_installed": True, "invalid_receipt_and_identity_rejected": True,
+    }, indent=2))
 
 
 @pytest.mark.parametrize("account_native", [{"shell": True, "actual_ui": True}], indirect=True)

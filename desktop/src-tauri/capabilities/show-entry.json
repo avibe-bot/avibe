@@ -6,5 +6,5 @@
   "platforms": ["macOS"],
   "webviews": ["main", "main-runtime-*", "avibe-app-show-*"],
   "remote": { "urls": ["http://127.0.0.1:*/*", "http://[\\:\\:1]:*/*", "https://*/*"] },
-  "permissions": ["allow-desktop-show-install"]
+  "permissions": ["allow-desktop-show-install", "allow-desktop-show-status"]
 }

@@ -169,7 +169,7 @@ export function DesignShell({
   return (
     <MemoryRouter initialEntries={[route]}>
       <FixturesContext.Provider value={fixtures}>
-      <MacShowAppActionsContext.Provider value={fixtures.desktopShowEntry ? { supported: true, install: async () => {} } : undefined}>
+      <MacShowAppActionsContext.Provider value={fixtures.desktopShowEntry ? { supported: true, install: async () => {}, status: async () => false } : undefined}>
       <DesktopNotificationActionsContext.Provider value={desktopNotifications}>
       <ToastProvider initial={initialToasts}>
         <ApiProvider>

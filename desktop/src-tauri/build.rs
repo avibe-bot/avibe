@@ -87,6 +87,7 @@ fn main() {
         "focus_main_window",
         "desktop_show_share",
         "desktop_show_install",
+        "desktop_show_status",
     ]);
     let mut attributes = tauri_build::Attributes::new().app_manifest(manifest);
     // tauri-build embeds its Windows application manifest, which binds Common

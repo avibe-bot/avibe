@@ -80,7 +80,8 @@ pub fn invoke(invoke: tauri::ipc::Invoke) -> bool {
     let handler: Box<dyn Fn(tauri::ipc::Invoke) -> bool + Send + Sync> =
         Box::new(tauri::generate_handler![
             crate::open_app_window,
-            crate::show_entry::desktop_show_install
+            crate::show_entry::desktop_show_install,
+            crate::show_entry::desktop_show_status
         ]);
     handler(invoke)
 }

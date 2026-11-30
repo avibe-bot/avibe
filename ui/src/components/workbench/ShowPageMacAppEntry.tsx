@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Check, Loader2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 
@@ -10,28 +10,52 @@ export function ShowPageMacAppEntry({ sessionId }: { sessionId: string }) {
   const { t } = useTranslation();
   const app = useMacShowApp();
   const [busy, setBusy] = useState(false);
-  const [installed, setInstalled] = useState(false);
+  const [installed, setInstalled] = useState<boolean | null>(null);
   const [failed, setFailed] = useState(false);
+  const [readFailed, setReadFailed] = useState(false);
+  const sequence = useRef(0);
+  const status = app.status;
+
+  const refresh = useCallback(async () => {
+    const current = ++sequence.current;
+    setInstalled(null);
+    setReadFailed(false);
+    try {
+      const value = await status(sessionId);
+      if (sequence.current === current) setInstalled(value);
+    } catch {
+      if (sequence.current === current) setReadFailed(true);
+    }
+  }, [sessionId, status]);
+
+  useEffect(() => {
+    setFailed(false);
+    setBusy(false);
+    void refresh();
+    return () => { ++sequence.current; };
+  }, [refresh]);
 
   async function install() {
-    if (busy) return;
+    if (busy || installed === null) return;
+    const current = ++sequence.current;
     setBusy(true);
     setFailed(false);
     try {
       await app.install(sessionId, installed);
-      setInstalled(true);
+      if (sequence.current === current) setInstalled(true);
     } catch {
-      setFailed(true);
+      if (sequence.current === current) setFailed(true);
     } finally {
-      setBusy(false);
+      if (sequence.current === current) setBusy(false);
     }
   }
 
+  const loading = installed === null && !readFailed;
   const action = <Button type="button" variant="outline" size="sm"
         className={installed ? 'h-auto min-h-7 whitespace-normal px-2.5' : 'h-7 px-2.5'}
-        disabled={busy} onClick={() => { void install(); }}>
-        {busy ? <Loader2 aria-hidden className="mr-1.5 size-3.5 animate-spin" /> : null}
-        {t(busy ? 'chat.showPage.macAppInstalling'
+        disabled={busy || loading} onClick={() => { void (readFailed ? refresh() : install()); }}>
+        {busy || loading ? <Loader2 aria-hidden className="mr-1.5 size-3.5 animate-spin" /> : null}
+        {t(loading ? 'common.loading' : readFailed ? 'common.retry' : busy ? 'chat.showPage.macAppInstalling'
           : installed ? 'chat.showPage.macAppReveal' : 'chat.showPage.macAppInstall')}
       </Button>;
 
@@ -49,6 +73,9 @@ export function ShowPageMacAppEntry({ sessionId }: { sessionId: string }) {
       </>}
       {failed ? <p role="alert" className="text-xs leading-relaxed text-destructive-ink">
         {t('chat.showPage.macAppInstallFailed')}
+      </p> : null}
+      {readFailed ? <p role="alert" className="text-xs leading-relaxed text-destructive-ink">
+        {t('chat.showPage.loadError')}
       </p> : null}
     </div>
   );

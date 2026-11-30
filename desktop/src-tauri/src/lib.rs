@@ -3250,7 +3250,8 @@ pub fn run() {
             pet::pet_open,
             window_return::focus_main_window,
             show_share::desktop_show_share,
-            show_entry::desktop_show_install
+            show_entry::desktop_show_install,
+            show_entry::desktop_show_status
         ])
         .setup(|app| {
             #[cfg(feature = "bundled-runtime")]

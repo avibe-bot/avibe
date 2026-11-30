@@ -10,6 +10,16 @@ creates a local application entry bound to the native instance identity and
 Show identity. Repeating installation is idempotent; deleting an entry does
 not delete its Show. The installed state offers **Show in Finder**.
 
+Each mounted share panel reads the exact entry through the native
+`desktop_show_status` command. It reuses installation admission and validates
+the receipt, application key, host, bundle identifier and existing signature.
+It returns only an installed boolean; absence is distinct from an unreadable,
+invalid or mismatched record. Reading creates, repairs and removes nothing,
+never launches Finder and never selects an instance. Target changes and
+unmounts invalidate pending UI results; an earlier read cannot overwrite a
+successful explicit installation. Errors reuse the existing load-error/retry
+presentation instead of claiming that an entry is missing.
+
 Recipients opening a shared `/p/<share>/` URL retain the existing Safari
 **Add to Dock** guidance and that exact URL. Their system entry is a Safari
 web app, not an Avibe instance launcher. Native installation rejects shared
@@ -93,6 +103,14 @@ after known non-delivery, and exact-token protected refusal. A dispatched
 approval remains owned by its existing approver.
 
 ## Open limitations
+
+The next authorized visible candidate acceptance should additionally install
+from the share panel, close/reopen it, reload the page, and verify
+**Installed / Show in Finder** without another install. Remove only that
+test-owned entry, reopen the panel and verify **Install as App**. Check another
+Show/current instance does not inherit the state and that read errors remain
+errors. The offscreen real-component/installer tests cover these state changes;
+they do not replace this candidate's visible Finder acceptance.
 
 - Remote-to-local switching previously stopped safely after erasure completion
   when the retired remote store still read back nonempty. A bounded diagnostic

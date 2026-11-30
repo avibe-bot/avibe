@@ -65,7 +65,7 @@ const designFrames = frames(states.flatMap(({ name, title, sharing, installing, 
     title: `${title} · ${lang === 'zh' ? '中文' : 'English'}`,
     width: WIDTH,
     height: HEIGHT,
-    status: installing ? 'proposed' : 'shipped',
+    status: 'shipped',
     themes: ['light', 'dark'],
     fixtures: appsFixtures(api(lang), {
       storage: layout,

@@ -291,21 +291,115 @@ pub async fn desktop_show_install(webview: Webview, request: InstallRequest) -> 
     }
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct StatusRequest {
+    session_id: String,
+}
+
+/// Read one admitted target. This never repairs an entry or invokes its launcher.
+#[tauri::command]
+pub async fn desktop_show_status(webview: Webview, request: StatusRequest) -> Result<Value, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let source = installation_source(&webview, &request.session_id)?;
+        let app = webview.app_handle();
+        let entries = app.state::<Entries>();
+        let _install = entries.install.lock().await;
+        let (source, entry, _) = installation_target(source, request.session_id).await?;
+        let storage = root(app)?;
+        let host = host_application()?;
+        let instance = entry.instance.clone();
+        let installed = tokio::task::spawn_blocking(move || installed_status(&storage, &entry, &host))
+            .await
+            .map_err(|_| "entry_status_unavailable")??;
+        let client = app.state::<crate::instance_client::Client>();
+        if !source.current() || !instance.matches(&client.coordinator.state().connection.committed) {
+            return Err("stale_app_launch".into());
+        }
+        Ok(json!({"installed": installed}))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (webview, request.session_id);
+        Err("unsupported".into())
+    }
+}
+
 #[cfg(target_os = "macos")]
-async fn install(webview: Webview, request: InstallRequest) -> Result<Value, String> {
-    if !model::identifier(&request.session_id) {
+fn installed_status(storage: &std::path::Path, entry: &Entry, host: &std::path::Path) -> Result<bool, String> {
+    use std::{io::ErrorKind, process::Command};
+    let bytes = match std::fs::read(storage.join(format!("{}.json", entry.key()))) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(_) => return Err("entry_status_unavailable".into()),
+    };
+    if bytes.len() > 16 * 1024 {
+        return Err("entry_invalid".into());
+    }
+    let installed: Installed = serde_json::from_slice(&bytes).map_err(|_| "entry_invalid")?;
+    if !installed.entry.validate()
+        || installed.entry.key() != entry.key()
+        || !installed.application.is_absolute()
+        || installed.application.extension().and_then(|s| s.to_str()) != Some("app")
+    {
+        return Err("entry_invalid".into());
+    }
+    match std::fs::metadata(&installed.application) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => return Err("entry_invalid".into()),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(_) => return Err("entry_status_unavailable".into()),
+    }
+    // Check the same key, host, bundle identity and seal used by the existing
+    // installer's existing-entry branch, without executing or rewriting it.
+    let output = Command::new("/usr/bin/plutil")
+        .args(["-convert", "json", "-o", "-", "--"])
+        .arg(installed.application.join("Contents/Info.plist"))
+        .output()
+        .map_err(|_| "entry_status_unavailable")?;
+    if !output.status.success() {
+        return Err("entry_status_unavailable".into());
+    }
+    let info: Value = serde_json::from_slice(&output.stdout).map_err(|_| "entry_invalid")?;
+    if info["AvibeShowEntryKey"].as_str() != Some(entry.key().as_str())
+        || info["CFBundleIdentifier"].as_str() != Some(entry.bundle_identifier().as_str())
+        || info["AvibeHostApplication"].as_str() != host.to_str()
+    {
+        return Err("entry_invalid".into());
+    }
+    let verified = Command::new("/usr/bin/codesign")
+        .args(["--verify", "--strict"])
+        .arg(&installed.application)
+        .output()
+        .map_err(|_| "entry_status_unavailable")?;
+    if !verified.status.success() {
+        return Err("entry_invalid".into());
+    }
+    Ok(true)
+}
+
+#[cfg(target_os = "macos")]
+fn installation_source(webview: &Webview, session_id: &str) -> Result<crate::app_windows::ShareSource, String> {
+    if !model::identifier(session_id) {
         return Err("invalid_request".into());
     }
     if webview.url().is_ok_and(|url| url.path().starts_with("/p/")) {
         return Err("entry_share_admission_unavailable".into());
     }
-    let source = crate::app_windows::entry_source(&webview).ok_or("forbidden")?;
-    if source.bound_show().is_some_and(|bound| bound != request.session_id) {
+    let source = crate::app_windows::entry_source(webview).ok_or("forbidden")?;
+    if source.bound_show().is_some_and(|bound| bound != session_id) {
         return Err("forbidden".into());
     }
-    let app = webview.app_handle();
-    let entries = app.state::<Entries>();
-    let _install = entries.install.lock().await;
+    Ok(source)
+}
+
+#[cfg(target_os = "macos")]
+async fn installation_target(
+    source: crate::app_windows::ShareSource,
+    session_id: String,
+) -> Result<(crate::app_windows::ShareSource, Entry, Value), String> {
+    let app = source.view().app_handle().clone();
     if !source.current() {
         return Err("stale_app_launch".into());
     }
@@ -313,7 +407,7 @@ async fn install(webview: Webview, request: InstallRequest) -> Result<Value, Str
         .try_state::<crate::instance_client::Client>()
         .ok_or("desktop_client_unavailable")?;
     let instance = Instance::from_target(&client.coordinator.state().connection.committed);
-    let metadata = read(&source, &request.session_id).await.ok_or("entry_access_denied")?;
+    let metadata = read(&source, &session_id).await.ok_or("entry_access_denied")?;
     if !instance.matches_server(metadata["instanceId"].as_str()) {
         return Err("entry_instance_mismatch".into());
     }
@@ -323,7 +417,7 @@ async fn install(webview: Webview, request: InstallRequest) -> Result<Value, Str
     let entry = Entry {
         version: 1,
         instance,
-        session_id: request.session_id,
+        session_id,
         show: Show::from_path(metadata["route"].as_str().ok_or("entry_invalid")?).ok_or("entry_invalid")?,
         title: metadata["title"].as_str().ok_or("entry_invalid")?.into(),
     };
@@ -333,7 +427,11 @@ async fn install(webview: Webview, request: InstallRequest) -> Result<Value, Str
     if matches!(entry.show, Show::Shared { .. }) {
         return Err("entry_share_admission_unavailable".into());
     }
-    let storage = root(app)?;
+    Ok((source, entry, metadata))
+}
+
+#[cfg(target_os = "macos")]
+fn host_application() -> Result<PathBuf, String> {
     let host = std::env::current_exe()
         .map_err(|_| "entry_host_unavailable")?
         .parent()
@@ -344,6 +442,18 @@ async fn install(webview: Webview, request: InstallRequest) -> Result<Value, Str
     if host.extension().and_then(|s| s.to_str()) != Some("app") {
         return Err("entry_host_unavailable".into());
     }
+    Ok(host)
+}
+
+#[cfg(target_os = "macos")]
+async fn install(webview: Webview, request: InstallRequest) -> Result<Value, String> {
+    let source = installation_source(&webview, &request.session_id)?;
+    let app = webview.app_handle();
+    let entries = app.state::<Entries>();
+    let _install = entries.install.lock().await;
+    let (_source, entry, metadata) = installation_target(source, request.session_id).await?;
+    let storage = root(app)?;
+    let host = host_application()?;
     let home = app.path().home_dir().map_err(|_| "entry_storage_unavailable")?;
     let name: String = entry
         .title
@@ -452,4 +562,51 @@ async fn read(source: &crate::app_windows::ShareSource, session: &str) -> Option
         .ok()?
         .ok()??;
     serde_json::from_str(&raw).ok()
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_distinguishes_absence_from_unreadable_or_invalid_receipts_without_writes() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("entries");
+        let host = directory.path().join("host.app");
+        let entry = Entry {
+            version: 1,
+            instance: Instance::Local { instance_id: None },
+            session_id: "show:one".into(),
+            show: Show::Owner {
+                session_id: "show:one".into(),
+            },
+            title: "Synthetic".into(),
+        };
+        assert_eq!(installed_status(&root, &entry, &host), Ok(false));
+        assert!(!root.exists());
+        std::fs::create_dir(&root).unwrap();
+        let record = root.join(format!("{}.json", entry.key()));
+        std::fs::create_dir(&record).unwrap();
+        assert_eq!(
+            installed_status(&root, &entry, &host),
+            Err("entry_status_unavailable".into())
+        );
+        assert!(record.is_dir());
+        std::fs::remove_dir(&record).unwrap();
+        std::fs::write(&record, "invalid").unwrap();
+        assert_eq!(installed_status(&root, &entry, &host), Err("entry_invalid".into()));
+        assert_eq!(std::fs::read_to_string(&record).unwrap(), "invalid");
+        let mut other = entry.clone();
+        other.instance = Instance::Local {
+            instance_id: Some("another-instance".into()),
+        };
+        let receipt = serde_json::to_vec(&Installed {
+            entry: other,
+            application: directory.path().join("entry.app"),
+        })
+        .unwrap();
+        std::fs::write(&record, &receipt).unwrap();
+        assert_eq!(installed_status(&root, &entry, &host), Err("entry_invalid".into()));
+        assert_eq!(std::fs::read(&record).unwrap(), receipt);
+    }
 }
