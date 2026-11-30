@@ -234,6 +234,28 @@ async def test_dispatch_refusal_has_no_retry_registration_or_notice(protected, t
     client.upload_image_from_path.assert_awaited_once()
 
 
+@pytest.mark.parametrize('is_image', [True, False], ids=['image', 'file'])
+@pytest.mark.asyncio
+async def test_wechat_cdn_preserves_late_read_denial(is_image, tmp_path, monkeypatch):
+    from core.live_database_files import DatabaseReadDenied
+    from core.message_dispatcher import ConsolidatedMessageDispatcher
+    from modules.im.wechat import WeChatBot, WeChatConfig
+    from tests.test_message_dispatcher_file_uploads import _StubController
+
+    dispatcher = ConsolidatedMessageDispatcher(_StubController(platform='wechat'))
+    bot = WeChatBot(WeChatConfig(bot_token='test'))
+    selected = tmp_path / 'ordinary.png'
+    selected.touch()  # The dispatcher admits it. Refusal occurs later at the CDN byte reader.
+    refused = Mock(side_effect=DatabaseReadDenied())
+    monkeypatch.setattr(wechat_cdn, 'read_non_database_bytes', refused)
+    monkeypatch.setattr(wechat_cdn, 'get_upload_url', unexpected)
+    monkeypatch.setattr(dispatcher, '_register_public_file_download_url', unexpected)
+    monkeypatch.setattr(bot, 'send_message', unexpected)
+    link = SimpleNamespace(path=str(selected), label='attachment', is_image=is_image)
+    await dispatcher._upload_file_links(bot, MessageContext('user', 'room', platform='wechat'), [link])
+    refused.assert_called_once_with(selected)
+
+
 @pytest.mark.skipif(os.name != 'posix', reason='retained directory-fd leases')
 def test_lease_open_uses_retained_directory(protected, tmp_path):
     file = tmp_path / 'attachment'
