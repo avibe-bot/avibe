@@ -112,6 +112,8 @@ def test_success_and_error_use_the_standard_envelope(monkeypatch, capsys):
          "Ask the user to open Avibe on My iPhone if they want it removed sooner"),
         ("alarm", {"operation": "alarm.cancel", "state": "waiting_for_user", "notified": False},
          "it stays set until the cancel finishes"),
+        ("health", {"operation": "health.connect", "state": "canceled", "reason": "withdrawn", "notified": True},
+         "Health may still be connected: check `vibe device health status`"),
         ("health", {"operation": "health.connect", "state": "failed", "reason": "link_revoked", "notified": False},
          "the data on this instance stays"),
         ("alarm", {"operation": "alarm.create", "state": "canceled", "reason": "link_revoked", "notified": False},

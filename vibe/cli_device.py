@@ -544,6 +544,13 @@ HEALTH = Capability(
     add_verbs=_health_verbs,
     request_next={
         "reason:link_revoked": _HEALTH_LINK_ENDED,
+        # Approval publishes the grant before the request completes, so a withdrawn connect may still have
+        # connected Health.
+        "connect:canceled": (
+            "This connect request was withdrawn. If the user had already approved on {device}, Health may still "
+            "be connected: check `vibe device health status`, and run `vibe device health disconnect` if syncing "
+            "should stop."
+        ),
         "connect:waiting_for_device": (
             "Sent to {device}. Ask the user to open Avibe on {device} and approve. This Session is called back "
             "when it ends."
