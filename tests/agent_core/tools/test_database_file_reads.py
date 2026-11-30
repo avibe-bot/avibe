@@ -2,6 +2,7 @@ import os
 
 import pytest
 
+from core.agent_core.tools import windows_files
 from core.agent_core.tools.edit import EditTool
 from core.agent_core.tools.read import ImageUnreadable, ReadTool, read_image
 from tests.agent_core.tools.conftest import result_text
@@ -33,6 +34,12 @@ async def test_database_read_edit_and_reference_refusals(tmp_path, monkeypatch, 
         return original(path, *args, **kwargs)
 
     monkeypatch.setattr(os, 'open', checked)
+    # Native data-access probes on Windows don't go through os.open.
+    def unexpected_native_open(path):
+        pytest.fail(f'protected file reached native data-access probe: {path}')
+
+    monkeypatch.setattr(windows_files, 'open_for_reading', unexpected_native_open)
+    monkeypatch.setattr(windows_files, 'may_write', unexpected_native_open)
     for tool, args, expected in [
         (ReadTool(), {'path': 'picture'}, read_line),
         (EditTool(), {'path': 'picture', 'edits': [{'oldText': 'not', 'newText': 'is'}]}, edit_line),

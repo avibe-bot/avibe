@@ -68,6 +68,52 @@ def test_browser_never_opens_live_family_or_aliases(database, tmp_path, monkeypa
     assert {row['path'] for row in fs.search(str(tmp_path), 'needle')['results']} == {str(ordinary), str(copy)}
 
 
+def test_content_checks_final_resolved_file_before_open(database, tmp_path, monkeypatch):
+    database.write_bytes(b'fixture')  # No SQLite connection, and the sentinel never opens this inode.
+    alias = tmp_path / 'ordinary-name'
+    os.link(database, alias)
+    st = database.stat()
+    forbid_open(monkeypatch, {(st.st_dev, st.st_ino)})
+    for target in (database, alias):
+        raw = str(target.parent / 'absent' / '..' / target.name)
+        for download in (False, True):
+            with pytest.raises(fs.FileBrowserError) as error:
+                fs.file_content(raw, download=download, range_header='bytes=0-1')
+            assert error.value.code == 'permission_denied'
+
+
+def test_nondirectory_is_positive_absence_not_uncertain_identity(database, tmp_path):
+    from core.agent_core.tools.paths import open_regular
+
+    untraversable = database.parent / 'mobile'
+    untraversable.touch()
+    ordinary = tmp_path / 'notes'
+    ordinary.write_bytes(b'hello')
+    with os.fdopen(open_regular(str(ordinary)), 'rb') as handle:
+        assert handle.read() == b'hello'
+    # Restore the normal private-root layout for the separate browser contract;
+    # the browser's pre-existing mobile boundary fails closed on a malformed root.
+    untraversable.unlink()
+    link = tmp_path / 'link'
+    link.symlink_to(ordinary / 'missing')
+    assert fs.metadata(str(link))['kind'] == 'symlink'
+
+
+def test_absent_side_names_follow_the_directory_case_rules(database):
+    database.touch()
+    # Observe case lookup on this test-owned volume independently of the guard.
+    alternate = database.with_name(database.name.upper())
+    insensitive = alternate.exists()
+    for suffix in ('-wal', '-shm', '-journal'):
+        variant = database.with_name((database.name + suffix).upper())
+        with pytest.raises(fs.FileBrowserError) as error:
+            fs.file_content(str(variant))
+        assert error.value.code == ('permission_denied' if insensitive else 'not_found')
+        if not insensitive:
+            variant.write_bytes(b'distinct')
+            assert fs.file_content(str(variant)).data == b'distinct'
+
+
 def test_reserved_absent_side_files_beside_db_link_and_its_target(database, tmp_path):
     real = tmp_path / 'actual'
     real.touch()
@@ -80,7 +126,8 @@ def test_reserved_absent_side_files_beside_db_link_and_its_target(database, tmp_
             assert error.value.code == 'permission_denied'
 
 
-def test_cannot_establish_database_identity_is_not_absence(database, tmp_path, monkeypatch):
+@pytest.mark.parametrize('failure', [errno.EIO, errno.EACCES])
+def test_cannot_establish_database_identity_is_not_absence(database, tmp_path, monkeypatch, failure):
     from core.live_database_files import require_non_database_file
 
     ordinary = tmp_path / 'notes'
@@ -90,7 +137,7 @@ def test_cannot_establish_database_identity_is_not_absence(database, tmp_path, m
 
     def failed(path, *args, **kwargs):
         if path == database:
-            raise OSError(errno.EIO, 'unavailable')
+            raise OSError(failure, 'unavailable')
         return original(path, *args, **kwargs)
 
     monkeypatch.setattr(os, 'stat', failed)

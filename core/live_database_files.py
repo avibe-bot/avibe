@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import errno
 import os
+import sys
 from pathlib import Path
 from typing import Literal
 
@@ -20,8 +21,32 @@ class LiveDatabaseRead(PermissionError):
 def _stat(path: Path, dir_fd: int | None = None) -> os.stat_result | None:
     try:
         return os.stat(path, dir_fd=dir_fd)
-    except FileNotFoundError:
+    except (FileNotFoundError, NotADirectoryError):
         return None
+
+
+def _case_insensitive(database: Path) -> bool:
+    """Only queried for a missing, case-variant name in the protected directory."""
+    if sys.platform == 'darwin':
+        # Darwin's <sys/unistd.h> _PC_CASE_SENSITIVE is not in Python's pathconf_names.
+        sensitive = os.pathconf(database.parent, 11)
+        if sensitive != -1:
+            return sensitive == 0
+    # Use the database name as a case witness in its own directory. No data
+    # open, directory scan or temporary probe file. If the witness is missing
+    # or ambiguous, conservatively reserve only the case-variant *absent* name.
+    alternate = database.with_name(database.name.swapcase())
+    if alternate.name != database.name:
+        try:
+            witness = database.lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            return True
+        try:
+            changed = alternate.lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            return False
+        return os.path.samestat(witness, changed)
+    return True
 
 
 def _protected_store(selected: Path, target: os.stat_result | None, dir_fd: int | None) -> Store | None:
@@ -36,17 +61,18 @@ def _protected_store(selected: Path, target: os.stat_result | None, dir_fd: int 
         for base in dict.fromkeys((database, database.resolve())):
             for suffix in ('', '-journal', '-wal', '-shm'):
                 reserved = base.with_name(base.name + suffix)
-                if dir_fd is None and (selected == reserved or missing == reserved):
-                    return store
                 if target is not None:
                     other = _stat(reserved)
                     if other is not None and os.path.samestat(target, other):
                         return store
-                elif missing.name == reserved.name:
+                elif dir_fd is None and (str(selected) == str(reserved) or str(missing) == str(reserved)):
+                    return store  # The exact name is reserved even if its parent is missing.
+                elif missing.name.casefold() == reserved.name.casefold():
                     parent = _stat(reserved.parent)
                     actual = os.fstat(dir_fd) if dir_fd is not None else _stat(missing.parent)
                     if parent is not None and actual is not None and os.path.samestat(parent, actual):
-                        return store
+                        if missing.name == reserved.name or _case_insensitive(base):
+                            return store
     return None
 
 

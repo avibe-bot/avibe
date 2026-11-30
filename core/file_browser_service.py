@@ -680,6 +680,8 @@ def metadata(raw_path: str) -> dict[str, Any]:
     path = _resolve_existing_entry_path(raw_path)
     stat_result = _stat_existing(path, follow_symlinks=False)
     kind = _kind_from_mode(stat_result.st_mode)
+    if kind == "file":
+        _require_browser_read(path)  # Admit the entry actually passed to the sniff, after resolving its parent.
     size = stat_result.st_size if stat.S_ISREG(stat_result.st_mode) else None
     mime = _guess_mime(path) if kind == "file" else None
     # Content sniff so the editor can open extensionless / unknown-type text files instead of forcing
@@ -700,6 +702,7 @@ def metadata(raw_path: str) -> dict[str, Any]:
 def file_content(raw_path: str, *, download: bool = False, range_header: str | None = None) -> FileContent:
     _require_browser_read(_expanded_absolute_path(raw_path))
     path = _require_regular_file(raw_path)
+    _require_browser_read(path)  # Non-strict canonicalization can select a file the original spelling did not name.
     boundary = MobileStorageBoundary()
     stat_result = _stat_existing(path)
     if stat_result.st_size > MAX_FILE_BYTES:
