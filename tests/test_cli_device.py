@@ -100,7 +100,7 @@ def test_success_and_error_use_the_standard_envelope(monkeypatch, capsys):
          "chooses in iOS what to share"),
         ("alarm", {"operation": "alarm.create", "state": "done", "notified": True}, None),
         ("alarm", {"operation": "alarm.create", "state": "canceled", "notified": False},
-         "Withdrawn before it was set; nothing is on My iPhone"),
+         "check `vibe device alarm list` before telling the user it is gone"),
         ("alarm", {"operation": "alarm.create", "state": "failed", "notified": False}, "It did not happen. Tell"),
         ("alarm", {"operation": "alarm.cancel", "state": "waiting_for_device", "notified": False},
          "Ask the user to open Avibe on My iPhone if they want it removed sooner"),
@@ -455,3 +455,14 @@ def test_every_body_state_prints_with_a_filled_next(kind, body):
         assert texts
     for text in texts:
         assert_filled(text)
+
+
+def test_withdrawing_a_create_the_phone_already_claimed_does_not_say_it_is_gone(monkeypatch, capsys):
+    """The service ends the create canceled and sends a removal; the alarm may ring until that is done."""
+
+    create = request(capability="alarm", operation="alarm.create", state="canceled", notified=True)["request"]
+    removal = {**create, "id": "dreq_" + "1" * 32, "operation": "alarm.cancel", "state": "waiting_for_device"}
+    service = FakeService(cancel_request={"request": create, "cleanup_request": removal})
+    _code, body, _ = run(monkeypatch, capsys, "vibe device request cancel dreq_1", service)
+    assert "gone only when that removal is done" in body["request"]["next"]
+    assert "stays set until" in body["cleanup_request"]["next"]

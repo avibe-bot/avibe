@@ -139,7 +139,7 @@ def _timed_item(noun: str, *, example: str, at_help: str, title_help: str):
             description=_para(
                 f"Remove {_article(noun)} {noun} Avibe set, or withdraw it before the user confirms it. It is "
                 "removed when the state is done, and stays set until the device receives the cancel. A "
-                "request withdrawn before the device set it ends canceled: nothing was set."
+                "request the device had not received yet is withdrawn instead (canceled): nothing was set."
             ),
             error_help_command=f"vibe device {noun} cancel --help",
         )
@@ -164,7 +164,12 @@ _TIMED_REQUEST_NEXT = {
     ),
     "waiting_for_user": "The user confirms on {device}. This Session is called back when it ends; it is not set yet.",
     "declined": "The user declined on {device}. Do not ask again unless they bring it up.",
-    "create:canceled": "Withdrawn before it was set; nothing is on {device}.",
+    # A create the phone had already claimed is also withdrawn, with a removal sent after it, so this cannot
+    # promise the item is absent; `present` says more when the removal is in the same output.
+    "create:canceled": (
+        "Withdrawn. If {device} had already received it, a removal follows: check `vibe device {capability} "
+        "list` before telling the user it is gone."
+    ),
     "cancel:waiting_for_device": (
         "It stays set until {device} receives the cancel. Ask the user to open Avibe on {device} if they want "
         "it removed sooner. This Session is called back when it ends."
@@ -950,12 +955,22 @@ def execute(args, write: Callable[[dict], None]) -> int:
         return 1
 
 
+_CLEANUP_NEXT = (
+    "{device} may already have set it, so a removal was sent (cleanup_request). It is gone only when that "
+    "removal is done; until then do not tell the user it is removed."
+)
+
+
 def present(kind: str, body: dict) -> dict:
     if kind == "device_request":
-        return {
+        shown = {
             key: present_request(value) if key in {"request", "cleanup_request"} else value
             for key, value in body.items()
         }
+        if "cleanup_request" in shown and "request" in shown:
+            # The phone may already have set it: it is gone only when the removal is done.
+            shown["request"] = {**shown["request"], "next": _CLEANUP_NEXT.format_map(_Fields(shown["request"]))}
+        return shown
     if kind == "device_items":
         items = [_with_local_time(item) for item in body.get("items", [])]
         shown = {**body, "items": items}

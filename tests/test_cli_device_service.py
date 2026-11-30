@@ -83,5 +83,5 @@ def test_cancelling_an_unconfirmed_alarm_withdraws_it(flow, monkeypatch):  # noq
     created = vibe_device("vibe device alarm create --title 'Nap' --at 2099-12-01T13:00 --wait 0")["request"]
     withdrawn = vibe_device(f"vibe device alarm cancel {created['id']} --wait 0")["request"]
     assert (withdrawn["operation"], withdrawn["state"]) == ("alarm.create", "canceled")
-    assert withdrawn["next"].startswith("Withdrawn before it was set; nothing is on")
+    assert withdrawn["next"].startswith("Withdrawn.")
     assert vibe_device("vibe device alarm list")["items"] == []
