@@ -1,0 +1,5 @@
+Direct paths enabled.
+  State: running
+  Reason: published
+  Certificate expiry: 2027-02-25T03:21:36+00:00
+  Transport: running

@@ -67,7 +67,7 @@ async def test_cache_response_and_audits_compact_without_losing_routes(cache_bac
     await backend.store.append_response(SESSION, message, final=True, cache=first)
     with backend.engine.connect() as conn:
         response = json.loads(conn.execute(select(messages.c.content_json).where(messages.c.author == "agent")).scalar_one())
-        assert response["model"]["cache"] == {k: v for k, v in first.items() if k != "prefix"}
+        assert response["model"]["cache"] == {k: v for k, v in first.items() if k not in {"prefix", "tool_hashes", "route_hashes"}}
         assert json.loads(conn.execute(select(session_cache_state.c.record_json)).scalar_one()) == first
     _, _, newer = _record(now=120)
     _, _, other = _record(now=110, model="other")
@@ -81,7 +81,7 @@ async def test_cache_response_and_audits_compact_without_losing_routes(cache_bac
     assert all("prefix" not in item["cache"] for item in audits[0][1]["cache_attempts"])
     assert list((await _restore(backend)).latest.values()) == [newer, other]
     # Inline diagnostics remain; no signature fields or request contents change.
-    assert audits[1][1]["cache"] == {k: v for k, v in first.items() if k != "prefix"}
+    assert audits[1][1]["cache"] == {k: v for k, v in first.items() if k not in {"prefix", "tool_hashes", "route_hashes"}}
 
 
 async def test_first_compact_audit_carries_old_snapshot_only_route(cache_backend, monkeypatch):
@@ -101,7 +101,7 @@ async def test_first_compact_audit_carries_old_snapshot_only_route(cache_backend
 async def test_cache_prefixless_ties_no_usage_and_old_writer_interleave(cache_backend, monkeypatch):
     backend = cache_backend
     _, message, old = _record(now=100)
-    prefixless = {k: v for k, v in old.items() if k != "prefix"}
+    prefixless = {k: v for k, v in old.items() if k not in {"prefix", "tool_hashes", "route_hashes"}}
     for record in (prefixless, old, prefixless):
         await backend.store.append_response(SESSION, message, final=True, cache=record)
     assert (await _restore(backend)).latest[(old["provider"], old["model"])] == old

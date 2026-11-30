@@ -842,20 +842,17 @@ def result(token, data):
     if selected and selected.operation in wire.HEALTH:
         return native.health_status_update(token, data, selected, progress=False)
     with _release(token=token, existing_queue=True) as (_, private, _, now, row):
-        queue.expire(private, _target(row), now, schedule_only=True)
         req, receipt, state, reason = checked(lambda: _result_evidence(private, row, data))
+        queue.expire(private, _target(row), now, schedule_only=True)
         response = queue.settle(private, req, receipt=receipt, state=state, reason=reason, now=now)
     _schedule_changed()
     return response
 
 
 def _result_evidence(private, row, data):
-    req = queue.require_lease(private, _target(row), data['id'], data['lease_token'])
+    req = queue.lookup(private, request_id=data['id'], **queue._scope(_target(row)))
     if req['operation'] not in wire.SCHEDULE:
         raise MobileError('instance_eligibility_unavailable', 503)
-    if (req['operation'], req['item_id'], req['generation']) != (
-            data['operation'], data['item_id'], data['generation']):
-        raise MobileError('receipt_mismatch', 409)
     item = queue.find_item(private, req['item_id'], instance=row['instance_id'], subject=row['subject'],
                            device_id=row['device_id'], epoch=row['epoch'])
     if not item:
@@ -870,6 +867,7 @@ def _result_evidence(private, row, data):
                 raise ValueError
     except (TypeError, ValueError, KeyError, RecursionError, MobileError):
         raise MobileError('private_storage_unavailable', 503) from None
+    queue.require_result_lease(req, data)
     receipt, state, reason = wire.schedule_outcome(req, args, data['receipt'])
     queue.check_settlement(req, receipt)
     return req, receipt, state, reason

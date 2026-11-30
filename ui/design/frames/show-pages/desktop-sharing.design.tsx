@@ -52,12 +52,14 @@ const HEIGHT = 760;
 const layout = soloWindow('showpage', WIDTH, HEIGHT, { title: page.title ?? '', params: { sessionId: sid, title: page.title } });
 
 const openShare = 'role=button[name="{t:chat.showPage.share}"]';
-const states: { name: string; title: string; sharing: boolean; click: string[] }[] = [
+const states: { name: string; title: string; sharing: boolean; installing?: boolean; click: string[] }[] = [
+  { name: 'install', title: 'Desktop Show app · before installation', sharing: true, installing: true, click: [openShare] },
+  { name: 'installed', title: 'Desktop Show app · after installation', sharing: true, installing: true, click: [openShare, 'role=button[name="{t:chat.showPage.macAppInstall}"]'] },
   { name: 'menu', title: '桌面 Workbench · 只分享链接（PDF/图片在原生 Show 窗口）', sharing: true, click: [openShare] },
   { name: 'legacy', title: '桌面 · 没有分享能力（今天的桌面版、旧版或另一台电脑的页面）：只复制链接', sharing: false, click: [openShare] },
 ];
 
-const designFrames = frames(states.flatMap(({ name, title, sharing, click }): FrameSpec[] =>
+const designFrames = frames(states.flatMap(({ name, title, sharing, installing, click }): FrameSpec[] =>
   (['zh', 'en'] as const).map((lang) => ({
     name: `${name}-${lang}`,
     title: `${title} · ${lang === 'zh' ? '中文' : 'English'}`,
@@ -70,6 +72,7 @@ const designFrames = frames(states.flatMap(({ name, title, sharing, click }): Fr
       desktopShell: true,
       copy: copyFor(lang === 'en' ? en : zh),
       desktopShowShare: sharing,
+      desktopShowEntry: installing,
     }),
     wait: 800,
     click,
