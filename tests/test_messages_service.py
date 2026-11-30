@@ -2726,3 +2726,24 @@ def test_unread_queries_keep_catalog_plan_and_bound_workspace_notices(isolated_s
     # Scope-NULL workspace notices add no query or new GROUP BY materialization.
     assert sum("B-TREE FOR GROUP BY" in step for step in plan) == (1 if reader == "scope_counts" else 0), plan
     assert not [step for step in plan if step.startswith("SCAN message")], plan
+
+
+@pytest.mark.parametrize("platform", ["avibe", None])
+def test_unread_second_type_seeks_pending_rows_without_analyze(isolated_state, monkeypatch, platform):
+    from sqlalchemy import event
+
+    monkeypatch.setattr(messages_service, "_UNREAD_TYPES", ("result", "error"))
+    engine = create_sqlite_engine()
+    with engine.begin() as conn:
+        scope = _seed_scope(conn)
+        _seed_titled_session(conn, scope, "s", "s")
+        for kind in ("result", "error", "output"):
+            _insert_msg(conn, scope, "s", "agent", kind, "2026-05-30T10:00:00Z", read=False, msg_type=kind)
+        statements = []
+        event.listen(conn, "before_cursor_execute", lambda _, __, sql, params, *args: statements.append((sql, params)))
+        assert messages_service.unread_counts_by_session(conn, platform=platform) == {"s": 2}
+        for sql, params in list(statements):
+            steps = [row[-1] for row in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params)]
+            assert any("SEARCH messages" in step and "type=? AND author=? AND read_at=?" in step for step in steps), steps
+            assert not any("SCAN " in step or "TEMP B-TREE" in step for step in steps), steps
+    engine.dispose()

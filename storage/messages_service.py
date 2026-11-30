@@ -1490,6 +1490,15 @@ _DETACHED_COMPLETION_TYPES = types_with("detachedCompletion")
 _UNREAD_TYPES = types_with("unread")
 
 
+def _unread_catalog_predicates() -> tuple[Any, ...]:
+    # Each probe pins every key before session_id to a single value, so SQLite
+    # can group in index order even when the catalog gains another unread type.
+    return tuple(
+        and_(messages.c.author == "agent", messages.c.read_at.is_(None), messages.c.type == kind)
+        for kind in _UNREAD_TYPES
+    )
+
+
 def unread_message_predicates() -> tuple[Any, ...]:
     """Disjoint branches of the shared unread predicate, for indexed probes.
 
@@ -1497,19 +1506,30 @@ def unread_message_predicates() -> tuple[Any, ...]:
     Each branch pins type/author/read_at; the notice branch additionally pins the
     reserved Session before inspecting metadata. Consumers sum the branch counts.
     """
-    pending_agent = (messages.c.author == "agent", messages.c.read_at.is_(None))
-    catalog = and_(*pending_agent, messages.c.type.in_(_UNREAD_TYPES))
+    catalog = _unread_catalog_predicates()
     if NOTIFY_TYPE in _UNREAD_TYPES:
-        return (catalog,)
+        return catalog
     workspace = and_(
-        *pending_agent,
+        messages.c.author == "agent", messages.c.read_at.is_(None),
         messages.c.type == NOTIFY_TYPE,
         messages.c.session_id == WORKSPACE_NOTICE_SESSION_ID,
         func.json_extract(
             messages.c.metadata_json, f"$.{WORKSPACE_NOTICE_UNREAD_METADATA_KEY}"
         ) == 1,
     )
-    return catalog, workspace
+    return (*catalog, workspace)
+
+
+def _session_not_excluded():
+    # Keep unplaced and legacy orphan messages. Probe the Session of an unread
+    # row by primary key rather than rebuilding every excluded Session id.
+    return ~select(agent_sessions.c.id).where(
+        agent_sessions.c.id == messages.c.session_id,
+        or_(
+            agent_sessions.c.status == "archived",
+            agent_sessions.c.visibility.not_in(INBOX_SESSION_VISIBILITIES),
+        ),
+    ).exists()
 
 
 def _hidden_ids(session_ids: Optional[Iterable[str]]) -> list[str]:
@@ -1535,28 +1555,8 @@ def unread_counts(
         return {}
 
     query = (
-        select(messages.c.scope_id, func.count(messages.c.id))
-        .where(messages.c.scope_id.is_not(None))
-        # Don't let an archived session's unread results inflate its scope badge
-        # (keep null-session rows, which aren't attributable to any session).
-        .where(
-            or_(
-                messages.c.session_id.is_(None),
-                messages.c.session_id.not_in(
-                    select(agent_sessions.c.id).where(
-                        or_(
-                            agent_sessions.c.status == "archived",
-                            # NEGATIVE form, so it has to name every visibility the
-                            # inbox admits or the badge would disagree with the feed
-                            # it is supposed to count. Spelling it as "not one of the
-                            # admitted values" also keeps a future fourth visibility
-                            # hidden by default rather than silently badged.
-                            agent_sessions.c.visibility.notin_(INBOX_SESSION_VISIBILITIES),
-                        )
-                    )
-                ),
-            )
-        )
+        select(messages.c.scope_id, func.count())
+        .where(messages.c.scope_id.is_not(None), _session_not_excluded())
         .group_by(messages.c.scope_id)
     )
     if platform is not None:
@@ -1567,8 +1567,11 @@ def unread_counts(
     if hidden:
         query = query.where(or_(messages.c.session_id.is_(None), messages.c.session_id.not_in(hidden)))
     # Workspace notices have no scope, so their branch cannot contribute here.
-    query = query.where(unread_message_predicates()[0])
-    return {scope: int(count) for scope, count in conn.execute(query).all()}
+    counts: dict[str, int] = {}
+    for predicate in _unread_catalog_predicates():
+        for scope, count in conn.execute(query.where(predicate)).all():
+            counts[scope] = counts.get(scope, 0) + int(count)
+    return counts
 
 
 def unread_counts_by_session(
@@ -1577,6 +1580,7 @@ def unread_counts_by_session(
     platform: Optional[str] = None,
     scope_ids: Optional[Iterable[str]] = None,
     hidden_session_ids: Optional[Iterable[str]] = None,
+    only_session: str | None = None,
 ) -> dict[str, int]:
     """Return ``{session_id: count}`` for unread agent communication.
 
@@ -1590,33 +1594,20 @@ def unread_counts_by_session(
         return {}
 
     query = (
-        select(messages.c.session_id, func.count(messages.c.id))
-        .where(messages.c.session_id.is_not(None))
-        # Archived sessions are inert — their unread results must not light the
-        # sidebar / global badge.
-        .where(
-            messages.c.session_id.not_in(
-                select(agent_sessions.c.id).where(
-                    or_(
-                        agent_sessions.c.status == "archived",
-                        # See ``unread_counts``: negative form, so it names the
-                        # admitted set rather than one value.
-                        agent_sessions.c.visibility.notin_(INBOX_SESSION_VISIBILITIES),
-                    )
-                )
-            )
-        )
+        select(messages.c.session_id, func.count())
+        .where(messages.c.session_id.is_not(None), _session_not_excluded())
         .group_by(messages.c.session_id)
     )
+    if only_session:
+        query = query.where(messages.c.session_id == only_session)
     if platform is not None:
         query = query.where(messages.c.platform == platform)
     if allowed_scope_ids is not None:
         query = query.where(
-            messages.c.session_id.in_(
-                select(agent_sessions.c.id).where(
-                    agent_sessions.c.scope_id.in_(allowed_scope_ids)
-                )
-            )
+            select(agent_sessions.c.id).where(
+                agent_sessions.c.id == messages.c.session_id,
+                agent_sessions.c.scope_id.in_(allowed_scope_ids),
+            ).exists()
         )
     hidden = _hidden_ids(hidden_session_ids)
     if hidden:
@@ -1688,6 +1679,7 @@ def list_inbox_sessions(
     category: Optional[str] = None,
     authorization_context: AuthorizationContext | Mapping[str, Any] | None = None,
     resolve_mentions: bool = False,
+    unread_by_session: Mapping[str, int] | None = None,
 ) -> dict[str, Any]:
     """Per-session ("Slack-like") inbox feed.
 
@@ -1779,28 +1771,15 @@ def list_inbox_sessions(
         .scalar_subquery()
     )
 
-    # Keep the catalog's grouped query and add one reserved-Session-only probe.
-    # Combining the branches with OR can make SQLite walk message history.
-    unread_subs = []
-    for predicate in unread_message_predicates():
-        unread_q = (
-            select(messages.c.session_id.label("session_id"), func.count().label("unread_count"))
-            .where(messages.c.session_id.is_not(None))
-            .where(predicate)
-            .group_by(messages.c.session_id)
+    hidden = _hidden_ids(hidden_session_ids)
+    if unread_by_session is None:
+        unread_by_session = unread_counts_by_session(
+            conn, platform=platform, scope_ids=allowed_scope_ids,
+            hidden_session_ids=hidden, only_session=only_session,
         )
-        if platform is not None:
-            unread_q = unread_q.where(messages.c.platform == platform)
-        if only_session:
-            unread_q = unread_q.where(messages.c.session_id == only_session)
-        unread_subs.append(unread_q.subquery())
-
-    unread_count_col = sum(
-        func.coalesce(sub.c.unread_count, 0) for sub in unread_subs
-    ).label("unread_count")
-    inbox_from = agent_sessions.join(scopes, scopes.c.id == agent_sessions.c.scope_id, isouter=True)
-    for sub in unread_subs:
-        inbox_from = inbox_from.join(sub, sub.c.session_id == agent_sessions.c.id, isouter=True)
+    if unread_only and not unread_by_session:
+        return {"sessions": [], "next_cursor": None}
+    inbox_from = agent_sessions.outerjoin(scopes, scopes.c.id == agent_sessions.c.scope_id)
     session_rows = (
         select(
             agent_sessions.c.id.label("session_id"),
@@ -1811,7 +1790,6 @@ def list_inbox_sessions(
             scopes.c.native_id.label("project_id"),
             scopes.c.display_name.label("project_name"),
             category_expression(agent_sessions.c.id).label("category"),
-            unread_count_col,
             preview_id.label("preview_id"),
             last_input_id.label("last_input_id"),
             last_input_turn_state.label("last_input_turn_state"),
@@ -1838,14 +1816,16 @@ def list_inbox_sessions(
     elif normalized_category == CATEGORY_SESSION:
         session_rows = session_rows.where(~bot_session_predicate)
 
-    hidden = _hidden_ids(hidden_session_ids)
     if hidden:
         session_rows = session_rows.where(agent_sessions.c.id.not_in(hidden))
 
     session_rows_sub = session_rows.subquery()
     query = select(session_rows_sub).where(session_rows_sub.c.preview_id.is_not(None))
     if unread_only:
-        query = query.where(session_rows_sub.c.unread_count > 0)
+        # One binding even when there are more unread Sessions than SQLite's
+        # variable limit. Filter before LIMIT so the cursor remains exact.
+        ids = func.json_each(json.dumps(list(unread_by_session))).table_valued("value")
+        query = query.where(session_rows_sub.c.session_id.in_(select(ids.c.value)))
     if before:
         cursor_at, _, cursor_session = before.partition("|")
         if cursor_at and cursor_session:
@@ -1920,7 +1900,7 @@ def list_inbox_sessions(
                 preview = (json.loads(row["preview_json"]) or {}).get("text") or ""
             except json.JSONDecodeError:
                 preview = ""
-        unread = int(row["unread_count"] or 0)
+        unread = unread_by_session.get(row["session_id"], 0)
         # Awaiting the agent: the latest human or harness input is newer than the
         # agent's latest reply. Persistent across a reload and stays set for the whole
         # agent turn, unlike a literal "last author" check. The timestamp values

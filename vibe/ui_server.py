@@ -16911,19 +16911,12 @@ def sessions_mark_read(session_id: str):
             )
             accessible_scope_ids = _request_accessible_project_scope_ids(conn)
             hidden_session_ids = _hidden_bot_session_ids(conn, authorization_context)
-            previous_unread_by_session = messages_service.unread_counts_by_session(
-                conn,
-                platform="avibe",
-                scope_ids=accessible_scope_ids,
-                hidden_session_ids=hidden_session_ids,
-            )
-            previous_unread_by_category = split_unread_counts(
-                previous_unread_by_session,
-                bot_session_ids=current_bot_session_ids(conn),
-            )
-            previous_badge_total = notification_badge_total(
-                previous_unread_by_category,
-                preferences,
+            # Only this Session's badge can change. Count it on the same
+            # reader/platform projection, not from UPDATE rowcount (which
+            # includes other platforms and non-badge agent messages).
+            before_target = messages_service.unread_counts_by_session(
+                conn, platform="avibe", scope_ids=accessible_scope_ids,
+                hidden_session_ids=hidden_session_ids, only_session=session_id,
             )
             updated = messages_service.mark_session_read(
                 conn, session_id, until_message_id=until_message_id
@@ -16940,9 +16933,12 @@ def sessions_mark_read(session_id: str):
                 scope_ids=accessible_scope_ids,
                 hidden_session_ids=hidden_session_ids,
             )
-            unread_by_category = split_unread_counts(
-                unread_by_session,
-                bot_session_ids=current_bot_session_ids(conn),
+            bots = current_bot_session_ids(conn)
+            unread_by_category = split_unread_counts(unread_by_session, bot_session_ids=bots)
+            previous = dict(unread_by_session)
+            previous[session_id] = before_target.get(session_id, 0)
+            previous_badge_total = notification_badge_total(
+                split_unread_counts(previous, bot_session_ids=bots), preferences,
             )
             current_badge_total = notification_badge_total(
                 unread_by_category,
@@ -17729,11 +17725,19 @@ def inbox_list():
 
     engine = _projects_engine()
     with engine.connect() as conn:
+        # Keep card admission and pagination-independent badges on one SQLite
+        # read snapshot. sqlite3 legacy mode doesn't start one for SELECT.
+        conn.exec_driver_sql("BEGIN")
         accessible_scope_ids = _request_accessible_project_scope_ids(conn)
         # Bot Sessions belong in the feed (``docs/plans/bots.md`` D5), the Owner's only.
         hidden_session_ids = _hidden_bot_session_ids(conn, getattr(g, "authorization_context", None))
+        per_session = messages_service.unread_counts_by_session(
+            conn, platform=scope_filter, scope_ids=accessible_scope_ids,
+            hidden_session_ids=hidden_session_ids,
+        )
         result = messages_service.list_inbox_sessions(
             conn,
+            unread_by_session=per_session,
             platform=scope_filter,
             unread_only=unread_only,
             limit=limit,
@@ -17744,14 +17748,6 @@ def inbox_list():
             category=category,
             authorization_context=getattr(g, "authorization_context", None),
             resolve_mentions=True,
-        )
-        # Pagination-independent unread map for the sidebar badges (a session
-        # with unread may sit past the first inbox page) + header totals.
-        per_session = messages_service.unread_counts_by_session(
-            conn,
-            platform=scope_filter,
-            scope_ids=accessible_scope_ids,
-            hidden_session_ids=hidden_session_ids,
         )
         result["unread_by_session"] = per_session
         result["unread_total"] = sum(per_session.values())
