@@ -534,12 +534,14 @@ def generate_wire_fixtures(monkeypatch, tmp_path: Path) -> dict[str, dict]:
                 "POST", routes.RESULT_PATH, wrong_lease_body, claim_mismatch_resp
             )
 
-            # 404 request_not_found: absent request ID on result.
+            # 404 request_not_found: absent request ID on result (for a dreq_ alarm.create,
+            # request ID and item ID match across all four fields).
             absent_id = "dreq_" + "0" * 32
             not_found_body = {
                 **result_schedule_body,
                 "id": absent_id,
-                "receipt": {**alarm_receipt, "requestId": absent_id},
+                "item_id": absent_id,
+                "receipt": {**alarm_receipt, "requestId": absent_id, "operationId": absent_id},
             }
             not_found_resp = native.post(routes.RESULT_PATH, headers=auth_a, json=not_found_body)
             assert (not_found_resp.status_code, not_found_resp.json()) == (
@@ -855,6 +857,50 @@ def generate_wire_fixtures(monkeypatch, tmp_path: Path) -> dict[str, dict]:
             )
             fixtures["error_410_request_terminal_result.json"] = _http_fixture(
                 "POST", routes.RESULT_PATH, terminal_result_body, terminal_result_resp
+            )
+
+            # 200 {"state": "canceled"}: late receipt on a previously claimed alarm.create
+            # that was canceled before the receipt arrived (accepted as evidence, not 410).
+            late_req = devices.create_request(
+                ctx,
+                "alarm.create",
+                {"title": "Take evening walk", "at": "2026-11-30T07:00:00-08:00", "time_zone": "America/Los_Angeles"},
+                device=phone_a.device_id,
+            )["request"]
+            pushed_payloads.clear()
+            late_claim_resp = native.post(
+                routes.CLAIM_PATH,
+                headers=auth_a,
+                json={**poll_body, "request_id": late_req["id"]},
+            )
+            assert late_claim_resp.status_code == 200, late_claim_resp.text
+            late_claim = late_claim_resp.json()["requests"][0]
+            canceled_req = devices.cancel_request(ctx, late_claim["id"])
+            assert canceled_req["request"]["state"] == "canceled"
+            pushed_payloads.clear()
+            late_result_body = {
+                "id": late_claim["id"],
+                "operation": late_claim["operation"],
+                "item_id": late_claim["item_id"],
+                "generation": late_claim["generation"],
+                "lease_token": late_claim["lease_token"],
+                "receipt": {
+                    "contract": 1,
+                    "requestId": late_claim["id"],
+                    "operationId": late_claim["item_id"],
+                    "kind": "alarm",
+                    "state": "scheduled",
+                    "systemIdentifier": "fixture-os-alarm-003",
+                    "fireAt": late_claim["args"]["fire_at"],
+                    "timeZone": late_claim["args"]["time_zone"],
+                    "authorization": "authorized",
+                    "error": None,
+                },
+            }
+            late_result_resp = native.post(routes.RESULT_PATH, headers=auth_a, json=late_result_body)
+            assert (late_result_resp.status_code, late_result_resp.json()) == (200, {"state": "canceled"})
+            fixtures["result_schedule_canceled_late.json"] = _http_fixture(
+                "POST", routes.RESULT_PATH, late_result_body, late_result_resp
             )
 
             # ------------------------------------------------------------------
