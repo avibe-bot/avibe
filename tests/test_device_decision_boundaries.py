@@ -102,6 +102,62 @@ def test_settings_registry_failure_is_retryable_only_on_enabled_build(install,mo
         assert calls == []
 
 
+@pytest.mark.parametrize('event', ['revoke', 'rotate'])
+def test_rotation_preflight_pins_snapshot_and_writer_rechecks(channel,monkeypatch,event):
+    import time
+    from core.handlers import devices
+    from storage.db import get_cached_sqlite_engine
+    from tests.test_device_channel_service import candidate
+    cfg, viewer, _ = channel
+    original, _ = enroll(channel)
+    token, challenge = candidate()
+    instance = cfg.remote_access.vibe_cloud.instance_id
+    code = devices.issue_link(viewer, instance, {'challenge':challenge,'mode':'rotate'})['code']
+    known, commits = registry.known_device, []
+    def after_auth(conn,*args):
+        row = known(conn,*args)
+        if not commits:
+            assert conn.connection.driver_connection.in_transaction
+            commits.append(event)
+            with write(get_cached_sqlite_engine()) as other:
+                if event == 'revoke':
+                    registry.revoke(other, registry.links.c.device_id==row['device_id'], int(time.time()))
+                else:
+                    owner = registry.Owner(row['binding'], instance, row['subject'], row['pairing_epoch'])
+                    registry.redeem(other,owner,code,token,original,int(time.time()))
+        return row
+    monkeypatch.setattr(registry,'known_device',after_auth)
+    with pytest.raises(MobileError) as denied:
+        devices.redeem_link({'code':code,'credential':token},original)
+    assert (denied.value.status, denied.value.code) == (401,'device_unauthorized') and commits == [event]
+    if event == 'rotate':
+        with get_cached_sqlite_engine().connect() as db:
+            assert known(db,token,int(time.time()))['device_id'] == 'phone'
+
+
+@pytest.mark.parametrize('bulk',[False,True])
+def test_settings_signout_busy_acquisition_is_not_acknowledged(install,monkeypatch,bulk):
+    from storage.db import get_cached_sqlite_engine
+    pair_health_install(install,monkeypatch)
+    owner, _, _ = phone(install,'owner-a')
+    _, _, target = phone(install,'owner-b')
+    browser = client(owner)
+    monkeypatch.setattr(device_channel_release,'SHIPS_V1',True)
+    acquire = registry.begin_registry_write
+    attempts = []
+    def contend(conn):
+        with write(get_cached_sqlite_engine()) as holder:
+            assert holder.connection.driver_connection is not conn.connection.driver_connection
+            conn.exec_driver_sql('PRAGMA busy_timeout=0')
+            attempts.append(True)
+            acquire(conn)
+    monkeypatch.setattr(registry,'begin_registry_write',contend)
+    response = sign_out(browser,'sign-out-others' if bulk else target+'/sign-out')
+    assert attempts == [True] and response.status_code == 503
+    assert response.get_json() == {'error':'instance_eligibility_unavailable'}
+    assert any(r['id']==target for r in browser.get('/api/devices',base_url=ORIGIN).get_json()['mine'])
+
+
 @pytest.mark.parametrize('cancel',[False, True])
 def test_poll_signal_does_not_need_a_spare_executor_worker(monkeypatch,cancel):
     async def exercise():

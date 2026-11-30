@@ -602,7 +602,11 @@ def sign_out(binding, subject, *, owner, caller, device_id, now, lifetime, host_
         sessions.c.expires_at > now,
     )
     with get_cached_sqlite_engine().begin() as conn:
-        conn.exec_driver_sql("BEGIN IMMEDIATE")
+        if device_channel_release.SHIPS_V1:
+            from storage.device_channel_registry import begin_registry_write
+            begin_registry_write(conn)
+        else:
+            conn.exec_driver_sql("BEGIN IMMEDIATE")
         if prepare is not None:
             prepare(conn)
         keeper = None

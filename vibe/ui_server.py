@@ -10519,7 +10519,11 @@ def device_function(device_id):
     try:
         with get_cached_sqlite_engine().begin() as conn:
             now = int(time.time())
-            conn.exec_driver_sql('BEGIN' if request.method=='GET' else 'BEGIN IMMEDIATE')
+            if request.method != 'GET' and device_channel_release.SHIPS_V1:
+                from storage.device_channel_registry import begin_registry_write
+                begin_registry_write(conn)
+            else:
+                conn.exec_driver_sql('BEGIN' if request.method=='GET' else 'BEGIN IMMEDIATE')
             if request.method=='GET':
                 rows,_,_ = device_catalog.snapshot(conn,viewer,*scope,now,health_identity=health_identity)
                 feature = next((x for x in rows.get(device_id,{}).get('functions',[]) if x['kind']=='health'),None)

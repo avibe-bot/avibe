@@ -41,6 +41,15 @@ def _enabled():
 
 
 @contextmanager
+def _preflight_read():
+    # SQLite does not pin a physical snapshot for SELECT on a plain connection.
+    # Release it before any Cloud I/O; the live writer rechecks independently.
+    with get_cached_sqlite_engine().connect() as db:
+        db.exec_driver_sql('BEGIN')
+        yield db
+
+
+@contextmanager
 def _scope_write(expected):
     with config_file_lock(), get_cached_sqlite_engine().begin() as db:
         db.exec_driver_sql('BEGIN IMMEDIATE')
@@ -139,7 +148,7 @@ def issue_link(viewer, instance, data):
     expected = _scope(V2Config.load())
     if (instance, binding) != expected[:2]:
         raise MobileError('instance_not_eligible', 403)
-    with get_cached_sqlite_engine().connect() as db:
+    with _preflight_read() as db:
         registry.issuer(db, binding, subject, sid, int(time.time()))
     with _live_transaction() as (db, owner, now):
         if expected != (owner.instance, owner.binding, owner.pairing_epoch):
@@ -151,7 +160,7 @@ def redeem_link(data, prior):
     _enabled()
     object_fields(data, {'code', 'credential'})
     registry.digest(data['credential'])
-    with get_cached_sqlite_engine().connect() as db:
+    with _preflight_read() as db:
         registry.precheck_redeem(db, data['code'], data['credential'], prior, int(time.time()))
     with _live_transaction() as (db, owner, now):
         return registry.redeem(db, owner, data['code'], data['credential'], prior, now)
@@ -165,7 +174,7 @@ def _existing_store():
 
 def report_manifest(token, data):
     _enabled()
-    with get_cached_sqlite_engine().connect() as db:
+    with _preflight_read() as db:
         registry.known_device(db, token, int(time.time()))
     manifest = wire.manifest(data)
     with _live_transaction() as (db, owner, now):

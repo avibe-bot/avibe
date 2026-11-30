@@ -212,6 +212,14 @@ def known_code(conn, raw, now, kind='link'):
     return row
 
 
+def begin_registry_write(conn):
+    """Settings channel-backed operations: no admission exists without the writer."""
+    try:
+        conn.exec_driver_sql('BEGIN IMMEDIATE')
+    except (DBAPIError, sqlite3.DatabaseError):
+        raise ChannelRegistryUnavailable() from None
+
+
 def known_device(conn, credential, now):
     key = digest(credential)
     rows = read_links(conn, links.c.credential_hash == key, now)
