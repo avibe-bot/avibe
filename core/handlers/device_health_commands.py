@@ -11,16 +11,17 @@ from vibe.authorization import current_invocation_authority
 
 
 def create_command(receipt, ctx, operation, args, device, until):
-    with health.admitted(ctx), ExitStack() as stack:
+    with health.admitted(ctx) as expected, ExitStack() as stack:
         connect = operation == 'health.connect'
         object_fields(args, set(), set() if connect else {'metrics'})
         if not connect and device is not None:
             raise MobileError('invalid_payload')
-        health._preflight(ctx,connect=connect,device=device)
+        health._preflight(ctx,connect=connect,device=device,expected=expected)
         # The incarnation must commit before the first accepted request. Do not
         # initialize the private file on a selector refusal or a refresh without a source.
         observation = devices._live_observation()
         with devices._observed_transaction(observation) as (reg, owner, now, _):
+            health._check_scope(expected, (owner.instance, owner.binding, owner.pairing_epoch))
             health._session(reg,ctx)
             if connect:
                 selected, _ = schedule._select_args(reg,owner,now,device,'health',{},ctx.authority)

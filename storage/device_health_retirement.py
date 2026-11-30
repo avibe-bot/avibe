@@ -41,14 +41,15 @@ def cleanup_due(reg):
     return reg.scalar(select(state_meta.c.key).where(_cleanup_scope()).limit(1)) is not None
 
 
-def record_end(reg, match, now):
+def record_end(reg, match, now, classified):
     """Capture a *published grant* before the link fence removes its identity."""
     if not device_channel_release.SHIPS_V1:
         return
     c = links.links.c
-    candidates = {tuple(row) for row in reg.execute(select(c.instance_id, c.binding, c.pairing_epoch,
-        c.subject, c.device_id, c.epoch, c.grant_id, c.grant_revision, c.health_device_id).where(
-            match, c.grant_id.is_not(None)))}
+    # Use revoke's classified projection. Idle/ended rows disclose only a
+    # device ID: it is a lookup hint, never evidence for private cleanup.
+    candidates = {r['device_id'] for r in classified
+                  if r.get('grant_id') or r['link_state'] in ('idle-expired', 'ended')}
     if not candidates:
         return
     # The link has no owner or proposal seal. Only its matching published slot
@@ -63,10 +64,15 @@ def record_end(reg, match, now):
             if slot['kind'] != 'grant':
                 continue
             g = sources.published_grant(slot)
-            if ((g.instance, g.binding, g.pairing, g.account, g.device, g.epoch, g.id, g.revision, g.mobile)
-                    not in candidates or key != sources._slot_key(links.Owner(g.binding, g.instance, g.owner, g.pairing))):
+            if g.device not in candidates or key != sources._slot_key(links.Owner(g.binding, g.instance, g.owner, g.pairing)):
                 continue
         except (UnicodeError, ValueError, KeyError, TypeError, RecursionError):
+            continue
+        exact = (match & (c.instance_id == g.instance) & (c.binding == g.binding) & (c.pairing_epoch == g.pairing)
+                 & (c.subject == g.account) & (c.device_id == g.device) & (c.epoch == g.epoch)
+                 & (c.grant_id == g.id) & (c.grant_revision == g.revision) & (c.health_device_id == g.mobile))
+        verified = links.read_links(reg, exact, now)
+        if not verified or verified[0]['link_state'] == 'indeterminate':
             continue
         reg.execute(state_meta.insert().prefix_with('OR IGNORE').values(key=_CLEANUP + g.id,
                     value_json=g.identity, updated_at=datetime.fromtimestamp(now, timezone.utc).isoformat()))
@@ -200,6 +206,19 @@ def _purge(store, intent, registered_queue):
                 db.execute('DELETE FROM ' + table)
 
 
+def _verified_store(frozen_file, registered_queue):
+    path = existing_mobile_store_path()
+    if path is None or (frozen_file is not None and frozen_file != _file_id()):
+        raise MobileError('private_storage_unavailable', 503)
+    # An existing-only writer may initialize or migrate the file. Check it read-only first.
+    with closing(sqlite3.connect(path.as_uri()+'?mode=ro',uri=True)) as db:
+        if registered_queue is not None:
+            queue.require_incarnation(db, registered_queue)
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='health_days'").fetchone():
+            raise MobileError('private_storage_unavailable',503)
+    return MobileStore(existing_only=True)
+
+
 def finish_erase(expected):
     """A stale worker may not begin another erase, even after re-pair/re-enrollment."""
     if expected is None or not device_channel_release.SHIPS_V1:
@@ -224,17 +243,7 @@ def finish_erase(expected):
         # erase. Never redirect a frozen file, or purge a newly created file
         # when no file was in scope. Existing queues always match both markers.
         if intent['file'] is not None or intent['queue'] is not None:
-            path = existing_mobile_store_path()
-            if path is None or (intent['file'] is not None and intent['file'] != _file_id()):
-                raise MobileError('private_storage_unavailable', 503)
-            # MobileStore's existing-only constructor may initialize an empty
-            # file. Verify this is really the frozen store BEFORE opening it for write.
-            with closing(sqlite3.connect(path.as_uri()+'?mode=ro',uri=True)) as db:
-                if registered_queue is not None:
-                    queue.require_incarnation(db, registered_queue)
-                if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='health_days'").fetchone():
-                    raise MobileError('private_storage_unavailable',503)
-            _purge(MobileStore(existing_only=True), intent, registered_queue)
+            _purge(_verified_store(intent['file'], registered_queue), intent, registered_queue)
         reg.execute(state_meta.delete().where(state_meta.c.key == sources.ERASE_ROOT, state_meta.c.value_json == expected))
 
 
@@ -330,10 +339,9 @@ def finish_withdrawal(expected):
                 raise ValueError
         except (TypeError, KeyError, ValueError, RecursionError):
             raise MobileError('registry_unavailable',503) from None
-        if ((identity is not None and identity != _queue_id(reg)) or not _file_id()
-                or (intent['file'] is not None and _file_id() != intent['file'])):
+        if identity is not None and identity != _queue_id(reg):
             raise MobileError('private_storage_unavailable',503)
-        store = MobileStore(existing_only=True)
+        store = _verified_store(intent['file'], identity)
         with store.transaction() as db:
             if identity is not None:
                 queue.require_incarnation(db, identity)

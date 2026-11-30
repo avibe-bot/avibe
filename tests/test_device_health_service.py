@@ -87,6 +87,56 @@ def test_unavailable_registered_root_is_not_empty_and_cannot_be_replaced(phones,
     assert not values(store)
 
 
+def test_withdrawal_identifies_a_restored_file_before_opening_it_for_write(phones):
+    store, add = phones
+    connect(add('owner', 'missing-at-withdrawal').enroll(), invocation(), ['steps'])
+    days = values(store)
+    assert days
+    path = store.path
+    held = path.with_suffix('.fixture-held')
+    path.rename(held)
+    try:
+        with pytest.raises(MobileError, match='private_storage_unavailable'):
+            devices.disconnect_health(invocation())
+        with get_cached_sqlite_engine().connect() as reg:
+            obligation = retire.pending_withdrawal(reg)
+            assert obligation
+        path.touch()  # The registered path exists again, but this is not its queue.
+        with pytest.raises(MobileError, match='private_storage_unavailable'):
+            retire.finish_withdrawal(obligation)
+        assert path.read_bytes() == b''
+        with get_cached_sqlite_engine().connect() as reg:
+            assert retire.pending_withdrawal(reg) == obligation
+    finally:
+        held.replace(path)
+    retire.finish_withdrawal(obligation)
+    assert not store.active_device() and values(store) == days
+
+
+@pytest.mark.parametrize('operation', ['health.connect', 'health.refresh'])
+def test_remote_request_creation_keeps_the_installation_admitted_before_observation(phones, install, monkeypatch, operation):
+    store, add = phones
+    phone = add('owner', 'request-scope').enroll()
+    connect(phone, invocation(), ['steps'])
+    observe = devices._live_observation
+    observations = []
+    def after_repair():
+        install.remote_access.vibe_cloud.instance_id = 'inst_successor'
+        install.save()
+        result = observe()
+        observations.append(result[0].instance)
+        return result
+    ctx = schedule.Invocation(None, phone.ctx)
+    with store.transaction(read_only=True) as db:
+        before = list(db.execute('SELECT id FROM channel_requests ORDER BY id'))
+    monkeypatch.setattr(devices, '_live_observation', after_repair)
+    with pytest.raises(MobileError, match='health_owner_session_required'):
+        devices.create_request(ctx, operation, {} if operation == 'health.connect' else {'metrics':['steps']})
+    assert observations == ['inst_successor']
+    with store.transaction(read_only=True) as db:
+        assert list(db.execute('SELECT id FROM channel_requests ORDER BY id')) == before
+
+
 def test_commands_admit_one_source_until_offline_withdrawal(phones):
     store, add = phones
     ctx = invocation()
@@ -138,7 +188,8 @@ def test_a_displayed_offer_does_not_block_the_first_connect_after_health_off(pho
     assert new != rid and phone.claim()['id'] == new
 
 
-def test_credential_end_keeps_its_fence_with_an_unreadable_source(phones):
+@pytest.mark.parametrize('damage', ['descriptor', 'epoch'])
+def test_credential_end_keeps_its_fence_with_an_unreadable_source(phones, damage):
     import time
     from storage import device_health_source as sources, device_registry
     from storage.models import state_meta
@@ -147,15 +198,26 @@ def test_credential_end_keeps_its_fence_with_an_unreadable_source(phones):
     connect(phone,invocation(),['steps'])
     before = values(store)
     assert before
+    _, code = phone.admission(rotate=True)
+    now = int(time.time())
     with retire.writer() as reg:
-        assert reg.execute(state_meta.update().where(state_meta.c.key.startswith(sources.SLOT_PREFIX))
-                           .values(value_json='not a descriptor')).rowcount == 1
+        assert links.known_code(reg,code,now)['digest']
+        if damage == 'epoch':
+            assert reg.exec_driver_sql("UPDATE device_channel_links SET epoch=CAST(x'ff' AS TEXT) "
+                                       "WHERE device_id=? AND grant_id IS NOT NULL", (phone.device,)).rowcount == 1
+        else:
+            assert reg.execute(state_meta.update().where(state_meta.c.key.startswith(sources.SLOT_PREFIX))
+                               .values(value_json='not a descriptor')).rowcount == 1
     device_registry.sign_out(phone.viewer[0],'owner',owner=True,caller=None,device_id=phone.device,
-                             now=int(time.time()),lifetime=3600)
+                             now=now,lifetime=3600)
     with get_cached_sqlite_engine().connect() as reg:
         row = reg.execute(select(links.links.c.revoked_at,links.links.c.credential_hash,links.links.c.grant_id)
-                          .where(links.links.c.epoch == phone.epoch)).one()
+                          .where(links.links.c.device_id == phone.device)).one()
         assert row.revoked_at is not None and row.credential_hash is None and row.grant_id is None
+        with pytest.raises(MobileError, match='link_revoked'):
+            links.known_device(reg,phone.token,now)
+        with pytest.raises(MobileError, match='device_unauthorized'):
+            links.known_code(reg,code,now)
         assert not retire.cleanup_due(reg)
     assert values(store) == before
 

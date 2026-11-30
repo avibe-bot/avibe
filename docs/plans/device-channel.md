@@ -94,7 +94,11 @@ Main registry holds opaque link/consent/code digests, generation and authorizati
 
 ## Stated limits
 
-If a sealed reset stops after Health erase completes but before the reset records its next phase, recovery repeats the erase and writes a second revoke audit. The reset gate prevents reconnection in that interval, so no new days are deleted.
+- If erase overtakes a withdrawal after its registry commit but before its private cleanup, the withdrawal is acknowledged. Erase resumes until it finishes the cleanup; Health stays fenced meanwhile. The conversation that cancelled its own connect may receive one callback for it.
+- If phone B replaces phone A and Health is turned off before B's first contact, Settings may still show A's private enrollment until the next connect or erase. The registry has no source and A cannot sync.
+- If a Health erase is pending and cannot finish, recovery retries about every five seconds instead of at each schedule deadline. An alarm's expiry or callback can be that late; callbacks already due still run.
+- If two refusals apply to one command (for example, an archived conversation on an instance that is no longer paired), which refusal is reported is unspecified.
+- If a sealed reset stops after Health erase completes but before the reset records its next phase, recovery repeats the erase and writes a second revoke audit. The reset gate prevents reconnection in that interval, so no new days are deleted.
 
 ## Guarantees and release checks
 
