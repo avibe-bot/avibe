@@ -101,7 +101,7 @@ def touch_source(db, grant, now):
         raise unavailable()
 
 
-def activate(db, grant, link, now):
+def activate(db, grant, link, now, *, on_applied=None):
     """Called only AFTER the registry accepted and rechecked this exact incarnation."""
     p = db.execute('SELECT * FROM channel_health_proposals WHERE id=? AND identity=?',
                    (grant.id, grant.identity)).fetchone()
@@ -147,6 +147,8 @@ def activate(db, grant, link, now):
         # offers before any claim/enqueue can filter on the published revision.
         reconcile_connects(db,target(link),now,confirmed=names,seq_floor=device['device_seq'])
         db.execute('UPDATE channel_health_proposals SET applied=1 WHERE id=? AND identity=?', (grant.id, grant.identity))
+        if on_applied:
+            on_applied()
     return device
 
 
@@ -257,7 +259,7 @@ def previously_synced(db, grant, names):
         'SELECT metric FROM metric_sync WHERE device_id=? AND synced_at IS NOT NULL', (grant.mobile,))}
 
 
-def covers(db, req, grant, device):
+def covered_metrics(db, req, grant, device):
     a = attempt(db, req)
     if a['grant_id'] != grant.id:
         return False
@@ -281,4 +283,4 @@ def covers(db, req, grant, device):
         if type(scope) is not int or not 0 < scope < 1 << len(METRICS) or type(seq) is not int or seq < 1:
             raise unavailable()
         covered |= scope & mask == mask and seq > a['seq_floor']
-    return covered
+    return sorted(required) if covered else None

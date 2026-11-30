@@ -10,7 +10,7 @@ from config.v2_config import V2Config, config_file_lock
 from core import device_channel_release
 from core import device_channel_contract as wire
 from core.handlers.mobile_health import live_owner
-from core.mobile_health_contract import MobileError, object_fields
+from core.mobile_health_contract import MobileError, metrics, object_fields, text
 from storage import device_channel_registry as registry
 from storage.db import get_cached_sqlite_engine
 from storage.mobile_store import MobileStore, mobile_store_path
@@ -50,23 +50,34 @@ def _preflight_read():
 
 
 @contextmanager
-def _scope_write(expected):
-    with config_file_lock(), get_cached_sqlite_engine().begin() as db:
+def _scope_write(expected, *, callback=False):
+    from storage.background import run_update_event_transaction
+    engine = get_cached_sqlite_engine()
+    with config_file_lock(), (run_update_event_transaction(engine) if callback else engine.begin()) as db:
         db.exec_driver_sql('BEGIN IMMEDIATE')
         if expected != _scope(V2Config.load()) or registry.device_registry.binding_retired(db, expected[1]):
             raise MobileError('instance_eligibility_unavailable', 503)
         yield db
 
 
+class LiveOwnerUnavailable(MobileError):
+    """Only an unavailable live GET; never a registry, grant, or local fence refusal."""
+
+
 @contextmanager
-def _live_transaction():
+def _live_transaction(*, callback=False):
     _enabled()
     config = V2Config.load()
     expected = _scope(config)
     with _scope_write(expected) as db:
         ticket = registry.reserve_observation(db, expected[1], expected[0])
     started = time.monotonic()
-    observed = live_owner(config)
+    try:
+        observed = live_owner(config)
+    except MobileError as exc:
+        if exc.status == 503 and (exc.details or {}).get('reason') == 'cloud_unavailable':
+            raise LiveOwnerUnavailable(exc.code, exc.status, details=exc.details) from None
+        raise
     if not observed.get('owner_subject') or observed['id'] != expected[0]:
         raise MobileError('instance_not_eligible', 403)
     owner = registry.Owner(expected[1], expected[0], observed['owner_subject'], expected[2])
@@ -76,7 +87,7 @@ def _live_transaction():
     if not accepted:
         # Refuse only after the observation transaction commits its revocations.
         raise MobileError('instance_eligibility_unavailable', 503)
-    with _scope_write(expected) as db:
+    with _scope_write(expected, callback=callback) as db:
         if not registry.observation_current(db, owner, ticket) or not 0 <= time.monotonic() - started < 180:
             raise MobileError('instance_eligibility_unavailable', 503)
         yield db, owner, int(time.time())
@@ -161,7 +172,12 @@ def redeem_link(data, prior):
     object_fields(data, {'code', 'credential'})
     registry.digest(data['credential'])
     with _preflight_read() as db:
-        registry.precheck_redeem(db, data['code'], data['credential'], prior, int(time.time()))
+        code, _ = registry.precheck_redeem(db, data['code'], data['credential'], prior, int(time.time()), adoption=True)
+        adoption = prior is not None and code['prior_digest'] is None
+    if adoption:
+        from core.handlers.device_health_transaction import live_writer
+        with live_writer() as w:
+            return w.adopt(data['code'], data['credential'], prior)
     with _live_transaction() as (db, owner, now):
         return registry.redeem(db, owner, data['code'], data['credential'], prior, now)
 
@@ -176,32 +192,69 @@ def report_manifest(token, data):
     _enabled()
     with _preflight_read() as db:
         registry.known_device(db, token, int(time.time()))
+    from core.handlers.device_health_transaction import changed, private_writer
+    from storage import mobile_health_history
     manifest = wire.manifest(data)
+    w = None
     with _live_transaction() as (db, owner, now):
         row = registry.known_device(db, token, now)
         registry.require_pairing(row, owner)
         result = {'device_channel': 1, 'device_id': row['device_id'], 'link_epoch': row['epoch'],
                   'accepted_at': datetime.fromtimestamp(now, timezone.utc).isoformat()}
-        if row['grant_id']:
-            result.update(grant_id=row['grant_id'], history=_history(row))
+        if row['grant_id'] is not None:
+            with private_writer(db, owner) as w:
+                try:
+                    grant, _, _ = w.recover(token, row['grant_id'])
+                except MobileError as exc:
+                    if exc.code == 'grant_retired':  # registry and proposal disagree; never report an absent grant
+                        raise MobileError('registry_unavailable', 503) from None
+                    raise
+                cursor, seq = mobile_health_history.progress(w.private, grant.mobile)
+                result.update(grant_id=grant.id, history={'version': 1, 'accepted_seq': seq,
+                                                          **(cursor or {'from': None, 'complete': False})})
         db.execute(registry.links.update().where(registry.scoped(registry.links, owner, row['device_id'], link_subject=row['subject']),
             registry.links.c.epoch == row['epoch'], registry.links.c.pairing_epoch == owner.pairing_epoch,
             registry.links.c.credential_hash == row['credential_hash']).values(
             manifest=json.dumps(manifest, separators=(',', ':')), last_seen=now))
-        return result
+    if w and w.work_changed:
+        changed()
+    return result
 
 
-def _history(row):
-    # The Health history expansion owns its private schema and frontier. Never
-    # substitute a default frontier when its storage/implementation is absent.
-    try:
-        from storage import mobile_health_history
-    except ImportError:
-        raise MobileError('registry_unavailable', 503) from None
-    with _existing_store().transaction() as private:
-        current = private.execute('SELECT instance_id,owner_subject,revoked_at FROM devices WHERE id=?',
-                                  (row['health_device_id'],)).fetchone()
-        if not current or tuple(current) != (row['instance_id'], row['subject'], None):
-            raise MobileError('instance_not_eligible', 403)
-        cursor, seq = mobile_health_history.progress(private, row['health_device_id'])
-        return {'version': 1, 'accepted_seq': seq, **(cursor or {'from': None, 'complete': False})}
+def issue_health_approval(context, viewer, data):
+    _enabled()
+    from core.handlers.device_health_transaction import live_writer
+    from core.mobile_health_authority import require_health_authority
+    object_fields(data, {'id', 'metrics', 'display_id'})
+    text(data['id']); metrics(data['metrics'])
+    if not registry.usable_epoch(data['display_id']):
+        raise MobileError('invalid_payload')
+    require_health_authority(context)
+    if not viewer or not context.is_remote or not viewer[3] or viewer[1] != context.subject:
+        raise MobileError('instance_not_eligible', 403)
+    with _preflight_read() as db:
+        registry.issuer(db, viewer[0], viewer[1], viewer[3], int(time.time()))
+    with live_writer() as w:
+        return w.approve(context, viewer, data['id'], data['metrics'], data['display_id'])
+
+
+def consume_health_consent(token, data):
+    _enabled()
+    from core.handlers.device_health_transaction import live_writer
+    from core.handlers.device_schedule import _lease_input
+    from storage.device_health_consent import precheck_consent
+    object_fields(data, {'id', 'lease_token', 'metrics', 'approval'})
+    text(data['id']); metrics(data['metrics']); _lease_input(data['lease_token'])
+    with _preflight_read() as db:
+        precheck_consent(db, token, data['approval'], int(time.time()))
+    with live_writer(token=token) as w:
+        return w.consume(token, data['id'], data['lease_token'], data['metrics'], data['approval'])
+
+
+def upload_health_days(token, data):
+    _enabled()
+    from core.handlers.device_health_transaction import live_writer
+    with _preflight_read() as db:
+        registry.known_device(db, token, int(time.time()))
+    with live_writer(token=token, upload=data) as w:
+        return w.upload(token, data)

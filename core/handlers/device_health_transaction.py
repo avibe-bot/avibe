@@ -1,46 +1,83 @@
-"""Live admission for channel Health mutations. No route or release switch consumer in C1."""
-from contextlib import contextmanager
-import json
+"""Live admission for channel Health. One GET outside config → registry → private."""
+from contextlib import ExitStack, contextmanager
 import sqlite3
 import time
 
 from sqlalchemy.exc import SQLAlchemyError
 
+from core.handlers.device_schedule_admission import TargetVeto
 from core.handlers.device_schedule import _incarnation
-from core.handlers.devices import _live_transaction
+from core.handlers.devices import _existing_store, _live_transaction
 from core.mobile_health_contract import MobileError
 from storage import device_channel_registry as registry, device_health_source as sources, device_request_store as queue
 from storage.device_health_consent import _HealthWriter
-from storage.mobile_store import MobileStore
+from vibe.connection_settings import suspend_elapsed
 
 
 @contextmanager
-def live_writer():
-    """Borrow the ordered live owner transaction, never a scheduling witness.
+def private_writer(reg, owner, *, attachment=None, started=None, token=None):
+    """Borrow an already live registry writer; never prepare proof under it."""
+    sources.admit(reg, owner)
+    expected = queue.marker_identity(_incarnation(reg))
+    store = _existing_store()
+    with ExitStack() as guard, store.transaction(exclusive=attachment is not None) as private:
+        queue.require_incarnation(private, expected)
+        now = time.time()
+        row = registry.known_device(reg, token, now) if token is not None else None
+        if row is not None:
+            registry.require_pairing(row, owner)
+        w = _HealthWriter(reg, private, store, owner, now)
+        try:
+            yield w
+        finally:
+            # Even a refusal that lets native discard a kept receipt must be
+            # current. The exception still rolls back both writers; never stamp it.
+            if attachment is not None:
+                guard.enter_context(attachment.guard)
+                if attachment.is_set():
+                    raise MobileError('poll_detached', 409)
+            if started is not None and not 0 <= suspend_elapsed() - started < 180:
+                raise MobileError('instance_eligibility_unavailable', 503)
+            admitted = time.time()
+            if w.service_link is not None:
+                seen = w.service_link['last_seen']
+                if not seen <= admitted < seen + registry.IDLE:
+                    raise TargetVeto()
+            if row is not None and not row['last_seen'] <= admitted < row['last_seen'] + registry.IDLE:
+                raise MobileError('instance_eligibility_unavailable', 503)
+        if row is not None:
+            if w.delivery_deadline is not None and admitted >= w.delivery_deadline:
+                raise MobileError('request_terminal', 409)
+            reg.execute(registry.links.update().where(registry.links.c.credential_hash == row['credential_hash'],
+                        registry.links.c.epoch == row['epoch']).values(last_seen=int(admitted)))
 
-    The caller must first reconcile private ownership and initialize the shared
-    request store. The erase fence is tested before opening any private file.
-    Each invocation stages at most one publication; it cannot recover its own
-    uncommitted grant. A subsequent transaction can recover after a lost reply.
-    """
-    started = time.monotonic()
+
+@contextmanager
+def live_writer(*, attachment=None, token=None, callback=False, upload=None):
+    """Caller preflights credentials locally. Only a committed change may wake consumers."""
+    started = suspend_elapsed()
     try:
-        with _live_transaction() as (reg, owner, _):
-            sources.admit(reg, owner)
-            marker = _incarnation(reg)
-            try:
-                expected = json.loads(marker)
-            except (TypeError, ValueError, RecursionError):
-                raise MobileError('private_storage_unavailable', 503) from None
-            if not registry.usable_epoch(expected):
-                raise MobileError('private_storage_unavailable', 503)
-            store = MobileStore(existing_only=True)
-            with store.transaction() as private:
-                queue.require_incarnation(private,expected)
-                if not 0 <= time.monotonic() - started < 180:
-                    raise MobileError('instance_eligibility_unavailable', 503)
-                yield _HealthWriter(reg, private, store, owner, time.time())
+        transaction = _live_transaction(callback=True) if callback else _live_transaction()
+        with transaction as (reg, owner, now):
+            if token is not None:
+                row = registry.known_device(reg, token, now)
+                registry.require_pairing(row, owner)
+                if upload is not None and (row['grant_id'] is None or row['grant_id'] != upload.get('grant_id')):
+                    # A never-granted link has no reason to have a private store.
+                    # Establish retirement from the registry, not a missing file.
+                    sources.exact(reg, owner, row, upload.get('grant_id'), now)
+            with private_writer(reg, owner, attachment=attachment, started=started, token=token) as w:
+                yield w
     except (sqlite3.Error, OSError):
         raise MobileError('private_storage_unavailable', 503) from None
     except SQLAlchemyError:
         raise MobileError('registry_unavailable', 503) from None
+    if w.published or w.work_changed:
+        changed()
+
+
+def changed():
+    from core import device_poll_wake
+    from core.handlers.device_schedule_recovery import changed as rearm
+    device_poll_wake.changed()
+    rearm()

@@ -13,6 +13,7 @@ from sqlalchemy import select
 from core import device_channel_contract as wire
 from core.handlers import device_schedule as service
 from core.handlers.device_schedule_admission import TargetVeto
+from core.handlers.devices import LiveOwnerUnavailable
 from core.mobile_health_contract import MobileError
 from storage import device_channel_registry as links, device_request_store as queue
 from storage.db import get_cached_sqlite_engine
@@ -24,8 +25,9 @@ from vibe.authorization import instance_owner_context
 
 
 _TERMINALS = {'done', 'failed', 'declined', 'expired', 'canceled'}
-_OWED = ("epoch=? AND ended IS NOT NULL AND continuation IN ('pending','claimed') "
-         "AND operation IN ('alarm.create','alarm.cancel','reminder.create','reminder.cancel')")
+_OWED = "epoch=? AND ended IS NOT NULL AND continuation IN ('pending','claimed')"
+_FAMILY = {True: " AND operation IN ('health.connect','health.refresh')",
+           False: " AND operation IN ('alarm.create','alarm.cancel','reminder.create','reminder.cancel')"}
 
 
 def changed():
@@ -39,13 +41,13 @@ def _epoch_status(registry, target, now):
              (c.subject == target['subject']) & (c.device_id == target['device']))
     rows = links.read_links(registry, scope, now, expected_epoch=target['epoch'])
     if not rows or not links.usable_epoch(target['epoch']):
-        return None, None
+        return None, None, None
     row, = rows
     if row['link_state'] == 'usable':
-        return False, row['last_seen'] + links.IDLE
+        return False, row['last_seen'] + links.IDLE, row['grant_id']
     if row['link_state'] == 'indeterminate':
-        return None, None
-    return True, None
+        return None, None, None
+    return True, None, None
 
 
 @contextmanager
@@ -61,10 +63,17 @@ def _writers():
                 yield registry, private
 
 
-def _link_due(private, epoch, horizon, now):
-    if private.execute('SELECT 1 FROM channel_requests WHERE ' + _OWED + ' LIMIT 1', (epoch,)).fetchone():
+def _link_due(private, epoch, horizon, now, grant_id):
+    return min(_family_due(private, epoch, horizon, now, health, grant_id) for health in (False, True))
+
+
+def _family_due(private, epoch, horizon, now, health, grant_id):
+    if health and grant_id is not None and private.execute(
+            'SELECT 1 FROM channel_health_proposals WHERE id=? AND applied=0', (grant_id,)).fetchone():
+        return now  # crash after publication, before activation/reoffer or its wake
+    if private.execute('SELECT 1 FROM channel_requests WHERE ' + _OWED + _FAMILY[health] + ' LIMIT 1', (epoch,)).fetchone():
         return now
-    deadline = queue.schedule_deadline(private, epoch)
+    deadline = queue.next_deadline(private, epoch, health=health)
     return min(horizon, deadline) if deadline is not None else horizon
 
 
@@ -77,11 +86,13 @@ def _maintain(_wake_hint):
         now = time.time()
         queue.collect(private, now)
         for target in private.execute('SELECT * FROM channel_epochs'):
-            ended, horizon = _epoch_status(registry, target, now)
+            ended, horizon, grant = _epoch_status(registry, target, now)
             if ended:
                 retirement.append(target['epoch'])
-            elif ended is False and _link_due(private, target['epoch'], horizon, now) <= now:
-                ready.append(target)
+            elif ended is False:
+                for health in (False, True):
+                    if _family_due(private, target['epoch'], horizon, now, health, grant) <= now:
+                        ready.append({**dict(target), 'health': health})
     for epoch in retirement:
         with _writers() as (registry, private):
             if private is not None:
@@ -114,11 +125,11 @@ def next_wake(now):
         gc = queue.collection_due(db)
         deadlines = [] if gc is None else [gc]
         for target in db.execute('SELECT * FROM channel_epochs'):
-            retired, horizon = _epoch_status(registry, target, now)
+            retired, horizon, grant = _epoch_status(registry, target, now)
             if retired:
                 return now
             if retired is False:
-                deadlines.append(_link_due(db, target['epoch'], horizon, now))
+                deadlines.append(_link_due(db, target['epoch'], horizon, now, grant))
     return min(deadlines, default=None)
 
 
@@ -143,15 +154,37 @@ def _target(db, owner, now, hint):
     return service._used(rows[0]) if rows and rows[0]['link_state'] == 'usable' else None
 
 
+@contextmanager
+def _release_family(caller, hint, *, callback=False):
+    if hint['health']:
+        from core.handlers.device_health_transaction import live_writer
+        with live_writer(callback=callback) as w:
+            row = _target(w.reg, w.owner, w.now, hint)
+            if row is not None:
+                w.service_link = row
+                try:
+                    w.reconcile_work(row)
+                except MobileError as exc:
+                    if exc.code in {'grant_retired', 'instance_eligibility_unavailable'}:
+                        raise TargetVeto() from None  # this link's grant/association, not a store or proof failure
+                    raise
+            yield w.reg, w.private, w.owner, w.now, row
+    else:
+        with service._release(ctx=caller, existing_queue=True, callback=callback) as (db, private, owner, now, _):
+            yield db, private, owner, now, _target(db, owner, now, hint)
+
+
 def _scan_link(caller, hint):
-    with service._release(ctx=caller, existing_queue=True) as (db, private, owner, now, _):
-        row = _target(db, owner, now, hint)
+    with _release_family(caller, hint) as (db, private, owner, now, row):
         if row is None:
             return []
-        queue.expire(private, service._target(row), now, schedule_only=True)
-        # Only outstanding ids, never private evidence or waiter decisions, leave this transaction.
-        return [r[0] for r in private.execute('SELECT id FROM channel_requests WHERE ' + _OWED + ' ORDER BY ended,id',
-                                               (row['epoch'],))]
+        expired = queue.expire(private, service._target(row), now, schedule_only=not hint['health'], health_only=hint['health'])
+        ids = [r[0] for r in private.execute('SELECT id FROM channel_requests WHERE ' + _OWED + _FAMILY[hint['health']]
+                                             + ' ORDER BY ended,id', (row['epoch'],))]
+    if expired and hint['health']:
+        from core.handlers.device_health_transaction import changed as notify
+        notify()
+    return ids
 
 
 def _committed(db, req):
@@ -169,7 +202,7 @@ def _request(private, owner, hint, rid):
         return None
     req = queue.find_request(private, rid, instance=owner.instance, subject=hint['subject'],
                              device_id=hint['device'], epoch=hint['epoch'])
-    if (req is not None and req['operation'] in wire.SCHEDULE and req['state'] in _TERMINALS
+    if (req is not None and req['operation'] in (wire.HEALTH if hint['health'] else wire.SCHEDULE) and req['state'] in _TERMINALS
             and req['continuation'] in ('pending', 'claimed') and req['session_id']):
         return req
     return None
@@ -200,8 +233,8 @@ class _DispatchDeferred(Exception):
 def _dispatch(store, caller, hint, rid):
     from core.scheduled_tasks import UnresolvableSessionTarget, enqueue_session_callback
 
-    with service._release(ctx=caller, existing_queue=True, callback=True) as (db, private, owner, now, _):
-        if _target(db, owner, now, hint) is None:
+    with _release_family(caller, hint, callback=True) as (db, private, owner, now, row):
+        if row is None:
             return False
         req = _request(private, owner, hint, rid)
         if req is None:
@@ -238,7 +271,9 @@ def _dispatch(store, caller, hint, rid):
             raise _DispatchDeferred()
     # This private commit must observe the earlier *committed* registry Run, not a
     # staged enqueue. Leave a claimed obligation if the intervening release fails.
-    with service._release(ctx=caller, existing_queue=True) as (db, private, owner, now, _):
+    with _release_family(caller, hint) as (db, private, owner, now, row):
+        if row is None:
+            return False
         req = _request(private, owner, hint, rid)
         if req is not None and _committed(db, req):
             _disposition(private, req, 'sent')
@@ -255,7 +290,7 @@ def recover(request_store):
     for hint in _maintain(now):
         try:
             ready = _scan_link(caller, hint)
-        except TargetVeto:
+        except (TargetVeto, LiveOwnerUnavailable):
             continue
         count = 0
         for rid in ready:
@@ -263,7 +298,7 @@ def recover(request_store):
                 if _dispatch(request_store, caller, hint, rid):
                     delivered = True
                     count += 1
-            except (TargetVeto, _DispatchDeferred):
+            except (TargetVeto, LiveOwnerUnavailable, _DispatchDeferred):
                 continue
             if count == 100:
                 break
