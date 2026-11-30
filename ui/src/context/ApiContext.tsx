@@ -2497,7 +2497,7 @@ export type BackendConnectionState = {
   cli_status?: CliStatus | null;
   enabled: boolean;
   // external: launch capability only; the native backend owns authentication.
-  auth: 'subscription' | 'api_key' | 'external' | 'none' | 'unknown';
+  auth: 'subscription' | 'api_key' | 'agent_platform' | 'external' | 'none' | 'unknown';
   application: 'applied' | 'draining' | 'failed' | 'stopped' | 'unknown';
   ready: boolean;
   entry_eligible: boolean;
@@ -2792,6 +2792,7 @@ export type BackendAuthTestResult = {
   authenticated?: boolean;
   catalog_available?: boolean;
   inference_verified?: boolean;
+  models?: string[];
 };
 
 export type OpencodeProvider = {

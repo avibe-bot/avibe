@@ -1,1 +1,1 @@
-Run ui-browser-checks: this PR changes the VersionBadge spinner and update popover and adds hosted browser and phone-width specs in ui/e2e/badge-triggers/badges.spec.ts (Desktop Chrome, iPhone 13 Chromium/WebKit, en/zh) that only the browser lanes execute.
+Run sensitive-proof: device Health approval, grant publication and legacy adoption change the consent boundary between a linked phone and private Health data.

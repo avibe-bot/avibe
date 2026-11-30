@@ -468,6 +468,7 @@ agent_runs = Table(
     Column("completed_at", String, nullable=True),
     Column("updated_at", String, nullable=False),
     Column("metadata_json", Text, nullable=False),
+    Index("ix_agent_runs_created_id", "created_at", "id"),
     Index("ix_agent_runs_definition_created", "definition_id", "created_at"),
     Index("ix_agent_runs_definition_status", "definition_id", "status"),
     Index("ix_agent_runs_status_created", "status", "created_at"),

@@ -9,7 +9,7 @@ from storage import device_health_registry as registry
 from storage.db import get_cached_sqlite_engine
 from storage.mobile_store import MobileStore
 from storage.models import device_health_links as links, remote_device_sessions as sessions
-from tests.test_instance_device_registry import ORIGIN, client, install, listing, login, sign_out  # noqa: F401
+from tests.test_instance_device_registry import ORIGIN, client, install, listing, login, mock_device_access, sign_out  # noqa: F401
 from tests.ui_server_test_helpers import csrf_headers
 from vibe import remote_access
 
@@ -25,6 +25,7 @@ def pair_health_install(config, monkeypatch):
         'access': {'owner': {'user_id': 'owner', 'email': 'owner@test.invalid'}},
     }))
 
+    mock_device_access(monkeypatch, {'owner': ('owner', 'owner')})
     cloud = config.remote_access.vibe_cloud
     cloud.instance_secret = 'fixture-runtime-credential'
     cloud.instance_kind = 'personal'

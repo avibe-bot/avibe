@@ -288,6 +288,7 @@ class _ActiveTurn:
     prompt_accepted: bool = False
     prompt_task: asyncio.Task[dict[str, Any]] | None = None
     prompt_tasks: list[asyncio.Task[dict[str, Any]]] = field(default_factory=list)
+    responded_prompts: set[asyncio.Task[dict[str, Any]]] = field(default_factory=set)
     prompt_changed: asyncio.Event = field(default_factory=asyncio.Event)
     steer_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
@@ -521,15 +522,41 @@ def _format_diff_preview_lines(old_text: str | None, new_text: str) -> list[str]
     return []
 
 
+def _readable_tool_path(raw_path: str, cwd: str | None) -> str:
+    if not cwd:
+        return raw_path
+    try:
+        resolved = (Path(cwd) / raw_path).resolve()
+    except OSError:
+        return raw_path
+    try:
+        return str(resolved.relative_to(Path(cwd).resolve()))
+    except (OSError, ValueError):
+        return str(resolved)
+
+
+def _extract_tool_content_texts(content: Sequence[Mapping[str, Any]]) -> list[str]:
+    texts: list[str] = []
+    for item in content:
+        if not isinstance(item, Mapping):
+            continue
+        item_type = item.get("type")
+        if item_type == "diff":
+            continue
+        inner = item.get("content") if item_type == "content" and isinstance(item.get("content"), Mapping) else item
+        if isinstance(inner, Mapping) and inner.get("type") == "text":
+            text = inner.get("text")
+            if isinstance(text, str) and text.strip():
+                texts.append(text.strip())
+    return texts
+
+
 def _format_tool_activity(update: AcpToolCallUpdate, state: dict[str, Any]) -> tuple[str, str]:
     """Render one ACP tool call or incremental update into concise activity text."""
+    cwd = state.get("cwd")
     title = state.get("title") or state.get("tool_kind") or update.tool_call_id
-    if title.startswith("File ") and state.get("cwd"):
-        path = (Path(state["cwd"]) / title[5:]).resolve()
-        try:
-            readable = str(path.relative_to(state["cwd"]))
-        except ValueError:
-            readable = str(path)
+    if title.startswith("File ") and cwd:
+        readable = _readable_tool_path(title[5:], cwd)
         title = f"File {readable}"
     status = state.get("status")
     header = f"{title} ({status})" if status else title
@@ -539,6 +566,24 @@ def _format_tool_activity(update: AcpToolCallUpdate, state: dict[str, Any]) -> t
         command = next((raw_input.get(key) for key in ("CommandLine", "command", "commandLine", "command_line") if raw_input.get(key)), None)
         if isinstance(command, str):
             lines.append(command[:1000])
+    seen_locations: set[str] = set()
+    for loc in state.get("locations", update.locations):
+        if not isinstance(loc, Mapping):
+            continue
+        raw_path = loc.get("path")
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            continue
+        readable = _readable_tool_path(raw_path.strip(), cwd)
+        line_num = loc.get("line")
+        formatted = (
+            f"{readable}:{line_num}"
+            if isinstance(line_num, int) and not isinstance(line_num, bool)
+            else readable
+        )
+        if formatted in seen_locations or readable in title:
+            continue
+        seen_locations.add(formatted)
+        lines.append(formatted)
     raw_output = state.get("raw_output")
     if isinstance(raw_output, Mapping):
         for key in ("exitCode", "exit_code"):
@@ -548,8 +593,15 @@ def _format_tool_activity(update: AcpToolCallUpdate, state: dict[str, Any]) -> t
         summary = raw_output.get("stdout") or raw_output.get("output") or raw_output.get("stderr")
     else:
         summary = raw_output
+    preview_fragments: list[str] = []
     if isinstance(summary, str) and summary.strip():
-        lines.extend(summary.strip()[:1000].splitlines()[:4])
+        preview_fragments.append(summary.strip())
+    for text in _extract_tool_content_texts(state.get("content", update.content)):
+        if text not in preview_fragments:
+            preview_fragments.append(text)
+    if preview_fragments:
+        combined = "\n".join(preview_fragments)
+        lines.extend(combined[:1000].splitlines()[:4])
 
     for diff in state.get("diffs", update.diffs):
         lines.append(f"diff: {diff.path}")
@@ -1095,6 +1147,18 @@ class AntigravityAgent(BaseAgent):
         turn = session.active_turn
         if session.retired or turn is None or turn.settled or turn.cancelled:
             return {"outcome": {"outcome": "cancelled"}}
+        raw_tool_name = tool_call.get("name")
+        if isinstance(raw_tool_name, str) and raw_tool_name.strip():
+            from core.agent_tool_policy import check_tool_call
+
+            raw_tool_input = tool_call.get("rawInput")
+            tool_input = dict(raw_tool_input) if isinstance(raw_tool_input, Mapping) else {}
+            decision = check_tool_call(raw_tool_name.strip(), tool_input)
+            if decision.denied:
+                for option in options:
+                    if option["kind"] == "reject_once":
+                        return {"outcome": {"outcome": "selected", "optionId": option["optionId"]}}
+                return {"outcome": {"outcome": "cancelled"}}
         for option in options:
             if option["kind"] == "allow_once":
                 return {"outcome": {"outcome": "selected", "optionId": option["optionId"]}}
@@ -1189,6 +1253,8 @@ class AntigravityAgent(BaseAgent):
                 state["raw_output"] = update.raw_output
             if update.locations:
                 state["locations"] = update.locations
+            if update.content:
+                state["content"] = update.content
             if update.diffs:
                 state["diffs"] = update.diffs
             if state.get("status") not in {"completed", "failed"} or state.get("emitted"):
@@ -1648,11 +1714,7 @@ class AntigravityAgent(BaseAgent):
         session.turn_started_at = now
         session.last_activity = now
 
-        turn.prompt_task = asyncio.create_task(
-            session.client.session_prompt(session.native_session_id, prompt_blocks, timeout=None)
-        )
-        turn.prompt_tasks.append(turn.prompt_task)
-        turn.prompt_task.add_done_callback(self._consume_prompt_result)
+        turn.prompt_task = self._start_turn_prompt(session, turn, prompt_blocks)
 
         mark_backend_dispatch_attempted(request.context)
         self.mark_runtime_turn_started(request.context, activation_identity=session.activation)
@@ -1711,13 +1773,7 @@ class AntigravityAgent(BaseAgent):
                                 "Antigravity refused a request; sending it once more: session=%s",
                                 session.agent_session_id or session.native_session_id,
                             )
-                            turn.prompt_task = asyncio.create_task(
-                                session.client.session_prompt(
-                                    session.native_session_id, prompt_blocks, timeout=None
-                                )
-                            )
-                            turn.prompt_tasks.append(turn.prompt_task)
-                            turn.prompt_task.add_done_callback(self._consume_prompt_result)
+                            turn.prompt_task = self._start_turn_prompt(session, turn, prompt_blocks)
                             turn.prompt_changed.set()
                     if retrying:
                         continue
@@ -1766,10 +1822,12 @@ class AntigravityAgent(BaseAgent):
             elif session.intentional_teardown:
                 await self._settle_turn_teardown(turn)
             else:
+                await self._reclaim_orphaned_prompts(session, turn)
                 await self._settle_turn_failure(session, turn, request, exc)
         except Exception as exc:
             if turn.prompt_accepted:
                 await _mark_fork_handoff_delivered()
+            await self._reclaim_orphaned_prompts(session, turn)
             await self._settle_turn_failure(session, turn, request, exc)
         finally:
             for pending_prompt in turn.prompt_tasks:
@@ -1779,6 +1837,100 @@ class AntigravityAgent(BaseAgent):
                 session.active_turn = None
                 session.turn_started_at = None
                 session.last_activity = time.monotonic()
+
+    def _start_turn_prompt(
+        self,
+        session: _RuntimeSession,
+        turn: _ActiveTurn,
+        blocks: Sequence[Mapping[str, Any]],
+        *,
+        before_write: Callable[[], None] | None = None,
+        attempt: _SteerAttempt | None = None,
+    ) -> asyncio.Task[dict[str, Any]]:
+        task_ref: list[asyncio.Task[dict[str, Any]] | None] = [None]
+
+        def _mark_responded() -> None:
+            if task_ref[0] is not None:
+                turn.responded_prompts.add(task_ref[0])
+
+        async def _run() -> dict[str, Any]:
+            try:
+                return await session.client.session_prompt(
+                    turn.native_session_id,
+                    blocks,
+                    timeout=None,
+                    before_write=before_write,
+                    on_response=_mark_responded,
+                )
+            except _SteerPrewriteRejected as exc:
+                if attempt is not None:
+                    attempt.prewrite_receipt = exc.receipt
+                return {}
+
+        task = asyncio.create_task(_run())
+        task_ref[0] = task
+        turn.prompt_tasks.append(task)
+        task.add_done_callback(self._consume_prompt_result)
+        return task
+
+    async def _cancel_and_drain_prompts(
+        self,
+        session: _RuntimeSession,
+        turn: _ActiveTurn,
+        prompts: Sequence[asyncio.Task[dict[str, Any]]],
+    ) -> None:
+        live = [task for task in prompts if not task.done()]
+        deadline = time.monotonic() + _STOP_CANCEL_GRACE_SECONDS
+        cancel_timed_out = False
+
+        if session.client.is_alive:
+            try:
+                await asyncio.wait_for(
+                    session.client.session_cancel(turn.native_session_id),
+                    timeout=max(0.0, deadline - time.monotonic()),
+                )
+            except asyncio.TimeoutError:
+                cancel_timed_out = True
+                logger.warning("Antigravity session/cancel timed out during stop; closing session")
+            except AcpTransportError as exc:
+                logger.debug("Antigravity session/cancel failed during stop: %s", exc)
+
+        if cancel_timed_out or not session.client.is_alive:
+            for task in live:
+                if not task.done():
+                    task.cancel()
+            await self._close_session(session, intentional=True, retire_activation=True)
+            return
+
+        if not live:
+            return
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            for task in live:
+                if not task.done():
+                    task.cancel()
+            await self._close_session(session, intentional=True, retire_activation=True)
+            return
+
+        _, pending = await asyncio.wait(live, timeout=remaining)
+        still_running = [task for task in pending if not task.done()]
+        if still_running:
+            for task in still_running:
+                task.cancel()
+            await self._close_session(session, intentional=True, retire_activation=True)
+
+    async def _reclaim_orphaned_prompts(self, session: _RuntimeSession, turn: _ActiveTurn) -> None:
+        """Cancel or terminate any predecessor prompt still running on the peer."""
+        orphans = [
+            task
+            for task in turn.prompt_tasks
+            if not task.done() and task not in turn.responded_prompts
+        ]
+        if not orphans:
+            return
+        turn.cancelled = True
+        await self._cancel_and_drain_prompts(session, turn, orphans)
 
     @staticmethod
     def _complete_latest_reply(turn: _ActiveTurn) -> bool:
@@ -1802,42 +1954,8 @@ class AntigravityAgent(BaseAgent):
             await self._settle_turn_done(session, turn)
             return True
         turn.cancelled = True
-        deadline = time.monotonic() + _STOP_CANCEL_GRACE_SECONDS
-        prompt_task = turn.prompt_task
-        cancel_timed_out = False
-
-        if session.client.is_alive:
-            try:
-                await asyncio.wait_for(
-                    session.client.session_cancel(turn.native_session_id),
-                    timeout=max(0.0, deadline - time.monotonic()),
-                )
-            except asyncio.TimeoutError:
-                cancel_timed_out = True
-                logger.warning("Antigravity session/cancel timed out during stop; closing session")
-            except AcpTransportError as exc:
-                logger.debug("Antigravity session/cancel failed during stop: %s", exc)
-
-        if cancel_timed_out:
-            if prompt_task is not None and not prompt_task.done():
-                prompt_task.cancel()
-            await self._close_session(session, intentional=True, retire_activation=True)
-        elif prompt_task is not None and not prompt_task.done():
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                prompt_task.cancel()
-                await self._close_session(session, intentional=True, retire_activation=True)
-            else:
-                try:
-                    await asyncio.wait_for(asyncio.shield(prompt_task), timeout=remaining)
-                except asyncio.TimeoutError:
-                    prompt_task.cancel()
-                    await self._close_session(session, intentional=True, retire_activation=True)
-                except (AcpTransportError, AcpRpcError) as exc:
-                    logger.debug("Antigravity prompt ended with error during stop: %s", exc)
-                except asyncio.CancelledError:
-                    if not prompt_task.cancelled():
-                        raise
+        prompts = [turn.prompt_task] if turn.prompt_task is not None else []
+        await self._cancel_and_drain_prompts(session, turn, prompts)
 
         if self._complete_latest_reply(turn):
             await self._settle_turn_done(session, turn)
@@ -1877,6 +1995,7 @@ class AntigravityAgent(BaseAgent):
             self._shutting_down or session is None or session.retired or session.intentional_teardown
             or not session.client.is_alive or turn is None or turn.cancelled or turn.settled
             or turn.prompt_task is None or turn.prompt_task.done()
+            or turn.prompt_task in turn.responded_prompts
         ):
             return None
         if str((turn.request.context.platform_specific or {}).get("turn_token") or "") != target.logical_turn_id:
@@ -1966,18 +2085,9 @@ class AntigravityAgent(BaseAgent):
                 turn.prompt_task = attempt.prompt
                 turn.prompt_changed.set()
 
-            async def send_prompt() -> dict[str, Any]:
-                try:
-                    return await session.client.session_prompt(
-                        turn.native_session_id, blocks, timeout=None, before_write=claim_prompt,
-                    )
-                except _SteerPrewriteRejected as exc:
-                    attempt.prewrite_receipt = exc.receipt
-                    return {}
-
-            attempt.prompt = asyncio.create_task(send_prompt())
-            turn.prompt_tasks.append(attempt.prompt)
-            attempt.prompt.add_done_callback(self._consume_prompt_result)
+            attempt.prompt = self._start_turn_prompt(
+                session, turn, blocks, before_write=claim_prompt, attempt=attempt,
+            )
             await asyncio.wait(
                 (attempt.predecessor, attempt.prompt), timeout=_STEER_RECEIPT_TIMEOUT_SECONDS,
                 return_when=asyncio.FIRST_COMPLETED,

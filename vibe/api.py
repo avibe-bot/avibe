@@ -1190,7 +1190,7 @@ def save_config(
     # Generic settings pages round-trip GET /api/config, so treat this section
     # as a read-only projection here rather than accepting a potentially stale
     # client snapshot.
-    payload = {key: value for key, value in payload.items() if key != "model_hub"}
+    payload = {key: value for key, value in payload.items() if key not in {"model_hub", "model_hub_manual_test_proofs"}}
     payload = _strip_agent_auth_fields(payload)
     payload = _strip_preserved_config_secrets(payload)
     payload = _mark_explicit_audio_asr_enabled(payload)
@@ -1560,7 +1560,7 @@ def config_to_payload(
             # resets ``agents.avault.cli_path`` to the dataclass default.
             "avault": config.agents.avault.__dict__,
         },
-        "model_hub": config.model_hub.to_payload(),
+        **config.model_hub.document_fields(private=include_internal),
         "gateway": _project_secret_fields(
             config.gateway.__dict__ if config.gateway else None,
             _GATEWAY_SECRET_FIELDS,
@@ -7032,6 +7032,8 @@ def _cli_detection_target(binary: str, backend: str | None) -> tuple[str | None,
         backend = binary
     if backend is not None and not is_native_cli_backend(backend):
         raise ValueError("Unknown native CLI backend")
+    if backend is not None and not binary:
+        binary = default_cli_for_backend(backend) or backend
     # An explicit existing file that lacks execute permission is broken, not
     # missing. Do not let discovery silently test a different installation.
     expanded = Path(binary).expanduser() if binary else None
@@ -9364,7 +9366,7 @@ def _agent_runtime_fingerprint(name: str, detection: dict | None = None) -> tupl
         config = V2Config.load()
         if config.load_warnings:
             return None
-        configured_path = getattr(config.agents, name).cli_path or name
+        configured_path = getattr(config.agents, name).cli_path or (default_cli_for_backend(name) or name)
         if detection is None:
             detection = detect_cli(configured_path, name)
         if detection.get("status") != "ok" or not detection.get("version") or not detection.get("path"):
@@ -13339,7 +13341,7 @@ async def get_backend_connection(name: str) -> dict:
                 "oauth-personal": "subscription",
                 "oauth-business": "subscription",
                 "gemini-api-key": "api_key",
-                "agent-platform": "external",
+                "agent-platform": "agent_platform",
                 "none": "none",
             }.get(auth.get("active_auth_mode"), "unknown")
         else:
@@ -13361,7 +13363,7 @@ async def get_backend_connection(name: str) -> dict:
         return result
     # ``external`` is launch capability with Claude-owned authentication; it
     # asserts no login. Every other gate above still applies to it.
-    credential_ready = enabled and result["auth"] in {"subscription", "api_key", "external"} and not result.get("permission_required")
+    credential_ready = enabled and result["auth"] in {"subscription", "api_key", "agent_platform", "external"} and not result.get("permission_required")
     result["ready"] = credential_ready and result["application"] == "applied"
     result["entry_eligible"] = credential_ready and result["application"] in {"applied", "stopped"}
     return result

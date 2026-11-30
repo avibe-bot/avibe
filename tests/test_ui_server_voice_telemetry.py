@@ -341,6 +341,8 @@ def test_voice_telemetry_keeps_the_ios_apps_timings_of_a_hold_it_recognised(capl
         "trackStart": "none",
         "end": "rendered",
         "hold": "early",
+        "holdWhy": "other",
+        "holdRoute": "Speaker",
         "holdRecMs": 200,
         "holdLiveMs": 61,
         "holdBufMs": 160,
@@ -375,7 +377,7 @@ def test_voice_telemetry_keeps_the_ios_apps_timings_of_a_hold_it_recognised(capl
     with caplog.at_level(logging.INFO, logger="vibe.ui_server"):
         response = client.post(
             "/api/asr/telemetry",
-            # Anything else the App said of the hold (its audio route, say) is not kept.
+            # Unmapped fields from the App (raw route, say) are not kept.
             json=_capture_trace(pressMs=204, attempts=[{**attempt, "route": "Speaker"}]),
             headers=csrf_headers(client),
         )
@@ -383,8 +385,25 @@ def test_voice_telemetry_keeps_the_ios_apps_timings_of_a_hold_it_recognised(capl
     assert response.status_code == 200
     _, metric = _logged_metric(caplog)
     assert metric["attempts"] == [attempt]
+    for extra in (
+        {"hold": "late", "holdWhy": "bluetooth", "holdRoute": "BluetoothA2DPOutput"},
+        {"hold": "late", "holdWhy": "unknown", "holdRoute": "unknown"},
+        {"hold": "early", "holdRoute": "none"},
+    ):
+        caplog.clear()
+        with caplog.at_level(logging.INFO, logger="vibe.ui_server"):
+            response = client.post(
+                "/api/asr/telemetry",
+                json=_capture_trace(attempts=[{"kind": "native", **extra}]),
+                headers=csrf_headers(client),
+            )
+        assert response.status_code == 200, extra
+        _, metric = _logged_metric(caplog)
+        assert metric["attempts"] == [{"kind": "native", **extra}]
     for bad in (
-        {"hold": "sometimes"}, {"holdLiveMs": -139}, {"holdAdoptMs": "soon"}, {"holdActMs": True},
+        {"hold": "sometimes"}, {"holdWhy": "call_audio"}, {"holdWhy": 1},
+        {"holdRoute": "Owner AirPods Pro"}, {"holdRoute": ""},
+        {"holdLiveMs": -139}, {"holdAdoptMs": "soon"}, {"holdActMs": True},
         {"holdT": "50"}, {"holdTapsW50": -1}, {"holdCfgTo": "Jabra Evolve"}, {"holdRestarts": "1"},
     ):
         response = client.post(

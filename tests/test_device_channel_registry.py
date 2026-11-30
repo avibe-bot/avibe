@@ -38,11 +38,11 @@ def engine(monkeypatch):
     return engine
 
 
-def issue(engine, *, sid='signed', now=100, rotate=False):
+def issue(engine, *, sid='signed', subject=OWNER.subject, now=100, rotate=False):
     credential = secrets.token_urlsafe(32)
     challenge = base64.urlsafe_b64encode(hashlib.sha256(credential.encode()).digest()).decode().rstrip('=')
     with write(engine) as db:
-        return credential, r.issue(db, OWNER, sid, now, challenge=challenge, rotate=rotate)['code']
+        return credential, r.issue(db, OWNER, subject, sid, now, challenge=challenge, rotate=rotate)['code']
 
 
 def redeem(engine, code, credential, *, old=None, now=101):
@@ -58,11 +58,11 @@ def test_admission_is_one_use_and_rotating_a_bearer_preserves_management_epoch(e
     with pytest.raises(MobileError, match='device_unauthorized'):
         redeem(engine, code, candidate)
     with pytest.raises(MobileError, match='link_exists'):
-        issue(engine)
-    rotated, code = issue(engine, rotate=True)
+        issue(engine, now=102)
+    rotated, code = issue(engine, now=102, rotate=True)
     with pytest.raises(MobileError, match='link_exists'):
-        redeem(engine, code, rotated)
-    assert redeem(engine, code, rotated, old=candidate) == link
+        redeem(engine, code, rotated, now=103)
+    assert redeem(engine, code, rotated, old=candidate, now=103) == link
     with write(engine) as db:
         with pytest.raises(MobileError, match='link_revoked') as err:
             r.known_device(db, candidate, 103)
@@ -74,10 +74,20 @@ def test_admission_is_one_use_and_rotating_a_bearer_preserves_management_epoch(e
         scope = dict(instance_id='instance', binding='binding', owner_subject='subject', pairing_epoch=OWNER.pairing_epoch)
         assert r.active_link_locked(db, **scope, now=103)
         assert not r.active_link_locked(db, **(scope | {'owner_subject': 'guest'}), now=103)
-        assert not r.active_link_locked(db, **scope, now=101+r.IDLE)
+        assert not r.active_link_locked(db, **scope, now=103+r.IDLE)
         # No intervening owner GET or registry retirement after the pairing secret changed.
         assert not r.active_link_locked(db, **(scope | {'pairing_epoch': 'new-pairing'}),
                                         device_id='first', epoch=link['link_epoch'], now=103)
+
+
+def test_backward_clock_does_not_make_issued_link_replaceable(engine):
+    token, code = issue(engine, now=100)
+    link = redeem(engine, code, token, now=101)
+    with pytest.raises(MobileError) as refused:
+        issue(engine, now=100, rotate=True)
+    assert (refused.value.status, refused.value.code) == (503, 'instance_eligibility_unavailable')
+    with write(engine) as db:
+        assert r.known_device(db, token, 102)['epoch'] == link['link_epoch']
 
 
 def test_revocation_invalidates_pending_codes_and_reenrollment_never_resumes_epoch(engine):
@@ -85,7 +95,7 @@ def test_revocation_invalidates_pending_codes_and_reenrollment_never_resumes_epo
     b, cb = issue(engine, sid='other')
     original = redeem(engine, ca, a)
     redeem(engine, cb, b)
-    pending, code = issue(engine, rotate=True)
+    pending, code = issue(engine, now=102, rotate=True)
     with write(engine) as db:
         r.revoke(db, r.scoped(links, OWNER,'first'),105)
     with pytest.raises(MobileError):
@@ -95,17 +105,41 @@ def test_revocation_invalidates_pending_codes_and_reenrollment_never_resumes_epo
     with write(engine) as db:
         assert r.known_device(db,b,109)['device_id'] == 'second'
         assert not db.scalar(select(links.c.epoch).where(links.c.epoch == original['link_epoch']))
-    with pytest.raises(MobileError):
+    # The signed subject cannot use the other account's SID, even on the same installation.
+    with pytest.raises(MobileError, match='instance_not_eligible'):
         issue(engine, sid='member')
+
+
+@pytest.mark.parametrize('change', ['expired_cookie', 'expired_row', 'sign_out', 'tombstone', 'binding', 'subject', 'kind', 'installation', 'device'])
+def test_member_admission_rechecks_the_exact_live_installation(engine, change):
+    from storage import device_registry
+
+    token, code = issue(engine, sid='member', subject='guest')
+    with write(engine) as db:
+        changes = {'expired_cookie': {'cookie_exp': 101}, 'expired_row': {'expires_at': 101},
+                   'binding': {'binding': 'another'}, 'subject': {'subject': 'another'},
+                   'kind': {'kind': 'desktop_app'}, 'installation': {'identity_source': 'session'},
+                   'device': {'device_id': 'changed'}}
+        if change == 'sign_out':
+            device_registry.revoke_sid(db, 'member', 10000, 101)
+        elif change == 'tombstone':
+            device_registry._tombstone(db, 'member', 10000, 101)
+        else:
+            db.execute(sessions.update().where(sessions.c.session_id == 'member').values(**changes[change]))
+    if change != 'device':  # A newly described device could make a *new* admission, never use the old one.
+        with pytest.raises(MobileError, match='instance_not_eligible'):
+            issue(engine, sid='member', subject='guest', now=102)
+    with pytest.raises(MobileError, match='device_unauthorized' if change == 'device' else 'instance_not_eligible'):
+        redeem(engine, code, token, now=103)
 
 
 @pytest.mark.parametrize('redeem_first', [True, False])
 def test_detach_closes_every_possible_bearer_without_revoking_later_enrollment(engine, redeem_first):
     old, admission = issue(engine)
     redeem(engine, admission, old)
-    candidate, admission = issue(engine, rotate=True)
+    candidate, admission = issue(engine, now=102, rotate=True)
     if redeem_first:
-        redeem(engine, admission, candidate, old=old)  # ACK is lost
+        redeem(engine, admission, candidate, old=old, now=103)  # ACK is lost
     with write(engine) as db:
         if redeem_first:
             with pytest.raises(MobileError, match='link_revoked'):
@@ -228,15 +262,21 @@ def test_existing_registry_paths_use_only_legacy_sql(engine, monkeypatch, ships,
         assert statements == []
         return
     assert statements
-    # These SQLAlchemy statements need only ordinary SELECT/UPDATE and conjunctions.
-    # A new clause/function/operator (not just RETURNING) requires compatibility review.
-    column = r'device_channel_(?:links|codes)\.[a-z_]+'
-    predicate = rf'{column} (?:= \?|!= \?|> \?|is (?:not )?null)'
-    where = rf' where {predicate}(?: and {predicate})*'
-    allowed = [rf'select {column}(?:, {column})* from device_channel_links' + where,
-               r'update device_channel_links set credential_hash=\?, revoked_at=\?, grant_revision=\(device_channel_links\.grant_revision \+ \?\), grant_id=\?, poll_id=\?, poll_until=\?' + where,
-               r'update device_channel_codes set digest=\?' + where]
-    assert all(any(re.fullmatch(pattern, sql) for pattern in allowed) for sql in statements), statements
+    # Positive vocabulary for the actual statements, not a blacklist of modern
+    # syntax. Permit the reader's CASE projection / EXISTS subqueries and the
+    # revoke writer's correlated EXISTS, but not CTEs, windows or RETURNING.
+    tables = {r.codes.name, r.links.name, r.digests.name, 'state_meta', 'anon_1'}
+    columns = {*r.links.c.keys(), *r.codes.c.keys(), *r.digests.c.keys(), 'key', '"key"', 'link_state'}
+    words = set('select from where and or not is null exists update set case when then else end '
+                'as cast blob order by asc in like glob typeof length instr char substr'.split())
+    for sql in statements:
+        tokens = re.findall(r'''"key"|'(?:[^']|'')*'|[a-z_][a-z_0-9]*|[0-9]+|!=|<=|>=|\|\||[().,?+*=<>]|\s+|.''', sql)
+        assert ''.join(tokens) == sql
+        assert all(t.isspace() or t.startswith("'") or t.isdecimal() or t in words | tables | columns
+                   or t in {'!=', '<=', '>=', '||', '(', ')', '.', ',', '?', '+', '*', '=', '<', '>'}
+                   for t in tokens), sql
+        assert sql.startswith(('select ', 'update device_channel_codes set ', 'update device_channel_links set ',
+                               f'update {r.digests.name} set '))
 
 
 def test_ordinary_signout_without_a_channel_link(engine):

@@ -382,7 +382,8 @@ def send_badge_update(
 def send_web_push(
     *,
     subscription: dict[str, Any],
-    payload: dict[str, Any],
+    payload: dict[str, Any] | None,
+    admit_payload=None,
     vapid_keys: VapidKeys | None = None,
     subject: str = "mailto:notifications@avibe.bot",
     timeout: float = DEFAULT_WEB_PUSH_TIMEOUT_SECONDS,
@@ -406,9 +407,17 @@ def send_web_push(
             "auth": subscription["auth"],
         },
     }
+    # Deferred payloads cross the local disclosure boundary here. The producer
+    # owns its authorization transaction and closes it before provider I/O.
+    if admit_payload is None:
+        data = serialize_notification_payload(payload)
+    else:
+        if payload is not None:
+            raise ValueError('ambiguous_push_payload')
+        data, ttl = admit_payload()
     webpush(
         subscription_info=subscription_info,
-        data=serialize_notification_payload(payload),
+        data=data,
         vapid_private_key=vapid_signer,
         vapid_claims={"sub": subject},
         timeout=timeout,

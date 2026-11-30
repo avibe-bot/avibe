@@ -4122,6 +4122,10 @@ def handle_exception(e):
         return _show_server_api_result(503)
     from vibe.authorization import InstanceAuthorizationError
 
+    if device_channel_release.SHIPS_V1:
+        from core.mobile_health_contract import ChannelRegistryUnavailable
+        if isinstance(e, ChannelRegistryUnavailable):
+            return jsonify({'error': e.code}), 503
     if isinstance(e, InstanceAuthorizationError):
         return jsonify({"ok": False, "error": e.code, "required_role": e.minimum_role}), 403
     if isinstance(e, ClientDisconnect):
@@ -5696,9 +5700,13 @@ async def model_hub_sources_patch(source_id):
 @app.route("/api/models/sources/<source_id>/probe", methods=["POST"])
 async def model_hub_source_probe(source_id):
     from core.handlers.model_hub import ModelHubError
+    from core.services import settings as settings_service
 
     try:
-        result = await _model_hub_service().probe_source(source_id, _model_hub_json_object())
+        result = await _model_hub_service().probe_source(
+            source_id, _model_hub_json_object(),
+            language=(await asyncio.to_thread(settings_service.load_config_or_default)).language,
+        )
         return _model_hub_success(probe=result)
     except ModelHubError as exc:
         return _model_hub_error(exc)
@@ -10088,7 +10096,7 @@ def _device_owner_scope(viewer):
 
 @contextmanager
 def _device_health_access(viewer, *, clearing=False):
-    """Prove a human owner before private I/O. Serialize remote use with logout and re-pair."""
+    """Prove direct human instance access before private I/O; fence logout and re-pair."""
     from config.v2_config import config_file_lock
     from core.handlers.mobile_health import context_is_owner, live_owner
     from core.mobile_health_contract import MobileError
@@ -10096,13 +10104,13 @@ def _device_health_access(viewer, *, clearing=False):
     from storage.device_functions import DeviceError, live_caller
     from storage.remote_access_authorization_service import current_instance_binding_generation
     from vibe.account_session_revoke import pairing_epoch
-    from vibe.authorization import current_invocation_authority
+    from vibe import remote_access
+    from vibe.authorization import context_from_session_payload, current_invocation_authority
     from vibe.binding_admission import reset_in_progress
-    from vibe.remote_access import device_binding
 
     context = _request_authorization_context()
     denied = DeviceError('device_access_forbidden', 403)
-    if (not viewer or not context or not context.is_instance_owner or not viewer[2]
+    if (not viewer or not context or not context.can_read_instance
             or current_invocation_authority() is not None or 'X-Avibe-Delegated-Caller' in request.headers
             or 'X-Vibe-Delegated-Change' in request.headers):
         raise denied
@@ -10118,37 +10126,66 @@ def _device_health_access(viewer, *, clearing=False):
         else:
             yield context, None, None
         return
-    if not sid or not binding or not subject or context.subject != subject or context.instance_access_source != 'owner':
+    browser = getattr(g, 'remote_session_identity', None)
+    if not browser or not sid or not binding or not subject or context.subject != subject:
         raise denied
 
     def fence(config):
         epoch = pairing_epoch(config)
-        if (not epoch or reset_in_progress() or not context.instance_id or device_binding(config) != binding
+        if (not epoch or not config.remote_access.vibe_cloud.enabled or reset_in_progress()
+                or remote_access.device_binding(config) != binding
                 or context.instance_id != config.remote_access.vibe_cloud.instance_id):
-            raise denied
+            return None
         return epoch, current_instance_binding_generation(ensure=False)
 
     engine = get_cached_sqlite_engine()
     config = _load_remote_access_config()
     before = fence(config)
+    if before is None:
+        raise denied
     with engine.connect() as conn:
         live_caller(conn, viewer, int(time.time()))
-    try:
-        identity = live_owner(config)
-    except MobileError:
-        raise denied from None
-    # Only an immutable account ID proves remote ownership for history and full erasure.
-    # Other Health commands can still accept a legacy email-only projection.
-    if not identity.get('owner_subject') or not context_is_owner(context, identity):
+    answer = remote_access.resolve_current_authorization(config, browser, require_live=True)
+    if answer.state == 'revoked':
+        raise DeviceError('remote_access_revoked', 403)
+    if answer.state == 'invalid_identity' or answer.reason == 'instance_binding_changed':
+        raise DeviceError('remote_access_authorization_changed', 403)
+    if not answer.current:
         raise denied
+    live = context_from_session_payload(answer.payload)
+    if not live.can_read_instance or live.subject != subject or live.instance_id != context.instance_id:
+        raise denied
+
+    # Only the catalog's existing detailed Health rows need a separately verified owner.
+    # An unavailable owner projection cannot veto the history bit or full erasure.
+    identity = {}
+    if (not clearing and viewer[2] and live.is_instance_owner
+            and context.instance_access_source == live.instance_access_source == 'owner'):
+        try:
+            candidate = live_owner(config)
+            if candidate.get('owner_subject') and context_is_owner(live, candidate):
+                identity = candidate
+        except MobileError:
+            pass
     # Lock order matches binding publication, session sign-out and enrollment migration:
     # config -> shared registry -> private store. No cloud lookup under either lock.
     with config_file_lock(), engine.begin() as conn:
         conn.exec_driver_sql('BEGIN IMMEDIATE')
-        if fence(_load_remote_access_config()) != before:
-            raise denied
-        live_caller(conn, viewer, int(time.time()))
-        yield context, conn, identity
+        locked_config = _load_remote_access_config()
+        after = fence(locked_config)
+        if not after or after[0] != before[0]:
+            raise DeviceError('remote_access_authorization_changed', 403)
+        now = int(time.time())
+        live_caller(conn, viewer, now)
+        if not remote_access.live_authorization_is_current(locked_config, answer.payload, now=now):
+            raise DeviceError('remote_access_authorization_changed', 403)
+        if after != before:
+            # A legacy installation can discover its first durable kind during this very lookup.
+            # Its still-authorized ordinary list survives; no Health operation spans generations.
+            if before[1] == 0 and not (viewer[2] and not live.is_instance_owner):
+                raise denied
+            raise DeviceError('remote_access_authorization_changed', 403)
+        yield live, conn, identity
 
 
 def _device_health_identity(viewer):
@@ -10325,6 +10362,7 @@ def _device_owner_fields():
 
 @app.route('/api/devices', methods=['GET'])
 async def device_list():
+    from sqlalchemy.exc import SQLAlchemyError
     from storage import device_catalog
     from storage.device_functions import DeviceError
     from vibe import __version__
@@ -10334,17 +10372,15 @@ async def device_list():
             'account': None, 'system_version': None, 'signed_in_at': None, 'last_active_at': None,
             'push_only': False, 'current_path': None, 'current': bool(viewer and not viewer[3]), 'capabilities': {'push_enabled': False}}
     host['functions'] = []
-    if viewer is None or viewer[2]:
-        host.update(await asyncio.to_thread(_host_network_fields, ui_network_access.active_listeners(_server)))
     if viewer is None:
+        host.update(await asyncio.to_thread(_host_network_fields, ui_network_access.active_listeners(_server)))
         config = _load_remote_access_config()
         if config and binding_state(config) is BindingState.UNBOUND and _is_setup_host_request(config):
             context = _request_authorization_context()
             fields = await asyncio.to_thread(_device_owner_fields) if context and context.is_instance_owner else {}
             return jsonify({'mine': [host], 'others': [], 'unattributed': [], 'bulk_action': None, 'recent_sign_outs': [], **fields})
         return jsonify({'error': 'device_access_forbidden'}), 403
-    binding, subject, owner, caller = viewer
-    groups = {'mine': [host] if owner else [], 'others': [], 'unattributed': []}
+    binding, subject, _, caller = viewer
     from storage.db import get_cached_sqlite_engine
     from vibe.direct_rendezvous import rendezvous
     from vibe.sse_broker import broker
@@ -10355,10 +10391,9 @@ async def device_list():
 
     def load():
         import sqlite3
-        from sqlalchemy.exc import SQLAlchemyError
         from core.handlers.mobile_health import reconcile_live_owner
         from core.mobile_health_authority import require_health_authority
-        from core.mobile_health_contract import MobileError
+        from core.mobile_health_contract import ChannelRegistryUnavailable, MobileError
         from storage.device_account_signout import recent
         from storage.importer import ensure_sqlite_state
         from storage.mobile_store import MobileStore, has_health_history, mobile_store_path
@@ -10367,11 +10402,13 @@ async def device_list():
         ensure_sqlite_state()
         scope = (None, None) if not caller and reset_in_progress() else _device_owner_scope(viewer)
 
+        list_viewer = viewer
+
         def snapshot(conn, health_identity):
             now = int(time.time())
-            snap = device_catalog.snapshot(conn, viewer, *scope, now, paths=paths, health_identity=health_identity)
-            sign_outs = recent(conn, _device_issuer_scope(viewer) or binding, subject, owner, now)
-            return *snap, sign_outs
+            snap = device_catalog.snapshot(conn, list_viewer, *scope, now, paths=paths, health_identity=health_identity)
+            sign_outs = recent(conn, _device_issuer_scope(list_viewer) or binding, subject, list_viewer[2], now)
+            return *snap, sign_outs, list_viewer[2]
 
         def ordinary(health_identity):
             with get_cached_sqlite_engine().connect() as conn:
@@ -10380,25 +10417,41 @@ async def device_list():
 
         try:
             with _device_health_access(viewer) as (context, conn, identity):
+                # Fresh access may narrow ordinary listing privileges, never widen them.
+                list_viewer = binding, subject, viewer[2] and context.is_instance_owner, caller
                 require_health_authority(context)
                 fields = {'health_history': has_health_history()}
                 try:
                     if conn is None:
                         return *ordinary(_device_health_identity(viewer)), fields
-                    if mobile_store_path().exists():
+                    if identity and mobile_store_path().exists():
                         store = MobileStore(existing_only=True)
                         reconcile_live_owner(store, identity, store.active_device(), False, conn, binding)
                     return *snapshot(conn, identity), fields
+                except ChannelRegistryUnavailable:
+                    raise  # The same catalog read cannot serve as a Health fallback.
                 except (MobileError, sqlite3.Error, OSError):
                     # A private-store problem must not take the rest of the Devices page down.
                     return *(snapshot(conn, {}) if conn is not None else ordinary({})), fields
-        except (DeviceError, MobileError, SQLAlchemyError):
-            # Catalog authorization still applies (in particular, a signed-out SID gets no list).
-            return *ordinary({}), {}
+        except ChannelRegistryUnavailable:
+            raise
+        except DeviceError as exc:
+            if exc.code != 'device_access_forbidden':
+                raise  # An explicitly revoked account or original SID no longer has a list.
+        except MobileError:
+            pass
+        return *ordinary({}), {}
     try:
-        rows, _, unlinked, history, health_fields = await asyncio.to_thread(load)
+        rows, _, unlinked, history, owner, health_fields = await asyncio.to_thread(load)
+    except SQLAlchemyError:
+        # A registry failure may follow a live downgrade, before the narrower viewer is yielded.
+        # Never retry the ordinary list under the role captured at ingress.
+        return jsonify({'error': 'device_access_forbidden'}), 403
     except DeviceError as exc:
         return jsonify({'error':exc.code}),exc.status
+    if owner:
+        host.update(await asyncio.to_thread(_host_network_fields, ui_network_access.active_listeners(_server)))
+    groups = {'mine': [host] if owner else [], 'others': [], 'unattributed': []}
     for row in rows.values():
         groups[row['group']].append(row)
     if owner and _desktop_computer_use_supported():
@@ -10408,8 +10461,8 @@ async def device_list():
         if effective=='ready' and await internal_client.health_identity() is None:
             effective = 'unavailable'
         host['functions'] = [{'kind':'computerUse','fixed':True,'can_change':False,'on':status.enabled,'status':effective}]
-    fields = {**(await asyncio.to_thread(_device_owner_fields)), **health_fields} if owner else {}
-    return jsonify({**groups, **fields, 'unlinked_health':unlinked, 'recent_sign_outs':history, 'bulk_action': ('other_sessions' if caller else 'all_remote') if binding else None})
+    fields = await asyncio.to_thread(_device_owner_fields) if owner else {}
+    return jsonify({**groups, **fields, **health_fields, 'unlinked_health':unlinked, 'recent_sign_outs':history, 'bulk_action': ('other_sessions' if caller else 'all_remote') if binding else None})
 
 
 @app.post('/api/devices/health/clear', include_in_schema=False)
@@ -10468,9 +10521,16 @@ def device_function(device_id):
         return jsonify({'error':'invalid_device_function'}),400
     kind = 'unlinkedHealth' if request.path.startswith('/api/devices/unlinked-health/') else request.path.split('/')[4]
     try:
-        with get_cached_sqlite_engine().begin() as conn:
+        channel_writer = request.method != 'GET' and device_channel_release.SHIPS_V1
+        if channel_writer:
+            from storage.device_channel_registry import settings_writer
+            transaction = settings_writer()
+        else:
+            transaction = get_cached_sqlite_engine().begin()
+        with transaction as conn:
             now = int(time.time())
-            conn.exec_driver_sql('BEGIN' if request.method=='GET' else 'BEGIN IMMEDIATE')
+            if not channel_writer:
+                conn.exec_driver_sql('BEGIN' if request.method=='GET' else 'BEGIN IMMEDIATE')
             if request.method=='GET':
                 rows,_,_ = device_catalog.snapshot(conn,viewer,*scope,now,health_identity=health_identity)
                 feature = next((x for x in rows.get(device_id,{}).get('functions',[]) if x['kind']=='health'),None)
@@ -15721,6 +15781,22 @@ _VOICE_MIC_RESULTS = {
 _VOICE_CONTEXT_STATES = {"running", "suspended", "interrupted", "closed", "other"}
 _VOICE_TRACK_STATES = {"none", "ended", "live", "live_muted", "live_disabled", "live_muted_disabled"}
 _VOICE_AUDIO_SESSION_STATES = {"active", "interrupted", "inactive"}
+_VOICE_HOLD_WHY = {"other", "bluetooth", "unknown"}
+_VOICE_HOLD_ROUTES = {
+    "Speaker",
+    "Receiver",
+    "Headphones",
+    "BluetoothA2DPOutput",
+    "BluetoothHFP",
+    "BluetoothLE",
+    "AirPlay",
+    "CarAudio",
+    "USBAudio",
+    "LineOut",
+    "HDMIOutput",
+    "none",
+    "unknown",
+}
 _VOICE_INPUT_PORTS = {
     "MicrophoneBuiltIn",
     "MicrophoneWired",
@@ -15748,6 +15824,9 @@ _VOICE_CAPTURE_ATTEMPT_ENUMS = {
     # A hold the iOS App recognised itself: whether its microphone opened at touch-down
     # ("early"), was only prepared then ("quiet"), or opened at recognition ("late").
     "hold": {"early", "quiet", "late"},
+    # Why the App deferred a hold's microphone until recognition, and the output port when it began.
+    "holdWhy": _VOICE_HOLD_WHY,
+    "holdRoute": _VOICE_HOLD_ROUTES,
     # The App's input before and after its engine's configuration changed under the take.
     "holdCfgFrom": _VOICE_INPUT_PORTS,
     "holdCfgTo": _VOICE_INPUT_PORTS,
@@ -16866,19 +16945,12 @@ def sessions_mark_read(session_id: str):
             )
             accessible_scope_ids = _request_accessible_project_scope_ids(conn)
             hidden_session_ids = _hidden_bot_session_ids(conn, authorization_context)
-            previous_unread_by_session = messages_service.unread_counts_by_session(
-                conn,
-                platform="avibe",
-                scope_ids=accessible_scope_ids,
-                hidden_session_ids=hidden_session_ids,
-            )
-            previous_unread_by_category = split_unread_counts(
-                previous_unread_by_session,
-                bot_session_ids=current_bot_session_ids(conn),
-            )
-            previous_badge_total = notification_badge_total(
-                previous_unread_by_category,
-                preferences,
+            # Only this Session's badge can change. Count it on the same
+            # reader/platform projection, not from UPDATE rowcount (which
+            # includes other platforms and non-badge agent messages).
+            before_target = messages_service.unread_counts_by_session(
+                conn, platform="avibe", scope_ids=accessible_scope_ids,
+                hidden_session_ids=hidden_session_ids, only_session=session_id,
             )
             updated = messages_service.mark_session_read(
                 conn, session_id, until_message_id=until_message_id
@@ -16895,9 +16967,12 @@ def sessions_mark_read(session_id: str):
                 scope_ids=accessible_scope_ids,
                 hidden_session_ids=hidden_session_ids,
             )
-            unread_by_category = split_unread_counts(
-                unread_by_session,
-                bot_session_ids=current_bot_session_ids(conn),
+            bots = current_bot_session_ids(conn)
+            unread_by_category = split_unread_counts(unread_by_session, bot_session_ids=bots)
+            previous = dict(unread_by_session)
+            previous[session_id] = before_target.get(session_id, 0)
+            previous_badge_total = notification_badge_total(
+                split_unread_counts(previous, bot_session_ids=bots), preferences,
             )
             current_badge_total = notification_badge_total(
                 unread_by_category,
@@ -17684,11 +17759,19 @@ def inbox_list():
 
     engine = _projects_engine()
     with engine.connect() as conn:
+        # Keep card admission and pagination-independent badges on one SQLite
+        # read snapshot. sqlite3 legacy mode doesn't start one for SELECT.
+        conn.exec_driver_sql("BEGIN")
         accessible_scope_ids = _request_accessible_project_scope_ids(conn)
         # Bot Sessions belong in the feed (``docs/plans/bots.md`` D5), the Owner's only.
         hidden_session_ids = _hidden_bot_session_ids(conn, getattr(g, "authorization_context", None))
+        per_session = messages_service.unread_counts_by_session(
+            conn, platform=scope_filter, scope_ids=accessible_scope_ids,
+            hidden_session_ids=hidden_session_ids,
+        )
         result = messages_service.list_inbox_sessions(
             conn,
+            unread_by_session=per_session,
             platform=scope_filter,
             unread_only=unread_only,
             limit=limit,
@@ -17699,14 +17782,6 @@ def inbox_list():
             category=category,
             authorization_context=getattr(g, "authorization_context", None),
             resolve_mentions=True,
-        )
-        # Pagination-independent unread map for the sidebar badges (a session
-        # with unread may sit past the first inbox page) + header totals.
-        per_session = messages_service.unread_counts_by_session(
-            conn,
-            platform=scope_filter,
-            scope_ids=accessible_scope_ids,
-            hidden_session_ids=hidden_session_ids,
         )
         result["unread_by_session"] = per_session
         result["unread_total"] = sum(per_session.values())

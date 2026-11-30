@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from datetime import date, datetime, timedelta, timezone
 import hashlib
 import json
@@ -251,15 +251,27 @@ class MobileStore:
                     conn.execute(statement)
 
     @contextmanager
-    def transaction(self, *, read_only: bool = False, timeout: float = 5) -> Iterator[sqlite3.Connection]:
+    def transaction(self, *, read_only: bool = False, exclusive: bool = False, timeout: float = 5,
+                    before_commit=None, after_commit=None) -> Iterator[sqlite3.Connection]:
         conn = sqlite3.connect(self.path.absolute().as_uri() + '?mode=rw', uri=True, timeout=timeout, isolation_level=None)
         conn.row_factory = sqlite3.Row
         try:
             conn.execute("PRAGMA foreign_keys=ON")
             conn.execute("PRAGMA secure_delete=ON")
-            conn.execute("BEGIN" if read_only else "BEGIN IMMEDIATE")
+            conn.execute('BEGIN EXCLUSIVE' if exclusive else 'BEGIN' if read_only else 'BEGIN IMMEDIATE')
             yield conn
-            conn.commit()
+            if before_commit is not None:
+                before_commit()
+            try:
+                conn.commit()
+            except Exception:
+                if after_commit is not None:
+                    # The command reached COMMIT but did not get its confirmation.
+                    # Rollback/close cannot prove that the first commit did not land.
+                    raise MobileError('execution_unknown', 503) from None
+                raise
+            if after_commit is not None:
+                after_commit()  # commit was confirmed; close/outer teardown is not a second commit
         except BaseException:
             conn.rollback()
             raise
@@ -597,11 +609,12 @@ class MobileStore:
         if row is None or row["revoked_at"]:
             raise MobileError("device_revoked", 403)
 
-    def upload(self, device: dict, payload: dict) -> dict:
+    def upload(self, device: dict, payload: dict, *, _writer=None) -> dict:
         confirmed = json.loads(device["metrics"])
         validate_upload(payload, allowed_metrics=confirmed)
         now = _now()
-        with self.transaction() as conn:
+        # Channel callers own the writer through both the day write and its ACK evidence.
+        with (self.transaction() if _writer is None else nullcontext(_writer)) as conn:
             self._ensure_active(conn, device["id"])
             current = conn.execute("SELECT device_seq,metrics FROM devices WHERE id=?", (device["id"],)).fetchone()
             scope = set(json.loads(current["metrics"]))

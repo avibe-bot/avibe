@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import sqlite3
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from threading import RLock
 from typing import Callable, TypeVar
@@ -173,6 +174,31 @@ def get_cached_sqlite_engine(db_path: Path | None = None, *, read_only: bool = F
             engine = create_sqlite_engine(key[0], read_only=read_only)
             _cached_engines[key] = engine
         return engine
+
+
+@contextmanager
+def try_admitted_sqlite_writer():
+    """Optional work only: never bootstrap a DB, run cold preflight or wait in the shared pool."""
+    from sqlalchemy.pool import NullPool
+
+    path = _resolve_sqlite_path(None)
+    if not _cached_engine_lock.acquire(blocking=False):
+        raise TimeoutError('database factory busy')
+    try:
+        info = path.stat()
+        if ((path, False) not in _cached_engines or
+                _checked_sqlite_paths.get(path) != (info.st_dev, info.st_ino)):
+            raise RuntimeError('database not yet admitted for writes')
+    finally:
+        _cached_engine_lock.release()
+    # Only a service that already passed normal compatibility/space admission
+    # on this inode can get here. No create, migration, journal change or pool wait.
+    engine = create_engine(URL.create('sqlite', database=path.as_uri(), query={'mode': 'rw', 'uri': 'true'}),
+                           poolclass=NullPool, hide_parameters=True, connect_args={'timeout': 0})
+    with engine.begin() as conn:
+        conn.exec_driver_sql('PRAGMA foreign_keys=ON')
+        conn.exec_driver_sql('BEGIN IMMEDIATE')
+        yield conn
 
 
 def dispose_cached_sqlite_engines() -> None:
