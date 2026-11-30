@@ -609,6 +609,20 @@ Additional rules:
   discounting the worst observed origin time and the longest unsampled interval.
   Missing metrics alone do not prove that a connector needs replacing; confirmed
   registration loss can be retried with a fast origin if a public resolver stalls.
+  `QualityEvaluator.automatic_decision` owns the admission evidence:
+
+  | Live replacement trigger | Required evidence (in addition to a fresh fast origin) |
+  | --- | --- |
+  | Availability | Explicit `/ready` registration count, or sustained matched transport failures. A missing gauge, HTTP rejection, TLS/proxy error or old count is not an outage. |
+  | Errors / loss | Connector packet loss across connections. The aggregate request-error counter remains diagnostic; it can include earlier origin failures. |
+  | Latency | Connector RTT policy, or sustained matched public tail regression after accounting for origin delay. |
+  | Automatic trial / alternate | One candidate from that admission; promotion must pass candidate comparison and readiness. Restore an unverified route rather than initiating a second optimization. |
+
+  Pin rescue separately times continuous confirmed registration loss, even while
+  the candidate lane is occupied; trial of a live connector also needs a fresh
+  fast origin. Journal recovery and a pending rollback finish an already-owned
+  change. User settings/manual trials are explicit intent, not inferences from
+  HTTP health. Dead-process supervision is independent of all HTTP evidence.
 - After any evaluation finishes, even an emergency or a cleared cooldown
   waits at least one sample interval before another automatic evaluation.
   A matched automatic tail decision admits one trial (alternate transport in

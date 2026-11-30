@@ -60,6 +60,7 @@ class RequestPathSample:
     window_start: float | None = None
     window_end: float | None = None
     blind_ms: float = 0.0
+    diagnostic_only: bool = False
 
 
 def fast_origin(sample: RequestPathSample | None, now: float) -> bool:
@@ -82,7 +83,7 @@ class MatchedRouteWindow:
         if context != self.context:
             self.samples.clear()
             self.context = context
-        if not (public and origin and fast_origin(origin, now) and public.window_start == origin.window_start
+        if not (public and not public.diagnostic_only and origin and fast_origin(origin, now) and public.window_start == origin.window_start
                 and public.window_end is not None and origin.window_end is not None
                 and origin.window_end >= public.window_end and origin.blind_ms < 350):
             self.samples.clear()
@@ -224,6 +225,7 @@ def probe_request_path(
 
     latency_values: list[float] = []
     successes: list[bool] = []
+    diagnostic_only = False
     for _ in range(max(1, attempts)):
         started_at = time.perf_counter()
         success = False
@@ -235,15 +237,21 @@ def probe_request_path(
                 headers={"Accept": "application/json", "Cache-Control": "no-cache"},
             )
             success = 200 <= response.status_code < 300
+            diagnostic_only |= not success
             response.close()
-        except requests.RequestException:
+        except (requests.exceptions.ProxyError, requests.exceptions.SSLError):
+            diagnostic_only = True
+        except (requests.Timeout, requests.ConnectionError):
             pass
+        except requests.RequestException:
+            diagnostic_only = True
         latency_values.append(round((time.perf_counter() - started_at) * 1000, 1))
         successes.append(success)
     return RequestPathSample(
         sampled_at=now if now is not None else time.time(),
         latency_ms=tuple(latency_values),
         successes=tuple(successes),
+        diagnostic_only=diagnostic_only,
     )
 
 
@@ -300,7 +308,9 @@ class BackgroundRequestPathProbe:
         missing = self._attempts - len(successes)
         return RequestPathSample(time.time(), tuple(latencies + [self._timeout * 1000] * missing),
                                  tuple(successes + [False] * missing), self._window_start,
-                                 self._started_at + min(elapsed, self._budget))
+                                 self._started_at + min(elapsed, self._budget),
+                                 diagnostic_only=(missing > 0 and elapsed < self._budget)
+                                 or any(sample.diagnostic_only for sample in self._samples))
 
     def pending(self, tick: float) -> bool:
         with self._lock:
@@ -522,7 +532,7 @@ def route_unavailable(snapshot: dict[str, Any]) -> bool:
     is treated as an outage alongside zero ready connections.
     """
 
-    if int(snapshot.get("ha_connections") or 0) == 0:
+    if snapshot.get("ha_connections") == 0:
         return True
     request_path = snapshot.get("request_path")
     return (
@@ -648,6 +658,7 @@ class QualityEvaluator:
         self._last_snapshot: dict[str, Any] | None = None
         self._latency_bad_samples = 0
         self._partial_samples = 0
+        self._confirmed_partial_samples = 0
         self._error_windows = 0
         self._loss_windows = 0
         self._metrics_failures = 0
@@ -823,6 +834,7 @@ class QualityEvaluator:
         request_path = self._request_path(request_path_sample, protocol=protocol, now=current_time)
 
         if sample is None:
+            self._confirmed_partial_samples = 0
             self._metrics_failures += 1
             state = "unknown" if self._metrics_failures >= 3 else previous_state
             if state not in {"healthy", "degraded", "recovering"}:
@@ -862,6 +874,8 @@ class QualityEvaluator:
 
         self._latency_bad_samples = self._latency_bad_samples + 1 if connector_grade in {"poor", "critical"} else 0
         self._partial_samples = self._partial_samples + 1 if sample.ha_connections < 4 else 0
+        self._confirmed_partial_samples = (self._confirmed_partial_samples + 1
+                                           if sample.registered_connections is not None and sample.registered_connections < 4 else 0)
         self._error_windows = self._error_windows + 1 if errors_per_minute >= 3 else 0
         self._loss_windows = self._loss_windows + 1 if loss_per_minute >= 10 else 0
 
@@ -932,6 +946,33 @@ class QualityEvaluator:
         self._last_snapshot = snapshot
         return snapshot
 
+    def automatic_decision(self, snapshot, sample, matched: MatchedRouteWindow, profile):
+        """Build an action baseline from attributable signals, never the display projection."""
+        baseline = (snapshot.get('request_path') or {}).get('baseline_p95_ms')
+        path = matched.recovery_path(baseline=baseline, profile=profile)
+        evidence = {
+            **snapshot, 'request_path': path,
+            # Fallback dialing gauges or stale counts do not prove an outage.
+            'ha_connections': sample.registered_connections if sample else None,
+            # Request errors can predate the control. Never attribute them to
+            # transport, even when another signal independently warrants a trial.
+            'request_errors_per_minute': None,
+        }
+        # Diagnostic state can be degraded solely by a busy origin. Each
+        # actionable transport signal must mature by its own policy instead.
+        sensitive = profile == 'low_latency'
+        if route_unavailable(evidence) or self._confirmed_partial_samples >= (1 if sensitive else 4):
+            trigger = 'availability'
+        elif sample and self._loss_windows >= (1 if sensitive else 2):
+            trigger = 'errors'
+        elif path and evidence.get('protocol') in {'quic', 'http2'}:
+            trigger = 'tail_latency'
+        elif sample and (sensitive or self._latency_bad_samples >= 12):
+            trigger = self._rtt_trigger(evidence, profile)
+        else:
+            trigger = None
+        return trigger, evidence
+
     def recovery_trigger(
         self,
         snapshot: dict[str, Any] | None = None,
@@ -946,12 +987,17 @@ class QualityEvaluator:
             return None
         if state not in {"healthy", "degraded"}:
             return None
-        if int(current.get("ha_connections") or 0) < 4 or route_unavailable(current):
+        connections = current.get('ha_connections')
+        if (connections is not None and connections < 4) or route_unavailable(current):
             return "availability"
         if float(current.get("request_errors_per_minute") or 0) >= 3 or float(current.get("packet_loss_per_minute") or 0) >= 10:
             return "errors"
         if request_path_needs_recovery(current.get("request_path"), profile=profile):
             return "tail_latency"
+        return self._rtt_trigger(current, profile)
+
+    @staticmethod
+    def _rtt_trigger(current: dict[str, Any], profile: str) -> str | None:
         rtt = current.get("rtt_ms")
         if not isinstance(rtt, dict):
             return None

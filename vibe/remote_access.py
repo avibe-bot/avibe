@@ -3815,13 +3815,21 @@ def _public_probe_session() -> requests.Session:
     return requests.Session()
 
 
-def _origin_control_target(config, public_url, cover):
-    # Runs in the bounded origin worker; localhost family resolution may block.
-    expected = origin_service_for_pairing(config)
-    observed = _observed_cloudflared_origin_service()
-    if observed and observed.rstrip('/') != expected:
-        raise ValueError('Active connector has a different origin')
-    return expected + '/health', urllib.parse.urlsplit(public_url).netloc, cover
+class _OriginControlTarget:
+    """Worker-owned last observed ingress; log rotation isn't a configuration change."""
+
+    def __init__(self):
+        self.generation = self.observed = None
+
+    def resolve(self, generation, config, public_url, cover):
+        # Runs in the origin worker; even localhost family resolution may block.
+        if generation != self.generation:
+            self.generation, self.observed = generation, None
+        expected = origin_service_for_pairing(config)
+        self.observed = _observed_cloudflared_origin_service() or self.observed
+        if self.observed and self.observed.rstrip('/') != expected:
+            raise ValueError('Active connector has a different origin')
+        return expected + '/health', urllib.parse.urlsplit(public_url).netloc, cover
 
 
 def _origin_probe_session() -> requests.Session:
@@ -4412,6 +4420,7 @@ def _quality_monitor_loop(
         _public_probe_session, attempts=REQUEST_PATH_PROBE_ATTEMPTS, timeout=REQUEST_PATH_PROBE_TIMEOUT_SECONDS,
     )
     origin_probe = tunnel_quality.BackgroundOriginControl(_origin_probe_session, request_probe)
+    origin_target = _OriginControlTarget()
     matched = tunnel_quality.MatchedRouteWindow()
     try:
         while quality_path == _quality_state_path() and quality_path.parent.exists():
@@ -4466,9 +4475,11 @@ def _quality_monitor_loop(
             # public window fails, slows, or the configured policy suspects the route.
             suspect = (request_path_sample and (not all(request_path_sample.successes)
                                                or max(request_path_sample.latency_ms, default=0) >= 250))
-            cover = bool(suspect or _QUALITY_EVALUATOR.recovery_trigger(profile=_configured_optimization_profile(loaded))) if loaded else False
-            def target(cfg=loaded, url=public_health_url, cover=cover):
-                return _origin_control_target(cfg, url, cover)
+            automatic = loaded is not None and loaded.remote_access.vibe_cloud.enabled and _automatic_recovery_enabled(loaded)
+            profile = _configured_optimization_profile(loaded) if automatic else 'balanced'
+            cover = bool(automatic and (suspect or _QUALITY_EVALUATOR.recovery_trigger(profile=profile)))
+            def target(generation=context[:3], cfg=loaded, url=public_health_url, cover=cover):
+                return origin_target.resolve(generation, cfg, url, cover)
             origin_sample = origin_probe.poll(context, target if probe_allowed else None, window_start=tick)
             matched.observe(context, request_path_sample, origin_sample, now=time.monotonic())
             try:
@@ -4516,18 +4527,8 @@ def _quality_monitor_loop(
                             snapshot["recovery"] = _recovery_payload()
                         if not _persist_quality_snapshot(snapshot, expected_path=quality_path):
                             return
-                        if (tunnel_quality.fast_origin(origin_sample, time.monotonic())
-                                and loaded.remote_access.vibe_cloud.enabled and _automatic_recovery_enabled(loaded)):
-                            profile = _configured_optimization_profile(loaded)
-                            public = snapshot.get("request_path") or {}
-                            recovery_snapshot = {**snapshot, "request_path": matched.recovery_path(
-                                baseline=public.get("baseline_p95_ms"), profile=profile,
-                            )}
-                            path = recovery_snapshot['request_path'] or {}
-                            if sample is None:
-                                trigger = 'availability' if path.get('status') == 'unavailable' and path['confidence'] == 'high' else None
-                            else:
-                                trigger = _QUALITY_EVALUATOR.recovery_trigger(recovery_snapshot, profile=profile)
+                        if automatic and tunnel_quality.fast_origin(origin_sample, time.monotonic()):
+                            trigger, recovery_snapshot = _QUALITY_EVALUATOR.automatic_decision(snapshot, sample, matched, profile)
                             if trigger:
                                 # Admission and generation check share this lifecycle lock. Don't
                                 # substitute status()'s unpaired display window at reservation.

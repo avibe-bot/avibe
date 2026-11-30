@@ -1,6 +1,7 @@
 """Hermetic recovery timing: fake clocks, DNS and connector processes only."""
 from __future__ import annotations
 
+from dataclasses import replace
 import socket
 import threading
 from types import SimpleNamespace
@@ -295,7 +296,7 @@ def test_network_return_starts_candidate_within_cap_plus_tick(monkeypatch, tmp_p
     monkeypatch.setattr(remote_access, "threading", SimpleNamespace(Thread=Thread, current_thread=threading.current_thread))
     monkeypatch.setattr(tunnel_quality, "BackgroundRequestPathProbe", Probe)
     monkeypatch.setattr(tunnel_quality, "BackgroundOriginControl", Probe)
-    monkeypatch.setattr(tunnel_quality, "scrape_metrics", lambda url: _metrics_sample(connections=0))
+    monkeypatch.setattr(tunnel_quality, "scrape_metrics", lambda url: replace(_metrics_sample(connections=0), registered_connections=0))
     monkeypatch.setattr(remote_access, "_effective_protocol", lambda *a: "quic")
     monkeypatch.setattr(remote_access, "_start_candidate_connector", candidate)
     monkeypatch.setattr(remote_access, "_fresh_active_comparison_snapshot", lambda *a, **kw: {**_quality(250), "ha_connections": 0})
@@ -314,6 +315,8 @@ def test_network_return_starts_candidate_within_cap_plus_tick(monkeypatch, tmp_p
     (1200, 'slow', None), (1200, 'outage', None), (None, 'outage', None),
     (8, 'transient', None), (8, 'slow', 'tail_latency'), (8, 'outage', 'availability'),
     (8, 'outage_without_metrics', 'availability'), (8, 'mismatched_origin', None),
+    (8, 'http_rejected', None), (8, 'past_origin_errors', None), (8, 'unknown_registration', None),
+    (8, 'automatic_off', None),
 ])
 def test_busy_origin_vs_bad_route(monkeypatch, tmp_path, origin_ms, remote_mode, expected):
     """Drive the real monitor, both probe workers and admission; no sockets or processes."""
@@ -328,22 +331,35 @@ def test_busy_origin_vs_bad_route(monkeypatch, tmp_path, origin_ms, remote_mode,
     epoch = clock.now
     if remote_mode == 'outage_without_metrics':
         monkeypatch.setattr(tunnel_quality, 'scrape_metrics', lambda url: None)
+    if remote_mode == 'automatic_off':
+        monkeypatch.setenv('AVIBE_TUNNEL_AUTO_RECOVERY', 'off')
+    if remote_mode == 'unknown_registration':
+        monkeypatch.setattr(tunnel_quality, 'scrape_metrics', lambda url: tunnel_quality.parse_metrics('', ready=True))
+    if remote_mode == 'past_origin_errors':
+        def scrape(_url):
+            return replace(_metrics_sample(), registered_connections=4, sampled_at=clock.now,
+                           request_errors_total=min(10, int((clock.now - epoch) / 15) * 5))
+        monkeypatch.setattr(tunnel_quality, 'scrape_metrics', scrape)
     if remote_mode == 'mismatched_origin':
-        monkeypatch.setattr(remote_access, '_observed_cloudflared_origin_service', lambda: 'http://[::1]:23457')
-    workers, starts, urls = [], [], set()
+        logs = iter(['http://[::1]:23457'])
+        monkeypatch.setattr(remote_access, '_observed_cloudflared_origin_service', lambda: next(logs, None))
+    workers, starts, urls, controls, clients = [], [], set(), [], []
     clock.perf_counter = lambda: clock.duration
     clock.duration = 0.
 
     def get(session, url, **kwargs):
         urls.add(url)
+        clients.append((url, session.trust_env, session.headers.get('Host'), session.headers.get('X-Forwarded-Proto')))
         if url == 'http://[::1]:23456/health':
             assert not session.trust_env and session.headers['Host'] == 'alex.avibe.bot'
-            if origin_ms is None:
+            if origin_ms is None or (remote_mode == 'past_origin_errors' and clock.now < epoch + 30):
                 raise remote_access.requests.Timeout()
             clock.duration += origin_ms / 1000
         else:
             assert url == 'https://alex.avibe.bot/health' and session.trust_env
-            if remote_mode in {'outage', 'outage_without_metrics', 'mismatched_origin'}:
+            if remote_mode == 'http_rejected' or (remote_mode == 'past_origin_errors' and clock.now < epoch + 30):
+                return SimpleNamespace(status_code=503, close=lambda: None)
+            if remote_mode in {'outage', 'outage_without_metrics', 'mismatched_origin', 'automatic_off'}:
                 raise remote_access.requests.Timeout()
             slow = remote_mode == 'slow' or (remote_mode == 'transient' and clock.now == epoch + 150)
             clock.duration += 1.2 if slow else .08
@@ -362,11 +378,14 @@ def test_busy_origin_vs_bad_route(monkeypatch, tmp_path, origin_ms, remote_mode,
     class Recovery:
         def __init__(self, target, args, kwargs, **other):
             self.trigger = args[1]
+            self.run = lambda: target(*args, **kwargs)
 
         def start(self):
-            starts.append((clock.now, self.trigger))
-            remote_access._finish_recovery(trigger=self.trigger, result='failed', previous_median=None, result_median=None)
-            remote_access._RECOVERY_THREAD = None
+            self.run()
+
+    def start_candidate(*args, **kwargs):
+        starts.append((clock.now, remote_access._RECOVERY_THREAD.trigger))
+        raise RuntimeError('controlled candidate start; no process spawned')
 
     def sleep(seconds):
         for worker in workers:
@@ -381,13 +400,23 @@ def test_busy_origin_vs_bad_route(monkeypatch, tmp_path, origin_ms, remote_mode,
     monkeypatch.setattr(remote_access, 'time', clock)
     monkeypatch.setattr(tunnel_quality, 'time', clock)
     monkeypatch.setattr(tunnel_quality, 'threading', SimpleNamespace(Thread=Worker, Lock=threading.Lock))
-    monkeypatch.setattr(remote_access, 'threading', SimpleNamespace(Thread=Recovery))
+    monkeypatch.setattr(remote_access, 'threading', SimpleNamespace(Thread=Recovery, current_thread=lambda: remote_access._RECOVERY_THREAD))
+    monkeypatch.setattr(remote_access, '_start_candidate_connector', start_candidate)
+    original_resolve = remote_access._OriginControlTarget.resolve
+    def resolve(target, generation, cfg, url, cover):
+        controls.append(cover)
+        return original_resolve(target, generation, cfg, url, cover)
+    monkeypatch.setattr(remote_access._OriginControlTarget, 'resolve', resolve)
     monkeypatch.setattr(remote_access.requests.Session, 'get', get)
     monkeypatch.setattr(remote_access, 'status', lambda *a: {'running': True, 'enabled': True})
     monkeypatch.setattr(remote_access, '_persist_quality_snapshot', lambda *a, **kw: True)
     with pytest.raises(_StopMonitor):
         remote_access._quality_monitor_loop(15, remote_access._quality_state_path())
     assert len(urls) == (1 if remote_mode == 'mismatched_origin' else 2)
+    assert set(clients) <= {('https://alex.avibe.bot/health', True, None, None),
+                            ('http://[::1]:23456/health', False, 'alex.avibe.bot', 'https')}
+    if remote_mode == 'automatic_off':
+        assert controls and not any(controls)
     if expected is None:
         assert starts == []
     else:
