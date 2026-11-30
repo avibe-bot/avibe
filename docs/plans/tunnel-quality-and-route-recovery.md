@@ -597,13 +597,18 @@ Additional rules:
   session, health target and candidate evaluation policy are unchanged.
 - Automatic optimization of a live connector requires an independent `/health`
   control at the configured origin (same loopback address family and effective
-  UI port as pairing; no proxies, redirects or netrc). Both probe workers
-  launch on the same monotonic monitor tick, each with its own DNS-inclusive
-  10.5-second budget. A missed, stale, mismatched, failed, or slow (any
+  UI port as pairing; no proxies, redirects or netrc; public Host and HTTPS
+  scheme forwarded to the same application middleware). A known ingress-origin
+  mismatch invalidates the control. Each public window has a 10.5-second
+  monotonic budget. On a suspected degradation, the independent control worker
+  samples through its end (200 ms between checks, 11.25 s total including
+  resolution). A missed, stale, mismatched, failed, or slow (any
   attempt ≥250 ms) control clears recovery evidence, not public quality
   reporting. Both public outage and tail-latency decisions use only the
-  origin-fast windows, including degradation in the last two batches. Missing
-  metrics alone do not prove that a connector needs replacing.
+  origin-fast windows, including degradation in the last two batches after
+  discounting the worst observed origin time and the longest unsampled interval.
+  Missing metrics alone do not prove that a connector needs replacing; confirmed
+  registration loss can be retried with a fast origin if a public resolver stalls.
 - After any evaluation finishes, even an emergency or a cleared cooldown
   waits at least one sample interval before another automatic evaluation.
   A matched automatic tail decision admits one trial (alternate transport in

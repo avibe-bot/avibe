@@ -58,13 +58,22 @@ class RequestPathSample:
     successes: tuple[bool, ...]
     # Shared monotonic launch tick for the two independent probe workers.
     window_start: float | None = None
+    window_end: float | None = None
+    blind_ms: float = 0.0
+
+
+def fast_origin(sample: RequestPathSample | None, now: float) -> bool:
+    return bool(sample and sample.window_start is not None
+                and 0 <= now - sample.window_start <= 2 * SAMPLE_INTERVAL_SECONDS
+                and sample.successes and all(sample.successes) and sample.latency_ms
+                and max(sample.latency_ms) < 250)
 
 
 class MatchedRouteWindow:
     """Recovery-only evidence. Public quality reporting does not need a control."""
 
     def __init__(self) -> None:
-        self.samples: deque[RequestPathSample] = deque(maxlen=REQUEST_PATH_MAX_SAMPLES)
+        self.samples: deque[tuple[RequestPathSample, RequestPathSample]] = deque(maxlen=REQUEST_PATH_MAX_SAMPLES)
         self.context: object = None
 
     def observe(
@@ -73,16 +82,18 @@ class MatchedRouteWindow:
         if context != self.context:
             self.samples.clear()
             self.context = context
-        if not (public and origin and public.window_start is not None
-                and public.window_start == origin.window_start
-                and 0 <= now - public.window_start <= 2 * SAMPLE_INTERVAL_SECONDS
-                and origin.successes and all(origin.successes)
-                and len(origin.latency_ms) == len(origin.successes) == len(public.successes)
-                and all(0 <= latency < 250 for latency in origin.latency_ms)):
+        if not (public and origin and fast_origin(origin, now) and public.window_start == origin.window_start
+                and public.window_end is not None and origin.window_end is not None
+                and origin.window_end >= public.window_end and origin.blind_ms < 350):
             self.samples.clear()
             return False
-        self.samples.append(public)
-        while self.samples and now - self.samples[0].window_start > REQUEST_PATH_WINDOW_SECONDS:
+        # Explain away the entire observed origin delay and the largest unsampled
+        # interval before comparing to the *full* historical public baseline.
+        allowance = max(origin.latency_ms) + origin.blind_ms
+        adjusted = RequestPathSample(public.sampled_at, tuple(max(0, x - allowance) for x in public.latency_ms),
+                                     public.successes, public.window_start)
+        self.samples.append((public, adjusted))
+        while self.samples and now - self.samples[0][0].window_start > REQUEST_PATH_WINDOW_SECONDS:
             self.samples.popleft()
         return True
 
@@ -92,11 +103,16 @@ class MatchedRouteWindow:
         recent_samples = list(self.samples)[-2:]
         if len(recent_samples) < 2:
             return None
-        for sample in recent_samples:
+        for _, sample in recent_samples:
             recent = summarize_request_path_samples([sample], baseline_p95_ms=baseline)
             if not recent or not request_path_needs_recovery({**recent, 'confidence': 'high'}, profile=profile):
                 return None
-        return summarize_request_path_samples(list(self.samples), baseline_p95_ms=baseline)
+        public, adjusted = zip(*self.samples)
+        if not request_path_needs_recovery(summarize_request_path_samples(adjusted, baseline_p95_ms=baseline), profile=profile):
+            return None
+        # Candidate comparisons remain public-to-public. The control discounts
+        # admission only, never the reference used for the make-before-break trial.
+        return summarize_request_path_samples(public, baseline_p95_ms=baseline)
 
 
 def parse_metrics(
@@ -240,6 +256,8 @@ class BackgroundRequestPathProbe:
     shutdown defers its close until outstanding IO has finished.
     """
 
+    _label = 'public'
+
     def __init__(self, session_factory: Callable[[], requests.Session], *, attempts: int = 3, timeout: float = 3.5):
         self._session = session_factory()
         self._closed = False
@@ -254,26 +272,40 @@ class BackgroundRequestPathProbe:
         self._samples: list[RequestPathSample] = []
         self._reported = False
 
-    def _run(self, url: str) -> None:
+    def _run(self, url) -> None:
         try:
-            for _ in range(self._attempts):
-                if self._closed:
-                    break
-                remaining = self._budget - (time.monotonic() - self._started_at)
-                if remaining <= 0:
-                    break
-                sample = probe_request_path(self._session, url, attempts=1, timeout=min(self._timeout, remaining))
-                with self._lock:
-                    if time.monotonic() - self._started_at >= self._budget:
-                        break
-                    self._samples.append(sample)
+            self._measure(url)
         except Exception:
-            logger.debug("Tunnel request-path probe failed", exc_info=True)
+            logger.debug('Tunnel %s probe failed', self._label, exc_info=True)
         finally:
             with self._lock:
                 self._finished_at = time.monotonic()
                 if self._closed:
                     self._session.close()
+
+    def _measure(self, url: str) -> None:
+        for _ in range(self._attempts):
+            remaining = self._budget - (time.monotonic() - self._started_at)
+            if self._closed or remaining <= 0:
+                break
+            sample = probe_request_path(self._session, url, attempts=1, timeout=min(self._timeout, remaining))
+            with self._lock:
+                if time.monotonic() - self._started_at >= self._budget:
+                    break
+                self._samples.append(sample)
+
+    def _collect(self, elapsed: float) -> RequestPathSample:
+        latencies = [sample.latency_ms[0] for sample in self._samples]
+        successes = [sample.successes[0] for sample in self._samples]
+        missing = self._attempts - len(successes)
+        return RequestPathSample(time.time(), tuple(latencies + [self._timeout * 1000] * missing),
+                                 tuple(successes + [False] * missing), self._window_start,
+                                 self._started_at + min(elapsed, self._budget))
+
+    def pending(self, tick: float) -> bool:
+        with self._lock:
+            return (self._thread is not None and self._window_start == tick and self._finished_at is None
+                    and time.monotonic() < self._started_at + self._budget)
 
     def close(self) -> None:
         """Defer session cleanup to an outstanding worker; never join DNS."""
@@ -300,20 +332,12 @@ class BackgroundRequestPathProbe:
                 elapsed = (self._finished_at if self._finished_at is not None else now) - self._started_at
                 if not self._reported and (self._finished_at is not None or elapsed >= self._budget):
                     timed_out = elapsed >= self._budget
-                    latencies = [sample.latency_ms[0] for sample in self._samples]
-                    successes = [sample.successes[0] for sample in self._samples]
-                    missing = self._attempts - len(successes)
-                    result = RequestPathSample(
-                        sampled_at=time.time(),
-                        window_start=self._window_start,
-                        latency_ms=tuple(latencies + [self._timeout * 1000] * missing),
-                        successes=tuple(successes + [False] * missing),
-                    )
+                    result = self._collect(elapsed)
                     logger.info(
-                        "Tunnel public health probe duration_seconds=%.3f result=%s successes=%d attempts=%d",
-                        min(elapsed, self._budget),
-                        "timeout" if timed_out else ("success" if all(result.successes) else "failed"),
-                        sum(result.successes), self._attempts,
+                        "Tunnel %s health probe duration_seconds=%.3f result=%s successes=%d attempts=%d",
+                        self._label, min(elapsed, self._budget),
+                        "timeout" if timed_out else ("success" if result.successes and all(result.successes) else "failed"),
+                        sum(result.successes), len(result.successes),
                     )
                     self._reported = True
                 if not self._thread.is_alive():
@@ -326,10 +350,47 @@ class BackgroundRequestPathProbe:
                 self._samples = []
                 self._reported = False
                 self._thread = threading.Thread(
-                    target=self._run, args=(url,), name="vibe-tunnel-public-probe", daemon=True,
+                    target=self._run, args=(url,), name=f"vibe-tunnel-{self._label}-probe", daemon=True,
                 )
                 self._thread.start()
         return result
+
+
+class BackgroundOriginControl(BackgroundRequestPathProbe):
+    """Cover a suspect public window, including its tail; never wait on the monitor."""
+
+    _label = 'origin'
+
+    def __init__(self, factory, public: BackgroundRequestPathProbe):
+        super().__init__(factory)
+        self._public = public
+        self._budget = public._budget + 0.75  # allow a final control after public timeout
+
+    def _measure(self, target) -> None:
+        url, host, cover = target()
+        self._session.headers.update({'Host': host, 'X-Forwarded-Proto': 'https'})
+        previous_end = self._window_start
+        for _ in range(60):  # independent hard bound even if the clock misbehaves
+            begin = time.monotonic()
+            remaining = self._budget - (begin - self._started_at)
+            if self._closed or remaining <= 0:
+                return
+            final = not cover or not self._public.pending(self._window_start)
+            sample = probe_request_path(self._session, url, attempts=1, timeout=min(0.5, remaining))
+            end = time.monotonic()
+            with self._lock:
+                self._samples.append(RequestPathSample(sample.sampled_at, sample.latency_ms, sample.successes,
+                                                       begin, end, 1000 * (begin - previous_end)))
+            if final or not sample.successes[0] or sample.latency_ms[0] >= 250:
+                return
+            previous_end = end
+            time.sleep(.2)
+
+    def _collect(self, elapsed: float) -> RequestPathSample:
+        samples = self._samples if self._finished_at is not None and elapsed < self._budget else []
+        return RequestPathSample(time.time(), tuple(s.latency_ms[0] for s in samples),
+                                 tuple(s.successes[0] for s in samples), self._window_start,
+                                 samples[-1].window_end if samples else None, max((s.blind_ms for s in samples), default=0))
 
 
 def rtt_stats(values: tuple[float, ...] | list[float]) -> dict[str, float] | None:

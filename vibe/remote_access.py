@@ -3815,6 +3815,15 @@ def _public_probe_session() -> requests.Session:
     return requests.Session()
 
 
+def _origin_control_target(config, public_url, cover):
+    # Runs in the bounded origin worker; localhost family resolution may block.
+    expected = origin_service_for_pairing(config)
+    observed = _observed_cloudflared_origin_service()
+    if observed and observed.rstrip('/') != expected:
+        raise ValueError('Active connector has a different origin')
+    return expected + '/health', urllib.parse.urlsplit(public_url).netloc, cover
+
+
 def _origin_probe_session() -> requests.Session:
     session = requests.Session()
     session.trust_env = False  # Never use a proxy or netrc to reach the listener.
@@ -4402,9 +4411,7 @@ def _quality_monitor_loop(
     request_probe = tunnel_quality.BackgroundRequestPathProbe(
         _public_probe_session, attempts=REQUEST_PATH_PROBE_ATTEMPTS, timeout=REQUEST_PATH_PROBE_TIMEOUT_SECONDS,
     )
-    origin_probe = tunnel_quality.BackgroundRequestPathProbe(
-        _origin_probe_session, attempts=REQUEST_PATH_PROBE_ATTEMPTS, timeout=REQUEST_PATH_PROBE_TIMEOUT_SECONDS,
-    )
+    origin_probe = tunnel_quality.BackgroundOriginControl(_origin_probe_session, request_probe)
     matched = tunnel_quality.MatchedRouteWindow()
     try:
         while quality_path == _quality_state_path() and quality_path.parent.exists():
@@ -4451,18 +4458,26 @@ def _quality_monitor_loop(
                 and _pending_tail_rollback() is None
                 and recovery_state not in {"evaluating", "draining"}
             )
-            origin_url = origin_service_for_pairing(loaded) + "/health" if probe_allowed else None
-            context = (active.get("pid"), active.get("started_at"), metrics_url, effective_protocol, public_health_url, origin_url)
+            bind = (loaded.ui.setup_host, _effective_ui_port(loaded)) if loaded is not None else None
+            context = (active.get("pid"), active.get("started_at"), metrics_url, effective_protocol, public_health_url, bind)
             tick = time.monotonic()
             request_path_sample = request_probe.poll(context, public_health_url if probe_allowed else None, window_start=tick)
-            origin_sample = origin_probe.poll(context, origin_url, window_start=tick)
-            origin_fast = matched.observe(context, request_path_sample, origin_sample, now=time.monotonic())
+            # On healthy routes one control suffices. Cover the full duration when a
+            # public window fails, slows, or the configured policy suspects the route.
+            suspect = (request_path_sample and (not all(request_path_sample.successes)
+                                               or max(request_path_sample.latency_ms, default=0) >= 250))
+            cover = bool(suspect or _QUALITY_EVALUATOR.recovery_trigger(profile=_configured_optimization_profile(loaded))) if loaded else False
+            def target(cfg=loaded, url=public_health_url, cover=cover):
+                return _origin_control_target(cfg, url, cover)
+            origin_sample = origin_probe.poll(context, target if probe_allowed else None, window_start=tick)
+            matched.observe(context, request_path_sample, origin_sample, now=time.monotonic())
             try:
-                # Pin rescue is based on confirmed disconnection, never public latency.
-                # Unknown control cannot justify changing a live connector's pins.
+                # Pin rescue times confirmed registration loss, even while another
+                # candidate owns the lane. Don't erase the timer's input on pause.
                 connection_runtime.observe_pins(
                     pin_window, loaded, active=active, pid_state=_cloudflared_pid_state(active_pid),
-                    sample=sample if origin_fast else None, interval_seconds=interval_seconds,
+                    sample=sample, interval_seconds=interval_seconds,
+                    allow_trial=not running or tunnel_quality.fast_origin(origin_sample, time.monotonic()),
                 )
             except _ConnectorLifecycleBusy:
                 pass
@@ -4501,14 +4516,18 @@ def _quality_monitor_loop(
                             snapshot["recovery"] = _recovery_payload()
                         if not _persist_quality_snapshot(snapshot, expected_path=quality_path):
                             return
-                        if (origin_fast and sample is not None and loaded.remote_access.vibe_cloud.enabled
-                                and _automatic_recovery_enabled(loaded)):
+                        if (tunnel_quality.fast_origin(origin_sample, time.monotonic())
+                                and loaded.remote_access.vibe_cloud.enabled and _automatic_recovery_enabled(loaded)):
                             profile = _configured_optimization_profile(loaded)
                             public = snapshot.get("request_path") or {}
                             recovery_snapshot = {**snapshot, "request_path": matched.recovery_path(
                                 baseline=public.get("baseline_p95_ms"), profile=profile,
                             )}
-                            trigger = _QUALITY_EVALUATOR.recovery_trigger(recovery_snapshot, profile=profile)
+                            path = recovery_snapshot['request_path'] or {}
+                            if sample is None:
+                                trigger = 'availability' if path.get('status') == 'unavailable' and path['confidence'] == 'high' else None
+                            else:
+                                trigger = _QUALITY_EVALUATOR.recovery_trigger(recovery_snapshot, profile=profile)
                             if trigger:
                                 # Admission and generation check share this lifecycle lock. Don't
                                 # substitute status()'s unpaired display window at reservation.

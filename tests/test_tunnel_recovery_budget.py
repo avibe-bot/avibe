@@ -258,7 +258,7 @@ def test_network_return_starts_candidate_within_cap_plus_tick(monkeypatch, tmp_p
     remote_access._finish_recovery(trigger="availability", result="failed", previous_median=None, result_median=None)
 
     class Probe:
-        def __init__(self, session_factory, **kwargs):
+        def __init__(self, session_factory, *args, **kwargs):
             self.local = session_factory is remote_access._origin_probe_session
             self.previous = None
 
@@ -268,8 +268,8 @@ def test_network_return_starts_candidate_within_cap_plus_tick(monkeypatch, tmp_p
         def poll(self, context, url, *, window_start):
             probes.append(clock.now)
             previous, self.previous = self.previous, window_start
-            if previous is None:
-                return None
+            if previous is None or (not self.local and signal != 'public_health_probe'):
+                return None  # Includes a wedged public resolver; direct control is independent.
             success = self.local or (clock.now >= network_back and signal == "public_health_probe")
             return tunnel_quality.RequestPathSample(clock.now, (10,), (success,), previous)
 
@@ -294,6 +294,7 @@ def test_network_return_starts_candidate_within_cap_plus_tick(monkeypatch, tmp_p
     clock.sleep = sleep
     monkeypatch.setattr(remote_access, "threading", SimpleNamespace(Thread=Thread, current_thread=threading.current_thread))
     monkeypatch.setattr(tunnel_quality, "BackgroundRequestPathProbe", Probe)
+    monkeypatch.setattr(tunnel_quality, "BackgroundOriginControl", Probe)
     monkeypatch.setattr(tunnel_quality, "scrape_metrics", lambda url: _metrics_sample(connections=0))
     monkeypatch.setattr(remote_access, "_effective_protocol", lambda *a: "quic")
     monkeypatch.setattr(remote_access, "_start_candidate_connector", candidate)
@@ -312,6 +313,7 @@ def test_network_return_starts_candidate_within_cap_plus_tick(monkeypatch, tmp_p
 @pytest.mark.parametrize(('origin_ms', 'remote_mode', 'expected'), [
     (1200, 'slow', None), (1200, 'outage', None), (None, 'outage', None),
     (8, 'transient', None), (8, 'slow', 'tail_latency'), (8, 'outage', 'availability'),
+    (8, 'outage_without_metrics', 'availability'), (8, 'mismatched_origin', None),
 ])
 def test_busy_origin_vs_bad_route(monkeypatch, tmp_path, origin_ms, remote_mode, expected):
     """Drive the real monitor, both probe workers and admission; no sockets or processes."""
@@ -324,6 +326,10 @@ def test_busy_origin_vs_bad_route(monkeypatch, tmp_path, origin_ms, remote_mode,
     monkeypatch.setenv('HTTP_PROXY', 'http://proxy.invalid')
     clock = Clock()
     epoch = clock.now
+    if remote_mode == 'outage_without_metrics':
+        monkeypatch.setattr(tunnel_quality, 'scrape_metrics', lambda url: None)
+    if remote_mode == 'mismatched_origin':
+        monkeypatch.setattr(remote_access, '_observed_cloudflared_origin_service', lambda: 'http://[::1]:23457')
     workers, starts, urls = [], [], set()
     clock.perf_counter = lambda: clock.duration
     clock.duration = 0.
@@ -331,13 +337,13 @@ def test_busy_origin_vs_bad_route(monkeypatch, tmp_path, origin_ms, remote_mode,
     def get(session, url, **kwargs):
         urls.add(url)
         if url == 'http://[::1]:23456/health':
-            assert not session.trust_env
+            assert not session.trust_env and session.headers['Host'] == 'alex.avibe.bot'
             if origin_ms is None:
                 raise remote_access.requests.Timeout()
             clock.duration += origin_ms / 1000
         else:
             assert url == 'https://alex.avibe.bot/health' and session.trust_env
-            if remote_mode == 'outage':
+            if remote_mode in {'outage', 'outage_without_metrics', 'mismatched_origin'}:
                 raise remote_access.requests.Timeout()
             slow = remote_mode == 'slow' or (remote_mode == 'transient' and clock.now == epoch + 150)
             clock.duration += 1.2 if slow else .08
@@ -381,13 +387,47 @@ def test_busy_origin_vs_bad_route(monkeypatch, tmp_path, origin_ms, remote_mode,
     monkeypatch.setattr(remote_access, '_persist_quality_snapshot', lambda *a, **kw: True)
     with pytest.raises(_StopMonitor):
         remote_access._quality_monitor_loop(15, remote_access._quality_state_path())
-    assert len(urls) == 2
+    assert len(urls) == (1 if remote_mode == 'mismatched_origin' else 2)
     if expected is None:
         assert starts == []
     else:
         assert 1 <= len(starts) <= 4
         assert all(trigger == expected for _, trigger in starts)
         assert all(b[0] - a[0] >= 15 for a, b in zip(starts, starts[1:]))
+
+
+def test_relative_tail_explained_by_origin_is_not_route_evidence():
+    window = tunnel_quality.MatchedRouteWindow()
+    for tick in range(0, 180, 15):
+        public = tunnel_quality.RequestPathSample(tick, (285,) * 3, (True,) * 3, tick, tick + 1)
+        origin = tunnel_quality.RequestPathSample(tick, (225,) * 4, (True,) * 4, tick, tick + 1.1)
+        assert window.observe('active', public, origin, now=tick + 15)
+    # 65 ms baseline = 60 ms route + 5 ms origin. Only the origin changed.
+    assert window.recovery_path(baseline=65, profile='balanced') is None
+
+
+def test_control_covers_stall_after_initial_fast_local_response(monkeypatch):
+    clock = Clock()
+    start = clock.now
+    times = []
+
+    class Session:
+        headers = {}
+
+        def get(self, url, **kwargs):
+            times.append(clock.now - start)
+            clock.now += .005 if clock.now < start + .05 else 1.5
+            return Response()
+
+    clock.sleep = lambda n: setattr(clock, 'now', clock.now + n)
+    monkeypatch.setattr(tunnel_quality, 'time', clock)
+    public = SimpleNamespace(_budget=10.5, pending=lambda t: clock.now < start + 2)
+    probe = tunnel_quality.BackgroundOriginControl(Session, public)
+    probe._started_at = probe._window_start = start
+    probe._run(lambda: ('http://127.0.0.1/health', 'paired.invalid', True))
+    result = probe._collect(clock.now - start)
+    assert times == pytest.approx([0, .205])
+    assert not tunnel_quality.fast_origin(result, clock.now)
 
 
 def test_trigger_change_and_cooldown_clear_cannot_bypass_common_floor():
