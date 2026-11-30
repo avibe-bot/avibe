@@ -1,0 +1,15 @@
+{
+  "request": {
+    "body": {
+      "code": "ss5W4UbN3fMysHDfQSB-xlh8Tc98HBnNoy-KloZbCrQ",
+      "credential": "F1al2xQ2Rfc_AAE3ODE5MyTyeVhyfZLKKIy5F1vQI0I"
+    },
+    "method": "POST",
+    "path": "/api/device/v1/redeem"
+  },
+  "response": {
+    "code": "link_exists",
+    "ok": false
+  },
+  "status": 409
+}

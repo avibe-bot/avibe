@@ -1,0 +1,18 @@
+{
+  "request": {
+    "body": {
+      "approval": "Hc5Qbu70LHgdhqyQ6ewOalBNaLSvWn_dygAdt2QSmEA",
+      "id": "dreq_bd41365282eea0107ac17081e41869ff",
+      "lease_token": "IhZNLyV8jDopWG8K-zhDoW57pJGfXCh8hHCYMhpkmu8",
+      "metrics": [
+        "steps"
+      ]
+    },
+    "method": "POST",
+    "path": "/api/device/v1/requests/consent"
+  },
+  "response": {
+    "grant_id": "3a86c1edb2979c3bcd1cd68a6f2d0f64"
+  },
+  "status": 200
+}
