@@ -112,6 +112,8 @@ struct HealthLinkHooks {
     let consent: @MainActor (_ approval: HealthPageApproval) async -> DeviceConsentOutcome
     /// The claim's own link and account are still the current ones.
     let isOpen: @MainActor () -> Bool
+    /// The instance's current retry floor, if one currently delays claims.
+    var retryFloor: @MainActor () -> Date? = { nil }
 }
 
 /// The first of several results for a continuation; later ones are ignored.
@@ -2532,12 +2534,12 @@ final class HealthSyncCoordinator: ObservableObject {
         }
         // The failure the person is told about, after they allowed.
         // Outcomes that leave an open request on an open link with enough
-        // lifetime left for the loop's hold-back and a new page approval say
-        // so; final outcomes keep the shared string.
+        // lifetime left for the loop's hold-back, any instance retry floor,
+        // and a new page approval say so; final outcomes keep the shared string.
         func failed(willAskAgain: Bool, at moment: Date? = nil) {
             let now = moment ?? self.now()
-            let canReturn = willAskAgain && hooks.isOpen() && !cleanupPending
-                && request.expiresAt > now.addingTimeInterval(DeviceRequestLoop.healthReturnMarginSeconds)
+            let cutoff = DeviceRequestLoop.healthReturnCutoff(now: now, retryFloor: hooks.retryFloor())
+            let canReturn = willAskAgain && hooks.isOpen() && !cleanupPending && request.expiresAt > cutoff
             notice = canReturn ? "health.connection_failed_will_ask_again" : "health.connection_failed"
         }
         // 1. The sheet. The decision it shows is the one the approval is for.

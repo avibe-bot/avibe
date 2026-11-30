@@ -3550,6 +3550,7 @@ final class HealthSyncTests: XCTestCase {
             approval: "approval-1", expiresAt: Date().addingTimeInterval(120)
         )), consent: DeviceConsentOutcome = .granted(grantID: HealthSyncTests.linkGrant),
         isOpen: @escaping @MainActor () -> Bool = { true },
+        retryFloor: @escaping @MainActor () -> Date? = { nil },
         whileAsked: @escaping @MainActor () -> Void = {}, whileConsenting: @escaping @MainActor () async -> Void = {}
     ) -> HealthLinkHooks {
         HealthLinkHooks(
@@ -3564,7 +3565,8 @@ final class HealthSyncTests: XCTestCase {
                 await whileConsenting()
                 return consent
             },
-            isOpen: isOpen
+            isOpen: isOpen,
+            retryFloor: retryFloor
         )
     }
 
@@ -4371,6 +4373,23 @@ final class HealthSyncTests: XCTestCase {
             )
         )
         XCTAssertEqual(nearProof.coordinator.notice, "health.connection_failed", "expired proof 10 s before deadline cannot return")
+        // Retry floor (e.g. 429/503 Retry-After: 600 s) past the remaining lifetime: cannot return.
+        let floorNow = Date()
+        let floorPastDeadline = try coordinatorFixture(now: { floorNow })
+        floorPastDeadline.coordinator.accountIDProvider = { "account-1" }
+        _ = try await runConnect(
+            floorPastDeadline, linkRequest(origin: floorPastDeadline.origin.serialized, lasts: 120),
+            linkHooks(LinkProbe(), consent: .notSent, retryFloor: { floorNow.addingTimeInterval(600) })
+        )
+        XCTAssertEqual(floorPastDeadline.coordinator.notice, "health.connection_failed", "retry floor outlasts request deadline")
+        // Retry floor within the remaining lifetime: still returns once the floor lifts.
+        let floorWithinDeadline = try coordinatorFixture(now: { floorNow })
+        floorWithinDeadline.coordinator.accountIDProvider = { "account-1" }
+        _ = try await runConnect(
+            floorWithinDeadline, linkRequest(origin: floorWithinDeadline.origin.serialized, lasts: 86_400),
+            linkHooks(LinkProbe(), consent: .notSent, retryFloor: { floorNow.addingTimeInterval(600) })
+        )
+        XCTAssertEqual(floorWithinDeadline.coordinator.notice, "health.connection_failed_will_ask_again", "request outlives retry floor")
         // Request deadline passed after Allow: final, will not return.
         var clock = Date()
         let expiredRequest = try coordinatorFixture(now: { clock })

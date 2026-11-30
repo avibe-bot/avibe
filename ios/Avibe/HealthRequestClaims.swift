@@ -198,7 +198,8 @@ final class HealthRequestClaimHandler: DeviceRequestHandling {
                         notAfter: HealthRequestClaim.consentNotAfter(proofExpiresAt: page.expiresAt, claim: claim)
                     )
                 },
-                isOpen: { reporter.isOpen(claim) }
+                isOpen: { reporter.isOpen(claim) },
+                retryFloor: { reporter.retryFloor(for: claim) }
             ))
         case .healthRefresh:
             outcome = await health.refreshOnLink(request)
