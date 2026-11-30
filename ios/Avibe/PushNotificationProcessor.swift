@@ -326,17 +326,20 @@ struct DeviceRequestPush: Equatable {
         return value
     }
 
-    /// The link's management epoch, opaque: a JSON integer or an identifier
-    /// string (the instance issues a random 32-hex token), compared only for
-    /// equality between the envelope and its intent. Never a boolean or fraction.
+    /// The link's management epoch: an opaque string (the instance issues a
+    /// random 32-hex token), 1 to 128 characters of letters, digits, `-` and
+    /// `_`, compared only for equality between the envelope and its intent.
+    /// Never a JSON number (the App's own epoch is string-only).
     private static func epoch(_ value: Any?) -> String? {
-        if let text = value as? String { return identifier(text) }
-        guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
-              number.doubleValue == Double(number.intValue)
+        guard let value = value as? String, (1...128).contains(value.utf8.count),
+              value.utf8.allSatisfy({
+                  ($0 >= 0x30 && $0 <= 0x39) || ($0 >= 0x41 && $0 <= 0x5A) || ($0 >= 0x61 && $0 <= 0x7A)
+                      || $0 == 0x2D || $0 == 0x5F
+              })
         else {
             return nil
         }
-        return String(number.intValue)
+        return value
     }
 
     /// A full RFC 3339 instant: date, time with seconds, and a zone, with

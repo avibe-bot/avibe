@@ -8,6 +8,8 @@ import XCTest
 /// push (#4510 PR 5, docs/plans/device-channel.md, "Notification delivery").
 final class DeviceRequestPushTests: XCTestCase {
     private let requestID = "dreq_0123456789abcdef0123456789abcdef"
+    /// As the instance issues it (`secrets.token_hex(16)`).
+    private let epoch = "750ac853d220ba33ac1eb72f4280cc10"
     /// 2026-12-01T00:00:00Z: before the payloads' deadline.
     private static let clock = Date(timeIntervalSince1970: 1_796_083_200)
     private let instanceID = "inst-1"
@@ -159,7 +161,8 @@ final class DeviceRequestPushTests: XCTestCase {
         variants["absent"] = .some(nil)
         variants["wrong kind"] = good.merging(["kind": "reminder"]) { $1 }
         variants["other instance"] = good.merging(["instance_id": "inst-2"]) { $1 }
-        variants["other epoch"] = good.merging(["link_epoch": 8]) { $1 }
+        variants["other epoch"] = good.merging(["link_epoch": "ffffffffffffffffffffffffffffffff"]) { $1 }
+        variants["integer epoch"] = good.merging(["link_epoch": 7]) { $1 }
         variants["bool epoch"] = good.merging(["link_epoch": true]) { $1 }
         variants["bad zone"] = good.merging(["time_zone": "Mars/Base"]) { $1 }
         variants["bad time"] = good.merging(["fire_at": "tomorrow"]) { $1 }
@@ -184,25 +187,71 @@ final class DeviceRequestPushTests: XCTestCase {
     }
 
     /// The instance's epoch is a random 32-hex token, not a counter
-    /// (`storage/device_channel_registry.py`): the envelope and its intent carry the same string.
-    func testAnOpaqueStringEpochAsTheInstanceSendsItIsRendered() throws {
-        let epoch = "0123456789abcdef0123456789abcdef"
-        var object = payload(operation: "alarm.create", intent: intent(kind: "alarm").merging(["link_epoch": epoch]) { $1 })
-        object["link_epoch"] = epoch
-        let content = try process(object)
+    /// (`storage/device_channel_registry.py`): the envelope and its intent
+    /// carry the same string, compared as a string. A number is not an epoch.
+    func testTheEpochIsAnOpaqueStringComparedForEquality() throws {
+        let content = try process(payload(operation: "alarm.create", intent: intent(kind: "alarm")))
         XCTAssertEqual(content.title, "Create an Alarm?")
         XCTAssertTrue(content.body.hasPrefix("“Wake up” at "), content.body)
-        XCTAssertEqual(content.userInfo["request_id"] as? String, requestID)
-        var cancel = payload(operation: "alarm.cancel")
-        cancel["link_epoch"] = epoch
-        XCTAssertEqual(try process(cancel).title, "Remove this alarm")
-        // An epoch that disagrees with the intent's, or is not an identifier, is not rendered.
-        var mixed = object
-        mixed["link_epoch"] = 7
-        XCTAssertEqual(try process(mixed).body, "Open Avibe to review the request.")
-        var bad = payload(operation: "alarm.cancel")
-        bad["link_epoch"] = "not an id!"
-        XCTAssertEqual(try process(bad).title, "relay title")
+        XCTAssertEqual(try process(payload(operation: "alarm.cancel")).title, "Remove this alarm")
+        // An integer, whether 3 or "3" next to it, is not an epoch: the payload fits nothing.
+        var number = payload(operation: "alarm.cancel")
+        number["link_epoch"] = 3
+        XCTAssertEqual(try process(number).title, "relay title")
+        var mixed = payload(operation: "alarm.create", intent: intent(kind: "alarm").merging(["link_epoch": "3"]) { $1 })
+        mixed["link_epoch"] = 3
+        XCTAssertEqual(try process(mixed).title, "relay title")
+        // Differing strings: the generic create line; a non-identifier: nothing.
+        var differ = payload(operation: "alarm.create", intent: intent(kind: "alarm").merging(["link_epoch": "other"]) { $1 })
+        XCTAssertEqual(try process(differ).body, "Open Avibe to review the request.")
+        differ["link_epoch"] = "not an id!"
+        XCTAssertEqual(try process(differ).title, "relay title")
+        differ["link_epoch"] = String(repeating: "a", count: 129)
+        XCTAssertEqual(try process(differ).title, "relay title")
+    }
+
+    // The instance's own payloads, as `tests/fixtures/device_channel_wire/push_*.json` hold them (#4631);
+    // replace with that directory once it is on master. Health connect has no title or body.
+    func testTheProducersOwnPayloadsRender() throws {
+        let epoch = "750ac853d220ba33ac1eb72f4280cc10", device = "7df2a31cc48c244bc6e3914e103166ecfec5dff3f7fdc07b716a002a93564ccf"
+        let create: [String: Any] = [
+            "body": "Open Avibe on iPhone to handle this request.", "device_id": device,
+            "expires_at": "2026-11-30T13:00:00.000Z", "instance_id": "inst_fixture_001",
+            "intent": [
+                "fire_at": "2026-11-30T13:00:00.000Z", "instance_id": "inst_fixture_001", "kind": "alarm",
+                "link_epoch": epoch, "session_id": "ses_fixture_001", "time_zone": "America/Los_Angeles",
+                "title": "Take medicine",
+            ],
+            "kind": "device.request", "link_epoch": epoch, "operation": "alarm.create",
+            "request_id": "dreq_a72396740f1077fc9b24c27f507c6ea3", "tag": "device:dreq_a72396740f1077fc9b24c27f507c6ea3",
+            "title": "Avibe",
+        ]
+        let cancel: [String: Any] = [
+            "body": "Open Avibe on iPhone to handle this request.", "device_id": device,
+            "expires_at": "2026-12-01T12:00:00.000Z", "instance_id": "inst_fixture_001", "kind": "device.request",
+            "link_epoch": epoch, "operation": "alarm.cancel", "request_id": "dreq_605c9971927ab492cd542f55919bc94a",
+            "tag": "device:dreq_605c9971927ab492cd542f55919bc94a", "title": "Avibe",
+        ]
+        let health: [String: Any] = [
+            "device_id": device, "expires_at": "2026-12-01T12:00:00.000Z", "instance_id": "inst_fixture_001",
+            "kind": "device.request", "link_epoch": epoch, "operation": "health.connect",
+            "request_id": "dreq_bd41365282eea0107ac17081e41869ff", "tag": "device:dreq_bd41365282eea0107ac17081e41869ff",
+        ]
+        let before = Date(timeIntervalSince1970: 1_796_040_000) // 2026-11-30T12:00:00Z
+        let created = try process(create, now: before)
+        XCTAssertEqual(created.title, "Create an Alarm?")
+        XCTAssertTrue(created.body.hasPrefix("“Take medicine” at "), created.body)
+        XCTAssertTrue(created.body.contains("5:00"), "13:00 UTC in Los Angeles is 5:00 AM: \(created.body)")
+        XCTAssertEqual(created.userInfo["request_id"] as? String, "dreq_a72396740f1077fc9b24c27f507c6ea3")
+        let removed = try process(cancel, now: before)
+        XCTAssertEqual(removed.title, "Remove this alarm")
+        XCTAssertEqual(removed.body, "Tap to remove it.")
+        // No title and no body in the payload at all: the text is the extension's own.
+        let connect = try process(health, now: before)
+        XCTAssertEqual(connect.title, "Connect Apple Health?")
+        XCTAssertEqual(connect.body, "home.example.com would like to sync your Health data.")
+        XCTAssertEqual(connect.threadIdentifier, "device:dreq_bd41365282eea0107ac17081e41869ff")
+        XCTAssertEqual(connect.userInfo["instance_id"] as? String, "inst_fixture_001")
     }
 
     func testAnIntentOnAnotherKindOfRequestIsNotRendered() throws {
@@ -351,7 +400,7 @@ final class DeviceRequestPushTests: XCTestCase {
     private func intent(kind: String) -> [String: Any] {
         [
             "kind": kind, "title": "Wake up", "fire_at": "2026-12-01T22:30:00Z", "time_zone": "Asia/Tokyo",
-            "session_id": "ses_1", "instance_id": instanceID, "link_epoch": 7,
+            "session_id": "ses_1", "instance_id": instanceID, "link_epoch": epoch,
         ]
     }
 
@@ -361,7 +410,7 @@ final class DeviceRequestPushTests: XCTestCase {
     ) -> [String: Any] {
         var object: [String: Any] = [
             "kind": "device.request", "operation": operation, "request_id": requestID, "device_id": "dev-1",
-            "link_epoch": 7, "instance_id": instanceID, "expires_at": "2026-12-01T23:00:00Z",
+            "link_epoch": epoch, "instance_id": instanceID, "expires_at": "2026-12-01T23:00:00Z",
             "title": title, "body": body, "tag": "device:" + requestID,
         ]
         if let intent { object["intent"] = intent }
@@ -378,6 +427,7 @@ final class DeviceRequestPushTests: XCTestCase {
 
     private func process(
         _ object: [String: Any],
+        now: Date? = nil,
         localize: @escaping (String) -> String = { DeviceRequestPushTests.english[$0] ?? $0 },
         locale: Locale? = nil
     ) throws -> UNNotificationContent {
@@ -386,11 +436,11 @@ final class DeviceRequestPushTests: XCTestCase {
         let body = try encrypt(
             JSONSerialization.data(withJSONObject: object), to: key.publicKey, authSecret: record.authSecret
         )
-        return run(record: record, body: body, rendersDeviceRequests: true, localize: localize, locale: locale ?? enLocale)
+        return run(record: record, body: body, rendersDeviceRequests: true, now: now, localize: localize, locale: locale ?? enLocale)
     }
 
     private func run(
-        record: PushKeyRecord, body: Data, rendersDeviceRequests: Bool = true,
+        record: PushKeyRecord, body: Data, rendersDeviceRequests: Bool = true, now: Date? = nil,
         localize: @escaping (String) -> String = { DeviceRequestPushTests.english[$0] ?? $0 },
         locale: Locale? = nil
     ) -> UNNotificationContent {
@@ -403,7 +453,7 @@ final class DeviceRequestPushTests: XCTestCase {
         content.body = "relay body"
         content.userInfo = ["avibe": ["kid": record.kid, "ct": PushBase64URL.encode(body)]]
         return PushNotificationProcessor(
-            keychain: keychain, generationStore: generation, now: { Self.clock },
+            keychain: keychain, generationStore: generation, now: { now ?? Self.clock },
             rendersDeviceRequests: rendersDeviceRequests, localize: localize, locale: locale ?? enLocale
         ).process(content)
     }
