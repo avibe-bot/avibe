@@ -74,6 +74,28 @@ def test_retained_receipt_cannot_be_discarded_after_failed_read(flow, field, bad
     assert (response.status_code, response.json()['code']) == (503,'private_storage_unavailable')
 
 
+def test_installed_without_link_is_not_proven_retired(engine):
+    token, code = issue(engine)
+    redeem(engine, code, token)
+    with write(engine) as db:
+        db.execute(registry.links.delete())
+        with pytest.raises(MobileError) as exc:
+            registry.known_device(db, token, 105)
+        assert (exc.value.status, exc.value.code) == (503,'instance_eligibility_unavailable')
+
+
+def test_explicit_revocation_fences_indeterminate_credential(engine):
+    token, code = issue(engine)
+    redeem(engine, code, token)
+    with write(engine) as db:
+        db.exec_driver_sql("UPDATE device_channel_links SET epoch=CAST(x'ff' AS TEXT)")
+        rows = registry.revoke(db, registry.scoped(registry.links, OWNER, 'first'), 105)
+        assert rows == [{'device_id':'first','link_state':'indeterminate'}]
+        with pytest.raises(MobileError) as exc:
+            registry.known_device(db, token, 106)
+        assert (exc.value.status, exc.value.code) == (403,'link_revoked')
+
+
 def test_native_activity_is_final_admitted_stamp(flow, monkeypatch):
     ctx, proof, _, post = flow
     create(ctx)

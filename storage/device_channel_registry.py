@@ -85,7 +85,6 @@ def scoped(table, owner: Owner, device=None):
 # Activity is stamped on this instance, not by a phone. Do not extend a grant
 # for clock skew: a backward wall step costs a live check, not a revocation.
 LAST_SEEN_FUTURE_TOLERANCE = 0
-USABLE_LAST_SEEN_SQL = "typeof(last_seen)='integer' AND last_seen BETWEEN 0 AND ?"
 
 
 USABLE_EPOCH_SQL = "typeof(epoch)='text' AND length(CAST(epoch AS BLOB))=32 AND epoch NOT GLOB '*[^0-9a-f]*' AND instr(epoch,char(0))=0"
@@ -93,11 +92,6 @@ USABLE_EPOCH_SQL = "typeof(epoch)='text' AND length(CAST(epoch AS BLOB))=32 AND 
 
 def usable_epoch(value):
     return isinstance(value, str) and re.fullmatch('[0-9a-f]{32}', value) is not None
-
-
-def require_epoch(value):
-    if not usable_epoch(value):
-        raise MobileError('instance_eligibility_unavailable', 503)
 
 
 def idle_window_start(cutoff):
@@ -223,8 +217,12 @@ def known_device(conn, credential, now):
     if not rows:
         # Only recognized, previously issued credentials get a revocation answer.
         state = conn.scalar(select(digests.c.state).where(digests.c.digest == key))
-        if state in {'installed', 'retired'}:
+        if state == 'retired':
             raise MobileError('link_revoked', 403)
+        if state not in {None, 'open', 'closed'}:
+            # A missing link with an installed (or unreadable) ledger state
+            # proves neither revocation nor an unknown credential.
+            raise MobileError('instance_eligibility_unavailable', 503)
         raise MobileError('unknown_credential', 401)
     row, = rows
     if row['link_state'] == 'indeterminate':
@@ -406,6 +404,10 @@ def revoke(conn, predicate, now):
     # Invalidate the paired codes even when no private cleanup epoch can be trusted.
     affected = select(links.c.device_id).where(match, links.c.binding == codes.c.binding,
                     links.c.subject == codes.c.subject, links.c.device_id == codes.c.device_id).exists()
+    # Persist the positive disposition before clearing the current digest. A
+    # missing link alone will not authorize a terminal bearer answer later.
+    conn.execute(digests.update().where(digests.c.digest.in_(select(links.c.credential_hash).where(match)))
+                 .values(state='retired'))
     conn.execute(codes.update().where(affected).values(digest=None))
     conn.execute(links.update().where(match).values(revoked_at=now, poll_id=None, poll_until=None,
                  grant_id=None, grant_revision=links.c.grant_revision+1, credential_hash=None))

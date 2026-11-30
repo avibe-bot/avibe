@@ -241,8 +241,8 @@ def test_existing_registry_paths_use_only_legacy_sql(engine, monkeypatch, ships,
     # Positive vocabulary for the actual statements, not a blacklist of modern
     # syntax. Permit the reader's CASE projection / EXISTS subqueries and the
     # revoke writer's correlated EXISTS, but not CTEs, windows or RETURNING.
-    tables = {'device_channel_codes', 'device_channel_links', 'state_meta', 'anon_1'}
-    columns = {*r.links.c.keys(), *r.codes.c.keys(), 'key', '"key"', 'link_state'}
+    tables = {r.codes.name, r.links.name, r.digests.name, 'state_meta', 'anon_1'}
+    columns = {*r.links.c.keys(), *r.codes.c.keys(), *r.digests.c.keys(), 'key', '"key"', 'link_state'}
     words = set('select from where and or not is null exists update set case when then else end '
                 'as cast blob order by asc in like glob typeof length instr char substr'.split())
     for sql in statements:
@@ -251,7 +251,8 @@ def test_existing_registry_paths_use_only_legacy_sql(engine, monkeypatch, ships,
         assert all(t.isspace() or t.startswith("'") or t.isdecimal() or t in words | tables | columns
                    or t in {'!=', '<=', '>=', '||', '(', ')', '.', ',', '?', '+', '*', '=', '<', '>'}
                    for t in tokens), sql
-        assert sql.startswith(('select ', 'update device_channel_codes set ', 'update device_channel_links set '))
+        assert sql.startswith(('select ', 'update device_channel_codes set ', 'update device_channel_links set ',
+                               f'update {r.digests.name} set '))
 
 
 def test_ordinary_signout_without_a_channel_link(engine):
