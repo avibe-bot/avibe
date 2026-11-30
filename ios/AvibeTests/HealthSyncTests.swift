@@ -4511,7 +4511,7 @@ final class HealthSyncTests: XCTestCase {
         XCTAssertEqual(request.confirmedMetrics, ["steps"])
         XCTAssertEqual(request.displayID, Self.linkDisplay)
         XCTAssertNil(request.replacesName)
-        XCTAssertEqual(request.link, "dev_1#3")
+        XCTAssertEqual(request.link, "dev_1#\(testEpoch(3))")
         // The optional name, and a name of any value: text only.
         var named = connect
         named["replaces_device_name"] = "Ann's iPhone"
