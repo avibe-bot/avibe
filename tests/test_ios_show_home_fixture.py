@@ -84,23 +84,92 @@ def test_selected_fixture_owns_lifecycle_and_cleans_every_exit(tmp_path, monkeyp
     assert not list(tmp_path.iterdir())
 
 
-def test_shard_uses_fixture_owned_destination(tmp_path, monkeypatch):
+@pytest.mark.parametrize("destination", [SOURCE, OWNED])
+def test_shard_prepares_companion_on_fixture_destination(tmp_path, monkeypatch, destination):
     from contextlib import contextmanager
     from ios.scripts import pr_xctest_shards as shards
     from scripts import ci_native_pr_tests as native
 
+    active = False
     @contextmanager
     def prepared(*args):
-        yield {"SIMULATOR_ID": OWNED, "TEST_RUNNER_AVIBE_FIXTURE_SHOW_HOME_URL": "https://127.0.0.1:8765"}
+        nonlocal active
+        active = True
+        yield {"SIMULATOR_ID": destination, "TEST_RUNNER_AVIBE_FIXTURE_SHOW_HOME_URL": "https://127.0.0.1:8765"}
+        active = False
+
+    preparations = []
+    def prepare(command, **kwargs):
+        assert active
+        preparations.append(command)
+
+    def consume(command, env, log):
+        assert active
+        assert preparations == [
+            ["xcrun", "simctl", "privacy", destination, "grant", "microphone", "bot.avibe.ios.sheet-fixture"],
+            ["xcrun", "simctl", "install", destination, tmp_path / "Debug-iphonesimulator/Avibe.app"],
+        ]
+        calls.append((command, env))
 
     monkeypatch.setenv("SIMULATOR_ID", SOURCE)
     monkeypatch.setattr(native, "fixture_env", prepared)
     monkeypatch.setattr(shards, "runfile", lambda *_: "fixture.xctestrun")
-    monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: None)
+    monkeypatch.setattr(subprocess, "run", prepare)
     calls = []
-    monkeypatch.setattr(native, "run_logged", lambda cmd, env, log: calls.append((cmd, env)))
+    monkeypatch.setattr(native, "run_logged", consume)
     shards.run_methods(tmp_path, "AvibeSheetFixtureTests", {"runfile": "fixture.xctestrun"},
-                       [PREFIX + "testHome"], tmp_path / "result", tmp_path / "log", tmp_path)
+                       [PREFIX + "testHome", "AvibeSheetFixtureTests/TurnLiveActivityLayoutUITests/testLayout"], tmp_path / "result", tmp_path / "log", tmp_path)
     command, env = calls[0]
-    assert command[command.index("-destination") + 1] == "platform=iOS Simulator,id=" + OWNED
-    assert env["SIMULATOR_ID"] == OWNED
+    assert command[command.index("-destination") + 1] == "platform=iOS Simulator,id=" + destination
+    assert env["SIMULATOR_ID"] == destination
+
+
+@pytest.mark.parametrize("destination", [SOURCE, OWNED])
+def test_inline_prepares_companion_on_fixture_destination(tmp_path, monkeypatch, destination):
+    from contextlib import contextmanager
+    from scripts import ci_native_pr_tests as native
+
+    monkeypatch.setenv("SIMULATOR_ID", SOURCE)
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
+    monkeypatch.setenv("NATIVE_PATH_RECEIPT", "receipt")
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(tmp_path / "summary"))
+    monkeypatch.setenv("PR_FULL_SHARDS", "false")
+    monkeypatch.setattr(native, "verified_merge_paths", lambda *_: ("base", []))
+    monkeypatch.setattr(native, "changed_sources", lambda *_: {"AvibeSheetFixtureTests": [object()]})
+    monkeypatch.setattr(native, "verify_membership", lambda *_: None)
+    monkeypatch.setattr(native, "enumerate_tests", lambda *_: (set(), set()))
+    methods = {PREFIX + "testHome", "AvibeSheetFixtureTests/VoiceLiveActivityLayoutUITests/testLayout"}
+    monkeypatch.setattr(native, "selection", lambda target, *_: ([target], methods if target == "AvibeSheetFixtureTests" else set()))
+    installed, microphone, active = set(), set(), False
+
+    @contextmanager
+    def prepared(required, env, temp):
+        nonlocal active
+        active = True
+        yield dict(env, SIMULATOR_ID=destination if required else SOURCE)
+        active = False
+
+    def prepare(command, **kwargs):
+        if command[:2] != ["xcrun", "simctl"]:
+            return
+        assert active
+        if command[2] == "install":
+            installed.add(command[3])
+        elif command[2] == "privacy":
+            microphone.add(command[3])
+
+    def consume(common, target, selectors, required, skip, env, temp, remaining):
+        assert active
+        selected = env["SIMULATOR_ID"]
+        assert common[common.index("-destination") + 1] == "platform=iOS Simulator,id=" + selected
+        if target == "AvibeTests":
+            installed.add(selected)  # Xcode installs the ordinary test host here.
+        else:
+            assert selected in installed
+            assert selected in microphone
+        return 0
+
+    monkeypatch.setattr(native, "fixture_env", prepared)
+    monkeypatch.setattr(subprocess, "run", prepare)
+    monkeypatch.setattr(native, "execute_tests", consume)
+    native.main()
