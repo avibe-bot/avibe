@@ -132,7 +132,7 @@ final class DeviceChannelWireContractTests: XCTestCase {
         try XCTUnwrap(links.use(accountID: "account-1", instanceID: instance))
     }
 
-    private func answer(_ path: DeviceChannelPath, _ status: Int = 200, _ name: String) throws {
+    private func answer(_ path: DeviceChannelPath, _ name: String, status: Int = 200) throws {
         let body = try Self.fixture(name)
         channel.respond = { request in
             request.path == path ? DeviceChannelResponse(status: status, body: body, retryAfter: nil)
@@ -273,7 +273,7 @@ final class DeviceChannelWireContractTests: XCTestCase {
             try results.save([])
             let loop = makeLoop()
             let schedule = try XCTUnwrap(try claim("claim_alarm_create"))
-            try answer(.result, status, name)
+            try answer(.result, name, status: status)
             _ = await loop.reporter.settle(schedule, receipt: ["state": "scheduled"])
             await loop.flushResults()
             XCTAssertTrue(try results.load().isEmpty, name)
@@ -288,7 +288,7 @@ final class DeviceChannelWireContractTests: XCTestCase {
         }
         let loop = makeLoop()
         let schedule = try XCTUnwrap(try claim("claim_alarm_create"))
-        try answer(.result, 401, "error_unknown_credential")
+        try answer(.result, "error_unknown_credential", status: 401)
         _ = await loop.reporter.settle(schedule, receipt: ["state": "scheduled"])
         await loop.flushResults()
         XCTAssertNil(links.use(accountID: "account-1", instanceID: instance), "the link is retired")
@@ -301,10 +301,10 @@ final class DeviceChannelWireContractTests: XCTestCase {
         try answer(.consent, "consent_reply")
         let outcome = await loop.reporter.consent(claim, metrics: ["steps", "sleep"], approval: "approval-1", notAfter: .distantFuture)
         XCTAssertEqual(outcome, .granted(grantID: try XCTUnwrap(granted["grant_id"] as? String)))
-        try answer(.consent, 409, "error_source_changed")
+        try answer(.consent, "error_source_changed", status: 409)
         let changed = await loop.reporter.consent(claim, metrics: ["steps"], approval: "a", notAfter: .distantFuture)
         XCTAssertEqual(changed, .sourceChanged)
-        try answer(.consent, 409, "error_link_changed")
+        try answer(.consent, "error_link_changed", status: 409)
         let moved = await loop.reporter.consent(claim, metrics: ["steps"], approval: "a", notAfter: .distantFuture)
         XCTAssertEqual(moved, .linkChanged)
     }

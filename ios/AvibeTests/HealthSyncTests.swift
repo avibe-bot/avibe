@@ -4550,13 +4550,13 @@ final class HealthSyncTests: XCTestCase {
     func testTheDecisionIsBoundedByTheRequestsDeadlineNotTheLease() throws {
         let link = DeviceLinkUse(
             accountID: "account-1", instanceID: "instance-1", origin: "https://instance-one.example", bearer: "b",
-            deviceID: "dev_1", linkEpoch: 3, generation: 0
+            deviceID: "dev_1", linkEpoch: testEpoch(3), generation: 0
         )
         let created = Date(timeIntervalSince1970: 1_800_000_000)
         let formatter = ISO8601DateFormatter()
         let body: [String: Any] = [
             "id": "dreq_0123456789abcdef0123456789abcdef", "operation": "health.connect", "item_id": NSNull(),
-            "instance_id": "instance-1", "device_id": "dev_1", "link_epoch": 3, "session_id": NSNull(),
+            "instance_id": "instance-1", "device_id": "dev_1", "link_epoch": testEpoch(3), "session_id": NSNull(),
             "generation": 1, "lease_token": "lease-1",
             // The lease ends 60 s after the claim, the request a day later.
             "lease_expires_at": formatter.string(from: created.addingTimeInterval(60)),
