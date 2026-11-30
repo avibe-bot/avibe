@@ -178,6 +178,14 @@ def _load_proven_config(load_config):
         return None  # Bad/unreadable config cannot authorize retirement or block ordinary TTLs.
 
 
+def _fresh_signout_config():
+    from config import paths
+    from config.v2_config import V2Config
+    # Neither a warm stat revision nor the scheduling hint is authority to revoke.
+    _, config = V2Config.load_if_changed(paths.get_config_path(), previous=None)
+    return config
+
+
 def run_once(load_config, hint=None):
     from config.v2_config import config_file_lock
     from vibe.binding_admission import reset_in_progress
@@ -339,7 +347,7 @@ async def serve(load_config):
     _waiters = asyncio.get_running_loop(), (account_event, health_event)
     hint = _BindingHint()
     try:
-        await asyncio.gather(_poll(lambda: _account_delay(hint), lambda: run_once(load_config, hint), account_event, 'Device account sign-out'),
+        await asyncio.gather(_poll(lambda: _account_delay(hint), lambda: run_once(_fresh_signout_config, hint), account_event, 'Device account sign-out'),
                              _poll(_health_delay, lambda: health.run_once(load_config), health_event, 'Device Health owner proof'))
     finally:
         _waiters = None

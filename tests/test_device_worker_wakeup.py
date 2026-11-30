@@ -14,6 +14,7 @@ from sqlalchemy import event, select
 from sqlalchemy.engine import Engine
 
 from config import paths, v2_config
+from core.services import settings
 from storage.db import dispose_cached_sqlite_engines, get_cached_sqlite_engine
 from storage.models import (device_health_owner_checks as checks, remote_account_pairings as pairings,
                             remote_account_refs as refs, remote_account_revocations as jobs)
@@ -43,7 +44,7 @@ async def serving():
 
     event.listen(Engine, 'before_cursor_execute', identify)
     event.listen(Engine, 'checkin', finished)
-    task = asyncio.create_task(worker.serve(v2_config.V2Config.load))
+    task = asyncio.create_task(worker.serve(settings.load_config))
     try:
         await swept()
         yield swept
@@ -182,6 +183,55 @@ def test_equal_stat_in_place_restore_invalidates_a_refused_pairing(paired, monke
     assert worker._account_delay(hint) == 0
     worker.run_once(v2_config.V2Config.load, hint)
     assert _scalar(select(refs.c.sid)) is None and _scalar(select(pairings.c.epoch)) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('after_claim', [False, True], ids=['claim', 'before-send'])
+@pytest.mark.parametrize('restored', ['replacement', 'invalid'])
+async def test_signout_authority_reads_current_bytes_despite_warm_revision(paired, monkeypatch, after_claim, restored):
+    cfg, clock, enroll, stop, read = paired
+    cfg.save()
+    target = enroll('A', A)
+    enroll('B', B)
+    stop(target)
+    path = paths.get_config_path()
+    raw = path.read_bytes()
+    replacement = raw.replace(b'test-device-secret', b'next-device-secret') if restored == 'replacement' else b'?' * len(raw)
+    assert raw != replacement and len(raw) == len(replacement)
+    stamp, stat = path.stat(), Path.stat
+    monkeypatch.setattr(Path, 'stat', lambda p, *a, **kw: stamp if p == path else stat(p, *a, **kw))
+    assert account_session_revoke.pairing_epoch(settings.load_config()) == account_session_revoke.pairing_epoch(cfg)
+    if after_claim:
+        claim = worker._claim
+        def replace_after_claim(*args):
+            job = claim(*args)
+            assert job is not None
+            path.write_bytes(replacement)
+            return job
+        monkeypatch.setattr(worker, '_claim', replace_after_claim)
+    else:
+        path.write_bytes(replacement)
+        # Due TTL guarantees an authoritative operation even for an unknown binding.
+        with get_cached_sqlite_engine().begin() as conn:
+            conn.execute(refs.update().values(expires_at=clock[0]))
+    sent = Mock(return_value=204)
+    monkeypatch.setattr(worker, 'dispatch', sent)
+    done, loop = asyncio.Event(), asyncio.get_running_loop()
+    run = worker.run_once
+    def observed(*args):
+        result = run(*args)
+        loop.call_soon_threadsafe(done.set)
+        return result
+    monkeypatch.setattr(worker, 'run_once', observed)
+    async with serving():
+        await asyncio.wait_for(done.wait(), 3)
+        sent.assert_not_called()
+        if after_claim:
+            assert _scalar(select(jobs.c.attempts)) == 1
+        elif restored == 'replacement':
+            assert read()[0]['account_results'][0]['reason'] == 'binding_changed'
+        else:
+            assert _scalar(select(jobs.c.attempts)) == 0
 
 
 def test_claim_supersedes_a_stale_probe_without_a_drain_loop(paired):
