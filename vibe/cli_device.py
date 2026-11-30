@@ -166,6 +166,15 @@ _TIMED_REQUEST_NEXT = {
     "declined": "The user declined on {device}. Do not ask again unless they bring it up.",
     # A create the phone had already claimed is also withdrawn, with a removal sent after it, so this cannot
     # promise the item is absent; `present` says more when the removal is in the same output.
+    # A failed or expired create can still have left an item on the phone (the service marks it unknown).
+    "create:failed": (
+        "It did not go through, but {device} may have set it anyway: check `vibe device {capability} list` before "
+        "telling the user nothing is set. Do not try another device or a Task instead."
+    ),
+    "create:expired": (
+        "Nobody confirmed it in time. {device} may still have set it: check `vibe device {capability} list` "
+        "before telling the user nothing is set; ask again only if they want."
+    ),
     "create:canceled": (
         "Withdrawn. If {device} had already received it, a removal follows: check `vibe device {capability} "
         "list` before telling the user it is gone."
