@@ -3735,9 +3735,10 @@ final class HealthSyncTests: XCTestCase {
 
     /// Short waits for the tests; the attempts are bounded as in the App.
     private static func fastRetry(
-        waits: [Duration] = [.milliseconds(5)], maxAttempts: Int = 8
+        waits: [Duration] = [.milliseconds(5)], maxAttempts: Int = 8,
+        proofMargin: TimeInterval = 3, budget: Duration = .seconds(120)
     ) -> HealthConsentRetry {
-        HealthConsentRetry(waits: waits, maxAttempts: maxAttempts)
+        HealthConsentRetry(waits: waits, maxAttempts: maxAttempts, proofMargin: proofMargin, budget: budget)
     }
 
     /// After Allow the person has decided: a reply that was lost, then the
@@ -4009,6 +4010,136 @@ final class HealthSyncTests: XCTestCase {
         XCTAssertTrue(isLeave(result))
         try await Task.sleep(for: .milliseconds(300))
         XCTAssertEqual(cancelledProbe.consents.count, 1, "nothing is sent after a cancellation")
+    }
+
+    /// A lost reply may have been applied: nothing a later attempt answers
+    /// (not sent for now, a floor) erases its journal or the device it made.
+    @MainActor
+    func testALaterNotSentDoesNotEraseTheEvidenceOfAnEarlierLostReply() async throws {
+        for later in [DeviceConsentOutcome.notSentYet, .notSent] {
+            let fixture = try coordinatorFixture(consentRetry: Self.fastRetry())
+            fixture.coordinator.accountIDProvider = { "account-1" }
+            let probe = LinkProbe()
+            let request = linkRequest(origin: fixture.origin.serialized)
+            let (outcome, _) = try await runConnect(
+                fixture, request, linkHooks(probe, answers: [.unavailable, later])
+            )
+            try await Task.sleep(for: .milliseconds(60))
+            XCTAssertTrue(isLeave(outcome), "\(later)")
+            XCTAssertNotNil(HealthConsentJournal.read(in: fixture.directory), "\(later): journal kept")
+            XCTAssertNotNil(fixture.credentials.identity, "\(later): the device it made stays")
+            XCTAssertNil(fixture.coordinator.notice, "\(later)")
+            XCTAssertGreaterThanOrEqual(probe.consents.count, 2, "\(later)")
+        }
+    }
+
+    /// The first send is held to the same admission as any other: out of the
+    /// foreground, or too close to the proof's end, nothing is sent at all.
+    @MainActor
+    func testTheFirstConsentIsAdmittedLikeTheOthers() async throws {
+        let background = try coordinatorFixture(consentRetry: Self.fastRetry())
+        background.coordinator.accountIDProvider = { "account-1" }
+        let backgroundProbe = LinkProbe()
+        let (first, _) = try await runConnect(
+            background, linkRequest(origin: background.origin.serialized),
+            linkHooks(backgroundProbe, isInFront: { false })
+        )
+        XCTAssertTrue(isLeave(first))
+        XCTAssertTrue(backgroundProbe.consents.isEmpty, "not sent from the background")
+        XCTAssertNil(background.credentials.identity, "nothing was sent: the device is undone")
+        XCTAssertNil(HealthConsentJournal.read(in: background.directory))
+        XCTAssertEqual(background.coordinator.notice, "health.connection_failed_will_ask_again")
+        // A proof two seconds from its end is inside the margin.
+        let late = try coordinatorFixture(consentRetry: Self.fastRetry())
+        late.coordinator.accountIDProvider = { "account-1" }
+        let lateProbe = LinkProbe()
+        let (second, _) = try await runConnect(
+            late, linkRequest(origin: late.origin.serialized),
+            linkHooks(lateProbe, approval: .approval(HealthPageApproval(
+                approval: "approval-1", expiresAt: Date().addingTimeInterval(2)
+            )))
+        )
+        XCTAssertTrue(isLeave(second))
+        XCTAssertTrue(lateProbe.consents.isEmpty, "inside the margin: not sent")
+        XCTAssertEqual(late.coordinator.notice, "health.connection_failed_will_ask_again")
+        // Ownership lost before the first send: nothing sent, nothing undone.
+        var open = true
+        let lost = try coordinatorFixture(consentRetry: Self.fastRetry())
+        lost.coordinator.accountIDProvider = { "account-1" }
+        let lostProbe = LinkProbe()
+        let (third, _) = try await runConnect(
+            lost, linkRequest(origin: lost.origin.serialized),
+            linkHooks(lostProbe, isOpen: { open }, whileAsked: { open = false })
+        )
+        XCTAssertTrue(isLeave(third))
+        XCTAssertTrue(lostProbe.consents.isEmpty)
+    }
+
+    /// The phone's own budget bounds the decision, however far the page's or
+    /// the request's times reach, and a wait is never taken past it.
+    @MainActor
+    func testTheNativeBudgetBoundsTheRetryWhateverThePageAndRequestClaim() async throws {
+        let far = HealthPageAnswer.approval(HealthPageApproval(approval: "approval-1", expiresAt: Date().addingTimeInterval(86_400)))
+        let floored = try coordinatorFixture(consentRetry: Self.fastRetry())
+        floored.coordinator.accountIDProvider = { "account-1" }
+        let flooredProbe = LinkProbe()
+        let started = ContinuousClock.now
+        let (first, _) = try await runConnect(
+            floored, linkRequest(origin: floored.origin.serialized, lasts: 86_400),
+            linkHooks(flooredProbe, approval: far, retryFloor: { Date().addingTimeInterval(600) }, answers: [.notSentYet])
+        )
+        XCTAssertLessThan(ContinuousClock.now - started, .seconds(5), "no ten-minute wait on a day-long claim")
+        XCTAssertTrue(isLeave(first))
+        XCTAssertEqual(flooredProbe.consents.count, 1)
+        // A scheduled wait longer than what is left ends it rather than sleeping past.
+        let long = try coordinatorFixture(
+            consentRetry: Self.fastRetry(waits: [.seconds(30)], proofMargin: 0, budget: .milliseconds(300))
+        )
+        long.coordinator.accountIDProvider = { "account-1" }
+        let longProbe = LinkProbe()
+        let begun = ContinuousClock.now
+        let (second, _) = try await runConnect(
+            long, linkRequest(origin: long.origin.serialized, lasts: 86_400),
+            linkHooks(longProbe, approval: far, answers: [.unavailable])
+        )
+        XCTAssertLessThan(ContinuousClock.now - begun, .seconds(5))
+        XCTAssertTrue(isLeave(second))
+        XCTAssertEqual(longProbe.consents.count, 1)
+        // Short waits inside it: attempts stop when it is spent.
+        let short = try coordinatorFixture(
+            consentRetry: Self.fastRetry(waits: [.milliseconds(100)], proofMargin: 0, budget: .milliseconds(350))
+        )
+        short.coordinator.accountIDProvider = { "account-1" }
+        let shortProbe = LinkProbe()
+        let (third, _) = try await runConnect(
+            short, linkRequest(origin: short.origin.serialized, lasts: 86_400),
+            linkHooks(shortProbe, approval: far, answers: [.unavailable])
+        )
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertTrue(isLeave(third))
+        XCTAssertGreaterThanOrEqual(shortProbe.consents.count, 1)
+        XCTAssertLessThanOrEqual(shortProbe.consents.count, 4, "none after the budget")
+    }
+
+    /// Out and back in front during a wait is still out: the retry does not resume.
+    @MainActor
+    func testARoundTripThroughTheBackgroundDuringAWaitEndsTheRetry() async throws {
+        let fixture = try coordinatorFixture(consentRetry: Self.fastRetry(waits: [.milliseconds(200)]))
+        fixture.coordinator.accountIDProvider = { "account-1" }
+        let probe = LinkProbe()
+        let hooks = linkHooks(probe, answers: [.unavailable])
+        let task = Task { @MainActor in
+            await fixture.coordinator.connectOnLink(self.linkRequest(origin: fixture.origin.serialized), hooks: hooks)
+        }
+        _ = try await answerSheet(fixture, allow: true)
+        try await eventually { probe.consents.count == 1 }
+        fixture.coordinator.setBackground()
+        await fixture.coordinator.resume(foreground: true)
+        let outcome = await task.value
+        XCTAssertTrue(isLeave(outcome))
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertEqual(probe.consents.count, 1, "back in front, but not sent again")
+        XCTAssertNotNil(HealthConsentJournal.read(in: fixture.directory), "left for a re-claim")
     }
 
     /// The attempts are bounded, and every one carries the same approval.

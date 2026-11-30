@@ -395,6 +395,12 @@ final class DeviceChannelClient: NSObject, DeviceChannelRequesting, URLSessionTa
         return configuration
     }
 
+    /// The request body's bytes, the same for the same content: a request
+    /// sent again (a consent after a lost reply) is identical on the wire.
+    static func encode(_ body: [String: Any]) throws -> Data {
+        try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
+    }
+
     func send(
         origin: String, route: DeviceChannelRoute, bearer: String?, method: String,
         path: DeviceChannelPath, body: [String: Any]?, timeout: TimeInterval
@@ -409,7 +415,7 @@ final class DeviceChannelClient: NSObject, DeviceChannelRequesting, URLSessionTa
             request.setValue("Bearer " + bearer, forHTTPHeaderField: "Authorization")
         }
         if let body {
-            let data = try JSONSerialization.data(withJSONObject: body)
+            let data = try Self.encode(body)
             guard data.count <= path.maxRequestBytes else { throw URLError(.dataLengthExceedsMaximum) }
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.httpBody = data

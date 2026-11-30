@@ -651,7 +651,9 @@ final class DeviceRequestLoop {
             body: ["id": claim.id, "lease_token": claim.leaseToken, "metrics": metrics, "approval": approval],
             timeout: min(Self.shortTimeout, notAfter.timeIntervalSince(now()))
         )
-        guard let response = sent.response else { return sent.sent ? .unavailable : .notSent }
+        guard let response = sent.response else {
+            return sent.sent ? .unavailable : (sent.transient ? .notSentYet : .notSent)
+        }
         // An answer about a link or account that is no longer this claim's is
         // not applied to anything.
         guard isOpen(claim) else { return .unavailable }
@@ -1105,13 +1107,14 @@ final class DeviceRequestLoop {
     private func exchangeDetailed(
         _ link: DeviceLinkUse, method: String, path: DeviceChannelPath, body: [String: Any]?,
         timeout: TimeInterval, confirming: Bool = false
-    ) async -> (response: DeviceChannelResponse?, sent: Bool) {
-        guard confirming ? links.isCurrentForConfirmation(link) : links.isCurrent(link) else { return (nil, false) }
-        if let wait = notBefore[link.instanceID]?.until, wait > now() { return (nil, false) }
+    ) async -> (response: DeviceChannelResponse?, sent: Bool, transient: Bool) {
+        guard confirming ? links.isCurrentForConfirmation(link) : links.isCurrent(link) else { return (nil, false, false) }
+        // Not sent for now (a floor, no route): it may be sent again later.
+        if let wait = notBefore[link.instanceID]?.until, wait > now() { return (nil, false, true) }
         let route = route(link.origin)
         guard route != .unavailable else {
             backOff(link)
-            return (nil, false)
+            return (nil, false, true)
         }
         let floor = notBefore[link.instanceID]?.version
         do {
@@ -1123,10 +1126,10 @@ final class DeviceRequestLoop {
                 failures[link.instanceID] = nil
                 notBefore[link.instanceID] = nil
             }
-            return (response, true)
+            return (response, true, false)
         } catch {
             if !Task.isCancelled { backOff(link) }
-            return (nil, true)
+            return (nil, true, false)
         }
     }
 

@@ -75,12 +75,19 @@ final class DeviceRequestsTests: XCTestCase {
     }
 
     private var route: DeviceChannelRoute = .normal
+    /// When set, the route answers `.normal` this many times, then `.unavailable`.
+    private var routeAnswersLeft: Int?
+    private func currentRoute() -> DeviceChannelRoute {
+        guard let left = routeAnswersLeft else { return route }
+        routeAnswersLeft = left - 1
+        return left > 0 ? route : .unavailable
+    }
     private static let displayID = "fedcba9876543210fedcba9876543210"
 
     private func makeLoop(handler: RecordingHandler?? = nil) -> DeviceRequestLoop {
         let handler: RecordingHandler? = handler ?? RecordingHandler()
         let loop = DeviceRequestLoop(
-            links: links, client: channel, route: { [weak self] _ in self?.route ?? .unavailable }, results: results,
+            links: links, client: channel, route: { [weak self] _ in self?.currentRoute() ?? .unavailable }, results: results,
             accountID: { [weak self] in self?.account },
             openInstanceID: { [weak self] in self?.open },
             isActive: { [weak self] in self?.active ?? false },
@@ -1313,6 +1320,35 @@ final class DeviceRequestsTests: XCTestCase {
         XCTAssertEqual(sent[0].origin, sent[1].origin)
         XCTAssertEqual(sent[0].bearer, sent[1].bearer)
         XCTAssertTrue(NSDictionary(dictionary: try XCTUnwrap(sent[0].body)).isEqual(to: try XCTUnwrap(sent[1].body)))
+    }
+
+    /// The route is looked at once before sending and once more by the
+    /// exchange: a route that goes away between the two is still "not sent
+    /// for now", not a final refusal.
+    func testARouteLostAtTheFinalAdmissionIsNotSentYet() async throws {
+        let loop = makeLoop()
+        let claim = try connectClaim(loop)
+        let before = channel.requests.count
+        routeAnswersLeft = 1
+        let outcome = await loop.reporter.consent(claim, metrics: ["steps"], approval: "a", notAfter: .distantFuture)
+        XCTAssertEqual(outcome, .notSentYet)
+        XCTAssertEqual(channel.requests.count, before, "nothing went out")
+    }
+
+    /// Equal content is the same bytes on the wire, whatever the order the
+    /// dictionary was built in: a consent sent again is identical, not only equal.
+    func testTheSameBodyIsTheSameBytes() throws {
+        var seen: Set<Data> = []
+        for round in 0..<64 {
+            var body: [String: Any] = [:]
+            let pairs: [(String, Any)] = [
+                ("id", "dreq_0123456789abcdef0123456789abcdef"), ("lease_token", "lease-c"),
+                ("metrics", ["steps", "sleep"]), ("approval", "approval-1"),
+            ]
+            for (key, value) in (round % 2 == 0 ? pairs : pairs.reversed()) { body[key] = value }
+            seen.insert(try DeviceChannelClient.encode(body))
+        }
+        XCTAssertEqual(seen.count, 1)
     }
 
     func testAConsentAnswerThatRefusesTheLinkIsTheLoopsToHandle() async throws {
