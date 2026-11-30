@@ -85,11 +85,15 @@ def test_selected_fixture_owns_lifecycle_and_cleans_every_exit(tmp_path, monkeyp
 
 
 @pytest.mark.parametrize("destination", [SOURCE, OWNED])
-def test_shard_prepares_companion_on_fixture_destination(tmp_path, monkeypatch, destination):
+@pytest.mark.parametrize("dependencies_ready", [False, True])
+def test_shard_prepares_companion_on_fixture_destination(tmp_path, monkeypatch, destination, dependencies_ready):
     from contextlib import contextmanager
     from ios.scripts import pr_xctest_shards as shards
     from scripts import ci_native_pr_tests as native
 
+    monkeypatch.chdir(tmp_path)
+    if dependencies_ready:
+        (tmp_path / "ui/node_modules/vite").mkdir(parents=True)
     active = False
     @contextmanager
     def prepared(*args):
@@ -98,8 +102,13 @@ def test_shard_prepares_companion_on_fixture_destination(tmp_path, monkeypatch, 
         yield {"SIMULATOR_ID": destination, "TEST_RUNNER_AVIBE_FIXTURE_SHOW_HOME_URL": "https://127.0.0.1:8765"}
         active = False
 
-    preparations = []
+    preparations, dependency_installs = [], []
     def prepare(command, **kwargs):
+        if command == ["npm", "ci"]:
+            assert not active
+            assert kwargs == {"cwd": "ui", "check": True}
+            dependency_installs.append(command)
+            return
         assert active
         preparations.append(command)
 
@@ -122,6 +131,7 @@ def test_shard_prepares_companion_on_fixture_destination(tmp_path, monkeypatch, 
     command, env = calls[0]
     assert command[command.index("-destination") + 1] == "platform=iOS Simulator,id=" + destination
     assert env["SIMULATOR_ID"] == destination
+    assert len(dependency_installs) == (0 if dependencies_ready else 1)
 
 
 @pytest.mark.parametrize("destination", [SOURCE, OWNED])
