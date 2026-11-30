@@ -17,10 +17,16 @@ def test_nested_private_fields_and_map_keys_do_not_survive_serialization():
         "identityFields": [{"sub": "subject", "org": "tenant", "pwd": "pw", "user_ids": [4242]}],
         "extension": {"errorLocation": "first cell", "suggestion": "Choose another model"},
     }]}}
+    uuid = 'abcaabcd-abba-dede-abab-abcdefabcdea'
+    for name in ('Location', 'Host', 'Forwarded', 'Referer', 'Origin', 'X-Forwarded-For', 'X-Real-IP'):
+        body['error']['details'].append({'name': name, 'value': 'private header value'})
+    body['error']['details'].append({uuid: 'private map entry', 'context': f'refused for {uuid}'})
     result, _ = display_body(json.dumps(body).encode(), ("literal-without-prefix",))
     assert result.body_format == "json" and not result.truncated
     parsed = json.loads(result.body)
     assert parsed["error"]["message"] == "Request not allowed"
+    assert parsed['error']['details'][1:-1] == ['[redacted]'] * 7
+    assert uuid not in result.body and 'private map entry' not in result.body
     details = parsed["error"]["details"][0]
     assert details['record'] == details['pair'] == details['headerRecord'] == '[redacted]'
     assert details['extension'] == {"errorLocation": "first cell", "suggestion": "Choose another model"}

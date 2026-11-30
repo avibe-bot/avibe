@@ -387,6 +387,8 @@ def test_source_probe_crosses_real_adapter_and_http_transport(tmp_path, protocol
         async def handler(request):
             body = await request.json()
             requests.append((request.path, body))
+            if isinstance(refusal, bytes):
+                return web.Response(status=status, body=refusal)
             if refusal is not None:
                 return web.json_response(refusal, status=status, headers={"Set-Cookie": "fixture=private"})
             if protocol == "google":
@@ -518,6 +520,20 @@ def test_source_probe_crosses_real_adapter_and_http_transport(tmp_path, protocol
                         "error_message": shown, "reply_excerpt": None, "local_error": None,
                         "elapsed_ms": failed["latency_ms"],
                     }
+                # Interrupt a real response read halfway through the selected fixture
+                # credential: its prefix alone looks like ordinary displayable prose.
+                from aiohttp import ClientPayloadError
+                from vibe.model_hub_runtime import client as engine_client
+                refusal = b'Denied: fixture-token' if vendor else b'Denied: fixture-key'
+                async def interrupted(content, spool, **_kwargs):
+                    await spool.write_async(await content.readexactly(len(b'Denied: fixture-')))
+                    raise ClientPayloadError('incomplete response')
+                with monkeypatch.context() as patch:
+                    patch.setattr(engine_client, '_read_response_into', interrupted)
+                    partial = (await service.probe_source(source.id, {'model': model_id}))['provider_response']
+                assert partial['reached'] and partial['http_status'] == 403
+                assert partial['body'] is partial['body_format'] is partial['error_message'] is None
+                assert 'fixture-' not in json.dumps(partial)
                 # CPA v8.1.7's ordinary Claude handler rebuilds an upstream text
                 # error as a JSON envelope. Show that envelope, not reconstructed bytes.
                 refusal = {"type": "error", "error": {"type": "permission_error", "message": "Request not allowed"}}

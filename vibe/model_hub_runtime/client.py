@@ -863,6 +863,7 @@ class EngineClient:
                 if source.vendor == "anthropic":
                     claude_rate_limit_headers = _allowed_claude_rate_limit_headers(response.headers)
                 error_body = prelude = _StreamPrelude()
+                display_spool = None
                 try:
                     await asyncio.wait_for(
                         _read_response_into(response.content, error_body, max_bytes=bound),
@@ -876,6 +877,9 @@ class EngineClient:
                         deadline=time.monotonic() + _LOCAL_PROJECTION_TIMEOUT_SECONDS,
                     )
                     payload = await error_body.prefix_async(_ERROR_OBSERVATION_BYTES)
+                    # A partial scalar can be a credential prefix. Only a complete
+                    # read can transfer the spool to the display projection.
+                    display_spool = error_body
                 except (asyncio.TimeoutError, aiohttp.ClientError):
                     payload = b""
                     observed_payload = ProtocolObservation()
@@ -936,7 +940,7 @@ class EngineClient:
                 assert outcome is not None
                 response.close()
                 await session.close()
-                return ended(outcome, error_body)
+                return ended(outcome, display_spool)
 
             first_read_timeout = (
                 None

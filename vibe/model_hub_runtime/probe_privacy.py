@@ -15,6 +15,7 @@ _PRIVATE_FIELD = re.compile(
     '^(?:sub|subject|org|project|workspace|user|users|username|login|id|ids|input|messages|contents|prompt|body|payload|arguments|data)$'
 )
 _TEXT = re.compile(
+    r'[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}|'
     r'@|[{}<>]|://|\b(?:authorization|cookie|bearer|basic\s+\S+|api[-_ ]?key|access[-_ ]?token|refresh[-_ ]?token|'
     r'session[-_ ]?id|account[-_ ]?id|user[-_ ]?id|organization[-_ ]?id)\b|'
     r'\b(?:acct|org|user|proj|sk|rk|pk|ghp|cred|sess|token)[-_]\S+|\b\d{6,}\b|'
@@ -48,7 +49,7 @@ def private_field(name: object) -> bool:
     if not isinstance(name, str):
         return False
     plain = decoded(name)
-    return plain is None or bool(_PRIVATE_FIELD.search(_FIELD.sub('', plain.lower())))
+    return plain is None or http_header(plain) or bool(_PRIVATE_FIELD.search(_FIELD.sub('', plain.lower())))
 
 
 def private_text(value: str, secrets: tuple[str, ...], *, allow_model_spelling: bool = False) -> bool:
@@ -73,7 +74,8 @@ def header_member(key: object, value: object) -> bool:
 
 
 def http_header(value: object) -> bool:
-    return isinstance(value, str) and value.lower().startswith(('x-', 'sec-', 'proxy-', 'set-cookie', 'www-authenticate'))
+    return isinstance(value, str) and (value.lower() in {'location', 'host', 'forwarded', 'referer', 'origin'}
+                                      or value.lower().startswith(('x-', 'sec-', 'proxy-', 'set-cookie', 'www-authenticate')))
 
 
 def header_record(value: dict) -> bool:
