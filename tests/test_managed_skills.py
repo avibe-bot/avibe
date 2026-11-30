@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 import os
 import stat
 import sys
@@ -594,7 +595,7 @@ def test_catalog_paginates_stably_without_exposing_directories(tmp_path: Path) -
         "Load those you choose with `vibe skill load -- <name> [<name> ...]`; "
         "reuse any already loaded in this conversation."
     ) in prompt
-    assert "If the user requests a Skill by exact name, use that Skill." in prompt
+    assert 'Reading or loading a Skill for understanding is fine. Follow a Skill whose loaded content is marked `disable-model-invocation="true"` only when the user explicitly asks to use that Skill. An obvious misspelling counts as an explicit request; ask when unsure.' in prompt
     assert "Before acting on a task covered" not in prompt
     assert "remains in context" not in prompt
     assert "For non-explicit requests, only load Skill names listed here" in prompt
@@ -641,11 +642,13 @@ def test_manual_only_skill_is_loadable_but_not_advertised(tmp_path: Path) -> Non
     assert manual is not None
     assert manual.disable_model_invocation is True
     assert list(catalog_page([manual], 1)[0]) == []
+    assert [skill.name for skill in catalog_page([manual], 1, include_manual=True)[0]] == ["manual"]
     manual_prompt = render_skill_catalog_prompt([manual])
     assert "`vibe skill load -- <name>`" in manual_prompt
     assert (
-        "If the user requests a Skill by exact name, load it with "
-        "`vibe skill load -- <name>` or reuse it if already loaded in this conversation."
+        "Reading or loading a Skill for understanding is fine. Follow a Skill whose loaded content is marked "
+        '`disable-model-invocation="true"` only when the user explicitly asks to use that Skill. '
+        "An obvious misspelling counts as an explicit request; ask when unsure."
     ) in manual_prompt
     assert "Otherwise, do not guess skill names." in manual_prompt
     assert "Consider whether" not in manual_prompt
@@ -657,6 +660,7 @@ def test_manual_only_skill_is_loadable_but_not_advertised(tmp_path: Path) -> Non
     assert loaded is not None
     assert loaded.body == "Manual body\n"
     assert loaded.disable_model_invocation is True
+    assert 'disable-model-invocation="true"' in render_skill_content(loaded)
 
 
 def test_catalog_bounds_descriptions_and_row_bytes(tmp_path: Path) -> None:
@@ -2059,6 +2063,32 @@ def _write_requiring_skill(root: Path, directory: str, name: str, requirement: s
         encoding="utf-8",
     )
     return skill_file
+
+
+def test_cli_catalog_includes_manual_but_excludes_unavailable_skills(tmp_path: Path) -> None:
+    ordinary_file = _write_skill(tmp_path / "skills", "ordinary", "ordinary", "Ordinary")
+    manual_file = tmp_path / "skills" / "manual" / "SKILL.md"
+    manual_file.parent.mkdir()
+    manual_file.write_text(
+        "---\nname: manual\ndescription: Manual\ndisable-model-invocation: true\n---\nBody\n",
+        encoding="utf-8",
+    )
+    ordinary = parse_skill_file(ordinary_file, priority=(1, 0, 1))
+    manual = parse_skill_file(manual_file, priority=(1, 0, 1))
+    assert ordinary is not None and manual is not None
+    unavailable = replace(manual, name="unavailable", availability_disabled=True)
+
+    assert [skill.name for skill in catalog_page([ordinary, manual, unavailable], 1)[0]] == ["ordinary"]
+    assert [
+        skill.name for skill in catalog_page([ordinary, manual, unavailable], 1, include_manual=True)[0]
+    ] == ["manual", "ordinary"]
+    mixed_prompt = render_skill_catalog_prompt([ordinary, manual, unavailable])
+    assert "- ordinary: Ordinary" in mixed_prompt
+    assert "- manual: Manual" not in mixed_prompt
+    assert mixed_prompt.count("## Skills") == 1
+    assert 'disable-model-invocation="true"' in mixed_prompt
+    assert "An obvious misspelling counts as an explicit request" in mixed_prompt
+    assert render_skill_catalog_prompt([unavailable]) == ""
 
 
 def test_builtin_skill_requiring_a_paired_phone_is_listed_only_while_one_is_paired(tmp_path: Path) -> None:
