@@ -2,7 +2,7 @@
 
 A Show event subscription belongs to one page. Route `show.event` and `show.dispatch` by their structured Session ID before serialization or enqueue; keep authorization and shutdown signals as wake-ups only. The Workbench `/api/events` subscription has a different, multi-Session projection and is intentionally unchanged.
 
-A private remote Show connection verifies its own signed cookie, host and canonical current authorization. Stable admission resolves once. If first-use migration creates an authority row or binding during admission, it may resolve once more against that new state. Public and local admissions do not resolve a remote identity. An accepted grant is not shared between connections, even for the same browser. No schema change or cache TTL is involved.
+A private remote Show connection verifies its own signed cookie, host and canonical current authorization. Stable admission resolves once. If first use materializes a binding or claims, or a successful refresh publishes a fresh revision watermark, discard the provisional decision and confirm against the new evidence. Admission and live revalidation each permit at most one such confirmation; continued instability fails closed. Public and local admissions do not resolve a remote identity. An accepted grant is not shared between connections, even for the same browser. No schema change or cache TTL is involved.
 
 | Decision input | Per-connection evidence |
 | --- | --- |

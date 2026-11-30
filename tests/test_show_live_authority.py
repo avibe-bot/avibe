@@ -24,6 +24,10 @@ from vibe.sse_broker import broker
 
 @pytest.fixture
 def session(tmp_path, monkeypatch):
+    # The same fixture instance/subject keys in different isolated databases
+    # aren't one resolver process and must not reuse its recent network result.
+    monkeypatch.setattr(remote, "_AUTHORIZATION_REFRESH_FAILURES", {})
+    monkeypatch.setattr(remote, "_AUTHORIZATION_REFRESH_RESULTS", {})
     permissions_backend_unreachable(monkeypatch)
     config = _paired_config(tmp_path)
     assert remote.binding_is_ready(config)
@@ -317,6 +321,85 @@ async def test_watermark_uses_canonical_effective_revision_without_trusting_regr
         await frames.aclose()
 
 
+@pytest.mark.parametrize(
+    "phase, outcome",
+    [
+        ("admission", "current"),
+        ("first-use", "current"),
+        ("live", "current"),
+        ("live", "changed"),
+        ("live", "revoked"),
+        ("live", "unavailable"),
+    ],
+)
+async def test_successful_refresh_that_renews_watermark_requires_a_fresh_bracket(
+    session, tmp_path, monkeypatch, phase, outcome
+):
+    from tests.test_remote_authorization_revision import _authorization_context_response
+
+    config, cookie = session
+    identity = remote.parse_session_identity(config, cookie)
+    clock = [time.time()]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    fence = ShowFence.remote("live_test", cookie, "alex.avibe.bot") if phase == "live" else None
+    frames = await _stream(fence) if fence else None
+    if frames:
+        assert "connected" in await anext(frames)
+    if phase == "first-use":
+        _other_writer(tmp_path, [("DELETE FROM state_meta WHERE key=?", [auth.INSTANCE_BINDING_STATE_META_KEY])])
+    clock[0] = identity["iat"] + remote.ORGANIZATION_AUTHORIZATION_REFRESH_SECONDS + 1
+    assert remote.current_authorization_revision(config) is None
+
+    def service(_config, _method, _suffix, payload, **kwargs):
+        answer = _authorization_context_response(config, payload, revision=41)
+        if outcome == "changed":
+            answer["vibe_instance_role"] = "viewer"
+        return answer
+
+    backend = Mock(side_effect=service)
+    monkeypatch.setattr(remote, "_device_json_request", backend)
+    resolve = remote.resolve_current_authorization
+
+    def confirm(*args, **kwargs):
+        if calls.call_count == 2 and outcome == "revoked":
+            _other_writer(
+                tmp_path,
+                [
+                    (
+                        "UPDATE remote_access_authorizations SET authorization_state='revoked' WHERE id=?",
+                        [identity["authorization_ref"]],
+                    )
+                ],
+            )
+        result = resolve(*args, **kwargs)
+        if calls.call_count == 2 and outcome == "unavailable":
+            remote._replace_authorization_revision(config, 42)  # one more change inside the confirming bracket
+        return result
+
+    calls = Mock(side_effect=confirm)
+    monkeypatch.setattr(remote, "resolve_current_authorization", calls)
+    try:
+        if frames is None:
+            fence = ShowFence.remote("live_test", cookie, "alex.avibe.bot")
+            frames = await _stream(fence)
+            assert "connected" in await anext(frames)
+        _dispatch("checked-dispatch")
+        frame = await anext(frames)
+        if outcome == "current":
+            assert "checked-dispatch" in frame
+            _dispatch("another-dispatch")
+            assert "another-dispatch" in await anext(frames)
+        else:
+            assert f'"state":"{outcome}"' in frame and "checked-dispatch" not in frame
+            with pytest.raises(StopAsyncIteration):
+                await anext(frames)
+        assert calls.call_count == 2
+        assert backend.call_count == 1
+    finally:
+        if frames:
+            await frames.aclose()
+
+
 async def test_refresh_committing_during_admission_keeps_the_before_snapshot(session, monkeypatch, tmp_path):
     _, cookie = session
     resolve = remote.resolve_current_authorization
@@ -388,8 +471,6 @@ async def test_due_background_refresh_retries_on_backoff_then_recovers_without_r
     remote_clock = Mock(wraps=time)
     remote_clock.monotonic.side_effect = lambda: clock[0]
     monkeypatch.setattr(remote, "time", remote_clock)
-    monkeypatch.setattr(remote, "_AUTHORIZATION_REFRESH_FAILURES", {})
-    monkeypatch.setattr(remote, "_AUTHORIZATION_REFRESH_RESULTS", {})
     remote._replace_authorization_revision(config, 41)
     auth.mark_matching_revision_checked(instance_id="inst_123", authorization_revision=41, checked_at=int(clock[0]))
     finished, allow_recovery = threading.Event(), threading.Event()

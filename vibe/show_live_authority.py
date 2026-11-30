@@ -182,6 +182,15 @@ class ShowFence:
         return fence
 
     def _resolve(self, *, require_page=True, admission=False):
+        # A refresh or first-use bootstrap can publish new durable evidence.
+        # Never adopt a provisional decision across that change. Both cases
+        # share exactly one confirmation, including during a live recheck.
+        for confirming in (False, True):
+            if self._resolve_once(require_page=require_page, admission=admission and not confirming):
+                return
+        raise ValueError("authority changed during confirmation")
+
+    def _resolve_once(self, *, require_page, admission) -> bool:
         from vibe.ui_server import _remote_access_host_allowed, _remote_access_public_host
 
         config_stamp = _stamp(self.config_path)
@@ -219,20 +228,27 @@ class ShowFence:
                 # committed claims and resolve them before its handoff.
                 pass
             elif (
-                before.files == after.files
-                and before.binding == after.binding
+                before.binding == after.binding
                 and result.refreshed
                 and after.record["authorization_state"] == "current"
                 and after.record["id"] == result.payload.get("authorization_ref")
                 and {**identity, **after.record["claims"], "authorization_ref": after.record["id"]} == result.payload
             ):
-                baseline = after
+                if before.files == after.files:
+                    baseline = after
+                elif (
+                    before.files[0] == after.files[0]
+                    and after.files[2] is not None
+                    and after.files[2] == remote._authorization_revision_from_claims(result.payload)
+                ):
+                    # Refresh renewed the watermark. Re-read the cookie, host,
+                    # binding and record under that watermark before any grant.
+                    return False
+                else:
+                    raise ValueError("authority changed during refresh")
+            elif admission and (before.record is None or before.binding is None):
+                return False
             else:
-                if admission and (before.record is None or before.binding is None):
-                    # First use may materialize legacy claims or bootstrap the
-                    # binding. Verify that newly committed state, never attach
-                    # it to the decision that preceded the write.
-                    return self._resolve(require_page=require_page)
                 raise ValueError("authority changed during resolution")
         if self.resolution and (
             self._context(result) != self._context(self.resolution) or self.baseline.binding != after.binding
@@ -243,6 +259,7 @@ class ShowFence:
         self.retry_at = result.live_retry_deadline(decided_at=time.time())
         if time.time() >= self.grant_until:
             raise ShowAccessEnded("unavailable")
+        return True
 
     @staticmethod
     def _context(result):
