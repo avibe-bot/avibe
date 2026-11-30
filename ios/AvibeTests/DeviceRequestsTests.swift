@@ -1319,6 +1319,80 @@ final class DeviceRequestsTests: XCTestCase {
         XCTAssertEqual(lost, .unavailable)
     }
 
+    /// The claim's lease (60 s on the instance) is no bound for a consent: past
+    /// it and before the request's deadline, it is sent.
+    func testAConsentPastTheLeaseButBeforeTheDeadlineIsSent() async throws {
+        let loop = makeLoop()
+        let claim = try connectClaim(loop)
+        let grant = "0123456789abcdef0123456789abcdef"
+        channel.respond = { request in
+            request.path == .consent ? DeviceChannelResponse(status: 200, body: ["grant_id": grant], retryAfter: nil) : Self.ordinary(request)
+        }
+        // The lease ended at 08:00, the request ends at 10:00 (claimBody).
+        clock = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-11-30T09:00:00Z"))
+        XCTAssertTrue(claim.leaseExpiresAt < clock && clock < claim.deadlineAt)
+        // What the handler passes: the proof's 120 s (before the deadline), not the lease.
+        let notAfter = clock.addingTimeInterval(120)
+        let outcome = await loop.reporter.consent(claim, metrics: ["steps"], approval: "a", notAfter: notAfter)
+        XCTAssertEqual(outcome, .granted(grantID: grant))
+        // The deadline still ends it.
+        clock = claim.deadlineAt.addingTimeInterval(1)
+        let late = await loop.reporter.consent(claim, metrics: ["steps"], approval: "a", notAfter: claim.deadlineAt)
+        XCTAssertEqual(late, .notSent)
+    }
+
+    /// The instance redelivers an unchanged offer under the same lease token
+    /// and display_id, its `lease_expires_at` possibly already past: that
+    /// neither prevents the decision from being shown nor opens a second one
+    /// while it is on screen.
+    func testARedeliveredClaimWithAPastLeaseIsShownOnceAndNotAgainWhileOnScreen() async throws {
+        let handler = RecordingHandler()
+        handler.holds = true
+        let loop = makeLoop(handler: handler)
+        // After the lease (08:00), before the request's deadline (10:00).
+        clock = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-11-30T09:00:00Z"))
+        channel.respond = { request in
+            guard request.path == .claim else { return Self.ordinary(request) }
+            // Always the same decision, whatever is excluded: a redelivery.
+            return DeviceChannelResponse(status: 200, body: ["requests": [
+                self.claimBody(id: "dreq_0123456789abcdef0123456789abcdef", operation: "health.connect", lease: "lease-same"),
+            ]], retryAfter: nil)
+        }
+        loop.refresh()
+        try await eventually { handler.claims.count == 1 }
+        XCTAssertEqual(handler.claims[0].displayID, Self.displayID)
+        XCTAssertLessThan(handler.claims[0].leaseExpiresAt, clock, "the lease is already past")
+        // More claims come (the poll goes on) and bring the same decision: not shown again.
+        let before = channel.requests.filter { $0.path == .claim }.count
+        try await eventually { self.channel.requests.filter { $0.path == .claim }.count >= before + 2 }
+        XCTAssertEqual(handler.claims.count, 1, "one sheet for one decision")
+        let exclude = channel.requests.last { $0.path == .claim }?.body?["exclude"] as? [String] ?? []
+        XCTAssertTrue(exclude.contains("lease-same"), "it is excluded while it is on screen")
+        handler.release()
+    }
+
+    /// A decision handed back without an answer is left out for a while even
+    /// when its lease is already past, so a redelivery cannot bring it back at once.
+    func testAHandedBackLeaseThatIsAlreadyPastIsStillLeftOutForAWhile() async throws {
+        let handler = RecordingHandler()
+        let loop = makeLoop(handler: handler)
+        clock = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-11-30T09:00:00Z"))
+        channel.respond = { request in
+            guard request.path == .claim else { return Self.ordinary(request) }
+            // The instance honors the exclusion; the same token and expiry otherwise.
+            let excluded = request.body?["exclude"] as? [String] ?? []
+            return DeviceChannelResponse(status: 200, body: ["requests": excluded.contains("lease-same") ? [] : [
+                self.claimBody(id: "dreq_0123456789abcdef0123456789abcdef", operation: "health.connect", lease: "lease-same"),
+            ]], retryAfter: nil)
+        }
+        loop.refresh()
+        try await eventually { handler.finished == 1 }
+        try await Task.sleep(for: .milliseconds(150))
+        XCTAssertEqual(handler.claims.count, 1, "not claimed again at once")
+        clock = clock.addingTimeInterval(DeviceRequestLoop.heldBackSeconds + 1)
+        try await eventually { handler.claims.count == 2 }
+    }
+
     func testAConsentIsNotSentWithoutARouteOrAfterItsDeadline() async throws {
         let loop = makeLoop()
         let claim = try connectClaim(loop)

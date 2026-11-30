@@ -738,6 +738,16 @@ final class DeviceRequestLoop {
         return await dispatch(exact, still: { [weak self] in self?.isActive() == true })
     }
 
+    /// How long a lease handed back is left out of claims: not past its
+    /// expiry, and a lease already past (the instance redelivers an unchanged
+    /// offer under the same token and expiry) is still left out for a while, so
+    /// it is never claimed again in a loop.
+    private func holdBackUntil(_ claim: DeviceRequestClaim) -> Date {
+        let now = now()
+        let ceiling = now.addingTimeInterval(Self.heldBackSeconds)
+        return claim.leaseExpiresAt > now ? min(claim.leaseExpiresAt, ceiling) : ceiling
+    }
+
     /// The leases `link` issued that a claim to it excludes: running ones
     /// first, then those whose receipt waits to go out, then those held
     /// back. Never another link's.
@@ -793,7 +803,7 @@ final class DeviceRequestLoop {
             } else if let claim = parsed {
                 // Nothing here carries it out: left to its lease, not asked
                 // for again before the lease or the hold-back ends.
-                heldBack[claim.leaseKey] = min(claim.leaseExpiresAt, now().addingTimeInterval(Self.heldBackSeconds))
+                heldBack[claim.leaseKey] = holdBackUntil(claim)
             } else if let token = object["lease_token"] as? String, (1...256).contains(token.utf8.count) {
                 // Leased to this iPhone but not something it can carry out:
                 // left to its lease, and not asked for again meanwhile.
@@ -840,7 +850,7 @@ final class DeviceRequestLoop {
                 // while (it stays this iPhone's lease), then offered again.
                 let settled = (try? self.results.load())?.contains { $0.leaseKey == key } ?? true
                 if !settled {
-                    self.heldBack[key] = min(claim.leaseExpiresAt, self.now().addingTimeInterval(Self.heldBackSeconds))
+                    self.heldBack[key] = self.holdBackUntil(claim)
                 }
             }
         }
