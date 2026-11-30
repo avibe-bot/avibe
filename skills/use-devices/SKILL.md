@@ -28,5 +28,5 @@ vibe device list
 6. On a Mac that lists no `alarm` or `reminder`, Clock and Reminders can
    still be used there through `computer-use`, if the user wants it there.
 
-A callback carries only the request's id and state: run
+A callback carries only id, operation, state and reason: run
 `vibe device request show ID` for the rest.

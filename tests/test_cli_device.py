@@ -104,6 +104,10 @@ def test_success_and_error_use_the_standard_envelope(monkeypatch, capsys):
         ("alarm", {"operation": "alarm.create", "state": "failed", "notified": False}, "It did not happen. Tell"),
         ("alarm", {"operation": "alarm.cancel", "state": "waiting_for_device", "notified": False},
          "Ask the user to open Avibe on My iPhone if they want it removed sooner"),
+        ("alarm", {"operation": "alarm.cancel", "state": "waiting_for_user", "notified": False},
+         "it stays set until the cancel finishes"),
+        ("health", {"operation": "health.connect", "state": "failed", "reason": "link_revoked", "notified": False},
+         "the data on this instance stays"),
         ("alarm", {"operation": "alarm.create", "state": "canceled", "reason": "link_revoked", "notified": False},
          "connection to Avibe ended"),
         ("alarm", {"operation": "alarm.create", "state": "done", "notified": True, "item_state": "unknown",
@@ -151,8 +155,9 @@ def test_create_echoes_the_resolved_clock_time_in_the_device_zone(monkeypatch, c
         ("alarm", "instance_eligibility_unavailable", "legacy_owner_unproven", "if it fails again, tell the user"),
         ("health", "health_read_changed", None, "still arriving on this instance; nothing failed"),
         ("alarm", "device_not_linked", None, "open this instance once in Avibe"),
-        ("alarm", "link_revoked", None, "Do not retry or switch phones"),
-        ("reminder", "app_update_required", None, "update the Avibe App on that iPhone"),
+        ("alarm", "link_revoked", None, "ask before using another linked phone"),
+        ("health", "link_revoked", None, "connected again from a linked phone"),
+        ("reminder", "app_update_required", None, "update the Avibe App on the device"),
         ("reminder", "execution_unknown", None, "Run `vibe device reminder list` before anything else"),
         ("alarm", "a_code_added_later", None, "It did not go through (a_code_added_later)"),
     ],
@@ -203,18 +208,22 @@ def test_refresh_returns_stored_data_with_the_unfinished_refresh(monkeypatch, ca
     assert "say how old it is" in body["refresh"]["next"]
 
 
-def test_health_has_one_source_phone_so_no_command_asks_which(monkeypatch, capsys):
-    """One Health source at a time (Product, 11-30): connect, disconnect and read take no --device."""
+def test_only_health_connect_chooses_a_phone(monkeypatch, capsys):
+    """One Health source at a time: connect asks on a chosen phone; status, read and disconnect take no --device."""
 
     service = FakeService(erase_health={}, disconnect_health={}, create_request=request(
         capability="health", operation="health.connect", state="waiting_for_user", notified=True))
-    for line in ("vibe device health disconnect", "vibe device health disconnect --erase", "vibe device health connect"):
+    for line in ("vibe device health disconnect", "vibe device health disconnect --erase",
+                 "vibe device health connect --device dev_2"):
         run(monkeypatch, capsys, line, service)
     assert [(name, kwargs) for name, _args, kwargs in service.calls] == [
-        ("disconnect_health", {}), ("erase_health", {}), ("create_request", {"wait": 20.0})]
-    for verb in ("read", "connect", "disconnect"):
+        ("disconnect_health", {}), ("erase_health", {}), ("create_request", {"device": "dev_2", "wait": 20.0})]
+    for verb in ("read", "status", "disconnect"):
         with pytest.raises(SystemExit):
             cli.build_parser().parse_args(["device", "health", verb, "--device", "dev_1"])
+    choose = cli_device.next_for_error(cli_device.HEALTH, "device_required", {"candidates": [
+        {"id": "dev_1", "name": "My iPhone"}, {"id": "dev_2", "name": "Work iPhone"}]})
+    assert "dev_2 (Work iPhone)" in choose and "rerun with --device ID" in choose
 
 def test_device_list_says_what_each_device_needs(monkeypatch, capsys):
     service = FakeService(list_devices={"devices": [
@@ -243,6 +252,8 @@ def test_device_list_says_what_each_device_needs(monkeypatch, capsys):
     (["schedule", "create"], "vibe device alarm create"),
     (["schedule", "cancel", "wake-up-0700"], "vibe device alarm cancel ID"),
     (["schedule", "status", "wake-up-0700"], "vibe device alarm list"),
+    (["schedule"], "create is now `vibe device alarm|reminder create`"),
+    (["schedule", "--help"], "create is now `vibe device alarm|reminder create`"),
     (["mobile", "health", "read"], "vibe device health"),
 ])
 def test_removed_commands_fail_with_one_line_naming_vibe_device(monkeypatch, capsys, argv, replacement):
@@ -313,7 +324,9 @@ import re  # noqa: E402
 from pathlib import Path  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
-#: Where the service raises what `vibe device` can receive.
+#: Where the service raises what `vibe device` can receive. When slice C adds the Health service functions
+#: (health_status, health_read, disconnect_health, erase_health), add the file that holds them here, or this
+#: test will not see their codes.
 SERVICE_SOURCES = (
     "core/handlers/devices.py", "core/handlers/device_discovery.py", "storage/device_request_store.py",
     "core/device_channel_contract.py", "storage/device_channel_registry.py", "core/mobile_health_authority.py",
@@ -335,9 +348,36 @@ REASONS = ("user_denied", "permission_denied", "unsupported", "failed", "expired
 OPERATIONS = ("alarm.create", "alarm.cancel", "reminder.create", "reminder.cancel", "health.connect", "health.refresh")
 
 
+def first_argument_codes(text: str, start: int) -> set[str]:
+    """String literals at the top level of a call's first argument: `'a' if x.get('k') else 'b'` gives a and b."""
+
+    codes, depth, index = set(), 0, start
+    while index < len(text):
+        char = text[index]
+        if char in "'\"":
+            close = text.index(char, index + 1)
+            if depth == 0 and re.fullmatch(r"[a-z_]+", text[index + 1:close]):
+                codes.add(text[index + 1:close])
+            index = close + 1
+            continue
+        if char in "([{":
+            depth += 1
+        elif char in ")]}":
+            if depth == 0:
+                break
+            depth -= 1
+        elif char == "," and depth == 0:
+            break
+        index += 1
+    return codes
+
+
 def service_codes() -> set[str]:
-    pattern = re.compile(r"""MobileError\(\s*['"]([a-z_]+)['"]""")
-    codes = {code for source in SERVICE_SOURCES for code in pattern.findall((ROOT / source).read_text())}
+    codes = set()
+    for source in SERVICE_SOURCES:
+        text = (ROOT / source).read_text()
+        for match in re.finditer(r"MobileError\(", text):
+            codes |= first_argument_codes(text, match.end())
     from core.mobile_health_authority import HEALTH_AUTHORITY_REQUIRED
 
     return codes | {HEALTH_AUTHORITY_REQUIRED}
@@ -349,7 +389,8 @@ def assert_filled(text: str) -> None:
 
 def test_every_code_the_service_raises_to_the_cli_has_its_own_next():
     codes = service_codes()
-    assert {"device_required", "item_not_found", "execution_unknown", "instance_eligibility_unavailable"} <= codes
+    assert {"device_required", "item_not_found", "execution_unknown", "instance_eligibility_unavailable",
+            "app_update_required", "device_not_linked"} <= codes  # the last two are one conditional raise
     assert set(NATIVE_ONLY) <= codes, "a native-only code is gone from the service; drop it here"
     for code in sorted(codes - set(NATIVE_ONLY)):
         for capability in (None, *cli_device.CAPABILITIES):
@@ -382,3 +423,35 @@ def test_health_status_and_read_carry_connection_guidance(monkeypatch, capsys):
     assert status["ok"] and "vibe device health connect" in status["next"]
     _code, read, _ = run(monkeypatch, capsys, "vibe device health read --metric hrv", service)
     assert read["ok"] and "Some metrics are not connected yet" in read["next"]
+
+
+@pytest.mark.parametrize(
+    ("kind", "body"),
+    [
+        ("health", {"connected": False}),
+        ("health", {"connected": True, "metrics": {}}),
+        ("health", {"connected": True, "metrics": {"hrv": {"items": [], "confirmation_required": True}}}),
+        ("health", {"metrics": {"steps": {"items": []}}, "refresh": {
+            "capability": "health", "operation": "health.refresh", "state": "waiting_for_device", "notified": False}}),
+        *[("device_list", {"devices": [{"id": "dev_1", "kind": "iphone", "name": "My iPhone", "reach": "none",
+                                        "capabilities": {"alarm": state}}]}) for state in cli_device.CAPABILITY_STATE_NEXT],
+        ("device_list", {"devices": [{"id": "dev_1", "kind": "iphone", "linked": False, "capabilities": {}}]}),
+        ("device_list", {"devices": [{"id": "dev_1", "kind": "iphone", "linked": False, "reason": "link_exists",
+                                      "capabilities": {}}]}),
+        ("device_list", {"devices": [{"id": "dev_1", "kind": "iphone", "update_required": True, "capabilities": {}}]}),
+        ("device_list", {"devices": [{"id": "host", "kind": "host", "host": True, "capabilities": {}}]}),
+        *[("device_items", {"items": [{"id": "dreq_1", "state": state, "fire_at": "2099-01-01T00:00:00Z",
+                                       "time_zone": "UTC"}]}) for state in cli_device.ITEM_STATE_NEXT],
+    ],
+)
+def test_every_body_state_prints_with_a_filled_next(kind, body):
+    shown = cli_device.present(kind, body)
+    texts = [shown.get("next"), *(device.get("next") for device in shown.get("devices", [])),
+             (shown.get("refresh") or {}).get("next")]
+    texts = [text for text in texts if text]
+    if kind == "health" and body.get("connected") is True and not body.get("metrics"):
+        assert not texts
+    else:
+        assert texts
+    for text in texts:
+        assert_filled(text)
