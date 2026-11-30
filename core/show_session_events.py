@@ -17,7 +17,7 @@ from core.services import sessions as workbench_sessions_service
 from storage import messages_service
 from storage import message_deliveries
 from storage.agent_session_rows import reserve_write_lock
-from storage.db import create_sqlite_engine
+from storage.db import create_sqlite_engine, get_cached_sqlite_engine
 from storage.importer import ensure_sqlite_state, resolve_primary_platform_from_config
 from storage.models import agent_sessions, media_objects, show_session_events
 from vibe.i18n import t as i18n_t
@@ -188,14 +188,12 @@ class ShowSessionEventStore:
                 from storage.migrations import run_migrations
 
                 run_migrations(self.db_path)
-        engine = (
-            create_sqlite_engine(self.db_path, read_only=True)
-            if self.read_only else create_sqlite_engine(self.db_path)
-        )
-        object.__setattr__(self, "engine", engine)
+        factory = create_sqlite_engine if self.db_path is not None else get_cached_sqlite_engine
+        object.__setattr__(self, "engine", factory(self.db_path, read_only=self.read_only))
 
     def close(self) -> None:
-        self.engine.dispose()
+        if self.db_path is not None:
+            self.engine.dispose()
 
     def append(
         self,
