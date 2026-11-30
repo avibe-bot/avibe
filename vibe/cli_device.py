@@ -702,6 +702,11 @@ ERROR_NEXT = {
         "The Health data on this instance was written by a newer Avibe, or the phone's App does not match this "
         "one. Tell the user it needs an Avibe update."
     ),
+    # Arrives with the cutover's later PRs (restart hand-over, flip); no service code raises it yet. One text for
+    # every command; never attach it to HEALTH_REFUSED, whose gate runs before parsing.
+    "device_channel_not_ready": (
+        'Avibe was just updated and its device features are not ready yet, so this command did nothing: nothing was sent to a phone and nothing was changed. They start by themselves once the update finishes; run the command again when the user asks, or after Avibe has been restarted. If they do not start, ask the user to restart Avibe. Do not retry in a loop, say anything was set, or use a Task or another way meanwhile.'
+    ),
     HEALTH_REFUSED: "Health was not used. Tell the user to sign in to this Avibe again to use Health.",
     "device_required": (
         "Several devices can do this: {candidates}. Ask the user which one, then rerun with --device ID."

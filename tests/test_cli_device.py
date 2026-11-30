@@ -396,6 +396,11 @@ def service_codes() -> set[str]:
     return codes | {HEALTH_AUTHORITY_REQUIRED}
 
 
+#: Codes the CLI has a text for before any service code raises them (they arrive with later cutover PRs).
+LATER_CODES = {"device_channel_not_ready"}
+NOT_READY_TEXT = 'Avibe was just updated and its device features are not ready yet, so this command did nothing: nothing was sent to a phone and nothing was changed. They start by themselves once the update finishes; run the command again when the user asks, or after Avibe has been restarted. If they do not start, ask the user to restart Avibe. Do not retry in a loop, say anything was set, or use a Task or another way meanwhile.'
+
+
 def assert_filled(text: str) -> None:
     assert text and "{" not in text and "}" not in text and "<" not in text, text
 
@@ -410,6 +415,18 @@ def test_every_code_the_service_raises_to_the_cli_has_its_own_next():
             text = cli_device.next_for_error(capability, code, {})
             assert text != cli_device.GENERIC_ERROR_NEXT.format(code=code), (code, capability and capability.name)
             assert_filled(text)
+
+
+def test_device_channel_not_ready_is_one_text_for_every_command():
+    for code in LATER_CODES:
+        assert code not in NATIVE_ONLY
+    for capability in (None, *cli_device.CAPABILITIES):
+        for fields in ({}, {"reason": "failed"}, {"device": "My iPhone"}):
+            assert cli_device.next_for_error(capability, "device_channel_not_ready", fields) == NOT_READY_TEXT
+    lowered = NOT_READY_TEXT.lower()
+    assert "nothing was sent to a phone and nothing was changed" in lowered
+    assert "is set" not in lowered.replace("say anything was set", "") and "still set" not in lowered
+    assert cli_device.next_for_error(None, cli_device.HEALTH_REFUSED, {}) != NOT_READY_TEXT
 
 
 def test_every_request_state_and_reason_has_a_filled_next():
