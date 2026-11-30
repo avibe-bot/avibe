@@ -63,7 +63,7 @@ def test_alarm_create_list_and_cancel_through_the_real_service(flow, monkeypatch
     proof.pairing_epoch = "retired"
     unavailable = vibe_device("vibe device alarm list")
     assert unavailable["code"] == "instance_eligibility_unavailable"
-    assert "not that no device" in unavailable["next"]
+    assert "does not mean no device" in unavailable["next"]
 
 
 @pytest.mark.parametrize("line", ["vibe device list", "vibe device alarm list"])
@@ -74,3 +74,14 @@ def test_a_build_without_the_device_channel_says_so(monkeypatch, line):
     monkeypatch.setattr(cli_device, "_service", lambda: devices)
     out = vibe_device(line)
     assert (out["ok"], out["code"]) == (False, "not_found") and "needs an Avibe update" in out["next"]
+
+
+def test_cancelling_an_unconfirmed_alarm_withdraws_it(flow, monkeypatch):  # noqa: F811
+    """No removal is needed before the phone set it: the create ends canceled, and the output says so."""
+
+    monkeypatch.setattr(cli_device, "_service", lambda: devices)
+    created = vibe_device("vibe device alarm create --title 'Nap' --at 2099-12-01T13:00 --wait 0")["request"]
+    withdrawn = vibe_device(f"vibe device alarm cancel {created['id']} --wait 0")["request"]
+    assert (withdrawn["operation"], withdrawn["state"]) == ("alarm.create", "canceled")
+    assert withdrawn["next"].startswith("Withdrawn before it was set; nothing is on")
+    assert vibe_device("vibe device alarm list")["items"] == []

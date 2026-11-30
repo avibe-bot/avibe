@@ -90,7 +90,7 @@ class Call:
 # --- alarm and reminder -----------------------------------------------------------
 
 
-def _timed_item(noun: str, *, app: str, example: str, at_help: str, title_help: str):
+def _timed_item(noun: str, *, example: str, at_help: str, title_help: str):
     def add_verbs(verbs) -> None:
         create = verbs.add_parser(
             "create",
@@ -101,8 +101,9 @@ def _timed_item(noun: str, *, app: str, example: str, at_help: str, title_help: 
                 The output echoes the resolved time and zone ("at", "time_zone"): say the
                 date when you confirm it to the user. The {noun} is set only when state
                 is done. The result comes once: in this output if the request has ended,
-                otherwise in one callback to this Session when it ends. Asking again for
-                the same {noun} (same title and time) returns the one that exists.
+                otherwise in one callback to this Session when it ends. Asking again from
+                this conversation for the same {noun} (same title and time) returns the
+                one that exists.
 
                 Example:
                   {example}
@@ -125,8 +126,8 @@ def _timed_item(noun: str, *, app: str, example: str, at_help: str, title_help: 
             description=_para(
                 f"{noun.capitalize()}s Avibe set on the device, from any conversation. state: pending (the user "
                 "has not confirmed), set, canceling, or unknown (the device did not report back; do not "
-                f"say it is set or gone). {noun.capitalize()}s set before Avibe recorded which device made "
-                f"them are not listed; the user deletes those in {app} on the device."
+                f"say it is set or gone). {noun.capitalize()}s Avibe did not set, or set before it recorded the "
+                "device, may not be listed."
             ),
             error_help_command=f"vibe device {noun} list --help",
         )
@@ -137,7 +138,8 @@ def _timed_item(noun: str, *, app: str, example: str, at_help: str, title_help: 
             help=f"Remove {_article(noun)} {noun} Avibe set, or withdraw it before it is confirmed",
             description=_para(
                 f"Remove {_article(noun)} {noun} Avibe set, or withdraw it before the user confirms it. It is "
-                "removed only when the state is done; until the device receives the cancel it stays set."
+                "removed when the state is done, and stays set until the device receives the cancel. A "
+                "request withdrawn before the device set it ends canceled: nothing was set."
             ),
             error_help_command=f"vibe device {noun} cancel --help",
         )
@@ -153,17 +155,23 @@ def _article(noun: str) -> str:
 
 _TIMED_REQUEST_NEXT = {
     "waiting_for_device": (
-        "Ask the user to open Avibe on {device} and confirm. "
+        "Sent to {device}. Ask the user to open Avibe on {device} and confirm. "
         "This Session is called back when it ends; it is not set yet."
     ),
     "waiting_for_device+notified": (
-        "{device} was sent a notification; the user taps it and confirms. "
+        "Sent to {device} as a notification; the user taps it and confirms. "
         "This Session is called back when it ends; it is not set yet."
     ),
     "waiting_for_user": "The user confirms on {device}. This Session is called back when it ends; it is not set yet.",
     "declined": "The user declined on {device}. Do not ask again unless they bring it up.",
+    "create:canceled": "Withdrawn before it was set; nothing is on {device}.",
     "cancel:waiting_for_device": (
-        "It stays set until {device} receives the cancel. This Session is called back when it ends."
+        "It stays set until {device} receives the cancel. Ask the user to open Avibe on {device} if they want "
+        "it removed sooner. This Session is called back when it ends."
+    ),
+    "cancel:waiting_for_device+notified": (
+        "It stays set until {device} receives the cancel; a notification was sent there. This Session is "
+        "called back when it ends."
     ),
     "cancel:expired": (
         "This cancel attempt expired before it started the removal, so the item keeps its state (set or "
@@ -198,9 +206,9 @@ def _execution_unknown(noun: str) -> str:
 
 def _untracked(noun: str, app: str) -> str:
     return (
-        f"Avibe has no record of that {noun}. Check `vibe device {noun} list`; if the one the user means is "
-        f"not there, it was most likely set before Avibe could track it: say so plainly, and that they delete "
-        f"it in {app} on their phone."
+        f"Avibe has no {noun} with that id to cancel (it may already be removed). Check `vibe device {noun} "
+        f"list`. If the {noun} the user means is not listed, it may still exist in {app} on a phone: Avibe "
+        "cannot remove it, and it is deleted there by hand."
     )
 
 
@@ -218,11 +226,11 @@ ALARM = Capability(
           vibe device alarm create --title 'Wake up' --at 2026-12-01T07:00
           vibe device alarm list
           vibe device alarm cancel dreq_81c4
+          vibe device request show dreq_81c4   # one request's state
         """
     ),
     add_verbs=_timed_item(
         "alarm",
-        app="Clock",
         example="vibe device alarm create --title 'Wake up' --at 2026-12-01T07:00",
         at_help="When it rings: 2026-12-01T07:00 (device time) or 2026-12-01T07:00+08:00",
         title_help="Label shown when it rings",
@@ -252,7 +260,6 @@ REMINDER = Capability(
     ),
     add_verbs=_timed_item(
         "reminder",
-        app="Reminders",
         example="vibe device reminder create --title 'Collect the parcel' --at 2026-12-01T19:00",
         at_help="When it is due: 2026-12-01T19:00 (device time) or 2026-12-01T19:00+08:00",
         title_help="What to do, as the user will read it",
@@ -274,7 +281,8 @@ def _health_verbs(verbs) -> None:
         "status",
         help="Connection, allowed metrics, last sync and history reach",
         description=_para(
-            "Whether Health is connected, which metrics the user allowed, when each last synced, and "
+            "Whether Health is connected, the phone it syncs from (one at a time), which metrics the user "
+            "allowed, when each last synced, and "
             "history: {from, complete}. Days before history.from are still arriving while complete is false; "
             "complete means the iPhone reached the oldest data Health gave it. If it is complete and "
             "history.from is about 30 days before the connection, the user may have shared only the past 30 days "
@@ -316,7 +324,8 @@ def _health_verbs(verbs) -> None:
         error_help_command="vibe device health read --help",
     )
     read.add_argument(
-        "--metric", default=",".join(HEALTH_METRICS), help="Comma-separated: " + ", ".join(HEALTH_METRICS)
+        "--metric", default=",".join(HEALTH_METRICS),
+        help="Comma-separated: " + ", ".join(HEALTH_METRICS) + ". Default: all; name only what the question needs"
     )
     window = read.add_mutually_exclusive_group()
     window.add_argument("--period", choices=("today", "yesterday", "last7d", "last30d"), help="Default today")
@@ -340,29 +349,29 @@ def _health_verbs(verbs) -> None:
         help="Ask the user to connect Health on the iPhone",
         description=_para(
             "Ask the user to connect Health. They approve in Avibe on the iPhone, then choose in iOS "
-            "which data to share. It covers every metric not yet connected; asking again while one is "
-            "open returns that request."
+            "which data to share; approving on another phone replaces the current source phone, and the "
+            "data stays. It covers every metric not yet connected; asking again while one is open returns "
+            "that request."
         ),
         error_help_command="vibe device health connect --help",
     )
-    _add_device(connect)
     _add_wait(connect)
 
     disconnect = verbs.add_parser(
         "disconnect",
-        help="Stop syncing from the iPhone; the data stays",
+        help="Stop syncing from the source phone; the data stays",
         description=_para(
-            "Stop syncing Health from the iPhone, the same as turning Health off for it in Settings > "
-            "Devices. The data on this instance stays, with no age limit, across a new or signed-out iPhone."
+            "Stop syncing Health from the current source phone, the same as turning Health off for it in "
+            "Settings > Devices. The data on this instance stays, with no age limit, across a new or "
+            "signed-out iPhone."
         ),
         error_help_command="vibe device health disconnect --help",
     )
-    _add_device(disconnect)
     disconnect.add_argument(
         "--erase",
         action="store_true",
-        help="Instead stop every iPhone and delete the Health data stored on this instance (the Health app "
-        "keeps its own). Only when the user asks to delete it or confirms that. Not with --device",
+        help="Also delete the Health data stored on this instance (the Health app keeps its own). Only when "
+        "the user asks to delete it or confirms that",
     )
 
 
@@ -415,11 +424,9 @@ def _run_health(service, ctx, args):
         return Call("health", service.health_status, (ctx,))
     if verb == "connect":
         return Call("device_request", service.create_request, (ctx, "health.connect", {}),
-                    {"device": args.device, "wait": args.wait}, owes_output=True)
+                    {"wait": args.wait}, owes_output=True)
     if verb == "disconnect":
-        if args.erase:
-            return Call("health", service.erase_health, (ctx,))
-        return Call("health", service.disconnect_health, (ctx,), {"device": args.device})
+        return Call("health", service.erase_health if args.erase else service.disconnect_health, (ctx,))
     names = health_metrics(args.metric)
     window = health_window(args)
     max_age = max_age_seconds(args.max_age)
@@ -463,17 +470,9 @@ HEALTH = Capability(
         ),
     },
     error_next={
-        "erase_is_all_devices": (
-            "--erase stops every iPhone and deletes the Health data on this instance, so it takes no --device. "
-            "To stop one iPhone and keep the data, run `vibe device health disconnect --device ID`."
-        ),
         "health_read_changed": (
             "Run the same read again. If the user is waiting, say that Health history is still arriving on "
             "this instance; nothing failed."
-        ),
-        "not_connected": "Health is not connected. Run `vibe device health connect`; the user approves on the iPhone.",
-        "confirmation_required": (
-            "Some metrics are not connected yet. Run `vibe device health connect`; the others keep syncing."
         ),
         "instance_eligibility_unavailable:legacy_owner_unproven": (
             "Health has to be reconnected, which deletes the Health data on this instance. Ask the user first; "
@@ -496,11 +495,15 @@ _BY_NAME = {capability.name: capability for capability in CAPABILITIES}
 
 REQUEST_NEXT = {
     "waiting_for_device": (
-        "{device} has not received it yet. This Session is called back when it ends; it has not happened yet."
+        "Sent to {device}, which has not received it yet. This Session is called back when it ends; it has not "
+        "happened yet."
     ),
     "waiting_for_user": "The user answers on {device}. This Session is called back when it ends.",
-    "failed": "It did not happen ({reason}). Tell the user; do not try another device or a Task instead.",
+    "failed": "It did not happen. Tell the user; do not try another device or a Task instead.",
+    "failed+reason": "It did not happen ({reason}). Tell the user; do not try another device or a Task instead.",
     "expired": "Nobody answered in time. Tell the user; ask again only if they want.",
+    "declined": "The user declined on {device}. Do not ask again unless they bring it up.",
+    "canceled": "Withdrawn before {device} acted on it; nothing changed there.",
 }
 
 #: Why a signed-in iPhone cannot take requests yet (docs/plans/device-channel.md,
@@ -525,6 +528,15 @@ REASON_NEXT = {
         "switch phones. If they want it back, they sign in to this instance in Avibe on that iPhone."
     ),
     "permission_denied": "iOS does not allow Avibe this on {device}. The user can allow it in iOS Settings > Avibe.",
+    "unsupported": "{device} cannot do this on its iOS version. Tell the user; do not try another device or a Task.",
+    "stale_context": (
+        "{device} turned it down because it changed since it was asked (for example the account on the phone). "
+        "Tell the user; ask again only if they want."
+    ),
+    "protected_data_unavailable": (
+        "{device} was locked, so iOS did not let Avibe read Health. Use the stored data and say how old it is."
+    ),
+    "capability_unavailable": "Health is not available on {device}. Tell the user.",
 }
 
 _UNAVAILABLE = (
@@ -535,7 +547,7 @@ _UNAVAILABLE = (
 #: The Health gate (#4559) refuses only an invalid or unbound remote identity (owner, 11-30: a
 #: member's Agent uses Health exactly as the owner's). Raised with no details; the answer does not
 #: differ by whether Health is connected. Sentence from Product (11-30, final).
-HEALTH_REFUSED = "health_owner_session_required"
+HEALTH_REFUSED = "health_sign_in_required"
 
 #: Codes whose output also carries a fixed ``error`` sentence for the user, and nothing else.
 ERROR_SENTENCE = {HEALTH_REFUSED: "Sign in to this Avibe again to use Health."}
@@ -548,8 +560,27 @@ ERROR_NEXT = {
     "device_required": "Several devices can do this: {candidates}. Ask the user which one, then add --device ID.",
     "device_unavailable": (
         "No linked device can do this now (none linked, switched off in Settings > Devices, or not this "
-        "kind). Run `vibe device list` and tell the user what it shows; do not pick another device yourself."
+        "kind). Run `vibe device list` and tell the user what it shows; do not pick another device or a Task."
     ),
+    "execution_unknown": (
+        "Avibe could not confirm whether this took effect. Before anything else, check it: `vibe device request "
+        "show ID` if you have an id, otherwise the list for this kind (or `vibe device health status`). Never "
+        "repeat a create until that shows it did not take effect."
+    ),
+    "invalid_payload": (
+        "--title or --time-zone is not accepted (title 1-200 characters, no line breaks; zone an IANA name "
+        "such as Europe/London). Nothing was created; fix it and run again."
+    ),
+    "instance_not_eligible": (
+        "This instance is not signed in to Avibe Cloud or is being reset, so no device is available. Tell the user."
+    ),
+    "invalid_operation": "This Avibe cannot do that yet. Tell the user it needs an Avibe update.",
+    # Raised only by Health; shared here so the code has a text wherever it surfaces.
+    "not_connected": "Health is not connected. Run `vibe device health connect`; the user approves on the iPhone.",
+    "confirmation_required": (
+        "Some metrics are not connected yet. Run `vibe device health connect`; the others keep syncing."
+    ),
+    "unsupported_metric": "Use metrics from: " + ", ".join(HEALTH_METRICS) + ".",
     "request_not_found": (
         "Avibe has no request {request_id}. Check the id against the output that gave it; a list command such "
         "as `vibe device alarm list` shows what is set."
@@ -564,11 +595,18 @@ ERROR_NEXT = {
     ),
     "time_zone_offset_mismatch": "The offset in --at does not match --time-zone. Pass only one of them.",
     "fire_time_in_past": "That time has passed. Check the date with the user.",
-    "session_not_found": "Run this from the conversation that asked for it; this Session cannot use it.",
-    "instance_access_forbidden": "Only the owner's own Agents can use the owner's devices. Tell the user.",
+    "session_not_found": (
+        "This conversation can no longer use device commands (archived, or not available to this account). "
+        "Tell the user."
+    ),
+    "instance_access_forbidden": (
+        "This account cannot use devices on this instance (it needs Editor access here, and must be signed in "
+        "to this instance). Tell the user; do not retry or try another way."
+    ),
     "instance_eligibility_unavailable": (
         "Avibe could not check its devices just now, so this command did nothing: nothing new was sent and "
-        "nothing changed. Try again in a minute; this is a passing problem, not that no device can do it."
+        "nothing changed. Try again in a minute; if it fails again, tell the user. It does not mean no device "
+        "can do it."
     ),
     "registry_unavailable": _UNAVAILABLE,
     "private_storage_unavailable": _UNAVAILABLE,
@@ -583,6 +621,13 @@ ERROR_NEXT = {
         "This Avibe version does not offer device commands. Tell the user it needs an Avibe update; do not "
         "fall back to other commands."
     ),
+}
+
+#: Guidance on an ``alarm list`` / ``reminder list`` body when an item is in one of these states.
+ITEM_STATE_NEXT = {
+    "pending": "pending: the user has not confirmed it yet.",
+    "canceling": "canceling: a cancel is on its way; it is not removed yet.",
+    "unknown": "unknown: the device did not report back; do not say it is set or gone.",
 }
 
 #: Guidance attached to a device in ``vibe device list`` for each capability state.
@@ -614,16 +659,23 @@ def next_for_request(capability: Capability | None, request: dict) -> str | None
         )
     own = capability.request_next if capability else {}
     action = str(request.get("operation", "")).rpartition(".")[2]
+    notified = bool(request.get("notified"))
     template = (
         REASON_NEXT.get(reason)
+        or (notified and own.get(f"{action}:{state}+notified"))
         or own.get(f"{action}:{state}")
-        or (request.get("notified") and own.get(f"{state}+notified"))
+        or (notified and own.get(f"{state}+notified"))
         or own.get(state)
+        or (reason and REQUEST_NEXT.get(f"{state}+reason"))
         or REQUEST_NEXT.get(state)
     )
     if template is None:
         return None
     return template.format_map(_Fields(request))
+
+
+#: For a code this module has no text for; tests/test_cli_device.py fails if a known code lands here.
+GENERIC_ERROR_NEXT = "It did not go through ({code}). Tell the user; do not try another device, capability or a Task."
 
 
 def next_for_error(capability: Capability | None, code: str, fields: dict) -> str:
@@ -633,7 +685,7 @@ def next_for_error(capability: Capability | None, code: str, fields: dict) -> st
         (reason and own.get(f"{code}:{reason}"))
         or own.get(code)
         or ERROR_NEXT.get(code)
-        or "It did not go through ({code}). Tell the user; do not try another device, capability or a Task."
+        or GENERIC_ERROR_NEXT
     )
     return template.format_map(_Fields({"code": code, **fields}))
 
@@ -641,9 +693,6 @@ def next_for_error(capability: Capability | None, code: str, fields: dict) -> st
 def refuse_combination(args) -> dict | None:
     """Refusals the parser cannot express with a useful ``next``; None when the arguments stand."""
 
-    if getattr(args, "device_command", None) == "health" and getattr(args, "device_verb", None) == "disconnect":
-        if args.erase and args.device:
-            return error_payload("erase_is_all_devices", next_for_error(HEALTH, "erase_is_all_devices", {}))
     wait = getattr(args, "wait", None)
     if wait is not None and not (0 <= wait <= MAX_WAIT):  # also refuses nan
         return error_payload("invalid_wait", next_for_error(None, "invalid_wait", {}))
@@ -666,13 +715,14 @@ def error_payload(code: str, next_text: str, **facts) -> dict:
 
 
 class _Fields(dict):
+    #: Words for a fact the service left out; any other missing name shows as <name>, which tests reject.
+    DEFAULTS = {"device": "the device", "request_id": "ID", "candidates": "see `vibe device list`"}
+
     def __missing__(self, key):
-        if key == "device":
-            return "the device"
-        return key
+        return self.DEFAULTS.get(key, f"<{key}>")
 
     def __getitem__(self, key):
-        value = super().__getitem__(key) if key in self else self.__missing__(key)
+        value = super().__getitem__(key) if key in self and dict.get(self, key) is not None else self.__missing__(key)
         if key == "candidates" and isinstance(value, list):
             return ", ".join(f"{item.get('id')} ({item.get('name')})" for item in value) or "see `vibe device list`"
         return value
@@ -686,10 +736,11 @@ _ROOT_EPILOG = _text(
     waiting_for_device and waiting_for_user to done, declined, failed, expired
     or canceled. Only done means it happened. The result comes once: in the
     output if the request has ended, otherwise in one callback to this Session
-    when it ends. Every state
-    that is not final, and every error, has "next": the command to run or what
-    to tell the user. `vibe device alarm --help` (or reminder, health) explains
-    that capability.
+    when it ends. The callback carries only id, operation, state and reason:
+    run `vibe device request show ID` for the rest. Unfinished results and
+    errors carry "next": the command to run or what to tell the user.
+    `vibe device alarm --help` (or reminder, health) lists its commands, and
+    each command's --help says what its output means.
 
     Examples:
       vibe device list
@@ -754,14 +805,16 @@ def add_device_parser(subparsers) -> None:
     )
     verbs = request.add_subparsers(dest="device_verb", metavar="{show,wait,cancel}")
     verbs.required = True
-    _add_request_id(verbs.add_parser("show", help="Show its current state"))
-    wait = verbs.add_parser("wait", help="Wait for it to end")
+    _add_request_id(verbs.add_parser("show", help="Show its current state",
+                                     error_help_command="vibe device request show --help"))
+    wait = verbs.add_parser("wait", help="Wait for it to end", error_help_command="vibe device request wait --help")
     _add_request_id(wait)
     wait.add_argument("--wait", type=float, default=30.0, metavar="S", help="Seconds to wait (default 30)")
     _add_request_id(
         verbs.add_parser(
             "cancel",
             help="Withdraw it before it ends; a set alarm or reminder is removed with its own cancel",
+            error_help_command="vibe device request cancel --help",
         )
     )
 
@@ -872,7 +925,11 @@ def present(kind: str, body: dict) -> dict:
             for key, value in body.items()
         }
     if kind == "device_items":
-        return {**body, "items": [_with_local_time(item) for item in body.get("items", [])]}
+        items = [_with_local_time(item) for item in body.get("items", [])]
+        shown = {**body, "items": items}
+        states = {item.get("state") for item in items}
+        texts = [text for state, text in ITEM_STATE_NEXT.items() if state in states]
+        return {**shown, "next": " ".join(texts)} if texts else shown
     if kind == "health":
         return present_health(body)
     if kind == "device_list":
@@ -959,13 +1016,17 @@ def leaf_paths(parser_class) -> list[tuple[str, ...]]:
 
 # --- removed commands -------------------------------------------------------------
 
-#: Removed in the release that added ``vibe device``; drop after one release.
+#: Removed in the release that added ``vibe device``; drop after one release. Keyed by command and verb.
 _REMOVED = {
-    "schedule": (
-        "`vibe schedule` was removed. Use `vibe device alarm create --title 'Wake up' --at 2026-12-01T07:00` "
-        "or `vibe device reminder create ...`; `vibe device alarm list` shows what is set."
+    ("schedule", "create"): (
+        "`vibe schedule create` was removed. Use `vibe device alarm create --title 'Wake up' --at "
+        "2026-12-01T07:00`, or `vibe device reminder create` for a reminder."
     ),
-    "mobile": (
+    ("schedule", None): (
+        "`vibe schedule status|cancel` was removed. Use `vibe device alarm list` or `vibe device reminder list` "
+        "(the old operation id is the item id), and `vibe device alarm cancel ID` or `vibe device reminder cancel ID`."
+    ),
+    ("mobile", None): (
         "`vibe mobile` was removed. Use `vibe device health read|status|connect|disconnect` (revoke is now "
         "`disconnect --erase`) and `vibe device request show|wait ID`."
     ),
@@ -975,5 +1036,7 @@ _REMOVED = {
 def removed_command_error(argv: list[str]) -> dict | None:
     """The one-line error a removed top-level command prints, or None."""
 
-    message = _REMOVED.get(argv[0]) if argv else None
+    if not argv:
+        return None
+    message = _REMOVED.get((argv[0], argv[1] if len(argv) > 1 else None)) or _REMOVED.get((argv[0], None))
     return None if message is None else error_payload("command_removed", message)

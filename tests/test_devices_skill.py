@@ -61,6 +61,9 @@ def test_devices_skill_commands_parse_and_stay_thin():
         assert parser.parse_args(shlex.split(command)[1:]).command == "device"
     for capability in re.findall(r"`vibe device (\w+) --help`", text):
         assert capability in {"alarm", "reminder", "health"}
+    # The rules only the Skill carries: a later trim must not drop them.
+    for rule in ("`device_required`", "Harness Task", "Read only what the", "`use-avibe-harness`", "computer-use"):
+        assert rule in text, rule
 
 
 def test_device_commands_keep_the_floors_of_the_commands_they_replace():

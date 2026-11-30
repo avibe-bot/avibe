@@ -85,7 +85,7 @@ def test_health_storage_entry_points_refuse_even_with_a_live_service_proof(store
         ):
             with pytest.raises(MobileError) as refused:
                 operation()
-            assert (refused.value.code, refused.value.status, refused.value.details) == ('health_owner_session_required', 403, None)
+            assert (refused.value.code, refused.value.status, refused.value.details) == ('health_sign_in_required', 403, None)
     with store.transaction(read_only=True) as db:
         assert list(db.execute('SELECT id FROM accesses')) == previous
         assert db.execute('SELECT count(*) FROM health_days').fetchone()[0] > 0

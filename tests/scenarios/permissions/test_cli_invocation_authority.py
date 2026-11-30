@@ -167,7 +167,7 @@ def _refusal(capsys) -> dict:
 
 
 _HEALTH_REFUSAL = {
-    "schema_version": 1, "ok": False, "kind": "error", "code": "health_owner_session_required",
+    "schema_version": 1, "ok": False, "kind": "error", "code": "health_sign_in_required",
     "error": "Sign in to this Avibe again to use Health.",
     "next": "Health was not used. Tell the user to sign in to this Avibe again to use Health.",
 }
@@ -327,7 +327,7 @@ def test_permissions_026_health_explicit_context_matches_current_binding_kind():
         require_health_authority(account(None))
         with pytest.raises(MobileError) as denied:
             require_health_authority(account('personal'))
-        assert (denied.value.code, denied.value.status, denied.value.details) == ('health_owner_session_required', 403, None)
+        assert (denied.value.code, denied.value.status, denied.value.details) == ('health_sign_in_required', 403, None)
 
 
 def test_permissions_026_health_admits_only_a_context_with_a_recognized_role():
@@ -348,11 +348,11 @@ def test_permissions_026_health_admits_only_a_context_with_a_recognized_role():
     ):
         with pytest.raises(MobileError) as denied:
             require_health_authority(context)
-        assert (denied.value.code, denied.value.status, denied.value.details) == ('health_owner_session_required', 403, None)
+        assert (denied.value.code, denied.value.status, denied.value.details) == ('health_sign_in_required', 403, None)
         # The store guards apply the same rule to an already constructed invocation context.
         with invocation_authority(context), pytest.raises(MobileError) as guarded:
             store.status()
-        assert guarded.value.code == 'health_owner_session_required'
+        assert guarded.value.code == 'health_sign_in_required'
 
 
 def test_permissions_026_kindless_organization_owner_without_binding_cannot_erase(invoke, capsys):
