@@ -8,11 +8,10 @@ from fastapi import WebSocket, WebSocketDisconnect
 from starlette.responses import Response, StreamingResponse
 from starlette.websockets import WebSocketState
 
-# Only the exact literal text frame "ping" is admitted on ping-enabled sockets;
-# bounding length avoids scanning arbitrary payloads before rejecting with 1008.
+# Only the exact literal text frame "ping" is admitted on ping-enabled sockets.
 _PING_FRAME = "ping"
-_PING_MAX_LENGTH = 8
 _DEFAULT_PING_MIN_INTERVAL_S = 1.0
+_now: Callable[[], float] = time.monotonic
 
 
 class EventStreamResponse(StreamingResponse):
@@ -31,6 +30,7 @@ async def stream_event_response(
     *,
     ping_reply_frame: str | None = None,
     ping_min_interval_s: float = _DEFAULT_PING_MIN_INTERVAL_S,
+    clock: Callable[[], float] | None = None,
 ) -> None:
     """Keep HTTP admission, filtering and replay in the original route owner."""
     if (await websocket.receive())["type"] != "websocket.connect":
@@ -72,6 +72,7 @@ async def stream_event_response(
     async def wait_for_disconnect() -> None:
         nonlocal close_code
         last_ping_at = float("-inf")
+        now_fn = clock or _now
         while True:
             message = await websocket.receive()
             if message["type"] == "websocket.disconnect":
@@ -82,11 +83,10 @@ async def stream_event_response(
                 and message["type"] == "websocket.receive"
                 and message.get("bytes") is None
                 and isinstance(text, str)
-                and len(text) <= _PING_MAX_LENGTH
                 and text == _PING_FRAME
             ):
                 if accepted.is_set():
-                    now = time.monotonic()
+                    now = now_fn()
                     if now - last_ping_at >= ping_min_interval_s:
                         last_ping_at = now
                         async with send_lock:

@@ -325,7 +325,7 @@ def test_workbench_socket_advertises_ping_and_answers_rate_limited_ping(monkeypa
 
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     clock = [100.0]
-    monkeypatch.setattr(event_websocket.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(event_websocket, "_now", lambda: clock[0])
 
     # Legacy HTTP SSE cannot receive client frames, so it must not advertise ping.
     assert '"ping":true' not in ui_server._workbench_event_connected_frame(1)
@@ -348,13 +348,17 @@ def test_workbench_socket_advertises_ping_and_answers_rate_limited_ping(monkeypa
         assert reply.startswith("event: heartbeat\n")
         assert '"interval_ms":' in reply
 
-        # A second "ping" inside the 1s rate-limit window is silently ignored
-        # (no reply, socket stays open and keeps delivering live events).
+        # A second "ping" inside the 1s rate-limit window is silently ignored:
+        # publish two ordered marker events and assert neither is preceded or
+        # interleaved by an extra heartbeat reply.
         clock[0] += 0.2
         socket.send_text("ping")
         broker.publish("projects.changed", {})
-        next_frame = socket.receive_text()
-        assert "event: projects.changed" in next_frame
+        broker.publish("bots.changed", {"handle": "marker"})
+        first_marker = socket.receive_text()
+        second_marker = socket.receive_text()
+        assert "event: projects.changed" in first_marker
+        assert "event: bots.changed" in second_marker
 
         # Once the rate-limit interval elapses, "ping" is answered again.
         clock[0] += 1.0
@@ -362,6 +366,50 @@ def test_workbench_socket_advertises_ping_and_answers_rate_limited_ping(monkeypa
         second_reply = socket.receive_text()
         assert second_reply.startswith("event: heartbeat\n")
     assert broker.subscriber_count() == before
+
+
+@pytest.mark.asyncio
+async def test_pre_accept_ping_is_ignored_without_sending():
+    allow_response = asyncio.Event()
+    incoming = asyncio.Queue()
+    incoming.put_nowait({"type": "websocket.connect"})
+    incoming.put_nowait({"type": "websocket.receive", "text": "ping"})
+    sent = []
+    clock = [10.0]
+
+    async def frames():
+        yield ": connected\n\n"
+        incoming.put_nowait({"type": "websocket.disconnect", "code": 1000})
+
+    async def response():
+        await allow_response.wait()
+        return StreamingResponse(frames(), media_type="text/event-stream")
+
+    async def send(message):
+        sent.append(message)
+
+    socket = WebSocket({"type": "websocket", "path": "/api/events"}, incoming.get, send)
+    task = asyncio.create_task(
+        stream_event_response(
+            socket,
+            response,
+            ping_reply_frame='event: heartbeat\ndata: {"interval_ms":15000}\n\n',
+            clock=lambda: clock[0],
+        )
+    )
+    # Yield so wait_for_disconnect consumes the pre-accept "ping" while
+    # send_response is still parked before websocket.accept().
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert sent == []
+    allow_response.set()
+    await task
+    assert [m["type"] for m in sent[:2]] == ["websocket.accept", "websocket.send"]
+    assert sent[1]["text"] == ": connected\n\n"
+    assert not any(
+        m["type"] == "websocket.send" and "event: heartbeat" in m.get("text", "")
+        for m in sent
+    )
 
 
 @pytest.mark.parametrize("payload", ["PING", "ping ", "x" * 20, '{"type":"ping"}', b"ping"])

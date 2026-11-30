@@ -3,8 +3,17 @@ export type WorkbenchEventConnectionState = 'connected' | 'reconnecting';
 export const WORKBENCH_EVENT_RETRY_INITIAL_MS = 1_000;
 export const WORKBENCH_EVENT_RETRY_MAX_MS = 15_000;
 export const WORKBENCH_EVENT_OPEN_TIMEOUT_MS = 20_000;
-/** How long a kept stream has to answer a wake liveness ping (or grace past the next heartbeat). */
+/**
+ * First wake-liveness ping window (send ONE retry ping at 3 s if no heartbeat
+ * arrived yet) and grace past the next scheduled heartbeat on the no-ping
+ * fallback.
+ */
 export const WORKBENCH_EVENT_WAKE_PROOF_MS = 3_000;
+/** Extra wait after the 3 s retry ping before recycling a silent WS (5 s total). */
+export const WORKBENCH_EVENT_WAKE_PROOF_RETRY_MS = 2_000;
+/** Total wake-liveness deadline for a pinged WS (3 s retry + 2 s = 5 s). */
+export const WORKBENCH_EVENT_WAKE_PROOF_TOTAL_MS =
+  WORKBENCH_EVENT_WAKE_PROOF_MS + WORKBENCH_EVENT_WAKE_PROOF_RETRY_MS;
 /**
  * Minimum spacing after the last sent wake ping (or its reply) before sending
  * another `"ping"`, kept safely above the server's 1 s per-socket rate limit so
