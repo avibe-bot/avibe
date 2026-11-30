@@ -2499,7 +2499,7 @@ def test_show_entry_status_restores_actual_panel_without_mutating_installed_file
         f["js"]("window.dispatchEvent(new Event('avibe:show-share-open'));return true;", show)
 
     def button(name):
-        return "[...document.querySelectorAll('button')].some(b=>b.textContent.trim()===" + json.dumps(name) + "&&!b.disabled)"
+        return "[...document.querySelectorAll('[role=dialog][data-state=open] button')].some(b=>b.textContent.trim()===" + json.dumps(name) + "&&!b.disabled)"
 
     def read_status(session="fixture-session", label=runtime):
         return f["js"]("try {return await window.__TAURI_INTERNALS__.invoke('desktop_show_status',"
@@ -2525,13 +2525,20 @@ def test_show_entry_status_restores_actual_panel_without_mutating_installed_file
     assert read_status("other-show", show) == {"error": "forbidden"}
     assert read_status("foo%bar") == {"error": "invalid_request"}
     toggle()
-    w1_dom(f, "!document.querySelector('[role=dialog]')", show)
+    # Hidden WebViews can retain the closed Radix exit-animation DOM. Observe
+    # its real state, not animation removal or a longer wait.
+    w1_dom(f, "!document.querySelector('[role=dialog][data-state=open]')", show)
+    closed = f["js"]("return [...document.querySelectorAll('[role=dialog]')].map(e=>e.dataset.state);", show)
+    (f["root"] / "closed-panel-state.json").write_text(json.dumps(closed))
     toggle()
     w1_dom(f, button("Show in Finder"), show)
     assert f["js"]("return document.body.innerText.includes('Installed');", show)
     # The loaded product page, not a persisted JavaScript boolean, restores it.
     f["js"]("window.statusOldDocument=true;return true;", show)
     f["send"](action="eval", label=show, script="location.reload();")
+    # Wait on the native load notification. A fixture-result navigation from
+    # an immediate JS poll would cancel the just-requested reload.
+    f["wait"]("page_load", lambda event: event["label"] == show and event["finished"])
     w1_dom(f, "!window.statusOldDocument && Boolean(document.querySelector('[data-native-share-anchor] button'))", show)
     toggle()
     w1_dom(f, button("Show in Finder"), show)
@@ -2554,13 +2561,13 @@ def test_show_entry_status_restores_actual_panel_without_mutating_installed_file
     info.write_bytes(original_info)
     assert read_status() == {"installed": True}
     toggle()
-    w1_dom(f, "!document.querySelector('[role=dialog]')", show)
+    w1_dom(f, "!document.querySelector('[role=dialog][data-state=open]')", show)
     shutil.rmtree(application)  # Only the exact app this fixture just installed.
     deleted_receipt = snapshot([record])
     assert read_status() == {"installed": False}
     toggle()
     w1_dom(f, button("Install as App"), show)
-    assert not f["js"]("return document.body.innerText.includes('Installed');", show)
+    assert not f["js"]("return document.querySelector('[role=dialog][data-state=open]').innerText.includes('Installed');", show)
     assert snapshot([record]) == deleted_receipt and not application.exists()
     (f["root"] / "status-result.json").write_text(json.dumps({
         "installed_file_count": len(installed_files), "reads_unchanged": True,

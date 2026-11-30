@@ -28,7 +28,7 @@ it('offers installation only when the native receiver advertises it', () => {
 it('sends only a Show identifier and reveals the installed entry on the next explicit action', async () => {
   const invoke = vi.fn(async (command: string) => ({ installed: command === 'desktop_show_install' }));
   Object.assign(window, { __AVIBE_DESKTOP_SHOW_ENTRY__: 1, __TAURI_INTERNALS__: { invoke } });
-  render(<I18nextProvider i18n={i18n}><ShowPageMacAppEntry sessionId="private-show" /></I18nextProvider>);
+  render(<I18nextProvider i18n={i18n}><ShowPageMacAppEntry open sessionId="private-show" /></I18nextProvider>);
   fireEvent.click(await screen.findByRole('button', { name: 'Install as App' }));
   await screen.findByRole('button', { name: 'Show in Finder' });
   expect(invoke).toHaveBeenCalledWith('desktop_show_status', { request: { sessionId: 'private-show' } });
@@ -47,7 +47,7 @@ it('keeps a failed native install retryable without claiming success', async () 
     throw new Error('entry_instance_mismatch');
   });
   Object.assign(window, { __AVIBE_DESKTOP_SHOW_ENTRY__: 1, __TAURI_INTERNALS__: { invoke } });
-  render(<I18nextProvider i18n={i18n}><ShowPageMacAppEntry sessionId="s" /></I18nextProvider>);
+  render(<I18nextProvider i18n={i18n}><ShowPageMacAppEntry open sessionId="s" /></I18nextProvider>);
   fireEvent.click(await screen.findByRole('button', { name: 'Install as App' }));
   await screen.findByRole('alert');
   expect(screen.getByRole('button', { name: 'Install as App' }).hasAttribute('disabled')).toBe(false);
@@ -56,8 +56,9 @@ it('keeps a failed native install retryable without claiming success', async () 
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
-  const promise = new Promise<T>(done => { resolve = done; });
-  return { promise, resolve };
+  let reject!: (reason: Error) => void;
+  const promise = new Promise<T>((done, fail) => { resolve = done; reject = fail; });
+  return { promise, resolve, reject };
 }
 
 it('keeps a read failure distinct from missing, and retries only the read', async () => {
@@ -65,7 +66,7 @@ it('keeps a read failure distinct from missing, and retries only the read', asyn
   const install = vi.fn().mockResolvedValue(undefined);
   render(<I18nextProvider i18n={i18n}>
     <MacShowAppActionsContext.Provider value={{ supported: true, status, install }}>
-      <ShowPageMacAppEntry sessionId="show-a" />
+      <ShowPageMacAppEntry open sessionId="show-a" />
     </MacShowAppActionsContext.Provider>
   </I18nextProvider>);
   await screen.findByRole('alert');
@@ -84,7 +85,7 @@ it.each(['show', 'instance'])('ignores an old %s query even after the new target
   const actions = { supported: true, status, install };
   const content = (session: string, instance: string) => <I18nextProvider i18n={i18n}>
     <MacShowAppActionsContext.Provider value={actions}>
-      <ShowPageMacAppEntry key={JSON.stringify([session, instance])} sessionId={session} />
+      <ShowPageMacAppEntry open key={JSON.stringify([session, instance])} sessionId={session} />
     </MacShowAppActionsContext.Provider>
   </I18nextProvider>;
   const view = render(content('show-a', 'instance-a'));
@@ -104,7 +105,7 @@ it('does not project a late installation completion onto another target', async 
     install: vi.fn(() => oldInstall.promise) };
   const content = (session: string) => <I18nextProvider i18n={i18n}>
     <MacShowAppActionsContext.Provider value={actions}>
-      <ShowPageMacAppEntry sessionId={session} />
+      <ShowPageMacAppEntry open sessionId={session} />
     </MacShowAppActionsContext.Provider>
   </I18nextProvider>;
   const view = render(content('show-a'));
@@ -114,4 +115,110 @@ it('does not project a late installation completion onto another target', async 
   await act(async () => { oldInstall.resolve(); });
   expect(screen.queryByText('Installed')).toBeNull();
   expect(screen.getByRole('button', { name: 'Install as App' })).toBeTruthy();
+});
+
+it('reads on visibility and each reopen while retaining the same component', async () => {
+  let nativeInstalled = false;
+  const status = vi.fn(async () => nativeInstalled);
+  const install = vi.fn(async () => { nativeInstalled = true; });
+  const actions = { supported: true, status, install };
+  const content = (open: boolean) => <I18nextProvider i18n={i18n}>
+    <MacShowAppActionsContext.Provider value={actions}>
+      <ShowPageMacAppEntry sessionId="show-a" open={open} />
+    </MacShowAppActionsContext.Provider>
+  </I18nextProvider>;
+  const view = render(content(false));
+  expect(status).not.toHaveBeenCalled();
+  view.rerender(content(true));
+  fireEvent.click(await screen.findByRole('button', { name: 'Install as App' }));
+  await screen.findByText('Installed');
+  view.rerender(content(false));
+  expect(status).toHaveBeenCalledTimes(1);
+  view.rerender(content(true));
+  await screen.findByRole('button', { name: 'Show in Finder' });
+  expect(status).toHaveBeenCalledTimes(2);
+  view.rerender(content(false));
+  nativeInstalled = false;
+  view.rerender(content(true));
+  await screen.findByRole('button', { name: 'Install as App' });
+  expect(screen.queryByText('Installed')).toBeNull();
+  expect(status).toHaveBeenCalledTimes(3);
+  expect(install).toHaveBeenCalledTimes(1);
+});
+
+it.each(['success', 'failure'])('ignores a closed panel read ending in %s after reopening', async (result) => {
+  const oldRead = deferred<boolean>();
+  const actions = { supported: true,
+    status: vi.fn().mockImplementationOnce(() => oldRead.promise).mockResolvedValue(true),
+    install: vi.fn() };
+  const content = (open: boolean) => <I18nextProvider i18n={i18n}>
+    <MacShowAppActionsContext.Provider value={actions}>
+      <ShowPageMacAppEntry sessionId="show-a" open={open} />
+    </MacShowAppActionsContext.Provider>
+  </I18nextProvider>;
+  const view = render(content(true));
+  view.rerender(content(false));
+  view.rerender(content(true));
+  await screen.findByRole('button', { name: 'Show in Finder' });
+  await act(async () => {
+    if (result === 'success') oldRead.resolve(false);
+    else oldRead.reject(new Error('entry_status_unavailable'));
+  });
+  expect(screen.getByText('Installed')).toBeTruthy();
+  expect(screen.queryByRole('alert')).toBeNull();
+  expect(actions.status).toHaveBeenCalledTimes(2);
+  expect(actions.install).not.toHaveBeenCalled();
+});
+
+it.each([
+  [false, 'success'], [false, 'failure'], [true, 'success'], [true, 'failure'],
+] as const)('settles reveal=%s %s across reopen without replacing the new read or duplicating the operation',
+  async (reveal, result) => {
+    const pending = deferred<void>();
+    const actions = { supported: true,
+      status: vi.fn().mockResolvedValueOnce(reveal).mockResolvedValue(false),
+      install: vi.fn(() => pending.promise) };
+    const content = (open: boolean) => <I18nextProvider i18n={i18n}>
+      <MacShowAppActionsContext.Provider value={actions}>
+        <ShowPageMacAppEntry sessionId="show-a" open={open} />
+      </MacShowAppActionsContext.Provider>
+    </I18nextProvider>;
+    const view = render(content(true));
+    fireEvent.click(await screen.findByRole('button', { name: reveal ? 'Show in Finder' : 'Install as App' }));
+    view.rerender(content(false));
+    view.rerender(content(true));
+    await waitFor(() => expect(screen.getByRole('button').textContent).toBe('Installing…'));
+    expect((screen.getByRole('button') as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(screen.getByRole('button'));
+    expect(actions.install).toHaveBeenCalledTimes(1);
+    expect(actions.install).toHaveBeenCalledWith('show-a', reveal);
+    await act(async () => {
+      if (result === 'success') pending.resolve();
+      else pending.reject(new Error('entry_install_failed'));
+    });
+    const button = await screen.findByRole('button', { name: 'Install as App' });
+    expect((button as HTMLButtonElement).disabled).toBe(false);
+    expect(screen.queryByText('Installed')).toBeNull();
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(actions.status).toHaveBeenCalledTimes(2);
+  });
+
+it('settles an operation while closed and reads its result on the next opening', async () => {
+  const pending = deferred<void>();
+  const actions = { supported: true,
+    status: vi.fn().mockResolvedValueOnce(false).mockResolvedValue(true),
+    install: vi.fn(() => pending.promise) };
+  const content = (open: boolean) => <I18nextProvider i18n={i18n}>
+    <MacShowAppActionsContext.Provider value={actions}>
+      <ShowPageMacAppEntry sessionId="show-a" open={open} />
+    </MacShowAppActionsContext.Provider>
+  </I18nextProvider>;
+  const view = render(content(true));
+  fireEvent.click(await screen.findByRole('button', { name: 'Install as App' }));
+  view.rerender(content(false));
+  await act(async () => { pending.resolve(); });
+  view.rerender(content(true));
+  const button = await screen.findByRole('button', { name: 'Show in Finder' });
+  expect((button as HTMLButtonElement).disabled).toBe(false);
+  expect(actions.install).toHaveBeenCalledTimes(1);
 });

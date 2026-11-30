@@ -307,11 +307,15 @@ fn no_capability_grants_ipc_to_native_app_windows() {
         assert_eq!(
             show_commands.into_iter().collect::<Vec<_>>(),
             if target == Target::MacOS {
-                vec!["desktop_show_install".to_owned(), "desktop_show_share".to_owned()]
+                vec![
+                    "desktop_show_install".to_owned(),
+                    "desktop_show_share".to_owned(),
+                    "desktop_show_status".to_owned(),
+                ]
             } else {
                 vec!["desktop_show_share".to_owned()]
             },
-            "a Show window may only share or install its own Show"
+            "a Show window may only share, install or read installation status for its own Show"
         );
     }
 }
@@ -733,6 +737,7 @@ fn every_shell_command_is_declared_so_its_permission_exists() {
         "update_popover_fit",
         "desktop_show_share",
         "desktop_show_install",
+        "desktop_show_status",
     ];
     let declared: Vec<&str> = commands
         .into_iter()
@@ -1945,7 +1950,10 @@ fn show_install_has_its_own_remote_capability_without_expanding_sharing() {
         grant["webviews"],
         serde_json::json!(["main", "main-runtime-*", "avibe-app-show-*"])
     );
-    assert_eq!(grant["permissions"], serde_json::json!(["allow-desktop-show-install"]));
+    assert_eq!(
+        grant["permissions"],
+        serde_json::json!(["allow-desktop-show-install", "allow-desktop-show-status"])
+    );
     let patterns = loopback_patterns(&grant);
     for (url, allowed) in [
         ("http://127.0.0.1:5123/", true),

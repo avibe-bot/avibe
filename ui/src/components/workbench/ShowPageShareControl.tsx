@@ -538,7 +538,7 @@ export const ShowPageShareControl: React.FC<{
         ) : null}
 
         {showSystemEntry ? (
-          nativeAppEntry ? <ShowPageMacAppEntry key={JSON.stringify([sessionId, access?.instance_id])} sessionId={sessionId} /> : <ShowPageSystemEntryGuide
+          nativeAppEntry ? <ShowPageMacAppEntry key={JSON.stringify([sessionId, access?.instance_id])} sessionId={sessionId} open={open} /> : <ShowPageSystemEntryGuide
             mode={systemEntryMode}
             link={link}
             onOpenBrowser={openInBrowser}

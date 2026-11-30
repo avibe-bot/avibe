@@ -10,14 +10,17 @@ creates a local application entry bound to the native instance identity and
 Show identity. Repeating installation is idempotent; deleting an entry does
 not delete its Show. The installed state offers **Show in Finder**.
 
-Each mounted share panel reads the exact entry through the native
+Each opening of the share panel reads the exact entry through the native
 `desktop_show_status` command. It reuses installation admission and validates
 the receipt, application key, host, bundle identifier and existing signature.
 It returns only an installed boolean; absence is distinct from an unreadable,
 invalid or mismatched record. Reading creates, repairs and removes nothing,
-never launches Finder and never selects an instance. Target changes and
-unmounts invalidate pending UI results; an earlier read cannot overwrite a
-successful explicit installation. Errors reuse the existing load-error/retry
+never launches Finder and never selects an instance. Closing, target changes and
+unmounts invalidate pending UI reads, including when the exiting popover remains
+mounted. An in-flight install/reveal continues to own its busy state until it
+settles; its late result cannot overwrite a reopened panel's newer read.
+An earlier read cannot overwrite a successful explicit installation.
+Errors reuse the existing load-error/retry
 presentation instead of claiming that an entry is missing.
 
 Recipients opening a shared `/p/<share>/` URL retain the existing Safari

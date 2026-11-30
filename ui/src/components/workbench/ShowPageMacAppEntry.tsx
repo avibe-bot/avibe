@@ -6,7 +6,7 @@ import { useMacShowApp } from '../../lib/macShowApp';
 import { Button } from '../ui/button';
 
 /** The macOS branch of the existing share panel, independent of the iOS guide. */
-export function ShowPageMacAppEntry({ sessionId }: { sessionId: string }) {
+export function ShowPageMacAppEntry({ sessionId, open }: { sessionId: string; open: boolean }) {
   const { t } = useTranslation();
   const app = useMacShowApp();
   const [busy, setBusy] = useState(false);
@@ -14,6 +14,7 @@ export function ShowPageMacAppEntry({ sessionId }: { sessionId: string }) {
   const [failed, setFailed] = useState(false);
   const [readFailed, setReadFailed] = useState(false);
   const sequence = useRef(0);
+  const operation = useRef(0);
   const status = app.status;
 
   const refresh = useCallback(async () => {
@@ -29,15 +30,22 @@ export function ShowPageMacAppEntry({ sessionId }: { sessionId: string }) {
   }, [sessionId, status]);
 
   useEffect(() => {
-    setFailed(false);
     setBusy(false);
-    void refresh();
+    return () => { ++operation.current; };
+  }, [sessionId]);
+
+  useEffect(() => {
+    if (open) {
+      setFailed(false);
+      void refresh();
+    }
     return () => { ++sequence.current; };
-  }, [refresh]);
+  }, [open, refresh]);
 
   async function install() {
-    if (busy || installed === null) return;
+    if (!open || busy || installed === null) return;
     const current = ++sequence.current;
+    const action = ++operation.current;
     setBusy(true);
     setFailed(false);
     try {
@@ -46,7 +54,8 @@ export function ShowPageMacAppEntry({ sessionId }: { sessionId: string }) {
     } catch {
       if (sequence.current === current) setFailed(true);
     } finally {
-      if (sequence.current === current) setBusy(false);
+      // Closing invalidates reads, but the user's operation still owns busy.
+      if (operation.current === action) setBusy(false);
     }
   }
 
