@@ -12,6 +12,7 @@ from sqlalchemy import select
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.engine import Connection
 
+from core.agent_core.harness.cache_detail import BASELINE_FIELDS
 from core.agent_core.harness.cache_metrics import valid_record
 from storage.compatibility import permits_compact_writes
 from storage.models import agent_sessions, session_cache_state
@@ -68,7 +69,7 @@ def compact_payload(conn: Connection, session_id: str, payload: dict[str, Any]) 
         if not valid_record(value):
             return value
         _upsert(conn, session_id, value)
-        return {key: item for key, item in value.items() if key != "prefix"}
+        return {key: item for key, item in value.items() if key not in BASELINE_FIELDS}
 
     if "cache" in payload:
         compact["cache"] = cache(payload["cache"])

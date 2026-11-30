@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "profile_id": "00000000-0000-4000-8000-000000000001",
+  "account_id": "acct-fixture-synthetic-01",
+  "last_committed": {
+    "kind": "remote",
+    "instance_id": "inst-fixture-01",
+    "name": "Example Remote",
+    "canonical_origin": "https://fixture-instance.example.invalid"
+  }
+}

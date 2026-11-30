@@ -25,11 +25,19 @@ enum HealthRequestClaim {
         min(proofExpiresAt, claim.deadlineAt)
     }
 
+    /// Seconds before the request's deadline reserved after a page approval
+    /// finishes, and the shortest usable page-approval budget.
+    static let approvalTailSeconds: TimeInterval = 5
+    static let minimumApprovalBudgetSeconds: TimeInterval = 1
+    /// Shortest remaining lifetime for which `approvalBudget` can still ask
+    /// the page (`approvalTailSeconds + minimumApprovalBudgetSeconds`).
+    static let approvalHeadroomSeconds: TimeInterval = approvalTailSeconds + minimumApprovalBudgetSeconds
+
     /// How long the page is given for its approval: at most `limit`, and
-    /// 5 s before the request ends; nil when there is no time for it.
+    /// `approvalTailSeconds` before the request ends; nil when there is no time for it.
     static func approvalBudget(now: Date, claim: DeviceRequestClaim, limit: TimeInterval) -> TimeInterval? {
-        let budget = min(limit, claim.deadlineAt.timeIntervalSince(now) - 5)
-        return budget >= 1 ? budget : nil
+        let budget = min(limit, claim.deadlineAt.timeIntervalSince(now) - approvalTailSeconds)
+        return budget >= minimumApprovalBudgetSeconds ? budget : nil
     }
 
     /// `health.connect`: args exactly `metrics`, `confirmed_metrics` and an
@@ -190,7 +198,8 @@ final class HealthRequestClaimHandler: DeviceRequestHandling {
                         notAfter: HealthRequestClaim.consentNotAfter(proofExpiresAt: page.expiresAt, claim: claim)
                     )
                 },
-                isOpen: { reporter.isOpen(claim) }
+                isOpen: { reporter.isOpen(claim) },
+                retryFloor: { reporter.retryFloor(for: claim) }
             ))
         case .healthRefresh:
             outcome = await health.refreshOnLink(request)

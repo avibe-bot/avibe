@@ -56,7 +56,7 @@ import {
   type ShowPageAccess,
   type ShowPageAccessProbe,
 } from '../../lib/showPageAccess';
-import { showPageEmbeddedPath } from '../../apps/showPageAvatar';
+import { showPageEmbeddedPath, showPagePrivatePath } from '../../apps/showPageAvatar';
 import { downloadFile, fileMeta } from '../../lib/filesApi';
 import { isEditableFile, isEditableMeta, previewOverlayKind } from '../../lib/filePreview';
 import { recentPathLabel } from '../../lib/editorRecents';
@@ -5135,6 +5135,7 @@ export const ChatHeaderBar: React.FC<ChatHeaderBarProps> = ({ session, agents, d
               <ShowPageShareControl
                 key={session.id}
                 sessionId={session.id}
+                showRoute={showPagePrivatePath(session.id)}
                 initialAccess={showPageAccess}
                 canManageInstance={canManageInstance}
                 canPinToDock={canPinToDock}

@@ -3549,6 +3549,8 @@ final class HealthSyncTests: XCTestCase {
         _ probe: LinkProbe, approval: HealthPageAnswer? = .approval(HealthPageApproval(
             approval: "approval-1", expiresAt: Date().addingTimeInterval(120)
         )), consent: DeviceConsentOutcome = .granted(grantID: HealthSyncTests.linkGrant),
+        isOpen: @escaping @MainActor () -> Bool = { true },
+        retryFloor: @escaping @MainActor () -> Date? = { nil },
         whileAsked: @escaping @MainActor () -> Void = {}, whileConsenting: @escaping @MainActor () async -> Void = {}
     ) -> HealthLinkHooks {
         HealthLinkHooks(
@@ -3563,7 +3565,8 @@ final class HealthSyncTests: XCTestCase {
                 await whileConsenting()
                 return consent
             },
-            isOpen: { true }
+            isOpen: isOpen,
+            retryFloor: retryFloor
         )
     }
 
@@ -4277,22 +4280,167 @@ final class HealthSyncTests: XCTestCase {
         XCTAssertEqual(receipt(outcome)?["outcome"] as? String, "succeeded")
     }
 
-    /// Failures after Allow are told; a fresh sheet and a lost answer are not.
+    /// Returning failures after Allow tell the person Avibe will ask again;
+    /// final failures keep the shared string; a fresh sheet and a lost answer
+    /// show no alert.
     @MainActor
     func testADefiniteFailureAfterAllowIsToldAndAnOvertakenDecisionIsNot() async throws {
-        for (answer, told) in [
-            (DeviceConsentOutcome.refused, true), (.linkChanged, true), (.notSent, true),
-            (.sourceChanged, false), (.unavailable, false),
-        ] {
+        for (answer, expected) in [
+            (DeviceConsentOutcome.notSent, "health.connection_failed_will_ask_again"),
+            (.refused, "health.connection_failed"),
+            (.linkChanged, "health.connection_failed"),
+            (.sourceChanged, nil),
+            (.unavailable, nil),
+        ] as [(DeviceConsentOutcome, String?)] {
             let fixture = try coordinatorFixture()
             fixture.coordinator.accountIDProvider = { "account-1" }
             _ = try await runConnect(fixture, linkRequest(origin: fixture.origin.serialized), linkHooks(LinkProbe(), consent: answer))
-            XCTAssertEqual(fixture.coordinator.notice == "health.connection_failed", told, "\(answer)")
+            XCTAssertEqual(fixture.coordinator.notice, expected, "\(answer)")
         }
-        let fixture = try coordinatorFixture()
-        fixture.coordinator.accountIDProvider = { "account-1" }
-        _ = try await runConnect(fixture, linkRequest(origin: fixture.origin.serialized), linkHooks(LinkProbe(), approval: nil))
-        XCTAssertEqual(fixture.coordinator.notice, "health.connection_failed", "no approval from the page")
+        // Page approval missing on an open request: left to hold-back, will ask again.
+        let missing = try coordinatorFixture()
+        missing.coordinator.accountIDProvider = { "account-1" }
+        _ = try await runConnect(missing, linkRequest(origin: missing.origin.serialized), linkHooks(LinkProbe(), approval: nil))
+        XCTAssertEqual(missing.coordinator.notice, "health.connection_failed_will_ask_again", "no approval from the page")
+        // Page proof already expired while the request is still open: will ask again.
+        let expiredProof = try coordinatorFixture()
+        expiredProof.coordinator.accountIDProvider = { "account-1" }
+        _ = try await runConnect(
+            expiredProof, linkRequest(origin: expiredProof.origin.serialized),
+            linkHooks(LinkProbe(), approval: .approval(HealthPageApproval(
+                approval: "approval-1", expiresAt: Date().addingTimeInterval(-1)
+            )))
+        )
+        XCTAssertEqual(expiredProof.coordinator.notice, "health.connection_failed_will_ask_again", "expired proof on open request")
+        // Local device save failure before consent on an open request: will ask again.
+        let saveFailed = try coordinatorFixture()
+        saveFailed.coordinator.accountIDProvider = { "account-1" }
+        saveFailed.credentials.saveError = HealthSyncError.code("credential_unavailable")
+        _ = try await runConnect(saveFailed, linkRequest(origin: saveFailed.origin.serialized), linkHooks(LinkProbe()))
+        XCTAssertEqual(saveFailed.coordinator.notice, "health.connection_failed_will_ask_again", "local save failure before consent")
+        // Consent journal write failure before consent on an open request: will ask again.
+        let journalFailed = try coordinatorFixture()
+        journalFailed.coordinator.accountIDProvider = { "account-1" }
+        let journalBlocker = HealthConsentJournal.url(journalFailed.directory)
+        try FileManager.default.createDirectory(at: journalBlocker, withIntermediateDirectories: true)
+        try Data("block".utf8).write(to: journalBlocker.appendingPathComponent("sentinel"))
+        let journalProbe = LinkProbe()
+        let (journalOutcome, _) = try await runConnect(
+            journalFailed, linkRequest(origin: journalFailed.origin.serialized), linkHooks(journalProbe)
+        )
+        XCTAssertTrue(isLeave(journalOutcome))
+        XCTAssertTrue(journalProbe.consents.isEmpty, "failed before consent was sent")
+        XCTAssertEqual(journalFailed.coordinator.notice, "health.connection_failed_will_ask_again", "journal write failure before consent")
+        // Replacement device save failure after grant on an open request: will ask again.
+        let replaceFailed = try coordinatorFixture(savedIdentity: true)
+        replaceFailed.coordinator.accountIDProvider = { "account-1" }
+        elsewhere(replaceFailed)
+        let replaceProbe = LinkProbe()
+        let (replaceOutcome, _) = try await runConnect(
+            replaceFailed, linkRequest(origin: replaceFailed.origin.serialized),
+            linkHooks(replaceProbe, whileConsenting: {
+                replaceFailed.credentials.saveError = HealthSyncError.code("credential_unavailable")
+            })
+        )
+        XCTAssertTrue(isLeave(replaceOutcome))
+        XCTAssertEqual(replaceProbe.consents.count, 1)
+        XCTAssertEqual(replaceFailed.coordinator.notice, "health.connection_failed_will_ask_again", "replace-path device save failure")
+        // Within the hold-back + approval margin (~10 s before deadline): final, will not return.
+        var nearDeadlineClock = Date()
+        let nearDeadline = try coordinatorFixture(now: { nearDeadlineClock })
+        nearDeadline.coordinator.accountIDProvider = { "account-1" }
+        let nearDeadlineRequest = linkRequest(origin: nearDeadline.origin.serialized, lasts: 600)
+        _ = try await runConnect(
+            nearDeadline, nearDeadlineRequest,
+            linkHooks(
+                LinkProbe(), approval: nil,
+                whileAsked: { nearDeadlineClock = nearDeadlineRequest.expiresAt.addingTimeInterval(-10) }
+            )
+        )
+        XCTAssertEqual(nearDeadline.coordinator.notice, "health.connection_failed", "10 s before deadline cannot return after hold-back")
+        var nearProofClock = Date()
+        let nearProof = try coordinatorFixture(now: { nearProofClock })
+        nearProof.coordinator.accountIDProvider = { "account-1" }
+        let nearProofRequest = linkRequest(origin: nearProof.origin.serialized, lasts: 600)
+        _ = try await runConnect(
+            nearProof, nearProofRequest,
+            linkHooks(
+                LinkProbe(),
+                approval: .approval(HealthPageApproval(
+                    approval: "approval-1", expiresAt: nearProofRequest.expiresAt.addingTimeInterval(-20)
+                )),
+                whileAsked: { nearProofClock = nearProofRequest.expiresAt.addingTimeInterval(-10) }
+            )
+        )
+        XCTAssertEqual(nearProof.coordinator.notice, "health.connection_failed", "expired proof 10 s before deadline cannot return")
+        // Retry floor (e.g. 429/503 Retry-After: 600 s) past the remaining lifetime: cannot return.
+        let floorNow = Date()
+        let floorPastDeadline = try coordinatorFixture(now: { floorNow })
+        floorPastDeadline.coordinator.accountIDProvider = { "account-1" }
+        _ = try await runConnect(
+            floorPastDeadline, linkRequest(origin: floorPastDeadline.origin.serialized, lasts: 120),
+            linkHooks(LinkProbe(), consent: .notSent, retryFloor: { floorNow.addingTimeInterval(600) })
+        )
+        XCTAssertEqual(floorPastDeadline.coordinator.notice, "health.connection_failed", "retry floor outlasts request deadline")
+        // Retry floor within the remaining lifetime: still returns once the floor lifts.
+        let floorWithinDeadline = try coordinatorFixture(now: { floorNow })
+        floorWithinDeadline.coordinator.accountIDProvider = { "account-1" }
+        _ = try await runConnect(
+            floorWithinDeadline, linkRequest(origin: floorWithinDeadline.origin.serialized, lasts: 86_400),
+            linkHooks(LinkProbe(), consent: .notSent, retryFloor: { floorNow.addingTimeInterval(600) })
+        )
+        XCTAssertEqual(floorWithinDeadline.coordinator.notice, "health.connection_failed_will_ask_again", "request outlives retry floor")
+        // Request deadline passed after Allow: final, will not return.
+        var clock = Date()
+        let expiredRequest = try coordinatorFixture(now: { clock })
+        expiredRequest.coordinator.accountIDProvider = { "account-1" }
+        let expiring = linkRequest(origin: expiredRequest.origin.serialized, lasts: 600)
+        _ = try await runConnect(
+            expiredRequest, expiring,
+            linkHooks(
+                LinkProbe(),
+                approval: .approval(HealthPageApproval(approval: "approval-1", expiresAt: expiring.expiresAt.addingTimeInterval(120))),
+                whileAsked: { clock = expiring.expiresAt.addingTimeInterval(1) }
+            )
+        )
+        XCTAssertEqual(expiredRequest.coordinator.notice, "health.connection_failed", "request deadline already passed")
+        // Page approval missing on a closed link: final, will not return.
+        let closedLink = try coordinatorFixture()
+        closedLink.coordinator.accountIDProvider = { "account-1" }
+        _ = try await runConnect(
+            closedLink, linkRequest(origin: closedLink.origin.serialized),
+            linkHooks(LinkProbe(), approval: nil, isOpen: { false })
+        )
+        XCTAssertEqual(closedLink.coordinator.notice, "health.connection_failed", "closed link will not offer the sheet again")
+        // System HealthKit authorization failure: settles the request as failed (final).
+        let authFailed = try coordinatorFixture()
+        authFailed.coordinator.accountIDProvider = { "account-1" }
+        authFailed.reader.authorizationError = HealthSyncError.code("health_unavailable")
+        let (authOutcome, _) = try await runConnect(authFailed, linkRequest(origin: authFailed.origin.serialized), linkHooks(LinkProbe()))
+        XCTAssertEqual(receipt(authOutcome)?["outcome"] as? String, "failed")
+        XCTAssertEqual(authFailed.coordinator.notice, "health.connection_failed", "settled authorization failure does not return")
+    }
+
+    /// The link flow's returning-failure copy and the shared failure copy both
+    /// ship in English and Simplified Chinese, and the shared key stays unchanged.
+    func testLinkFailureNoticeAndSharedFailureNoticeInBothLanguages() throws {
+        let expected: [String: [String: String]] = [
+            "en": [
+                "health.connection_failed_will_ask_again": "Couldn't finish connecting. Avibe will ask again shortly.",
+                "health.connection_failed": "Unable to finish connecting Apple Health. Try again from the conversation.",
+            ],
+            "zh-Hans": [
+                "health.connection_failed_will_ask_again": "没能完成连接，稍后会再问你。",
+                "health.connection_failed": "未能完成 Apple 健康连接，请从会话中重试。",
+            ],
+        ]
+        for (language, entries) in expected {
+            let path = try XCTUnwrap(Bundle.main.path(forResource: language, ofType: "lproj"), language)
+            let bundle = try XCTUnwrap(Bundle(path: path))
+            for (key, value) in entries {
+                XCTAssertEqual(bundle.localizedString(forKey: key, value: nil, table: nil), value, "\(language) \(key)")
+            }
+        }
     }
 
     /// A phone already on this link keeps its device (its legacy bearer too),
@@ -5149,6 +5297,7 @@ final class HealthFakeReader: HealthDataReading {
         continuation?.resume()
     }
     var holdAuthorization = false
+    var authorizationError: Error?
     var authorizationWork: (() -> Void)?
     private var authorizationContinuation: CheckedContinuation<Void, Never>?
     var authorizationHeld: Bool { authorizationContinuation != nil }
@@ -5162,6 +5311,7 @@ final class HealthFakeReader: HealthDataReading {
         authorizations += 1
         authorizationWork?()
         if holdAuthorization { await withCheckedContinuation { authorizationContinuation = $0 } }
+        if let authorizationError { throw authorizationError }
     }
     var queryErrors: [Error] = []
     var window: HealthQueryWindow?

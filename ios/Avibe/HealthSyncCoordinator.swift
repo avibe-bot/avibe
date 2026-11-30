@@ -112,6 +112,8 @@ struct HealthLinkHooks {
     let consent: @MainActor (_ approval: HealthPageApproval) async -> DeviceConsentOutcome
     /// The claim's own link and account are still the current ones.
     let isOpen: @MainActor () -> Bool
+    /// The instance's current retry floor, if one currently delays claims.
+    var retryFloor: @MainActor () -> Date? = { nil }
 }
 
 /// The first of several results for a continuation; later ones are ignored.
@@ -2531,7 +2533,15 @@ final class HealthSyncCoordinator: ObservableObject {
             epoch == token && targetProvider?() == target && currentAccountID == target.accountID
         }
         // The failure the person is told about, after they allowed.
-        func failed() { notice = "health.connection_failed" }
+        // Outcomes that leave an open request on an open link with enough
+        // lifetime left for the loop's hold-back, any instance retry floor,
+        // and a new page approval say so; final outcomes keep the shared string.
+        func failed(willAskAgain: Bool, at moment: Date? = nil) {
+            let now = moment ?? self.now()
+            let cutoff = DeviceRequestLoop.healthReturnCutoff(now: now, retryFloor: hooks.retryFloor())
+            let canReturn = willAskAgain && hooks.isOpen() && !cleanupPending && request.expiresAt > cutoff
+            notice = canReturn ? "health.connection_failed_will_ask_again" : "health.connection_failed"
+        }
         // 1. The sheet. The decision it shows is the one the approval is for.
         // It withdraws itself when the request ends (its deadline), or at
         // the person's answer or an overtaken decision.
@@ -2602,12 +2612,12 @@ final class HealthSyncCoordinator: ObservableObject {
         reader.configure(metrics: confirmedMetrics)
         guard current(), let authorization else { return .leave }
         if case .failure(let error) = authorization {
-            failed()
+            failed(willAskAgain: false)
             return .receipt(Self.failedReceipt(request.metrics, code: Self.phoneCode(error)))
         }
         // 3. The page's signed approval of the frozen decision.
         guard let pageAnswer = await hooks.approval(frozen), current() else {
-            if current() { failed() }
+            if current() { failed(willAskAgain: true) }
             return .leave
         }
         let page: HealthPageApproval
@@ -2619,8 +2629,9 @@ final class HealthSyncCoordinator: ObservableObject {
             // nothing was approved, and the exact request is claimed again.
             return .claimAgain
         }
-        guard page.expiresAt > now(), request.expiresAt > now() else {
-            failed()
+        let moment = now()
+        guard page.expiresAt > moment, request.expiresAt > moment else {
+            failed(willAskAgain: true, at: moment)
             return .leave
         }
         // 4. What is here, from one read of the store and one of the identity:
@@ -2644,7 +2655,7 @@ final class HealthSyncCoordinator: ObservableObject {
                 device = try makeLinkOnlyDevice(request, target: target, binding: binding, confirmed: [], grant: nil)
                 created = true
             } catch {
-                failed()
+                failed(willAskAgain: true)
                 return .leave
             }
         }
@@ -2674,12 +2685,12 @@ final class HealthSyncCoordinator: ObservableObject {
             ).write(in: directory)
         } catch {
             _ = await undo()
-            failed()
+            failed(willAskAgain: true)
             return .leave
         }
         guard page.expiresAt > now() else {
             _ = await undo()
-            failed()
+            failed(willAskAgain: true)
             return .leave
         }
         let answer = await hooks.consent(page)
@@ -2690,9 +2701,13 @@ final class HealthSyncCoordinator: ObservableObject {
             grantID = grant
         case .sourceChanged:
             return await undo() ? .claimAgain : .leave
-        case .linkChanged, .refused, .notSent:
+        case .notSent:
             _ = await undo()
-            failed()
+            failed(willAskAgain: true)
+            return .leave
+        case .linkChanged, .refused:
+            _ = await undo()
+            failed(willAskAgain: false)
             return .leave
         case .unavailable:
             // Journaled, and recovered by claiming the request again.
@@ -2725,7 +2740,7 @@ final class HealthSyncCoordinator: ObservableObject {
                     request, target: target, binding: binding, confirmed: confirmed, grant: grantID
                 )
             } catch {
-                failed()
+                failed(willAskAgain: true)
                 return .leave
             }
         }
