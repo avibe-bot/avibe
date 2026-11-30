@@ -1,38 +1,28 @@
 // A provider's detail: the shipped SourceDetailPanel, opened from a row of 模型供应商, and its
 // 测试 dialog.
+import { SettingsModelsPage } from '@/components/settings/models/SettingsModelsPage';
 import { SourceDetailPanel } from '@/components/settings/models/SourceDetailPanel';
 import { SourceTestDialog } from '@/components/settings/models/SourceTestDialog';
-import type {
-  SourceMutationLandingReads,
-  SourceMutationSettlement,
-  TrackSourceMutation,
-} from '@/components/settings/models/mutationSettlement';
+import type { TrackSourceMutation } from '@/components/settings/models/mutationSettlement';
 import { readyRegion } from '@/components/settings/models/regionRead';
 import { builtinSearchSource, webSearchTool } from '@/components/settings/models/searchServices';
 import type { Source, SourceProbeResult } from '@/components/settings/models/types';
 
 import { frames } from '../../frame';
-import { baseApi, chatgptPro, claudeMax, hostedTools, ok, relayClaude, relayGpt, runtime, tavily, usageApi } from './fixtures';
+import { settingsFixtures, settingsPage } from '../settings/fixtures';
+import { baseApi, chatgptPro, claudeMax, demoAgents, hostedTools, hubApi, ok, relayClaude, relayGpt, tavily, usageApi } from './fixtures';
 
 const pending: TrackSourceMutation = () => new Promise(() => {});
-const settledTrack = (target: Source): TrackSourceMutation => (work) => {
-  const landed: SourceMutationLandingReads = {
-    sources: readyRegion([target]),
-    supply: readyRegion([]),
-    chains: readyRegion({}),
-    runtime: readyRegion(runtime()),
-  };
-  const settlement = {
-    unread: async () => landed,
-    gone: async () => null,
-  } as unknown as SourceMutationSettlement;
-  return work(target, settlement);
-};
-const probeApi = (target: Source, probe: SourceProbeResult) => ({
-  ...baseApi,
-  [`POST /api/models/sources/${target.id}/probe`]: ok({ probe }),
+const modelsPage = settingsPage('models', <SettingsModelsPage />);
+const relayClaudeRoute = `/settings/models?source=${relayClaude.id}`;
+const probeHubFixtures = (probe: SourceProbeResult) => settingsFixtures({
+  ...hubApi({ agents: demoAgents }),
+  [`POST /api/models/sources/${relayClaude.id}/probe`]: ok({ probe }),
 });
-const probeRunClick = ['role=button[name="{t:settings.models.sourceTest.run}"]'];
+const probeRunClicks = [
+  'role=button[name="{t:settings.models.sourceTest.open}"]',
+  'role=button[name="{t:settings.models.sourceTest.run}"]',
+];
 const probePassed: SourceProbeResult = {
   source_id: relayClaude.id,
   model_id: 'claude-sonnet-5',
@@ -260,11 +250,12 @@ const designFrames = frames([
     name: 'test-response-passed',
     title: '测试供应商 · 成功返回（ai-relay-claude）',
     width: 1000,
-    height: 600,
+    height: 640,
     status: 'shipped',
-    fixtures: { api: probeApi(relayClaude, probePassed) },
-    click: probeRunClick,
-    render: () => <SourceTestDialog source={relayClaude} onClose={() => {}} trackMutation={settledTrack(relayClaude)} />,
+    route: relayClaudeRoute,
+    fixtures: probeHubFixtures(probePassed),
+    click: probeRunClicks,
+    render: modelsPage,
   },
   {
     name: 'test-response-passed-phone',
@@ -272,19 +263,21 @@ const designFrames = frames([
     width: 390,
     height: 760,
     status: 'shipped',
-    fixtures: { api: probeApi(relayClaude, probePassed) },
-    click: probeRunClick,
-    render: () => <SourceTestDialog source={relayClaude} onClose={() => {}} trackMutation={settledTrack(relayClaude)} />,
+    route: relayClaudeRoute,
+    fixtures: probeHubFixtures(probePassed),
+    click: probeRunClicks,
+    render: modelsPage,
   },
   {
     name: 'test-response-failed',
     title: '测试供应商 · 供应商拒绝 403（ai-relay-claude）',
     width: 1000,
-    height: 600,
+    height: 640,
     status: 'shipped',
-    fixtures: { api: probeApi(relayClaude, probeFailedProvider) },
-    click: probeRunClick,
-    render: () => <SourceTestDialog source={relayClaude} onClose={() => {}} trackMutation={settledTrack(relayClaude)} />,
+    route: relayClaudeRoute,
+    fixtures: probeHubFixtures(probeFailedProvider),
+    click: probeRunClicks,
+    render: modelsPage,
   },
   {
     name: 'test-response-failed-phone',
@@ -292,19 +285,21 @@ const designFrames = frames([
     width: 390,
     height: 760,
     status: 'shipped',
-    fixtures: { api: probeApi(relayClaude, probeFailedProvider) },
-    click: probeRunClick,
-    render: () => <SourceTestDialog source={relayClaude} onClose={() => {}} trackMutation={settledTrack(relayClaude)} />,
+    route: relayClaudeRoute,
+    fixtures: probeHubFixtures(probeFailedProvider),
+    click: probeRunClicks,
+    render: modelsPage,
   },
   {
     name: 'test-response-unreached',
     title: '测试供应商 · 未能到达供应商（ai-relay-claude）',
     width: 1000,
-    height: 600,
+    height: 640,
     status: 'shipped',
-    fixtures: { api: probeApi(relayClaude, probeUnreached) },
-    click: probeRunClick,
-    render: () => <SourceTestDialog source={relayClaude} onClose={() => {}} trackMutation={settledTrack(relayClaude)} />,
+    route: relayClaudeRoute,
+    fixtures: probeHubFixtures(probeUnreached),
+    click: probeRunClicks,
+    render: modelsPage,
   },
   {
     name: 'test-response-unreached-phone',
@@ -312,9 +307,10 @@ const designFrames = frames([
     width: 390,
     height: 760,
     status: 'shipped',
-    fixtures: { api: probeApi(relayClaude, probeUnreached) },
-    click: probeRunClick,
-    render: () => <SourceTestDialog source={relayClaude} onClose={() => {}} trackMutation={settledTrack(relayClaude)} />,
+    route: relayClaudeRoute,
+    fixtures: probeHubFixtures(probeUnreached),
+    click: probeRunClicks,
+    render: modelsPage,
   },
   {
     name: 'test',
