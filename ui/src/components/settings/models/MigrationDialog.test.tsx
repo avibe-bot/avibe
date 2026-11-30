@@ -427,7 +427,7 @@ describe('MigrationDialog — the settings default', () => {
 
 describe('MigrationDialog — persisted authentication', () => {
   it.each([
-    ['en', 'Import authentication saved in configuration files, shell startup files, or supported credential stores.', 'What an import does', /In rare cases, moving one requires signing in again; nothing else is lost.*An import does not test keys online or fetch model lists/],
+    ['en', 'Import authentication saved in configuration files, shell startup files, or supported credential stores.', 'What an import does', /In rare cases, moving one may need a new sign-in; nothing else is lost.*An import does not test keys online or fetch model lists/],
     ['zh', '导入配置文件、Shell 启动文件或受支持凭据库中已保存的认证。', '导入时会做什么', /极少数情况下，转交后可能需要重新登录，不会丢失其他内容。.*导入时不联网检查 Key，也不拉取模型列表/],
   ] as const)('says what is imported, and keeps what an import does and does not do one press away in %s', async (language, sentence, label, detail) => {
     await i18n.changeLanguage(language);
