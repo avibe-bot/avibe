@@ -58,11 +58,11 @@ def test_admission_is_one_use_and_rotating_a_bearer_preserves_management_epoch(e
     with pytest.raises(MobileError, match='device_unauthorized'):
         redeem(engine, code, candidate)
     with pytest.raises(MobileError, match='link_exists'):
-        issue(engine)
-    rotated, code = issue(engine, rotate=True)
+        issue(engine, now=102)
+    rotated, code = issue(engine, now=102, rotate=True)
     with pytest.raises(MobileError, match='link_exists'):
-        redeem(engine, code, rotated)
-    assert redeem(engine, code, rotated, old=candidate) == link
+        redeem(engine, code, rotated, now=103)
+    assert redeem(engine, code, rotated, old=candidate, now=103) == link
     with write(engine) as db:
         with pytest.raises(MobileError, match='link_revoked') as err:
             r.known_device(db, candidate, 103)
@@ -74,10 +74,20 @@ def test_admission_is_one_use_and_rotating_a_bearer_preserves_management_epoch(e
         scope = dict(instance_id='instance', binding='binding', owner_subject='subject', pairing_epoch=OWNER.pairing_epoch)
         assert r.active_link_locked(db, **scope, now=103)
         assert not r.active_link_locked(db, **(scope | {'owner_subject': 'guest'}), now=103)
-        assert not r.active_link_locked(db, **scope, now=101+r.IDLE)
+        assert not r.active_link_locked(db, **scope, now=103+r.IDLE)
         # No intervening owner GET or registry retirement after the pairing secret changed.
         assert not r.active_link_locked(db, **(scope | {'pairing_epoch': 'new-pairing'}),
                                         device_id='first', epoch=link['link_epoch'], now=103)
+
+
+def test_backward_clock_does_not_make_issued_link_replaceable(engine):
+    token, code = issue(engine, now=100)
+    link = redeem(engine, code, token, now=101)
+    with pytest.raises(MobileError) as refused:
+        issue(engine, now=100, rotate=True)
+    assert (refused.value.status, refused.value.code) == (503, 'instance_eligibility_unavailable')
+    with write(engine) as db:
+        assert r.known_device(db, token, 102)['epoch'] == link['link_epoch']
 
 
 def test_revocation_invalidates_pending_codes_and_reenrollment_never_resumes_epoch(engine):
@@ -85,7 +95,7 @@ def test_revocation_invalidates_pending_codes_and_reenrollment_never_resumes_epo
     b, cb = issue(engine, sid='other')
     original = redeem(engine, ca, a)
     redeem(engine, cb, b)
-    pending, code = issue(engine, rotate=True)
+    pending, code = issue(engine, now=102, rotate=True)
     with write(engine) as db:
         r.revoke(db, r.scoped(links, OWNER,'first'),105)
     with pytest.raises(MobileError):
@@ -103,9 +113,9 @@ def test_revocation_invalidates_pending_codes_and_reenrollment_never_resumes_epo
 def test_detach_closes_every_possible_bearer_without_revoking_later_enrollment(engine, redeem_first):
     old, admission = issue(engine)
     redeem(engine, admission, old)
-    candidate, admission = issue(engine, rotate=True)
+    candidate, admission = issue(engine, now=102, rotate=True)
     if redeem_first:
-        redeem(engine, admission, candidate, old=old)  # ACK is lost
+        redeem(engine, admission, candidate, old=old, now=103)  # ACK is lost
     with write(engine) as db:
         if redeem_first:
             with pytest.raises(MobileError, match='link_revoked'):

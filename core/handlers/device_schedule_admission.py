@@ -63,7 +63,7 @@ def checked(predicate):
 class Admission:
     """A per-transaction decision, never a reusable owner proof."""
     def __init__(self):
-        self.idle_until = None
+        self.idle_from = self.idle_until = None
         self.bearer_until = None
         self.first_deadline = None
         self.push_deadline = None
@@ -78,6 +78,9 @@ class Admission:
             _current.reset(token)
 
     def target(self, until):
+        from storage.device_channel_registry import idle_window_start
+        start = idle_window_start(until)
+        self.idle_from = start if self.idle_from is None else max(self.idle_from, start)
         self.idle_until = until if self.idle_until is None else min(self.idle_until, until)
 
     def first_lease(self, deadline):
@@ -91,9 +94,10 @@ class Admission:
         now = proof.decision_wall(wall=wall, elapsed=monotonic)
         if now is None:
             raise MobileError('instance_eligibility_unavailable', 503)
-        if self.bearer_until is not None and now >= self.bearer_until:
-            raise MobileError('link_revoked', 403)
-        if self.idle_until is not None and now >= self.idle_until:
+        from storage.device_channel_registry import idle_window_start
+        if (self.bearer_until is not None and not idle_window_start(self.bearer_until) <= now < self.bearer_until
+                or self.idle_from is not None and now < self.idle_from
+                or self.idle_until is not None and now >= self.idle_until):
             raise MobileError('instance_eligibility_unavailable', 503)
         if self.first_deadline is not None and now >= self.first_deadline:
             raise LeaseDeadline

@@ -17,6 +17,7 @@ from core import device_channel_contract as wire
 from core.handlers.device_schedule_admission import Admission, AcceptedReceipt, EvidenceRefusal, LeaseDeadline, checked, command_output, selected_link
 from core.mobile_health_contract import MobileError, integer, object_fields, text
 from storage import device_channel_registry as links, device_request_store as queue, workbench_sessions_service as sessions
+from storage.resource_access_service import metadata_with_resource_user_context
 from storage import mobile_read_proof
 from storage.db import get_cached_sqlite_engine
 from storage.lock import MigrationFileLock, probe_lock_holder, remove_unheld_lock, try_shared_file_lease
@@ -63,7 +64,13 @@ def _rows(db, owner, now):
         links.not_proven_idle(now)).order_by(links.links.c.device_id)).mappings().all()
 
 
+def _usable(row, now):
+    cutoff = links.idle_cutoff(row['last_seen'], now)
+    return links.usable_epoch(row['epoch']) and cutoff is not None and now < cutoff
+
+
 def _used(row):
+    links.require_epoch(row['epoch'])
     return selected_link(row, links.require_idle_cutoff(row['last_seen'], time.time()))
 
 
@@ -91,7 +98,7 @@ def _release(*, ctx=None, token=None, existing_queue=False, registry_write=False
             if (links.device_registry.binding_retired(db, binding) or
                     (auth.is_remote and auth.instance_id != instance)):
                 raise MobileError('instance_access_forbidden', 403)
-            local = select(links.links.c.epoch).where(links.links.c.instance_id == instance,
+            local = select(links.links.c.device_id).where(links.links.c.instance_id == instance,
                 links.links.c.binding == binding, links.links.c.pairing_epoch == pairing,
                 links.links.c.credential_hash.is_not(None), links.links.c.revoked_at.is_(None),
                 links.not_proven_idle(int(time.time())))
@@ -170,7 +177,7 @@ def _release(*, ctx=None, token=None, existing_queue=False, registry_write=False
                 main_operation.rollback()
                 if receipt is not None:
                     receipt.pending = None
-                admission.idle_until = admission.first_deadline = admission.push_deadline = None
+                admission.idle_from = admission.idle_until = admission.first_deadline = admission.push_deadline = None
                 try:
                     refusal.predicate()
                 except MobileError as restored:
@@ -438,7 +445,7 @@ def _create_schedule(stack, ctx, operation, args, device, until, receipt):
     cap = operation.split('.')[0]
     with _release(ctx=ctx, selected=device, receipt=receipt) as (db, private, owner, now, _):
         row, canonical = checked(lambda: _select_args(db, owner, now, device, cap, args))
-        request, _ = queue.create(private, _target(row), operation, canonical, ctx.session_id, now, check=_check_for(row))
+        request, _ = queue.create(private, _target(row), operation, canonical, ctx.session_id, now, check=_check_for(row), metadata=metadata_with_resource_user_context(None, ctx.authority))
         public = queue.public(request)
         receipt.stage({'request':public})
         return public, _reserve_wait(stack, private, row, request, ctx, until)
@@ -451,6 +458,10 @@ def _select_args(db, owner, now, device, capability, args):
         if device is not None and device != row['device_id']:
             continue
         matched = True
+        if not _usable(row, now):
+            if device is not None:
+                raise MobileError('instance_eligibility_unavailable', 503)
+            continue
         manifest = json.loads(row['manifest']) if row['manifest'] else {}
         if capability in manifest.get('capabilities', {}) and _on(db, row):
             eligible.append((_used(row), manifest['timezone']))
@@ -474,6 +485,8 @@ def list_items(ctx, capability, *, device=None):
     with _release(ctx=ctx) as (db, private, owner, now, _):
         items = []
         for row in _rows(db, owner, now):
+            if device is None and not _usable(row, now):
+                continue
             if device is None or row['device_id'] == device:
                 items.extend(queue.items(private, _target(_used(row)), capability, now))
         return {'items':items}
@@ -490,6 +503,8 @@ def _stored_target(private, db, owner, now, request_id):
     request = private.execute('SELECT * FROM channel_requests WHERE id=?', (request_id,)).fetchone()
     if request is not None and request['operation'] in wire.SCHEDULE:
         for row in _rows(db, owner, now):
+            if request['device_id'] == row['device_id']:
+                links.require_epoch(row['epoch'])
             if (request['epoch'], request['device_id'], request['instance_id'], request['subject']) == (
                     row['epoch'], row['device_id'], owner.instance, owner.subject):
                 return _used(row)
@@ -509,7 +524,7 @@ def cancel_request(ctx, request_id):
 def _withdraw_command(receipt, ctx, request_id):
     with _release(ctx=ctx, existing_queue=True, receipt=receipt) as (db, private, owner, now, _):
         row, _ = _stored_schedule(private, db, owner, now, request_id)
-        receipt.stage(queue.withdraw(private, _target(row), request_id, ctx.session_id, now, check=_check_for(row)))
+        receipt.stage(queue.withdraw(private, _target(row), request_id, ctx.session_id, now, check=_check_for(row), metadata=metadata_with_resource_user_context(None, ctx.authority)))
     _schedule_changed()
     if 'cleanup_request' in receipt.accepted:
         cleanup = _after_enqueue(ctx, receipt.accepted['cleanup_request'])['request']
@@ -533,7 +548,7 @@ def _cancel_schedule(stack, ctx, capability, item_id, device, until, receipt):
     text(item_id)
     with _release(ctx=ctx, existing_queue=True, receipt=receipt) as (db, private, owner, now, _):
         row = checked(lambda: _item_target(private, db, owner, now, device, capability, item_id))
-        req, _ = queue.cancel_item(private, _target(row), capability, item_id, ctx.session_id, now, check=_check_for(row))
+        req, _ = queue.cancel_item(private, _target(row), capability, item_id, ctx.session_id, now, check=_check_for(row), metadata=metadata_with_resource_user_context(None, ctx.authority))
         public = AcceptedReceipt.facts(queue.public(req))
         receipt.stage({'request':public})
         return public, _reserve_wait(stack, private, row, req, ctx, until)
@@ -545,6 +560,8 @@ def _item_target(private, db, owner, now, device, capability, item_id):
         for row in _rows(db, owner, now):
             if device is not None and device != row['device_id']:
                 continue
+            if item['device_id'] == row['device_id']:
+                links.require_epoch(row['epoch'])
             if (item['epoch'], item['device_id'], item['instance_id'], item['subject']) == (
                     row['epoch'], row['device_id'], owner.instance, owner.subject):
                 return _used(row)

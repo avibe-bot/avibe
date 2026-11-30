@@ -108,7 +108,7 @@ def test_release_uses_provider_witness_and_only_decision_targets(channel, monkey
     monkeypatch.setattr(queue, 'claim', cross_after_claim)
     with pytest.raises(MobileError) as denied:
         device_schedule.claim_once(credentials[target], {'wait_seconds':0,'allow_create':True,'exclude':[]})
-    assert denied.value.code == ('link_revoked' if boundary == 'bearer' else 'instance_eligibility_unavailable')
+    assert denied.value.code == 'instance_eligibility_unavailable'
     with MobileStore(existing_only=True).transaction(read_only=True) as db:
         assert db.execute('SELECT lease_token FROM channel_requests WHERE id=?', (rid,)).fetchone()[0] is None
 

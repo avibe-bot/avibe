@@ -84,6 +84,23 @@ LAST_SEEN_FUTURE_TOLERANCE = 0
 USABLE_LAST_SEEN_SQL = "typeof(last_seen)='integer' AND last_seen BETWEEN 0 AND ?"
 
 
+USABLE_EPOCH_SQL = "typeof(epoch)='text' AND length(CAST(epoch AS BLOB))=32 AND epoch NOT GLOB '*[^0-9a-f]*' AND instr(epoch,char(0))=0"
+
+
+def usable_epoch(value):
+    return isinstance(value, str) and re.fullmatch('[0-9a-f]{32}', value) is not None
+
+
+def require_epoch(value):
+    if not usable_epoch(value):
+        raise MobileError('instance_eligibility_unavailable', 503)
+
+
+def idle_window_start(cutoff):
+    """Earliest admissible wall sample for the same stored activity."""
+    return cutoff - IDLE - LAST_SEEN_FUTURE_TOLERANCE
+
+
 def idle_cutoff(last_seen, now):
     if type(last_seen) is int and 0 <= last_seen <= now + LAST_SEEN_FUTURE_TOLERANCE:
         return last_seen + IDLE
@@ -116,7 +133,7 @@ def active_link_idle_cutoff_locked(conn, *, instance_id, binding, owner_subject,
     execute = getattr(conn, 'exec_driver_sql', None) or conn.execute
     sql = ('SELECT last_seen FROM device_channel_links WHERE binding=? AND instance_id=? AND subject=? AND pairing_epoch=? '
            'AND revoked_at IS NULL AND credential_hash IS NOT NULL AND last_seen>? '
-           f'AND {USABLE_LAST_SEEN_SQL} AND NOT EXISTS (SELECT 1 FROM state_meta WHERE key=?)')
+           f'AND {USABLE_LAST_SEEN_SQL} AND {USABLE_EPOCH_SQL} AND NOT EXISTS (SELECT 1 FROM state_meta WHERE key=?)')
     args = [binding, instance_id, owner_subject, pairing_epoch, now - IDLE, now + LAST_SEEN_FUTURE_TOLERANCE,
             'remote_access.retired_registry.v1:' + binding]
     if device_id is not None:
@@ -146,8 +163,10 @@ def known_device(conn, credential, now):
         if state in {'installed', 'retired'}:
             raise MobileError('link_revoked', 403)
         raise MobileError('unknown_credential', 401)
-    if (row['revoked_at'] is not None or device_registry.binding_retired(conn, row['binding'])
-            or require_idle_cutoff(row['last_seen'], now) <= now):
+    if row['revoked_at'] is not None or device_registry.binding_retired(conn, row['binding']):
+        raise MobileError('link_revoked', 403)
+    require_epoch(row['epoch'])
+    if require_idle_cutoff(row['last_seen'], now) <= now:
         raise MobileError('link_revoked', 403)
     return row
 
@@ -176,6 +195,8 @@ def issuer(conn, owner, sid, now):
 def issue(conn, owner, sid, now, *, challenge=None, consent=None, rotate=False):
     device = issuer(conn, owner, sid, now)['device_id']
     link = conn.execute(select(links).where(scoped(links, owner, device))).mappings().first()
+    if link and link['revoked_at'] is None:
+        require_epoch(link['epoch'])
     if link and link['revoked_at'] is None and require_idle_cutoff(link['last_seen'], now) <= now:
         revoke(conn, scoped(links, owner, device), now)
         link = conn.execute(select(links).where(scoped(links, owner, device))).mappings().one()

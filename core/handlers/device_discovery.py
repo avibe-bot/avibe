@@ -73,7 +73,7 @@ def list_devices(ctx):
             if links.device_registry.binding_retired(db, binding) or (auth.is_remote and auth.instance_id != instance):
                 raise MobileError('instance_access_forbidden', 403)
             now = int(time.time())
-            active = db.scalar(select(links.links.c.epoch).where(links.links.c.binding == binding,
+            active = db.scalar(select(links.links.c.device_id).where(links.links.c.binding == binding,
                 links.links.c.instance_id == instance, links.links.c.pairing_epoch == pairing,
                 links.links.c.credential_hash.is_not(None), links.links.c.revoked_at.is_(None),
                 links.not_proven_idle(now)).limit(1)) is not None
@@ -82,6 +82,9 @@ def list_devices(ctx):
         with service._release(ctx=ctx, registry_only=True) as (db, _, owner, now, _):
             phones = _signed(db, owner.binding, now, owner.subject)
             for row in service._rows(db, owner, now):
+                if not service._usable(row, now):
+                    phones.pop(row['device_id'], None)  # Unknown is not an unlinked installation.
+                    continue
                 service._used(row)  # Every emitted linked card contributes facts to this snapshot.
                 manifest = json.loads(row['manifest']) if row['manifest'] else {}
                 enabled = service._on(db, row)

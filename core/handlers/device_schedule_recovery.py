@@ -17,7 +17,9 @@ from storage import device_channel_registry as links, device_request_store as qu
 from storage.db import get_cached_sqlite_engine
 from storage.lock import probe_lock_holder
 from storage.mobile_store import mobile_store_path
-from vibe.authorization import AuthorizationContext, instance_owner_context
+from storage.resource_access_service import (metadata_allows_harness_runtime, resource_user_context_from_metadata,
+                                             ResourceAccessError)
+from vibe.authorization import instance_owner_context
 
 
 _TERMINALS = {'done', 'failed', 'declined', 'expired', 'canceled'}
@@ -35,7 +37,11 @@ def _epoch_status(registry, target, now):
         links.links.c.subject == target['subject'], links.links.c.device_id == target['device'])).first()
     if row is None:
         return None, None  # no positive witness of either continuity or retirement
-    if row.epoch != target['epoch'] or row.revoked_at is not None:
+    if row.revoked_at is not None and links.usable_epoch(target['epoch']):
+        return True, None
+    if not (links.usable_epoch(row.epoch) and links.usable_epoch(target['epoch'])):
+        return None, None
+    if row.epoch != target['epoch']:
         return True, None
     horizon = links.idle_cutoff(row.last_seen, now)
     return (None, None) if horizon is None else (horizon <= now, horizon)
@@ -120,6 +126,8 @@ def recover(request_store):
     ready = []
     with service._release(ctx=caller, existing_queue=True) as (db, private, owner, now, _):
         for row in service._rows(db, owner, now):
+            if not service._usable(row, now):
+                continue  # Neither expire nor claim this epoch; siblings remain independent.
             expired = queue.expire(private, row['epoch'], now, schedule_only=True)
             batch_size = 0
             for req in private.execute("SELECT id,waiter,waiter_until FROM channel_requests WHERE epoch=? AND ended IS NOT NULL "
@@ -143,9 +151,14 @@ def recover(request_store):
             if req['operation'] not in wire.SCHEDULE or req['state'] not in _TERMINALS or not req['session_id']:
                 continue
             try:
-                service._session(db, req['session_id'], AuthorizationContext(instance_role='owner',
-                    subject=owner.subject, instance_id=owner.instance, is_remote=True), edit=True)
-            except MobileError:
+                metadata = json.loads(req['invocation_metadata'])
+                if not isinstance(metadata, dict) or not metadata_allows_harness_runtime(metadata):
+                    raise ValueError('invalid initiating authority')
+                authority = resource_user_context_from_metadata(metadata) if metadata else instance_owner_context()
+                if authority is None or (authority.is_remote and authority.instance_id != owner.instance):
+                    raise ValueError('unavailable initiating authority')
+                service._session(db, req['session_id'], authority, edit=True)
+            except (MobileError, ResourceAccessError, TypeError, ValueError):
                 private.execute("UPDATE channel_requests SET continuation='consumed' WHERE id=?", (rid,))
                 continue
             # Report the status of already-admitted work even when new phone
@@ -159,7 +172,7 @@ def recover(request_store):
             # Insert into agent_runs using the very registry writer that admitted
             # this epoch and Session. Mark sent only AFTER that transaction commits.
             accepted = enqueue_session_callback(request_store, session_id=sid, message=json.dumps(facts),
-                                                source_actor=f'device:{rid}', run_id=run, serving_conn=db)
+                                                source_actor=f'device:{rid}', run_id=run, serving_conn=db, metadata=metadata)
         if accepted is not None:
             delivered = True
             with service._release(ctx=caller, existing_queue=True) as (_, private, _, _, _):

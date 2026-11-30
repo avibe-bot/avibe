@@ -540,12 +540,15 @@ def list_devices(binding, subject, *, owner, caller, now, paths=None, conn=None)
     # address, sign-in time, push subscription or current login role.
     if device_channel_release.SHIPS_V1 and owner and binding and not binding_retired(conn, binding):
         from storage import device_channel_registry as channel
-        active = select(channel.links.c.device_id, channel.links.c.subject, channel.links.c.display_name).where(
+        active = select(channel.links.c.device_id, channel.links.c.subject, channel.links.c.display_name,
+                        channel.links.c.epoch, channel.links.c.last_seen).where(
             channel.links.c.binding == binding, channel.links.c.revoked_at.is_(None),
             channel.links.c.credential_hash.is_not(None), channel.links.c.last_seen > now - channel.IDLE)
         if caller:
             active = active.where(channel.links.c.subject == subject)
         for linked in conn.execute(active):
+            if not channel.usable_epoch(linked.epoch) or channel.idle_cutoff(linked.last_seen, now) is None:
+                continue
             grouped.setdefault(linked.device_id, dict(
                 id=linked.device_id, kind='iphone_app', display_name=linked.display_name or 'iPhone',
                 account={'subject': linked.subject, 'email': '', 'login_role': None},

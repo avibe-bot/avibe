@@ -365,7 +365,9 @@ class ScheduleOwnerProof(OwnerProof):
             if _generation(self.service_pid) != self.service_generation:
                 return None
             now = wall()
-            return now if now < self.witness_idle_until and 0 <= elapsed() - self.verified < MAX_AGE else None
+            from storage.device_channel_registry import idle_window_start
+            return now if (idle_window_start(self.witness_idle_until) <= now < self.witness_idle_until
+                           and 0 <= elapsed() - self.verified < MAX_AGE) else None
         except (OSError, ValueError, OverflowError, AttributeError):
             return None
 

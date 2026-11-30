@@ -85,6 +85,29 @@ def test_decision_shares_provider_wall_sample(channel):
         decide()
 
 
+@pytest.mark.parametrize('dependency', ['witness', 'bearer', 'second-target'])
+def test_final_wall_before_activity_is_unavailable(channel, dependency):
+    from core.handlers.device_schedule_admission import Admission
+    cfg, _, _ = channel
+    enroll(channel)
+    assert proof.prepare_schedule_proof()
+    p = validated(cfg)
+    start = registry.idle_window_start(p.witness_idle_until)
+    decision = Admission()
+    if dependency == 'bearer':
+        decision.bearer_until = p.witness_idle_until + 10
+    if dependency == 'second-target':
+        decision.target(p.witness_idle_until)
+        decision.target(p.witness_idle_until + 10)
+    floor = start if dependency == 'witness' else start + 10
+    def decide(now):
+        return decision.decide(wall=lambda: now, monotonic=lambda: p.verified + 1, proof=p, started=p.verified)
+    assert decide(floor) == floor
+    with pytest.raises(MobileError, match='instance_eligibility_unavailable') as denied:
+        decide(floor - .25)
+    assert denied.value.status == 503
+
+
 @pytest.mark.parametrize('bad_seen', ['not-a-timestamp', -1, 2**60])
 def test_unusable_witness_time_is_no_proof(channel, bad_seen):
     cfg, _, _ = channel

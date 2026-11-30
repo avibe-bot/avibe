@@ -16,13 +16,13 @@ import time
 
 from config.v2_config import V2Config, config_file_lock
 from storage import mobile_read_proof as proof
-from storage.device_channel_registry import (IDLE, LAST_SEEN_FUTURE_TOLERANCE, USABLE_LAST_SEEN_SQL,
+from storage.device_channel_registry import (IDLE, LAST_SEEN_FUTURE_TOLERANCE, USABLE_LAST_SEEN_SQL, USABLE_EPOCH_SQL,
                                             active_link_locked, active_link_idle_cutoff_locked)
 
 
 _WITNESS = f'''SELECT subject,device_id,epoch FROM device_channel_links INDEXED BY ix_dcl_proof_witness
     WHERE binding=? AND instance_id=? AND pairing_epoch=? AND revoked_at IS NULL
-    AND credential_hash IS NOT NULL AND last_seen>? AND {USABLE_LAST_SEEN_SQL} ORDER BY last_seen DESC LIMIT 1'''
+    AND credential_hash IS NOT NULL AND last_seen>? AND {USABLE_LAST_SEEN_SQL} AND {USABLE_EPOCH_SQL} ORDER BY last_seen DESC LIMIT 1'''
 
 
 def _sql(conn, stmt, args):

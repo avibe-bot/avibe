@@ -25,7 +25,7 @@ CREATE TABLE IF NOT EXISTS channel_requests (
  id TEXT PRIMARY KEY, epoch TEXT NOT NULL, device_id TEXT NOT NULL,
  device_name TEXT NOT NULL, instance_id TEXT NOT NULL, subject TEXT NOT NULL,
  operation TEXT NOT NULL, item_id TEXT, generation INTEGER NOT NULL,
- session_id TEXT, args TEXT NOT NULL, dedup TEXT UNIQUE, grant_revision INTEGER,
+ session_id TEXT, invocation_metadata TEXT, args TEXT NOT NULL, dedup TEXT UNIQUE, grant_revision INTEGER,
  state TEXT NOT NULL, reason TEXT, created REAL NOT NULL, deadline REAL NOT NULL,
  lease_token TEXT, lease_until REAL, receipt TEXT, ended REAL, notified INTEGER NOT NULL DEFAULT 0,
  alert_reserved INTEGER NOT NULL DEFAULT 0, callback_run TEXT NOT NULL UNIQUE,
@@ -61,6 +61,8 @@ def install(store: MobileStore) -> str:
             if sql.strip():
                 db.execute(sql)
         columns = {column[1] for column in db.execute('PRAGMA table_info(channel_requests)')}
+        if 'invocation_metadata' not in columns:
+            db.execute('ALTER TABLE channel_requests ADD COLUMN invocation_metadata TEXT')
         if 'lease_until' not in columns:
             db.execute('ALTER TABLE channel_requests ADD COLUMN lease_until REAL')
         if 'removal_prior_state' not in columns:
@@ -163,15 +165,15 @@ def expire(db, epoch, now, *, schedule_only=False):
 
 
 def _enqueue(db, target, operation, args, session, now, deadline, *, request_id, item_id, generation,
-             dedup=None, waiter=None, waiter_until=None, removal_prior_state=None):
+             dedup=None, waiter=None, waiter_until=None, removal_prior_state=None, metadata=None):
     if item_id is not None:
         db.execute('INSERT OR IGNORE INTO channel_epochs VALUES (?,?,?,?,?)',
                    (target.epoch, target.binding, target.instance, target.subject, target.device_id))
     db.execute("INSERT INTO channel_requests (id,epoch,device_id,device_name,instance_id,subject,operation,"
-               "item_id,generation,session_id,args,dedup,grant_revision,state,created,deadline,callback_run,"
-               "continuation,waiter,waiter_until,removal_prior_state) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'waiting_for_device',?,?,?,?,?,?,?)",
+               "item_id,generation,session_id,invocation_metadata,args,dedup,grant_revision,state,created,deadline,callback_run,"
+               "continuation,waiter,waiter_until,removal_prior_state) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,'waiting_for_device',?,?,?,?,?,?,?)",
                (request_id, target.epoch, target.device_id, target.name, target.instance, target.subject, operation,
-                item_id, generation, session, _json(args), dedup, target.grant_revision if item_id is None else None,
+                item_id, generation, session, _json(metadata or {}), _json(args), dedup, target.grant_revision if item_id is None else None,
                 now, deadline, secrets.token_hex(16), "pending" if session else "none", waiter, waiter_until, removal_prior_state))
     return lookup(db, target.epoch, request_id)
 
@@ -215,7 +217,7 @@ def _create_decision(db, target, operation, args, session, now):
 
 
 def create(db, target: Target, operation: str, args: dict, session: str | None, now: float,
-           *, waiter=None, waiter_until=None, check=_direct):
+           *, waiter=None, waiter_until=None, check=_direct, metadata=None):
     if operation not in {'alarm.create', 'reminder.create', 'health.connect', 'health.refresh'}:
         raise MobileError('invalid_operation')
     expire(db, target.epoch, now, schedule_only=operation.endswith('.create'))
@@ -231,7 +233,7 @@ def create(db, target: Target, operation: str, args: dict, session: str | None, 
                    (item, target.epoch, target.instance, target.subject, target.device_id, operation.split(".")[0],
                     _json(args), now, dedup, session))
     return _enqueue(db, target, operation, args, session, now, deadline, request_id=rid, item_id=item,
-                    generation=1, dedup=dedup, waiter=waiter, waiter_until=waiter_until), True
+                    generation=1, metadata=metadata, dedup=dedup, waiter=waiter, waiter_until=waiter_until), True
 
 
 def _cancel_decision(db, target, capability, item_id):
@@ -251,7 +253,7 @@ def _cancel_decision(db, target, capability, item_id):
     return item, active_create, prev, reuse
 
 
-def cancel_item(db, target, capability, item_id, session, now, *, check=_direct):
+def cancel_item(db, target, capability, item_id, session, now, *, check=_direct, metadata=None):
     expire(db, target.epoch, now, schedule_only=True)
     item, create_row, prev, reuse = check(lambda: _cancel_decision(db, target, capability, item_id))
     if create_row:
@@ -265,11 +267,11 @@ def cancel_item(db, target, capability, item_id, session, now, *, check=_direct)
     db.execute("UPDATE channel_items SET state='canceling',updated=?,last_removal=? WHERE id=?", (now, generation, item_id))
     return _enqueue(db, target, op, {"purpose": "user"}, session, now, now + 86400,
                     request_id="dreq_" + secrets.token_hex(16), item_id=item_id,
-                    generation=generation,
+                    generation=generation, metadata=metadata,
                     removal_prior_state='set' if item['state'] == 'set' else 'unknown'), True
 
 
-def withdraw(db, target, rid, session, now, *, check=_direct):
+def withdraw(db, target, rid, session, now, *, check=_direct, metadata=None):
     def decision():
         row = lookup(db, target.epoch, rid)
         if row['state'] in PENDING and row['operation'].endswith('.cancel') and row['lease_token']:
@@ -281,7 +283,7 @@ def withdraw(db, target, rid, session, now, *, check=_direct):
     if row["state"] not in PENDING:
         return {"request": public(row)}
     if row["operation"].endswith(".create"):
-        cleanup, _ = cancel_item(db, target, row["operation"].split(".")[0], row["item_id"], session, now, check=check)
+        cleanup, _ = cancel_item(db, target, row["operation"].split(".")[0], row["item_id"], session, now, check=check, metadata=metadata)
         extra = {"cleanup_request": public(cleanup)} if cleanup["id"] != rid else {}
     else:
         _end(db, row, "canceled", "withdrawn", now, consume=bool(session and session == row["session_id"]))

@@ -89,6 +89,80 @@ def test_schedule_cli_editor_floor_not_device_owner(flow):
     assert devices.cancel_item(editor,'alarm',req['id'])['request']['state'] == 'canceled'
 
 
+@pytest.mark.parametrize('deny_callback', [False, True])
+def test_instance_items_do_not_upgrade_callback_authority(flow, tmp_path, deny_callback):
+    from core import scheduled_tasks
+    from storage import project_access_service as acl, projects_service, resource_access_service as access
+    from tests.test_projects_service import _restrict_project_to
+
+    origin, _, _, _ = flow
+    editor = service.Invocation('editor-session', AuthorizationContext(instance_role='editor', instance_id='instance',
+        organization_id='org', instance_access_source='email', subject='editor', email='editor@example.invalid', is_remote=True))
+    engine = get_cached_sqlite_engine()
+    with engine.begin() as db:
+        folders = [tmp_path / name for name in ('origin-project', 'editor-project')]
+        for folder in folders:
+            folder.mkdir()
+        other, own = [projects_service.create_project(db, str(folder))['id'] for folder in folders]
+        _restrict_project_to(db, other, 'other@example.invalid')
+        source = dict(db.execute(agent_sessions.select().where(agent_sessions.c.id == origin.session_id)).mappings().one())
+        db.execute(agent_sessions.update().where(agent_sessions.c.id == origin.session_id).values(scope_id=acl.project_scope_id(other)))
+        db.execute(agent_sessions.insert().values({**source, 'id': editor.session_id, 'session_anchor': editor.session_id,
+            'native_session_id': editor.session_id, 'scope_id': acl.project_scope_id(own)}))
+        service._session(db, editor.session_id, editor.authority, edit=True)
+        with pytest.raises(MobileError, match='session_not_found'):
+            service._session(db, origin.session_id, editor.authority, edit=True)
+    foreign = create(origin)
+    assert devices.list_items(editor, 'alarm')['items'][0]['id'] == foreign['id']
+    assert devices.show_request(editor, foreign['id'])['request']['title'] == 'Wake up'
+    assert devices.cancel_item(editor, 'alarm', foreign['id'])['request']['state'] == 'canceled'
+    own_request = create(editor)
+    with MobileStore(existing_only=True).transaction() as db:
+        db.execute('UPDATE channel_requests SET deadline=0 WHERE id=?', (own_request['id'],))
+        snapshot = json.loads(db.execute('SELECT invocation_metadata FROM channel_requests WHERE id=?', (own_request['id'],)).fetchone()[0])
+    if deny_callback:
+        with engine.begin() as db:
+            _restrict_project_to(db, own, 'other@example.invalid')
+    recovery.recover(scheduled_tasks.TaskExecutionStore())
+    with engine.connect() as db:
+        callbacks = {r.source_actor: r for r in db.execute(agent_runs.select())}
+    key = access.RESOURCE_USER_CONTEXT_METADATA_KEY
+    local = callbacks['device:' + foreign['id']]
+    assert local.session_id == origin.session_id and key not in json.loads(local.metadata_json)
+    remote = callbacks.get('device:' + own_request['id'])
+    if deny_callback:
+        assert remote is None
+    else:
+        assert remote.session_id == editor.session_id
+        saved = json.loads(remote.metadata_json)[key]
+        assert saved == snapshot[key] and (saved['sub'], saved['vibe_instance_role']) == ('editor', 'editor')
+
+
+@pytest.mark.parametrize('damage', [{'last_seen': 'unreadable'}, {'epoch': 'unreadable'}])
+def test_corrupt_link_does_not_stall_other_phone(flow, damage):
+    from core import scheduled_tasks
+    from datetime import datetime, timedelta, timezone
+    ctx, _, _, _ = flow
+    engine = get_cached_sqlite_engine()
+    with engine.begin() as db:
+        row = db.execute(registry.links.select()).mappings().one()
+        db.execute(registry.links.insert().values({**dict(row), 'device_id': 'second', 'epoch': 'b'*32,
+                                                   'credential_hash': 'a'*64}))
+    when = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+    ids = [devices.create_request(ctx, 'alarm.create', {'title': device, 'at': when}, device=device)['request']['id']
+           for device in ('phone', 'second')]
+    with MobileStore(existing_only=True).transaction() as db:
+        db.execute('UPDATE channel_requests SET deadline=0')
+    with engine.begin() as db:
+        db.execute(registry.links.update().where(registry.links.c.device_id == 'phone').values(**damage))
+    assert recovery.recover(scheduled_tasks.TaskExecutionStore())[1]
+    with MobileStore(existing_only=True).transaction(read_only=True) as db:
+        states = {r['id']: (r['state'], r['continuation']) for r in db.execute('SELECT * FROM channel_requests')}
+    assert [states[rid] for rid in ids] == [('waiting_for_device', 'pending'), ('expired', 'sent')]
+    with engine.connect() as db:
+        assert db.execute(agent_runs.select().with_only_columns(agent_runs.c.source_actor)).scalars().all() == ['device:' + ids[1]]
+
+
 def test_callback_and_existence_probes_use_outstanding_index(flow):
     ctx, _, _, _ = flow
     create(ctx)
