@@ -164,6 +164,10 @@ export const DEFAULT_NATIVE_AGENT_STATE = Object.fromEntries(
   NATIVE_CLI_BACKENDS.map((id) => [id, DEFAULT_AGENT_STATE[id]]),
 );
 
+export function defaultCliForBackend(id: string): string {
+  return getBackendUiMeta(id).defaultCli || id;
+}
+
 export function getBackendUiMeta(id: AgentBackendId): (typeof AGENT_BACKENDS)[number];
 export function getBackendUiMeta(id: string): BackendUiMeta;
 export function getBackendUiMeta(id: string): BackendUiMeta {

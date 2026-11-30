@@ -41,9 +41,20 @@ class AgentNativeSessionService:
                 logger.warning("Failed to load %s native session provider: %s", spec.agent_name, exc)
         return providers
 
-    def list_recent_sessions(self, working_path: str, limit: int = 100) -> list[NativeResumeSession]:
+    def list_recent_sessions(
+        self,
+        working_path: str,
+        limit: int = 100,
+        *,
+        allowed_agents: set[str] | frozenset[str] | None = None,
+    ) -> list[NativeResumeSession]:
+        eligible_providers = (
+            [provider for provider in self.providers if provider.agent_name in allowed_agents]
+            if allowed_agents is not None
+            else list(self.providers)
+        )
         items: list[NativeResumeSession] = []
-        for provider in self.providers:
+        for provider in eligible_providers:
             try:
                 items.extend(provider.list_metadata(working_path))
             except Exception as exc:
@@ -52,7 +63,7 @@ class AgentNativeSessionService:
         items.sort(key=lambda item: (-item.sort_ts, item.agent_prefix, item.native_session_id))
         items = self._apply_limit(items, max(limit, 0))
 
-        provider_by_name = {provider.agent_name: provider for provider in self.providers}
+        provider_by_name = {provider.agent_name: provider for provider in eligible_providers}
         hydrated: list[NativeResumeSession] = []
         for item in items:
             provider = provider_by_name.get(item.agent)
