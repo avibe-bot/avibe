@@ -134,7 +134,8 @@ stored operation, policy and ACL, again at poll wake or push handoff. The proof
 never authorizes a Health mutation or link issue, redemption or rotation.
 
 With the channel release switch off, only the existing Health enrollment can
-witness a proof. When enabled, a schedule-only phone needs no Health consent:
+witness a proof. See the [pool implementation scope](device-channel.md#pool-implementation-scope)
+for when the two-subject witness below takes effect. When enabled, a schedule-only phone needs no Health consent:
 the service reserves one usable link of this instance, binding and pairing,
 freezes its account, device and management epoch, and rechecks that exact link
 after the live GET and at release. No witness substitution on a read. Keep separate fields for the observed Cloud owner and the exact witness account/device/management epoch. A member witness does not become the owner. Before publishing a new proof, reconcile the independently observed owner with the prior transfer fence; never carry an old-pool witness through a transfer merely because it is also a member of the new instance. Only a new refresh can choose a different witness.
