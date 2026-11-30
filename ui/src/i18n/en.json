@@ -2775,7 +2775,7 @@
           "opencode": "OpenCode configuration"
         },
         "detailsLabel": "What an import does",
-        "details": "Subscription sign-ins move into Model Hub. In rare cases, moving one may need a new sign-in; nothing else is lost. API keys are copied as saved, with the originals kept by default. An import does not test keys online or fetch model lists; whether a key works shows when a model is first called."
+        "details": "Subscription sign-ins move into Model Hub. API keys are copied as saved, with the originals kept by default. An import does not test keys online or fetch model lists; whether a key works shows when a model is first called."
       },
       "sourceTest": {
         "open": "Test",
