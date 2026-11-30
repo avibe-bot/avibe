@@ -3812,7 +3812,9 @@ def _drain_tracked_connector(connector: dict[str, Any]) -> bool:
 def _public_probe_session() -> requests.Session:
     """Use the host's effective proxy and CA environment for public probes."""
 
-    return requests.Session()
+    session = requests.Session()
+    session.mount('https://', tunnel_quality.HealthProbeAdapter())
+    return session
 
 
 class _OriginControlTarget:

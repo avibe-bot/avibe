@@ -14,6 +14,8 @@ from typing import Any, Callable
 
 import requests
 from prometheus_client.parser import text_string_to_metric_families
+from urllib3.connection import HTTPSConnection
+from urllib3.connectionpool import HTTPSConnectionPool
 
 
 logger = logging.getLogger(__name__)
@@ -213,6 +215,50 @@ def _ready_connections(response: requests.Response) -> int | None:
     return value
 
 
+class _HealthResponseTimeout(Exception):
+    """Only emitted after the HTTPS health request was successfully written."""
+
+
+class _HealthConnection(HTTPSConnection):
+    def request(self, method, url, *args, **kwargs):
+        self._health_sent = False
+        super().request(method, url, *args, **kwargs)
+        self._health_sent = method == 'GET' and url == '/health'
+
+    def getresponse(self):
+        try:
+            return super().getresponse()
+        except TimeoutError as exc:
+            if self._health_sent:
+                raise _HealthResponseTimeout from exc
+            raise
+
+
+class _HealthPool(HTTPSConnectionPool):
+    ConnectionCls = _HealthConnection
+
+
+class HealthProbeAdapter(requests.adapters.HTTPAdapter):
+    """Observe the response phase on this session's standard HTTPS pools only."""
+
+    @staticmethod
+    def _instrument(manager):
+        classes = manager.pool_classes_by_scheme
+        if classes.get('https') is HTTPSConnectionPool and HTTPSConnectionPool.ConnectionCls is HTTPSConnection:
+            # Never change the process-wide pool table or replace special (e.g.
+            # SOCKS) transports. Unsupported transports simply lack a witness.
+            manager.pool_classes_by_scheme = {**classes, 'https': _HealthPool}
+
+    def init_poolmanager(self, *args, **kwargs):
+        super().init_poolmanager(*args, **kwargs)
+        self._instrument(self.poolmanager)
+
+    def proxy_manager_for(self, proxy, **kwargs):
+        manager = super().proxy_manager_for(proxy, **kwargs)
+        self._instrument(manager)
+        return manager
+
+
 def probe_request_path(
     session: requests.Session,
     url: str,
@@ -239,12 +285,11 @@ def probe_request_path(
             success = 200 <= response.status_code < 300
             diagnostic_only |= not success
             response.close()
-        except requests.ReadTimeout:
-            # A completed read wait is distinct from failing to connect at all.
-            pass
+        except _HealthResponseTimeout:
+            pass  # Positive witness from the adapter, after the GET was sent.
         except requests.RequestException:
-            # Includes local DNS, connect, proxy and TLS setup failures. These
-            # may never have reached the edge; diagnose them, don't act on them.
+            # Even Requests' ReadTimeout can mean a pre-request TLS handshake
+            # timeout. Unknown phases, DNS, proxy and setup errors are diagnostic.
             diagnostic_only = True
         latency_values.append(round((time.perf_counter() - started_at) * 1000, 1))
         successes.append(success)

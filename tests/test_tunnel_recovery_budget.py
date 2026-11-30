@@ -365,7 +365,7 @@ def test_busy_origin_vs_bad_route(monkeypatch, tmp_path, origin_ms, remote_mode,
             if remote_mode == 'dns_failure':
                 raise remote_access.requests.ConnectionError('could not resolve') from socket.gaierror()
             if remote_mode in {'outage', 'outage_without_metrics', 'mismatched_origin', 'automatic_off'}:
-                raise remote_access.requests.ReadTimeout()
+                raise tunnel_quality._HealthResponseTimeout()
             slow = remote_mode == 'slow' or (remote_mode == 'transient' and clock.now == epoch + 150)
             clock.duration += 1.2 if slow else .08
         return Response()
@@ -428,6 +428,32 @@ def test_busy_origin_vs_bad_route(monkeypatch, tmp_path, origin_ms, remote_mode,
         assert 1 <= len(starts) <= 4
         assert all(trigger == expected for _, trigger in starts)
         assert all(b[0] - a[0] >= 15 for a, b in zip(starts, starts[1:]))
+
+
+@pytest.mark.parametrize('phase', ['tls', 'headers'])
+def test_https_adapter_requires_completed_http_write(monkeypatch, phase):
+    """The real Requests adapter calls both a TLS and a response wait ReadTimeout."""
+    writes = []
+    def connect(conn):
+        if phase == 'tls':
+            raise TimeoutError('handshake')
+        conn.is_verified = True
+        conn.sock = SimpleNamespace(settimeout=lambda _: None, sendall=writes.append,
+                                    gettimeout=lambda: 1, close=lambda: None)
+
+    def timeout(*args, **kwargs):
+        raise TimeoutError('response headers')
+
+    monkeypatch.setattr(socket, 'getaddrinfo', lambda *a: pytest.fail('unexpected DNS'))
+    monkeypatch.setattr(socket, 'socket', lambda *a: pytest.fail('unexpected socket'))
+    monkeypatch.setattr(tunnel_quality.HTTPSConnection, 'connect', connect)
+    monkeypatch.setattr(tunnel_quality.HTTPSConnection, 'getresponse', timeout)
+    with remote_access._public_probe_session() as session:
+        session.trust_env = False
+        sample = tunnel_quality.probe_request_path(session, 'https://fixture.invalid/health', attempts=1)
+    assert sample.successes == (False,)
+    assert sample.diagnostic_only is (phase == 'tls')
+    assert (b'GET /health HTTP/1.1' in b''.join(writes)) is (phase == 'headers')
 
 
 def test_relative_tail_explained_by_origin_is_not_route_evidence():
