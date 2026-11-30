@@ -48,8 +48,8 @@ function deviceFunction(raw: unknown): DeviceFunction | null {
           canChange,
           data: health(fn.data),
           syncedAt: instant(fn.syncedAt),
-          // Only an explicit `app_update_required: true` marks an active legacy-App Health row.
-          ...(fn.app_update_required === true ? { appUpdateRequired: true } : {}),
+          // Only an explicit `legacy_health_awaiting_adoption: true` marks an active legacy-App Health row.
+          ...(fn.legacy_health_awaiting_adoption === true ? { awaitingAdoption: true } : {}),
         }
         : null;
     case 'computerUse':

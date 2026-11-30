@@ -347,7 +347,7 @@ const designFrames = frames([
     const iphoneUpdateRequired = iphone({
       functions: [
         iphoneFunctions[0],
-        { kind: 'health', on: true, canChange: true, data: ['steps', 'activity', 'workouts', 'sleep'], syncedAt: ago(468), appUpdateRequired: true },
+        { kind: 'health', on: true, canChange: true, data: ['steps', 'activity', 'workouts', 'sleep'], syncedAt: ago(468), awaitingAdoption: true },
         iphoneFunctions[2],
       ],
     });

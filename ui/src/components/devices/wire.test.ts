@@ -127,7 +127,7 @@ describe('devicesFromWire', () => {
     }
   });
 
-  it('reads app_update_required on a health function only when strictly true, ignoring omitted, false, and non-boolean values', () => {
+  it('reads legacy_health_awaiting_adoption on a health function only when strictly true, ignoring omitted, false, and non-boolean values', () => {
     const healthFn = (extra: Record<string, unknown> = {}) => {
       const fn = devicesFromWire({
         mine: [row({ functions: [{ kind: 'health', on: true, can_change: true, data: ['steps'], ...extra }] })],
@@ -135,10 +135,10 @@ describe('devicesFromWire', () => {
       expect(fn?.kind).toBe('health');
       return fn?.kind === 'health' ? fn : undefined;
     };
-    expect(healthFn({ app_update_required: true })?.appUpdateRequired).toBe(true);
-    expect(healthFn()?.appUpdateRequired).toBeUndefined();
+    expect(healthFn({ legacy_health_awaiting_adoption: true })?.awaitingAdoption).toBe(true);
+    expect(healthFn()?.awaitingAdoption).toBeUndefined();
     for (const value of [false, undefined, null, 'true', 'false', 1, 0, {}]) {
-      expect(healthFn({ app_update_required: value })?.appUpdateRequired).toBeUndefined();
+      expect(healthFn({ legacy_health_awaiting_adoption: value })?.awaitingAdoption).toBeUndefined();
     }
   });
 });

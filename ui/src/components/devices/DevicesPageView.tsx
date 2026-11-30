@@ -313,7 +313,7 @@ function functionDetail(t: TFunction, language: string, device: Device, fn: Devi
       return t(device.kind === 'host' ? 'devices.capability.notificationsHost' : 'devices.capability.notificationsPush');
     case 'health': {
       if (!fn.on) return t('devices.capability.healthOff');
-      if (fn.appUpdateRequired === true) return t('devices.capability.healthUpdateRequired');
+      if (fn.awaitingAdoption === true) return t('devices.capability.healthUpdateRequired');
       const data = upperFirst(healthText(t, language, fn.data));
       const synced = fn.syncedAt ? timeParts(fn.syncedAt, language) : null;
       return synced ? t(healthSyncedKeys[synced.day], { data, date: synced.date, time: synced.time }) : data;

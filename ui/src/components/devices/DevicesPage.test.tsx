@@ -1150,7 +1150,7 @@ describe('DevicesPageView · health update required line', () => {
       'Clear Health data',
       'Not connected. To use it, connect Health in the Avibe App on the iPhone.',
     ],
-  ] as const)('replaces the stale sync line with plain secondary copy when app_update_required is true, and leaves omitted/false verbatim (%s)', async (
+  ] as const)('replaces the stale sync line with plain secondary copy when legacy_health_awaiting_adoption is true, and leaves omitted/false verbatim (%s)', async (
     language, updateLine, syncedLine, healthLabel, clearLabel, offLine,
   ) => {
     vi.useFakeTimers();
@@ -1174,7 +1174,7 @@ describe('DevicesPageView · health update required line', () => {
     }).devices;
 
     // 1. Flag true: replaces the stale sync text with plain muted text, no badge/red/button; switch and clear-link rules unchanged.
-    const flagged = render(<DevicesPageView reach={on} devices={parsePhone({ app_update_required: true })} detail="phone" />);
+    const flagged = render(<DevicesPageView reach={on} devices={parsePhone({ legacy_health_awaiting_adoption: true })} detail="phone" />);
     const dialog = screen.getByRole('dialog');
     const detailNode = within(dialog).getByText(said(updateLine));
     expect(detailNode.textContent).toBe(updateLine);
@@ -1188,13 +1188,13 @@ describe('DevicesPageView · health update required line', () => {
     flagged.unmount();
 
     // Clear link still follows healthHistory untouched.
-    const withHistory = render(<DevicesPageView reach={on} devices={parsePhone({ app_update_required: true })} detail="phone" healthHistory />);
+    const withHistory = render(<DevicesPageView reach={on} devices={parsePhone({ legacy_health_awaiting_adoption: true })} detail="phone" healthHistory />);
     expect(within(screen.getByRole('dialog')).getByText(said(updateLine))).toBeTruthy();
     expect(within(screen.getByRole('dialog')).getByRole('button', { name: clearLabel })).toBeTruthy();
     withHistory.unmount();
 
     // 2. Omitted, false, or non-boolean: verbatim match to today's synced line, with zero new copy (never inferred from app_version or syncedAt).
-    for (const extra of [{}, { app_update_required: false }, { app_update_required: 'true' }, { app_update_required: 1 }]) {
+    for (const extra of [{}, { legacy_health_awaiting_adoption: false }, { legacy_health_awaiting_adoption: 'true' }, { legacy_health_awaiting_adoption: 1 }]) {
       const normal = render(<DevicesPageView reach={on} devices={parsePhone(extra)} detail="phone" />);
       const d = screen.getByRole('dialog');
       expect(within(d).getByText(said(syncedLine)).textContent).toBe(syncedLine);
@@ -1203,7 +1203,7 @@ describe('DevicesPageView · health update required line', () => {
     }
 
     // 3. Disconnected Health (on: false) still shows the off copy even if the flag is set.
-    const off = render(<DevicesPageView reach={on} devices={parsePhone({ on: false, app_update_required: true })} detail="phone" />);
+    const off = render(<DevicesPageView reach={on} devices={parsePhone({ on: false, legacy_health_awaiting_adoption: true })} detail="phone" />);
     const dOff = screen.getByRole('dialog');
     expect(within(dOff).getByText(said(offLine)).textContent).toBe(offLine);
     expect(within(dOff).queryByText(said(updateLine))).toBeNull();

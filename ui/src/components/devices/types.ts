@@ -31,9 +31,10 @@ export type DeviceFunction =
     data: HealthData[];
     syncedAt?: string;
     /** Set only when `GET /api/devices` marks this phone's active Health enrollment with
-     *  `app_update_required: true` (released App build not yet adopted after device-channel cutover).
-     *  Display-only; never inferred from app version, sync time, or unlinked Health rows. */
-    appUpdateRequired?: boolean;
+     *  `legacy_health_awaiting_adoption: true` (released App Health pairing awaiting adoption after
+     *  device-channel cutover). Display-only; never inferred from app version, sync time, or
+     *  unlinked Health rows. */
+    awaitingAdoption?: boolean;
   }
   /** The computer that runs Avibe only, and never changed from this page. */
   | { kind: 'computerUse'; status: 'ready' | 'needs_permission' | 'off' | 'unavailable' };
