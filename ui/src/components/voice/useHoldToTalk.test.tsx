@@ -875,11 +875,11 @@ describe('useHoldToTalk', () => {
       native.capture.mockReturnValue(true);
       native.permission.mockResolvedValue('granted');
       openStream();
-      const el = await mount();
+      const el = await mount({ holdSurface: 'composer' });
       new VoiceCaptureTrace('hold').finish('cancelled');
       telemetry.emit.mockClear();
 
-      // Plain tap in the iOS App: counted natively by the App, not in page holdTaps.
+      // Plain tap in the iOS App: counted natively by the App, not in page holdTapsBySurface.
       down(el);
       await elapse(90);
       up(el);
@@ -889,9 +889,10 @@ describe('useHoldToTalk', () => {
       expect(opened()).toBe(0);
       expect(pipeline.takes[0].input.stream).toBeUndefined();
       expect(pipeline.takes[0].input.holdStart).toBeUndefined();
+      expect(pipeline.takes[0].input.holdSurface).toBeUndefined();
 
       const flushed = new VoiceCaptureTrace('hold').toEvent('sent');
-      expect(flushed).not.toHaveProperty('holdTaps');
+      expect(flushed).not.toHaveProperty('holdTapsBySurface');
       expect(flushed).not.toHaveProperty('holdStartThresholdMs');
     });
 
@@ -907,7 +908,10 @@ describe('useHoldToTalk', () => {
       try {
         openStream();
         noteAppVoice({ app_hold_start_ms: 100 });
-        const el = await mouse();
+        const el = await mount({
+          gesture: (pointerType) => (pointerType === 'mouse' ? MOUSE_HOLD_GESTURE : {}),
+          holdSurface: 'composer',
+        });
         // Start from an empty click batch.
         new VoiceCaptureTrace('hold').finish('cancelled');
         telemetry.emit.mockClear();
@@ -938,30 +942,40 @@ describe('useHoldToTalk', () => {
         // No per-click telemetry emitted.
         expect(telemetry.emit).not.toHaveBeenCalled();
 
-        // Next hold receives the applied threshold & source on its dictation input.
+        // Next hold receives the applied threshold, source, and surface on its dictation input.
         down(el, 500, 'mouse');
         await elapse(350);
         await flush();
         expect(pipeline.takes.at(-1)!.input.holdStart).toEqual({ ms: 100, source: 'status' });
+        expect(pipeline.takes.at(-1)!.input.holdSurface).toBe('composer');
         fireEvent.keyDown(window, { key: 'Escape' });
         await flush();
 
-        // Flushing the trace carries the aggregate click stats and applied threshold.
+        // Flushing the trace carries the per-surface click stats and the hold's applied threshold.
         const flushed = new VoiceCaptureTrace('hold');
+        flushed.holdSurface('composer');
         flushed.holdStart(100, 'status');
         flushed.finish('sent');
         const event = telemetry.emit.mock.calls.map(([e]) => e).find((e) => e.event === 'capture_trace');
         expect(event).toMatchObject({
+          holdSurface: 'composer',
           holdStartThresholdMs: 100,
           holdStartSource: 'status',
-          holdTaps: 3,
-          holdTapsOpen: 1,
-          holdTapsW50: 2,
-          holdTapsW80: 2,
-          holdTapsW100: 1,
-          holdTapsW120: 0,
-          holdTapsMedianMs: 90,
+          holdTapsBySurface: {
+            composer: {
+              holdTaps: 3,
+              holdTapsOpen: 1,
+              holdTapsW50: 2,
+              holdTapsW80: 2,
+              holdTapsW100: 1,
+              holdTapsW120: 0,
+              holdTapsMedianMs: 90,
+              holdStartThresholdMs: 100,
+              holdStartSource: 'status',
+            },
+          },
         });
+        expect(event).not.toHaveProperty('holdTaps');
 
         // When status sets no override, source is `default` at 50 ms.
         noteAppVoice({ app_hold_start_ms: null });

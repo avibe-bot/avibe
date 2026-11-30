@@ -296,8 +296,9 @@ Send `null` to go back to the App's own default. If the orange dot shows on plai
 `app_hold_start_ms` first: the dot comes with the microphone's start, and a tap that has lifted by
 the start opens nothing. On desktop browsers and the Desktop App, `audio_asr.mouse_hold_start_ms`
 (also whole ms from 0 to 500, or `null` to fall back to `app_hold_start_ms`) sets a separate start
-delay for mouse presses while touch and pen keep `app_hold_start_ms`; values at or above the 350 ms
-mouse hold time open the microphone at recognition. `"app_hold_prepare_at_touch": false` is only a safety valve, in case
+delay for mouse presses while touch and pen keep `app_hold_start_ms`: the microphone opens at the
+configured delay or that surface's hold recognition (e.g. 350 ms on the composer and Bot avatars),
+whichever comes first. `"app_hold_prepare_at_touch": false` is only a safety valve, in case
 preparing the microphone at touch-down ever shows the indicator by itself on some device (it does
 not on an iPhone 17 Pro with iOS 27.2.1): the App then prepares nothing before the start, and
 every hold starts a little later. No restart and no new App build are needed for either: it

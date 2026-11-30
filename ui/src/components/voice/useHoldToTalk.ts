@@ -1059,12 +1059,12 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     if (!current || event.pointerId !== current.pointerId) return;
     if (!take.current) {
       if (phaseRef.current !== 'pressing') return;
-      if (!current.reached && !hasNativeVoiceCapture() && availableRef.current !== false) {
+      if (!current.reached && !hasNativeVoiceCapture() && availableRef.current !== false && latest.current.holdSurface) {
         notePageHoldTap({
           durationMs: Date.now() - current.startedAt,
           opened: Boolean(current.mic),
+          holdSurface: latest.current.holdSurface,
           holdStart: current.holdStart,
-          ...(latest.current.holdSurface ? { holdSurface: latest.current.holdSurface } : {}),
         });
       }
       // Released before the hold: a tap, handled inside the gesture so it may focus.

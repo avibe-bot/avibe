@@ -103,7 +103,6 @@ const safeMs = (value: number): number => (Number.isFinite(value) ? ms(value) : 
 // per hold surface in memory and flushed on the next capture trace (no per-click flood, no content).
 const MAX_HOLD_TAP_SAMPLES = 512;
 const NAMED_HOLD_SURFACES: readonly VoiceHoldSurface[] = ['composer', 'bot_avatar', 'main_bot_tab'];
-type TapBucketKey = VoiceHoldSurface | 'unspecified';
 
 type PageHoldTapStats = {
   count: number;
@@ -129,7 +128,7 @@ const emptyPageHoldTaps = (): PageHoldTapStats => ({
   lastHoldStart: undefined,
 });
 
-const pageHoldTapBuckets = new Map<TapBucketKey, PageHoldTapStats>();
+const pageHoldTapBuckets = new Map<VoiceHoldSurface, PageHoldTapStats>();
 
 const medianMs = (samples: readonly number[]): number => {
   const sorted = [...samples].sort((a, b) => a - b);
@@ -152,18 +151,17 @@ const summarizeHoldTaps = (stats: PageHoldTapStats): VoiceHoldTapSummary => ({
 });
 
 /** Records a page hold-to-talk press lifted before the hold was recognised (a plain click/tap),
- *  to be flushed in aggregate on the next capture trace. */
+ *  to be flushed in aggregate under `holdTapsBySurface` on the next capture trace. */
 export const notePageHoldTap = (tap: {
   durationMs: number;
   opened: boolean;
+  holdSurface: VoiceHoldSurface;
   holdStart?: HoldStartApplied | null;
-  holdSurface?: VoiceHoldSurface;
 }): void => {
-  const key: TapBucketKey = tap.holdSurface ?? 'unspecified';
-  let bucket = pageHoldTapBuckets.get(key);
+  let bucket = pageHoldTapBuckets.get(tap.holdSurface);
   if (!bucket) {
     bucket = emptyPageHoldTaps();
-    pageHoldTapBuckets.set(key, bucket);
+    pageHoldTapBuckets.set(tap.holdSurface, bucket);
   }
   const duration = safeMs(tap.durationMs);
   bucket.count += 1;
@@ -349,24 +347,14 @@ export type VoiceCaptureTraceEvent = {
   pressMs?: number;
   /** In the iOS App, why the App did not follow the press this take came from (lib/nativeVoiceHold). */
   holdMiss?: HoldMiss;
-  /** Which page press-and-hold surface produced this trace (or single-surface flushed click batch). */
+  /** Which page press-and-hold surface produced this press (never inferred from flushed clicks). */
   holdSurface?: VoiceHoldSurface;
-  /** On a page press-and-hold (or a trace flushing page clicks), the hold-start threshold actually
-   *  applied (ms) and whether it came from `/api/asr/status` (`status`) or the page default (`default`). */
+  /** On a page press-and-hold, the hold-start threshold actually applied (ms) to this press and
+   *  where it came from (`mouse_status`, `status`, or `default`). */
   holdStartThresholdMs?: number;
   holdStartSource?: HoldStartSource;
-  /** Page hold-to-talk presses lifted before the hold was recognised since the previous capture
-   *  trace: total count, how many opened the microphone, how many lasted at least 50/80/100/120 ms,
-   *  and their median duration (ms). */
-  holdTaps?: number;
-  holdTapsOpen?: number;
-  holdTapsW50?: number;
-  holdTapsW80?: number;
-  holdTapsW100?: number;
-  holdTapsW120?: number;
-  holdTapsMedianMs?: number;
-  /** Per-surface breakdown of flushed plain clicks, so sidebar Bot avatar clicks stay separable
-   *  from composer clicks even when flushed on another surface's trace. */
+  /** Per-surface aggregates of page hold-to-talk presses lifted before hold recognition since the
+   *  previous capture trace (each click counted once under its own surface). */
   holdTapsBySurface?: Partial<Record<VoiceHoldSurface, VoiceHoldTapSummary>>;
   micMs?: number;
   mic?: string;
@@ -596,14 +584,6 @@ export class VoiceCaptureTrace {
     const holdTapsBySurface = namedSurfaces.length > 0
       ? Object.fromEntries(namedSurfaces.map((name) => [name, summarizeHoldTaps(pageHoldTapBuckets.get(name)!)])) as Partial<Record<VoiceHoldSurface, VoiceHoldTapSummary>>
       : undefined;
-    const unspecified = pageHoldTapBuckets.get('unspecified');
-    const unspecifiedTaps = unspecified && unspecified.count > 0 ? unspecified : null;
-    const resolvedSurface = this.holdSurfaceName
-      ?? (!unspecifiedTaps && namedSurfaces.length === 1 ? namedSurfaces[0] : undefined);
-    const topTaps = this.holdSurfaceName
-      ? ((pageHoldTapBuckets.get(this.holdSurfaceName)?.count ?? 0) > 0 ? pageHoldTapBuckets.get(this.holdSurfaceName)! : null)
-      : (unspecifiedTaps ?? (namedSurfaces.length === 1 ? pageHoldTapBuckets.get(namedSurfaces[0]!)! : null));
-    const holdStart = this.holdStartConfig ?? topTaps?.lastHoldStart;
     return {
       event: 'capture_trace',
       outcome,
@@ -616,19 +596,8 @@ export class VoiceCaptureTrace {
       ...(this.stopKind ? { stop: this.stopKind } : {}),
       ...(this.pressMs !== undefined ? { pressMs: this.pressMs } : {}),
       ...(this.holdMiss ? { holdMiss: this.holdMiss } : {}),
-      ...(resolvedSurface ? { holdSurface: resolvedSurface } : {}),
-      ...(holdStart ? { holdStartThresholdMs: holdStart.ms, holdStartSource: holdStart.source } : {}),
-      ...(topTaps
-        ? {
-            holdTaps: topTaps.count,
-            holdTapsOpen: topTaps.opened,
-            holdTapsW50: topTaps.w50,
-            holdTapsW80: topTaps.w80,
-            holdTapsW100: topTaps.w100,
-            holdTapsW120: topTaps.w120,
-            holdTapsMedianMs: medianMs(topTaps.samples),
-          }
-        : {}),
+      ...(this.holdSurfaceName ? { holdSurface: this.holdSurfaceName } : {}),
+      ...(this.holdStartConfig ? { holdStartThresholdMs: this.holdStartConfig.ms, holdStartSource: this.holdStartConfig.source } : {}),
       ...(holdTapsBySurface ? { holdTapsBySurface } : {}),
       ...(this.micMs !== undefined ? { micMs: this.micMs, mic: this.micResult } : {}),
       totalMs: ms(now() - this.startedAt),
@@ -683,9 +652,6 @@ export class VoiceCaptureTrace {
         for (const name of Object.keys(event.holdTapsBySurface) as VoiceHoldSurface[]) {
           pageHoldTapBuckets.delete(name);
         }
-      }
-      if (event.holdTaps !== undefined && !event.holdSurface) {
-        pageHoldTapBuckets.delete('unspecified');
       }
     } catch {
       // Instrumentation cannot change what the take did.

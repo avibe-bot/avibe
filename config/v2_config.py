@@ -1897,10 +1897,12 @@ class AudioAsrConfig:
     # never opens it. None leaves the App's own default (50 ms). Read and
     # applied as ``app_hold`` is.
     app_hold_start_ms: Optional[int] = None
-    # In the browser and Desktop App, the earliest a mouse hold's microphone may
-    # start, in ms after press-down (0 to 500): a click that has lifted by then
-    # never opens it. None falls back to ``app_hold_start_ms`` (or the default
-    # 50 ms). Read and applied per request by ``/api/asr/status``.
+    # In the browser and Desktop App, how long after mouse press-down the
+    # microphone may open before hold recognition (0 to 500 ms). The microphone
+    # opens at the configured delay or that surface's hold recognition (e.g.
+    # 350 ms on the composer and Bot avatars), whichever comes first. None
+    # falls back to ``app_hold_start_ms`` (or the default 50 ms). Read and
+    # applied per request by ``/api/asr/status``.
     mouse_hold_start_ms: Optional[int] = None
     # Whether the App may activate its audio session at touch-down, before the
     # microphone starts. False: nothing is activated before the start (if
