@@ -16,7 +16,6 @@ from pathlib import Path
 
 from starlette.requests import ClientDisconnect, Request
 
-from core.live_database_files import require_non_database_file
 from core.show_pages import ShowPageStore, show_page_dir
 from config import paths
 
@@ -89,7 +88,6 @@ def _declarations(workspace: Path) -> list[dict]:
     manifest = workspace / MANIFEST_NAME
     # A FIFO/device must not block a request, and a symlink must stay confined.
     manifest.resolve(strict=True).relative_to(workspace)
-    require_non_database_file(manifest)
     fd = os.open(manifest, os.O_RDONLY | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as source:
         info = os.fstat(source.fileno())

@@ -17,7 +17,6 @@ from pathlib import Path
 from typing import Any
 
 from config import paths
-from core.live_database_files import require_non_database_file
 from core.git_binary import ResolvedGit, resolve_git
 from core.ordered_worker import OrderedWorker
 from vibe.message_types import input_author_type_pairs
@@ -143,7 +142,6 @@ def _read_git_pointer(pointer: Path) -> Path | None:
     if pointer.is_symlink() or not pointer.is_file():
         return None
     try:
-        require_non_database_file(pointer)
         lines = pointer.read_text(encoding="utf-8").splitlines()
     except OSError:
         return None

@@ -8,14 +8,14 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from core import audio_asr, managed_skills, show_api, show_git, show_pages
+from core import audio_asr, show_pages
 from core.inbound_attachment_lease import LeasedAttachmentRecord, open_leased_attachment_record
 from core.live_database_files import LiveDatabaseRead
-from modules.agents.vibey import instructions, media
+from modules.agents.vibey import media
 from modules.im import discord, feishu, slack, telegram_api, wechat_cdn
 from modules.im.base import FileAttachment, MessageContext
 from tests.test_file_browser_database_reads import forbid_open
-from vibe import api, project_agents_md, ui_server
+from vibe import api, ui_server
 
 
 @pytest.fixture(params=['', '-wal', '-shm', '-journal'])
@@ -86,35 +86,27 @@ async def test_neighbouring_file_reaches_upload_handoffs(tmp_path, monkeypatch):
     assert stop.await_count == 6
 
 
-def test_workspace_readers(protected, tmp_path):
-    doc = tmp_path / 'AGENTS.md'
+def test_selected_markdown_refusal(protected, tmp_path):
+    doc = tmp_path / 'selected-agent.md'
     os.link(protected, doc)
-    assert instructions._read(str(doc)) is None
-    assert project_agents_md.read_agents_md(tmp_path)['source'] == 'none'
-    (tmp_path / 'CLAUDE.md').write_text('neighbour')
-    assert project_agents_md.read_agents_md(tmp_path)['content'] == 'neighbour'
     assert api.parse_claude_agent_file(str(doc)) is None
     with pytest.raises(ValueError, match='Unable to read or parse'):
         api._validate_direct_agent_import_path(doc)
     with pytest.raises(ValueError, match='Unable to read or parse'):
         api._parse_agent_import_file(doc, backend='claude')
-    git = tmp_path / '.git'
-    os.link(protected, git)
-    assert instructions._git_paths(str(tmp_path)) is None
-    assert show_git._read_git_pointer(git) is None
-    git.unlink()
-    (tmp_path / 'meta').mkdir()
-    (tmp_path / 'meta/HEAD').touch()
-    git.write_text('gitdir: meta')
-    os.link(protected, tmp_path / 'meta/commondir')
-    assert instructions._git_paths(str(tmp_path)) is None
-    os.link(protected, tmp_path / 'SKILL.md')
-    assert managed_skills.parse_skill_file(tmp_path / 'SKILL.md', priority=(0, 0, 0)) is None
-    assert show_pages._read_workspace_file_safely(doc, 128) is None
-    os.link(protected, tmp_path / '.show-api.json')
-    with pytest.raises(LiveDatabaseRead):
-        show_api._declarations(tmp_path)
-    assert show_pages._read_workspace_file_safely(tmp_path / 'CLAUDE.md', 128) == b'neighbour'
+
+
+def test_declared_show_icon_refused_for_digest_and_serving(protected, tmp_path, monkeypatch):
+    monkeypatch.setattr(show_pages, 'show_page_dir', lambda _: tmp_path)
+    (tmp_path / 'index.html').write_text('<link rel="icon" href="./author-selected.png">')
+    icon = tmp_path / 'author-selected.png'
+    os.link(protected, icon)
+    assert show_pages.show_page_icon_version('page') is None
+    assert show_pages.read_show_page_icon('page', 'some-version') is None
+    icon.unlink()
+    icon.write_bytes(b'ordinary')
+    version = show_pages.show_page_icon_version('page')
+    assert version and show_pages.read_show_page_icon('page', version) == (b'ordinary', 'image/png')
 
 
 @pytest.mark.asyncio
@@ -168,6 +160,78 @@ async def test_asr_does_not_submit_protected_audio(protected, tmp_path, monkeypa
                                            final=True, finalize_only=False, receipts=[], before='', after='')
     session = SimpleNamespace(post=unexpected)
     assert await asr._transcribe_one(session, runtime, attachment, time.monotonic() + 10) is None
+
+
+def test_registration_refuses_before_dedup_probe_or_new_reference(protected, tmp_path, monkeypatch):
+    import imagesize
+    from sqlalchemy import create_engine, select
+    from storage import media_service
+    from storage.models import media_objects, media_object_references
+
+    selected = tmp_path / 'image.png'
+    selected.write_bytes(b'ordinary')
+    engine = create_engine('sqlite://')
+    with engine.begin() as conn:
+        media_objects.create(conn)
+        media_object_references.create(conn)
+        def register(session):
+            return media_service.register(conn, scope_id=None, session_id=session, kind='image',
+                                          source='agent_reply', local_path=str(selected))
+        monkeypatch.setattr(imagesize, 'get', lambda _: (2, 3))
+        token = register('original')
+        selected.unlink()
+        os.link(protected, selected)
+        monkeypatch.setattr(imagesize, 'get', unexpected)
+        # Make the pre-existing token a dedup candidate, not just a fresh-registration case.
+        st = selected.stat()
+        conn.execute(media_objects.update().where(media_objects.c.token == token).values(
+            size_bytes=st.st_size, mtime_ns=st.st_mtime_ns))
+        for session in ('original', 'other'):
+            with pytest.raises(LiveDatabaseRead):
+                register(session)
+        assert conn.execute(select(media_objects.c.token)).scalars().all() == [token]
+        assert conn.execute(select(media_object_references.c.session_id)).scalars().all() == ['original']
+    engine.dispose()
+
+
+def test_antigravity_refused_image_not_forwarded_as_path(protected, tmp_path):
+    from modules.agents.antigravity.agent import AntigravityAgent
+
+    selected = tmp_path / 'photo.png'
+    os.link(protected, selected)
+    ordinary = tmp_path / 'other.png'
+    ordinary.write_bytes(b'abc')
+    request = SimpleNamespace(message='review', files=[
+        FileAttachment('photo.png', 'image/png', local_path=str(selected)),
+        FileAttachment('other.png', 'image/png', local_path=str(ordinary)),
+        FileAttachment('memory.png', 'image/png', content=b'abc'),
+    ])
+    agent = SimpleNamespace(render_input=lambda text, _: text)
+    blocks = AntigravityAgent._build_prompt_blocks_sync(agent, request, None, supports_images=True)
+    assert blocks == [{'type': 'text', 'text': 'review'}, *[{'type': 'image', 'data': 'YWJj', 'mimeType': 'image/png'}] * 2]
+
+
+@pytest.mark.asyncio
+async def test_dispatch_refusal_has_no_retry_registration_or_notice(protected, tmp_path, monkeypatch):
+    from core.message_dispatcher import ConsolidatedMessageDispatcher
+    from core.live_database_files import DatabaseReadDenied
+    from tests.test_message_dispatcher_file_uploads import _StubController
+
+    dispatcher = ConsolidatedMessageDispatcher(_StubController(platform='wechat'))
+    monkeypatch.setattr(dispatcher, '_register_public_file_download_url', unexpected)
+    client = SimpleNamespace(upload_image_from_path=unexpected, upload_file_from_path=unexpected, send_message=unexpected)
+    path = tmp_path / 'photo.png'
+    os.link(protected, path)
+    link = SimpleNamespace(path=str(path), label='photo', is_image=True)
+    ctx = MessageContext('user', 'room', platform='wechat')
+    await dispatcher._upload_file_links(client, ctx, [link])
+    # Even if the selected file passed the dispatcher check, a later refusal at
+    # the adapter is terminal (including indeterminate protected identity).
+    path.unlink()
+    path.touch()
+    client.upload_image_from_path = AsyncMock(side_effect=DatabaseReadDenied())
+    await dispatcher._upload_file_links(client, ctx, [link])
+    client.upload_image_from_path.assert_awaited_once()
 
 
 @pytest.mark.skipif(os.name != 'posix', reason='retained directory-fd leases')

@@ -232,7 +232,7 @@ class AudioAsrService:
         if not runtime:
             logger.info("Skipping audio ASR: Avibe Cloud pairing credentials are unavailable")
             return []
-        eligible = self.eligible_attachments(attachments)
+        eligible = await asyncio.to_thread(self.eligible_attachments, attachments)
         if not eligible:
             return []
 

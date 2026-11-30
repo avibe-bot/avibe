@@ -24,8 +24,6 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-from core.live_database_files import require_non_database_file
-
 AGENTS_FILENAME = "AGENTS.md"
 CLAUDE_FILENAME = "CLAUDE.md"
 
@@ -56,16 +54,12 @@ def read_agents_md(project_dir: Path) -> dict:
     """
     agents = project_dir / AGENTS_FILENAME
     claude = project_dir / CLAUDE_FILENAME
-    content, source = "", "none"
-    for candidate, kind in ((agents, "agents"), (claude, "claude")):
-        if candidate.is_file():
-            try:
-                require_non_database_file(candidate)
-            except OSError:
-                continue
-            content = candidate.read_text(encoding="utf-8")
-            source = kind
-            break
+    if agents.is_file():
+        content, source = agents.read_text(encoding="utf-8"), "agents"
+    elif claude.is_file():
+        content, source = claude.read_text(encoding="utf-8"), "claude"
+    else:
+        content, source = "", "none"
     return {
         "content": content,
         "source": source,
