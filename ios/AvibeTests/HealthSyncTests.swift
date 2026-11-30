@@ -4093,6 +4093,44 @@ final class HealthSyncTests: XCTestCase {
         XCTAssertFalse(fixture.coordinator.consentInProgress)
     }
 
+    /// A sheet that is set but never appears (something else is presented) is
+    /// withdrawn after a short while; nothing is asked or settled, and the
+    /// decisions it held are free again.
+    @MainActor
+    func testASheetThatNeverAppearsIsWithdrawn() async throws {
+        let fixture = try coordinatorFixture()
+        fixture.coordinator.accountIDProvider = { "account-1" }
+        fixture.coordinator.sheetAppearanceTimeout = .milliseconds(200)
+        let probe = LinkProbe()
+        let outcome = await fixture.coordinator.connectOnLink(
+            linkRequest(origin: fixture.origin.serialized), hooks: linkHooks(probe)
+        )
+        XCTAssertTrue(isLeave(outcome))
+        XCTAssertNil(fixture.coordinator.consent)
+        XCTAssertTrue(probe.asked.isEmpty)
+        XCTAssertEqual(probe.presented, 0)
+        XCTAssertFalse(fixture.coordinator.consentInProgress)
+    }
+
+    /// A sheet that does appear is not withdrawn by that watchdog.
+    @MainActor
+    func testASheetThatAppearsIsNotWithdrawnByTheAppearanceWatchdog() async throws {
+        let fixture = try coordinatorFixture()
+        fixture.coordinator.accountIDProvider = { "account-1" }
+        fixture.coordinator.sheetAppearanceTimeout = .milliseconds(200)
+        let probe = LinkProbe()
+        let task = Task { @MainActor in
+            await fixture.coordinator.connectOnLink(self.linkRequest(origin: fixture.origin.serialized), hooks: self.linkHooks(probe))
+        }
+        try await eventually { fixture.coordinator.consent != nil }
+        fixture.coordinator.consentAppeared(id: try XCTUnwrap(fixture.coordinator.consent).id)
+        try await Task.sleep(for: .milliseconds(500))
+        XCTAssertNotNil(fixture.coordinator.consent, "shown: it waits for the person")
+        fixture.coordinator.answerConsent(false)
+        _ = await task.value
+        XCTAssertEqual(probe.presented, 1)
+    }
+
     /// Allowed but not yet dismissed: the deadline still releases the connect.
     @MainActor
     func testTheDeadlineStillReleasesAnAllowedSheetThatIsNotDismissed() async throws {

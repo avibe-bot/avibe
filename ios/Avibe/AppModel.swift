@@ -1100,10 +1100,12 @@ final class AppModel: ObservableObject {
 
     /// Whether a Health decision (`health.connect`) can be put in front of the
     /// person for `instanceID` now: that instance is open and in front (its
-    /// page is the one asked for the approval), and no other decision is up.
+    /// page is the one asked for the approval), and no other decision or
+    /// Health alert is up.
     func canPresentHealthDecision(instanceID: String) -> Bool {
         UIApplication.shared.applicationState == .active && openDeviceInstanceID == instanceID
             && pendingSystemSchedule == nil && healthSync?.consentInProgress != true
+            && healthSync?.notice == nil
     }
 
     /// How long the page has to give Health's signed approval, at most.

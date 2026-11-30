@@ -390,6 +390,9 @@ final class HealthSyncCoordinator: ObservableObject {
     /// is put in front of the person meanwhile.
     var consentInProgress: Bool { consent != nil || connecting != nil }
 
+    /// How long a link consent sheet may stay unshown before it is withdrawn.
+    var sheetAppearanceTimeout: Duration = .seconds(10)
+
     /// The sheet of a claim over the device link is on screen: reported once.
     private var consentShown: (() -> Void)?
 
@@ -2546,11 +2549,26 @@ final class HealthSyncCoordinator: ObservableObject {
             withdrawn = true
             self.answerConsent(false)
         }
+        // A sheet that was set but never put on screen (something else is
+        // presented over the root) is withdrawn after a short while, so it
+        // cannot hold every decision until the request's deadline.
+        var shown = false
+        let appearance = Task { @MainActor [weak self] in
+            guard let timeout = self?.sheetAppearanceTimeout else { return }
+            try? await Task.sleep(for: timeout)
+            guard !Task.isCancelled, let self, !shown, self.consent?.id == sheet.id else { return }
+            withdrawn = true
+            self.answerConsent(false)
+        }
         let approved = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
             consentContinuation = continuation
-            consentShown = hooks.presented
+            consentShown = {
+                shown = true
+                hooks.presented()
+            }
             consent = sheet
         }
+        appearance.cancel()
         timer.cancel()
         guard current(), !withdrawn else { return .leave }
         guard approved else {
