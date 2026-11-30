@@ -37,7 +37,7 @@ final class DeviceRequestExactClaimTests: XCTestCase {
         results = DeviceResultMemoryStore()
         links = DeviceLinkCoordinator(
             store: store, defaults: defaults, client: channel, shellVersion: "2.0 (100)",
-            route: { _ in .normal }, manifestBody: { [:] }, adoption: { _, _ in .none }
+            route: { _ in .normal }, manifestBody: { [:] }, adoption: { _, _, _ in .none }
         )
         links.authenticated(accountID: "account-1", instanceIDs: ["instance-1", "instance-2"])
         for instance in ["instance-1", "instance-2"] {
