@@ -71,7 +71,7 @@ export function useAccountClient() {
           && Number.isSafeInteger(direct.generation) && direct.generation === current.current?.generation
           ? { intent_id: direct.intent_id, generation: direct.generation } : null);
       }
-      if (!reply.ok) setError(reply.error.code);
+      if (!reply.ok && reply.error.code !== 'stale_generation') setError(reply.error.code);
       return reply;
     } catch {
       return fail('bridge_unavailable');

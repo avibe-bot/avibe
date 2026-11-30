@@ -263,7 +263,10 @@ export function AccountApp() {
         return false;
       }
       if (!reply?.ok) {
-        if (selectedId && reply) setSelection({ id: selectedId, generation: reply.state.generation, error: reply.error.code });
+        if (selectedId && reply) {
+          if (reply.error.code === 'stale_generation') setSelection(null);
+          else setSelection({ id: selectedId, generation: reply.state.generation, error: reply.error.code });
+        }
         return false;
       }
       setCode('');
@@ -285,14 +288,14 @@ export function AccountApp() {
   }, [send, state?.generation, state?.consent?.instance_id]);
   const leave = useCallback((type: 'cancel' | 'return_home' | 'return_local' | 'sign_out', recoveryAcknowledged = false) => {
     // Only the saved-codes action acknowledges; native invalidation remains independent.
-    if ((recoveryProtection.current || claimCodesShown.current) && !recoveryAcknowledged) return;
+    if ((recoveryProtection.current || claimCodesShown.current) && !recoveryAcknowledged) return Promise.resolve(null);
     epoch.current += 1;
     recoveryProtection.current = null;
     setMaterial(null);
     setCode('');
     setSelection(null);
     // Escape remains usable during a blocked or slow request. Native fences late completion.
-    void send({ type });
+    return send({ type });
   }, [send]);
   // A broadcast can precede a failed persistence result or one-time recovery codes.
   // Only a successful direct sign-in reply authorizes returning home.
@@ -314,7 +317,17 @@ export function AccountApp() {
       || ['registering', 'conflict', 'failed'].includes(state.enrollment.status)
       || state.enrollment.error_code) return;
     setCompletedSignIn(null);
-    leave('return_home');
+    const pending = leave('return_home');
+    const ticket = epoch.current;
+    void pending.then((reply) => {
+      if (ticket !== epoch.current) return;
+      if (reply && 'ok' in reply && !reply.ok && reply.error.code === 'stale_generation'
+        && reply.state.account.status === 'signed_in'
+        && reply.state.generation > state.generation
+        && (!state.account.identity?.id || reply.state.account.identity?.id === state.account.identity.id)) {
+        setCompletedSignIn(reply.state.generation);
+      }
+    });
   }, [completedSignIn, state, claimDocument, popover, view, busy, awaitingRecoveryAcknowledgement, leave]);
   // Leaving the claim view ends its review (Cancel) before the shell returns to the Workbench; the
   // shell also retires it when the document is hidden.
@@ -422,7 +435,8 @@ export function AccountApp() {
       onLocal={() => { if (inClaim) exitClaim(); else leave('return_local'); }} exitLabel={inClaim ? t('common.cancel') : undefined}
       heading={inClaim ? <h2 className="mb-2 text-xl font-semibold tracking-tight">{t('desktopAccount.bind.signInTitle')}</h2> : undefined}
       onDifferentAccount={() => void send({ type: 'abort_sign_in' }).then((reply) => {
-        setForgetFailure(reply && 'ok' in reply && !reply.ok ? { code: reply.error.code, generation: reply.state.generation } : null);
+        setForgetFailure(reply && 'ok' in reply && !reply.ok && reply.error.code !== 'stale_generation'
+          ? { code: reply.error.code, generation: reply.state.generation } : null);
       })}
       onOpenSecurity={() => { openLinkInNewContext(ACCOUNT_SECURITY_URL, 'noopener,noreferrer'); }}
       renderEnroll={() => <AccountSecondFactorView code={code} busy={busy}
