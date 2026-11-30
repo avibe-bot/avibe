@@ -162,12 +162,12 @@ const HOLD_ROUTES = new Set<VoiceHoldRoute>([
   'Headphones',
   'BluetoothA2DPOutput',
   'BluetoothHFP',
-  'BluetoothLEOutput',
+  'BluetoothLE',
   'AirPlay',
   'CarAudio',
   'USBAudio',
   'LineOut',
-  'HDMI',
+  'HDMIOutput',
   'none',
 ]);
 const holdRoute = (value: unknown): VoiceHoldRoute | undefined => (

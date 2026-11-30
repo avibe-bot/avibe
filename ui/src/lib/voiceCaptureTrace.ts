@@ -338,12 +338,12 @@ export type VoiceHoldRoute =
   | 'Headphones'
   | 'BluetoothA2DPOutput'
   | 'BluetoothHFP'
-  | 'BluetoothLEOutput'
+  | 'BluetoothLE'
   | 'AirPlay'
   | 'CarAudio'
   | 'USBAudio'
   | 'LineOut'
-  | 'HDMI'
+  | 'HDMIOutput'
   | 'none'
   | 'unknown';
 
