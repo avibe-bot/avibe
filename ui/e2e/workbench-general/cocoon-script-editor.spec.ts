@@ -66,7 +66,10 @@ for (const { lang, viewport, missing } of [
       await expect(page.getByText(copy.apps.fileBrowser.errors.not_found, { exact: true })).toBeVisible();
       await expect(page.locator('.monaco-editor')).toHaveCount(0);
     } else {
-      await expect(page.locator('.monaco-editor .view-lines').first()).toContainText('Hook script fixture');
+      // EditorApp, FileEditorPane, and MonacoEditor are lazy-loaded in sequence; wait for Monaco to mount before asserting text.
+      const viewLines = page.locator('.monaco-editor .view-lines').first();
+      await viewLines.waitFor({ state: 'visible' });
+      await expect(viewLines).toContainText('Hook script fixture');
     }
     // The mobile explorer is hidden until explicitly opened, but it retains the supplied root.
     if (viewport.width === NARROW.width) await page.getByRole('button', { name: copy.apps.editor.explorer, exact: true }).click();
