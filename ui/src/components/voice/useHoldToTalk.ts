@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState, type CSSProperties, type Mous
 import { apiFetch } from '../../lib/apiFetch';
 import { primeCloudToken } from '../../lib/avibeFetch';
 import { appHoldStartMs, mouseHoldStartMs } from '../../lib/appVoice';
+import { ignoreDesktopMicAuthorization, isDesktopMicAuthorized } from '../../lib/desktopMicAuthorization';
 import { isDesktopShell } from '../../lib/desktopShell';
 import {
   hasNativeVoiceCapture,
@@ -285,10 +286,11 @@ let allowedOnAsk = false;
 // A take in this page opened the microphone: where the page cannot read the permission (Desktop
 // cannot tell the Mac's own), a press may open it before the hold. Only a hold brings up a question.
 let micOpenedHere = false;
-// On Desktop the answer is the Mac's, kept by the system across launches: once a take there opened
-// the microphone, a later page's first press opens it too, as every later one does (owner,
-// 2026-11-28: the first hold after a start lost its first words, the microphone opening only at
-// the hold). A Mac that withdrew it refuses with no question, and the page forgets it then.
+// On Desktop the answer is the Mac's, kept by the system across launches: a macOS shell
+// injects its document-start authorization snapshot (`window.__AVIBE_DESKTOP_MIC__`), and once
+// a take opens the microphone the stored flag remembers it too, so a page's first press opens
+// the microphone ahead of the hold. A Mac that withdrew it refuses with no question, and the
+// page forgets both for the rest of its life.
 const DESKTOP_MIC_OPENED_KEY = 'avibe.voice.desktopMicOpened';
 const desktopStorage = (): Storage | null => {
   if (!isDesktopShell()) return null;
@@ -299,7 +301,7 @@ const desktopStorage = (): Storage | null => {
   }
 };
 const micOpenedBefore = (): boolean => {
-  if (micOpenedHere) return true;
+  if (micOpenedHere || isDesktopMicAuthorized()) return true;
   try {
     return desktopStorage()?.getItem(DESKTOP_MIC_OPENED_KEY) === '1';
   } catch {
@@ -308,6 +310,7 @@ const micOpenedBefore = (): boolean => {
 };
 const noteMicOpened = (opened: boolean): void => {
   micOpenedHere = opened;
+  if (!opened) ignoreDesktopMicAuthorization();
   try {
     const storage = desktopStorage();
     if (opened) storage?.setItem(DESKTOP_MIC_OPENED_KEY, '1');
@@ -718,6 +721,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
         permissionAsk.current = null;
         allowedOnAsk = false;
         const outcome = microphoneFailure(error);
+        if (outcome === 'denied') noteMicOpened(false);
         reportHold(TELEMETRY_OUTCOME[outcome], null);
         setOutcome(outcome);
       }
@@ -1093,8 +1097,8 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     // WebKit on iOS can ask again even after Allow (after about a minute idle, or while it keeps
     // answering `prompt`): there a request is the hold's alone.
     if (isIosDevice()) return;
-    // Allowed: the browser says so, or (where it cannot tell, as on Desktop) the microphone
-    // already opened in this page.
+    // Allowed: the browser says so, or (where it cannot tell, as on Desktop) the Mac's
+    // document-start snapshot or an earlier take says it is allowed.
     const allowed = state === 'granted' || (state === null && (micOpenedBefore() || allowedOnAsk));
     if (!allowed) return;
     const mic = requestVoiceInputStream();
