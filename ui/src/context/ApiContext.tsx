@@ -3710,8 +3710,7 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             || document.visibilityState !== 'visible'
             || hasProofArrival(mode, baselineHeartbeatSeq, baselineFrameSeq)
           ) return;
-          // TODO(#4638): pass 'liveness' once failWorkbenchEventStream(reason) lands.
-          failWorkbenchEventStream();
+          failWorkbenchEventStream('liveness');
           getWorkbenchEventReconnectLoop().wake();
         }, 0);
       }, delayMs);
