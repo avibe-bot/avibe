@@ -8352,6 +8352,82 @@ async def test_manual_pass_save_refusal_then_retry(tmp_path, monkeypatch, error)
     assert len([e for e in service.events.list() if e["kind"] == "recover"]) == 1
 
 
+def test_pass_proof_is_private_through_config_http_round_trip(tmp_path, monkeypatch):
+    from config import paths
+    from config.v2_config import V2Config
+    from core.handlers.model_hub.service import V2ModelHubConfigStore
+    from core.services.settings import default_config
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    service, _, _, first = _renewal_fixture(tmp_path)
+    second = replace(first, id="src_untested02", credential_ref="cred_other")
+    config = default_config()
+    config.model_hub.sources = [first, second]
+    config.save()
+    service.store = V2ModelHubConfigStore()
+    assert asyncio.run(service.probe_source(first.id, {"model": first.models[0].id}))["reachable"]
+    path = paths.get_config_path()
+    document = json.loads(path.read_bytes())
+    proof = V2Config.load().model_hub.sources[0].manual_test_identity
+    assert proof and document["model_hub_manual_test_proofs"] == {first.id: proof}
+    assert "manual_test_identity" not in json.dumps(document["model_hub"])
+
+    client = app.test_client()
+    read = client.get("/api/config")
+    assert read.status_code == 200 and proof not in json.dumps(read.get_json())
+    body = read.get_json()
+    assert "model_hub_manual_test_proofs" not in body
+    body["model_hub_manual_test_proofs"] = {second.id: proof}  # Client cannot erase or forge private state.
+    written = client.post("/api/config", json=body, headers=csrf_headers(client))
+    assert written.status_code == 200 and proof not in json.dumps(written.get_json())
+    assert json.loads(path.read_bytes())["model_hub_manual_test_proofs"] == {first.id: proof}
+    assert [s.manual_test_identity for s in V2Config.load().model_hub.sources] == [proof, None]
+
+
+async def test_unchanged_inventory_poll_between_admission_and_pass_does_not_fence_test(tmp_path):
+    from core.handlers.model_hub.adapter import SignInRequired
+
+    service, store, adapter, source = _v8_renewal_fixture(tmp_path)
+
+    async def read(_bindings):
+        return {source.id: SignInRequired("invalid_grant", None)}
+
+    adapter.subscription_sign_in_required = read
+    assert (await service.read_sources())[0]["state"]["status"] == "needs_action"
+    invoke = adapter.invoke
+
+    async def poll_after_admission(*args, **kwargs):
+        handle = await invoke(*args, **kwargs)
+        assert (await service.read_sources())[0]["state"]["status"] == "needs_action"
+        return handle
+
+    adapter.invoke = poll_after_admission
+    assert (await service.probe_source(source.id, {"model": source.models[0].id}))["reachable"]
+    assert store.config.sources[0].manual_test_identity
+    assert (await service.read_sources())[0]["state"]["status"] == "standby"
+    assert len([e for e in service.events.list() if e["kind"] == "recover"]) == 1
+
+
+async def test_manual_pass_unreadable_migration_journal_after_admission(tmp_path, monkeypatch):
+    service, store, adapter, source = _renewal_fixture(tmp_path)
+    source.state = ModelHubSourceStateConfig(status="needs_action", detail_key="models.source.needs_action.oauth_expired")
+    before = store.config.to_payload()
+    invoke = adapter.invoke
+
+    def refuse():
+        raise OSError("fixture: unreadable journal")
+
+    async def fail_after_admission(*args, **kwargs):
+        handle = await invoke(*args, **kwargs)
+        monkeypatch.setattr(service.migration_journal, "load", refuse)
+        return handle
+
+    adapter.invoke = fail_after_admission
+    assert (await service.probe_source(source.id, {"model": source.models[0].id}))["reachable"]
+    assert store.config.to_payload() == before
+    assert not [e for e in service.events.list() if e["kind"] == "recover"]
+
+
 async def test_inventory_write_io_error_does_not_hide_sources(tmp_path, monkeypatch):
     from core.handlers.model_hub.adapter import SignInRequired
 

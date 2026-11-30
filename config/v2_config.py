@@ -3859,6 +3859,19 @@ class ModelHubConfig(ModelHubSnapshotNode):
                         )
         return config
 
+    def document_fields(self, *, private: bool = True) -> dict:
+        """Keep the released model_hub shape; older readers ignore extra document-root fields."""
+        hub = self.to_payload()
+        proofs = {}
+        for source in hub["sources"]:
+            proof = source.pop("manual_test_identity", None)
+            if proof is not None:
+                proofs[source["id"]] = proof
+        fields = {"model_hub": hub}
+        if private and proofs:
+            fields["model_hub_manual_test_proofs"] = proofs
+        return fields
+
     def to_payload(self) -> dict:
         unseeded = self.vibey_supply_pending and self.agents["vibey"] == ModelHubAgentSupplyConfig.default(
             "vibey", mode="hub"
@@ -4308,7 +4321,8 @@ class V2Config:
             persisted_payload = copy.deepcopy(payload)
             persisted_payload.pop("memory", None)
             if migrated:
-                persisted_payload["model_hub"] = config.model_hub.to_payload()
+                persisted_payload.pop("model_hub_manual_test_proofs", None)
+                persisted_payload.update(config.model_hub.document_fields())
             try:
                 backup, persistence_warning = _persist_migrated_config_payload(
                     path,
@@ -4585,6 +4599,15 @@ class V2Config:
             # API drops ``model_hub`` from what the client sends, so the payload
             # under this key is always what was last read off disk.
             model_hub = ModelHubConfig.from_payload(model_hub_payload, repairing=True)
+        # This optional index shares the atomic config replacement with Source health.
+        # An absent/malformed entry grants no authority, and cannot hide other Sources.
+        proofs = payload.get("model_hub_manual_test_proofs")
+        for source in model_hub.sources:
+            proof = proofs.get(source.id) if isinstance(proofs, dict) else None
+            source.manual_test_identity = (
+                proof if source.supply_channel == "hub" and source.protocol != "search"
+                and isinstance(proof, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", proof) else None
+            )
 
         ui_payload = payload.get("ui") or {}
         if not isinstance(ui_payload, dict):
@@ -4880,7 +4903,7 @@ class V2Config:
                 "antigravity": self.agents.antigravity.__dict__,
                 "avault": self.agents.avault.__dict__,
             },
-            "model_hub": self.model_hub.to_payload(),
+            **self.model_hub.document_fields(),
             "gateway": self.gateway.__dict__ if self.gateway else None,
             "ui": self.ui.__dict__,
             "remote_access": {

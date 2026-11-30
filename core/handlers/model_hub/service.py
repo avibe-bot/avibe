@@ -4438,11 +4438,12 @@ class ModelHubService:
                         current is not None and identities.get(source_id) == source_identity(current)
                         and await self._confirmed_subscription_expiry(current, confirm=True)
                     ):
-                        self._latest_source_attempt_generation[source_id] = self._mint_settlement_generation()
-                        await self._write_source_blocker_locked(
+                        persisted = await self._write_source_blocker_locked(
                             config, current, backend="system", model_id=None, reason="credential_expired",
                             detail_key="models.source.needs_action.oauth_expired", renewal=report,
                         )
+                        if persisted:
+                            self._latest_source_attempt_generation[source_id] = self._mint_settlement_generation()
                 except (OSError, ModelHubError) as exc:
                     if isinstance(exc, ModelHubError) and exc.code != "config_recovery":
                         raise
@@ -11112,7 +11113,7 @@ class ModelHubService:
                         if not await self._save_runtime_config(config, self._replace_source(config, updated_source)):
                             return
                     except (OSError, ModelHubError) as exc:
-                        if isinstance(exc, ModelHubError) and exc.code != "config_recovery":
+                        if isinstance(exc, ModelHubError) and exc.code not in {"config_recovery", "migration_item_conflict"}:
                             raise
                         logger.warning("Could not persist Model Hub manual Test result")
                         return

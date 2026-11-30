@@ -1438,6 +1438,9 @@ blocker wins. A Test never verifies other models, efforts, hosted tools, or toke
 A successful manual Test records private proof for that exact credential generation in the same
 Source write as health and verification, even if it was already available. Subsequent inventory
 warnings alone cannot block that grant, regardless of their date, including across restart.
+The proof is private to the config document, not part of a public Source or settings response.
+Released v3.2.9 and rc3 readers ignore it and can load all Sources unchanged. An older writer
+may drop the proof on save; after upgrading again, a fresh Test can establish it.
 Untested and replacement grants retain the normal bound terminal sign-in warning behavior.
 A verified result reports inference even if the save is refused; in that case the proof,
 health and verification do not change and no recovery event is emitted.
