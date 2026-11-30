@@ -9914,7 +9914,7 @@ class ModelHubService:
         origin: str,
         consume: Callable[[InvokeHandle], Awaitable[None]],
         timeout: float,
-        language: str,
+        language: str = "en",
     ) -> UserTestCall:
         """One call a user asked for, on exactly this Source and model: no Agent route, no failover.
 
