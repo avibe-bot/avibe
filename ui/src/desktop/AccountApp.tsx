@@ -223,6 +223,21 @@ export function AccountApp() {
     setCode('');
     if (material && material.generation !== state?.generation) setMaterial(null);
   }
+  const blockedReturnView = view === 'updates' || view === 'sign-out' || view === 'setup-complete' || view === 'add';
+  const returnEligible = Boolean(state && !claimDocument && !popover && !blockedReturnView
+    && !busy && !awaitingRecoveryAcknowledgement
+    && state.account.status === 'signed_in' && !state.consent && !state.connection.pending
+    && ['local', 'remote_connected'].includes(state.connection.status)
+    && !['registering', 'conflict', 'failed'].includes(state.enrollment.status)
+    && !state.enrollment.error_code);
+  if (completedSignIn?.retryAfter && state && (
+    state.account.status !== 'signed_in'
+    || blockedReturnView || view === 'profile'
+    || (state.generation > completedSignIn.generation
+      && (!returnEligible || (state.account.identity?.id ?? null) !== completedSignIn.accountId))
+  )) {
+    setCompletedSignIn(null);
+  }
   useLayoutEffect(() => {
     if (recoveryProtection.current && recoveryProtection.current.generation !== state?.generation) recoveryProtection.current = null;
   }, [state?.generation]);
@@ -314,27 +329,13 @@ export function AccountApp() {
     return reply;
   }, [send]);
   useEffect(() => {
-    if (completedSignIn === null || !state) return;
-    const blockedView = view === 'updates' || view === 'sign-out' || view === 'setup-complete' || view === 'add';
-    const eligible = !claimDocument && !popover && !blockedView
-      && !busy && !recoveryProtection.current && !claimCodesShown.current && !awaitingRecoveryAcknowledgement
-      && state.account.status === 'signed_in' && !state.consent && !state.connection.pending
-      && ['local', 'remote_connected'].includes(state.connection.status)
-      && !['registering', 'conflict', 'failed'].includes(state.enrollment.status)
-      && !state.enrollment.error_code;
-    if (completedSignIn.retryAfter) {
-      // A retired return_home gets one shot on the first newer generation; any other view or blocked state drops it.
-      if (state.account.status !== 'signed_in' || blockedView || view === 'profile') {
-        setCompletedSignIn(null);
-        return;
-      }
-      if (state.generation <= completedSignIn.generation) return;
-      setCompletedSignIn(null);
-      if (!eligible || (state.account.identity?.id ?? null) !== completedSignIn.accountId) return;
-    } else {
-      if (completedSignIn.generation !== state.generation || !eligible) return;
-      setCompletedSignIn(null);
-    }
+    if (completedSignIn === null || !state || !returnEligible
+      || recoveryProtection.current || claimCodesShown.current) return;
+    const generationMatches = completedSignIn.retryAfter
+      ? state.generation > completedSignIn.generation
+        && (state.account.identity?.id ?? null) === completedSignIn.accountId
+      : completedSignIn.generation === state.generation;
+    if (!generationMatches) return;
     const pending = leave('return_home');
     const attempt = returnAttempt.current;
     void pending.then((reply) => {
@@ -348,7 +349,7 @@ export function AccountApp() {
         setCompletedSignIn({ generation: reply.state.generation });
       }
     });
-  }, [completedSignIn, state, claimDocument, popover, view, busy, awaitingRecoveryAcknowledgement, leave]);
+  }, [completedSignIn, state, returnEligible, leave]);
   // Leaving the claim view ends its review (Cancel) before the shell returns to the Workbench; the
   // shell also retires it when the document is hidden.
   const { close: closeClaim } = claim;
