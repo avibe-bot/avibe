@@ -112,7 +112,7 @@ export type DevicesSnapshot = {
   unlinkedHealth: UnlinkedHealth[];
   signedOut: SignedOutDevice[];
   bulk: 'other_sessions' | 'all_remote' | null;
-  /** The owner only: whether synced Health history is kept on this Avibe (`health_history`). */
+  /** Whether synced Health history is kept on this Avibe (`health_history`), when reported. */
   healthHistory?: boolean;
   proxyAccess?: ProxyAccess;
   /** 「解除绑定」 as the instance reports it to the owner (`unbind`, for the current binding only). */

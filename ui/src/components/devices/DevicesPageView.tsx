@@ -102,7 +102,7 @@ export type DevicesPageViewProps = DevicesPageActions & {
    *  every remote device. Null: nothing to sign out in bulk. */
   bulk?: 'other_sessions' | 'all_remote' | null;
   unlinkedHealth?: UnlinkedHealth[];
-  /** The owner only: whether synced Health history is kept on this Avibe. */
+  /** Whether synced Health history is kept on this Avibe, when the instance reports it. */
   healthHistory?: boolean;
   /** The address was changed somewhere else, with this computer's device key. */
   unrecognizedChange?: { hostname: string };
@@ -455,7 +455,7 @@ function DeviceDetail({ device, account, member, healthHistory, actions }: {
             {functions.map((each) => {
               const FunctionIcon = functionIcon[each.kind];
               const name = t(functionKeys[each.kind]);
-              const showClearHealth = each.kind === 'health' && !member && ((each.on && each.canChange) || healthHistory === true);
+              const showClearHealth = each.kind === 'health' && ((each.on && each.canChange) || healthHistory === true);
               return (
                 <div key={each.kind} className="px-6 py-2.5 max-md:px-5">
                   <div className="flex items-center gap-3">
@@ -591,8 +591,8 @@ function AddDevice({ kind, host, account, inline = false, actions }: {
 }
 
 /** Health connections no listed device can be proven to own: one row each, disconnected on its own. */
-function UnlinkedHealthPanel({ items, canClear = false, onDisconnect, onClearHealth }: {
-  items: UnlinkedHealth[]; canClear?: boolean; onDisconnect?: (id: string) => void; onClearHealth?: () => void;
+function UnlinkedHealthPanel({ items, onDisconnect, onClearHealth }: {
+  items: UnlinkedHealth[]; onDisconnect?: (id: string) => void; onClearHealth?: () => void;
 }) {
   const { t, i18n } = useTranslation();
   return (
@@ -612,13 +612,11 @@ function UnlinkedHealthPanel({ items, canClear = false, onDisconnect, onClearHea
           <Button variant="destructive-soft" size="sm" className="shrink-0" onClick={() => onDisconnect?.(item.id)}>{t('devices.unlinkedHealth.disconnect')}</Button>
         </div>
       ))}
-      {canClear && (
-        <div className="flex justify-end border-t border-border px-5 py-2.5">
-          <Button variant="ghost" size="compact" className="text-destructive-ink" onClick={onClearHealth}>
-            {t('devices.health.clearAction')}
-          </Button>
-        </div>
-      )}
+      <div className="flex justify-end border-t border-border px-5 py-2.5">
+        <Button variant="ghost" size="compact" className="text-destructive-ink" onClick={onClearHealth}>
+          {t('devices.health.clearAction')}
+        </Button>
+      </div>
     </SettingsPanel>
   );
 }
@@ -841,13 +839,12 @@ export function DevicesPageView({
       {unlinkedHealth.length > 0 && (
         <UnlinkedHealthPanel
           items={unlinkedHealth}
-          canClear={owner}
           onDisconnect={actions.onDisconnectHealth}
-          onClearHealth={owner ? actions.onClearHealth : undefined}
+          onClearHealth={actions.onClearHealth}
         />
       )}
 
-      {owner && healthHistory && unlinkedHealth.length === 0 && !devices.some((each) => each.functions.some((fn) => fn.kind === 'health' && fn.on)) && (
+      {healthHistory === true && unlinkedHealth.length === 0 && !devices.some((each) => each.functions.some((fn) => fn.kind === 'health' && fn.on)) && (
         <SettingsPanel>
           <div className="flex flex-col gap-2 px-5 py-3 md:flex-row md:items-center md:gap-3.5">
             <div className="flex min-w-0 flex-1 items-center gap-3.5">
