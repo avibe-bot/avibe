@@ -6,6 +6,6 @@
     "kind": "remote",
     "instance_id": "inst-fixture-01",
     "name": "Example Remote",
-    "origin": "https://fixture-instance.example.invalid"
+    "canonical_origin": "https://fixture-instance.example.invalid"
   }
 }

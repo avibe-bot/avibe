@@ -41,15 +41,30 @@ while [ $# -gt 0 ]; do
       shift
       ;;
     --only)
-      ONLY_CSV="${2:-}"
+      if [ $# -lt 2 ] || [ -z "${2:-}" ]; then
+        printf 'Missing value for %s\n' "$1" >&2
+        usage >&2
+        exit 2
+      fi
+      ONLY_CSV="$2"
       shift 2
       ;;
     --skip)
-      SKIP_CSV="${2:-}"
+      if [ $# -lt 2 ] || [ -z "${2:-}" ]; then
+        printf 'Missing value for %s\n' "$1" >&2
+        usage >&2
+        exit 2
+      fi
+      SKIP_CSV="$2"
       shift 2
       ;;
     --include)
-      INCLUDE_CSV="${2:-}"
+      if [ $# -lt 2 ] || [ -z "${2:-}" ]; then
+        printf 'Missing value for %s\n' "$1" >&2
+        usage >&2
+        exit 2
+      fi
+      INCLUDE_CSV="$2"
       shift 2
       ;;
     -h|--help)

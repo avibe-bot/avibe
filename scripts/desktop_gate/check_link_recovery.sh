@@ -15,9 +15,22 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "${SCRIPT_DIR}/lib.sh"
 
 ROUNDS="${AVIBE_GATE_LINK_RECOVERY_ROUNDS}"
-if [ "${1:-}" = "--rounds" ] && [ -n "${2:-}" ]; then
-  ROUNDS="$2"
-fi
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --rounds)
+      if [ $# -lt 2 ] || [ -z "${2:-}" ]; then
+        printf 'Missing value for %s\n' "$1" >&2
+        exit 2
+      fi
+      ROUNDS="$2"
+      shift 2
+      ;;
+    *)
+      printf 'Unknown argument: %s\n' "$1" >&2
+      exit 2
+      ;;
+  esac
+done
 
 gate_reset_counters
 gate_ensure_workdir || {
@@ -71,6 +84,7 @@ while [ "${round}" -le "${ROUNDS}" ]; do
   # Wait until a direct path (ipv4 or ipv6) is currently selected.
   pre_deadline="$(gate_deadline_epoch "${AVIBE_GATE_RECOVERY_TIMEOUT_SEC}")"
   initial_selected="null"
+  initial_scope="null"
   while true; do
     total_lines="$(gate_ui_log_line_count)"
     from_line=0
@@ -80,6 +94,7 @@ while [ "${round}" -le "${ROUNDS}" ]; do
     sel="$("${AVIBE_GATE_PYTHON}" "${GATE_PARSER}" parse-ui-log "${AVIBE_GATE_INSTANCE_UI_LOG}" --from-line "${from_line}" --client desktop --field latest_selected)"
     if [ "${sel}" = "ipv4" ] || [ "${sel}" = "ipv6" ]; then
       initial_selected="${sel}"
+      initial_scope="$("${AVIBE_GATE_PYTHON}" "${GATE_PARSER}" parse-ui-log "${AVIBE_GATE_INSTANCE_UI_LOG}" --from-line "${from_line}" --client desktop --field latest_scope)"
       break
     fi
     if ! gate_float_le "$(gate_now_epoch)" "${pre_deadline}"; then
@@ -98,9 +113,20 @@ while [ "${round}" -le "${ROUNDS}" ]; do
     break
   fi
 
+  if [ "${AVIBE_GATE_USE_PFCTL}" = "1" ] && [ -z "${AVIBE_GATE_NET_BLOCK_CMD}" ] && [ "${initial_scope}" != "local" ]; then
+    gate_emit_result \
+      "link_recovery_r${round}_initial_scope" \
+      "false" \
+      "{\"selected\":\"${initial_selected}\",\"scope\":\"${initial_scope}\"}" \
+      "{\"selected\":\"ipv4|ipv6\",\"scope\":\"local\"}" \
+      "built-in pfctl private-network rules only block scope=local paths; global paths require a custom AVIBE_GATE_NET_BLOCK_CMD"
+    break
+  fi
+
   pid_before="$(gate_app_primary_pid)"
   err_mark="$(stderr_line_count)"
   log_mark="$(gate_ui_log_line_count)"
+  block_epoch="$(gate_now_epoch)"
 
   if ! gate_block_private_paths; then
     gate_emit_result "link_recovery_r${round}_block" "false" "\"block_failed\"" "\"blocked\"" "failed to activate private-network block"
@@ -123,16 +149,24 @@ while [ "${round}" -le "${ROUNDS}" ]; do
 
   rec_deadline="$(gate_deadline_epoch "${AVIBE_GATE_RECOVERY_TIMEOUT_SEC}")"
   recovered="false"
+  disruption_seen="false"
   recovery_log_sec="null"
   recovery_wall_sec="null"
   while true; do
+    disruption_seen="$("${AVIBE_GATE_PYTHON}" "${GATE_PARSER}" parse-ui-log "${AVIBE_GATE_INSTANCE_UI_LOG}" \
+      --from-line "${log_mark}" \
+      --since-epoch "${block_epoch}" \
+      --client desktop \
+      --field disruption_seen)"
     log_sec="$("${AVIBE_GATE_PYTHON}" "${GATE_PARSER}" parse-ui-log "${AVIBE_GATE_INSTANCE_UI_LOG}" \
       --from-line "${log_mark}" \
-      --since-epoch "${lift_epoch}" \
+      --since-epoch "${block_epoch}" \
+      --lift-epoch "${lift_epoch}" \
       --target-selected "${initial_selected}" \
       --client desktop \
+      --require-disruption \
       --field first_target_elapsed_sec)"
-    if [ "${log_sec}" != "null" ]; then
+    if [ "${disruption_seen}" = "true" ] && [ "${log_sec}" != "null" ]; then
       recovered="true"
       recovery_log_sec="${log_sec}"
       recovery_wall_sec="$(gate_float_sub "$(gate_now_epoch)" "${lift_epoch}")"
@@ -148,9 +182,9 @@ while [ "${round}" -le "${ROUNDS}" ]; do
   gate_emit_result \
     "link_recovery_r${round}_path_restored" \
     "${recovered}" \
-    "{\"selected\":\"${initial_selected}\",\"recovered\":${recovered},\"recovery_log_sec\":${recovery_log_sec},\"recovery_wall_sec\":${recovery_wall_sec},\"block_sec\":${AVIBE_GATE_BLOCK_DURATION_SEC}}" \
-    "{\"selected\":\"${initial_selected}\",\"recovered\":true,\"max_sec\":${AVIBE_GATE_RECOVERY_TIMEOUT_SEC}}" \
-    "private-network block for ${AVIBE_GATE_BLOCK_DURATION_SEC}s then lift -> client=desktop link returns to ${initial_selected}"
+    "{\"selected\":\"${initial_selected}\",\"scope\":\"${initial_scope}\",\"disruption_seen\":${disruption_seen},\"recovered\":${recovered},\"recovery_log_sec\":${recovery_log_sec},\"recovery_wall_sec\":${recovery_wall_sec},\"block_sec\":${AVIBE_GATE_BLOCK_DURATION_SEC}}" \
+    "{\"selected\":\"${initial_selected}\",\"disruption_seen\":true,\"recovered\":true,\"max_sec\":${AVIBE_GATE_RECOVERY_TIMEOUT_SEC}}" \
+    "private-network block for ${AVIBE_GATE_BLOCK_DURATION_SEC}s disrupts client=desktop path, then lift restores ${initial_selected}"
 
   # Verify native Desktop process continuity and captured stderr health.
   # WebView document no-reload (and composer draft preservation) cannot be

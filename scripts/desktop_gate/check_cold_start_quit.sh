@@ -10,9 +10,22 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "${SCRIPT_DIR}/lib.sh"
 
 DELAYS="${AVIBE_GATE_COLD_QUIT_DELAYS}"
-if [ "${1:-}" = "--delays" ] && [ -n "${2:-}" ]; then
-  DELAYS="$2"
-fi
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --delays)
+      if [ $# -lt 2 ] || [ -z "${2:-}" ]; then
+        printf 'Missing value for %s\n' "$1" >&2
+        exit 2
+      fi
+      DELAYS="$2"
+      shift 2
+      ;;
+    *)
+      printf 'Unknown argument: %s\n' "$1" >&2
+      exit 2
+      ;;
+  esac
+done
 
 gate_reset_counters
 gate_ensure_workdir || {

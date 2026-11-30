@@ -94,13 +94,64 @@ class TestRecordParser(unittest.TestCase):
                 "schema_version": 1,
                 "profile_id": "00000000-0000-4000-8000-000000000003",
                 "account_id": "",
-                "last_committed": {"kind": "local"},
+                "last_committed": {"kind": "local", "name": "This Mac", "instance_id": None},
             }
         )
         result = gate_parse.parse_record_text(raw)
+        self.assertTrue(result["valid"])
         self.assertEqual(result["account_id_state"], "empty_string")
         self.assertFalse(result["signed_in"])
         self.assertFalse(result["signed_out"])
+
+    def test_native_loader_record_validation_rejects_bad_profile_and_shape(self) -> None:
+        bad_uuid = json.dumps(
+            {
+                "schema_version": 1,
+                "profile_id": "not-a-uuid",
+                "account_id": "acct-fixture-synthetic-01",
+                "last_committed": {
+                    "kind": "remote",
+                    "name": "Example Remote",
+                    "instance_id": "inst-fixture-01",
+                    "canonical_origin": "https://fixture-instance.example.invalid",
+                },
+            }
+        )
+        res_uuid = gate_parse.parse_record_text(bad_uuid)
+        self.assertFalse(res_uuid["valid"])
+        self.assertEqual(res_uuid["error"], "invalid_profile_id")
+        self.assertFalse(res_uuid["signed_in"])
+
+        unknown_field = json.dumps(
+            {
+                "schema_version": 1,
+                "profile_id": "00000000-0000-4000-8000-000000000001",
+                "account_id": None,
+                "last_committed": {"kind": "local", "name": "This Mac", "instance_id": None},
+                "unexpected": True,
+            }
+        )
+        res_unknown = gate_parse.parse_record_text(unknown_field)
+        self.assertFalse(res_unknown["valid"])
+        self.assertEqual(res_unknown["error"], "unknown_fields")
+        self.assertFalse(res_unknown["signed_out"])
+
+        missing_origin = json.dumps(
+            {
+                "schema_version": 1,
+                "profile_id": "00000000-0000-4000-8000-000000000001",
+                "account_id": "acct-fixture-synthetic-01",
+                "last_committed": {
+                    "kind": "remote",
+                    "name": "Example Remote",
+                    "instance_id": "inst-fixture-01",
+                },
+            }
+        )
+        res_origin = gate_parse.parse_record_text(missing_origin)
+        self.assertFalse(res_origin["valid"])
+        self.assertEqual(res_origin["error"], "invalid_last_committed")
+        self.assertFalse(res_origin["signed_in"])
 
     def test_malformed_and_missing_records(self) -> None:
         malformed = gate_parse.parse_record_file(FIXTURES_DIR / "record_malformed.json")
@@ -186,16 +237,47 @@ class TestVibeUiLogAndDirectStatus(unittest.TestCase):
     def test_link_recovery_timing_after_lift(self) -> None:
         text = (FIXTURES_DIR / "vibe_ui_link_recovery.txt").read_text(encoding="utf-8")
         res = gate_parse.parse_vibe_ui_log(
-            text, since_hms="21:50:25", target_selected="ipv4", client_filter="desktop"
+            text,
+            since_hms="21:50:05",
+            lift_hms="21:50:25",
+            target_selected="ipv4",
+            client_filter="desktop",
+            require_disruption=True,
         )
+        self.assertTrue(res["disruption_seen"])
         self.assertEqual(res["latest_selected"], "ipv4")
+        self.assertEqual(res["latest_scope"], "local")
         self.assertAlmostEqual(res["first_target_elapsed_sec"], 3.0)
         self.assertEqual(res["first_target_hms"], "21:50:28")
 
         no_recovery = gate_parse.parse_vibe_ui_log(
-            text, since_hms="21:50:35", target_selected="ipv4", client_filter="desktop"
+            text,
+            since_hms="21:50:05",
+            lift_hms="21:50:35",
+            target_selected="ipv4",
+            client_filter="desktop",
+            require_disruption=True,
         )
         self.assertIsNone(no_recovery["first_target_elapsed_sec"])
+
+    def test_link_recovery_requires_disruption_before_restoration(self) -> None:
+        undisrupted_global = "\n".join(
+            [
+                "2026-11-30 21:50:00,000 - vibe.direct_transport - INFO - [direct_transport.py:647] - handle - direct path connection=2 phase=change selected=ipv4 scope=global partial=False suppressed=0 client=desktop",
+                "2026-11-30 21:50:28,000 - vibe.direct_transport - INFO - [direct_transport.py:647] - handle - direct path connection=3 phase=open selected=ipv4 scope=global partial=False suppressed=0 client=desktop",
+            ]
+        )
+        res = gate_parse.parse_vibe_ui_log(
+            undisrupted_global,
+            since_hms="21:50:05",
+            lift_hms="21:50:25",
+            target_selected="ipv4",
+            client_filter="desktop",
+            require_disruption=True,
+        )
+        self.assertEqual(res["latest_scope"], "global")
+        self.assertFalse(res["disruption_seen"])
+        self.assertIsNone(res["first_target_elapsed_sec"])
 
     def test_service_status_parser(self) -> None:
         running = gate_parse.parse_service_status(
@@ -411,6 +493,28 @@ class TestShellScriptsPureIntegration(unittest.TestCase):
             check=False,
         )
         self.assertEqual(proc_bad.returncode, 2)
+
+    def test_missing_option_values_exit_nonzero_without_hanging(self) -> None:
+        cases = [
+            ["bash", str(GATE_DIR / "run_all.sh"), "--only"],
+            ["bash", str(GATE_DIR / "run_all.sh"), "--skip"],
+            ["bash", str(GATE_DIR / "run_all.sh"), "--include"],
+            ["bash", str(GATE_DIR / "check_account_record.sh"), "--expect"],
+            ["bash", str(GATE_DIR / "check_4496_unreachable.sh"), "--phase"],
+            ["bash", str(GATE_DIR / "check_self_update.sh"), "--app"],
+            ["bash", str(GATE_DIR / "check_relaunch.sh"), "--rounds"],
+            ["bash", str(GATE_DIR / "check_link_recovery.sh"), "--rounds"],
+            ["bash", str(GATE_DIR / "check_cold_start_quit.sh"), "--delays"],
+        ]
+        for cmd in cases:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 2, msg=f"expected exit 2 for {cmd}, got {proc.returncode}")
 
 
 if __name__ == "__main__":

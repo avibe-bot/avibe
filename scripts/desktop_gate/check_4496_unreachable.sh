@@ -17,11 +17,16 @@ PHASE="unreachable"
 while [ $# -gt 0 ]; do
   case "$1" in
     --phase)
-      PHASE="${2:-}"
+      if [ $# -lt 2 ] || [ -z "${2:-}" ]; then
+        printf 'Missing value for %s\n' "$1" >&2
+        exit 2
+      fi
+      PHASE="$2"
       shift 2
       ;;
     *)
-      shift
+      printf 'Unknown argument: %s\n' "$1" >&2
+      exit 2
       ;;
   esac
 done

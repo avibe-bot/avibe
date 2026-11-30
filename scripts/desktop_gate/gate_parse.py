@@ -17,6 +17,7 @@ import plistlib
 import re
 import sys
 from typing import Any
+import uuid
 
 # Patterns stripped from evidence/observed/expected strings before output.
 _REDACT_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
@@ -64,10 +65,12 @@ _LOG_TS_RE = re.compile(
 _HMS_ONLY_RE = re.compile(r"^(?P<hms>\d{2}:\d{2}:\d{2})\b")
 _DIRECT_PATH_RE = re.compile(
     r"\bdirect path connection=(?P<conn>\d+)\s+phase=(?P<phase>[a-z]+)\s+selected=(?P<selected>[a-z0-9_]+)"
+    r"(?:.*?\bscope=(?P<scope>[a-z]+))?"
     r"(?:.*?\bclient=(?P<client>[a-z0-9_-]+))?"
 )
 _SHORT_PATH_RE = re.compile(
     r"\bpath connection=(?P<conn>\d+)\s+phase=(?P<phase>[a-z]+)\s+selected=(?P<selected>[a-z0-9_]+)"
+    r"(?:.*?\bscope=(?P<scope>[a-z]+))?"
     r"(?:.*?\bclient=(?P<client>[a-z0-9_-]+))?"
 )
 _RENDEZVOUS_OUTCOME_RE = re.compile(
@@ -123,8 +126,41 @@ def format_result_line(
     return json.dumps(payload, separators=(",", ":"), ensure_ascii=True)
 
 
+_RECORD_ALLOWED_KEYS = frozenset({"schema_version", "profile_id", "account_id", "last_committed"})
+
+
+def _is_valid_uuid(value: Any) -> bool:
+    if not isinstance(value, str) or not value:
+        return False
+    try:
+        uuid.UUID(value)
+        return True
+    except ValueError:
+        return False
+
+
+def _is_valid_client_target(value: Any) -> bool:
+    if not isinstance(value, dict):
+        return False
+    kind = value.get("kind")
+    if kind == "local":
+        name = value.get("name")
+        instance_id = value.get("instance_id")
+        return isinstance(name, str) and (instance_id is None or isinstance(instance_id, str))
+    if kind == "remote":
+        return (
+            isinstance(value.get("name"), str)
+            and isinstance(value.get("instance_id"), str)
+            and isinstance(value.get("canonical_origin"), str)
+        )
+    return False
+
+
 def parse_record_text(text: str) -> dict[str, Any]:
-    """Parse instance-client.json text without ever returning raw identifiers."""
+    """Parse instance-client.json matching native ConnectionStore::load rules.
+
+    Never returns raw identifiers, names, or origins.
+    """
     try:
         data = json.loads(text)
     except (ValueError, TypeError):
@@ -153,33 +189,54 @@ def parse_record_text(text: str) -> dict[str, Any]:
         }
 
     schema_version = data.get("schema_version")
+    schema_ok = type(schema_version) is int and schema_version == 1
+    profile_ok = _is_valid_uuid(data.get("profile_id"))
+    unknown_keys = set(data.keys()) - _RECORD_ALLOWED_KEYS
+
     last_committed = data.get("last_committed")
     kind = last_committed.get("kind") if isinstance(last_committed, dict) else None
     if kind not in ("local", "remote"):
         kind = None
+    target_ok = _is_valid_client_target(last_committed)
 
     key_present = "account_id" in data
     raw_account = data.get("account_id")
     if not key_present:
         account_state = "missing"
+        account_ok = True  # serde Option<String> defaults to None when omitted
     elif raw_account is None:
         account_state = "null"
+        account_ok = True
     elif isinstance(raw_account, str):
         account_state = "present" if raw_account.strip() else "empty_string"
+        account_ok = True
     else:
         account_state = "invalid_type"
+        account_ok = False
 
-    valid = schema_version == 1 and kind in ("local", "remote")
+    error: str | None = None
+    if unknown_keys:
+        error = "unknown_fields"
+    elif not schema_ok:
+        error = "invalid_schema_version"
+    elif not profile_ok:
+        error = "invalid_profile_id"
+    elif not account_ok:
+        error = "invalid_account_id"
+    elif not target_ok:
+        error = "invalid_last_committed"
+
+    valid = error is None
     return {
         "exists": True,
         "valid": valid,
-        "error": None if valid else "invalid_schema",
-        "schema_version": schema_version if isinstance(schema_version, int) else None,
-        "last_committed_kind": kind,
+        "error": error,
+        "schema_version": schema_version if type(schema_version) is int else None,
+        "last_committed_kind": kind if target_ok else None,
         "account_id_key_present": key_present,
         "account_id_state": account_state,
-        "signed_in": account_state == "present",
-        "signed_out": key_present and account_state == "null",
+        "signed_in": valid and account_state == "present",
+        "signed_out": valid and key_present and account_state == "null",
     }
 
 
@@ -307,23 +364,35 @@ def parse_vibe_ui_log(
     *,
     since_epoch: float | None = None,
     since_hms: str | None = None,
+    lift_epoch: float | None = None,
+    lift_hms: str | None = None,
     target_selected: str | None = None,
     client_filter: str | None = None,
+    require_disruption: bool = False,
 ) -> dict[str, Any]:
     """Parse direct path / rendezvous lines from vibe_ui.log.
 
     When ``client_filter`` is set (e.g. ``"desktop"``), only path reports and
     ``rendezvous path_use`` lines attributed to that client are counted.
+    When ``require_disruption`` is True, ``first_target_elapsed_sec`` is only
+    recorded after a disruption event (``phase=close`` or ``selected=relay|unknown``)
+    has been observed for that client since ``since_epoch``/``since_hms``, and
+    after ``lift_epoch``/``lift_hms`` (if provided).
     Never returns raw hostnames, IPs, generation hashes, or session IDs.
     """
     path_events: list[dict[str, Any]] = []
     latest_selected: str | None = None
+    latest_scope: str | None = None
     latest_direct_selected: str | None = None
     tunnel_fallback_seen = False
+    disruption_seen = False
     first_tunnel_elapsed_sec: float | None = None
     first_direct_elapsed_sec: float | None = None
     first_target_elapsed_sec: float | None = None
     first_target_hms: str | None = None
+
+    ref_lift_epoch = lift_epoch if lift_epoch is not None else since_epoch
+    ref_lift_hms = lift_hms if lift_hms is not None else since_hms
 
     for raw_line in text.splitlines():
         line = raw_line.strip()
@@ -337,10 +406,18 @@ def parse_vibe_ui_log(
         elif since_hms is not None and ev_hms is not None:
             after_mark = rel is not None and rel >= -0.5
 
+        rel_lift = _elapsed_between(ref_lift_epoch, ref_lift_hms, ev_epoch, ev_hms)
+        after_lift = True
+        if ref_lift_epoch is not None and ev_epoch is not None:
+            after_lift = ev_epoch >= (ref_lift_epoch - 0.5)
+        elif ref_lift_hms is not None and ev_hms is not None:
+            after_lift = rel_lift is not None and rel_lift >= -0.5
+
         m_path = _DIRECT_PATH_RE.search(line) or _SHORT_PATH_RE.search(line)
         if m_path:
             phase = m_path.group("phase")
             selected = m_path.group("selected")
+            scope = m_path.group("scope")
             client = m_path.group("client")
             if client_filter is not None and client != client_filter:
                 continue
@@ -350,28 +427,34 @@ def parse_vibe_ui_log(
                 "connection": int(m_path.group("conn")),
                 "phase": phase,
                 "selected": selected,
+                "scope": scope,
                 "client": client,
             }
             path_events.append(event)
             if phase in ("open", "change"):
                 if after_mark:
                     latest_selected = selected
+                    latest_scope = scope
+                    if selected in ("relay", "unknown"):
+                        disruption_seen = True
                 if selected in _DIRECT_FAMILIES:
                     if after_mark:
                         latest_direct_selected = selected
                         if first_direct_elapsed_sec is None:
                             first_direct_elapsed_sec = max(0.0, rel) if rel is not None else 0.0
-                if after_mark and first_target_elapsed_sec is None:
-                    matches_target = (
-                        (target_selected == "direct" and selected in _DIRECT_FAMILIES)
-                        or (target_selected is not None and selected == target_selected)
-                    )
-                    if matches_target:
-                        first_target_elapsed_sec = max(0.0, rel) if rel is not None else 0.0
-                        first_target_hms = ev_hms
+                if after_lift and first_target_elapsed_sec is None:
+                    if (not require_disruption) or disruption_seen:
+                        matches_target = (
+                            (target_selected == "direct" and selected in _DIRECT_FAMILIES)
+                            or (target_selected is not None and selected == target_selected)
+                        )
+                        if matches_target:
+                            first_target_elapsed_sec = max(0.0, rel_lift) if rel_lift is not None else 0.0
+                            first_target_hms = ev_hms
             elif phase == "close":
                 if after_mark:
                     tunnel_fallback_seen = True
+                    disruption_seen = True
                     if first_tunnel_elapsed_sec is None:
                         first_tunnel_elapsed_sec = max(0.0, rel) if rel is not None else 0.0
             continue
@@ -402,8 +485,10 @@ def parse_vibe_ui_log(
     return {
         "event_count": len(path_events),
         "latest_selected": latest_selected,
+        "latest_scope": latest_scope,
         "latest_direct_selected": latest_direct_selected,
         "tunnel_fallback_seen": tunnel_fallback_seen,
+        "disruption_seen": disruption_seen,
         "first_tunnel_elapsed_sec": first_tunnel_elapsed_sec,
         "first_direct_elapsed_sec": first_direct_elapsed_sec,
         "first_target_elapsed_sec": first_target_elapsed_sec,
@@ -624,8 +709,11 @@ def _cmd_parse_vibe_ui_log(args: argparse.Namespace) -> int:
         text,
         since_epoch=args.since_epoch,
         since_hms=args.since_hms,
+        lift_epoch=args.lift_epoch,
+        lift_hms=args.lift_hms,
         target_selected=args.target_selected,
         client_filter=args.client,
+        require_disruption=args.require_disruption,
     )
     if args.field:
         val = result.get(args.field)
@@ -756,8 +844,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_ui.add_argument("--from-line", type=int, default=0)
     p_ui.add_argument("--since-epoch", type=float, default=None)
     p_ui.add_argument("--since-hms", default=None)
+    p_ui.add_argument("--lift-epoch", type=float, default=None)
+    p_ui.add_argument("--lift-hms", default=None)
     p_ui.add_argument("--target-selected", default=None)
     p_ui.add_argument("--client", default=None)
+    p_ui.add_argument("--require-disruption", action="store_true")
     p_ui.add_argument("--field", default=None)
     p_ui.set_defaults(func=_cmd_parse_vibe_ui_log)
 

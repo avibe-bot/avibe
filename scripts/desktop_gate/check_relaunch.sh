@@ -10,9 +10,22 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "${SCRIPT_DIR}/lib.sh"
 
 ROUNDS="${AVIBE_GATE_RELAUNCH_ROUNDS}"
-if [ "${1:-}" = "--rounds" ] && [ -n "${2:-}" ]; then
-  ROUNDS="$2"
-fi
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --rounds)
+      if [ $# -lt 2 ] || [ -z "${2:-}" ]; then
+        printf 'Missing value for %s\n' "$1" >&2
+        exit 2
+      fi
+      ROUNDS="$2"
+      shift 2
+      ;;
+    *)
+      printf 'Unknown argument: %s\n' "$1" >&2
+      exit 2
+      ;;
+  esac
+done
 
 gate_reset_counters
 gate_ensure_workdir || {

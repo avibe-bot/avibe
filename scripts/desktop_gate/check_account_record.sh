@@ -19,19 +19,32 @@ RECORD_PATH="${AVIBE_GATE_RECORD_PATH}"
 while [ $# -gt 0 ]; do
   case "$1" in
     --expect)
-      EXPECT_MODE="${2:-}"
+      if [ $# -lt 2 ] || [ -z "${2:-}" ]; then
+        printf 'Missing value for %s\n' "$1" >&2
+        exit 2
+      fi
+      EXPECT_MODE="$2"
       shift 2
       ;;
     --expect-kind)
-      EXPECT_KIND="${2:-}"
+      if [ $# -lt 2 ] || [ -z "${2:-}" ]; then
+        printf 'Missing value for %s\n' "$1" >&2
+        exit 2
+      fi
+      EXPECT_KIND="$2"
       shift 2
       ;;
     --record)
-      RECORD_PATH="${2:-}"
+      if [ $# -lt 2 ] || [ -z "${2:-}" ]; then
+        printf 'Missing value for %s\n' "$1" >&2
+        exit 2
+      fi
+      RECORD_PATH="$2"
       shift 2
       ;;
     *)
-      shift
+      printf 'Unknown argument: %s\n' "$1" >&2
+      exit 2
       ;;
   esac
 done

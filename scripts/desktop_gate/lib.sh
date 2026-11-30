@@ -517,7 +517,7 @@ gate_block_private_paths() {
 pass quick on lo0 all
 pass quick proto tcp from any to any port 22
 pass quick proto tcp from any port 22 to any
-block drop quick inet from any to { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 }
+block drop quick inet from any to { 10.0.0.0/8, 100.64.0.0/10, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 }
 block drop quick inet6 from any to { fc00::/7, fe80::/10 }
 PF
     return $?

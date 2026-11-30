@@ -16,19 +16,32 @@ EXPECTED_TEAM_ID="${AVIBE_GATE_EXPECTED_TEAM_ID}"
 while [ $# -gt 0 ]; do
   case "$1" in
     --app)
-      APP_BUNDLE="${2:-}"
+      if [ $# -lt 2 ] || [ -z "${2:-}" ]; then
+        printf 'Missing value for %s\n' "$1" >&2
+        exit 2
+      fi
+      APP_BUNDLE="$2"
       shift 2
       ;;
     --expected-version)
-      EXPECTED_VERSION="${2:-}"
+      if [ $# -lt 2 ] || [ -z "${2:-}" ]; then
+        printf 'Missing value for %s\n' "$1" >&2
+        exit 2
+      fi
+      EXPECTED_VERSION="$2"
       shift 2
       ;;
     --expected-team-id)
-      EXPECTED_TEAM_ID="${2:-}"
+      if [ $# -lt 2 ] || [ -z "${2:-}" ]; then
+        printf 'Missing value for %s\n' "$1" >&2
+        exit 2
+      fi
+      EXPECTED_TEAM_ID="$2"
       shift 2
       ;;
     *)
-      shift
+      printf 'Unknown argument: %s\n' "$1" >&2
+      exit 2
       ;;
   esac
 done
