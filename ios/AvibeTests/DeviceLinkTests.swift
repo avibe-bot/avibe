@@ -504,14 +504,22 @@ final class DeviceLinkTests: XCTestCase {
     /// own reason (the page starts one fresh attempt), nothing installed. Any
     /// other 409 is still "ineligible".
     func testALinkChangedBetweenCodeAndRedeemIsNamed() async throws {
-        for (code, reason) in [("link_changed", "link_changed"), ("something_else", "ineligible")] {
+        // The recorded refusal and one the App has no word for.
+        let recorded = try DeviceChannelWireFixture.load("error_409_link_changed")
+        XCTAssertEqual(recorded.status, 409)
+        XCTAssertEqual(recorded.path, try DeviceChannelWireFixture.load("redeem").path)
+        for (answered, reason) in [
+            (recorded.channelResponse, "link_changed"),
+            (DeviceChannelResponse(status: 409, body: ["ok": false, "code": "something_else"], retryAfter: nil), "ineligible"),
+        ] {
+            let word = answered.errorCode ?? ""
             store.state = DeviceLinkState()
             let coordinator = makeCoordinator()
             let (attempt, _) = try await challenge(coordinator, context())
-            channel.respond = { _ in DeviceChannelResponse(status: 409, body: ["ok": false, "code": code], retryAfter: nil) }
+            channel.respond = { _ in answered }
             let body = try answer(await coordinator.redeem(context(), attempt: attempt, code: self.code, isCurrent: isLive))
-            XCTAssertEqual(body["reason"] as? String, reason, code)
-            XCTAssertNil(store.records.first?.candidate, code)
+            XCTAssertEqual(body["reason"] as? String, reason, word)
+            XCTAssertNil(store.records.first?.candidate, word)
         }
     }
 
