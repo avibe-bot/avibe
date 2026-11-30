@@ -113,6 +113,7 @@
 		100000000000000000000138 /* SystemConfiguration.framework in Test Frameworks */ = {isa = PBXBuildFile; fileRef = 200000000000000000000137 /* SystemConfiguration.framework */; };
 		1000000000000000000000A1 /* FormAccessoryBar.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2000000000000000000000A1 /* FormAccessoryBar.swift */; };
 		1000000000000000000000A2 /* NativePushCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2000000000000000000000A2 /* NativePushCoordinator.swift */; };
+		7A0000000000000000000021 /* DeviceRequestNotifications.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7A0000000000000000000022 /* DeviceRequestNotifications.swift */; };
 		1000000000000000000000A3 /* PushCrypto.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2000000000000000000000A3 /* PushCrypto.swift */; };
 		1000000000000000000000A4 /* PushKeychainStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2000000000000000000000A4 /* PushKeychainStore.swift */; };
 		1000000000000000000000A5 /* NotificationService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2000000000000000000000B0 /* NotificationService.swift */; };
@@ -353,6 +354,7 @@
 		200000000000000000000137 /* SystemConfiguration.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = SystemConfiguration.framework; path = System/Library/Frameworks/SystemConfiguration.framework; sourceTree = SDKROOT; };
 		2000000000000000000000A1 /* FormAccessoryBar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FormAccessoryBar.swift; sourceTree = "<group>"; };
 		2000000000000000000000A2 /* NativePushCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativePushCoordinator.swift; sourceTree = "<group>"; };
+		7A0000000000000000000022 /* DeviceRequestNotifications.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceRequestNotifications.swift; sourceTree = "<group>"; };
 		2000000000000000000000A3 /* PushCrypto.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PushCrypto.swift; sourceTree = "<group>"; };
 		2000000000000000000000A4 /* PushKeychainStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PushKeychainStore.swift; sourceTree = "<group>"; };
 		200000000000000000000019 /* Avibe.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = Avibe.entitlements; sourceTree = "<group>"; };
@@ -550,6 +552,7 @@
 				8D1000000000000000000012 /* AppLockView.swift */,
 				8D1000000000000000000013 /* AppLockBridge.swift */,
 				2000000000000000000000A2 /* NativePushCoordinator.swift */,
+				7A0000000000000000000022 /* DeviceRequestNotifications.swift */,
 				200000000000000000000003 /* NavigationPolicy.swift */,
 				2000000000000000000000A3 /* PushCrypto.swift */,
 				2000000000000000000000A4 /* PushKeychainStore.swift */,
@@ -1172,6 +1175,7 @@
 				8D1000000000000000000002 /* AppLockView.swift in Sources */,
 				8D1000000000000000000003 /* AppLockBridge.swift in Sources */,
 				1000000000000000000000A2 /* NativePushCoordinator.swift in Sources */,
+				7A0000000000000000000021 /* DeviceRequestNotifications.swift in Sources */,
 				100000000000000000000003 /* NavigationPolicy.swift in Sources */,
 				1000000000000000000000A3 /* PushCrypto.swift in Sources */,
 				1000000000000000000000A4 /* PushKeychainStore.swift in Sources */,
