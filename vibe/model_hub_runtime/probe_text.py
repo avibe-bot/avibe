@@ -34,19 +34,25 @@ def _reply(body: dict, protocol: str):
     elif protocol == 'openai_responses':
         for item in _items(body.get('output')):
             if item.get('type') == 'message' and item.get('role', 'assistant') == 'assistant':
-                yield from (p.get('text') for p in _items(item.get('content')) if p.get('type') == 'output_text')
+                for part in _items(item.get('content')):
+                    if part.get('type') == 'output_text':
+                        yield part.get('text')
+                    elif part.get('type') == 'refusal':
+                        yield part.get('refusal')
     elif protocol == 'google':
         for candidate in _items(body.get('candidates')):
             yield from (p.get('text') for p in _items(_object(candidate.get('content')).get('parts')) if not p.get('thought'))
     elif protocol == 'openai_chat':
         for choice in _items(body.get('choices')):
-            yield _object(choice.get('message')).get('content')
+            message = _object(choice.get('message'))
+            yield message.get('content')
+            yield message.get('refusal')
 
 
 def project_probe_text(
     payload: bytes, protocol: str, outcome: RawCallOutcome, secrets: tuple[str, ...],
 ) -> ProbeText:
-    if not secrets or len(payload) > PROBE_BODY_LIMIT:
+    if len(payload) > PROBE_BODY_LIMIT:
         return ProbeText()
     try:
         body = _object(json.loads(payload))
@@ -54,7 +60,7 @@ def project_probe_text(
         return ProbeText()
 
     def safe(value: object, limit: int, *, first_line: bool = False) -> str | None:
-        if not isinstance(value, str) or not value.strip():
+        if not secrets or not isinstance(value, str) or not value.strip():
             return None
         # Compare decoded, uncut text, including arbitrary non-prefixed credentials.
         if any(secret and secret in value for secret in secrets) or _PRIVATE.search(value):
@@ -67,7 +73,16 @@ def project_probe_text(
         text = next((v for v in _reply(body, protocol) if isinstance(v, str) and v.strip()), None)
         return ProbeText(reply_excerpt=safe(text, 120, first_line=True))
     error = _object(body.get('error')) or _object(_object(body.get('response')).get('error'))
+    # Even if custody is missing, a closed code proves this was a local admission
+    # refusal. Never authorize display of its free text based on the code.
+    credential_error = None
+    if outcome.http_status == 503:
+        for code in ('auth_not_found', 'auth_unavailable', 'session_auth_unavailable'):
+            if code in (error.get('code'), error.get('type')) or error.get('message') == f'{code}: no auth available':
+                credential_error = code
+                break
     return ProbeText(
+        credential_error=credential_error,
         error_type=safe(error.get('type') or error.get('status') or error.get('code'), 80),
         error_message=safe(error.get('message'), 400),
     )

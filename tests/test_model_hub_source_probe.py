@@ -453,6 +453,31 @@ def test_source_probe_crosses_real_adapter_and_http_transport(tmp_path, protocol
                     refusal = {"type": "message", "content": [{"type": "text", "text": text}]}
                     response = (await service.probe_source(source.id, {"model": model_id}))["provider_response"]
                     assert response["reply_excerpt"] == shown
+                if vendor:
+                    # With custody unavailable the engine may still explain why it didn't dial:
+                    # carry only its closed local credential code, never fields from that body.
+                    (runtime_store.auth_dir / "fixture.json").unlink()
+                    status = 503
+                    refusal = {"error": {"type": "auth_not_found", "message": "private grant metadata"}}
+                    response = (await service.probe_source(source.id, {"model": model_id}))["provider_response"]
+                    assert (response["reached"], response["stage"], response["http_status"], response["local_error"]) == (
+                        False, "credential", None, "auth_not_found",
+                    )
+                    assert response["error_type"] is response["error_message"] is None
+            elif protocol in {"openai_chat", "openai_responses"}:
+                status = 200
+                for reply, expected in [("I cannot do that.\nDetails", "I cannot do that."),
+                                        ("test@example.org", "[redacted]")]:
+                    refusal = (
+                        {"object": "response", "status": "completed", "output": [{"type": "message", "content": [
+                            {"type": "refusal", "refusal": reply},
+                        ]}]}
+                        if protocol == "openai_responses" else
+                        {"object": "chat.completion", "choices": [{"message": {"content": None, "refusal": reply},
+                                                                   "finish_reason": "stop"}]}
+                    )
+                    response = (await service.probe_source(source.id, {"model": model_id}))["provider_response"]
+                    assert (response["stage"], response["reply_excerpt"]) == ("success", expected)
         finally:
             await runner.cleanup()
 

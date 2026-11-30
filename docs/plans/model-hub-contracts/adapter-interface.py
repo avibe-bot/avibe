@@ -279,6 +279,8 @@ class ProbeText:
     error_type: str | None = None
     error_message: str | None = None
     reply_excerpt: str | None = None
+    # Closed engine-local admission evidence, independent of permission to display body strings.
+    credential_error: Literal["auth_not_found", "auth_unavailable", "session_auth_unavailable"] | None = None
 
 
 @dataclass(frozen=True)
