@@ -108,6 +108,8 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  delete (window as unknown as Record<string, unknown>).__AVIBE_DESKTOP_SHOW_ENTRY__;
+  delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
   vi.clearAllMocks();
 });
 
@@ -446,6 +448,45 @@ describe('ShowPageShareControl payload sequencing without prior access', () => {
       true,
     );
     expect(screen.queryByDisplayValue(/\/p\/stable-link\/$/)).toBeNull();
+  });
+
+  it('offers Mac installation without a public sharing URL', async () => {
+    const invoke = vi.fn().mockResolvedValue({ installed: true });
+    Object.assign(window, { __AVIBE_DESKTOP_SHOW_ENTRY__: 1, __TAURI_INTERNALS__: { invoke } });
+    api.getShowPageAccess.mockResolvedValue(showPageAccess({
+      can_use: true,
+      can_manage: false,
+      can_publish_public: false,
+    }));
+    api.getShowPage.mockResolvedValue({
+      session_id: 'ses-1',
+      visibility: 'limited',
+      active_url: null,
+      public_url: null,
+      share_id: 'stable-link',
+      url_available: false,
+      offline: false,
+      title: null,
+    });
+
+    render(
+      <I18nextProvider i18n={i18n}>
+        <ShowPageShareControl sessionId="ses-1" />
+      </I18nextProvider>,
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Share' }));
+
+    await waitFor(() => expect(api.getShowPage).toHaveBeenCalledWith('ses-1'));
+    expect((screen.getByRole('button', { name: 'Open' }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole('button', { name: 'Copy link' }) as HTMLButtonElement).disabled).toBe(
+      true,
+    );
+    expect(screen.queryByDisplayValue(/\/p\/stable-link\/$/)).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Install as App' }));
+    await screen.findByText('Installed');
+    expect(invoke).toHaveBeenCalledWith('desktop_show_install', {
+      request: { sessionId: 'ses-1', reveal: false },
+    });
   });
 
   it('shares an Organization page through the same Limited audience as any other', async () => {

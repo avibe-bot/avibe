@@ -171,6 +171,7 @@ fn the_shell_enables_only_its_declared_capabilities() {
             "main-instance-client",
             "main-window-focus",
             "show-share",
+            "show-entry",
             "update-popover"
         ])
     );
@@ -246,7 +247,7 @@ fn show_share_is_one_command_for_the_workbench_and_show_windows_on_loopback() {
     }
 }
 
-/// A Show app window may share its own Show (`show-share`) and do nothing else;
+/// A Show app window may share its own Show and install its macOS entry;
 /// every other native app window gets no IPC at all.
 #[test]
 fn no_capability_grants_ipc_to_native_app_windows() {
@@ -305,8 +306,12 @@ fn no_capability_grants_ipc_to_native_app_windows() {
         }
         assert_eq!(
             show_commands.into_iter().collect::<Vec<_>>(),
-            vec!["desktop_show_share".to_owned()],
-            "a Show window may only share its own Show"
+            if target == Target::MacOS {
+                vec!["desktop_show_install".to_owned(), "desktop_show_share".to_owned()]
+            } else {
+                vec!["desktop_show_share".to_owned()]
+            },
+            "a Show window may only share or install its own Show"
         );
     }
 }
@@ -727,6 +732,7 @@ fn every_shell_command_is_declared_so_its_permission_exists() {
         "focus_main_window",
         "update_popover_fit",
         "desktop_show_share",
+        "desktop_show_install",
     ];
     let declared: Vec<&str> = commands
         .into_iter()
@@ -1928,4 +1934,23 @@ fn the_shell_asks_the_same_close_guard_key_the_app_pages_register() {
     let guard = read_to_string(&crate_dir().join("../../ui/src/apps/nativeWindowCloseGuard.ts"));
     assert!(windows.contains("window.__AVIBE_APP_WINDOW_CLOSE_GUARD__"));
     assert!(guard.contains("window.__AVIBE_APP_WINDOW_CLOSE_GUARD__ ="));
+}
+
+#[test]
+fn show_install_has_its_own_remote_capability_without_expanding_sharing() {
+    let grant = read_json(crate_dir().join("capabilities/show-entry.json"));
+    assert_eq!(grant["platforms"], serde_json::json!(["macOS"]));
+    assert!(grant.get("windows").is_none());
+    assert_eq!(grant["webviews"], serde_json::json!(["main", "main-runtime-*", "avibe-app-show-*"]));
+    assert_eq!(grant["permissions"], serde_json::json!(["allow-desktop-show-install"]));
+    let patterns = loopback_patterns(&grant);
+    for (url, allowed) in [
+        ("http://127.0.0.1:5123/", true),
+        ("https://studio.avibe.bot/", true),
+        ("http://studio.avibe.bot/", false),
+        ("tauri://localhost/account/", false),
+    ] {
+        let url = url::Url::parse(url).unwrap();
+        assert_eq!(patterns.iter().any(|pattern| pattern.test(&url)), allowed, "{url}");
+    }
 }

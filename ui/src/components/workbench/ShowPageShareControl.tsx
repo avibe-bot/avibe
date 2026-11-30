@@ -28,6 +28,8 @@ import { lazyPage } from '../../lib/lazyPage';
 import { cn, copyTextToClipboard } from '../../lib/utils';
 import { useShowPageInventory, type ShowPage } from '../useShowPages';
 import { ShowPageSystemEntryGuide, type ShowPageSystemEntryMode } from './ShowPageSystemEntryGuide';
+import { useMacShowApp } from '../../lib/macShowApp';
+import { ShowPageMacAppEntry } from './ShowPageMacAppEntry';
 
 // The public-sharing settings draw only inside the open share popover, and only for someone who
 // can publish, so their code stays off a conversation's first screen
@@ -146,6 +148,7 @@ export const ShowPageShareControl: React.FC<{
   const payload = canReadPayload ? candidatePayload : null;
   const offline = payload?.visibility === 'offline' || payload?.offline === true;
   const link = payload && !offline ? copyHref(payload) ?? '' : '';
+  const macShowApp = useMacShowApp();
   const nativeShell = isNativeShell();
   const nativeShareAvailable = hasNativeShare();
   const exportAvailable = hasNativeShareExport();
@@ -158,7 +161,7 @@ export const ShowPageShareControl: React.FC<{
   const safariBrowser = isRealSafari();
   const iosSafari = isRealMobileSafari();
   const systemEntryUnavailable = nativeShell && payload?.url_available === false;
-  const showSystemEntry = Boolean(payload && !offline && (link || systemEntryUnavailable));
+  const showSystemEntry = Boolean(payload && !offline && (link || systemEntryUnavailable || macShowApp.supported));
   const systemEntryMode: ShowPageSystemEntryMode = systemEntryUnavailable
     ? 'unavailable'
     : nativeShell
@@ -528,7 +531,7 @@ export const ShowPageShareControl: React.FC<{
         ) : null}
 
         {showSystemEntry ? (
-          <ShowPageSystemEntryGuide
+          macShowApp.supported ? <ShowPageMacAppEntry key={sessionId} sessionId={sessionId} /> : <ShowPageSystemEntryGuide
             mode={systemEntryMode}
             link={link}
             onOpenBrowser={openInBrowser}

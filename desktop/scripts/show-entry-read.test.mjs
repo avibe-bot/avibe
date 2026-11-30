@@ -1,0 +1,56 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import test from 'node:test';
+
+const source = fs.readFileSync(new URL('../src-tauri/src/show_entry_read.js', import.meta.url), 'utf8');
+const evaluate = new Function('location', 'origin', 'sessionID', 'fetch', `return (async()=>{${source}})()`);
+const origin = 'http://127.0.0.1:51230';
+const session = 'same-show';
+const page = {
+  session_id: session, visibility: 'limited', offline: false,
+  share_id: 'recipient-route', title: 'Project board',
+};
+const access = { can_use: true, can_manage: false, instance_id: 'instance-a' };
+
+async function read({ actualOrigin = origin, permissions = access, metadata = page, status = 200 } = {}) {
+  const calls = [];
+  const answer = await evaluate({ origin: actualOrigin }, origin, session, async (path, options) => {
+    calls.push({ path, options });
+    return {
+      ok: status === 200, url: origin + path,
+      json: async () => path.endsWith('/access') ? permissions : metadata,
+    };
+  });
+  return { answer, calls };
+}
+
+test('a recipient keeps the share route and native-checked instance identity', async () => {
+  const { answer, calls } = await read();
+  assert.equal(answer.route, '/p/recipient-route/');
+  assert.equal(answer.instanceId, 'instance-a');
+  assert.equal(answer.title, 'Project board');
+  for (const { path, options } of calls) {
+    assert.ok(path.startsWith('/api/show-pages/same-show'));
+    assert.deepEqual(options, { credentials: 'same-origin', cache: 'no-store', redirect: 'error' });
+  }
+});
+
+test('an owner keeps the author route without publishing the Show', async () => {
+  const { answer, calls } = await read({ permissions: { ...access, can_manage: true } });
+  assert.equal(answer.route, '/show/same-show/');
+  assert.equal(calls.length, 2);
+  assert.ok(calls.every(({ options }) => !('method' in options)));
+});
+
+test('a retired document never reads the successor instance', async () => {
+  const { answer, calls } = await read({ actualOrigin: 'http://127.0.0.1:51231' });
+  assert.equal(answer, null);
+  assert.equal(calls.length, 0);
+});
+
+test('revocation, offline content and a different Show cannot create an entry', async () => {
+  assert.equal((await read({ permissions: { ...access, can_use: false } })).answer, null);
+  assert.equal((await read({ metadata: { ...page, offline: true } })).answer, null);
+  assert.equal((await read({ metadata: { ...page, session_id: 'another' } })).answer, null);
+  await assert.rejects(read({ status: 403 }), /access/);
+});

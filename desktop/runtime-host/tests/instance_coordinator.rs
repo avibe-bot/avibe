@@ -162,6 +162,8 @@ impl Credentials for Private {
 }
 #[derive(Default)]
 struct View {
+    settlement_failure: AtomicBool,
+    settlement: Mutex<Option<(Arc<Notify>, oneshot::Receiver<()>)>>,
     signout_reached_view: Notify,
     states: Mutex<Vec<ClientState>>,
     committed: Mutex<Vec<ClientTarget>>,
@@ -179,6 +181,18 @@ struct View {
 }
 #[async_trait]
 impl ClientView for View {
+    async fn settle_retired(&self) -> Result<(), ClientError> {
+        let held = self.settlement.lock().unwrap().take();
+        if let Some((entered, release)) = held {
+            entered.notify_one();
+            release.await.unwrap();
+        }
+        if self.settlement_failure.load(Ordering::SeqCst) {
+            Err(ClientError::new("entry_retirement_failed"))
+        } else {
+            Ok(())
+        }
+    }
     fn desktop_update(&self, action: ClientAction, epoch: Epoch) -> Result<(), ClientError> {
         epoch.check()?;
         self.update_calls.lock().unwrap().push((action, epoch));
@@ -3541,4 +3555,195 @@ async fn only_leaving_an_instance_or_losing_it_forgets_it() {
     }
     assert_eq!(f.store.load("unused").unwrap().account_id, None);
     assert_eq!(remembered(&f), None);
+}
+
+fn show_intent_entry(id: &str) -> avibe_runtime_host::show_entry::Entry {
+    use avibe_runtime_host::show_entry::{Entry, Instance, Show};
+    Entry { version: 1, instance: Instance::Local { instance_id: None },
+        session_id: id.into(), show: Show::Owner { session_id: id.into() }, title: "Same Show".into() }
+}
+
+#[tokio::test]
+async fn show_intent_startup_and_effect_serialize_latest_click_without_new_runtime_epoch() {
+    let f = fixture(vec![]);
+    let first = f.client.receive_show(show_intent_entry("a")).unwrap();
+    assert!(f.client.accept_show().unwrap().is_none());
+    f.client.restore_account().await.unwrap();
+    let a = f.client.accept_show().unwrap().unwrap();
+    assert_eq!(a.receipt.serial, first);
+    let generation = f.client.state().generation;
+    let effect = f.client.show_effect(a.receipt).unwrap();
+    f.client.receive_show(show_intent_entry("b")).unwrap();
+    let last = f.client.receive_show(show_intent_entry("c")).unwrap();
+    assert!(f.client.accept_show().unwrap().is_none());
+    assert!(effect.current(), "a received click cannot undo an already granted effect");
+    drop(effect);
+    let c = f.client.accept_show().unwrap().unwrap();
+    assert_eq!(c.receipt.serial, last);
+    assert_eq!(c.entry.session_id, "c");
+    assert!(f.client.show_effect(a.receipt).is_none());
+    assert_eq!(f.client.state().generation, generation, "click acceptance cannot retire Runtime documents");
+}
+
+#[tokio::test]
+async fn show_intent_waits_for_network_and_retirement_then_accepts_only_latest() {
+    let (release, waiting) = oneshot::channel();
+    let entered = Arc::new(Notify::new());
+    let f = fixture(vec![
+        ("/api/config/auth", ok(json!({"supabase_url":"https://provider.test","supabase_anon_key":"fixture"}))),
+        ("/auth/v1/token", Reply::Held(waiting, entered.clone())),
+    ]);
+    f.client.restore_account().await.unwrap();
+    let client = f.client.clone();
+    let request = tokio::spawn(async move {
+        action(&client, ClientAction::SignInPassword { email: "fixture@example.test".into(), password: "synthetic".into() }).await
+    });
+    entered.notified().await;
+    f.client.receive_show(show_intent_entry("b")).unwrap();
+    let latest = f.client.receive_show(show_intent_entry("c")).unwrap();
+    assert!(f.client.accept_show().unwrap().is_none());
+    let settled = Arc::new(Notify::new());
+    let (finish, cleanup) = oneshot::channel();
+    *f.view.settlement.lock().unwrap() = Some((settled.clone(), cleanup));
+    release.send(response(400, json!({"error":"invalid_credentials"}), None)).ok().unwrap();
+    settled.notified().await;
+    assert!(f.client.accept_show().unwrap().is_none(), "mutex release alone is not resource settlement");
+    finish.send(()).unwrap();
+    assert!(!request.await.unwrap().ok);
+    assert_eq!(f.client.accept_show().unwrap().unwrap().receipt.serial, latest);
+}
+
+#[tokio::test]
+async fn show_intent_cleanup_failure_cannot_be_reported_as_ready() {
+    let f = fixture(vec![]);
+    f.view.settlement_failure.store(true, Ordering::SeqCst);
+    f.client.receive_show(show_intent_entry("a")).unwrap();
+    f.client.restore_account().await.unwrap();
+    assert_eq!(f.client.accept_show().err().unwrap().code, "entry_retirement_failed");
+}
+
+#[tokio::test]
+async fn show_intent_unrelated_startup_account_error_does_not_reject_a_local_entry() {
+    let f = fixture(vec![]);
+    let mut record = f.store.load("fixture").unwrap();
+    record.account_id = Some("missing-fixture-credential".into());
+    let client = Coordinator::new(ClientState::new("Fixture".into(), "0.1".into(), json!({})),
+        record, f.store.clone(), f.http.clone(), f.private.clone(), Arc::new(NoPasskeys), f.view.clone());
+    client.receive_show(show_intent_entry("a")).unwrap();
+    assert_eq!(client.restore_account().await.unwrap_err().code, "credentials_unavailable");
+    assert_eq!(client.accept_show().unwrap().unwrap().entry.session_id, "a");
+}
+
+#[tokio::test]
+async fn show_intent_bound_auth_handoff_is_one_use_and_keeps_same_runtime_owner() {
+    for interruption in ["none", "cancel", "replacement"] {
+    let mut replies = first_factor();
+    replies.push(("/api/mobile/session", ok(signed_in())));
+    let f = fixture(replies);
+    f.client.restore_account().await.unwrap();
+    f.client.receive_show(show_intent_entry("a")).unwrap();
+    let initial = f.client.accept_show().unwrap().unwrap().receipt;
+    let send = |action| ClientRequest { version: 1, request_id: "bound-account".into(),
+        expected_generation: f.client.state().generation, action };
+    let (otp, receipt) = f.client.request_from_show_account(initial,
+        send(ClientAction::RequestOtp { email: "xiaoming@example.test".into() })).await;
+    assert!(otp.ok);
+    let receipt = receipt.unwrap();
+    let (verified, receipt) = f.client.request_from_show_account(receipt,
+        send(ClientAction::VerifyOtp { code: "123456".into() })).await;
+    assert!(verified.ok, "{:?}", verified.error);
+    assert_eq!(verified.state.account.status, AccountStatus::SignedIn);
+    let receipt = receipt.unwrap();
+    if interruption != "none" {
+        if interruption == "cancel" {
+            assert!(action(&f.client, ClientAction::Cancel).await.ok);
+        } else {
+            f.client.receive_show(show_intent_entry("replacement")).unwrap();
+        }
+        assert!(!f.client.complete_show_login(receipt, send(ClientAction::ReturnHome)).ok);
+        if interruption == "replacement" {
+            assert_eq!(f.client.accept_show().unwrap().unwrap().entry.session_id, "replacement");
+        } else {
+            assert!(!f.client.show_pending());
+        }
+        continue;
+    }
+    assert!(matches!(f.client.prepare_show().await.unwrap(),
+        avibe_runtime_host::instance_client::coordinator::ShowReady::Waiting));
+    let generation = f.client.state().generation;
+    let mut stale = send(ClientAction::ReturnHome);
+    stale.expected_generation = generation - 1;
+    assert_eq!(f.client.complete_show_login(receipt, stale).error.unwrap().code, "stale_generation");
+    assert!(f.client.complete_show_login(receipt, send(ClientAction::ReturnHome)).ok);
+    assert!(!f.client.complete_show_login(receipt, send(ClientAction::ReturnHome)).ok);
+    assert_eq!(f.client.state().generation, generation);
+    assert!(f.view.restored.lock().unwrap().is_empty(), "automatic handoff must not call escape/restore");
+    f.client.receive_show(show_intent_entry("b")).unwrap();
+    assert!(!f.client.complete_show_login(receipt, send(ClientAction::ReturnHome)).ok);
+    assert_eq!(f.client.accept_show().unwrap().unwrap().entry.session_id, "b");
+    }
+}
+
+#[tokio::test]
+async fn show_intent_mfa_enrollment_keeps_codes_until_account_acknowledges() {
+    let mut replies = first_factor();
+    replies.extend([
+        ("/api/mobile/session", Reply::Ready(response(403, json!({"error":"two_factor_required","email":"xiaoming@example.test","gate":"enroll","methods":["totp"]}), None))),
+        ("/api/two-factor/totp/setup", ok(json!({"token":"fixture-token","uri":"otpauth://fixture","qrSvg":"<svg/>","secret":"fixture-secret"}))),
+        ("/api/two-factor/totp", ok(json!({"method":{"id":"fixture-factor","kind":"totp","name":"Authenticator","createdAt":"2026-11-30","lastUsedAt":null},"recoveryCodes":["fixture-recovery"]}))),
+        ("/api/mobile/session", ok(signed_in())),
+    ]);
+    let f = fixture(replies);
+    f.client.restore_account().await.unwrap();
+    f.client.receive_show(show_intent_entry("recovery")).unwrap();
+    let mut receipt = f.client.accept_show().unwrap().unwrap().receipt;
+    for action in [ClientAction::RequestOtp { email: "xiaoming@example.test".into() },
+        ClientAction::VerifyOtp { code: "123456".into() }, ClientAction::BeginTotpEnrollment,
+        ClientAction::FinishTotpEnrollment { code: "123456".into() }] {
+        let request = ClientRequest { version: 1, request_id: "bound-enrollment".into(), expected_generation: f.client.state().generation, action };
+        let (reply, next) = f.client.request_from_show_account(receipt, request).await;
+        assert!(reply.ok, "{:?}", reply.error);
+        receipt = next.expect("MFA must keep the native association");
+    }
+    assert!(matches!(f.client.prepare_show().await.unwrap(), avibe_runtime_host::instance_client::coordinator::ShowReady::Waiting));
+    let request = ClientRequest { version: 1, request_id: "codes-saved".into(), expected_generation: f.client.state().generation, action: ClientAction::ReturnHome };
+    assert!(f.client.complete_show_login(receipt, request).ok);
+    assert!(f.view.restored.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn show_intent_joins_complete_remote_startup_instead_of_competing_after_signed_in() {
+    use avibe_runtime_host::{instance_client::coordinator::ShowReady, show_entry::Instance};
+    let session = catalog("account-a", &["one"]);
+    let f = quit_on_instance_one(&session).await;
+    let entered = Arc::new(Notify::new());
+    let (release, held) = oneshot::channel();
+    let mut opening = selection(&session, "one", Reply::Ready(ready("account-a", "one")));
+    opening[0] = ("/api/mobile/session", Reply::Held(held, entered.clone()));
+    f.http.replies.lock().unwrap().push_back(("/api/mobile/session", ok(session.clone())));
+    f.http.replies.lock().unwrap().extend(opening);
+    let client = relaunched(&f);
+    let mut entry = show_intent_entry("first");
+    entry.instance = Instance::from_target(&f.client.state().connection.committed);
+    client.receive_show(entry.clone()).unwrap();
+    let restore = { let client = client.clone(); tokio::spawn(async move { client.restore_account().await }) };
+    entered.notified().await;
+    assert_eq!(client.state().account.status, AccountStatus::SignedIn);
+    assert!(client.state().connection.committed.is_local());
+    assert!(matches!(client.prepare_show().await.unwrap(), ShowReady::Waiting));
+    entry.session_id = "last".into();
+    entry.show = avibe_runtime_host::show_entry::Show::Owner { session_id: "last".into() };
+    client.receive_show(entry).unwrap();
+    let settled = Arc::new(Notify::new());
+    let (finish, cleanup) = oneshot::channel();
+    *f.view.settlement.lock().unwrap() = Some((settled.clone(), cleanup));
+    release.send(response(200, session, None)).ok().unwrap();
+    settled.notified().await;
+    assert!(on_instance(&client, "one"));
+    assert!(matches!(client.prepare_show().await.unwrap(), ShowReady::Waiting));
+    finish.send(()).unwrap();
+    restore.await.unwrap().unwrap();
+    let ShowReady::Runtime(delivery) = client.prepare_show().await.unwrap() else { panic!("target not ready") };
+    assert_eq!(delivery.entry.session_id, "last");
+    assert!(f.http.replies.lock().unwrap().is_empty(), "startup made exactly one selection");
 }

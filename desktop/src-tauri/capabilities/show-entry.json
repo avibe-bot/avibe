@@ -1,0 +1,10 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "show-entry",
+  "description": "Install a Show app from a native-owned current Runtime or its bound Show window. Rust validates the coordinator receipt, origin, document, instance identity and live Show access; URL matching alone grants no installation.",
+  "local": false,
+  "platforms": ["macOS"],
+  "webviews": ["main", "main-runtime-*", "avibe-app-show-*"],
+  "remote": { "urls": ["http://127.0.0.1:*/*", "http://[\\:\\:1]:*/*", "https://*/*"] },
+  "permissions": ["allow-desktop-show-install"]
+}

@@ -1118,7 +1118,7 @@ async fn present(webview: Webview, request: Request) -> Value {
 }
 
 #[cfg(target_os = "macos")]
-mod macos {
+pub(crate) mod macos {
     use std::{cell::RefCell, path::PathBuf};
 
     use objc2::{rc::Retained, MainThreadMarker};
@@ -1163,7 +1163,7 @@ mod macos {
         }
     }
 
-    fn with_wk(view: &Webview, run: impl FnOnce(&WKWebView, MainThreadMarker) + Send + 'static) -> bool {
+    pub(crate) fn with_wk(view: &Webview, run: impl FnOnce(&WKWebView, MainThreadMarker) + Send + 'static) -> bool {
         view.with_webview(move |platform| {
             let Some(mtm) = MainThreadMarker::new() else { return };
             // SAFETY: Tauri hands out the live WKWebView, on the main thread,

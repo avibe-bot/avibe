@@ -6,7 +6,7 @@ static FAIL: Mutex<Option<String>> = Mutex::new(None);
 
 /// Archive-only boundary: role/receipt owners execute normally, but physical
 /// presentation never reaches AppKit. Hidden WebViews still run real scripts.
-pub fn physical(window: &tauri::Window, effect: &str) -> tauri::Result<()> {
+pub fn physical<R: tauri::Runtime>(window: &tauri::Window<R>, effect: &str) -> tauri::Result<()> {
     let visible = window.is_visible()?;
     let focused = window.is_focused()?;
     println!(
@@ -18,6 +18,12 @@ pub fn physical(window: &tauri::Window, effect: &str) -> tauri::Result<()> {
         return Err(std::io::Error::other("fixture physical window escaped hidden policy").into());
     }
     Ok(())
+}
+
+pub fn hidden_activation(window: &WebviewWindow) -> bool {
+    assert!(!window.is_visible().unwrap() && !window.is_focused().unwrap());
+    println!("{}", serde_json::json!({"event":"show_activation_suppressed","label":window.label()}));
+    true
 }
 
 /// A native popup's parent attachment can order it visible during build.
@@ -76,6 +82,14 @@ pub fn invoke(invoke: tauri::ipc::Invoke) -> bool {
 }
 pub fn control(app: &AppHandle, command: serde_json::Value) {
     match command["operation"].as_str().unwrap() {
+        "show-entry" => {
+            let app = app.clone();
+            let entry = serde_json::from_value(command["entry"].clone()).unwrap();
+            tauri::async_runtime::spawn(async move {
+                crate::show_entry::fixture_receive(&app, entry).await;
+            });
+            return;
+        }
         "hold" => {
             *HOLD.lock().unwrap() = Some(command["phase"].as_str().unwrap().into());
         }

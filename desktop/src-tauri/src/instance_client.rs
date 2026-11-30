@@ -6,7 +6,8 @@ use avibe_runtime_host::{
         account::{Passkeys, SystemBrowser},
         coordinator::{
             claims::{ClaimAction, ClaimCaller, ClaimDocument, ClaimRequest},
-            AccountRecoveryRequest, ClientView, Coordinator,
+            AccountRecoveryRequest, ClientView, Coordinator, ShowAccountSource, ShowDelivery,
+            ShowDeparture, ShowEffect, ShowReceipt,
         },
         loopback::CallbackCopy,
         protocol::*,
@@ -21,6 +22,7 @@ use url::Url;
 
 use crate::{Shell, MAIN_WINDOW};
 const EVENT: &str = "avibe:desktop-client-state";
+const PRESENTATION_READY_URL: &str = "avibe://desktop/presentation-ready";
 
 pub(crate) struct Client {
     pub coordinator: Arc<Coordinator>,
@@ -35,12 +37,17 @@ struct PresentationIntent {
     owner: u64,
     guarded: bool,
     locale: Option<&'static str>,
+    show_entry: Option<ShowReceipt>,
+    show_departure: bool,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct GuardAttempt {
     sequence: u64,
     intent: PresentationIntent,
     receiver: String,
+    window: u64,
+    document: u64,
+    account: bool,
 }
 impl GuardAttempt {
     fn token(&self) -> String {
@@ -56,6 +63,9 @@ struct PresentationQueue {
     guard_sequence: u64,
     guard: Option<GuardAttempt>,
     approval: Option<GuardAttempt>,
+    account_ready: Option<PresentationSource>,
+    show_undelivered: Option<GuardAttempt>,
+    show_resent: Option<u64>,
     window: u64,
     document: u64,
     source: Option<PresentationSource>,
@@ -92,12 +102,16 @@ impl PresentationQueue {
         self.sequence += 1;
         self.guard = None;
         self.approval = None;
+        self.show_undelivered = None;
+        self.show_resent = None;
         self.pending = Some(PresentationIntent {
             id: self.sequence,
             view,
             owner,
             guarded,
             locale,
+            show_entry: None,
+            show_departure: false,
         });
     }
     fn window_created(&mut self) -> u64 {
@@ -122,6 +136,9 @@ impl PresentationQueue {
         }
     }
     fn retire_document_guard(&mut self) {
+        self.account_ready = None;
+        self.show_undelivered = None;
+        self.show_resent = None;
         // Equal URLs do not make a reloaded document the receiver that was
         // asked to approve. A late callback cannot re-create this authority.
         if let Some(attempt) = self.guard.take() {
@@ -157,6 +174,7 @@ impl PresentationQueue {
         if self.pending.is_some_and(|intent| intent.owner != owner) {
             self.pending = None;
             self.guard = None;
+            self.show_undelivered = None;
         }
         if self
             .approval
@@ -171,9 +189,10 @@ impl PresentationQueue {
         if self.pending.is_some_and(|intent| intent.id == id) {
             self.pending = None;
             self.guard = None;
+            self.show_undelivered = None;
         }
     }
-    fn begin_guard(&mut self, intent: PresentationIntent, receiver: String) -> Option<GuardAttempt> {
+    fn begin_guard(&mut self, intent: PresentationIntent, receiver: String, account: bool) -> Option<GuardAttempt> {
         if self.pending != Some(intent) || self.guard.is_some() {
             return None;
         }
@@ -182,13 +201,20 @@ impl PresentationQueue {
             sequence: self.guard_sequence,
             intent,
             receiver,
+            window: self.window,
+            document: self.document,
+            account,
         };
         self.guard = Some(attempt.clone());
         Some(attempt)
     }
-    fn guard_result(&mut self, attempt: &GuardAttempt, result: &str) {
-        if self.guard.as_ref() != Some(attempt) || self.pending != Some(attempt.intent) {
-            return;
+    /// Only a newly settled ordinary Account refusal can release a waiting Show.
+    /// Consumed requests still belong to their asynchronous approval owner.
+    fn guard_result(&mut self, attempt: &GuardAttempt, result: &str) -> bool {
+        if self.guard.as_ref() != Some(attempt) || self.pending != Some(attempt.intent)
+            || attempt.window != self.window || attempt.document != self.document
+        {
+            return false;
         }
         match serde_json::from_str::<String>(result).as_deref() {
             Ok("dispatched") => {
@@ -197,11 +223,50 @@ impl PresentationQueue {
                 // its exact authority until that URL arrives or is superseded.
                 self.approval = Some(attempt.clone());
             }
-            Ok("not_dispatched") => self.guard = None,
+            Ok("protected_refused") if attempt.account && !attempt.intent.show_departure => {
+                // The exact Account listener refused this ordinary request
+                // under recovery protection. Refusal grants no successor rights.
+                self.complete(attempt.intent.id);
+                return true;
+            }
+            Ok("unconsumed") if attempt.account && attempt.intent.show_departure
+                && self.show_resent != Some(attempt.intent.id) =>
+            {
+                self.show_undelivered = Some(attempt.clone());
+            }
+            Ok("not_dispatched") => {
+                self.show_undelivered = None;
+                self.guard = None;
+            }
             // Missing/malformed/unknown callbacks may follow a shown guard.
             // Never automatically repeat a possible unsaved-work prompt.
-            _ => {}
+            _ => self.show_undelivered = None,
         }
+        false
+    }
+    fn account_listener_ready(&mut self, source: PresentationSource) {
+        if source.window == self.window && source.document == self.document {
+            self.account_ready = Some(source);
+        }
+    }
+    /// Ready and a definite non-delivery can arrive in either order. Neither
+    /// alone grants a retry, and a second ready cannot re-arm the same intent.
+    fn resume_ready_show(&mut self, current: Option<ShowReceipt>) -> bool {
+        let (Some(attempt), Some(ready)) = (&self.show_undelivered, &self.account_ready) else {
+            return false;
+        };
+        if current.is_none() || attempt.intent.show_entry != current
+            || self.pending != Some(attempt.intent) || self.guard.as_ref() != Some(attempt)
+            || self.show_resent == Some(attempt.intent.id)
+            || ready.window != attempt.window || ready.document != attempt.document
+            || ready.url != attempt.receiver
+        {
+            return false;
+        }
+        self.show_resent = Some(attempt.intent.id);
+        self.show_undelivered = None;
+        self.guard = None;
+        true
     }
     fn guard_authority(&self, token: &str, view: &str, owner: u64, receiver: &Url) -> Option<GuardAttempt> {
         self.guard
@@ -241,6 +306,8 @@ impl PresentationQueue {
             None
         };
         self.enqueue(attempt.intent.view, attempt.intent.owner, false, locale);
+        self.pending.as_mut().expect("new intent").show_entry = attempt.intent.show_entry;
+        self.pending.as_mut().expect("new intent").show_departure = attempt.intent.show_departure;
         if let Some((_, ticket)) = continuation {
             self.link = Some((self.pending.expect("new intent").id, ticket));
         }
@@ -267,6 +334,8 @@ impl PresentationQueue {
         self.pending = None;
         self.guard = None;
         self.approval = None;
+        self.show_undelivered = None;
+        self.show_resent = None;
         self.source = None;
         self.logout = None;
     }
@@ -388,6 +457,9 @@ impl RuntimeDocument {
     }
 }
 struct AccountDocument {
+    show_entry: Option<ShowReceipt>,
+    /// A protected departure granted by this exact document, for one delivery.
+    show_departure: Option<ShowReceipt>,
     claim: Option<ClaimDocument>,
     claim_visibility: u64,
     sheet_open: SheetOpen,
@@ -435,11 +507,80 @@ pub(crate) fn presentation_owner(app: &AppHandle) -> Option<u64> {
     app.try_state::<Client>()
         .map(|client| client.coordinator.presentation_owner())
 }
+pub(crate) fn local_origin_ready(app: &AppHandle) -> bool {
+    app.try_state::<Client>().is_some_and(|client| {
+        client.view.local_origin.lock().expect("local origin").is_some()
+    })
+}
 pub(crate) fn presentation_busy(app: &AppHandle) -> bool {
     app.try_state::<Client>().is_some_and(|client| {
         let view = client.view.presentation.lock().expect("presentation");
         view.staging || view.pending_commit.is_some() || client.view.windows.try_lock().is_err()
     })
+}
+
+/// Restore presentation without changing the identity of the retained Runtime.
+/// The permit excludes acceptance of a successor until this native effect ends.
+pub(crate) async fn resume_show_runtime(app: &AppHandle, effect: &ShowEffect) -> Result<bool, ClientError> {
+    let client = app.state::<Client>();
+    let native = &client.view;
+    let _windows = native.windows.lock().await;
+    native.settle_retired().await?;
+    if !effect.current() || client.coordinator.presentation_owner() != effect.delivery.receipt.owner {
+        return Ok(false);
+    }
+    let state = client.coordinator.state();
+    if state.consent.is_some() || state.connection.pending.is_some()
+        || matches!(state.account.status, AccountStatus::Verifying | AccountStatus::SecondFactorRequired)
+        || crate::app_lock::is_locked(app)
+    {
+        return Ok(false);
+    }
+    {
+        let queue = client.presentations.lock().expect("presentation intent");
+        if queue.pending.is_some() || queue.guard.is_some() || queue.approval.is_some() {
+            return Ok(false);
+        }
+    }
+    let (account, document, label) = {
+        let mut views = native.views.lock().expect("views");
+        let mut presentation = native.presentation.lock().expect("presentation");
+        if presentation.staging || presentation.pending_commit.is_some() || views.candidate.is_some() {
+            return Ok(false);
+        }
+        views.check_return()?;
+        let runtime = views.runtime.as_ref().ok_or_else(|| ClientError::new("instance_session_missing"))?;
+        let document = runtime.document;
+        let label = runtime.label.clone();
+        if views.account.is_none() {
+            return Ok(true);
+        }
+        if !views.account.as_ref().is_some_and(|a| a.show_departure == Some(effect.delivery.receipt)) {
+            return Ok(false);
+        }
+        let account = views.account.take();
+        presentation.account = false;
+        (account, document, label)
+    };
+    if let Err(error) = native.dispose_account(account).await {
+        client.coordinator.show_retirement_failed();
+        return Err(error);
+    }
+    if !effect.current() || client.coordinator.presentation_owner() != effect.delivery.receipt.owner {
+        return Ok(false);
+    }
+    {
+        let views = native.views.lock().expect("views");
+        if views.account.is_some()
+            || !views.runtime.as_ref().is_some_and(|r| r.label == label && r.document == document)
+        {
+            return Ok(false);
+        }
+    }
+    let runtime = app.get_webview(&label).ok_or_else(|| ClientError::new("instance_session_missing"))?;
+    let url = runtime.url().map_err(failure)?;
+    native.show(native.presentation_epoch(effect.delivery.receipt.owner)?, &runtime, &url).await?;
+    Ok(effect.current())
 }
 /// Bootstrap may navigate an idle local window only while holding the same
 /// serialization as replacement/rollback. A busy owner receives the new local
@@ -713,7 +854,25 @@ pub(crate) fn present_guarded(app: &AppHandle, view: &'static str) -> bool {
         None,
         None,
         None,
+        None,
     )
+}
+pub(crate) fn present_show_account(app: &AppHandle, receipt: ShowReceipt) -> bool {
+    let Some(client) = app.try_state::<Client>() else { return false };
+    if !client.coordinator.show_current(receipt) {
+        return false;
+    }
+    if client.view.views.lock().expect("views").account.as_ref()
+        .is_some_and(|account| account.show_entry == Some(receipt))
+    {
+        return true;
+    }
+    if client.presentations.lock().expect("presentation intent").pending
+        .is_some_and(|intent| intent.show_entry == Some(receipt))
+    {
+        return true;
+    }
+    present_owned(app, "account", receipt.owner, true, None, None, None, Some(receipt))
 }
 pub(crate) fn return_local_for_link(app: &AppHandle) {
     let Some(client) = app.try_state::<Client>() else {
@@ -1557,7 +1716,37 @@ pub async fn desktop_client_request(
         }
         (queue.window, queue.document)
     };
-    let mut reply = coordinator.request(request).await;
+    let association = {
+        let views = client.view.views.lock().expect("views");
+        views.account.as_ref()
+            .filter(|a| a.label == window.label() && a.loaded && a.admitted && a.document == 1)
+            .and_then(|a| a.show_entry.map(|receipt| (a.label.clone(), a.window, a.document, receipt)))
+    };
+    let mut reply = if let Some((_, _, _, receipt)) = association.as_ref()
+        .filter(|_| matches!(request.action, ClientAction::ReturnHome))
+    {
+        coordinator.complete_show_login(*receipt, request)
+    } else if let Some((label, physical, document, receipt)) = association
+        .filter(|(_, _, _, _)| matches!(request.action,
+            ClientAction::RequestOtp { .. } | ClientAction::SignInPassword { .. }
+            | ClientAction::SignInWithProvider { .. } | ClientAction::SignInWithPasskey
+            | ClientAction::VerifyOtp { .. } | ClientAction::VerifySecondFactor { .. }
+            | ClientAction::VerifyPasskey | ClientAction::BeginTotpEnrollment
+            | ClientAction::FinishTotpEnrollment { .. } | ClientAction::DecideConsent { approve: true }))
+            // Enrollment is the existing MFA step; recovery-code acknowledgement
+            // still arrives through the guarded AccountApp return-home effect.
+    {
+        let (reply, renewed) = coordinator.request_from_show_account(receipt, request).await;
+        let mut views = client.view.views.lock().expect("views");
+        if let Some(account) = views.account.as_mut().filter(|a|
+            a.label == label && a.window == physical && a.document == document && a.show_entry == Some(receipt))
+        {
+            account.show_entry = renewed;
+        }
+        reply
+    } else {
+        coordinator.request(request).await
+    };
     if !trusted_page(&client, &window) || {
         let queue = client.presentations.lock().expect("presentation intent");
         (queue.window, queue.document) != document
@@ -1700,12 +1889,60 @@ fn system_locale() -> &'static str {
 
 /// Native presentation requests share one source check in every shell assembly.
 /// Returning true means the URL was consumed, never that an action was approved.
+fn reconcile_show_readiness(client: &Client, queue: &mut PresentationQueue) -> bool {
+    let Some(source) = queue.account_ready.as_ref() else { return false };
+    let same_document = client.view.views.lock().expect("views").account.as_ref().is_some_and(|account| {
+        account.label == source.label && account.window == source.window
+            && account.document == 1 && account.admitted && account.destination.as_str() == source.url
+    });
+    if !same_document {
+        return false;
+    }
+    let current = queue.pending.and_then(|intent| intent.show_entry)
+        .filter(|receipt| client.coordinator.show_current(*receipt));
+    queue.resume_ready_show(current)
+}
+
+fn account_presentation_ready(app: &AppHandle, label: &str, receiver: Option<Url>) {
+    let Some(client) = app.try_state::<Client>() else { return };
+    let Some(receiver) = receiver else { return };
+    let Some(window) = app.get_webview(label).filter(|window| trusted_page(&client, window)) else { return };
+    let mut queue = client.presentations.lock().expect("presentation intent");
+    let views = client.view.views.lock().expect("views");
+    if window.window().label() != MAIN_WINDOW || views.account.as_ref().is_none_or(|account| {
+        account.label != label || account.window != queue.window || account.document != 1
+            || !account.admitted || account.destination != receiver
+    }) {
+        return;
+    }
+    // Readiness may precede Finished; the admitted, exact document is already
+    // the receiver. Do not confuse loaded or a later GetState with readiness.
+    let source = PresentationSource {
+        window: queue.window, document: queue.document, label: label.into(), url: receiver.to_string(),
+    };
+    drop(views);
+    queue.account_listener_ready(source);
+    let resend = reconcile_show_readiness(&client, &mut queue);
+    drop(queue);
+    if resend {
+        schedule_presentation(app);
+    }
+}
+
 pub fn presentation_request(
     app: &AppHandle,
     label: &str,
     current: impl FnOnce() -> Option<Url>,
     destination: &Url,
 ) -> bool {
+    if destination.as_str() == PRESENTATION_READY_URL {
+        // Consume even a retired caller's notification. It cannot become a
+        // new ordinary deep link or cancel another Show delivery.
+        if enabled(app) {
+            account_presentation_ready(app, label, current());
+        }
+        return true;
+    }
     if !enabled(app) || !is_main_view(app, label) {
         return false;
     }
@@ -1783,6 +2020,7 @@ pub fn presentation_request(
             });
             queue.claim_workbench = Some(origin);
             drop(queue);
+            client.coordinator.cancel_show();
             retire_stale_link(app);
             schedule_presentation(app);
             ensure_presentation_retry(app);
@@ -1801,6 +2039,29 @@ pub fn presentation_request(
         } else {
             None
         };
+        if let Some(attempt) = approval.as_ref().filter(|a| a.intent.show_departure) {
+            let Some(receipt) = attempt.intent.show_entry else { return true };
+            let Some(_effect) = client.coordinator.show_effect(receipt) else { return true };
+            let mut queue = client.presentations.lock().expect("presentation intent");
+            if !queue.owns_guard_authority(attempt) {
+                return true;
+            }
+            let mut views = client.view.views.lock().expect("views");
+            let Some(account) = views.account.as_mut().filter(|a| {
+                a.label == label && a.window == queue.window && a.loaded && a.admitted
+                    && a.document == 1 && a.destination == receiver
+            }) else { return true };
+            // This exact document approved this delivery's protected departure.
+            // It is not an instruction to create or replace an Account window.
+            account.show_departure = Some(receipt);
+            account.show_entry = Some(receipt);
+            queue.complete(attempt.intent.id);
+            queue.approval = None;
+            drop(views);
+            drop(queue);
+            crate::show_entry::wake(app);
+            return true;
+        }
         let account_source = client.view.presentation.lock().expect("presentation").account;
         present_owned(
             app,
@@ -1810,6 +2071,7 @@ pub fn presentation_request(
             approval.as_ref(),
             locale,
             Some((label, &receiver)),
+            approval.as_ref().and_then(|a| a.intent.show_entry),
         );
     }
     true
@@ -1829,6 +2091,7 @@ pub fn present(app: &AppHandle, view: &'static str) -> bool {
         None,
         None,
         None,
+        None,
     )
 }
 
@@ -1840,6 +2103,7 @@ fn present_owned(
     approval: Option<&GuardAttempt>,
     locale: Option<&'static str>,
     receiver: Option<(&str, &Url)>,
+    show_entry: Option<ShowReceipt>,
 ) -> bool {
     let Some(client) = app.try_state::<Client>() else {
         return false;
@@ -1865,6 +2129,7 @@ fn present_owned(
             }
         } else {
             queue.enqueue(view, owner, guarded, locale);
+            queue.pending.as_mut().expect("queued presentation").show_entry = show_entry;
             queue.source = receiver.map(|(label, url)| PresentationSource {
                 window: queue.window,
                 document: queue.document,
@@ -1872,6 +2137,9 @@ fn present_owned(
                 url: url.to_string(),
             });
         }
+    }
+    if show_entry.is_none() {
+        client.coordinator.cancel_show();
     }
     retire_stale_link(app);
     schedule_presentation(app);
@@ -1946,6 +2214,11 @@ fn apply_presentation(app: &AppHandle) {
         intent
     };
     let Some(intent) = intent else { return };
+    if intent.show_entry.is_some_and(|receipt| !client.coordinator.show_current(receipt)) {
+        client.presentations.lock().expect("presentation intent").complete(intent.id);
+        crate::show_entry::wake(app);
+        return;
+    }
     let native = &client.view;
     let Ok(windows) = native.windows.try_lock() else { return };
     if native.presentation.lock().expect("presentation").staging {
@@ -2037,19 +2310,25 @@ fn apply_presentation(app: &AppHandle) {
             .presentations
             .lock()
             .expect("presentation intent")
-            .begin_guard(intent, receiver.to_string());
+            .begin_guard(intent, receiver.to_string(), account_receiver);
         let Some(attempt) = attempt else { return };
         let script = guarded_presentation_script(&attempt);
         let handle = app.clone();
         let callback_attempt = attempt.clone();
         if window
             .eval_with_callback(script, move |result| {
-                if let Some(client) = handle.try_state::<Client>() {
+                let refused = if let Some(client) = handle.try_state::<Client>() {
                     let mut queue = client.presentations.lock().expect("presentation intent");
                     queue.current(client.coordinator.presentation_owner());
-                    queue.guard_result(&callback_attempt, &result);
-                }
+                    let refused = queue.guard_result(&callback_attempt, &result);
+                    reconcile_show_readiness(&client, &mut queue);
+                    refused
+                } else { false };
                 schedule_presentation(&handle);
+                retire_stale_link(&handle);
+                if refused {
+                    crate::show_entry::wake(&handle);
+                }
             })
             .is_err()
         {
@@ -2073,6 +2352,10 @@ fn apply_presentation(app: &AppHandle) {
         let windows = native.windows.lock().await;
         let client = app.state::<Client>();
         let result = async {
+            let _entry_effect = match intent.show_entry {
+                Some(receipt) => Some(client.coordinator.show_effect(receipt).ok_or_else(|| ClientError::new("stale_generation"))?),
+                None => None,
+            };
             let epoch = native.presentation_epoch(intent.owner)?;
             let receiver = active_webview(&app).ok_or_else(|| failure("receiver missing"))?;
             let current = receiver.url().map_err(failure)?;
@@ -2187,7 +2470,7 @@ fn apply_presentation(app: &AppHandle) {
                     .finish_local_return(&ticket, accepted);
                 result.map(|_| ())
             } else {
-                let result = native.open_account(epoch, url, workbench).await;
+                let result = native.open_account(epoch, url, workbench, intent.show_entry).await;
                 drop(windows);
                 result
             }
@@ -2273,12 +2556,15 @@ fn guarded_presentation_script(attempt: &GuardAttempt) -> String {
     let receiver = serde_json::to_string(&attempt.receiver).expect("receiver");
     let view = serde_json::to_string(attempt.intent.view).expect("view");
     let token = serde_json::to_string(&attempt.token()).expect("token");
+    let show_departure = attempt.intent.show_departure;
     format!(
         r#"(() => {{
         try {{
             if (window.self !== window.top || window.location.href !== {receiver}) return "not_dispatched";
-            const event = new CustomEvent('avibe:desktop-present', {{ cancelable: true, detail: {{ view: {view}, presentationToken: {token} }} }});
+            const detail = {{ view: {view}, presentationToken: {token}, resumeShow: {show_departure}, protectedRefusal: null }};
+            const event = new CustomEvent('avibe:desktop-present', {{ cancelable: true, detail }});
             window.dispatchEvent(event);
+            if (event.defaultPrevented && detail.protectedRefusal === {token}) return "protected_refused";
             return event.defaultPrevented ? "dispatched" : "unconsumed";
         }} catch (_) {{ return "unknown"; }}
     }})()"#
@@ -2406,6 +2692,7 @@ impl NativeView {
         epoch: Epoch,
         destination: Url,
         workbench: Option<(String, u64)>,
+        show_entry: Option<ShowReceipt>,
     ) -> Result<(), ClientError> {
         epoch.check()?;
         if account_view(&destination, &self.bundle) == Some("claim") {
@@ -2435,6 +2722,8 @@ impl NativeView {
                 return Err(ClientError::new("stale_generation"));
             }
             views.account = Some(AccountDocument {
+                show_entry,
+                show_departure: None,
                 claim: None,
                 claim_visibility: 0,
                 sheet_open: SheetOpen::default(),
@@ -2475,6 +2764,10 @@ impl NativeView {
                     .auto_resize()
                     .initialization_script(script)
                     .initialization_script("if (window.self === window.top) Object.defineProperty(window, '__AVIBE_DESKTOP_DOCUMENT__', {value:crypto.randomUUID()});")
+                    .initialization_script(format!(
+                        "if (window.self === window.top) Object.defineProperty(window, '__AVIBE_ACCOUNT_PRESENTATION_READY__', {{value:()=>window.location.assign('{}')}});",
+                        PRESENTATION_READY_URL
+                    ))
                     .on_new_window(|url, _| crate::handle_new_window_request(url))
                     .on_page_load(move |view, event| {
                         let Some(client) = view.app_handle().try_state::<Client>() else { return };
@@ -2937,6 +3230,87 @@ impl NativeView {
 }
 #[async_trait]
 impl ClientView for NativeView {
+    fn show_intent_changed(&self) {
+        crate::show_entry::wake(&self.app);
+    }
+    async fn settle_retired(&self) -> Result<(), ClientError> {
+        if !self.views.lock().expect("views").retired.is_empty() {
+            return Err(ClientError::new("entry_retirement_failed"));
+        }
+        crate::app_windows::settle_retired(&self.app).await.map_err(|_| ClientError::new("entry_retirement_failed"))
+    }
+    async fn show_departure(&self, delivery: &ShowDelivery) -> Result<ShowDeparture, ClientError> {
+        let _windows = self.windows.lock().await;
+        self.settle_retired().await?;
+        let client = self.app.state::<Client>();
+        if !client.coordinator.show_current(delivery.receipt) {
+            return Ok(ShowDeparture::Waiting);
+        }
+        let mut queue = client.presentations.lock().expect("presentation intent");
+        let views = self.views.lock().expect("views");
+        let presentation = self.presentation.lock().expect("presentation");
+        if presentation.staging || presentation.pending_commit.is_some() || views.candidate.is_some() {
+            return Ok(ShowDeparture::Waiting);
+        }
+        let Some(account) = views.account.as_ref() else {
+            return Ok(ShowDeparture::Ready(None));
+        };
+        if !account.loaded || !account.admitted || account.document != 1
+            || account.window != queue.window || crate::app_lock::is_locked(&self.app)
+        {
+            return Ok(ShowDeparture::Waiting);
+        }
+        if account.show_departure == Some(delivery.receipt) {
+            return Ok(ShowDeparture::Ready(Some(ShowAccountSource {
+                receipt: delivery.receipt, window: account.window,
+                document: account.document, label: account.label.clone(),
+            })));
+        }
+        let intents = [queue.pending, queue.guard.as_ref().map(|a| a.intent),
+            queue.approval.as_ref().map(|a| a.intent)];
+        if intents.iter().flatten().any(|i|
+            !i.show_departure || i.show_entry == Some(delivery.receipt))
+        {
+            return Ok(ShowDeparture::Waiting);
+        }
+        queue.enqueue("account", delivery.receipt.owner, true, None);
+        let intent = queue.pending.as_mut().expect("show departure");
+        intent.show_entry = Some(delivery.receipt);
+        intent.show_departure = true;
+        drop(presentation);
+        drop(views);
+        drop(queue);
+        drop(_windows);
+        schedule_presentation(&self.app);
+        ensure_presentation_retry(&self.app);
+        Ok(ShowDeparture::Waiting)
+    }
+    fn show_selection_consent(
+        &self, source: &ShowAccountSource, renewed: ShowReceipt,
+        target: &avibe_runtime_host::show_entry::Instance, state: &ClientState,
+    ) -> Result<(), ClientError> {
+        let client = self.app.state::<Client>();
+        if !client.coordinator.show_current(renewed) {
+            return Ok(()); // a newer click/cancel has retired this handoff
+        }
+        let consent = state.consent.as_ref().ok_or_else(|| ClientError::new("stale_generation"))?;
+        if !state.connection.pending.as_ref().is_some_and(|pending| {
+            target.matches(pending) && matches!(pending,
+                ClientTarget::Remote { instance_id, .. } if instance_id == &consent.instance_id)
+        }) || source.receipt.serial != renewed.serial {
+            return Err(ClientError::new("entry_instance_mismatch"));
+        }
+        let queue = client.presentations.lock().expect("presentation intent");
+        let mut views = self.views.lock().expect("views");
+        let Some(account) = views.account.as_mut().filter(|a|
+            a.label == source.label && a.window == source.window && a.window == queue.window
+            && a.document == source.document && a.document == 1 && a.loaded && a.admitted
+            && a.show_entry == Some(source.receipt) && a.show_departure == Some(source.receipt))
+        else { return Err(ClientError::new("stale_generation")) };
+        account.show_entry = Some(renewed);
+        account.show_departure = None;
+        Ok(())
+    }
     /// The committed instance's WebView store, read back for exactly its origin.
     /// Called off the main thread; never for a candidate, an account page or a
     /// document on another origin.
@@ -3192,7 +3566,7 @@ impl ClientView for NativeView {
             .lock()
             .expect("presentation intent")
             .logout = None;
-        self.open_account(epoch, url, None).await
+        self.open_account(epoch, url, None, None).await
     }
 }
 
@@ -3263,6 +3637,8 @@ mod tests {
                 document: 4,
             }),
             account: Some(AccountDocument {
+                show_entry: None,
+                show_departure: None,
                 claim: None,
                 claim_visibility: 0,
                 sheet_open: SheetOpen::default(),
@@ -3428,6 +3804,8 @@ mod tests {
                 document: 1,
             }),
             account: account.map(|(loaded, shown)| AccountDocument {
+                show_entry: None,
+                show_departure: None,
                 claim: None,
                 claim_visibility: 0,
                 sheet_open: SheetOpen::default(),
@@ -3597,7 +3975,7 @@ mod tests {
             queue.enqueue("account", 4, true, None);
             let intent = queue.current(4).unwrap();
             queue.link = Some((intent.id, ticket));
-            let attempt = queue.begin_guard(intent, receiver.to_string()).unwrap();
+            let attempt = queue.begin_guard(intent, receiver.to_string(), false).unwrap();
             if callback_first {
                 queue.guard_result(&attempt, "\"dispatched\"");
                 assert!(queue.pending.is_none());
@@ -3632,12 +4010,12 @@ mod tests {
                 queue.document_started(physical, &receiver);
                 queue.enqueue("account", 4, true, None);
                 let intent = queue.current(4).unwrap();
-                let attempt = queue.begin_guard(intent, receiver.to_string()).unwrap();
+                let attempt = queue.begin_guard(intent, receiver.to_string(), false).unwrap();
                 queue.guard_result(&attempt, callback);
                 // Consumed leaves only dormant approval; unknown keeps the
                 // original guard. Neither can schedule another guard.
                 assert!(queue.pending.is_none() || queue.guard.is_some());
-                assert!(queue.begin_guard(intent, receiver.to_string()).is_none());
+                assert!(queue.begin_guard(intent, receiver.to_string(), false).is_none());
                 match retirement {
                     "presentation" => queue.enqueue("instances", 4, true, None),
                     "owner" => {
@@ -3663,7 +4041,7 @@ mod tests {
         queue.document_started(physical, &receiver);
         queue.enqueue("instances", 4, true, None);
         let intent = queue.current(4).unwrap();
-        let attempt = queue.begin_guard(intent, receiver.to_string()).unwrap();
+        let attempt = queue.begin_guard(intent, receiver.to_string(), false).unwrap();
         assert!(queue.approve(&attempt, None, "main-account-2", &receiver));
         let approved = queue.current(4).unwrap();
         queue.document_started(physical, &receiver);
@@ -3772,6 +4150,114 @@ mod tests {
     // Native eval acceptance is not event delivery. Unknown execution could
     // already have shown the unsaved-work prompt, so only an explicit
     // not-dispatched callback may retry; stale acknowledgements own nothing.
+    fn show_guard_fixture() -> (PresentationQueue, GuardAttempt, PresentationSource, ShowReceipt) {
+        let mut queue = PresentationQueue::default();
+        let receiver: Url = "tauri://localhost/account/index.html?view=account".parse().unwrap();
+        let window = queue.window_created();
+        queue.document_started(window, &receiver);
+        let receipt = ShowReceipt { serial: 9, owner: 4 };
+        queue.enqueue("account", receipt.owner, true, None);
+        let intent = queue.pending.as_mut().unwrap();
+        intent.show_entry = Some(receipt);
+        intent.show_departure = true;
+        let intent = *intent;
+        let attempt = queue.begin_guard(intent, receiver.to_string(), true).unwrap();
+        let source = PresentationSource {
+            window, document: queue.document, label: "main-account-3".into(), url: receiver.to_string(),
+        };
+        (queue, attempt, source, receipt)
+    }
+
+    #[test]
+    fn show_ready_and_non_delivery_reconcile_in_either_order_once() {
+        for ready_first in [false, true] {
+            let (mut queue, attempt, source, receipt) = show_guard_fixture();
+            if ready_first {
+                queue.account_listener_ready(source.clone());
+                assert!(!queue.resume_ready_show(Some(receipt)));
+            }
+            queue.guard_result(&attempt, "\"unconsumed\"");
+            if !ready_first {
+                assert!(!queue.resume_ready_show(Some(receipt)));
+                queue.account_listener_ready(source.clone());
+            }
+            assert!(queue.resume_ready_show(Some(receipt)));
+            let retry = queue.begin_guard(attempt.intent, attempt.receiver.clone(), true).unwrap();
+            assert_ne!(retry.token(), attempt.token());
+            assert!(queue.guard_authority(&attempt.token(), "account", 4, &source.url.parse().unwrap()).is_none());
+            for _ in 0..3 {
+                queue.account_listener_ready(source.clone());
+                queue.guard_result(&attempt, "\"unconsumed\"");
+                assert!(!queue.resume_ready_show(Some(receipt)));
+                assert_eq!(queue.guard.as_ref(), Some(&retry));
+            }
+            queue.guard_result(&retry, "\"unconsumed\"");
+            assert!(!queue.resume_ready_show(Some(receipt)));
+            assert!(queue.begin_guard(attempt.intent, attempt.receiver, true).is_none());
+        }
+    }
+
+    #[test]
+    fn show_ready_never_replays_consumed_unknown_superseded_or_retired_documents() {
+        for result in ["\"dispatched\"", "\"unknown\"", "null", "\"protected_refused\""] {
+            let (mut queue, attempt, source, receipt) = show_guard_fixture();
+            queue.account_listener_ready(source.clone());
+            queue.guard_result(&attempt, result);
+            assert!(!queue.resume_ready_show(Some(receipt)), "{result}");
+        }
+        let (mut queue, attempt, source, receipt) = show_guard_fixture();
+        queue.guard_result(&attempt, "\"unconsumed\"");
+        queue.guard_result(&attempt, "\"unknown\"");
+        queue.account_listener_ready(source);
+        assert!(!queue.resume_ready_show(Some(receipt)));
+        let (mut queue, attempt, source, receipt) = show_guard_fixture();
+        queue.guard_result(&attempt, "\"unconsumed\"");
+        queue.account_listener_ready(source.clone());
+        assert!(!queue.resume_ready_show(None)); // newer click/cancel, same global owner
+        assert!(!queue.resume_ready_show(Some(ShowReceipt { serial: 10, ..receipt })));
+        queue.document_started(source.window, &source.url.parse().unwrap());
+        queue.account_listener_ready(source);
+        queue.guard_result(&attempt, "\"unconsumed\"");
+        assert!(!queue.resume_ready_show(Some(receipt)));
+        assert!(queue.pending.is_none());
+        assert!(queue.account_ready.is_none());
+    }
+
+    #[test]
+    fn only_an_exact_account_protected_refusal_ends_ordinary_approval_wait() {
+        for account in [false, true] {
+            let mut queue = PresentationQueue::default();
+            queue.enqueue("instances", 4, true, None);
+            let intent = queue.pending.unwrap();
+            let attempt = queue.begin_guard(intent, "tauri://localhost/account/index.html".into(), account).unwrap();
+            assert_eq!(queue.guard_result(&attempt, "\"protected_refused\""), account);
+            assert_eq!(queue.pending.is_none(), account);
+            assert_eq!(queue.guard.is_none(), account);
+            assert!(queue.approval.is_none());
+            assert!(!queue.guard_result(&attempt, "\"protected_refused\""));
+        }
+        let mut queue = PresentationQueue::default();
+        queue.enqueue("instances", 4, true, None);
+        let old = queue.begin_guard(queue.pending.unwrap(), "tauri://localhost/account/index.html".into(), true).unwrap();
+        assert!(!queue.guard_result(&old, "\"dispatched\""));
+        assert_eq!(queue.approval.as_ref(), Some(&old)); // unanswered is not refusal
+        assert!(!queue.guard_result(&old, "\"protected_refused\"")); // a second callback cannot rewrite it
+        assert_eq!(queue.approval.as_ref(), Some(&old));
+        assert!(queue.approve(&old, None, "main-account-2", &old.receiver.parse().unwrap()));
+        assert!(!queue.pending.unwrap().guarded); // original approval still completes
+        queue.enqueue("account", 4, true, None);
+        let new = queue.begin_guard(queue.pending.unwrap(), old.receiver.clone(), true).unwrap();
+        assert!(!queue.guard_result(&old, "\"protected_refused\""));
+        assert_eq!(queue.guard.as_ref(), Some(&new));
+        assert!(queue.approval.is_none());
+        for result in ["\"dispatched\"", "\"unknown\"", "null", "\"protected_refused\""] {
+            let (mut queue, attempt, source, _) = show_guard_fixture();
+            assert!(!queue.guard_result(&attempt, result)); // Show departure never grants this wake
+            queue.document_started(source.window, &source.url.parse().unwrap());
+            assert!(!queue.guard_result(&attempt, "\"protected_refused\""));
+        }
+    }
+
     #[test]
     fn guarded_presentation_requires_a_compatible_event_consumer() {
         let attempt = GuardAttempt {
@@ -3782,8 +4268,11 @@ mod tests {
                 owner: 4,
                 guarded: true,
                 locale: None,
+                show_entry: None,
+                show_departure: false,
             },
             receiver: "tauri://localhost/account/index.html?view=instances".into(),
+            window: 1, document: 1, account: true,
         };
         let script = guarded_presentation_script(&attempt);
         assert!(script.contains("event.defaultPrevented ? \"dispatched\" : \"unconsumed\""));
@@ -3796,16 +4285,16 @@ mod tests {
         queue.enqueue("updates", 4, true, None);
         let intent = queue.current(4).unwrap();
         let first = queue
-            .begin_guard(intent, "https://fixture.avibe.bot/apps/1".into())
+            .begin_guard(intent, "https://fixture.avibe.bot/apps/1".into(), false)
             .unwrap();
         for ambiguous in ["", "null", "not json", "\"unknown\"", "\"unconsumed\""] {
             queue.guard_result(&first, ambiguous);
-            assert!(queue.begin_guard(intent, first.receiver.clone()).is_none());
+            assert!(queue.begin_guard(intent, first.receiver.clone(), false).is_none());
             assert_eq!(queue.current(4), Some(intent));
         }
         queue.guard_result(&first, "\"not_dispatched\"");
         let retry = queue
-            .begin_guard(intent, "https://fixture.avibe.bot/apps/2".into())
+            .begin_guard(intent, "https://fixture.avibe.bot/apps/2".into(), false)
             .unwrap();
         queue.guard_result(&first, "\"dispatched\"");
         assert_eq!(queue.guard.as_ref(), Some(&retry));
@@ -3817,12 +4306,12 @@ mod tests {
 
         queue.enqueue("updates", 4, true, None);
         let intent = queue.current(4).unwrap();
-        let old = queue.begin_guard(intent, retry.receiver.clone()).unwrap();
+        let old = queue.begin_guard(intent, retry.receiver.clone(), false).unwrap();
         queue.enqueue("instances", 4, true, None);
         let successor = queue.current(4).unwrap();
         queue.guard_result(&old, "\"dispatched\"");
         assert_eq!(queue.current(4), Some(successor));
-        queue.begin_guard(successor, retry.receiver).unwrap();
+        queue.begin_guard(successor, retry.receiver, false).unwrap();
         assert!(queue.current(5).is_none());
         assert!(queue.guard.is_none());
     }
@@ -3837,7 +4326,7 @@ mod tests {
             let receiver = Url::parse("tauri://localhost/account/index.html?view=instances").unwrap();
             queue.enqueue("updates", 4, true, None);
             let intent = queue.current(4).unwrap();
-            let attempt = queue.begin_guard(intent, receiver.to_string()).unwrap();
+            let attempt = queue.begin_guard(intent, receiver.to_string(), false).unwrap();
             let token = attempt.token();
             if callback_first {
                 queue.guard_result(&attempt, "\"dispatched\"");
@@ -3864,7 +4353,7 @@ mod tests {
         let receiver = Url::parse("https://fixture.avibe.bot/apps/1").unwrap();
         queue.enqueue("updates", 4, true, None);
         let intent = queue.current(4).unwrap();
-        let old = queue.begin_guard(intent, receiver.to_string()).unwrap();
+        let old = queue.begin_guard(intent, receiver.to_string(), false).unwrap();
         queue.guard_result(&old, "\"dispatched\"");
         queue.enqueue("instances", 4, true, None);
         assert!(queue.guard_authority(&old.token(), "updates", 4, &receiver).is_none());
@@ -3879,7 +4368,7 @@ mod tests {
         queue.document_started(window, &receiver);
         queue.enqueue("sign-out", 4, true, None);
         let intent = queue.current(4).unwrap();
-        let attempt = queue.begin_guard(intent, receiver.to_string()).unwrap();
+        let attempt = queue.begin_guard(intent, receiver.to_string(), false).unwrap();
         queue.guard_result(&attempt, "\"dispatched\"");
         assert!(queue
             .guard_authority(&attempt.token(), "sign-out", 4, &receiver)
@@ -4081,6 +4570,8 @@ mod tests {
         let bundle = Url::parse("tauri://localhost/").unwrap();
         let url = account_url(&bundle, "claim", Some("en")).unwrap();
         let mut role = AccountDocument {
+            show_entry: None,
+            show_departure: None,
             claim: None,
             claim_visibility: 0,
             sheet_open: SheetOpen::default(),

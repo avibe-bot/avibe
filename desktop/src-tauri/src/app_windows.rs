@@ -92,7 +92,7 @@ fn bounded(value: &str, max: usize) -> bool {
 /// still starts with the request's title until its page names it.
 fn reused_title<'a>(target: &AppWindowTarget, request: &'a Request) -> Option<&'a str> {
     match target {
-        AppWindowTarget::ShowPage(_) => None,
+        AppWindowTarget::ShowPage(_) | AppWindowTarget::SharedShow(_) => None,
         AppWindowTarget::Builtin(_) => request.title.as_deref().filter(|title| !title.trim().is_empty()),
     }
 }
@@ -197,12 +197,14 @@ impl Params {
 pub(crate) enum AppWindowTarget {
     Builtin(&'static str),
     ShowPage(String),
+    SharedShow(String),
 }
 impl AppWindowTarget {
     fn base_label(&self) -> String {
         match self {
             Self::Builtin(id) => format!("{WINDOW_PREFIX}{id}"),
             Self::ShowPage(id) => format!("{WINDOW_PREFIX}show-{}", hex_encode(id.as_bytes())),
+            Self::SharedShow(id) => format!("{WINDOW_PREFIX}share-{}", hex_encode(id.as_bytes())),
         }
     }
 }
@@ -215,6 +217,7 @@ pub(crate) fn parse_target(app: &str, session: Option<&str>) -> Result<AppWindow
         ("library", None) => Ok(AppWindowTarget::Builtin("library")),
         ("models", None) => Ok(AppWindowTarget::Builtin("models")),
         ("showpage", Some(id)) if valid_show_session_id(id.trim()) => Ok(AppWindowTarget::ShowPage(id.trim().into())),
+        ("sharedshow", Some(id)) if valid_show_session_id(id.trim()) => Ok(AppWindowTarget::SharedShow(id.trim().into())),
         _ => Err("invalid_app_launch".into()),
     }
 }
@@ -230,6 +233,7 @@ pub(crate) fn target_url(origin: &Url, target: &AppWindowTarget) -> Url {
     match target {
         AppWindowTarget::Builtin(id) => url.set_path(&format!("/apps/{id}")),
         AppWindowTarget::ShowPage(id) => url.set_path(&format!("/apps/show/{}", id.replace(':', "%3A"))),
+        AppWindowTarget::SharedShow(id) => url.set_path(&format!("/p/{id}/")),
     }
     url.set_query(Some("standalone=1"));
     url.set_fragment(None);
@@ -315,6 +319,7 @@ impl Document {
 struct Registry {
     documents: BTreeMap<String, Arc<Document>>,
     windows: BTreeMap<String, Arc<AppWindow>>,
+    retired_work: Vec<(String, Arc<AppWindow>)>,
 }
 #[derive(Default)]
 struct Windows(Mutex<Registry>);
@@ -433,6 +438,7 @@ impl Source {
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) struct ShareSource {
     source: Source,
+    system_entry: bool,
     show: Option<String>,
     route: Option<String>,
 }
@@ -447,7 +453,13 @@ impl ShareSource {
         self.route.as_deref()
     }
     pub(crate) fn current(&self) -> bool {
-        self.source.current() && (self.show.is_some() || crate::pet::is_workbench(&self.source.view))
+        self.source.current()
+            && (self.show.is_some()
+                || if self.system_entry {
+                    instance_client::is_current_runtime(&self.source.view)
+                } else {
+                    crate::pet::is_workbench(&self.source.view)
+                })
     }
     /// The same document is still loaded, read without a round trip through
     /// the event loop, so it holds on the main thread inside a WebView call.
@@ -470,14 +482,24 @@ fn is_loopback(origin: &Url) -> bool {
     origin.scheme() == "http" && matches!(origin.host_str(), Some("127.0.0.1" | "[::1]"))
 }
 pub(crate) fn share_source(view: &Webview) -> Option<ShareSource> {
+    capture_show_source(view, false)
+}
+
+/// Installation uses the coordinator's current Runtime receipt, including a
+/// selected remote instance. Outbound sharing retains its loopback-only policy.
+pub(crate) fn entry_source(view: &Webview) -> Option<ShareSource> {
+    capture_show_source(view, true)
+}
+
+fn capture_show_source(view: &Webview, system_entry: bool) -> Option<ShareSource> {
     let source = Source::capture(view)?;
-    if !is_loopback(&source.runtime.origin) {
+    if !system_entry && !is_loopback(&source.runtime.origin) {
         return None;
     }
     let mut route = None;
     let show = match &source.child {
         None => {
-            if !crate::pet::is_workbench(view) {
+            if !(if system_entry { instance_client::is_current_runtime(view) } else { crate::pet::is_workbench(view) }) {
                 return None;
             }
             None
@@ -495,7 +517,7 @@ pub(crate) fn share_source(view: &Webview) -> Option<ShareSource> {
             Some(id.clone())
         }
     };
-    let candidate = ShareSource { source, show, route };
+    let candidate = ShareSource { source, system_entry, show, route };
     candidate.current().then_some(candidate)
 }
 
@@ -631,6 +653,16 @@ pub(crate) async fn open_legacy(view: &Webview, request: Request) -> Result<(), 
         Status::Opened | Status::Stale => Ok(()),
     }
 }
+/// System launchers must observe stale/failure, rather than treating either as
+/// a successful legacy request or navigating the Workbench as a fallback.
+pub(crate) async fn open_system_entry(
+    view: &Webview, request: Request,
+    receipt: avibe_runtime_host::instance_client::coordinator::ShowReceipt,
+) -> Status {
+    let Some(source) = Source::capture(view) else { return Status::Stale };
+    let _launch = LAUNCH_LOCK.lock().await;
+    launch_owned(&source, &request, false, Some(receipt)).await
+}
 pub(crate) struct ShowLaunch {
     source: Source,
     request: Request,
@@ -746,7 +778,7 @@ async fn launch_serialized(source: &Source, request: &Request, protocol: bool) -
             return *status;
         }
     }
-    let status = launch_owned(source, request, protocol).await;
+    let status = launch_owned(source, request, protocol, None).await;
     if let Some(id) = &request.request_id {
         let mut outcomes = source.document.outcomes.lock().expect("outcomes");
         if source.document.generation.load(Ordering::SeqCst) == source.generation {
@@ -755,7 +787,10 @@ async fn launch_serialized(source: &Source, request: &Request, protocol: bool) -
     }
     status
 }
-async fn launch_owned(source: &Source, request: &Request, protocol: bool) -> Status {
+async fn launch_owned(
+    source: &Source, request: &Request, protocol: bool,
+    show_receipt: Option<avibe_runtime_host::instance_client::coordinator::ShowReceipt>,
+) -> Status {
     let Ok(target) = request.target(protocol) else {
         return Status::Fallback;
     };
@@ -801,6 +836,9 @@ async fn launch_owned(source: &Source, request: &Request, protocol: bool) -> Sta
         // The destination stays unchanged: repeated Editor/Terminal requests
         // update their consumer without replacing the live document or buffers.
         let _ = window.eval(snapshot_script(&snapshot, true));
+        if let Some(receipt) = show_receipt {
+            return activate_show(source, &window, receipt).await;
+        }
         activate(&window);
         return if source.current() {
             Status::Opened
@@ -855,6 +893,11 @@ async fn launch_owned(source: &Source, request: &Request, protocol: bool) -> Sta
     let label_for_nav = label.clone();
     let doc_for_nav = doc.clone();
     let loaded_entry = entry.clone();
+    let ready = Arc::new(tokio::sync::Notify::new());
+    let ready_callback = ready.clone();
+    let expected_url = target_url(&source.runtime.origin, &target);
+    let loaded = Arc::new(AtomicBool::new(false));
+    let loaded_callback = loaded.clone();
     let mut builder =
         WebviewWindowBuilder::new(app, &label, WebviewUrl::External("about:blank".parse().expect("blank")))
             .title(
@@ -878,7 +921,7 @@ async fn launch_owned(source: &Source, request: &Request, protocol: bool) -> Sta
             .initialization_script(PROTOCOL_SCRIPT)
             // Only a Show window learns it can share and export; `show_share` checks again.
             .initialization_script(if matches!(target, AppWindowTarget::ShowPage(_)) {
-                crate::show_share::show_window_markers()
+                format!("{}{}", crate::show_share::show_window_markers(), crate::show_entry::marker())
             } else {
                 String::new()
             })
@@ -897,6 +940,10 @@ async fn launch_owned(source: &Source, request: &Request, protocol: bool) -> Sta
                 {
                     let snapshot = loaded_entry.snapshot.lock().expect("snapshot").clone();
                     let _ = view.eval(snapshot_script(&snapshot, true));
+                    if event.url() == &expected_url {
+                        loaded_callback.store(true, Ordering::SeqCst);
+                        ready_callback.notify_one();
+                    }
                 }
             });
     // A Show window is named after its Show, as its page names its document.
@@ -938,7 +985,7 @@ async fn launch_owned(source: &Source, request: &Request, protocol: bool) -> Sta
             // must complete before the caller can take Workbench fallback.
             if let Some(window) = app.get_webview_window(&label) {
                 entry.document.bind(window.as_ref());
-                return discard(app, &label, entry, Status::Fallback).await;
+                return discard(app, &label, entry, Status::Fallback, show_receipt.is_some()).await;
             }
             if app.get_window(&label).is_some() {
                 entry.retired.store(true, Ordering::SeqCst);
@@ -1075,21 +1122,39 @@ async fn launch_owned(source: &Source, request: &Request, protocol: bool) -> Sta
             &label,
             entry,
             if current { Status::Fallback } else { Status::Stale },
+            show_receipt.is_some(),
         )
         .await;
     }
     if window.navigate(target_url(&source.runtime.origin, &target)).is_err() {
-        return discard(app, &label, entry, Status::Fallback).await;
+        return discard(app, &label, entry, Status::Fallback, show_receipt.is_some()).await;
     }
     if !source.current() {
-        return discard(app, &label, entry, Status::Stale).await;
+        return discard(app, &label, entry, Status::Stale, show_receipt.is_some()).await;
+    }
+    if let Some(receipt) = show_receipt {
+        // The hidden target must finish its real document navigation before the
+        // coordinator grants the short activation effect. Network is outside it.
+        if !loaded.load(Ordering::SeqCst)
+            && tokio::time::timeout(std::time::Duration::from_secs(30), ready.notified()).await.is_err()
+        {
+            return discard(app, &label, entry, Status::Fallback, show_receipt.is_some()).await;
+        }
+        let status = activate_show(source, &window, receipt).await;
+        return if status == Status::Opened { status } else { discard(app, &label, entry, status, true).await };
     }
     activate(&window);
     Status::Opened
 }
-async fn discard(app: &AppHandle, label: &str, entry: Arc<AppWindow>, status: Status) -> Status {
+async fn discard(app: &AppHandle, label: &str, entry: Arc<AppWindow>, status: Status, strict: bool) -> Status {
     entry.retired.store(true, Ordering::SeqCst);
     let removed = retire(app, label, &entry).await.is_ok();
+    if !removed && strict {
+        if let Some(client) = app.try_state::<instance_client::Client>() {
+            client.coordinator.show_retirement_failed();
+        }
+        return Status::Fallback;
+    }
     if !removed && status == Status::Fallback {
         Status::Opened
     } else {
@@ -1287,7 +1352,10 @@ pub(crate) fn close_all(app: &AppHandle) {
         .map(|(label, entry)| (label.clone(), entry.clone()))
         .collect();
     for (label, entry) in entries {
-        entry.retired.store(true, Ordering::SeqCst);
+        if entry.retired.swap(true, Ordering::SeqCst) {
+            continue;
+        }
+        registry(app).0.lock().expect("app windows").retired_work.push((label.clone(), entry.clone()));
         if let Some(window) = app.get_webview_window(&label) {
             let _ = window.hide();
         }
@@ -1296,6 +1364,22 @@ pub(crate) fn close_all(app: &AppHandle) {
             let _ = retire(&app, &label, &entry).await;
         });
     }
+}
+/// Join exactly the resources invalidation already retired. Never enumerate and
+/// close the currently live windows to manufacture a completion signal.
+pub(crate) async fn settle_retired(app: &AppHandle) -> Result<(), String> {
+    let work = {
+        let reg = registry(app);
+        let mut registry = reg.0.lock().expect("app windows");
+        std::mem::take(&mut registry.retired_work)
+    };
+    let mut failure = None;
+    for (label, entry) in work {
+        if let Err(error) = retire(app, &label, &entry).await {
+            failure.get_or_insert(error);
+        }
+    }
+    failure.map_or(Ok(()), Err)
 }
 /// Replacement waits for all of the parent's stores. Failed native completion
 /// stays owned and fails the replacement; no timer or automatic retry erases it.
@@ -1317,12 +1401,39 @@ pub(crate) async fn close_runtime_completed(app: &AppHandle, parent: &str, physi
     }
     result
 }
-fn activate(window: &WebviewWindow) {
+async fn activate_show(
+    source: &Source, window: &WebviewWindow,
+    receipt: avibe_runtime_host::instance_client::coordinator::ShowReceipt,
+) -> Status {
+    let app = window.app_handle();
+    let Some(client) = app.try_state::<instance_client::Client>() else { return Status::Stale };
+    let Some(effect) = client.coordinator.show_effect(receipt) else { return Status::Stale };
+    if !source.current() {
+        return Status::Stale;
+    }
+    let window = window.clone();
+    let runtime = source.runtime.clone();
+    let handle = app.clone();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    if app.run_on_main_thread(move || {
+        let status = if !effect.current() || !runtime.receipt_current(&handle) {
+            Status::Stale
+        } else if activate(&window) {
+            Status::Opened
+        } else {
+            Status::Fallback
+        };
+        let _ = tx.send(status);
+    }).is_err() {
+        return Status::Fallback;
+    }
+    rx.await.unwrap_or(Status::Fallback)
+}
+fn activate(window: &WebviewWindow) -> bool {
     // OS presentation refusal leaves the same owned result, so it never
     // authorizes a competing Workbench fallback.
-    if window.unminimize().and_then(|_| window.show()).is_ok() {
-        let _ = window.set_focus();
-    }
+    window.unminimize().and_then(|_| window.show()).and_then(|_| window.set_focus()).is_ok()
+        && window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(true)
 }
 fn default_size(target: &AppWindowTarget) -> (f64, f64) {
     match target {
