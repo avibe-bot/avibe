@@ -1,0 +1,216 @@
+"""Health command admission. Never use a scheduling witness to establish consent."""
+from __future__ import annotations
+
+from contextlib import contextmanager
+from datetime import timedelta
+import os
+import sqlite3
+import time
+
+from sqlalchemy.exc import SQLAlchemyError
+
+from config.v2_config import V2Config, config_file_lock
+from core.handlers import devices, device_schedule as schedule, device_health_transaction as tx
+from core.handlers.mobile_health import reconcile_live_owner
+from core.mobile_health_authority import admitted_health_command
+from core.mobile_health_contract import MobileError, day, metrics
+from storage import device_health_source as sources, device_health_data as data, device_health_retirement as retire
+from storage import device_request_store as queue, mobile_read_proof as proof
+from storage.db import get_cached_sqlite_engine
+from storage.mobile_store import MobileStore, existing_mobile_store_path
+from vibe.authorization import current_invocation_authority
+from vibe.connection_settings import suspend_elapsed
+
+
+@contextmanager
+def admitted(ctx):
+    devices._enabled()
+    active = current_invocation_authority()
+    if not isinstance(ctx, schedule.Invocation) or active is not None and active != ctx.authority:
+        raise MobileError('health_owner_session_required', 403)
+    with admitted_health_command(ctx.authority):
+        try:
+            yield
+        except (sqlite3.Error, OSError):
+            raise MobileError('private_storage_unavailable', 503) from None
+        except SQLAlchemyError:
+            raise MobileError('registry_unavailable', 503) from None
+
+
+def _caller():
+    return os.environ.get('AVIBE_AGENT_NAME') or os.environ.get('AVIBE_CALLER_BACKEND') or 'local'
+
+
+def _session(reg, ctx):
+    schedule._session(reg, ctx.session_id, ctx.authority)
+
+
+def _preflight(ctx, *, connect=False, device=None):
+    with config_file_lock(), devices._preflight_read() as reg:
+        _session(reg, ctx)
+        intent = retire.pending(reg)
+        if connect:
+            scope = devices._scope(V2Config.load())
+            rows = schedule._local_links(reg,*scope,int(time.time()))
+            if not rows:
+                raise MobileError('device_unavailable', 409)
+            if device is not None and any(r['device_id'] == device and r['link_state'] == 'indeterminate' for r in rows):
+                raise MobileError('instance_eligibility_unavailable', 503)
+    retire.finish_erase(intent)
+
+
+def _prepare(reg, owner, *, create):
+    sources.admit(reg, owner)  # before opening, let alone migrating, the file
+    marker = schedule._incarnation(reg)
+    path = existing_mobile_store_path()
+    if path is None and (marker is not None or sources.slot(reg, owner) is not None):
+        raise MobileError('private_storage_unavailable', 503)
+    if path is None and not create:
+        return None
+    store = MobileStore(existing_only=path is not None)
+    observed = store.active_device()
+    # The live transaction already proved this immutable subject. Never guess continuity from a name/email.
+    identity = {'id': owner.instance, 'owner_subject': owner.subject, 'owner': ''}
+    reconcile_live_owner(store, identity, observed, True, reg, owner.binding)
+    if create and marker is None:
+        sources._set_meta(reg, schedule._QUEUE_KEY, queue.install(store), time.time())
+    return store
+
+
+def _source(reg, owner, store, now):
+    src = sources.current(reg, owner, now)
+    if store is None:
+        return src
+    with store.transaction() as private:
+        if not store.read_owner_settled(private, owner.subject):
+            raise MobileError('instance_eligibility_unavailable', 503)
+        if src.grant:
+            queue.require_incarnation(private, queue.marker_identity(schedule._incarnation(reg)))
+            data.activate(private, src.grant, src.link, now)
+        elif src.legacy:
+            if not sources.legacy_device(reg, private, owner, src.legacy, now, allow_ended=True):
+                return sources.end_legacy(reg,owner,src.legacy,now)
+        elif src.stamp == 'initial' and store.active_device(private) is not None:
+            raise MobileError('instance_eligibility_unavailable', 503, details={'reason':'legacy_owner_unproven'})
+    return src
+
+
+class LiveRead:
+    """Released optimistic reducer and final private audit, without an optional schedule witness."""
+    def __init__(self, owner, src, dev, started):
+        self.owner, self.src, self.dev, self.started = owner, src, dev, started
+        self.source_device = ((src.grant.device, src.link['display_name'] or 'iPhone') if src.grant else None)
+
+    def check_external(self):
+        with config_file_lock(), devices._preflight_read() as reg:
+            o = self.owner
+            if devices._scope(V2Config.load()) != (o.instance,o.binding,o.pairing_epoch):
+                raise MobileError('instance_eligibility_unavailable', 503)
+            current = sources.current(reg,o,time.time())
+            if current.stamp != self.src.stamp or proof._pending(reg,self.dev['id']) or proof._retired(reg,o.binding):
+                raise MobileError('instance_eligibility_unavailable', 503)
+            if current.grant:
+                self.source_device = (current.grant.device, current.link['display_name'] or 'iPhone')
+            elif current.legacy:
+                sources._association(reg,o,current.legacy['account'],current.legacy['device'],self.dev['id'])
+            self._age()
+
+    def _age(self):
+        if not 0 <= suspend_elapsed() - self.started < 180:
+            raise MobileError('instance_eligibility_unavailable', 503)
+
+    def check_producer(self, db, device):
+        if not device or device['id'] != self.dev['id']:
+            raise MobileError('instance_eligibility_unavailable', 503)
+        self.check_release(db)
+
+    def check_release(self, db):
+        if MobileStore.read_enrollment(db) != self.dev or not MobileStore.read_owner_settled(db,self.owner.subject):
+            raise MobileError('instance_eligibility_unavailable', 503)
+        self._age()
+
+
+def _read(ctx, operation, *, status=False):
+    _preflight(ctx)
+    cached = proof.local_result(operation)
+    if cached is not None:
+        return cached
+    started = suspend_elapsed()
+    with devices._live_transaction() as (reg,owner,now):
+        _session(reg,ctx)
+        store = _prepare(reg,owner,create=False)
+        src = _source(reg,owner,store,now)
+        if src.grant is None and src.legacy is None:
+            if status:
+                return {'read_allowed': True, 'connected': False, 'metrics': {}}
+            raise MobileError('not_connected', 409)
+        with store.transaction(read_only=True) as db:
+            enrollment = store.read_enrollment(db)
+            if (not enrollment or (enrollment['id'],enrollment['instance_id'],enrollment['owner_subject']) !=
+                    (src.prior_mobile,owner.instance,owner.subject)):
+                raise MobileError('instance_eligibility_unavailable', 503)
+        admission = LiveRead(owner,src,enrollment,started)
+    admission.check_external()
+    return operation(store,admission)
+
+
+def status(ctx):
+    def snapshot(store, admission):
+        result = store.status(proof=admission)
+        if admission.source_device:
+            device, name = admission.source_device
+            result['device'] = {**result['device'], 'id':device, 'name':name}
+        return {'read_allowed': True, **result}
+    with admitted(ctx):
+        try:
+            return _read(ctx,snapshot,status=True)
+        except MobileError as error:
+            if error.code not in {'instance_eligibility_unavailable','instance_not_eligible','registry_unavailable','private_storage_unavailable'}:
+                raise
+            diagnostic = {'code':error.code}
+            if error.details and error.details.get('reason'):
+                diagnostic['details'] = {'reason':error.details['reason']}
+            return {'read_allowed':False,'sync_state':'unknown','diagnostic':diagnostic}
+
+
+def read(ctx,names,*,period=None,start=None,end=None,by=None,max_age=None):
+    def window(today):
+        if start is not None or end is not None:
+            if period or not start or not end or day(start) > day(end):
+                raise MobileError('invalid_window')
+            return start,end
+        periods = {None:1,'today':1,'yesterday':1,'last7d':7,'last30d':30}
+        if period not in periods:
+            raise MobileError('invalid_window')
+        last = today - timedelta(days=int(period == 'yesterday'))
+        return (last - timedelta(days=periods[period]-1)).isoformat(), last.isoformat()
+    with admitted(ctx):
+        names = metrics(names)
+        return _read(ctx, lambda store, admission: store.read(names,None,None,caller=_caller(),session_id=ctx.session_id,
+                     by=by,max_age=max_age,proof=admission,window=window))
+
+
+def disconnect(ctx, *, device=None):
+    with admitted(ctx), retire.writer() as reg:
+        _session(reg,ctx)
+        owner = retire.observed_owner(reg,devices._scope(V2Config.load()))
+        if owner is None:
+            if existing_mobile_store_path() is not None:
+                raise MobileError('instance_eligibility_unavailable', 503)
+            return {'disconnected':False}
+        result = retire.withdraw(reg,owner,device=device,session=ctx.session_id,caller=_caller())
+    if result.get('reason') != 'not_source':
+        tx.changed()
+    return result
+
+
+def erase(ctx, *, device=None):
+    with admitted(ctx):
+        if device is not None:
+            raise MobileError('invalid_payload')
+        with retire.writer() as reg:
+            _session(reg,ctx)
+            intent = retire.begin_erase(reg,caller=_caller(),session=ctx.session_id)
+        retire.finish_erase(intent)
+    tx.changed()
+    return {'purged':True}

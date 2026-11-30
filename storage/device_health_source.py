@@ -31,15 +31,19 @@ def valid_digest(value):
     return isinstance(value, str) and re.fullmatch('[a-f0-9]{64}', value) is not None
 
 
+# One registry accompanies one private Health file, even when the binding changes.
+ERASE_ROOT = 'device.health.erase-root.v1'
+
+
 def erase_key(instance):
-    """All sources on this installation share C2's durable erase-in-progress fence."""
+    """Existing per-instance admission fence; a root erase also covers future instances."""
     return 'device.health.erase.v1:' + fingerprint(instance)
 
 
 def admit(reg, owner):
     if not device_channel_release.SHIPS_V1:
         raise MobileError('not_found', 404)
-    if reg.scalar(select(state_meta.c.key).where(state_meta.c.key == erase_key(owner.instance))):
+    if reg.scalar(select(state_meta.c.key).where(state_meta.c.key.in_((ERASE_ROOT, erase_key(owner.instance))))):
         raise MobileError('instance_eligibility_unavailable', 503)
     obs = registry.observations.c
     if not reg.scalar(select(obs.applied).where(obs.binding == owner.binding, obs.instance_id == owner.instance,
@@ -89,7 +93,8 @@ def take_displacement(reg, owner, link):
 
 
 def slot(reg, owner):
-    item = reg.execute(select(state_meta.c.value_json).where(state_meta.c.key == _slot_key(owner))).first()
+    execute = getattr(reg, 'exec_driver_sql', None) or reg.execute
+    item = execute('SELECT value_json FROM state_meta WHERE key=?', (_slot_key(owner),)).fetchone()
     if item is None:
         return None
     try:

@@ -983,24 +983,24 @@ class MobileStore:
         """Without device_id: disconnect and clear (every device, all history).
         With device_id: end that device's link; the owner's history stays."""
         require_health_command_authority()
-        now = _now()
         with self.transaction() as conn:
-            ids = ([device_id] if device_id else [
-                row["id"] for row in conn.execute("SELECT id FROM devices WHERE revoked_at IS NULL")
-            ])
-            for identifier in ids:
-                self._revoke_device(conn, identifier, now)
-            if device_id is None:
-                conn.execute("DELETE FROM health_days")
-                conn.execute("DELETE FROM metric_sync")
-                conn.execute("UPDATE requests SET state='canceled',ended_at=? WHERE state IN ('queued','claimed')",
-                             (now,))
-                conn.execute("DELETE FROM pairings")
-            # A targeted disconnect must not cancel unused codes on other phones.
-            self._audit(conn, "health.revoke", caller=caller, session_id=session_id)
+            self.revoke_locked(conn, device_id=device_id, caller=caller, session_id=session_id)
         if notify:
             publish_mobile_schedule_changed()
         return {"purged": device_id is None}
+
+    def revoke_locked(self, conn, *, device_id=None, caller, session_id=None):
+        """Apply a previously authorized retirement inside the caller's private writer."""
+        now = _now()
+        ids = ([device_id] if device_id else [r[0] for r in conn.execute('SELECT id FROM devices WHERE revoked_at IS NULL')])
+        for identifier in ids:
+            self._revoke_device(conn, identifier, now)
+        if device_id is None:
+            conn.execute('DELETE FROM health_days')
+            conn.execute('DELETE FROM metric_sync')
+            conn.execute("UPDATE requests SET state='canceled',ended_at=? WHERE state IN ('queued','claimed')", (now,))
+            conn.execute('DELETE FROM pairings')
+        self._audit(conn, 'health.revoke', caller=caller, session_id=session_id)
 
     def cleanup(self) -> None:
         # Health days have no age limit. An unused credential is revoked, but its

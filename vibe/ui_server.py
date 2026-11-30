@@ -10407,6 +10407,19 @@ async def device_health_clear(starlette_request: FastAPIRequest):
         viewer = _device_viewer()
 
         def clear():
+            if device_channel_release.SHIPS_V1:
+                from storage import device_health_retirement as retire
+                from storage.device_channel_registry import settings_writer
+                from core.handlers.device_health_transaction import changed
+                with _device_health_access(viewer, clearing=True) as (context, reg, _), admitted_health_command(context):
+                    if reg is None:
+                        with settings_writer() as reg:
+                            intent = retire.begin_erase(reg,caller='devices')
+                    else:
+                        intent = retire.begin_erase(reg,caller='devices')
+                retire.finish_erase(intent)
+                changed()
+                return {'ok':True, 'purged':True}
             with _device_health_access(viewer, clearing=True) as (context, _, _), admitted_health_command(context):
                 path = existing_mobile_store_path()
                 if path is None:
@@ -10468,6 +10481,9 @@ def device_function(device_id):
                 result = {'function':feature}
             else:
                 result = device_catalog.change(conn,viewer,*scope,device_id,kind,request.json['on'] if request.method=='PUT' else False,now,health_identity=health_identity)
+        if channel_writer and kind in ('health','unlinkedHealth'):
+            from core.handlers.device_health_transaction import changed
+            changed()
         return jsonify(result)
     except DeviceError as exc:
         return jsonify({'error':exc.code}),exc.status

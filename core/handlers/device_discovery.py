@@ -84,6 +84,8 @@ def list_devices(ctx):
             phones = _signed(db, binding, now, auth.subject) if not active and auth.is_remote and auth.is_instance_owner else {}
     if active:
         with service._release(ctx=ctx, registry_only=True) as (db, _, owner, now, _):
+            from storage import device_health_source as sources, device_health_retirement as retire
+            src = None if retire.pending(db) is not None else sources.current(db,owner,now)
             phones = _signed(db, owner.binding, now, onboarding_subject(auth, owner))
             for row in service._rows(db, owner, now):
                 if not service._usable(row, now):
@@ -94,8 +96,12 @@ def list_devices(ctx):
                 enabled = service._on(db, row)
                 caps = {cap: ('off' if not enabled else 'needs_permission' if perm in ('denied', 'restricted') else 'ready')
                         for cap, perm in manifest.get('capabilities', {}).items() if cap in ('alarm', 'reminder')}
+                source = bool(src and src.grant and (src.grant.account,src.grant.device,src.grant.epoch) ==
+                              (row['subject'],row['device_id'],row['epoch']))
+                if manifest.get('capabilities', {}).get('health') == 'available':
+                    caps['health'] = 'ready' if source else 'not_connected'
                 live = service.present(row, 'alarm.create', time.time())
                 reach = 'live' if live else 'push' if exact_native_target(db, owner.binding, row['subject'], row['device_id']) else 'none'
                 phones[row['device_id']] = {'id': row['device_id'], 'kind': 'iphone', 'name': row['display_name'] or 'iPhone',
-                                            'linked': True, 'reach': reach, 'capabilities': caps}
+                                            'linked': True, 'reach': reach, 'capabilities': caps, 'health_source':source}
     return {'devices': [_host(), *(phones[key] for key in sorted(phones))]}

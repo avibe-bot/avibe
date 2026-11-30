@@ -279,6 +279,12 @@ class ReadAdmission:
                 # _retired's SELECT, not BEGIN, pins the admission snapshot.
                 if not _registry_admits(record, reg) or _slot() != record or _age(record) is None:
                     raise _Miss
+                if enabled:
+                    from storage.device_link_read_proof import producing_link
+                    row = producing_link(reg, record['scope'], record['subject'], self.health['device'])
+                    if row is None:
+                        raise _Miss
+                    self.source_device = (row['device_id'], row['display_name'] or 'iPhone')
 
     def check_producer(self, db, device):
         # Bind the actual producing row, not just a second active-device lookup.

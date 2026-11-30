@@ -1,0 +1,89 @@
+"""Agent-side Health request admission and operation-selected observations."""
+from contextlib import ExitStack, contextmanager
+
+from core import device_channel_contract as wire
+from core.handlers import devices, device_health_service as health, device_schedule as schedule, device_health_transaction as tx
+from core.mobile_health_contract import MobileError, object_fields, text
+from storage import device_request_store as queue
+from storage.resource_access_service import metadata_with_resource_user_context
+from config.v2_config import config_file_lock, V2Config
+from vibe.authorization import current_invocation_authority
+
+
+def create_command(receipt, ctx, operation, args, device, until):
+    with health.admitted(ctx), ExitStack() as stack:
+        connect = operation == 'health.connect'
+        object_fields(args, set(), set() if connect else {'metrics'})
+        if not connect and device is not None:
+            raise MobileError('invalid_payload')
+        health._preflight(ctx,connect=connect,device=device)
+        # The incarnation must commit before the first accepted request. Do not
+        # initialize the private file on a selector refusal or a refresh without a source.
+        with devices._live_transaction() as (reg, owner, now):
+            health._session(reg,ctx)
+            if connect:
+                selected, _ = schedule._select_args(reg,owner,now,device,'health',{},ctx.authority)
+            else:
+                selected = health.sources.current(reg,owner,now).link
+                if selected is None:
+                    raise MobileError('not_connected', 409)
+            health._prepare(reg,owner,create=True)
+        with tx.live_writer(receipt=receipt) as w:
+            health._session(w.reg,ctx)
+            if connect:
+                row, _ = schedule._select_args(w.reg,w.owner,w.now,device,'health',{},ctx.authority)
+            else:
+                row = w._source().link
+            if row is None or any(row[k] != selected[k] for k in ('binding','subject','device_id','epoch','grant_revision')):
+                raise MobileError('instance_eligibility_unavailable', 503)
+            w.service_link = row
+            req, _ = w.enqueue(row['subject'],row['device_id'],row['epoch'],operation,args.get('metrics'),ctx.session_id,
+                               metadata=metadata_with_resource_user_context(None,ctx.authority))
+            if req is None:
+                return {'connected':True, 'already_connected':True}
+            public = queue.public(req)
+            receipt.stage({'request':public})
+            waiter = schedule._reserve_wait(stack,w.private,row,req,ctx,until)
+        return receipt.observed(schedule._follow_up(ctx,public,waiter,until))
+
+
+def request_hint(ctx,rid):
+    """Never emit hinted data. Select a policy, not a target or a grant."""
+    text(rid)
+    active = current_invocation_authority()
+    if not isinstance(ctx,schedule.Invocation) or (active is not None and ctx.authority != active):
+        raise MobileError('instance_access_forbidden', 403)
+    with config_file_lock(), devices._preflight_read() as reg:
+        scope = devices._scope(V2Config.load())
+        if ctx.authority.is_remote and ctx.authority.instance_id != scope[0]:
+            raise MobileError('instance_access_forbidden',403)
+        health._session(reg,ctx)
+        marker = schedule._incarnation(reg)
+        if marker is None:
+            return None
+        with queue.snapshot(marker) as private:
+            req = queue.find_request(private,rid,instance=scope[0])
+            return req['operation'] if req is not None else None
+
+
+@contextmanager
+def stored(ctx, rid, *, receipt=None):
+    if request_hint(ctx,rid) not in wire.HEALTH:
+        with schedule._release(ctx=ctx,existing_queue=True,receipt=receipt) as (reg,private,owner,now,_):
+            row, req = schedule._stored_schedule(private,reg,owner,now,rid)
+            yield reg, private, owner, now, row, req
+        return
+    with health.admitted(ctx), tx.live_writer(receipt=receipt) as w:
+        health._session(w.reg,ctx)
+        req = queue.find_request(w.private,rid,instance=w.owner.instance)
+        if req is None or req['operation'] not in wire.HEALTH:
+            raise MobileError('request_not_found',404)
+        row = schedule._matching_link(w.reg,w.owner,w.now,req)
+        if row is None:
+            raise MobileError('request_not_found',404)
+        w.service_link = row
+        target = w.reconcile_work(row)
+        if queue.expire(w.private,target,w.now,health_only=True):
+            w.work_changed = True
+        req = queue.lookup(w.private,target.epoch,rid,instance=target.instance,device_id=target.device_id,subject=target.subject)
+        yield w.reg, w.private, w.owner, w.now, row, req

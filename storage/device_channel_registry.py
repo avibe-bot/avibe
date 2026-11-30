@@ -444,6 +444,8 @@ def revoke(conn, predicate, now):
     """Registry write commits before private cleanup. Returned epochs identify only the retired work."""
     match = and_(predicate, links.c.revoked_at.is_(None))
     rows = read_links(conn, match, now)
+    from storage.device_health_retirement import record_end
+    record_end(conn, match, now)
     # Invalidate the paired codes even when no private cleanup epoch can be trusted.
     affected = select(links.c.device_id).where(match, links.c.binding == codes.c.binding,
                     links.c.subject == codes.c.subject, links.c.device_id == codes.c.device_id).exists()

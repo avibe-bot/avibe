@@ -15,12 +15,13 @@ from vibe.connection_settings import suspend_elapsed
 
 
 @contextmanager
-def private_writer(reg, owner, *, started, attachment=None, token=None):
+def private_writer(reg, owner, *, started, attachment=None, token=None, receipt=None):
     """Borrow an already live registry writer; never prepare proof under it."""
     sources.admit(reg, owner)
     expected = queue.marker_identity(_incarnation(reg))
     store = _existing_store()
-    with ExitStack() as guard, store.transaction(exclusive=attachment is not None) as private:
+    with ExitStack() as guard, store.transaction(exclusive=attachment is not None or receipt is not None,
+            before_commit=receipt.attempting_commit if receipt else None, after_commit=receipt.committed if receipt else None) as private:
         queue.require_incarnation(private, expected)
         now = time.time()
         row = registry.known_device(reg, token, now) if token is not None else None
@@ -53,7 +54,7 @@ def private_writer(reg, owner, *, started, attachment=None, token=None):
 
 
 @contextmanager
-def live_writer(*, attachment=None, token=None, callback=False, upload=None):
+def live_writer(*, attachment=None, token=None, callback=False, upload=None, receipt=None):
     """Caller preflights credentials locally. Only a committed change may wake consumers."""
     try:
         transaction = _live_transaction(callback=True) if callback else _live_transaction()
@@ -65,7 +66,7 @@ def live_writer(*, attachment=None, token=None, callback=False, upload=None):
                     # A never-granted link has no reason to have a private store.
                     # Establish retirement from the registry, not a missing file.
                     sources.exact(reg, owner, row, upload.get('grant_id'), now)
-            with private_writer(reg, owner, attachment=attachment, started=started, token=token) as w:
+            with private_writer(reg, owner, attachment=attachment, started=started, token=token, receipt=receipt) as w:
                 yield w
     except (sqlite3.Error, OSError):
         raise MobileError('private_storage_unavailable', 503) from None

@@ -61,14 +61,40 @@ def has_witness():
     return False
 
 
-def _grant(reg, scope, subject, mid):
+def producing_link(reg, scope, subject, mid):
     # A separate phone may be the scheduling witness. Pin the actual producing
     # phone's management epoch AND the grant id/revision; subject alone is not consent.
+    from storage import device_health_source as sources
+    from storage.models import device_channel_observations
+    owner = registry.Owner(scope[2], scope[0], subject, scope[1])
+    execute = getattr(reg, 'exec_driver_sql', None) or reg.execute
+    if execute('SELECT 1 FROM state_meta WHERE key IN (?,?)', (sources.ERASE_ROOT, sources.erase_key(scope[0]))).fetchone():
+        return None
+    table = device_channel_observations.name
+    if not execute(f'SELECT 1 FROM {table} WHERE binding=? AND instance_id=? AND subject=? AND pairing_epoch=? AND applied>0',
+                   (owner.binding, owner.instance, owner.subject, owner.pairing_epoch)).fetchone():
+        return None
+    slot = sources.slot(reg, owner)
+    if not slot or slot['kind'] != 'grant' or slot['grant']['mobile'] != mid:
+        return None
+    g = slot['grant']
     c = registry.links.c
-    rows = registry.read_links(reg, _pool_scope(scope) & (c.subject == subject) & (c.health_device_id == mid)
-                               & c.grant_id.is_not(None) & c.credential_hash.is_not(None), time.time())
-    return next(([r[k] for k in ('device_id','epoch','grant_id','grant_revision')] for r in rows
-                 if r['link_state'] == 'usable'), None)
+    rows = registry.read_links(reg, _pool_scope(scope) & (c.subject == g['account']) & (c.device_id == g['device']),
+                               time.time(), expected_epoch=g['epoch'])
+    if not rows or rows[0]['link_state'] != 'usable':
+        return None
+    row = rows[0]
+    if (not row['credential_hash'] or (row['health_device_id'], row['grant_id'], row['grant_revision']) !=
+            (mid, g['id'], g['revision']) or not execute('SELECT 1 FROM device_health_links WHERE mobile_id=? '
+                'AND binding=? AND subject=? AND device_id=? AND cleanup_pending IS NULL AND linked_at IS NOT NULL',
+                (mid, owner.binding, g['account'], g['device'])).fetchone()):
+        return None
+    return row
+
+
+def _grant(reg, scope, subject, mid):
+    row = producing_link(reg, scope, subject, mid)
+    return [row[k] for k in ('subject','device_id','epoch','grant_id','grant_revision')] if row else None
 
 
 def well_formed(record):
@@ -88,8 +114,9 @@ def well_formed(record):
     return (_text(health['device']) and proof._hex_key(health['grant'], 64)
             and (health['intent'] == 'initial' or proof._hex_key(health['intent'], 32))
             and (health['association'] is None or proof._hex_key(health['association'], 64))
-            and isinstance(channel, list) and len(channel) == 4 and _text(channel[0])
-            and proof._hex_key(channel[1], 32) and _text(channel[2]) and type(channel[3]) is int and channel[3] >= 0)
+            and isinstance(channel, list) and len(channel) == 5 and _text(channel[0]) and _text(channel[1])
+            and proof._hex_key(channel[2], 32) and proof._hex_key(channel[3], 32)
+            and type(channel[4]) is int and channel[4] > 0)
 
 
 def _text(value):

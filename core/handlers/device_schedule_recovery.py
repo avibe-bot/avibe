@@ -105,7 +105,10 @@ def _maintain(_wake_hint):
 
 def next_wake(now):
     """Read only scheduling metadata. An absent store or pre-channel schema needs no job."""
+    from storage import device_health_retirement as retire
     with get_cached_sqlite_engine().connect() as registry:
+        if retire.pending(registry) is not None or retire.cleanup_due(registry):
+            return now
         marker = service._incarnation(registry)
         if marker is None:
             return None
@@ -281,6 +284,11 @@ def _dispatch(store, caller, hint, rid):
 
 
 def recover(request_store):
+    from storage import device_health_retirement as retire
+    with get_cached_sqlite_engine().connect() as reg:
+        pending = retire.pending(reg)
+    retire.finish_erase(pending)
+    retire.finish_cleanup()
     now = time.time()
     due = next_wake(now)
     if due is None or due > now:

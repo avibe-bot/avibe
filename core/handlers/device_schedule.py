@@ -297,10 +297,10 @@ _wait_sleep = time.sleep
 
 
 def _finish_wait(ctx, rid, waiter, until, *, status_only=False, matched_item=False):
+    from core.handlers.device_health_commands import stored
     output = command_output()
     while True:
-        with _release(ctx=ctx, existing_queue=True) as (db, private, owner, now, _):
-            _, req = _stored_schedule(private, db, owner, now, rid)
+        with stored(ctx,rid) as (db, private, owner, now, _, req):
             terminal = req['state'] not in queue.PENDING
             remaining = until - time.monotonic()
             if terminal or remaining <= 0 or waiter != req['waiter']:
@@ -322,8 +322,7 @@ def _finish_wait(ctx, rid, waiter, until, *, status_only=False, matched_item=Fal
     # write and flush. Recovery can take the obligation as soon as this process dies.
     output.deliver(response)
     try:
-        with _release(ctx=ctx, existing_queue=True) as (db, private, owner, now, _):
-            _, req = _stored_schedule(private, db, owner, now, rid)
+        with stored(ctx,rid) as (db, private, owner, now, _, req):
             if req['session_id'] == ctx.session_id and req['state'] == response['request']['state']:
                 queue.update_request(private, written_request, "continuation='consumed',waiter=NULL,waiter_until=NULL",
                                      guard="waiter=? AND continuation='pending'", guard_args=(waiter,))
@@ -334,10 +333,10 @@ def _finish_wait(ctx, rid, waiter, until, *, status_only=False, matched_item=Fal
 
 
 def wait_request(ctx, request_id, seconds):
+    from core.handlers.device_health_commands import stored
     until = _wait_bound(seconds)
     with ExitStack() as stack:
-        with _release(ctx=ctx, existing_queue=True) as (db, private, owner, now, _):
-            row, req = _stored_schedule(private, db, owner, now, request_id)
+        with stored(ctx,request_id) as (db, private, owner, now, row, req):
             waiter = _reserve_wait(stack, private, row, req, ctx, until)
             if waiter is None:
                 return {'request': queue.public(req)}
@@ -345,6 +344,9 @@ def wait_request(ctx, request_id, seconds):
 
 
 def create_request(ctx, operation, args, *, device=None, wait=0):
+    if operation in wire.HEALTH:
+        from core.handlers.device_health_commands import create_command
+        return AcceptedReceipt.run(create_command, ctx, operation, args, device, _wait_bound(wait))
     return AcceptedReceipt.run(_create_command, ctx, operation, args, device, _wait_bound(wait))
 
 
@@ -477,7 +479,10 @@ def _select_args(db, owner, now, device, capability, args, caller):
                 raise MobileError('instance_eligibility_unavailable', 503)
             continue
         manifest = json.loads(row['manifest']) if row['manifest'] else {}
-        if capability in manifest.get('capabilities', {}) and _on(db, row):
+        capabilities = manifest.get('capabilities', {})
+        eligible_capability = (capabilities.get('health') == 'available' if capability == 'health' else
+                               capability in capabilities and _on(db,row))
+        if eligible_capability:
             eligible.append((_used(row), manifest['timezone']))
         elif device is not None:
             _used(row)
@@ -490,7 +495,7 @@ def _select_args(db, owner, now, device, capability, args, caller):
         raise MobileError('device_required', 409, details={'candidates': [
             {'id': r['device_id'], 'name': r['display_name'] or 'iPhone'} for r, _ in eligible]})
     row, zone = eligible[0]
-    return row, wire.schedule_args(args, zone)
+    return row, (None if capability == 'health' else wire.schedule_args(args, zone))
 
 
 def list_items(ctx, capability, *, device=None):
@@ -535,8 +540,8 @@ def _stored_target(private, db, owner, now, request_id):
 
 
 def show_request(ctx, request_id):
-    with _release(ctx=ctx, existing_queue=True) as (db, private, owner, now, _):
-        _, request = _stored_schedule(private, db, owner, now, request_id)
+    from core.handlers.device_health_commands import stored
+    with stored(ctx,request_id) as (_, _, _, _, _, request):
         return {'request': queue.public(request)}
 
 
@@ -545,10 +550,20 @@ def cancel_request(ctx, request_id):
 
 
 def _withdraw_command(receipt, ctx, request_id):
-    with _release(ctx=ctx, existing_queue=True, receipt=receipt) as (db, private, owner, now, _):
-        row, _ = _stored_schedule(private, db, owner, now, request_id)
-        receipt.stage(queue.withdraw(private, _target(row), request_id, ctx.session_id, now, check=_check_for(row), metadata=metadata_with_resource_user_context(None, ctx.authority)))
-    _schedule_changed()
+    from core.handlers.device_health_commands import stored
+    with stored(ctx,request_id,receipt=receipt) as (db,private,owner,now,row,req):
+        health = req['operation'] in wire.HEALTH
+        receipt.stage(queue.withdraw(private, _target(row), request_id, ctx.session_id, now,
+            **({} if health else {'check':_check_for(row)}), metadata=metadata_with_resource_user_context(None, ctx.authority)))
+        if health and req['state'] in queue.PENDING:
+            c = links.codes.c
+            db.execute(links.codes.update().where(c.binding == owner.binding, c.subject == row['subject'],
+                c.device_id == row['device_id'], c.epoch == row['epoch'], c.request_id == request_id, c.kind == 'consent').values(digest=None))
+    if health:
+        from core.handlers.device_health_transaction import changed
+        changed()
+    else:
+        _schedule_changed()
     if 'cleanup_request' in receipt.accepted:
         cleanup = _after_enqueue(ctx, receipt.accepted['cleanup_request'])['request']
         receipt.observed({'cleanup_request':cleanup})
