@@ -495,8 +495,7 @@ final class AppModel: ObservableObject {
             // A decision can be put in front of the person for this
             // instance now: it is open, in front, and nothing else asks.
             guard let self, UIApplication.shared.applicationState == .active else { return false }
-            return self.openDeviceInstanceID == instanceID && self.pendingSystemSchedule == nil
-                && self.healthSync?.consentInProgress != true
+            return self.canPresentHealthDecision(instanceID: instanceID)
         },
         manifestBody: { [weak self] in
             DeviceChannelManifest.body(
@@ -1096,6 +1095,14 @@ final class AppModel: ObservableObject {
                 }
             }
         }
+    }
+
+    /// Whether a Health decision (`health.connect`) can be put in front of the
+    /// person for `instanceID` now: that instance is open and in front (its
+    /// page is the one asked for the approval), and no other decision is up.
+    func canPresentHealthDecision(instanceID: String) -> Bool {
+        UIApplication.shared.applicationState == .active && openDeviceInstanceID == instanceID
+            && pendingSystemSchedule == nil && healthSync?.consentInProgress != true
     }
 
     /// How long the page has to give Health's signed approval, at most.

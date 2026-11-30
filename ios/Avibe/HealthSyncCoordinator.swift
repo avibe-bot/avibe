@@ -2206,7 +2206,7 @@ final class HealthSyncCoordinator: ObservableObject {
                         $0.channelLink = link
                         $0.channelGrant = grantID
                         if promote, let intent = $0.channelIntent {
-                            let before = $0.confirmedMetrics ?? []
+                            let before = $0.confirmedMetrics ?? HealthQueryWindow.legacyMetrics
                             let confirmed = HealthQueryWindow.metrics.filter {
                                 before.contains($0) || intent.metrics.contains($0)
                             }
@@ -2500,7 +2500,7 @@ final class HealthSyncCoordinator: ObservableObject {
         }
         guard current() else { return .leave }
         // 3. The page's signed approval of the frozen decision.
-        guard let page = await hooks.approval(frozen), current() else { return .leave }
+        guard let page = await hooks.approval(frozen), current(), page.expiresAt > now() else { return .leave }
         // 4. The approved intent, durable before anything is sent. Health's
         // device on this link is kept; any other is replaced here, locally.
         let intent = HealthChannelIntent(requestID: request.id, metrics: request.metrics)
@@ -2549,10 +2549,6 @@ final class HealthSyncCoordinator: ObservableObject {
             else { try? device.store.update { $0.channelIntent = nil } }
         }
         // 5. The consent over the link.
-        guard page.expiresAt > now() else {
-            await undo()
-            return .leave
-        }
         let answer = await hooks.consent(page.approval)
         guard epoch == token else { return .leave }
         let grantID: String
@@ -2572,7 +2568,7 @@ final class HealthSyncCoordinator: ObservableObject {
         }
         // 6. Granted: the approved scope, the grant and the request's record
         // are one write; nothing is widened from what the instance reports.
-        let before = device.store.state.confirmedMetrics ?? []
+        let before = device.store.state.confirmedMetrics ?? HealthQueryWindow.legacyMetrics
         let confirmed = HealthQueryWindow.metrics.filter { before.contains($0) || request.metrics.contains($0) }
         let added = confirmed.filter { !before.contains($0) }
         do {
