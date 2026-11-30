@@ -1366,12 +1366,29 @@ def test_show_event_store_uses_server_created_at_for_storage_cursor(monkeypatch,
 
 
 def test_show_event_store_lists_after_cursor(isolated_state):
+    from sqlalchemy import event as sql_event
+
     _seed_session()
     store = ShowSessionEventStore()
     try:
         first = store.append("ses_mark", {"type": "assistant.mark.created", "mark": {"target": "a", "body": "one"}})
         second = store.append("ses_mark", {"type": "assistant.mark.created", "mark": {"target": "b", "body": "two"}})
+        pages = []
+
+        @sql_event.listens_for(store.engine, "before_cursor_execute")
+        def capture(_conn, _cursor, sql, params, *_):
+            if sql.startswith("SELECT") and "ORDER BY" in sql:
+                pages.append((sql, params))
+
+        assert store.list("ses_mark", limit=1)["next_after_id"] == first["id"]
         page = store.list("ses_mark", after_id=first["id"])
+        with store.engine.connect() as conn:
+            plans = [[r[-1] for r in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params)] for sql, params in pages]
+        assert len(plans) == 2
+        for plan in plans:
+            assert any("SEARCH show_session_events USING INDEX ix_show_session_events_replay" in step for step in plan), plan
+            assert not any("TEMP B-TREE" in step for step in plan), plan
+        assert any("created_at" in step.split("(", 1)[-1] for step in plans[1]), plans[1]
     finally:
         store.close()
 

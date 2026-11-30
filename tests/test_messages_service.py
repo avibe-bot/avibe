@@ -2715,11 +2715,16 @@ def test_unread_queries_keep_catalog_plan_and_bound_workspace_notices(isolated_s
     if reader != "scope_counts":
         assert "session_id=?" in unread_steps[1], unread_steps[1]
     if reader == "single":
+        # Publishers read on a plain connection: fetching the preview separately
+        # from its count lets a concurrent commit produce a torn realtime card.
+        assert len(queries) == 1, queries
         assert "session_id=?" in catalog and "session_id>?" not in catalog, catalog
         assert not [step for step in plan if "session_id>?" in step], plan
         for ordered in ("ix_messages_inbox_activity", "ix_messages_inbox_agent_reply", "ix_messages_inbox_user_send"):
             assert any(f"{ordered} (platform=? AND session_id=?)" in step for step in plan), plan
         assert any("ix_message_deliveries_message (message_id=?)" in step for step in plan), plan
+    elif reader == "feed":
+        assert "session_id=?" in catalog, catalog
     elif reader != "scope_counts":
         assert "session_id>?" in catalog, catalog
     # Only the existing scope aggregate groups scope ids over unread results.
@@ -2728,8 +2733,8 @@ def test_unread_queries_keep_catalog_plan_and_bound_workspace_notices(isolated_s
     assert not [step for step in plan if step.startswith("SCAN message")], plan
 
 
-@pytest.mark.parametrize("platform", ["avibe", None])
-def test_unread_second_type_seeks_pending_rows_without_analyze(isolated_state, monkeypatch, platform):
+@pytest.mark.parametrize("platform,scoped", [("avibe", False), (None, False), ("avibe", True)])
+def test_unread_second_type_seeks_pending_rows_without_analyze(isolated_state, monkeypatch, platform, scoped):
     from sqlalchemy import event
 
     monkeypatch.setattr(messages_service, "_UNREAD_TYPES", ("result", "error"))
@@ -2741,9 +2746,11 @@ def test_unread_second_type_seeks_pending_rows_without_analyze(isolated_state, m
             _insert_msg(conn, scope, "s", "agent", kind, "2026-05-30T10:00:00Z", read=False, msg_type=kind)
         statements = []
         event.listen(conn, "before_cursor_execute", lambda _, __, sql, params, *args: statements.append((sql, params)))
-        assert messages_service.unread_counts_by_session(conn, platform=platform) == {"s": 2}
+        assert messages_service.unread_counts_by_session(conn, platform=platform, scope_ids=[scope] if scoped else None) == {"s": 2}
         for sql, params in list(statements):
             steps = [row[-1] for row in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params)]
             assert any("SEARCH messages" in step and "type=? AND author=? AND read_at=?" in step for step in steps), steps
+            if scoped:
+                assert any("SEARCH messages" in step and "session_id=?" in step for step in steps), steps
             assert not any("SCAN " in step or "TEMP B-TREE" in step for step in steps), steps
     engine.dispose()

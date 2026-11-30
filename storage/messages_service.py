@@ -1604,10 +1604,9 @@ def unread_counts_by_session(
         query = query.where(messages.c.platform == platform)
     if allowed_scope_ids is not None:
         query = query.where(
-            select(agent_sessions.c.id).where(
-                agent_sessions.c.id == messages.c.session_id,
+            messages.c.session_id.in_(select(agent_sessions.c.id).where(
                 agent_sessions.c.scope_id.in_(allowed_scope_ids),
-            ).exists()
+            ))
         )
     hidden = _hidden_ids(hidden_session_ids)
     if hidden:
@@ -1772,12 +1771,7 @@ def list_inbox_sessions(
     )
 
     hidden = _hidden_ids(hidden_session_ids)
-    if unread_by_session is None:
-        unread_by_session = unread_counts_by_session(
-            conn, platform=platform, scope_ids=allowed_scope_ids,
-            hidden_session_ids=hidden, only_session=only_session,
-        )
-    if unread_only and not unread_by_session:
+    if unread_by_session is not None and unread_only and not unread_by_session:
         return {"sessions": [], "next_cursor": None}
     inbox_from = agent_sessions.outerjoin(scopes, scopes.c.id == agent_sessions.c.scope_id)
     session_rows = (
@@ -1819,9 +1813,21 @@ def list_inbox_sessions(
     if hidden:
         session_rows = session_rows.where(agent_sessions.c.id.not_in(hidden))
 
+    if unread_by_session is None:
+        # A post-commit card publisher may be on an autocommit connection. Its
+        # preview and count must come from one statement, not two snapshots.
+        probes = []
+        for predicate in unread_message_predicates():
+            probe = select(func.count()).where(messages.c.session_id == agent_sessions.c.id, predicate)
+            if platform is not None:
+                probe = probe.where(messages.c.platform == platform)
+            probes.append(probe.correlate(agent_sessions).scalar_subquery())
+        session_rows = session_rows.add_columns(sum(probes, literal(0)).label("unread_count"))
     session_rows_sub = session_rows.subquery()
     query = select(session_rows_sub).where(session_rows_sub.c.preview_id.is_not(None))
-    if unread_only:
+    if unread_only and unread_by_session is None:
+        query = query.where(session_rows_sub.c.unread_count > 0)
+    elif unread_only:
         # One binding even when there are more unread Sessions than SQLite's
         # variable limit. Filter before LIMIT so the cursor remains exact.
         ids = func.json_each(json.dumps(list(unread_by_session))).table_valued("value")
@@ -1900,7 +1906,7 @@ def list_inbox_sessions(
                 preview = (json.loads(row["preview_json"]) or {}).get("text") or ""
             except json.JSONDecodeError:
                 preview = ""
-        unread = unread_by_session.get(row["session_id"], 0)
+        unread = unread_by_session.get(row["session_id"], 0) if unread_by_session is not None else row["unread_count"]
         # Awaiting the agent: the latest human or harness input is newer than the
         # agent's latest reply. Persistent across a reload and stays set for the whole
         # agent turn, unlike a literal "last author" check. The timestamp values
