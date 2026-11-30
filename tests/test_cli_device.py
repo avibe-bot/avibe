@@ -267,7 +267,9 @@ def test_a_refused_account_gets_the_health_refusal_before_parsing(monkeypatch, c
             cli.main()
         body = json.loads(capsys.readouterr().err)
         assert exit_info.value.code == 1 and set(body) == {"schema_version", "ok", "kind", "code", "error", "next"}
-        assert body["error"] == "Sign in to this Avibe again to use Health."
+        # The same texts as `core.mobile_health_authority`, which other Health surfaces render.
+        assert (body["code"], body["error"], body["next"]) == (
+            authority.HEALTH_AUTHORITY_REQUIRED, authority.HEALTH_AUTHORITY_MESSAGE, authority.HEALTH_AUTHORITY_NEXT)
         assert (body["code"], body["next"]) == (cli_device.HEALTH_REFUSED, cli_device.ERROR_NEXT[cli_device.HEALTH_REFUSED])
 
 
