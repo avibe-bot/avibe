@@ -19,6 +19,7 @@ import shlex
 import sqlite3
 import subprocess
 import sys
+import textwrap
 import threading
 import time
 from pathlib import Path
@@ -1078,9 +1079,10 @@ def test_stop_process_delegates_to_windows_terminator(tmp_path, monkeypatch):
 
     monkeypatch.setattr(runtime.os, "name", "nt", raising=False)
     monkeypatch.setattr(runtime, "pid_alive", lambda pid: pid == 4321)
-    monkeypatch.setattr(runtime, "_terminate_process_windows", lambda pid, timeout=5: pid == 4321)
+    monkeypatch.setattr(runtime, "_runtime_stop_target", lambda *_: object())
+    monkeypatch.setattr(runtime, "_terminate_process_windows", lambda pid, **kwargs: pid == 4321)
 
-    assert runtime.stop_process(pid_path) is True
+    assert runtime.stop_process(pid_path, part="service") is True
     assert not pid_path.exists()
 
 
@@ -1089,7 +1091,8 @@ def test_stop_process_preserves_pidfile_when_stop_fails(tmp_path, monkeypatch):
     pid_path.write_text("12345", encoding="utf-8")
 
     monkeypatch.setattr(runtime, "pid_alive", lambda pid: pid == 12345)
-    monkeypatch.setattr(runtime, "stop_pid", lambda pid, timeout=5: False)
+    monkeypatch.setattr(runtime, "_runtime_stop_target", lambda *_: object())
+    monkeypatch.setattr(runtime, "stop_pid", lambda pid, **kwargs: False)
 
     assert runtime.stop_process(pid_path) is False
     assert pid_path.exists()
@@ -5289,7 +5292,13 @@ def test_a_start_identifies_a_serving_ui_without_an_external_lookup_so_a_stop_en
 
     monkeypatch.setattr(paths, "get_vibe_remote_dir", lambda: tmp_path / ".vibe_remote")
     runtime.ensure_dirs()
-    ui = subprocess.Popen([sys.executable, "-c", _STUB_UI_SERVER], stdout=subprocess.PIPE, text=True)
+    stub = tmp_path / "vibe"
+    stub.mkdir()
+    (stub / "__init__.py").touch()
+    (stub / "ui_server.py").write_text("def run_ui_server(*args):\n" + textwrap.indent(_STUB_UI_SERVER, "    "))
+    ui = subprocess.Popen(
+        runtime.ui_server_argv(sys.executable, "127.0.0.1", 0), cwd=tmp_path, stdout=subprocess.PIPE, text=True
+    )
     try:
         port = int(ui.stdout.readline())
         paths.get_runtime_ui_pid_path().write_text(str(ui.pid), encoding="utf-8")
@@ -5402,7 +5411,7 @@ def test_start_ui_replaces_stale_live_pid_when_health_check_fails(tmp_path, monk
             else None
         ),
     )
-    monkeypatch.setattr(runtime, "stop_pid", lambda pid: stopped.append(pid) or True)
+    monkeypatch.setattr(runtime, "_stop_runtime_pid", lambda pid, *_: stopped.append(pid) or True)
     monkeypatch.setattr(runtime, "wait_for_ui_server", lambda host, port: True)
 
     def fake_spawn(args, pid_path, stdout_name, stderr_name, env=None):
