@@ -144,6 +144,18 @@ class _HealthWriter:
             data.remember(self.private,req,src.grant if mine else None,current if mine else None)
         return req, created
 
+    def prepare_claim_target(self, token):
+        """Reconcile this phone's committed grant before the queue filters by revision.
+
+        Call under live Health admission, on the same writers as claim selection.
+        An ungranted phone can still receive a connect; it cannot activate another
+        phone's proposal. The queue's ACL and revision checks remain unchanged.
+        """
+        link = self._native(token)
+        if link['grant_id'] is not None:
+            self._recover_link(link, link['grant_id'])
+        return data.target(link)
+
     def display_connect(self, token, claim):
         """Bind source+lease at claim disclosure, not later at page approval."""
         link = self._native(token)
@@ -234,12 +246,14 @@ class _HealthWriter:
         self.published = True
         return result
 
-    def recover(self, token, grant_id):
+    def _recover_link(self, link, grant_id):
         self._check_unpublished()
-        link = self._native(token)
         grant = sources.exact(self.reg,self.owner,link,grant_id,self.now)
         device = data.activate(self.private,grant,link,self.now)
         return grant, link, device
+
+    def recover(self, token, grant_id):
+        return self._recover_link(self._native(token),grant_id)
 
     def upload(self, token, envelope):
         if not isinstance(envelope, dict):
@@ -252,10 +266,10 @@ class _HealthWriter:
 
     def recent_acked(self, token, rid, lease):
         link = self._native(token)
-        grant, _, _ = self.recover(token,link['grant_id'])
+        grant, _, device = self._recover_link(link,link['grant_id'])
         req = queue.require_lease(self.private,data.target(link),rid,lease)
         if req['created'] > self.now:
             raise MobileError('instance_eligibility_unavailable', 503)
         return (req['operation'] in {'health.connect','health.refresh'} and req['state'] in queue.PENDING and
                 req['grant_revision'] == grant.revision and self.now < req['deadline'] and
-                data.covers(self.private,req,grant))
+                data.covers(self.private,req,grant,device))

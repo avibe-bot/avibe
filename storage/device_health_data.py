@@ -155,8 +155,11 @@ def remember(db, req, grant, device):
     floor = device['device_seq'] if device is not None else 0
     if type(floor) is not int or floor < 0:
         raise unavailable()
+    # A refresh targets the grant at enqueue. A connect (including expansion)
+    # has no completion grant until its own signed decision is published.
+    grant_id = grant.id if grant and req['operation'] == 'health.refresh' else None
     db.execute('INSERT INTO channel_health_attempts(request,instance,account,device,epoch,seq_floor,grant_id) '
-               'VALUES(?,?,?,?,?,?,?)', (*attempt_key(req),floor,grant.id if grant else None))
+               'VALUES(?,?,?,?,?,?,?)', (*attempt_key(req),floor,grant_id))
 
 
 def attempt(db, req):
@@ -214,11 +217,21 @@ def previously_synced(db, grant, names):
         'SELECT metric FROM metric_sync WHERE device_id=? AND synced_at IS NOT NULL', (grant.mobile,))}
 
 
-def covers(db, req, grant):
+def covers(db, req, grant, device):
     a = attempt(db, req)
     if a['grant_id'] != grant.id:
         return False
-    mask = _mask(metrics(json.loads(req['args'])['metrics']))
+    args = json.loads(req['args'])
+    required = set(metrics(args['metrics']))
+    if req['operation'] == 'health.connect':
+        # Activation verified the device scope against the sealed publication.
+        # Its difference from the pre-consent scope is exactly what was approved;
+        # don't change the immutable offer just to evaluate a completion.
+        approved = set(stored_metrics(device['metrics'])) - set(args['confirmed_metrics'])
+        if not approved or not approved <= required:
+            raise unavailable()
+        required = approved
+    mask = _mask(required)
     # One ACK must cover the complete requested set. A collection of partial
     # windows, even from the same grant, is not that ACK.
     # At most 2**len(METRICS)-1 masks. Do not let SQLite type coercion turn

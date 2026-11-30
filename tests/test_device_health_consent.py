@@ -13,7 +13,7 @@ from core import device_channel_contract as wire, device_channel_release
 from core.handlers import devices
 from core.handlers.device_health_transaction import live_writer
 from core.mobile_health_contract import METRICS, MobileError
-from storage import device_channel_registry as registry, device_health_data as data, device_health_source as sources
+from storage import device_channel_registry as registry, device_health_source as sources
 from storage import device_request_store as queue, mobile_health_history as history
 from storage.db import get_cached_sqlite_engine
 from storage.mobile_store import MobileStore
@@ -56,9 +56,9 @@ class Phone:
             req, _ = w.enqueue(self.ctx.subject,self.device,self.epoch,op,requested,None)
             return req['id'] if req else None
 
-    def claim(self, rid):
+    def claim(self, rid=None):
         with live_writer() as w:
-            target = data.target(registry.known_device(w.reg,self.token,w.now))
+            target = w.prepare_claim_target(self.token)
             claim, = queue.claim(w.private,target,w.now,allow_create=True,exclude=[],request_id=rid,
                                  allowed=lambda req: True)['requests']
             return w.display_connect(self.token,claim) if claim['operation'] == 'health.connect' else claim
@@ -108,6 +108,41 @@ def phones(install, monkeypatch):
         ctx = AuthorizationContext(is_remote=True,subject=subject,instance_id=instance,instance_role=role,instance_kind='personal')
         return Phone((row['binding'],subject,role=='owner',sid),row['device_id'],ctx)
     return store, add
+
+
+@pytest.mark.parametrize('exact', [True, False], ids=['by-id', 'next-pending'])
+def test_first_poll_after_publication_recovers_the_exact_leased_request(phones, exact):
+    store, add = phones
+    p = add('member','lost-reply').enroll()
+    original, proof, gid = p.setup(['steps'])
+    with store.transaction(read_only=True) as db:
+        assert db.execute('SELECT applied FROM channel_health_proposals WHERE id=?',(gid,)).fetchone()[0] == 0
+    # The first action after the registry commit is a claim, not a consent
+    # retry, manifest, ACK check or upload that might materialize the grant.
+    recovered = p.claim(original['id'] if exact else None)
+    assert recovered == original
+    assert p.consume(recovered,['steps'],proof) == gid
+
+
+def test_partial_connect_requires_one_ack_of_the_approved_additions(phones):
+    _, add = phones
+    p = add('member','partial-scope').enroll()
+    initial, _, first = p.setup(['steps'])
+    p.upload(first,1,['steps'])
+    assert p.acked(initial)
+
+    expand = p.claim(p.enqueue())
+    assert expand['args']['confirmed_metrics'] == ['steps']
+    p.upload(first,2,['steps'])
+    assert not p.acked(expand)  # not yet approved, even with a post-enqueue ACK
+    additions = ['sleep','hrv']
+    second = p.consume(expand,additions,p.approve(expand,additions))
+    p.upload(second,3,['steps'])
+    p.upload(second,4,['sleep'])
+    p.upload(second,5,['hrv'])
+    assert not p.acked(expand)  # neither the previous scope nor two partial ACKs
+    p.upload(second,6,additions)
+    assert p.acked(expand)  # unapproved offers are not required
 
 
 def test_member_approval_replay_rotation_expansion_and_recent_evidence(phones):
