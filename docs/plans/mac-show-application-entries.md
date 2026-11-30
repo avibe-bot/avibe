@@ -28,6 +28,16 @@ investigation history, machine paths, receipts, binaries and logs are excluded.
 The checked-in fixtures create synthetic services and temporary state; they
 do not require production accounts or certificates.
 
+The PR follow-up applies Rust formatting and preserves literal colons in the
+native target grammar, while HTTP metadata requests remain URL-encoded.
+Identifiers containing percent signs, path separators or spaces remain rejected.
+The colon consumer invokes the actual native install command from a trusted
+Runtime WebView, runs the embedded Swift installer, checks its sealed entry and
+receipt, then delivers that receipt's key to the native opening path. Only host
+executable discovery points at an inert fixture bundle; no receipt is pre-seeded
+and no Finder or foreground operation runs. This supplements, rather than
+relabels, the earlier visible ordinary-ID acceptance.
+
 On November 30, 2026, an isolated normal Desktop application with a synthetic
 owner and private test Show completed this visible macOS path:
 

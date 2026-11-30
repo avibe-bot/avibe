@@ -12,9 +12,9 @@ const page = {
 };
 const access = { can_use: true, can_manage: false, instance_id: 'instance-a' };
 
-async function read({ actualOrigin = origin, permissions = access, metadata = page, status = 200 } = {}) {
+async function read({ actualOrigin = origin, permissions = access, metadata = page, status = 200, id = session } = {}) {
   const calls = [];
-  const answer = await evaluate({ origin: actualOrigin }, origin, session, async (path, options) => {
+  const answer = await evaluate({ origin: actualOrigin }, origin, id, async (path, options) => {
     calls.push({ path, options });
     return {
       ok: status === 200, url: origin + path,
@@ -40,6 +40,15 @@ test('an owner keeps the author route without publishing the Show', async () => 
   assert.equal(answer.route, '/show/same-show/');
   assert.equal(calls.length, 2);
   assert.ok(calls.every(({ options }) => !('method' in options)));
+});
+
+test('a colon remains literal in the native target while HTTP reads stay encoded', async () => {
+  const { answer, calls } = await read({
+    id: 'foo:bar',
+    metadata: { ...page, session_id: 'foo:bar', visibility: 'private' },
+  });
+  assert.equal(answer.route, '/show/foo:bar/');
+  assert.ok(calls.every(({ path }) => path.startsWith('/api/show-pages/foo%3Abar')));
 });
 
 test('a retired document never reads the successor instance', async () => {

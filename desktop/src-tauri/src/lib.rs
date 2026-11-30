@@ -34,8 +34,8 @@ mod native_frame;
 mod notifications;
 mod pet;
 mod pet_native;
-mod show_share;
 mod show_entry;
+mod show_share;
 mod show_window_title;
 mod update_install;
 mod update_popover;
@@ -2476,15 +2476,19 @@ fn startup_arguments(mut arguments: Vec<String>, resume: bool) -> Vec<String> {
 
 fn receive_startup_arguments(app: &AppHandle, arguments: Vec<String>) {
     let pending = arguments.clone();
-    let has_link = arguments
-        .iter()
-        .any(|a| a == updater::OPEN_URL || avibe_runtime_host::deep_link::parse_deep_link(a).is_some()
-            || avibe_runtime_host::show_entry::parse_link(a).is_some());
+    let has_link = arguments.iter().any(|a| {
+        a == updater::OPEN_URL
+            || avibe_runtime_host::deep_link::parse_deep_link(a).is_some()
+            || avibe_runtime_host::show_entry::parse_link(a).is_some()
+    });
     if !has_link || !app_lock::queue_if_locked(app, move |app| receive_native_deep_link(app, pending)) {
         if arguments.iter().any(|a| a == updater::OPEN_URL) {
             request_desktop_updates(app);
         }
-        let arguments = arguments.into_iter().filter(|a| !show_entry::receive(app, a)).collect::<Vec<_>>();
+        let arguments = arguments
+            .into_iter()
+            .filter(|a| !show_entry::receive(app, a))
+            .collect::<Vec<_>>();
         if let Ok(mut links) = app.state::<Mutex<DeepLinks>>().lock() {
             links.receive(arguments.into_iter().filter(|a| a != updater::OPEN_URL));
         }
@@ -2495,7 +2499,8 @@ fn receive_native_deep_link(app: &AppHandle, arguments: impl IntoIterator<Item =
     let arguments: Vec<String> = arguments.into_iter().map(|a| a.as_ref().to_owned()).collect();
     let deferred = arguments.clone();
     let kind = if arguments.iter().any(|argument| {
-        argument == updater::OPEN_URL || avibe_runtime_host::deep_link::parse_deep_link(argument).is_some()
+        argument == updater::OPEN_URL
+            || avibe_runtime_host::deep_link::parse_deep_link(argument).is_some()
             || avibe_runtime_host::show_entry::parse_link(argument).is_some()
     }) {
         app_lock::EntryKind::Navigation

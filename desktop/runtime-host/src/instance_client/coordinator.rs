@@ -24,12 +24,12 @@ pub use claim_binding::{AccountRecoveryRequest, RecoveryDelivery, RecoveryWork};
 pub mod claims;
 mod kept;
 mod local_upgrade;
-mod updates;
 mod show_intent;
-pub use show_intent::{ShowAccountSource, ShowDelivery, ShowDeparture, ShowEffect, ShowReady, ShowReceipt};
+mod updates;
 use super::instance_update::InstanceUpdate;
 use crate::LoopbackOrigin;
 use kept::KeptSessions;
+pub use show_intent::{ShowAccountSource, ShowDelivery, ShowDeparture, ShowEffect, ShowReady, ShowReceipt};
 use updates::CommittedUpdate;
 
 #[async_trait]
@@ -233,7 +233,11 @@ impl Coordinator {
             generation,
             action_generation,
             descriptor_refresh: tokio::sync::Mutex::new(()),
-            operation: Operations { descriptor: Default::default(), claim: Default::default(), view: view.clone() },
+            operation: Operations {
+                descriptor: Default::default(),
+                claim: Default::default(),
+                view: view.clone(),
+            },
             credential_io: Arc::new(tokio::sync::Mutex::new(CredentialWrites {
                 ids: credential_ids,
                 cleanup_error: None,
@@ -570,7 +574,10 @@ impl Coordinator {
     }
 
     pub async fn request(&self, request: ClientRequest) -> ClientReply {
-        if matches!(request.action, ClientAction::GetState | ClientAction::RefreshSignInMethods) {
+        if matches!(
+            request.action,
+            ClientAction::GetState | ClientAction::RefreshSignInMethods
+        ) {
             return self.request_owned(request, false).await;
         }
         let operation = self.show_operation(false, None);
@@ -589,7 +596,9 @@ impl Coordinator {
         action_owner: u64,
     ) -> Result<u64, ClientError> {
         let operation = self.show_operation(false, None);
-        let result = self.escape(ClientAction::ReturnLocal, Some(expected_generation), Some(action_owner)).await;
+        let result = self
+            .escape(ClientAction::ReturnLocal, Some(expected_generation), Some(action_owner))
+            .await;
         operation.settle(self.view.settle_retired().await.err());
         result
     }

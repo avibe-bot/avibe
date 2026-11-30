@@ -188,6 +188,12 @@ mod tests {
     #[test]
     fn stored_targets_are_bounded_nonsecret_routes() {
         assert!(entry().validate());
+        assert_eq!(
+            Show::from_path("/show/foo:bar/"),
+            Some(Show::Owner {
+                session_id: "foo:bar".into(),
+            })
+        );
         for path in [
             "/show/a/?token=x",
             "/p/a/#x",
@@ -195,6 +201,8 @@ mod tests {
             "/show/a%2Fb/",
             "/apps/show/a",
             "//p/a/",
+            "/show/foo%3Abar/",
+            "/show/foo%bar/",
         ] {
             assert!(Show::from_path(path).is_none(), "{path}");
         }

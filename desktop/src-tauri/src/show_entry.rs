@@ -78,7 +78,8 @@ pub(crate) fn receive(app: &AppHandle, raw: &str) -> bool {
     match result {
         Ok(installed) => {
             let entries = app.state::<Entries>();
-            let serial = app.try_state::<crate::instance_client::Client>()
+            let serial = app
+                .try_state::<crate::instance_client::Client>()
                 .and_then(|client| client.coordinator.receive_show(installed.entry.clone()).ok());
             entries.state.lock().expect("entries").pending = Some(Arc::new(Mutex::new(Delivery {
                 installed,
@@ -87,7 +88,10 @@ pub(crate) fn receive(app: &AppHandle, raw: &str) -> bool {
             })));
             wake(app);
         }
-        Err(error) => { clear(app); fail(app, &error); },
+        Err(error) => {
+            clear(app);
+            fail(app, &error);
+        }
     }
     true
 }
@@ -164,14 +168,21 @@ pub(crate) fn wake(app: &AppHandle) {
 }
 
 async fn advance(app: &AppHandle, delivery: &Arc<Mutex<Delivery>>) -> Result<bool, String> {
-    let Some(client) = app.try_state::<crate::instance_client::Client>() else { return Ok(false) };
+    let Some(client) = app.try_state::<crate::instance_client::Client>() else {
+        return Ok(false);
+    };
     let (entry, serial) = {
         let mut d = delivery.lock().expect("delivery");
         if d.received.elapsed() > Duration::from_secs(5 * 60) {
             return Err("entry_expired".into());
         }
         if d.serial.is_none() {
-            d.serial = Some(client.coordinator.receive_show(d.installed.entry.clone()).map_err(|e| e.code)?);
+            d.serial = Some(
+                client
+                    .coordinator
+                    .receive_show(d.installed.entry.clone())
+                    .map_err(|e| e.code)?,
+            );
         }
         (d.installed.entry.clone(), d.serial.expect("submitted"))
     };
@@ -196,13 +207,22 @@ async fn advance(app: &AppHandle, delivery: &Arc<Mutex<Delivery>>) -> Result<boo
         return Ok(false);
     }
     {
-        let Some(effect) = client.coordinator.show_effect(opened.receipt) else { return Ok(false) };
-        if !crate::instance_client::resume_show_runtime(app, &effect).await.map_err(|e| e.code)? {
+        let Some(effect) = client.coordinator.show_effect(opened.receipt) else {
+            return Ok(false);
+        };
+        if !crate::instance_client::resume_show_runtime(app, &effect)
+            .await
+            .map_err(|e| e.code)?
+        {
             return Ok(false);
         }
     }
-    let Some(view) = crate::instance_client::runtime_webview(app) else { return Ok(false) };
-    let Some(source) = crate::app_windows::entry_source(&view) else { return Ok(false) };
+    let Some(view) = crate::instance_client::runtime_webview(app) else {
+        return Ok(false);
+    };
+    let Some(source) = crate::app_windows::entry_source(&view) else {
+        return Ok(false);
+    };
     #[cfg(target_os = "macos")]
     {
         let metadata = read(&source, &entry.session_id).await.ok_or("entry_access_denied")?;
@@ -215,15 +235,22 @@ async fn advance(app: &AppHandle, delivery: &Arc<Mutex<Delivery>>) -> Result<boo
             return Err("entry_share_admission_unavailable".into());
         }
     }
-    if !source.current() || !client.coordinator.show_current(opened.receipt)
+    if !source.current()
+        || !client.coordinator.show_current(opened.receipt)
         || !entry.instance.matches(&client.coordinator.state().connection.committed)
     {
         return Ok(false);
     }
     let request = crate::app_windows::Request {
         app_id: "showpage".into(),
-        session_id: Some(entry.session_id), title: Some(entry.title), new_window: false,
-        source: None, mode: None, origin: None, request_id: None, params: None,
+        session_id: Some(entry.session_id),
+        title: Some(entry.title),
+        new_window: false,
+        source: None,
+        mode: None,
+        origin: None,
+        request_id: None,
+        params: None,
     };
     match crate::app_windows::open_system_entry(&view, request, opened.receipt).await {
         crate::app_windows::Status::Opened => {

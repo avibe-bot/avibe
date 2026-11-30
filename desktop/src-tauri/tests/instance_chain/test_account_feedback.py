@@ -10,11 +10,12 @@ import http.server
 import json
 import os
 from pathlib import Path
+import plistlib
 import queue
 import subprocess
 import threading
 import time
-from urllib.parse import parse_qs, quote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 import pytest
 
@@ -236,6 +237,14 @@ window.addEventListener('avibe:app-launch',event=>window.fixtureLaunches.push(ev
         destination = tmp_path / key.lower()
         destination.mkdir()
         environment[key] = str(destination)
+    if options.get("install_entry"):
+        environment["CFFIXED_USER_HOME"] = environment["HOME"]
+        host = tmp_path / "inert-host.app"
+        (host / "Contents/MacOS").mkdir(parents=True)
+        (host / "Contents/Info.plist").write_bytes(plistlib.dumps({
+            "CFBundleIdentifier": "bot.avibe.fixture.inert-host",
+        }))
+        environment["AVIBE_FIXTURE_SHOW_HOST"] = str(host / "Contents/MacOS/not-an-executable")
     executable = Path(os.environ["DESKTOP_NATIVE_PROBE"]).resolve()
     assert not any(part.endswith(".app") for part in executable.parts)
     process = subprocess.Popen([str(executable), str(config)], cwd=tmp_path, env=environment,
@@ -2422,6 +2431,56 @@ def show_entry_click(f, session="fixture-session", instance=None):
         "title": "Fixture Show",
     })
     return f["wait"]("show_entry_received")
+
+
+@pytest.mark.parametrize("account_native", [{"shell": True, "actual_ui": True, "install_entry": True}], indirect=True)
+def test_show_entry_colon_install_parse_and_open_actual_consumer(account_native):
+    """Actual IPC, isolated-world metadata, Swift installer, receipt and window.
+
+    Only host executable discovery points at an inert test-owned bundle. The
+    probe never launches Finder/AppKit; it delivers the installer's actual key
+    through the existing native receive path, without pre-seeding a receipt.
+    """
+    f = account_native
+    f["send"](action="escape")
+    assert f["wait"]("escaped")["ok"]
+    runtime = active(f)["label"]
+    home = f["root"] / "home"
+    records = lambda: sorted(home.rglob("show-entries/*.json"))
+    apps = lambda: sorted(home.rglob("*.app"))
+    assert not records() and not apps()
+
+    def install(session):
+        return f["js"](
+            "try { return {value: await window.__TAURI_INTERNALS__.invoke('desktop_show_install',"
+            "{request:{sessionId:" + json.dumps(session) + ",reveal:false}})}; }"
+            "catch(error) { return {error:String(error)}; }", runtime,
+        )
+
+    for invalid in ("foo%bar", "foo%3Abar", "foo/bar", "foo bar"):
+        assert install(invalid) == {"error": "invalid_request"}
+        assert not records() and not apps()
+    assert install("foo:bar") == {"value": {"installed": True}}
+    assert len(records()) == len(apps()) == 1
+    receipt = json.loads(records()[0].read_text())
+    assert receipt["entry"]["session_id"] == "foo:bar"
+    assert receipt["entry"]["show"] == {"kind": "owner", "session_id": "foo:bar"}
+    entry = Path(receipt["application"])
+    assert entry.is_relative_to(home) and entry == apps()[0]
+    subprocess.run(["/usr/bin/codesign", "--verify", "--deep", "--strict", str(entry)], check=True)
+    assert install("foo:bar") == {"value": {"installed": True}}
+    assert len(records()) == len(apps()) == 1
+    key = records()[0].stem
+    info = plistlib.loads((entry / "Contents/Info.plist").read_bytes())
+    assert info["AvibeShowEntryKey"] == key
+    f["send"](action="app_control", operation="open-installed-entry", key=key)
+    f["wait"]("show_entry_opened")
+    windows = w1_windows(f)
+    assert len(windows) == 1 and windows[0]["snapshot"]["sessionId"] == "foo:bar"
+    url = f["js"]("return location.href;", windows[0]["label"])
+    assert unquote(urlsplit(url).path) == "/apps/show/foo:bar"
+    assert urlsplit(url).netloc == urlsplit(f["local_origin"]).netloc
+    assert not windows[0]["visible"] and not windows[0]["focused"]
 
 
 @pytest.mark.parametrize("account_native", [{"shell": True, "actual_ui": True}], indirect=True)

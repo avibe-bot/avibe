@@ -217,7 +217,9 @@ pub(crate) fn parse_target(app: &str, session: Option<&str>) -> Result<AppWindow
         ("library", None) => Ok(AppWindowTarget::Builtin("library")),
         ("models", None) => Ok(AppWindowTarget::Builtin("models")),
         ("showpage", Some(id)) if valid_show_session_id(id.trim()) => Ok(AppWindowTarget::ShowPage(id.trim().into())),
-        ("sharedshow", Some(id)) if valid_show_session_id(id.trim()) => Ok(AppWindowTarget::SharedShow(id.trim().into())),
+        ("sharedshow", Some(id)) if valid_show_session_id(id.trim()) => {
+            Ok(AppWindowTarget::SharedShow(id.trim().into()))
+        }
         _ => Err("invalid_app_launch".into()),
     }
 }
@@ -499,7 +501,11 @@ fn capture_show_source(view: &Webview, system_entry: bool) -> Option<ShareSource
     let mut route = None;
     let show = match &source.child {
         None => {
-            if !(if system_entry { instance_client::is_current_runtime(view) } else { crate::pet::is_workbench(view) }) {
+            if !(if system_entry {
+                instance_client::is_current_runtime(view)
+            } else {
+                crate::pet::is_workbench(view)
+            }) {
                 return None;
             }
             None
@@ -517,7 +523,12 @@ fn capture_show_source(view: &Webview, system_entry: bool) -> Option<ShareSource
             Some(id.clone())
         }
     };
-    let candidate = ShareSource { source, system_entry, show, route };
+    let candidate = ShareSource {
+        source,
+        system_entry,
+        show,
+        route,
+    };
     candidate.current().then_some(candidate)
 }
 
@@ -656,10 +667,13 @@ pub(crate) async fn open_legacy(view: &Webview, request: Request) -> Result<(), 
 /// System launchers must observe stale/failure, rather than treating either as
 /// a successful legacy request or navigating the Workbench as a fallback.
 pub(crate) async fn open_system_entry(
-    view: &Webview, request: Request,
+    view: &Webview,
+    request: Request,
     receipt: avibe_runtime_host::instance_client::coordinator::ShowReceipt,
 ) -> Status {
-    let Some(source) = Source::capture(view) else { return Status::Stale };
+    let Some(source) = Source::capture(view) else {
+        return Status::Stale;
+    };
     let _launch = LAUNCH_LOCK.lock().await;
     launch_owned(&source, &request, false, Some(receipt)).await
 }
@@ -788,7 +802,9 @@ async fn launch_serialized(source: &Source, request: &Request, protocol: bool) -
     status
 }
 async fn launch_owned(
-    source: &Source, request: &Request, protocol: bool,
+    source: &Source,
+    request: &Request,
+    protocol: bool,
     show_receipt: Option<avibe_runtime_host::instance_client::coordinator::ShowReceipt>,
 ) -> Status {
     let Ok(target) = request.target(protocol) else {
@@ -921,7 +937,11 @@ async fn launch_owned(
             .initialization_script(PROTOCOL_SCRIPT)
             // Only a Show window learns it can share and export; `show_share` checks again.
             .initialization_script(if matches!(target, AppWindowTarget::ShowPage(_)) {
-                format!("{}{}", crate::show_share::show_window_markers(), crate::show_entry::marker())
+                format!(
+                    "{}{}",
+                    crate::show_share::show_window_markers(),
+                    crate::show_entry::marker()
+                )
             } else {
                 String::new()
             })
@@ -1136,12 +1156,18 @@ async fn launch_owned(
         // The hidden target must finish its real document navigation before the
         // coordinator grants the short activation effect. Network is outside it.
         if !loaded.load(Ordering::SeqCst)
-            && tokio::time::timeout(std::time::Duration::from_secs(30), ready.notified()).await.is_err()
+            && tokio::time::timeout(std::time::Duration::from_secs(30), ready.notified())
+                .await
+                .is_err()
         {
             return discard(app, &label, entry, Status::Fallback, show_receipt.is_some()).await;
         }
         let status = activate_show(source, &window, receipt).await;
-        return if status == Status::Opened { status } else { discard(app, &label, entry, status, true).await };
+        return if status == Status::Opened {
+            status
+        } else {
+            discard(app, &label, entry, status, true).await
+        };
     }
     activate(&window);
     Status::Opened
@@ -1355,7 +1381,12 @@ pub(crate) fn close_all(app: &AppHandle) {
         if entry.retired.swap(true, Ordering::SeqCst) {
             continue;
         }
-        registry(app).0.lock().expect("app windows").retired_work.push((label.clone(), entry.clone()));
+        registry(app)
+            .0
+            .lock()
+            .expect("app windows")
+            .retired_work
+            .push((label.clone(), entry.clone()));
         if let Some(window) = app.get_webview_window(&label) {
             let _ = window.hide();
         }
@@ -1402,12 +1433,17 @@ pub(crate) async fn close_runtime_completed(app: &AppHandle, parent: &str, physi
     result
 }
 async fn activate_show(
-    source: &Source, window: &WebviewWindow,
+    source: &Source,
+    window: &WebviewWindow,
     receipt: avibe_runtime_host::instance_client::coordinator::ShowReceipt,
 ) -> Status {
     let app = window.app_handle();
-    let Some(client) = app.try_state::<instance_client::Client>() else { return Status::Stale };
-    let Some(effect) = client.coordinator.show_effect(receipt) else { return Status::Stale };
+    let Some(client) = app.try_state::<instance_client::Client>() else {
+        return Status::Stale;
+    };
+    let Some(effect) = client.coordinator.show_effect(receipt) else {
+        return Status::Stale;
+    };
     if !source.current() {
         return Status::Stale;
     }
@@ -1415,16 +1451,19 @@ async fn activate_show(
     let runtime = source.runtime.clone();
     let handle = app.clone();
     let (tx, rx) = tokio::sync::oneshot::channel();
-    if app.run_on_main_thread(move || {
-        let status = if !effect.current() || !runtime.receipt_current(&handle) {
-            Status::Stale
-        } else if activate(&window) {
-            Status::Opened
-        } else {
-            Status::Fallback
-        };
-        let _ = tx.send(status);
-    }).is_err() {
+    if app
+        .run_on_main_thread(move || {
+            let status = if !effect.current() || !runtime.receipt_current(&handle) {
+                Status::Stale
+            } else if activate(&window) {
+                Status::Opened
+            } else {
+                Status::Fallback
+            };
+            let _ = tx.send(status);
+        })
+        .is_err()
+    {
         return Status::Fallback;
     }
     rx.await.unwrap_or(Status::Fallback)
@@ -1432,8 +1471,13 @@ async fn activate_show(
 fn activate(window: &WebviewWindow) -> bool {
     // OS presentation refusal leaves the same owned result, so it never
     // authorizes a competing Workbench fallback.
-    window.unminimize().and_then(|_| window.show()).and_then(|_| window.set_focus()).is_ok()
-        && window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(true)
+    window
+        .unminimize()
+        .and_then(|_| window.show())
+        .and_then(|_| window.set_focus())
+        .is_ok()
+        && window.is_visible().unwrap_or(false)
+        && !window.is_minimized().unwrap_or(true)
 }
 fn default_size(target: &AppWindowTarget) -> (f64, f64) {
     match target {

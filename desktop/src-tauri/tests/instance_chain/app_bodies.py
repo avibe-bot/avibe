@@ -7,7 +7,7 @@ Show content below are synthetic server data; no filesystem or shell API runs.
 import mimetypes
 import os
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 
 def response(method, destination):
@@ -77,7 +77,8 @@ def response(method, destination):
     elif path == "/api/show-pages":
         value = {"pages": [{"session_id": "fixture-session", "title": "Fixture Show", "visibility": "private", "offline": False}]}
     elif path.startswith("/api/show-pages/"):
-        session = path.split("/")[3]
+        # FastAPI decodes the path parameter before serving Show metadata.
+        session = unquote(path.split("/")[3])
         value = ({"can_use": True, "can_manage": True, "instance_id": None}
                  if path.endswith("/access") else
                  {"session_id": session, "title": "Fixture Show", "visibility": "private", "offline": False})

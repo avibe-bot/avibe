@@ -376,9 +376,11 @@ impl Coordinator {
                 // Only this operation can transfer the pre-operation document,
                 // and only for its actual consent result and original target.
                 if reply.ok && reply.state.consent.is_some() {
-                    cleanup = cleanup.or_else(|| self.view.show_selection_consent(
-                        &source, renewed, &delivery.entry.instance, &reply.state,
-                    ).err());
+                    cleanup = cleanup.or_else(|| {
+                        self.view
+                            .show_selection_consent(&source, renewed, &delivery.entry.instance, &reply.state)
+                            .err()
+                    });
                 }
             }
         }

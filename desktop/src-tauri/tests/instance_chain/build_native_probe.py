@@ -749,7 +749,9 @@ def adapt_app_windows(source):
     text += '\n#[path = "../examples/support/fixture_app_windows.rs"]\npub mod fixture;\n'
     text = text.replace(".center()", ".position(-20000., -20000.)")
     text = text.replace("window.set_focus()", "crate::fixture_focus(|| window.set_focus())")
-    text = text.replace("window.unminimize()", 'fixture::physical(&window.as_ref().window(), "unminimize")')
+    needle = "    window\n        .unminimize()"
+    assert text.count(needle) == 1
+    text = text.replace(needle, '    fixture::physical(&window.as_ref().window(), "unminimize")')
     text = text.replace("window.show()", 'fixture::physical(&window.as_ref().window(), "show")')
     # The product's local store is an OS default store. Never access it in a
     # test: all fixture local/control stores are ephemeral, explicitly limiting
@@ -761,15 +763,19 @@ def adapt_app_windows(source):
                         '\n    println!("{}",serde_json::json!({"event":"app_launch_finished","requestId":request.request_id,"status":status}));')
     # The native acceptance fixture observes the effect decision while AppKit
     # presentation is suppressed. This is deliberately not visible-window proof.
-    needle = "        && window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(true)"
+    needle = "        && window.is_visible().unwrap_or(false)\n        && !window.is_minimized().unwrap_or(true)"
     assert text.count(needle) == 1
     text = text.replace(needle, '        && fixture::hidden_activation(window)')
-    needle = "    let Some(effect) = client.coordinator.show_effect(receipt) else { return Status::Stale };"
+    needle = "    let Some(effect) = client.coordinator.show_effect(receipt) else {\n        return Status::Stale;\n    };"
     assert text.count(needle) == 1
     text = text.replace(needle, '    fixture::pause("show-effect").await;\n' + needle)
     needle = "    let Some(source) = Source::capture(view) else {\n"
-    assert text.count(needle) == 1
-    text = text.replace(needle, needle + '        println!("{}",serde_json::json!({"event":"app_source_rejected","label":view.label(),"requestId":id}));\n')
+    # The strict system-entry consumer also captures a Source after rustfmt.
+    # Instrument only the existing protocol consumer which owns request `id`.
+    end = text.index("pub(crate) async fn open_system_entry(")
+    consumer, after = text[:end], text[end:]
+    assert consumer.count(needle) == 1
+    text = consumer.replace(needle, needle + '        println!("{}",serde_json::json!({"event":"app_source_rejected","label":view.label(),"requestId":id}));\n') + after
     needle = "    let source_for_callback = source.clone();"
     assert text.count(needle) == 1
     text = text.replace(needle, '    println!("{}",serde_json::json!({"event":"app_source_captured","label":view.label(),"requestId":id}));\n' + needle)
@@ -797,6 +803,14 @@ def adapt_app_windows(source):
     owner.write_text(text)
     entry = source / "desktop/src-tauri/src/show_entry.rs"
     entry_text = entry.read_text()
+    needle = '    let host = std::env::current_exe()\n'
+    assert entry_text.count(needle) == 1
+    # The hidden probe deliberately lives outside a bundle. Only its executable
+    # path is substituted; native admission, metadata, installer and receipts
+    # execute unchanged against the test-owned inert host.
+    entry_text = entry_text.replace(needle, '''    let host = std::env::var_os("AVIBE_FIXTURE_SHOW_HOST")
+        .map(PathBuf::from).ok_or(std::io::Error::other("fixture host absent"))
+''')
     start = entry_text.index("fn fail(app:")
     end = entry_text.index("\n/// Event-driven continuation", start)
     entry_text = entry_text[:start] + '''fn fail(_app: &AppHandle, error: &str) {
@@ -818,6 +832,12 @@ pub(crate) async fn fixture_receive(app: &AppHandle, entry: Entry) {
     std::fs::write(directory.join(format!("{key}.json")), serde_json::to_vec(&Installed {
         entry, application: directory.join("Fixture.app"),
     }).unwrap()).unwrap();
+    assert!(receive(app, &format!("avibe://show-entry/{key}")));
+    println!("{}",serde_json::json!({"event":"show_entry_received","key":key}));
+}
+pub(crate) async fn fixture_open_installed(app: &AppHandle, key: String) {
+    let client = app.state::<crate::instance_client::Client>();
+    let _ = client.coordinator.restore_account().await;
     assert!(receive(app, &format!("avibe://show-entry/{key}")));
     println!("{}",serde_json::json!({"event":"show_entry_received","key":key}));
 }

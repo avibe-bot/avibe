@@ -1941,7 +1941,10 @@ fn show_install_has_its_own_remote_capability_without_expanding_sharing() {
     let grant = read_json(crate_dir().join("capabilities/show-entry.json"));
     assert_eq!(grant["platforms"], serde_json::json!(["macOS"]));
     assert!(grant.get("windows").is_none());
-    assert_eq!(grant["webviews"], serde_json::json!(["main", "main-runtime-*", "avibe-app-show-*"]));
+    assert_eq!(
+        grant["webviews"],
+        serde_json::json!(["main", "main-runtime-*", "avibe-app-show-*"])
+    );
     assert_eq!(grant["permissions"], serde_json::json!(["allow-desktop-show-install"]));
     let patterns = loopback_patterns(&grant);
     for (url, allowed) in [

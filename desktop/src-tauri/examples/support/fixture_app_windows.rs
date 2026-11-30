@@ -61,6 +61,7 @@ pub async fn pause(phase: &str) {
     }
 }
 pub fn main(app: &AppHandle) {
+    app.manage(crate::show_entry::Entries::default());
     crate::build_main_window(app, None, false, None).expect("actual main builder");
 }
 pub fn navigation(view: &Webview, url: &Url) -> Option<bool> {
@@ -77,11 +78,22 @@ pub fn navigation(view: &Webview, url: &Url) -> Option<bool> {
 }
 pub fn invoke(invoke: tauri::ipc::Invoke) -> bool {
     let handler: Box<dyn Fn(tauri::ipc::Invoke) -> bool + Send + Sync> =
-        Box::new(tauri::generate_handler![crate::open_app_window]);
+        Box::new(tauri::generate_handler![
+            crate::open_app_window,
+            crate::show_entry::desktop_show_install
+        ]);
     handler(invoke)
 }
 pub fn control(app: &AppHandle, command: serde_json::Value) {
     match command["operation"].as_str().unwrap() {
+        "open-installed-entry" => {
+            let app = app.clone();
+            let key = command["key"].as_str().unwrap().to_owned();
+            tauri::async_runtime::spawn(async move {
+                crate::show_entry::fixture_open_installed(&app, key).await;
+            });
+            return;
+        }
         "show-entry" => {
             let app = app.clone();
             let entry = serde_json::from_value(command["entry"].clone()).unwrap();

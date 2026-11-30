@@ -14,7 +14,9 @@ if (page.session_id !== sessionID || page.offline === true
     || !['private', 'limited', 'public'].includes(page.visibility)) return null;
 // Preserve a recipient's share admission; an owner keeps the author route.
 const route = access.can_manage === true || page.visibility === 'private'
-  ? '/show/' + encodeURIComponent(sessionID) + '/'
+  // The native route grammar uses the server's literal identifier alphabet,
+  // including ':'. HTTP fetch paths above remain URL-encoded.
+  ? '/show/' + encodeURIComponent(sessionID).replace(/%3A/g, ':') + '/'
   : page.share_id ? '/p/' + encodeURIComponent(page.share_id) + '/' : null;
 if (!route) return null;
 let icon = null;

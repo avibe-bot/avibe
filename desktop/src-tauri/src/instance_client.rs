@@ -6,8 +6,8 @@ use avibe_runtime_host::{
         account::{Passkeys, SystemBrowser},
         coordinator::{
             claims::{ClaimAction, ClaimCaller, ClaimDocument, ClaimRequest},
-            AccountRecoveryRequest, ClientView, Coordinator, ShowAccountSource, ShowDelivery,
-            ShowDeparture, ShowEffect, ShowReceipt,
+            AccountRecoveryRequest, ClientView, Coordinator, ShowAccountSource, ShowDelivery, ShowDeparture,
+            ShowEffect, ShowReceipt,
         },
         loopback::CallbackCopy,
         protocol::*,
@@ -211,8 +211,10 @@ impl PresentationQueue {
     /// Only a newly settled ordinary Account refusal can release a waiting Show.
     /// Consumed requests still belong to their asynchronous approval owner.
     fn guard_result(&mut self, attempt: &GuardAttempt, result: &str) -> bool {
-        if self.guard.as_ref() != Some(attempt) || self.pending != Some(attempt.intent)
-            || attempt.window != self.window || attempt.document != self.document
+        if self.guard.as_ref() != Some(attempt)
+            || self.pending != Some(attempt.intent)
+            || attempt.window != self.window
+            || attempt.document != self.document
         {
             return false;
         }
@@ -229,8 +231,8 @@ impl PresentationQueue {
                 self.complete(attempt.intent.id);
                 return true;
             }
-            Ok("unconsumed") if attempt.account && attempt.intent.show_departure
-                && self.show_resent != Some(attempt.intent.id) =>
+            Ok("unconsumed")
+                if attempt.account && attempt.intent.show_departure && self.show_resent != Some(attempt.intent.id) =>
             {
                 self.show_undelivered = Some(attempt.clone());
             }
@@ -255,10 +257,13 @@ impl PresentationQueue {
         let (Some(attempt), Some(ready)) = (&self.show_undelivered, &self.account_ready) else {
             return false;
         };
-        if current.is_none() || attempt.intent.show_entry != current
-            || self.pending != Some(attempt.intent) || self.guard.as_ref() != Some(attempt)
+        if current.is_none()
+            || attempt.intent.show_entry != current
+            || self.pending != Some(attempt.intent)
+            || self.guard.as_ref() != Some(attempt)
             || self.show_resent == Some(attempt.intent.id)
-            || ready.window != attempt.window || ready.document != attempt.document
+            || ready.window != attempt.window
+            || ready.document != attempt.document
             || ready.url != attempt.receiver
         {
             return false;
@@ -508,9 +513,8 @@ pub(crate) fn presentation_owner(app: &AppHandle) -> Option<u64> {
         .map(|client| client.coordinator.presentation_owner())
 }
 pub(crate) fn local_origin_ready(app: &AppHandle) -> bool {
-    app.try_state::<Client>().is_some_and(|client| {
-        client.view.local_origin.lock().expect("local origin").is_some()
-    })
+    app.try_state::<Client>()
+        .is_some_and(|client| client.view.local_origin.lock().expect("local origin").is_some())
 }
 pub(crate) fn presentation_busy(app: &AppHandle) -> bool {
     app.try_state::<Client>().is_some_and(|client| {
@@ -530,8 +534,12 @@ pub(crate) async fn resume_show_runtime(app: &AppHandle, effect: &ShowEffect) ->
         return Ok(false);
     }
     let state = client.coordinator.state();
-    if state.consent.is_some() || state.connection.pending.is_some()
-        || matches!(state.account.status, AccountStatus::Verifying | AccountStatus::SecondFactorRequired)
+    if state.consent.is_some()
+        || state.connection.pending.is_some()
+        || matches!(
+            state.account.status,
+            AccountStatus::Verifying | AccountStatus::SecondFactorRequired
+        )
         || crate::app_lock::is_locked(app)
     {
         return Ok(false);
@@ -549,13 +557,20 @@ pub(crate) async fn resume_show_runtime(app: &AppHandle, effect: &ShowEffect) ->
             return Ok(false);
         }
         views.check_return()?;
-        let runtime = views.runtime.as_ref().ok_or_else(|| ClientError::new("instance_session_missing"))?;
+        let runtime = views
+            .runtime
+            .as_ref()
+            .ok_or_else(|| ClientError::new("instance_session_missing"))?;
         let document = runtime.document;
         let label = runtime.label.clone();
         if views.account.is_none() {
             return Ok(true);
         }
-        if !views.account.as_ref().is_some_and(|a| a.show_departure == Some(effect.delivery.receipt)) {
+        if !views
+            .account
+            .as_ref()
+            .is_some_and(|a| a.show_departure == Some(effect.delivery.receipt))
+        {
             return Ok(false);
         }
         let account = views.account.take();
@@ -572,14 +587,25 @@ pub(crate) async fn resume_show_runtime(app: &AppHandle, effect: &ShowEffect) ->
     {
         let views = native.views.lock().expect("views");
         if views.account.is_some()
-            || !views.runtime.as_ref().is_some_and(|r| r.label == label && r.document == document)
+            || !views
+                .runtime
+                .as_ref()
+                .is_some_and(|r| r.label == label && r.document == document)
         {
             return Ok(false);
         }
     }
-    let runtime = app.get_webview(&label).ok_or_else(|| ClientError::new("instance_session_missing"))?;
+    let runtime = app
+        .get_webview(&label)
+        .ok_or_else(|| ClientError::new("instance_session_missing"))?;
     let url = runtime.url().map_err(failure)?;
-    native.show(native.presentation_epoch(effect.delivery.receipt.owner)?, &runtime, &url).await?;
+    native
+        .show(
+            native.presentation_epoch(effect.delivery.receipt.owner)?,
+            &runtime,
+            &url,
+        )
+        .await?;
     Ok(effect.current())
 }
 /// Bootstrap may navigate an idle local window only while holding the same
@@ -858,16 +884,28 @@ pub(crate) fn present_guarded(app: &AppHandle, view: &'static str) -> bool {
     )
 }
 pub(crate) fn present_show_account(app: &AppHandle, receipt: ShowReceipt) -> bool {
-    let Some(client) = app.try_state::<Client>() else { return false };
+    let Some(client) = app.try_state::<Client>() else {
+        return false;
+    };
     if !client.coordinator.show_current(receipt) {
         return false;
     }
-    if client.view.views.lock().expect("views").account.as_ref()
+    if client
+        .view
+        .views
+        .lock()
+        .expect("views")
+        .account
+        .as_ref()
         .is_some_and(|account| account.show_entry == Some(receipt))
     {
         return true;
     }
-    if client.presentations.lock().expect("presentation intent").pending
+    if client
+        .presentations
+        .lock()
+        .expect("presentation intent")
+        .pending
         .is_some_and(|intent| intent.show_entry == Some(receipt))
     {
         return true;
@@ -1718,29 +1756,43 @@ pub async fn desktop_client_request(
     };
     let association = {
         let views = client.view.views.lock().expect("views");
-        views.account.as_ref()
+        views
+            .account
+            .as_ref()
             .filter(|a| a.label == window.label() && a.loaded && a.admitted && a.document == 1)
-            .and_then(|a| a.show_entry.map(|receipt| (a.label.clone(), a.window, a.document, receipt)))
+            .and_then(|a| {
+                a.show_entry
+                    .map(|receipt| (a.label.clone(), a.window, a.document, receipt))
+            })
     };
-    let mut reply = if let Some((_, _, _, receipt)) = association.as_ref()
+    let mut reply = if let Some((_, _, _, receipt)) = association
+        .as_ref()
         .filter(|_| matches!(request.action, ClientAction::ReturnHome))
     {
         coordinator.complete_show_login(*receipt, request)
-    } else if let Some((label, physical, document, receipt)) = association
-        .filter(|(_, _, _, _)| matches!(request.action,
-            ClientAction::RequestOtp { .. } | ClientAction::SignInPassword { .. }
-            | ClientAction::SignInWithProvider { .. } | ClientAction::SignInWithPasskey
-            | ClientAction::VerifyOtp { .. } | ClientAction::VerifySecondFactor { .. }
-            | ClientAction::VerifyPasskey | ClientAction::BeginTotpEnrollment
-            | ClientAction::FinishTotpEnrollment { .. } | ClientAction::DecideConsent { approve: true }))
-            // Enrollment is the existing MFA step; recovery-code acknowledgement
-            // still arrives through the guarded AccountApp return-home effect.
+    } else if let Some((label, physical, document, receipt)) = association.filter(|(_, _, _, _)| {
+        matches!(
+            request.action,
+            ClientAction::RequestOtp { .. }
+                | ClientAction::SignInPassword { .. }
+                | ClientAction::SignInWithProvider { .. }
+                | ClientAction::SignInWithPasskey
+                | ClientAction::VerifyOtp { .. }
+                | ClientAction::VerifySecondFactor { .. }
+                | ClientAction::VerifyPasskey
+                | ClientAction::BeginTotpEnrollment
+                | ClientAction::FinishTotpEnrollment { .. }
+                | ClientAction::DecideConsent { approve: true }
+        )
+    })
+    // Enrollment is the existing MFA step; recovery-code acknowledgement
+    // still arrives through the guarded AccountApp return-home effect.
     {
         let (reply, renewed) = coordinator.request_from_show_account(receipt, request).await;
         let mut views = client.view.views.lock().expect("views");
-        if let Some(account) = views.account.as_mut().filter(|a|
-            a.label == label && a.window == physical && a.document == document && a.show_entry == Some(receipt))
-        {
+        if let Some(account) = views.account.as_mut().filter(|a| {
+            a.label == label && a.window == physical && a.document == document && a.show_entry == Some(receipt)
+        }) {
             account.show_entry = renewed;
         }
         reply
@@ -1890,35 +1942,61 @@ fn system_locale() -> &'static str {
 /// Native presentation requests share one source check in every shell assembly.
 /// Returning true means the URL was consumed, never that an action was approved.
 fn reconcile_show_readiness(client: &Client, queue: &mut PresentationQueue) -> bool {
-    let Some(source) = queue.account_ready.as_ref() else { return false };
-    let same_document = client.view.views.lock().expect("views").account.as_ref().is_some_and(|account| {
-        account.label == source.label && account.window == source.window
-            && account.document == 1 && account.admitted && account.destination.as_str() == source.url
-    });
+    let Some(source) = queue.account_ready.as_ref() else {
+        return false;
+    };
+    let same_document = client
+        .view
+        .views
+        .lock()
+        .expect("views")
+        .account
+        .as_ref()
+        .is_some_and(|account| {
+            account.label == source.label
+                && account.window == source.window
+                && account.document == 1
+                && account.admitted
+                && account.destination.as_str() == source.url
+        });
     if !same_document {
         return false;
     }
-    let current = queue.pending.and_then(|intent| intent.show_entry)
+    let current = queue
+        .pending
+        .and_then(|intent| intent.show_entry)
         .filter(|receipt| client.coordinator.show_current(*receipt));
     queue.resume_ready_show(current)
 }
 
 fn account_presentation_ready(app: &AppHandle, label: &str, receiver: Option<Url>) {
-    let Some(client) = app.try_state::<Client>() else { return };
+    let Some(client) = app.try_state::<Client>() else {
+        return;
+    };
     let Some(receiver) = receiver else { return };
-    let Some(window) = app.get_webview(label).filter(|window| trusted_page(&client, window)) else { return };
+    let Some(window) = app.get_webview(label).filter(|window| trusted_page(&client, window)) else {
+        return;
+    };
     let mut queue = client.presentations.lock().expect("presentation intent");
     let views = client.view.views.lock().expect("views");
-    if window.window().label() != MAIN_WINDOW || views.account.as_ref().is_none_or(|account| {
-        account.label != label || account.window != queue.window || account.document != 1
-            || !account.admitted || account.destination != receiver
-    }) {
+    if window.window().label() != MAIN_WINDOW
+        || views.account.as_ref().is_none_or(|account| {
+            account.label != label
+                || account.window != queue.window
+                || account.document != 1
+                || !account.admitted
+                || account.destination != receiver
+        })
+    {
         return;
     }
     // Readiness may precede Finished; the admitted, exact document is already
     // the receiver. Do not confuse loaded or a later GetState with readiness.
     let source = PresentationSource {
-        window: queue.window, document: queue.document, label: label.into(), url: receiver.to_string(),
+        window: queue.window,
+        document: queue.document,
+        label: label.into(),
+        url: receiver.to_string(),
     };
     drop(views);
     queue.account_listener_ready(source);
@@ -2040,17 +2118,27 @@ pub fn presentation_request(
             None
         };
         if let Some(attempt) = approval.as_ref().filter(|a| a.intent.show_departure) {
-            let Some(receipt) = attempt.intent.show_entry else { return true };
-            let Some(_effect) = client.coordinator.show_effect(receipt) else { return true };
+            let Some(receipt) = attempt.intent.show_entry else {
+                return true;
+            };
+            let Some(_effect) = client.coordinator.show_effect(receipt) else {
+                return true;
+            };
             let mut queue = client.presentations.lock().expect("presentation intent");
             if !queue.owns_guard_authority(attempt) {
                 return true;
             }
             let mut views = client.view.views.lock().expect("views");
             let Some(account) = views.account.as_mut().filter(|a| {
-                a.label == label && a.window == queue.window && a.loaded && a.admitted
-                    && a.document == 1 && a.destination == receiver
-            }) else { return true };
+                a.label == label
+                    && a.window == queue.window
+                    && a.loaded
+                    && a.admitted
+                    && a.document == 1
+                    && a.destination == receiver
+            }) else {
+                return true;
+            };
             // This exact document approved this delivery's protected departure.
             // It is not an instruction to create or replace an Account window.
             account.show_departure = Some(receipt);
@@ -2095,6 +2183,9 @@ pub fn present(app: &AppHandle, view: &'static str) -> bool {
     )
 }
 
+// Keep the optional Show receipt explicit beside the existing presentation
+// authority inputs; ordinary callers must not accidentally inherit it.
+#[allow(clippy::too_many_arguments)]
 fn present_owned(
     app: &AppHandle,
     view: &'static str,
@@ -2214,8 +2305,15 @@ fn apply_presentation(app: &AppHandle) {
         intent
     };
     let Some(intent) = intent else { return };
-    if intent.show_entry.is_some_and(|receipt| !client.coordinator.show_current(receipt)) {
-        client.presentations.lock().expect("presentation intent").complete(intent.id);
+    if intent
+        .show_entry
+        .is_some_and(|receipt| !client.coordinator.show_current(receipt))
+    {
+        client
+            .presentations
+            .lock()
+            .expect("presentation intent")
+            .complete(intent.id);
         crate::show_entry::wake(app);
         return;
     }
@@ -2306,11 +2404,11 @@ fn apply_presentation(app: &AppHandle) {
                 return;
             }
         }
-        let attempt = client
-            .presentations
-            .lock()
-            .expect("presentation intent")
-            .begin_guard(intent, receiver.to_string(), account_receiver);
+        let attempt = client.presentations.lock().expect("presentation intent").begin_guard(
+            intent,
+            receiver.to_string(),
+            account_receiver,
+        );
         let Some(attempt) = attempt else { return };
         let script = guarded_presentation_script(&attempt);
         let handle = app.clone();
@@ -2323,7 +2421,9 @@ fn apply_presentation(app: &AppHandle) {
                     let refused = queue.guard_result(&callback_attempt, &result);
                     reconcile_show_readiness(&client, &mut queue);
                     refused
-                } else { false };
+                } else {
+                    false
+                };
                 schedule_presentation(&handle);
                 retire_stale_link(&handle);
                 if refused {
@@ -2353,7 +2453,12 @@ fn apply_presentation(app: &AppHandle) {
         let client = app.state::<Client>();
         let result = async {
             let _entry_effect = match intent.show_entry {
-                Some(receipt) => Some(client.coordinator.show_effect(receipt).ok_or_else(|| ClientError::new("stale_generation"))?),
+                Some(receipt) => Some(
+                    client
+                        .coordinator
+                        .show_effect(receipt)
+                        .ok_or_else(|| ClientError::new("stale_generation"))?,
+                ),
                 None => None,
             };
             let epoch = native.presentation_epoch(intent.owner)?;
@@ -3237,7 +3342,9 @@ impl ClientView for NativeView {
         if !self.views.lock().expect("views").retired.is_empty() {
             return Err(ClientError::new("entry_retirement_failed"));
         }
-        crate::app_windows::settle_retired(&self.app).await.map_err(|_| ClientError::new("entry_retirement_failed"))
+        crate::app_windows::settle_retired(&self.app)
+            .await
+            .map_err(|_| ClientError::new("entry_retirement_failed"))
     }
     async fn show_departure(&self, delivery: &ShowDelivery) -> Result<ShowDeparture, ClientError> {
         let _windows = self.windows.lock().await;
@@ -3255,21 +3362,31 @@ impl ClientView for NativeView {
         let Some(account) = views.account.as_ref() else {
             return Ok(ShowDeparture::Ready(None));
         };
-        if !account.loaded || !account.admitted || account.document != 1
-            || account.window != queue.window || crate::app_lock::is_locked(&self.app)
+        if !account.loaded
+            || !account.admitted
+            || account.document != 1
+            || account.window != queue.window
+            || crate::app_lock::is_locked(&self.app)
         {
             return Ok(ShowDeparture::Waiting);
         }
         if account.show_departure == Some(delivery.receipt) {
             return Ok(ShowDeparture::Ready(Some(ShowAccountSource {
-                receipt: delivery.receipt, window: account.window,
-                document: account.document, label: account.label.clone(),
+                receipt: delivery.receipt,
+                window: account.window,
+                document: account.document,
+                label: account.label.clone(),
             })));
         }
-        let intents = [queue.pending, queue.guard.as_ref().map(|a| a.intent),
-            queue.approval.as_ref().map(|a| a.intent)];
-        if intents.iter().flatten().any(|i|
-            !i.show_departure || i.show_entry == Some(delivery.receipt))
+        let intents = [
+            queue.pending,
+            queue.guard.as_ref().map(|a| a.intent),
+            queue.approval.as_ref().map(|a| a.intent),
+        ];
+        if intents
+            .iter()
+            .flatten()
+            .any(|i| !i.show_departure || i.show_entry == Some(delivery.receipt))
         {
             return Ok(ShowDeparture::Waiting);
         }
@@ -3286,27 +3403,43 @@ impl ClientView for NativeView {
         Ok(ShowDeparture::Waiting)
     }
     fn show_selection_consent(
-        &self, source: &ShowAccountSource, renewed: ShowReceipt,
-        target: &avibe_runtime_host::show_entry::Instance, state: &ClientState,
+        &self,
+        source: &ShowAccountSource,
+        renewed: ShowReceipt,
+        target: &avibe_runtime_host::show_entry::Instance,
+        state: &ClientState,
     ) -> Result<(), ClientError> {
         let client = self.app.state::<Client>();
         if !client.coordinator.show_current(renewed) {
             return Ok(()); // a newer click/cancel has retired this handoff
         }
-        let consent = state.consent.as_ref().ok_or_else(|| ClientError::new("stale_generation"))?;
+        let consent = state
+            .consent
+            .as_ref()
+            .ok_or_else(|| ClientError::new("stale_generation"))?;
         if !state.connection.pending.as_ref().is_some_and(|pending| {
-            target.matches(pending) && matches!(pending,
+            target.matches(pending)
+                && matches!(pending,
                 ClientTarget::Remote { instance_id, .. } if instance_id == &consent.instance_id)
-        }) || source.receipt.serial != renewed.serial {
+        }) || source.receipt.serial != renewed.serial
+        {
             return Err(ClientError::new("entry_instance_mismatch"));
         }
         let queue = client.presentations.lock().expect("presentation intent");
         let mut views = self.views.lock().expect("views");
-        let Some(account) = views.account.as_mut().filter(|a|
-            a.label == source.label && a.window == source.window && a.window == queue.window
-            && a.document == source.document && a.document == 1 && a.loaded && a.admitted
-            && a.show_entry == Some(source.receipt) && a.show_departure == Some(source.receipt))
-        else { return Err(ClientError::new("stale_generation")) };
+        let Some(account) = views.account.as_mut().filter(|a| {
+            a.label == source.label
+                && a.window == source.window
+                && a.window == queue.window
+                && a.document == source.document
+                && a.document == 1
+                && a.loaded
+                && a.admitted
+                && a.show_entry == Some(source.receipt)
+                && a.show_departure == Some(source.receipt)
+        }) else {
+            return Err(ClientError::new("stale_generation"));
+        };
         account.show_entry = Some(renewed);
         account.show_departure = None;
         Ok(())
@@ -4163,7 +4296,10 @@ mod tests {
         let intent = *intent;
         let attempt = queue.begin_guard(intent, receiver.to_string(), true).unwrap();
         let source = PresentationSource {
-            window, document: queue.document, label: "main-account-3".into(), url: receiver.to_string(),
+            window,
+            document: queue.document,
+            label: "main-account-3".into(),
+            url: receiver.to_string(),
         };
         (queue, attempt, source, receipt)
     }
@@ -4182,9 +4318,13 @@ mod tests {
                 queue.account_listener_ready(source.clone());
             }
             assert!(queue.resume_ready_show(Some(receipt)));
-            let retry = queue.begin_guard(attempt.intent, attempt.receiver.clone(), true).unwrap();
+            let retry = queue
+                .begin_guard(attempt.intent, attempt.receiver.clone(), true)
+                .unwrap();
             assert_ne!(retry.token(), attempt.token());
-            assert!(queue.guard_authority(&attempt.token(), "account", 4, &source.url.parse().unwrap()).is_none());
+            assert!(queue
+                .guard_authority(&attempt.token(), "account", 4, &source.url.parse().unwrap())
+                .is_none());
             for _ in 0..3 {
                 queue.account_listener_ready(source.clone());
                 queue.guard_result(&attempt, "\"unconsumed\"");
@@ -4229,7 +4369,9 @@ mod tests {
             let mut queue = PresentationQueue::default();
             queue.enqueue("instances", 4, true, None);
             let intent = queue.pending.unwrap();
-            let attempt = queue.begin_guard(intent, "tauri://localhost/account/index.html".into(), account).unwrap();
+            let attempt = queue
+                .begin_guard(intent, "tauri://localhost/account/index.html".into(), account)
+                .unwrap();
             assert_eq!(queue.guard_result(&attempt, "\"protected_refused\""), account);
             assert_eq!(queue.pending.is_none(), account);
             assert_eq!(queue.guard.is_none(), account);
@@ -4238,7 +4380,13 @@ mod tests {
         }
         let mut queue = PresentationQueue::default();
         queue.enqueue("instances", 4, true, None);
-        let old = queue.begin_guard(queue.pending.unwrap(), "tauri://localhost/account/index.html".into(), true).unwrap();
+        let old = queue
+            .begin_guard(
+                queue.pending.unwrap(),
+                "tauri://localhost/account/index.html".into(),
+                true,
+            )
+            .unwrap();
         assert!(!queue.guard_result(&old, "\"dispatched\""));
         assert_eq!(queue.approval.as_ref(), Some(&old)); // unanswered is not refusal
         assert!(!queue.guard_result(&old, "\"protected_refused\"")); // a second callback cannot rewrite it
@@ -4246,7 +4394,9 @@ mod tests {
         assert!(queue.approve(&old, None, "main-account-2", &old.receiver.parse().unwrap()));
         assert!(!queue.pending.unwrap().guarded); // original approval still completes
         queue.enqueue("account", 4, true, None);
-        let new = queue.begin_guard(queue.pending.unwrap(), old.receiver.clone(), true).unwrap();
+        let new = queue
+            .begin_guard(queue.pending.unwrap(), old.receiver.clone(), true)
+            .unwrap();
         assert!(!queue.guard_result(&old, "\"protected_refused\""));
         assert_eq!(queue.guard.as_ref(), Some(&new));
         assert!(queue.approval.is_none());
@@ -4272,7 +4422,9 @@ mod tests {
                 show_departure: false,
             },
             receiver: "tauri://localhost/account/index.html?view=instances".into(),
-            window: 1, document: 1, account: true,
+            window: 1,
+            document: 1,
+            account: true,
         };
         let script = guarded_presentation_script(&attempt);
         assert!(script.contains("event.defaultPrevented ? \"dispatched\" : \"unconsumed\""));
