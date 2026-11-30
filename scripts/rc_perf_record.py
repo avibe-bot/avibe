@@ -20,19 +20,19 @@ import json
 import os
 import re
 import shlex
-import sqlite3
 import sys
 import textwrap
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterable, Sequence
+from typing import Sequence
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from scripts import incus_regression as reg  # noqa: E402
+from scripts.rc_perf_harness.guest_runner import GROWING_TABLES  # noqa: E402
 
 SCHEMA_VERSION = 1
 HARNESS_DIR = Path(__file__).resolve().parent / "rc_perf_harness"
@@ -56,58 +56,6 @@ HARNESS_PUSH_FILES: tuple[str, ...] = (
     "guest_runner.py",
 )
 
-GROWING_TABLES: tuple[str, ...] = (
-    "agent_sessions",
-    "messages",
-    "agent_events",
-    "agent_runs",
-    "session_turns",
-    "run_definitions",
-    "show_pages",
-    "show_session_events",
-    "vault_audit",
-    "message_search_documents",
-)
-_PLAN_TABLE_RE = re.compile(r"\b(SCAN|SEARCH)\s+(?:TABLE\s+)?(?:\"?([A-Za-z_][A-Za-z0-9_]*)\"?)")
-_STR_LITERAL_RE = re.compile(r"'(?:''|[^'])*'")
-_IDENT_PART = r'(?:"([A-Za-z_][A-Za-z0-9_]*)"|`([A-Za-z_][A-Za-z0-9_]*)`|\[([A-Za-z_][A-Za-z0-9_]*)\]|([A-Za-z_][A-Za-z0-9_]*))'
-_QUALIFIED_TABLE_RE = re.compile(
-    r"(?:(?:\"[^\"]+\"|`[^`]+`|\[[^\]]+\]|[A-Za-z_][A-Za-z0-9_]*)\s*\.\s*)?" + _IDENT_PART
-)
-_FROM_CLAUSE_START_RE = re.compile(r"\b(?:FROM|JOIN|UPDATE|INTO)\b", re.IGNORECASE)
-_CLAUSE_STOP_KEYWORDS = frozenset(
-    {
-        "WHERE",
-        "ON",
-        "USING",
-        "SET",
-        "ORDER",
-        "GROUP",
-        "HAVING",
-        "LIMIT",
-        "OFFSET",
-        "JOIN",
-        "LEFT",
-        "RIGHT",
-        "FULL",
-        "INNER",
-        "OUTER",
-        "CROSS",
-        "NATURAL",
-        "UNION",
-        "EXCEPT",
-        "INTERSECT",
-        "VALUES",
-        "SELECT",
-        "INDEXED",
-        "NOT",
-        "RETURNING",
-        "WINDOW",
-        "AS",
-        "AND",
-        "OR",
-    }
-)
 _SAFE_TAG_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
 DEFAULT_TABS = "owner_a1:0,owner_a1:1,owner_a2:2"
@@ -210,320 +158,12 @@ def sanitize_rc_tag(rc_tag: str) -> str:
     return cleaned
 
 
-def parse_proc_stat(stat_text: str, clk_tck: int) -> tuple[float, float]:
-    """Parse Linux /proc/<pid>/stat into (cpu_seconds, start_time_seconds)."""
-    if clk_tck <= 0:
-        raise ValueError(f"clk_tck must be positive, got {clk_tck}")
-    idx = stat_text.rfind(")")
-    if idx < 0:
-        raise ValueError("Malformed /proc/<pid>/stat line: missing ')'")
-    fields = stat_text[idx + 1 :].split()
-    if len(fields) < 20:
-        raise ValueError(f"Malformed /proc/<pid>/stat line: expected >=20 fields after comm, got {len(fields)}")
-    utime = int(fields[11])
-    stime = int(fields[12])
-    starttime = int(fields[19])
-    return (utime + stime) / clk_tck, starttime / clk_tck
-
-
-def percentile(values: Sequence[float], q: float) -> float | None:
-    if not values:
-        return None
-    if not 0.0 <= q <= 1.0:
-        raise ValueError(f"Quantile must be in [0, 1], got {q}")
-    ordered = sorted(float(v) for v in values)
-    idx = min(len(ordered) - 1, max(0, int(round(q * (len(ordered) - 1)))))
-    return ordered[idx]
-
-
-def _ident_from_match(match: re.Match[str], start_group: int = 1) -> str:
-    for offset in range(4):
-        val = match.group(start_group + offset)
-        if val is not None:
-            return val
-    return ""
-
-
-def extract_sql_table_aliases(sql: str) -> dict[str, str]:
-    """Extract lowercase alias -> lowercase physical table name mappings from SQL."""
-    cleaned = _STR_LITERAL_RE.sub("''", sql or "")
-    aliases: dict[str, str] = {}
-    pos = 0
-    length = len(cleaned)
-    while pos < length:
-        clause = _FROM_CLAUSE_START_RE.search(cleaned, pos)
-        if clause is None:
-            break
-        cur = clause.end()
-        while cur < length:
-            while cur < length and cleaned[cur].isspace():
-                cur += 1
-            if cur >= length or cleaned[cur] in "();":
-                break
-            tbl_match = _QUALIFIED_TABLE_RE.match(cleaned, cur)
-            if tbl_match is None:
-                break
-            table_name = _ident_from_match(tbl_match).lower()
-            cur = tbl_match.end()
-            if not table_name or table_name.upper() in _CLAUSE_STOP_KEYWORDS:
-                break
-            while cur < length and cleaned[cur].isspace():
-                cur += 1
-            as_match = re.match(r"AS\b", cleaned[cur:], re.IGNORECASE)
-            if as_match:
-                cur += as_match.end()
-                while cur < length and cleaned[cur].isspace():
-                    cur += 1
-                alias_match = re.match(_IDENT_PART, cleaned[cur:])
-                if alias_match:
-                    alias_name = _ident_from_match(alias_match).lower()
-                    if alias_name and alias_name.upper() not in _CLAUSE_STOP_KEYWORDS:
-                        aliases[alias_name] = table_name
-                    cur += alias_match.end()
-            else:
-                alias_match = re.match(_IDENT_PART, cleaned[cur:])
-                if alias_match:
-                    alias_name = _ident_from_match(alias_match).lower()
-                    if alias_name and alias_name.upper() not in _CLAUSE_STOP_KEYWORDS:
-                        aliases[alias_name] = table_name
-                        cur += alias_match.end()
-            while cur < length and cleaned[cur].isspace():
-                cur += 1
-            if cur < length and cleaned[cur] == ",":
-                cur += 1
-                continue
-            break
-        pos = max(cur, clause.end())
-    return aliases
-
-
-def summarize_telemetry_window(records: Sequence[dict], t_start: float, t_end: float) -> dict[str, object]:
-    """Compute per-window counter deltas and execution-timestamp-sliced SQL stats."""
-    if not records:
-        return {
-            "present": False,
-            "wall_s": round(max(0.0, t_end - t_start), 3),
-            "opens_total": None,
-            "opens_per_s": None,
-            "config_json_opens": None,
-            "config_json_opens_per_s": None,
-            "v2config_loads": None,
-            "v2config_loads_per_s": None,
-            "config_json_parses": None,
-            "config_json_parses_per_s": None,
-            "uncached_engines": None,
-            "uncached_engines_per_s": None,
-            "sql_count": None,
-            "sql_total_ms": None,
-            "sql_begin_immediate": None,
-            "mobile_begin_immediate": None,
-            "begin_immediate_total": None,
-            "begin_immediate_per_s": None,
-            "opens_by_kind": {},
-            "sql_by_id": {},
-        }
-
-    ordered = sorted(records, key=lambda r: float(r.get("t", 0.0)))
-    before = [r for r in ordered if float(r.get("t", 0.0)) <= t_start]
-    in_window = [r for r in ordered if t_start < float(r.get("t", 0.0)) <= t_end + 1.5]
-    if before:
-        base = before[-1]
-        end_rec = in_window[-1] if in_window else base
-    elif in_window:
-        base = in_window[0]
-        end_rec = in_window[-1]
-    else:
-        base = ordered[-1]
-        end_rec = ordered[-1]
-
-    dt = float(end_rec.get("t", 0.0)) - float(base.get("t", 0.0))
-    if dt <= 0.0:
-        dt = max(1e-3, t_end - t_start)
-
-    def _delta(key: str) -> int:
-        return max(0, int(end_rec.get(key, 0)) - int(base.get(key, 0)))
-
-    opens_total = _delta("opens_total")
-    cfg_opens = _delta("config_json_opens")
-    v2_loads = _delta("v2config_loads")
-    cfg_parses = _delta("config_json_parses")
-    uncached = _delta("uncached_engines")
-    sql_count = _delta("sql_count")
-    sql_total_ms = max(0.0, float(end_rec.get("sql_total_ms", 0.0)) - float(base.get("sql_total_ms", 0.0)))
-    sql_bi = _delta("sql_begin_immediate")
-    mobile_bi = _delta("mobile_begin_immediate")
-    bi_total = sql_bi + mobile_bi
-
-    catalog: dict[str, str] = {}
-    for rec in ordered:
-        new_q = rec.get("new_queries")
-        if isinstance(new_q, dict):
-            for qid, stmt in new_q.items():
-                catalog[str(qid)] = str(stmt)
-
-    sql_by_id: dict[str, list[float]] = {}
-    for rec in ordered:
-        for entry in rec.get("sql_events") or []:
-            if not isinstance(entry, list) or len(entry) < 3:
-                continue
-            t_exec, qid, dt_ms = float(entry[0]), str(entry[1]), float(entry[2])
-            if t_exec < t_start or t_exec > t_end:
-                continue
-            acc = sql_by_id.get(qid)
-            if acc is None:
-                sql_by_id[qid] = [1, dt_ms, dt_ms]
-            else:
-                acc[0] += 1
-                acc[1] += dt_ms
-                if dt_ms > acc[2]:
-                    acc[2] = dt_ms
-
-    opens_by_kind: dict[str, int] = {}
-    for rec in reversed(in_window or [end_rec]):
-        if isinstance(rec.get("opens_by_kind"), dict):
-            opens_by_kind = dict(rec["opens_by_kind"])
-            break
-
-    return {
-        "present": True,
-        "wall_s": round(dt, 3),
-        "opens_total": opens_total,
-        "opens_per_s": round(opens_total / dt, 3),
-        "config_json_opens": cfg_opens,
-        "config_json_opens_per_s": round(cfg_opens / dt, 3),
-        "v2config_loads": v2_loads,
-        "v2config_loads_per_s": round(v2_loads / dt, 3),
-        "config_json_parses": cfg_parses,
-        "config_json_parses_per_s": round(cfg_parses / dt, 3),
-        "uncached_engines": uncached,
-        "uncached_engines_per_s": round(uncached / dt, 3),
-        "sql_count": sql_count,
-        "sql_total_ms": round(sql_total_ms, 2),
-        "sql_begin_immediate": sql_bi,
-        "mobile_begin_immediate": mobile_bi,
-        "begin_immediate_total": bi_total,
-        "begin_immediate_per_s": round(bi_total / dt, 3),
-        "opens_by_kind": opens_by_kind,
-        "sql_by_id": {
-            qid: {
-                "query_id": qid,
-                "statement": catalog.get(qid, qid),
-                "count": int(v[0]),
-                "total_ms": round(v[1], 2),
-                "max_ms": round(v[2], 2),
-            }
-            for qid, v in sql_by_id.items()
-        },
-    }
-
-
-def analyze_explain_plan(
-    plan_lines: Sequence[str],
-    growing_tables: Iterable[str] = GROWING_TABLES,
-    *,
-    sql: str | None = None,
+def parse_verify_delivery_output(
+    stdout: str,
+    returncode: int,
+    hmr_checks: Sequence[dict] | None = None,
 ) -> dict[str, object]:
-    """Classify SQLite EXPLAIN QUERY PLAN detail lines for growing-table scans/sorts."""
-    growing = frozenset(t.lower() for t in growing_tables)
-    aliases = extract_sql_table_aliases(sql) if sql else {}
-    touched: set[str] = set()
-    scanned: set[str] = set()
-    has_temp_btree = False
-    for line in plan_lines:
-        text = str(line)
-        if "USE TEMP B-TREE" in text.upper():
-            has_temp_btree = True
-        for match in _PLAN_TABLE_RE.finditer(text):
-            op = match.group(1).upper()
-            ident = match.group(2).lower()
-            table = aliases.get(ident, ident)
-            if table in growing:
-                touched.add(table)
-                if op == "SCAN":
-                    scanned.add(table)
-
-    kinds: list[str] = []
-    if scanned:
-        kinds.append("SCAN")
-    if has_temp_btree and touched:
-        kinds.append("TEMP B-TREE")
-    return {
-        "tables": sorted(touched),
-        "scanned_tables": sorted(scanned),
-        "has_temp_btree": has_temp_btree and bool(touched),
-        "kinds": kinds,
-        "is_full_scan": bool(kinds),
-    }
-
-
-def explain_queries_against_db(
-    db_path: Path,
-    queries: Sequence[dict],
-    growing_tables: Iterable[str] = GROWING_TABLES,
-) -> dict[str, object]:
-    """Run read-only EXPLAIN QUERY PLAN against a SQLite database for a list of queries."""
-    growing = tuple(growing_tables)
-    findings: list[dict[str, object]] = []
-    scan_count = 0
-    temp_btree_count = 0
-    explained = 0
-    unexplained = 0
-
-    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
-    try:
-        seen: set[str] = set()
-        for item in queries:
-            norm_sql = str(item.get("norm_sql") or item.get("statement") or "").strip()
-            raw_sql = str(item.get("raw_sql") or norm_sql).strip()
-            qid = str(item.get("query_id") or "")
-            if not qid and norm_sql:
-                qid = hashlib.sha256(norm_sql.encode("utf-8")).hexdigest()[:16]
-            params = item.get("params")
-            if not qid or qid in seen:
-                continue
-            seen.add(qid)
-            try:
-                if params is None:
-                    rows = conn.execute("EXPLAIN QUERY PLAN " + raw_sql).fetchall()
-                else:
-                    rows = conn.execute("EXPLAIN QUERY PLAN " + raw_sql, params).fetchall()
-                plan_lines = [str(row[-1]) for row in rows]
-            except sqlite3.Error:
-                unexplained += 1
-                continue
-            explained += 1
-            verdict = analyze_explain_plan(plan_lines, growing_tables=growing, sql=raw_sql or norm_sql)
-            if verdict["is_full_scan"]:
-                kinds = list(verdict["kinds"])  # type: ignore[arg-type]
-                if "SCAN" in kinds:
-                    scan_count += 1
-                if "TEMP B-TREE" in kinds:
-                    temp_btree_count += 1
-                findings.append(
-                    {
-                        "statement": norm_sql,
-                        "role": str(item.get("role") or "unknown"),
-                        "tables": verdict["tables"],
-                        "kinds": kinds,
-                        "plan": plan_lines[:10],
-                    }
-                )
-    finally:
-        conn.close()
-
-    return {
-        "growing_tables": list(growing),
-        "explained_query_count": explained,
-        "unexplained_query_count": unexplained,
-        "full_scan_count": len(findings),
-        "scan_query_count": scan_count,
-        "temp_btree_query_count": temp_btree_count,
-        "full_scan_queries": findings[:25],
-    }
-
-
-def parse_verify_delivery_output(stdout: str, returncode: int) -> dict[str, object]:
-    """Parse frozen verify_delivery.py stdout into structured check results."""
+    """Parse frozen verify_delivery.py stdout and supplemental HMR checks."""
     checks: list[dict[str, object]] = []
     failed: list[str] = []
     for raw_line in (stdout or "").splitlines():
@@ -536,6 +176,14 @@ def parse_verify_delivery_output(stdout: str, returncode: int) -> dict[str, obje
         elif line.startswith("FAIL "):
             msg = line[4:].strip()
             checks.append({"ok": False, "message": msg})
+            failed.append(msg)
+    for item in hmr_checks or []:
+        if not isinstance(item, dict):
+            continue
+        ok = bool(item.get("ok"))
+        msg = str(item.get("message") or "").strip()
+        checks.append({"ok": ok, "message": msg})
+        if not ok:
             failed.append(msg)
     return {
         "ok": returncode == 0 and not failed,
@@ -708,6 +356,7 @@ def build_perf_record(
     delivery = parse_verify_delivery_output(
         str(verify_raw.get("stdout") or ""),
         int(verify_raw.get("returncode", 1)),
+        hmr_checks=verify_raw.get("hmr_checks") if isinstance(verify_raw.get("hmr_checks"), list) else None,
     )
     delivery["workload"] = {
         "run_id": workload_raw.get("run_id"),

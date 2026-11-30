@@ -26,7 +26,6 @@ import threading
 import time
 import urllib.request
 from pathlib import Path
-from urllib.parse import urlparse
 
 PROBE_ROOT = Path("/home/avibe/rc4probe")
 COOKIES_PATH = PROBE_ROOT / "cookies.json"
@@ -649,6 +648,90 @@ def _explain_window_queries(probe_out: Path, active_query_ids: set[str]) -> dict
     }
 
 
+SYNTHETIC_INSTANCE_ID = "inst_rc4test"
+SYNTHETIC_CLIENT_ID = "vr_client_rc4test"
+SYNTHETIC_ISSUER = "https://backend.invalid"
+SYNTHETIC_TOKEN_ENDPOINT = "https://backend.invalid/oauth/token"
+SYNTHETIC_JWKS_URI = "https://backend.invalid/oauth/jwks.json"
+
+
+def _is_synthetic_remote_config(cloud: object) -> bool:
+    """Whether remote_access.vibe_cloud is unconfigured or owned by this synthetic fixture."""
+    existing_url = str(getattr(cloud, "public_url", "") or "").strip()
+    existing_instance = str(getattr(cloud, "instance_id", "") or "").strip()
+    existing_client = str(getattr(cloud, "client_id", "") or "").strip()
+    existing_issuer = str(getattr(cloud, "issuer", "") or "").strip()
+    existing_token = str(getattr(cloud, "token_endpoint", "") or "").strip()
+    enabled = bool(getattr(cloud, "enabled", False))
+
+    if not enabled and not existing_url and not existing_instance:
+        return True
+
+    # Tool-owned synthetic fixtures always bind to RFC 2606 `.invalid` backend endpoints
+    # and the dedicated synthetic instance/client IDs, regardless of custom --public-host.
+    return (
+        existing_instance in {SYNTHETIC_INSTANCE_ID, "inst_rc_perf"}
+        and existing_client in {"", SYNTHETIC_CLIENT_ID}
+        and existing_issuer == SYNTHETIC_ISSUER
+        and existing_token == SYNTHETIC_TOKEN_ENDPOINT
+    )
+
+
+def _verify_hmr_participation(workload_payload: dict, viewers_payload: dict) -> list[dict[str, object]]:
+    """Supplement frozen verify_delivery.py with Vite HMR connection and update checks."""
+    checks: list[dict[str, object]] = []
+    cycles = int(workload_payload.get("cycles") or 0)
+    expected_edits = cycles // 5
+    actual_edits = int(workload_payload.get("hmr_edits") or 0)
+    hmr_err = workload_payload.get("hmr_err")
+
+    checks.append(
+        {
+            "ok": actual_edits == expected_edits and not hmr_err,
+            "message": (
+                f"hmr source edits={actual_edits} expected={expected_edits}"
+                + (f" err={hmr_err}" if hmr_err else "")
+            ),
+        }
+    )
+
+    # Determine expected edits per page from workload.py's deterministic schedule:
+    # `if n % 5 == 4: pages[(n // 5) % len(pages)]`
+    page_tabs = [t for t in (viewers_payload.get("tabs") or []) if isinstance(t, dict) and t.get("page")]
+    pages_order: list[str] = []
+    for sent in workload_payload.get("sent") or []:
+        if isinstance(sent, dict) and sent.get("page"):
+            page = str(sent["page"])
+            if page not in pages_order:
+                pages_order.append(page)
+    expected_by_page: dict[str, int] = {}
+    if pages_order:
+        for n in range(cycles):
+            if n % 5 == 4:
+                page = pages_order[(n // 5) % len(pages_order)]
+                expected_by_page[page] = expected_by_page.get(page, 0) + 1
+
+    if not page_tabs:
+        checks.append({"ok": False, "message": "hmr tabs present (got 0 page tabs)"})
+        return checks
+
+    for tab in page_tabs:
+        page = str(tab.get("page") or "unknown")
+        hmr_open = bool(tab.get("hmr_open"))
+        checks.append({"ok": hmr_open, "message": f"page {page}: hmr websocket opened ({hmr_open})"})
+        need = expected_by_page.get(page, 1 if expected_edits > 0 else 0)
+        if need > 0:
+            hmr_types = tab.get("hmr_types") if isinstance(tab.get("hmr_types"), dict) else {}
+            updates = int(hmr_types.get("update", 0) or 0) + int(hmr_types.get("full-reload", 0) or 0)
+            checks.append(
+                {
+                    "ok": updates >= need,
+                    "message": f"page {page}: hmr update/full-reload frames >= {need} (got {updates})",
+                }
+            )
+    return checks
+
+
 def _require_frozen_port(port: int) -> None:
     if port != DEFAULT_UI_PORT:
         raise ValueError(
@@ -665,22 +748,15 @@ def _cmd_setup(args: argparse.Namespace) -> int:
     from config.v2_config import V2Config
     from vibe import remote_access
 
-    public_host = args.public_host or DEFAULT_PUBLIC_HOST
+    public_host = (args.public_host or DEFAULT_PUBLIC_HOST).strip()
+    if not public_host or "://" in public_host or "/" in public_host or any(ch.isspace() for ch in public_host):
+        raise ValueError(f"Invalid --public-host {public_host!r}: expected a bare hostname.")
     config = V2Config.load()
     cloud = config.remote_access.vibe_cloud
 
-    existing_url = str(getattr(cloud, "public_url", "") or "").strip()
-    existing_host = (urlparse(existing_url).hostname or "").lower()
-    existing_instance = str(getattr(cloud, "instance_id", "") or "").strip()
-    is_synthetic = (
-        not existing_url
-        and not existing_instance
-        and not bool(getattr(cloud, "enabled", False))
-    ) or (
-        existing_host.endswith(".avibe.test")
-        and existing_instance in {"", "inst_rc4test", "inst_rc_perf"}
-    )
-    if not is_synthetic:
+    if not _is_synthetic_remote_config(cloud):
+        existing_url = str(getattr(cloud, "public_url", "") or "").strip()
+        existing_instance = str(getattr(cloud, "instance_id", "") or "").strip()
         print(
             "Refusing to overwrite non-synthetic remote_access configuration "
             f"(instance_id={existing_instance!r}, public_url={existing_url!r}). "
@@ -692,13 +768,13 @@ def _cmd_setup(args: argparse.Namespace) -> int:
     if not cloud.session_secret:
         cloud.session_secret = secrets.token_urlsafe(32)
     cloud.enabled = True
-    cloud.instance_id = "inst_rc4test"
-    cloud.client_id = "vr_client_rc4test"
+    cloud.instance_id = SYNTHETIC_INSTANCE_ID
+    cloud.client_id = SYNTHETIC_CLIENT_ID
     cloud.public_url = f"https://{public_host}"
-    cloud.token_endpoint = "https://backend.invalid/oauth/token"
+    cloud.token_endpoint = SYNTHETIC_TOKEN_ENDPOINT
     cloud.redirect_uri = f"https://{public_host}/auth/callback"
-    cloud.jwks_uri = "https://backend.invalid/oauth/jwks.json"
-    cloud.issuer = "https://backend.invalid"
+    cloud.jwks_uri = SYNTHETIC_JWKS_URI
+    cloud.issuer = SYNTHETIC_ISSUER
     config.save()
     config = V2Config.load()
 
@@ -883,6 +959,12 @@ def _cmd_measure(args: argparse.Namespace) -> int:
         capture_output=True,
         text=True,
     )
+    try:
+        viewers_payload = json.loads(viewers_out.read_text(encoding="utf-8"))
+    except Exception:
+        viewers_payload = {}
+    hmr_checks = _verify_hmr_participation(workload_payload, viewers_payload)
+
     active_query_ids: set[str] = set()
     for tel_key in ("ui_telemetry", "controller_telemetry"):
         tel = load_summary.get(tel_key)
@@ -914,6 +996,7 @@ def _cmd_measure(args: argparse.Namespace) -> int:
             "returncode": verify_proc.returncode,
             "stdout": verify_proc.stdout,
             "stderr": verify_proc.stderr,
+            "hmr_checks": hmr_checks,
         },
         "sql_explain": sql_explain,
     }

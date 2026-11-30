@@ -1,15 +1,16 @@
-"""Hermetic unit tests for scripts/rc_perf_record.py and the frozen v3 harness.
+"""Hermetic unit tests for scripts/rc_perf_record.py and scripts/rc_perf_harness/.
 
 Contract protected:
 - Frozen v3 harness files (workload.py, viewers.py, verify_delivery.py) retain
   exact SHA-256 digests so cross-RC comparisons run identical workloads.
-- Parsing (/proc/<pid>/stat, percentiles, 1 Hz telemetry window slicing by
-  execution timestamp, complete untruncated normalized SQL identity,
-  verify_delivery stdout) and real SQLite EXPLAIN QUERY PLAN classification
-  (including table aliases) accurately produce the three approved metric groups.
+- Guest boundary (guest_runner + sitecustomize): /proc/<pid>/stat parsing,
+  percentiles, 1 Hz telemetry window slicing by execution timestamp, complete
+  untruncated normalized SQL identity, real SQLite EXPLAIN QUERY PLAN
+  classification (including table aliases), supplemental HMR delivery checks,
+  and synthetic remote_access fixture detection (including custom --public-host).
 - Missing UI or controller probe telemetry stays distinct from zero activity
   (rendered as n/a with an explicit warning rather than 0.00 /s).
-- Record orchestration enforces port 5123 (frozen viewers.py), takes
+- Host record orchestration enforces port 5123 (frozen viewers.py), takes
   target_update_lock, establishes and releases temporary holds on unheld
   worktree targets, and preserves caller-owned holds.
 - Comparison flags rows exceeding both relative (+25%) and absolute thresholds
@@ -26,6 +27,7 @@ import sqlite3
 import subprocess
 from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -55,6 +57,7 @@ def _sample_guest_raw(
     cycles: int = 30,
     period_s: float = 2.0,
     delivery_ok: bool = True,
+    hmr_checks: list[dict[str, object]] | None = None,
     idle_ui_present: bool = True,
     idle_ctrl_present: bool = True,
     load_ui_present: bool = True,
@@ -65,6 +68,11 @@ def _sample_guest_raw(
         "ok   fixed schedule held: max lateness 0.042s, max CLI wall 185ms, period 2.0s\n"
         if delivery_ok
         else "FAIL published 30 show events + 30 bus events, 0 failures\n"
+    )
+    default_hmr = (
+        [{"ok": True, "message": "hmr source edits=6 expected=6"}]
+        if hmr_checks is None
+        else hmr_checks
     )
     return {
         "source_sha": sha,
@@ -197,11 +205,16 @@ def _sample_guest_raw(
             "show_fail": 0 if delivery_ok else 1,
             "bus_ok": cycles,
             "bus_fail": 0,
-            "hmr_edits": 6,
+            "hmr_edits": cycles // 5,
             "max_late_s": 0.042,
             "max_cli_ms": 185,
         },
-        "verify_delivery": {"returncode": 0 if delivery_ok else 1, "stdout": verify_stdout, "stderr": ""},
+        "verify_delivery": {
+            "returncode": 0 if delivery_ok else 1,
+            "stdout": verify_stdout,
+            "stderr": "",
+            "hmr_checks": default_hmr,
+        },
         "sql_explain": {
             "growing_tables": list(perf.GROWING_TABLES),
             "explained_query_count": 14,
@@ -219,23 +232,21 @@ def test_frozen_v3_harness_hashes_match() -> None:
     assert hashes == perf.FROZEN_HARNESS_SHA256
 
 
-def test_parse_proc_stat_handles_spaces_and_parens_in_comm() -> None:
+def test_guest_parse_proc_stat_handles_spaces_and_parens_in_comm() -> None:
     after_comm = ["S"] + ["0"] * 10 + ["150", "50"] + ["0"] * 6 + ["2500"] + ["0"] * 5
     stat_line = f"4242 (python3 (ui) worker) {' '.join(after_comm)}"
-    cpu_s, start_s = perf.parse_proc_stat(stat_line, clk_tck=100)
+    cpu_s, start_s = guest_runner._parse_proc_stat(stat_line, clk_tck=100)
     assert cpu_s == pytest.approx(2.0)
     assert start_s == pytest.approx(25.0)
-
-    with pytest.raises(ValueError):
-        perf.parse_proc_stat("4242 malformed", clk_tck=100)
+    assert guest_runner._parse_proc_stat("4242 malformed", clk_tck=100) == (None, None)
 
 
-def test_percentile_calculation() -> None:
-    assert perf.percentile([], 0.95) is None
-    assert perf.percentile([5.0], 0.95) == 5.0
+def test_guest_percentile_calculation() -> None:
+    assert guest_runner._percentile([], 0.95) is None
+    assert guest_runner._percentile([5.0], 0.95) == 5.0
     samples = [float(i) for i in range(1, 22)]
-    assert perf.percentile(samples, 0.50) == 11.0
-    assert perf.percentile(samples, 0.95) == 20.0
+    assert guest_runner._percentile(samples, 0.50) == 11.0
+    assert guest_runner._percentile(samples, 0.95) == 20.0
 
 
 def test_probe_normalization_preserves_full_query_identity_past_220_chars() -> None:
@@ -251,7 +262,7 @@ def test_probe_normalization_preserves_full_query_identity_past_220_chars() -> N
     assert probe_mod._query_id(norm_a) != probe_mod._query_id(norm_b)
 
 
-def test_summarize_telemetry_window_slices_sql_by_execution_time_and_separates_counters() -> None:
+def test_guest_summarize_telemetry_slices_sql_by_execution_time_and_separates_counters() -> None:
     q_startup = "SELECT * FROM migrations_startup"
     q_pre_boundary = "SELECT * FROM agent_runs WHERE status = 'pre_boundary'"
     q_post_boundary = "SELECT * FROM agent_runs WHERE status = 'post_boundary'"
@@ -263,9 +274,8 @@ def test_summarize_telemetry_window_slices_sql_by_execution_time_and_separates_c
     id_in = _qid(q_in_window)
     id_fast = _qid(q_fast)
 
-    # Note: id_pre executed at t=99.9 (BEFORE t_start=100.0) but was flushed in the
-    # dump at t=100.4; id_post executed at t=160.2 (AFTER t_end=160.0) and was flushed
-    # at t=160.8. Both MUST be excluded from [100.0, 160.0].
+    # id_pre ran at t=99.9 (before t_start=100.0) but was dumped at t=100.4;
+    # id_post ran at t=160.2 (after t_end=160.0) and was dumped at t=160.8.
     records = [
         {
             "t": 99.4,
@@ -308,8 +318,8 @@ def test_summarize_telemetry_window_slices_sql_by_execution_time_and_separates_c
             "mobile_begin_immediate": 1,
             "new_queries": {id_pre: q_pre_boundary},
             "sql_events": [
-                [99.9, id_pre, 500.0],  # executed before t_start -> excluded!
-                [100.2, id_in, 19.5],  # executed inside [100, 160] -> included!
+                [99.9, id_pre, 500.0],
+                [100.2, id_in, 19.5],
             ],
         },
         {
@@ -341,36 +351,34 @@ def test_summarize_telemetry_window_slices_sql_by_execution_time_and_separates_c
             "sql_total_ms": 2210.0,
             "sql_begin_immediate": 65,
             "mobile_begin_immediate": 31,
-            "new_queries": {id_post: q_post_boundary},
             "sql_events": [
-                [160.2, id_post, 600.0],  # executed after t_end -> excluded!
+                [160.2, id_post, 600.0],
             ],
         },
     ]
 
-    for summarizer in (perf.summarize_telemetry_window, guest_runner._summarize_role_telemetry):
-        summary = summarizer(records, 100.0, 160.0)
-        assert summary["present"] is True
-        assert summary["v2config_loads"] == 183
-        assert summary["config_json_opens"] == 6
-        assert summary["config_json_parses"] == 2
-        assert summary["begin_immediate_total"] == 90
+    summary = guest_runner._summarize_role_telemetry(records, 100.0, 160.0)
+    assert summary["present"] is True
+    assert summary["v2config_loads"] == 183
+    assert summary["config_json_opens"] == 6
+    assert summary["config_json_parses"] == 2
+    assert summary["begin_immediate_total"] == 90
 
-        sql_map = summary["sql_by_id"]
-        assert id_startup not in sql_map
-        assert id_pre not in sql_map
-        assert id_post not in sql_map
-        assert sql_map[id_in] == {
-            "query_id": id_in,
-            "statement": q_in_window,
-            "count": 2,
-            "total_ms": 33.5,
-            "max_ms": 19.5,
-        }
-        assert sql_map[id_fast]["max_ms"] == 1.2
+    sql_map = summary["sql_by_id"]
+    assert id_startup not in sql_map
+    assert id_pre not in sql_map
+    assert id_post not in sql_map
+    assert sql_map[id_in] == {
+        "query_id": id_in,
+        "statement": q_in_window,
+        "count": 2,
+        "total_ms": 33.5,
+        "max_ms": 19.5,
+    }
+    assert sql_map[id_fast]["max_ms"] == 1.2
 
 
-def test_explain_queries_against_real_sqlite_db_including_table_aliases(tmp_path: Path) -> None:
+def test_guest_explain_window_queries_real_sqlite_including_aliases_and_filtering(tmp_path: Path) -> None:
     db_path = tmp_path / "fixture.sqlite"
     conn = sqlite3.connect(db_path)
     try:
@@ -404,7 +412,7 @@ def test_explain_queries_against_real_sqlite_db_including_table_aliases(tmp_path
     finally:
         conn.close()
 
-    queries = [
+    active_queries = [
         # 1. Indexed SEARCH with matching ORDER BY on growing table -> clean (NOT counted)
         {
             "role": "ui",
@@ -426,14 +434,14 @@ def test_explain_queries_against_real_sqlite_db_including_table_aliases(tmp_path
             "raw_sql": "SELECT id FROM vault_audit WHERE secret_name = ? ORDER BY ts DESC, id DESC LIMIT ?",
             "params": ["api_key", 20],
         },
-        # 4. Aliased growing table (`messages AS m`) producing `SCAN m` + `USE TEMP B-TREE` -> counted!
+        # 4. Aliased growing table (`messages AS m`) producing `SCAN m` + `USE TEMP B-TREE` -> counted
         {
             "role": "ui",
             "norm_sql": "SELECT m.id FROM messages AS m ORDER BY m.created_at DESC LIMIT ?",
             "raw_sql": "SELECT m.id FROM messages AS m ORDER BY m.created_at DESC LIMIT ?",
             "params": [25],
         },
-        # 5. Implicit alias + comma join (`messages m, agent_sessions s`) -> resolves both aliases!
+        # 5. Implicit alias + comma join (`messages m, agent_sessions s`) -> resolves both aliases
         {
             "role": "ui",
             "norm_sql": "SELECT m.id FROM messages m, agent_sessions s WHERE s.id = m.session_id",
@@ -448,12 +456,34 @@ def test_explain_queries_against_real_sqlite_db_including_table_aliases(tmp_path
             "params": None,
         },
     ]
+    # 7. Inactive warm-up-only scanning query (not in active_ids) -> excluded!
+    inactive_query = {
+        "role": "ui",
+        "norm_sql": "SELECT * FROM messages",
+        "raw_sql": "SELECT * FROM messages",
+        "params": None,
+    }
 
-    result = perf.explain_queries_against_db(db_path, queries)
+    probe_out = tmp_path / "probe_out"
+    probe_out.mkdir()
+    q_file = probe_out / "queries_ui_1.jsonl"
+    active_ids: set[str] = set()
+    with q_file.open("w", encoding="utf-8") as fh:
+        for q in active_queries:
+            qid = _qid(q["norm_sql"])
+            active_ids.add(qid)
+            fh.write(json.dumps({**q, "db_path": str(db_path), "query_id": qid}) + "\n")
+        fh.write(
+            json.dumps({**inactive_query, "db_path": str(db_path), "query_id": _qid(inactive_query["norm_sql"])})
+            + "\n"
+        )
+
+    result = guest_runner._explain_window_queries(probe_out, active_ids)
     assert result["explained_query_count"] == 6
     assert result["unexplained_query_count"] == 0
     assert result["full_scan_count"] == 4
     flagged = {item["statement"]: item for item in result["full_scan_queries"]}
+    assert inactive_query["norm_sql"] not in flagged
     assert "messages" in flagged["SELECT m.id FROM messages AS m ORDER BY m.created_at DESC LIMIT ?"]["tables"]
     assert flagged["SELECT m.id FROM messages AS m ORDER BY m.created_at DESC LIMIT ?"]["kinds"] == [
         "SCAN",
@@ -464,20 +494,69 @@ def test_explain_queries_against_real_sqlite_db_including_table_aliases(tmp_path
         "agent_sessions",
     }
 
-    # Verify guest_runner's _explain_window_queries classifies the exact same aliased queries.
-    probe_out = tmp_path / "probe_out"
-    probe_out.mkdir()
-    q_file = probe_out / "queries_ui_1.jsonl"
-    active_ids: set[str] = set()
-    with q_file.open("w", encoding="utf-8") as fh:
-        for q in queries:
-            qid = _qid(q["norm_sql"])
-            active_ids.add(qid)
-            fh.write(json.dumps({**q, "db_path": str(db_path), "query_id": qid}) + "\n")
-    guest_res = guest_runner._explain_window_queries(probe_out, active_ids)
-    assert guest_res["full_scan_count"] == 4
-    guest_flagged = {item["statement"]: item for item in guest_res["full_scan_queries"]}
-    assert "messages" in guest_flagged["SELECT m.id FROM messages AS m ORDER BY m.created_at DESC LIMIT ?"]["tables"]
+
+def test_guest_hmr_verification_catches_unopened_hmr_sockets() -> None:
+    sent = [{"n": i, "page": f"p{i % 3}"} for i in range(30)]
+    workload_ok = {"cycles": 30, "hmr_edits": 6, "sent": sent}
+    viewers_broken = {
+        "tabs": [
+            {"page": "p0", "hmr_open": False, "hmr_frames": 0, "hmr_types": {}},
+            {"page": "p1", "hmr_open": False, "hmr_frames": 0, "hmr_types": {}},
+            {"page": "p2", "hmr_open": False, "hmr_frames": 0, "hmr_types": {}},
+        ]
+    }
+    broken_checks = guest_runner._verify_hmr_participation(workload_ok, viewers_broken)
+    # Even when frozen verify_delivery.py exits 0, failed HMR checks must fail delivery.
+    parsed_broken = perf.parse_verify_delivery_output("ok   published 30 show events\n", 0, hmr_checks=broken_checks)
+    assert parsed_broken["ok"] is False
+    assert any("hmr websocket opened (False)" in msg for msg in parsed_broken["failed_checks"])
+
+    viewers_ok = {
+        "tabs": [
+            {"page": "p0", "hmr_open": True, "hmr_frames": 3, "hmr_types": {"connected": 1, "update": 2}},
+            {"page": "p1", "hmr_open": True, "hmr_frames": 3, "hmr_types": {"connected": 1, "update": 2}},
+            {"page": "p2", "hmr_open": True, "hmr_frames": 3, "hmr_types": {"connected": 1, "full-reload": 2}},
+        ]
+    }
+    ok_checks = guest_runner._verify_hmr_participation(workload_ok, viewers_ok)
+    parsed_ok = perf.parse_verify_delivery_output("ok   published 30 show events\n", 0, hmr_checks=ok_checks)
+    assert parsed_ok["ok"] is True
+    assert parsed_ok["failed_count"] == 0
+
+
+def test_guest_recognizes_custom_public_host_synthetic_fixture_and_protects_real_pairing() -> None:
+    unconfigured = SimpleNamespace(enabled=False, instance_id="", client_id="", public_url="", issuer="", token_endpoint="")
+    assert guest_runner._is_synthetic_remote_config(unconfigured) is True
+
+    custom_host_synthetic = SimpleNamespace(
+        enabled=True,
+        instance_id=guest_runner.SYNTHETIC_INSTANCE_ID,
+        client_id=guest_runner.SYNTHETIC_CLIENT_ID,
+        public_url="https://perf.example.test",
+        issuer=guest_runner.SYNTHETIC_ISSUER,
+        token_endpoint=guest_runner.SYNTHETIC_TOKEN_ENDPOINT,
+    )
+    assert guest_runner._is_synthetic_remote_config(custom_host_synthetic) is True
+
+    real_paired = SimpleNamespace(
+        enabled=True,
+        instance_id="inst_real_prod_123",
+        client_id="vr_client_real",
+        public_url="https://my-mac.avibe.bot",
+        issuer="https://avibe.bot",
+        token_endpoint="https://avibe.bot/oauth/token",
+    )
+    assert guest_runner._is_synthetic_remote_config(real_paired) is False
+
+    real_issuer_collision = SimpleNamespace(
+        enabled=True,
+        instance_id=guest_runner.SYNTHETIC_INSTANCE_ID,
+        client_id=guest_runner.SYNTHETIC_CLIENT_ID,
+        public_url="https://my-mac.avibe.bot",
+        issuer="https://avibe.bot",
+        token_endpoint="https://avibe.bot/oauth/token",
+    )
+    assert guest_runner._is_synthetic_remote_config(real_issuer_collision) is False
 
 
 def test_parse_verify_delivery_output() -> None:
@@ -510,7 +589,6 @@ def test_missing_probe_telemetry_is_unavailable_not_zero() -> None:
         harness_hashes=hashes,
         recorded_at="2026-11-29T12:00:00Z",
     )
-    # Only controller telemetry is missing under load; idle UI telemetry is missing too.
     curr = perf.build_perf_record(
         rc_tag="gh-v3.5.0rc4",
         guest_raw=_sample_guest_raw(
@@ -530,7 +608,6 @@ def test_missing_probe_telemetry_is_unavailable_not_zero() -> None:
     assert m["sqlite_begin_immediate_per_s_load"] is None
     assert m["slowest_sql_ms"] is None
     assert m["full_scan_count"] is None
-    # /proc CPU and /health are independent of the in-process probe and remain available.
     assert m["ui_cpu_pct_of_1_core"] == 11.4
     assert m["health_p95_ms"] == 4.2
 
@@ -566,11 +643,11 @@ def test_comparison_thresholds_noise_floor_and_one_line_callout() -> None:
             sha="222222222bbbb",
             ui_cpu_pct=10.8,
             health_p95=7.5,
-            opens_idle=0.8,  # +100% but +0.4 /s < 1.0 /s floor -> NOT worse
+            opens_idle=0.8,
             opens_load=11.0,
             bi_idle=0.67,
             bi_load=2.1,
-            slow_sql_ms=15.0,  # +25% but +3.0 ms < 5.0 ms floor -> NOT worse
+            slow_sql_ms=15.0,
             full_scan_count=2,
         ),
         target_info=target,
@@ -747,7 +824,11 @@ def test_record_locks_target_holds_unheld_worktree_and_preserves_existing_hold(
                 events.append("measure")
             elif "rm -f /etc/systemd/system" in joined:
                 events.append("remove_dropin")
-            stdout = guest_json if command[-2:] == ["cat", "/home/avibe/rc4probe/probe_out/measure_gh-v3.5.0rc4.json"] else ""
+            stdout = (
+                guest_json
+                if command[-2:] == ["cat", "/home/avibe/rc4probe/probe_out/measure_gh-v3.5.0rc4.json"]
+                else ""
+            )
             return subprocess.CompletedProcess(list(command), 0, stdout, "")
 
     monkeypatch.setattr(reg, "require_incus", lambda: None)
