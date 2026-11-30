@@ -69,8 +69,10 @@ enum LinkEpoch {
 
     /// A stored epoch. A record an older build wrote holds an integer; it
     /// reads as its decimal string, so the record still loads. Anything else
-    /// that is no valid epoch makes the whole record unreadable (kept as it
-    /// is, never taken for a different link's).
+    /// that is no valid epoch makes the whole stored item unreadable: by the
+    /// coordinator's rule for any corrupt item it is dropped and the next
+    /// open links anew. It is never taken for a different link's epoch, and
+    /// receipts waiting for it stay queued.
     static func decode<Key: CodingKey>(_ container: KeyedDecodingContainer<Key>, _ key: Key) throws -> String {
         if let text = try? container.decode(String.self, forKey: key) {
             guard isValid(text) else {
