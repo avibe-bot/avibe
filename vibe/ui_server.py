@@ -10163,11 +10163,18 @@ def _device_health_access(viewer, *, clearing=False):
     # config -> shared registry -> private store. No cloud lookup under either lock.
     with config_file_lock(), engine.begin() as conn:
         conn.exec_driver_sql('BEGIN IMMEDIATE')
-        if fence(_load_remote_access_config()) != before:
+        after = fence(_load_remote_access_config())
+        if not after or after[0] != before[0]:
             raise DeviceError('remote_access_authorization_changed', 403)
         now = int(time.time())
         live_caller(conn, viewer, now)
         if not remote_access.live_authorization_is_current(answer.payload, now=now):
+            raise DeviceError('remote_access_authorization_changed', 403)
+        if after != before:
+            # A legacy installation can discover its first durable kind during this very lookup.
+            # Its still-authorized ordinary list survives; no Health operation spans generations.
+            if before[1] == 0 and not (viewer[2] and not live.is_instance_owner):
+                raise denied
             raise DeviceError('remote_access_authorization_changed', 403)
         yield live, conn, identity
 

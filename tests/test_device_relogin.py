@@ -26,7 +26,7 @@ from storage.models import (
     state_meta,
 )
 from storage.remote_access_authorization_service import REVOKED_BROWSER_SESSION_KEY_PREFIX
-from tests.test_instance_device_registry import ORIGIN, install, listing, report, sign_out  # noqa: F401
+from tests.test_instance_device_registry import ORIGIN, install, listing, mock_device_access, report, sign_out  # noqa: F401
 from tests.test_remote_access_vibe_cloud import _session_claims
 from tests.ui_server_test_helpers import csrf_headers
 from storage.device_health_tickets import digest
@@ -144,8 +144,9 @@ def mine(c):
 
 
 @pytest.fixture
-def issuer(install):
+def issuer(install, monkeypatch):
     """An issuer pairing names the account sign-out epoch, so account references are enrolled."""
+    mock_device_access(monkeypatch, {'owner': ('owner', 'owner')})
     install.remote_access.vibe_cloud.backend_url = "https://issuer.invalid"
     install.remote_access.vibe_cloud.instance_secret = "test-device-secret"
     install.save()
