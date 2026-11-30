@@ -30,6 +30,9 @@ REQUEST_PATH_WINDOW_SECONDS = 180
 REQUEST_PATH_MAX_SAMPLES = 48
 REQUEST_PATH_MIN_SAMPLES = 12
 REQUEST_PATH_HIGH_CONFIDENCE_SAMPLES = 30
+# Fixed post-write wait for actionable failed attempts. A shortened socket
+# timeout can report poor public quality but never proves this wait elapsed.
+RECOVERY_RESPONSE_TIMEOUT_MS = 3000
 REQUEST_BASELINE_RETENTION_SAMPLES = 2 * 24 * 60
 
 
@@ -88,6 +91,7 @@ class MatchedRouteWindow:
             self.samples.clear()
             self.context = context
         if not (public and not public.diagnostic_only and public.successes and len(public.response_ms) == len(public.successes)
+                and all(ok or waited >= RECOVERY_RESPONSE_TIMEOUT_MS for ok, waited in zip(public.successes, public.response_ms))
                 and origin and fast_origin(origin, now) and public.window_start == origin.window_start
                 and public.window_end is not None and origin.window_end is not None
                 and origin.window_end >= public.window_end and origin.blind_ms < 350):

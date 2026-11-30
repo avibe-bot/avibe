@@ -470,6 +470,38 @@ def test_https_adapter_requires_completed_http_write(monkeypatch, phase):
         assert sample.response_ms == pytest.approx((5 if phase == 'slow_setup' else 1200,), abs=.01)
 
 
+@pytest.mark.parametrize('setup', [.005, 9.6])
+def test_previous_setup_cannot_shorten_an_actionable_response_wait(monkeypatch, setup):
+    # Identical 350 ms server responses. Only first-request DNS/setup varies.
+    clock = Clock()
+    probe, workers, _ = _controlled_probe(monkeypatch, clock)
+    attempts = 0
+    def get(url, *, timeout, **kwargs):
+        nonlocal attempts
+        if attempts % 3 == 0:
+            clock.now += setup
+        attempts += 1
+        elapsed = min(.350, timeout)
+        clock.now += elapsed
+        if elapsed < .350:
+            raise tunnel_quality._HealthResponseTimeout(elapsed * 1000)
+        return SimpleNamespace(status_code=200, close=lambda: None, raw=SimpleNamespace(_avibe_health_response_ms=350))
+    monkeypatch.setattr(probe._session, 'get', get)
+    matched = tunnel_quality.MatchedRouteWindow()
+    start = clock.now
+    probe.poll('active', 'fake', window_start=start)
+    for index in range(11):
+        tick = start + index * 15
+        workers[-1].complete()
+        end = clock.now
+        clock.now = tick + 15
+        public = probe.poll('active', 'fake', window_start=clock.now)
+        assert public.successes == ((True, True, True) if setup < 1 else (True, False, False))
+        origin = tunnel_quality.RequestPathSample(tick, (5,), (True,), tick, end)
+        matched.observe('active', public, origin, now=clock.now)
+        assert matched.recovery_path(baseline=None, profile='balanced') is None
+
+
 def test_relative_tail_explained_by_origin_is_not_route_evidence():
     window = tunnel_quality.MatchedRouteWindow()
     for tick in range(0, 180, 15):
