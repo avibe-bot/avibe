@@ -454,7 +454,120 @@ describe('SourceTestDialog', () => {
     expect((await screen.findByRole('alert')).textContent).toContain('Your provider is still saved');
     expect(screen.getByText('Provider response')).toBeTruthy();
     expect(document.querySelector('[data-provider-response]')?.textContent).toBe(
-      'Local gateway returned no provider response\nModel Hub engine is not running',
+      'Model Hub unavailable\nModel Hub engine is not running',
     );
+  });
+
+  it('shows and copies fallback details when probe fails with an ApiCallError carrying no provider_response', async () => {
+    const err = new ApiCallError('mapping_target_unavailable', 'Target route is not ready', true, [], [], [], 409);
+    vi.spyOn(modelsApi, 'probeSource').mockRejectedValue(err);
+    render(view());
+    await userEvent.click(screen.getByRole('button', { name: 'Run test' }));
+    expect((await screen.findByRole('alert')).textContent).toContain('Your provider is still saved');
+    expect(screen.getByText('Provider response')).toBeTruthy();
+    const expected = 'No response received from the provider\nHTTP 409 · mapping_target_unavailable · Target route is not ready';
+    expect(document.querySelector('[data-provider-response]')?.textContent).toBe(expected);
+
+    await userEvent.click(screen.getByRole('button', { name: 'Copy' }));
+    await waitFor(() => expect(clipboardWrite).toHaveBeenCalledWith(expected));
+  });
+
+  it('shows and copies fallback details when probe throws a plain Error', async () => {
+    vi.spyOn(modelsApi, 'probeSource').mockRejectedValue(new TypeError('Failed to fetch'));
+    render(view());
+    await userEvent.click(screen.getByRole('button', { name: 'Run test' }));
+    expect((await screen.findByRole('alert')).textContent).toContain('Your provider is still saved');
+    const expected = 'No response received from the provider\nFailed to fetch';
+    expect(document.querySelector('[data-provider-response]')?.textContent).toBe(expected);
+
+    await userEvent.click(screen.getByRole('button', { name: 'Copy' }));
+    await waitFor(() => expect(clipboardWrite).toHaveBeenCalledWith(expected));
+  });
+
+  it('keeps a completed probe provider_response when reconciliation returns null', async () => {
+    vi.spyOn(modelsApi, 'probeSource').mockResolvedValue(answer({
+      reachable: false,
+      latency_ms: 225,
+      error: 'models.source.cooldown.server_error',
+      provider_response: {
+        reached: true,
+        http_status: 403,
+        stage: 'provider',
+        error_type: 'forbidden',
+        error_message: 'Request not allowed',
+        reply_excerpt: null,
+        local_error: null,
+        elapsed_ms: 225,
+      },
+    }));
+    vi.mocked(settlement.unread).mockResolvedValue(null);
+    render(view());
+    await userEvent.click(screen.getByRole('button', { name: 'Run test' }));
+    expect((await screen.findByRole('alert')).textContent).toContain('Your provider is still saved');
+    expect(screen.queryByRole('status')).toBeNull();
+    expect(document.querySelector('[data-provider-response]')?.textContent).toBe(
+      '403 forbidden · Request not allowed',
+    );
+  });
+
+  it('keeps a completed probe provider_response when reconciliation rejects', async () => {
+    vi.spyOn(modelsApi, 'probeSource').mockResolvedValue(answer({
+      reachable: false,
+      latency_ms: 225,
+      error: 'models.source.cooldown.server_error',
+      provider_response: {
+        reached: true,
+        http_status: 403,
+        stage: 'provider',
+        error_type: 'forbidden',
+        error_message: 'Request not allowed',
+        reply_excerpt: null,
+        local_error: null,
+        elapsed_ms: 225,
+      },
+    }));
+    vi.mocked(settlement.unread).mockRejectedValue(new Error('reconcile failed'));
+    render(view());
+    await userEvent.click(screen.getByRole('button', { name: 'Run test' }));
+    expect((await screen.findByRole('alert')).textContent).toContain('Your provider is still saved');
+    expect(document.querySelector('[data-provider-response]')?.textContent).toBe(
+      '403 forbidden · Request not allowed',
+    );
+  });
+
+  it('wraps a 400-character unbroken provider message without horizontal scroll and copies verbatim', async () => {
+    const longToken = 'x'.repeat(400);
+    vi.spyOn(modelsApi, 'probeSource').mockResolvedValue(answer({
+      reachable: false,
+      latency_ms: 225,
+      error: 'models.source.cooldown.server_error',
+      provider_response: {
+        reached: true,
+        http_status: 403,
+        stage: 'provider',
+        error_type: 'forbidden',
+        error_message: longToken,
+        reply_excerpt: null,
+        local_error: null,
+        elapsed_ms: 225,
+      },
+    }));
+    render(view());
+    await userEvent.click(screen.getByRole('button', { name: 'Run test' }));
+    await screen.findByRole('status');
+    const pre = document.querySelector('[data-provider-response]');
+    expect(pre).not.toBeNull();
+    const expected = `403 forbidden · ${longToken}`;
+    expect(pre?.textContent).toBe(expected);
+    expect(pre?.className).toContain('whitespace-pre-wrap');
+    expect(pre?.className).toContain('break-words');
+    expect(pre?.className).toContain('[overflow-wrap:anywhere]');
+    expect(pre?.className).toContain('min-w-0');
+    expect(pre?.className).toContain('overflow-y-auto');
+    expect(pre?.className).not.toContain('overflow-x-auto');
+    expect(pre?.className).not.toContain('whitespace-nowrap');
+
+    await userEvent.click(screen.getByRole('button', { name: 'Copy' }));
+    await waitFor(() => expect(clipboardWrite).toHaveBeenCalledWith(expected));
   });
 });

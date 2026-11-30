@@ -19,7 +19,7 @@ import type { Source, SourceProbeProviderResponse, SourceProbeResult, SourceProb
 
 type TestStatus =
   | { kind: 'result'; result: SourceProbeResult; stillCooling: boolean }
-  | { kind: 'unconfirmed'; providerResponse?: SourceProbeProviderResponse | null }
+  | { kind: 'unconfirmed'; providerResponse?: SourceProbeProviderResponse | null; fallbackError?: unknown }
   | null;
 
 const UNREACHED_STAGE_KEY: Partial<Record<SourceProbeStage, TranslationKey>> = {
@@ -58,6 +58,30 @@ function formatProviderResponse(response: SourceProbeProviderResponse, t: TFunct
   return t('settings.models.sourceTest.unreached.generic') as string;
 }
 
+function formatUnconfirmedFallback(error: unknown, t: TFunction): string | null {
+  if (error === undefined || error === null) return null;
+  const lead = t('settings.models.sourceTest.unreached.generic') as string;
+  const failure = apiFailure(error);
+  if (failure) {
+    const statusPart = failure.responseStatus !== undefined ? `HTTP ${failure.responseStatus}` : null;
+    const rawCode = failure.code?.trim() || null;
+    const redundantHttpCode = failure.responseStatus !== undefined && rawCode === `http_${failure.responseStatus}`;
+    const codePart = redundantHttpCode ? null : rawCode;
+    const rawDetail = failure.detail?.trim() || null;
+    const detailPart = rawDetail && rawDetail !== codePart ? rawDetail : null;
+    const summary = [statusPart, codePart, detailPart].filter(Boolean).join(' · ');
+    return summary ? `${lead}\n${summary}` : lead;
+  }
+  if (error instanceof Error) {
+    const message = error.message.trim();
+    return message ? `${lead}\n${message}` : lead;
+  }
+  if (typeof error === 'string' && error.trim()) {
+    return `${lead}\n${error.trim()}`;
+  }
+  return lead;
+}
+
 export const SourceTestDialog: React.FC<{
   source: Source;
   onClose: () => void;
@@ -93,18 +117,36 @@ export const SourceTestDialog: React.FC<{
           answer = await modelsApi.probeSource(latest.id, selected);
         } catch (error) {
           const failure = apiFailure(error);
-          if (failure?.code === 'source_not_found') await settlement.gone(latest.id);
-          else await settlement.unread();
+          const providerResponse = failure?.providerResponse ?? null;
+          const fallbackError = providerResponse ? undefined : error;
+          try {
+            if (failure?.code === 'source_not_found') await settlement.gone(latest.id);
+            else await settlement.unread();
+          } catch {
+            // Keep the probe failure's own diagnostics even if post-failure reconciliation throws.
+          }
           continuation.settle(ticket, () => setStatus({
             kind: 'unconfirmed',
-            providerResponse: failure?.providerResponse ?? null,
+            providerResponse,
+            fallbackError,
           }));
           return;
         }
+        const providerResponse = answer.provider_response ?? null;
         // Reconciliation, not an old dialog snapshot, owns the current identity.
         // A read this dialog cannot complete leaves the probe unconfirmed rather
         // than retrying the same read here.
-        const landing = await settlement.unread();
+        let landing: Awaited<ReturnType<typeof settlement.unread>>;
+        try {
+          landing = await settlement.unread();
+        } catch (error) {
+          continuation.settle(ticket, () => setStatus({
+            kind: 'unconfirmed',
+            providerResponse,
+            fallbackError: providerResponse ? undefined : error,
+          }));
+          return;
+        }
         const current = landing === null ? undefined : foldRegionRead<Source[], Source | undefined>(landing.sources, {
           loading: () => undefined,
           ready: (sources) => sources.find((item) => item.id === latest.id),
@@ -120,10 +162,13 @@ export const SourceTestDialog: React.FC<{
         // `reachable`, says whether this test restored the provider.
         continuation.settle(ticket, () => setStatus(matches
           ? { kind: 'result', result: answer, stillCooling: current.state.status === 'cooldown' }
-          : { kind: 'unconfirmed' }));
+          : { kind: 'unconfirmed', providerResponse }));
       });
-    } catch {
-      continuation.settle(ticket, () => setStatus({ kind: 'unconfirmed' }));
+    } catch (error) {
+      continuation.settle(ticket, () => setStatus({
+        kind: 'unconfirmed',
+        fallbackError: error,
+      }));
     } finally {
       running.current = false;
       setBusy(false);
@@ -138,7 +183,9 @@ export const SourceTestDialog: React.FC<{
       : null;
   const providerResponseText = providerResponse
     ? formatProviderResponse(providerResponse, t)
-    : null;
+    : status?.kind === 'unconfirmed'
+      ? formatUnconfirmedFallback(status.fallbackError, t)
+      : null;
   return (
     <Dialog open onOpenChange={(open) => { if (!open) onClose(); }}>
       <DialogContent closeLabel={t('common.close')}>

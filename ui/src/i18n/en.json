@@ -2798,7 +2798,7 @@
           "network": "Could not reach the provider",
           "timeout": "Request timed out before a provider response arrived",
           "credential": "No usable credential; request was not sent to the provider",
-          "engine": "Local gateway returned no provider response",
+          "engine": "Model Hub unavailable",
           "generic": "No response received from the provider"
         }
       },
