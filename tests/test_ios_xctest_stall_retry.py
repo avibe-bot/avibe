@@ -480,6 +480,102 @@ def test_selected_accepts_only_exact_split_process_assertion_continuation(extra:
         ),
         pytest.param(
             _selected_stalled_log(
+                f"{PA_PREFIX} 2026-11-30 04:17:04.478480+0000 Avibe[7636:28653] "
+                "[cfprefsd] xcodebuild: error: Failed to collect test diagnostics.",
+                "error: (null)",
+            ),
+            "independent xcodebuild error: error: (null)",
+            id="categorized-inserted-xcodebuild-driver-error",
+        ),
+        pytest.param(
+            _selected_stalled_log(
+                f"{PA_PREFIX} 2026-11-30 04:17:04.478480+0000 Avibe[7636:28653] "
+                "[cfprefsd] fatal error: separate failure",
+                "error: (null)",
+            ),
+            "independent xcodebuild error: error: (null)",
+            id="categorized-inserted-fatal-driver-error",
+        ),
+        pytest.param(
+            _selected_stalled_log(
+                f"{PA_PREFIX} 2026-11-30 04:17:04.478480+0000 Avibe[7636:28653] "
+                "[cfprefsd] error: separate failure",
+                "error: (null)",
+            ),
+            "independent xcodebuild error: error: (null)",
+            id="categorized-inserted-bare-driver-error",
+        ),
+        pytest.param(
+            _selected_stalled_log(
+                f"{PA_PREFIX} 2026-11-30 04:17:04.478480+0000 Avibe[7636:28653] [cfprefsd]",
+                "error: (null)",
+            ),
+            "independent xcodebuild error: error: (null)",
+            id="categorized-inserted-empty-body",
+        ),
+        pytest.param(
+            _selected_stalled_log(
+                f"{PA_PREFIX} 2026-11-30 04:17:04.478480+0000 Avibe[7636:28653] [cfprefsd]   ",
+                "error: (null)",
+            ),
+            "independent xcodebuild error: error: (null)",
+            id="categorized-inserted-whitespace-body",
+        ),
+        pytest.param(
+            _selected_stalled_log(
+                f"{PA_PREFIX} 2026-11-30 04:17:04.478480+0000 Avibe[7636:28653] [] WebContent[0] msg",
+                "error: (null)",
+            ),
+            "independent xcodebuild error: error: (null)",
+            id="ambiguous-empty-category-prefix",
+        ),
+        pytest.param(
+            _selected_stalled_log(
+                f"{PA_PREFIX} 2026-11-30 04:17:04.478480+0000 Avibe[7636:28653] "
+                "[bad category] WebContent[0] msg",
+                "error: (null)",
+            ),
+            "independent xcodebuild error: error: (null)",
+            id="ambiguous-spaced-category-prefix",
+        ),
+        pytest.param(
+            _selected_stalled_log(
+                f"{PA_PREFIX} 2026-11-30 04:17:04.478480+0000 Avibe[7636:28653] "
+                "[cfprefsd] [nested] xcodebuild: error: Failed to collect test diagnostics.",
+                "error: (null)",
+            ),
+            "independent xcodebuild error: error: (null)",
+            id="ambiguous-nested-bracket-prefix",
+        ),
+        pytest.param(
+            _selected_stalled_log(
+                f"{PA_PREFIX} 2026-11-30 04:17:04.478480+0000 Avibe[7636:28653] "
+                "[unclosed WebContent[0] msg",
+                "error: (null)",
+            ),
+            "independent xcodebuild error: error: (null)",
+            id="ambiguous-unclosed-bracket-prefix",
+        ),
+        pytest.param(
+            _selected_stalled_log(
+                f"{PA_PREFIX} 2026-11-30 04:17:04.478480+0000 Avibe[7636:28653] "
+                "[cfprefsd]WebContent[0] msg",
+                "error: (null)",
+            ),
+            "independent xcodebuild error: error: (null)",
+            id="ambiguous-missing-space-after-category",
+        ),
+        pytest.param(
+            _selected_stalled_log(
+                f"{PA_PREFIX} 2026-11-30 04:17:04.478480+0000 Avibe[7636:28653] "
+                "[cfprefsd]  WebContent[0] msg",
+                "error: (null)",
+            ),
+            "independent xcodebuild error: error: (null)",
+            id="ambiguous-double-space-after-category",
+        ),
+        pytest.param(
+            _selected_stalled_log(
                 SPLIT_PA_WITH_SPACE,
                 "error: (null)",
                 'error: Signing for "Avibe" requires a development team.',

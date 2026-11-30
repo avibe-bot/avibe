@@ -94,7 +94,8 @@ _SPLIT_PROCESS_ASSERTION = re.compile(
     r"0x[0-9a-f]+ - ProcessAssertion::acquireSync "
     r"Failed to acquire RBS assertion '[A-Za-z0-9 _-]+' "
     r"for process with PID=\d+,(?P<space> ?)"
-    rf"{_OSLOG_STAMP} (?P=host):\d+\] (?P<body>\S.*)$"
+    rf"{_OSLOG_STAMP} (?P=host):\d+\] "
+    r"(?:\[(?P<category>[A-Za-z0-9._-]+)\] )?(?P<body>[^\[\]\s].*)$"
 )
 ARTIFACT = "ios-simulator-stall"
 _RESTARTED = "Restarting after unexpected exit, crash, or test timeout"
