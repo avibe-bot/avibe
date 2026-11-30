@@ -605,8 +605,11 @@ Additional rules:
   resolution). A missed, stale, mismatched, failed, or slow (any
   attempt ≥250 ms) control clears recovery evidence, not public quality
   reporting. Both public outage and tail-latency decisions use only the
-  origin-fast windows, including degradation in the last two batches after
-  discounting the worst observed origin time and the longest unsampled interval.
+  origin-fast windows. On the public leg, admission measures only the time from
+  a witnessed completed HTTPS GET write to response headers (or a timeout waiting
+  for those headers). DNS, proxy/TLS setup, missing attempts and unwitnessed
+  response phases are diagnostic only. The last two batches must still be bad
+  after discounting the worst origin time and the longest unsampled interval.
   Missing metrics alone do not prove that a connector needs replacing; confirmed
   registration loss can be retried with a fast origin if a public resolver stalls.
   `QualityEvaluator.automatic_decision` owns the admission evidence:

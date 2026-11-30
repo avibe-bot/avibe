@@ -318,7 +318,7 @@ def test_network_return_starts_candidate_within_cap_plus_tick(monkeypatch, tmp_p
     (8, 'transient', None), (8, 'slow', 'tail_latency'), (8, 'outage', 'availability'),
     (8, 'outage_without_metrics', 'availability'), (8, 'mismatched_origin', None),
     (8, 'http_rejected', None), (8, 'past_origin_errors', None), (8, 'unknown_registration', None),
-    (8, 'automatic_off', None), (8, 'dns_failure', None),
+    (8, 'automatic_off', None), (8, 'dns_failure', None), (8, 'slow_setup', None), (8, 'unwitnessed_200', None),
 ])
 def test_busy_origin_vs_bad_route(monkeypatch, tmp_path, origin_ms, remote_mode, expected):
     """Drive the real monitor, both probe workers and admission; no sockets or processes."""
@@ -365,9 +365,12 @@ def test_busy_origin_vs_bad_route(monkeypatch, tmp_path, origin_ms, remote_mode,
             if remote_mode == 'dns_failure':
                 raise remote_access.requests.ConnectionError('could not resolve') from socket.gaierror()
             if remote_mode in {'outage', 'outage_without_metrics', 'mismatched_origin', 'automatic_off'}:
-                raise tunnel_quality._HealthResponseTimeout()
+                raise tunnel_quality._HealthResponseTimeout(3150)
             slow = remote_mode == 'slow' or (remote_mode == 'transient' and clock.now == epoch + 150)
-            clock.duration += 1.2 if slow else .08
+            response_ms = 1200 if slow else 5
+            clock.duration += response_ms / 1000 + (1.2 if remote_mode in {'slow_setup', 'unwitnessed_200'} else 0)
+            if remote_mode != 'unwitnessed_200':
+                return SimpleNamespace(status_code=200, close=lambda: None, raw=SimpleNamespace(_avibe_health_response_ms=response_ms))
         return Response()
 
     class Worker:
@@ -430,36 +433,47 @@ def test_busy_origin_vs_bad_route(monkeypatch, tmp_path, origin_ms, remote_mode,
         assert all(b[0] - a[0] >= 15 for a, b in zip(starts, starts[1:]))
 
 
-@pytest.mark.parametrize('phase', ['tls', 'headers'])
+@pytest.mark.parametrize('phase', ['tls', 'headers', 'slow_setup', 'slow_response'])
 def test_https_adapter_requires_completed_http_write(monkeypatch, phase):
     """The real Requests adapter calls both a TLS and a response wait ReadTimeout."""
+    from io import BytesIO
+    from urllib3.response import HTTPResponse
     writes = []
+    clock = Clock()
+    monkeypatch.setattr(tunnel_quality, 'time', clock)
     def connect(conn):
         if phase == 'tls':
             raise TimeoutError('handshake')
+        clock.now += 1.2 if phase == 'slow_setup' else .005
         conn.is_verified = True
         conn.sock = SimpleNamespace(settimeout=lambda _: None, sendall=writes.append,
                                     gettimeout=lambda: 1, close=lambda: None)
 
-    def timeout(*args, **kwargs):
-        raise TimeoutError('response headers')
+    def receive_headers(*args, **kwargs):
+        clock.now += 1.2 if phase == 'slow_response' else .005
+        if phase == 'headers':
+            raise TimeoutError('response headers')
+        return HTTPResponse(body=BytesIO(b'{}'), status=200, preload_content=False)
 
     monkeypatch.setattr(socket, 'getaddrinfo', lambda *a: pytest.fail('unexpected DNS'))
     monkeypatch.setattr(socket, 'socket', lambda *a: pytest.fail('unexpected socket'))
     monkeypatch.setattr(tunnel_quality.HTTPSConnection, 'connect', connect)
-    monkeypatch.setattr(tunnel_quality.HTTPSConnection, 'getresponse', timeout)
+    monkeypatch.setattr(tunnel_quality.HTTPSConnection, 'getresponse', receive_headers)
     with remote_access._public_probe_session() as session:
         session.trust_env = False
         sample = tunnel_quality.probe_request_path(session, 'https://fixture.invalid/health', attempts=1)
-    assert sample.successes == (False,)
+    assert sample.successes == (phase.startswith('slow_'),)
     assert sample.diagnostic_only is (phase == 'tls')
-    assert (b'GET /health HTTP/1.1' in b''.join(writes)) is (phase == 'headers')
+    assert (b'GET /health HTTP/1.1' in b''.join(writes)) is (phase != 'tls')
+    if phase.startswith('slow_'):
+        assert sample.latency_ms == (1205,)
+        assert sample.response_ms == pytest.approx((5 if phase == 'slow_setup' else 1200,), abs=.01)
 
 
 def test_relative_tail_explained_by_origin_is_not_route_evidence():
     window = tunnel_quality.MatchedRouteWindow()
     for tick in range(0, 180, 15):
-        public = tunnel_quality.RequestPathSample(tick, (285,) * 3, (True,) * 3, tick, tick + 1)
+        public = tunnel_quality.RequestPathSample(tick, (285,) * 3, (True,) * 3, tick, tick + 1, response_ms=(285,) * 3)
         origin = tunnel_quality.RequestPathSample(tick, (225,) * 4, (True,) * 4, tick, tick + 1.1)
         assert window.observe('active', public, origin, now=tick + 15)
     # 65 ms baseline = 60 ms route + 5 ms origin. Only the origin changed.

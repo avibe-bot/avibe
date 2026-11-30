@@ -63,6 +63,8 @@ class RequestPathSample:
     window_end: float | None = None
     blind_ms: float = 0.0
     diagnostic_only: bool = False
+    # Timed inside the instrumented HTTPS connection, never derived from total GET time.
+    response_ms: tuple[float, ...] = ()
 
 
 def fast_origin(sample: RequestPathSample | None, now: float) -> bool:
@@ -85,7 +87,8 @@ class MatchedRouteWindow:
         if context != self.context:
             self.samples.clear()
             self.context = context
-        if not (public and not public.diagnostic_only and origin and fast_origin(origin, now) and public.window_start == origin.window_start
+        if not (public and not public.diagnostic_only and public.successes and len(public.response_ms) == len(public.successes)
+                and origin and fast_origin(origin, now) and public.window_start == origin.window_start
                 and public.window_end is not None and origin.window_end is not None
                 and origin.window_end >= public.window_end and origin.blind_ms < 350):
             self.samples.clear()
@@ -93,7 +96,7 @@ class MatchedRouteWindow:
         # Explain away the entire observed origin delay and the largest unsampled
         # interval before comparing to the *full* historical public baseline.
         allowance = max(origin.latency_ms) + origin.blind_ms
-        adjusted = RequestPathSample(public.sampled_at, tuple(max(0, x - allowance) for x in public.latency_ms),
+        adjusted = RequestPathSample(public.sampled_at, tuple(max(0, x - allowance) for x in public.response_ms),
                                      public.successes, public.window_start)
         self.samples.append((public, adjusted))
         while self.samples and now - self.samples[0][0].window_start > REQUEST_PATH_WINDOW_SECONDS:
@@ -221,17 +224,21 @@ class _HealthResponseTimeout(Exception):
 
 class _HealthConnection(HTTPSConnection):
     def request(self, method, url, *args, **kwargs):
-        self._health_sent = False
+        self._health_sent_at = None
         super().request(method, url, *args, **kwargs)
-        self._health_sent = method == 'GET' and url == '/health'
+        if method == 'GET' and url == '/health':
+            self._health_sent_at = time.perf_counter()
 
     def getresponse(self):
         try:
-            return super().getresponse()
+            response = super().getresponse()
         except TimeoutError as exc:
-            if self._health_sent:
-                raise _HealthResponseTimeout from exc
+            if self._health_sent_at is not None:
+                raise _HealthResponseTimeout(1000 * (time.perf_counter() - self._health_sent_at)) from exc
             raise
+        if self._health_sent_at is not None:
+            response._avibe_health_response_ms = 1000 * (time.perf_counter() - self._health_sent_at)
+        return response
 
 
 class _HealthPool(HTTPSConnectionPool):
@@ -272,6 +279,7 @@ def probe_request_path(
     latency_values: list[float] = []
     successes: list[bool] = []
     diagnostic_only = False
+    response_ms = []
     for _ in range(max(1, attempts)):
         started_at = time.perf_counter()
         success = False
@@ -284,9 +292,12 @@ def probe_request_path(
             )
             success = 200 <= response.status_code < 300
             diagnostic_only |= not success
+            observed = getattr(getattr(response, 'raw', None), '_avibe_health_response_ms', None)
+            if observed is not None:
+                response_ms.append(observed)
             response.close()
-        except _HealthResponseTimeout:
-            pass  # Positive witness from the adapter, after the GET was sent.
+        except _HealthResponseTimeout as exc:
+            response_ms.append(exc.args[0])
         except requests.RequestException:
             # Even Requests' ReadTimeout can mean a pre-request TLS handshake
             # timeout. Unknown phases, DNS, proxy and setup errors are diagnostic.
@@ -298,6 +309,7 @@ def probe_request_path(
         latency_ms=tuple(latency_values),
         successes=tuple(successes),
         diagnostic_only=diagnostic_only,
+        response_ms=tuple(response_ms),
     )
 
 
@@ -358,7 +370,8 @@ class BackgroundRequestPathProbe:
         return RequestPathSample(time.time(), tuple(latencies + [self._timeout * 1000] * missing),
                                  tuple(successes + [False] * missing), self._window_start,
                                  self._started_at + min(elapsed, self._budget),
-                                 diagnostic_only=bool(missing) or any(sample.diagnostic_only for sample in self._samples))
+                                 diagnostic_only=bool(missing) or any(sample.diagnostic_only for sample in self._samples),
+                                 response_ms=tuple(v for sample in self._samples for v in sample.response_ms))
 
     def pending(self, tick: float) -> bool:
         with self._lock:
