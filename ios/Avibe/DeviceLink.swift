@@ -298,6 +298,8 @@ enum DeviceChannelPath: String {
     case claim = "/api/device/v1/requests/claim"
     case progress = "/api/device/v1/requests/progress"
     case result = "/api/device/v1/requests/result"
+    /// Health's signed approval, consumed by the instance (#4510 D7, part b).
+    case consent = "/api/device/v1/requests/consent"
     /// Health's days, recent or history, under its grant (#4510 D7).
     case healthDays = "/api/device/v1/health/days"
 

@@ -75,6 +75,7 @@ final class DeviceRequestsTests: XCTestCase {
     }
 
     private var route: DeviceChannelRoute = .normal
+    private static let displayID = "fedcba9876543210fedcba9876543210"
 
     private func makeLoop(handler: RecordingHandler?? = nil) -> DeviceRequestLoop {
         let handler: RecordingHandler? = handler ?? RecordingHandler()
@@ -108,6 +109,8 @@ final class DeviceRequestsTests: XCTestCase {
             "deadline_at": "2026-11-30T10:00:00Z", "lease_expires_at": "2026-11-30T08:00:00Z",
             "args": ["title": "Stretch", "fire_at": "2026-11-30T09:00:00Z", "time_zone": "Asia/Shanghai"],
         ]
+        // Health's connect names the decision it asks to show.
+        if operation == "health.connect" { body["display_id"] = Self.displayID }
         // By default a create's item is its request ID; Health has none.
         switch item {
         case .none: body["item_id"] = operation.hasPrefix("health.") ? NSNull() : id
@@ -267,6 +270,36 @@ final class DeviceRequestsTests: XCTestCase {
         try await eventually { self.channel.requests.last?.body?["exclude"] as? [String] == ["lease-1"] }
         clock = clock.addingTimeInterval(DeviceRequestLoop.heldBackSeconds + 1)
         try await eventually { self.channel.requests.last?.body?["exclude"] as? [String] == [] }
+    }
+
+    func testOnlyAHealthConnectCarriesItsDisplayID() throws {
+        let link = try use()
+        let connect = try XCTUnwrap(DeviceRequestClaim.parse(
+            claimBody(id: "dreq_0123456789abcdef0123456789abcdef", operation: "health.connect"), link: link
+        ))
+        XCTAssertEqual(connect.displayID, Self.displayID)
+        // Required there, exactly 32 lowercase hex.
+        var missing = claimBody(operation: "health.connect")
+        missing["display_id"] = nil
+        XCTAssertNil(DeviceRequestClaim.parse(missing, link: link))
+        for bad in ["", "FEDCBA9876543210FEDCBA9876543210", "fedcba98765432", String(repeating: "f", count: 33), "g" + String(repeating: "f", count: 31)] {
+            var body = claimBody(operation: "health.connect")
+            body["display_id"] = bad
+            XCTAssertNil(DeviceRequestClaim.parse(body, link: link), bad)
+        }
+        var number = claimBody(operation: "health.connect")
+        number["display_id"] = 7
+        XCTAssertNil(DeviceRequestClaim.parse(number, link: link))
+        var null = claimBody(operation: "health.connect")
+        null["display_id"] = NSNull()
+        XCTAssertNil(DeviceRequestClaim.parse(null, link: link))
+        // Refused on every other operation.
+        for operation in ["health.refresh", "alarm.create", "alarm.cancel", "reminder.create", "reminder.cancel"] {
+            var body = claimBody(operation: operation)
+            body["display_id"] = Self.displayID
+            XCTAssertNil(DeviceRequestClaim.parse(body, link: link), operation)
+            XCTAssertNil(try XCTUnwrap(DeviceRequestClaim.parse(claimBody(operation: operation), link: link)).displayID)
+        }
     }
 
     func testALeaseHandedBackIsNotAskedForAgainAtOnce() async throws {
@@ -1159,6 +1192,143 @@ final class DeviceRequestsTests: XCTestCase {
         XCTAssertEqual(loop.health(accountID: "account-1", instanceID: "instance-1")?.history?["oldest"] as? String, "2025-01-01")
         XCTAssertEqual(Set(told), ["instance-1", "instance-2"])
     }
+
+    // MARK: Health consent
+
+    private func connectClaim(_ loop: DeviceRequestLoop, lease: String = "lease-c") throws -> DeviceRequestClaim {
+        try XCTUnwrap(DeviceRequestClaim.parse(
+            claimBody(id: "dreq_0123456789abcdef0123456789abcdef", operation: "health.connect", lease: lease),
+            link: try use()
+        ))
+    }
+
+    func testAConsentGoesOverTheClaimsLinkWithExactlyItsFourFields() async throws {
+        let loop = makeLoop()
+        let grant = "0123456789abcdef0123456789abcdef"
+        channel.respond = { request in
+            request.path == .consent
+                ? DeviceChannelResponse(status: 200, body: ["grant_id": grant], retryAfter: nil) : Self.ordinary(request)
+        }
+        let claim = try connectClaim(loop)
+        let outcome = await loop.reporter.consent(claim, metrics: ["steps", "sleep"], approval: "approval-1")
+        XCTAssertEqual(outcome, .granted(grantID: grant))
+        let sent = try XCTUnwrap(channel.requests.first { $0.path == .consent })
+        XCTAssertEqual(sent.origin, one)
+        XCTAssertEqual(sent.bearer, bearerOne)
+        XCTAssertEqual(sent.method, "POST")
+        XCTAssertEqual(Set((sent.body ?? [:]).keys), ["id", "lease_token", "metrics", "approval"])
+        XCTAssertEqual(sent.body?["id"] as? String, claim.id)
+        XCTAssertEqual(sent.body?["lease_token"] as? String, "lease-c")
+        XCTAssertEqual(sent.body?["metrics"] as? [String], ["steps", "sleep"])
+        XCTAssertEqual(sent.body?["approval"] as? String, "approval-1")
+    }
+
+    func testAConsentIsOnlyForAHealthConnectOnItsOwnCurrentLink() async throws {
+        let loop = makeLoop()
+        let refresh = try XCTUnwrap(DeviceRequestClaim.parse(claimBody(operation: "health.refresh"), link: try use()))
+        let none = await loop.reporter.consent(refresh, metrics: ["steps"], approval: "a")
+        XCTAssertEqual(none, .unavailable)
+        // Another account, or a link replaced meanwhile: nothing is sent.
+        let claim = try connectClaim(loop)
+        account = "account-2"
+        let other = await loop.reporter.consent(claim, metrics: ["steps"], approval: "a")
+        XCTAssertEqual(other, .unavailable)
+        account = "account-1"
+        links.signedOut()
+        let ended = await loop.reporter.consent(claim, metrics: ["steps"], approval: "a")
+        XCTAssertEqual(ended, .unavailable)
+        XCTAssertTrue(channel.requests.filter { $0.path == .consent }.isEmpty)
+    }
+
+    func testAConsentAnswerIsToldApart() async throws {
+        let loop = makeLoop()
+        let claim = try connectClaim(loop)
+        func answer(_ status: Int, _ body: [String: Any]?) async -> DeviceConsentOutcome {
+            channel.respond = { request in
+                request.path == .consent ? DeviceChannelResponse(status: status, body: body, retryAfter: nil) : Self.ordinary(request)
+            }
+            clock = clock.addingTimeInterval(7_200)
+            return await loop.reporter.consent(claim, metrics: ["steps"], approval: "a")
+        }
+        let typed: (String) -> [String: Any] = { ["ok": false, "code": $0] }
+        let changed = await answer(409, typed("source_changed"))
+        XCTAssertEqual(changed, .sourceChanged)
+        let linkChanged = await answer(409, typed("link_changed"))
+        XCTAssertEqual(linkChanged, .linkChanged)
+        let other = await answer(409, typed("request_terminal"))
+        XCTAssertEqual(other, .refused)
+        let gone = await answer(404, typed("request_not_found"))
+        XCTAssertEqual(gone, .refused)
+        // A bare 409 (not the instance's typed word) decides nothing.
+        let bare = await answer(409, nil)
+        XCTAssertEqual(bare, .unavailable)
+        // A grant that is not 128-bit hex is no answer.
+        let bad = await answer(200, ["grant_id": "NOT-HEX"])
+        XCTAssertEqual(bad, .unavailable)
+        let none = await answer(200, [:])
+        XCTAssertEqual(none, .unavailable)
+        let busy = await answer(503, typed("proof_unavailable"))
+        XCTAssertEqual(busy, .unavailable)
+    }
+
+    func testAConsentAnswerThatRefusesTheLinkIsTheLoopsToHandle() async throws {
+        let loop = makeLoop()
+        let claim = try connectClaim(loop)
+        channel.respond = { request in
+            request.path == .consent
+                ? DeviceChannelResponse(status: 426, body: ["ok": false, "code": "contract_unsupported"], retryAfter: nil)
+                : Self.ordinary(request)
+        }
+        let outcome = await loop.reporter.consent(claim, metrics: ["steps"], approval: "a")
+        XCTAssertEqual(outcome, .unavailable)
+        XCTAssertTrue(loop.isStopped("instance-1"))
+    }
+
+    func testAnOvertakenDecisionIsClaimedAgainAsNewNeverHeldBack() async throws {
+        var handled: [String] = []
+        let handler = ClosureHandler(operations: [.healthConnect]) { claim, reporter in
+            handled.append(claim.leaseToken)
+            if handled.count == 1 { reporter.claimAgain(claim) }
+        }
+        let loop = makeLoop(handler: nil)
+        loop.register(handler)
+        var served = 0
+        var excluded: [[String]] = []
+        channel.respond = { request in
+            guard request.path == .claim else { return Self.ordinary(request) }
+            served += 1
+            excluded.append(request.body?["exclude"] as? [String] ?? [])
+            // The exact request, with a fresh lease each time it is asked for.
+            guard served <= 2, request.body?["request_id"] != nil || served == 1 else {
+                return DeviceChannelResponse(status: 200, body: ["requests": []], retryAfter: nil)
+            }
+            var body = self.claimBody(
+                id: "dreq_0123456789abcdef0123456789abcdef", operation: "health.connect", lease: "lease-\(served)"
+            )
+            body["display_id"] = served == 1 ? Self.displayID : "00000000000000000000000000000001"
+            return DeviceChannelResponse(status: 200, body: ["requests": [body]], retryAfter: nil)
+        }
+        loop.refresh()
+        try await eventually { handled.count == 2 }
+        XCTAssertEqual(handled, ["lease-1", "lease-2"])
+        let exact = try XCTUnwrap(channel.requests.filter { $0.path == .claim }.dropFirst().first)
+        XCTAssertEqual(exact.body?["request_id"] as? String, "dreq_0123456789abcdef0123456789abcdef")
+        XCTAssertEqual(exact.body?["wait_seconds"] as? Int, 0)
+        XCTAssertFalse((exact.body?["exclude"] as? [String] ?? []).contains("lease-1"), "the handed-back lease is not excluded")
+        XCTAssertTrue((try? results.load())?.isEmpty ?? false, "nothing was settled")
+    }
+}
+
+/// A handler that is a closure.
+@MainActor
+final class ClosureHandler: DeviceRequestHandling {
+    let operations: Set<DeviceRequestOperation>
+    private let body: @MainActor (DeviceRequestClaim, DeviceRequestReporter) async -> Void
+    init(operations: Set<DeviceRequestOperation>, body: @escaping @MainActor (DeviceRequestClaim, DeviceRequestReporter) async -> Void) {
+        self.operations = operations
+        self.body = body
+    }
+    func handle(_ claim: DeviceRequestClaim, reporter: DeviceRequestReporter) async { await body(claim, reporter) }
 }
 
 /// Settles through the loop's reporter, as a handler does.
