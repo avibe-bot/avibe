@@ -67,6 +67,24 @@
 //! so silence alone proves nothing; the weak reference and the stream decide.
 //! A hidden control view that is not retired must keep its WKWebView and its
 //! event stream and still run script; its ping counts are printed.
+// The Show window's native title bar, compiled in from its source file as the
+// Show probe does: the library does not export it.
+#[cfg(target_os = "macos")]
+#[path = "../src/macos_show_titlebar.rs"]
+#[allow(dead_code)]
+mod macos_show_titlebar;
+
+// This probe has no App Lock owner; a title-bar press here is never deferred.
+#[cfg(target_os = "macos")]
+mod app_lock {
+    pub enum EntryKind {
+        Command,
+    }
+    pub fn defer_kind(_: &tauri::AppHandle, _: EntryKind, _: impl FnOnce(&tauri::AppHandle) + Send + 'static) -> bool {
+        false
+    }
+}
+
 use std::{
     collections::HashMap,
     io::{Read, Write},
@@ -346,17 +364,34 @@ fn brought_forward(window: &WebviewWindow, what: &str) -> native::Keyboard {
     keyboard
 }
 
-/// Builds a window as `app_windows.rs` builds an app window, from this thread
-/// and not the main one, gives it the shell's step or not, navigates it and
-/// brings it forward in the shell's order, then types one key. Returns
-/// whether the page heard it.
+/// What the shell does to a new app window between building it and loading
+/// its page.
 #[cfg(target_os = "macos")]
-fn typed_key_reaches_page(app: &AppHandle, label: &str, step: bool, address: SocketAddr, seen: &Shared) -> bool {
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    /// Nothing: the app before the shell gave a new window's page the keyboard.
+    WithoutStep,
+    /// The shell's step: Terminal, Editor, Files.
+    App,
+    /// The step, then the Show window's native title bar, which sets the
+    /// window's style mask: the shell's order for a Show.
+    Show,
+    /// The title bar, then the step: not the shell's order; for the record.
+    ShowStepLast,
+}
+
+/// Builds a window as `app_windows.rs` builds an app window, from this thread
+/// and not the main one, does what the shell does to it before its page
+/// loads, navigates it and brings it forward in the shell's order, then types
+/// one key. Returns whether the page heard it.
+#[cfg(target_os = "macos")]
+fn typed_key_reaches_page(app: &AppHandle, label: &str, kind: Kind, address: SocketAddr, seen: &Shared) -> bool {
     use avibe_desktop_lib::macos_first_responder::give_to_page;
-    let what = if step {
-        "an app window as the shell builds it"
-    } else {
-        "the same window without the shell's step"
+    let what = match kind {
+        Kind::WithoutStep => "an app window without the shell's step",
+        Kind::App => "an app window as the shell builds it",
+        Kind::Show => "a Show window as the shell builds it (the step, then its title bar)",
+        Kind::ShowStepLast => "a Show window with its title bar first and the step after",
     };
     let window = WebviewWindowBuilder::new(app, label, WebviewUrl::External("about:blank".parse().unwrap()))
         .title("Avibe")
@@ -374,13 +409,25 @@ fn typed_key_reaches_page(app: &AppHandle, label: &str, step: bool, address: Soc
         .on_page_load(|_, _| {})
         .build()
         .unwrap();
-    if step {
-        give_to_page(&window);
+    let destination: tauri::Url = format!("http://{address}/keys/{label}").parse().unwrap();
+    let title_bar = || {
+        let labels = ["Annotate", "Open Chat", "Share", "Open in Browser"].map(str::to_owned);
+        macos_show_titlebar::install(&window, labels, destination.clone(), |_| {});
+    };
+    match kind {
+        Kind::WithoutStep => {}
+        Kind::App => give_to_page(&window),
+        Kind::Show => {
+            give_to_page(&window);
+            title_bar();
+        }
+        Kind::ShowStepLast => {
+            title_bar();
+            give_to_page(&window);
+        }
     }
     let started = now();
-    window
-        .navigate(format!("http://{address}/keys/{label}").parse().unwrap())
-        .unwrap();
+    window.navigate(destination.clone()).unwrap();
     wait_for(&format!("{label} to load"), Duration::from_secs(20), || {
         pings_since(seen, &format!("{label}-loaded"), started) >= 1
     });
@@ -394,7 +441,13 @@ fn typed_key_reaches_page(app: &AppHandle, label: &str, step: bool, address: Soc
     let keyboard = native::keyboard(&window);
     let typed = now();
     native::type_key(&window);
-    std::thread::sleep(Duration::from_millis(1500));
+    // A key that reaches the page is counted as soon as its report arrives;
+    // one that does not is given this long to arrive anyway. Who holds the
+    // keyboard decides which it is, not the wait: tao's view consumes the key.
+    let deadline = Instant::now() + Duration::from_secs(if keyboard.in_page { 10 } else { 2 });
+    while pings_since(seen, &format!("{label}-key"), typed) == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
     let heard = pings_since(seen, &format!("{label}-key"), typed);
     println!(
         "{what}: key window {}, first responder {} (the web view: {}); the document had focus {} times since it loaded; one key typed, the page heard {heard}",
@@ -866,8 +919,13 @@ fn main() {
                     println!("item 4: at unlock the keyboard goes back to its holder if that is a view put into the window, and to the window's one page otherwise");
 
                     // A typed key, in the shell's order of calls.
-                    let without = typed_key_reaches_page(&handle, "typed-without", false, address, &seen);
-                    let with = typed_key_reaches_page(&handle, "typed-with", true, address, &seen);
+                    let without = typed_key_reaches_page(&handle, "typed-without", Kind::WithoutStep, address, &seen);
+                    let with = typed_key_reaches_page(&handle, "typed-with", Kind::App, address, &seen);
+                    // The two orders for a Show window are read before anything is judged.
+                    let show = typed_key_reaches_page(&handle, "typed-show", Kind::Show, address, &seen);
+                    let show_step_last =
+                        typed_key_reaches_page(&handle, "typed-show-last", Kind::ShowStepLast, address, &seen);
+                    println!("a Show window hears the typed key: {show} in the shell's order, {show_step_last} with the step after the title bar");
                     assert!(
                         !without,
                         "a window without the shell's step heard the typed key: this case no longer tells the step apart"
