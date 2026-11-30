@@ -333,7 +333,7 @@ Authentication:
 | 403 | `device_revoked` | Stop sync |
 | 403 | `instance_not_eligible` | Instance shared or no longer owned; stop sync |
 | 409 | `stale_seq` | Discard this upload |
-| 409 | `claim_mismatch` | Discard result |
+| 409 | `claim_mismatch` | Keep the result; send it again on its own retry floor (a lease mismatch settles nothing) |
 | 410 | `request_terminal` | Discard result |
 | 422 | `invalid_payload` / `incomplete_window` | Implementation defect; do not retry in a loop |
 | 426 | `contract_unsupported` | Ask user to update app |
