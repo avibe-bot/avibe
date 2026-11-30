@@ -457,6 +457,7 @@ final class HealthSyncCoordinator: ObservableObject {
     func accountEvent(_ event: HealthAccountEvent) {
         switch event {
         case .signedOut(let explicit):
+            HealthConsentJournal.clear(in: directory)
             if startupBindingUntrusted && !explicit {
                 guard protectedDataAvailable() else { return }
                 startupBindingUntrusted = false
@@ -464,8 +465,11 @@ final class HealthSyncCoordinator: ObservableObject {
             _ = beginCleanup(unregister: true)
         case .authorizationUnavailable:
             guard !cleanupPending else { return }
-            if connecting != nil, connectionAttempt?.preservesConnection != true { _ = beginCleanup(unregister: true) }
-            else { pauseAuthority() }
+            // A consent over the device link only pauses: what is here (its
+            // credentials, queued uploads, sync state) survives.
+            if connecting != nil, connectionAttempt?.preservesConnection != true, !linkConnecting {
+                _ = beginCleanup(unregister: true)
+            } else { pauseAuthority() }
         case .authenticated(let accountID, let instances):
             if startupBindingUntrusted {
                 guard protectedDataAvailable() else { return }
@@ -522,9 +526,14 @@ final class HealthSyncCoordinator: ObservableObject {
         }
     }
 
+    /// A `health.connect` over the device link is under way.
+    private var linkConnecting = false
+
     private func pauseAuthority() {
         authorizationPaused = true
         epoch = UUID()
+        // An interrupted link consent ends its sheet; its work finds the epoch gone.
+        if linkConnecting { answerConsent(false) }
         if let attempt = connectionAttempt, attempt.preservesConnection {
             // An interrupted expansion retires only its foreground attempt.
             // Existing credentials, approval intent and durable uploads survive.
@@ -906,7 +915,10 @@ final class HealthSyncCoordinator: ObservableObject {
         retryTask = nil
     }
 
-    func logout() async { await stopLocal(unregister: true) }
+    func logout() async {
+        HealthConsentJournal.clear(in: directory)
+        await stopLocal(unregister: true)
+    }
 
     // MARK: Binding ticket (the Devices page's proof)
 
@@ -2494,7 +2506,9 @@ final class HealthSyncCoordinator: ObservableObject {
         }
         let attempt = UUID()
         connecting = attempt
+        linkConnecting = true
         defer {
+            linkConnecting = false
             if connecting == attempt { connecting = nil }
             resumeAuthorizedConnection()
         }
@@ -2513,7 +2527,10 @@ final class HealthSyncCoordinator: ObservableObject {
         var withdrawn = false
         let timer = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(max(0, request.expiresAt.timeIntervalSince(self?.now() ?? Date()))))
-            guard !Task.isCancelled, let self, self.consent?.id == sheet.id else { return }
+            // Still waiting for the answer: the sheet is up, or allowed and not
+            // yet dismissed.
+            guard !Task.isCancelled, let self,
+                  self.consent?.id == sheet.id || self.approvedConsentID == sheet.id else { return }
             withdrawn = true
             self.answerConsent(false)
         }

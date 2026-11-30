@@ -4069,6 +4069,63 @@ final class HealthSyncTests: XCTestCase {
         XCTAssertFalse(fixture.coordinator.consentInProgress)
     }
 
+    /// Allowed but not yet dismissed: the deadline still releases the connect.
+    @MainActor
+    func testTheDeadlineStillReleasesAnAllowedSheetThatIsNotDismissed() async throws {
+        let fixture = try coordinatorFixture()
+        fixture.coordinator.accountIDProvider = { "account-1" }
+        let probe = LinkProbe()
+        let task = Task { @MainActor in
+            await fixture.coordinator.connectOnLink(
+                self.linkRequest(origin: fixture.origin.serialized, lasts: 0.4), hooks: self.linkHooks(probe)
+            )
+        }
+        try await eventually { fixture.coordinator.consent != nil }
+        fixture.coordinator.answerConsent(true, afterDismissal: true)
+        let outcome = await task.value
+        XCTAssertTrue(isLeave(outcome))
+        XCTAssertTrue(probe.asked.isEmpty)
+        XCTAssertFalse(fixture.coordinator.consentInProgress)
+    }
+
+    /// An account authorization lapse during a consent pauses; the device that
+    /// is here, its credentials and its state, survive.
+    @MainActor
+    func testAnAuthorizationLapseDuringAConsentKeepsTheExistingDevice() async throws {
+        let fixture = try coordinatorFixture(savedIdentity: true)
+        fixture.coordinator.accountIDProvider = { "account-1" }
+        await fixture.coordinator.channelManifest(
+            accountID: "account-1", instanceID: "instance-1", origin: fixture.origin.serialized, link: "dev_1#3",
+            grantID: Self.linkGrant, history: nil
+        )
+        try await eventually { fixture.coordinator.linkedDevice?.deviceID == "device-1" }
+        try await eventually { (try? HealthDeviceStore(directory: fixture.directory).state.channelFreshWindowOwed) == nil }
+        let probe = LinkProbe()
+        let task = Task { @MainActor in
+            await fixture.coordinator.connectOnLink(self.linkRequest(origin: fixture.origin.serialized), hooks: self.linkHooks(probe))
+        }
+        try await eventually { fixture.coordinator.consent != nil }
+        fixture.coordinator.accountEvent(.authorizationUnavailable)
+        let outcome = await task.value
+        XCTAssertTrue(isLeave(outcome))
+        XCTAssertNil(fixture.coordinator.consent)
+        XCTAssertTrue(probe.asked.isEmpty)
+        XCTAssertEqual(fixture.credentials.identity?.credential, "memory-only")
+        XCTAssertEqual(try HealthDeviceStore(directory: fixture.directory).state.committedDeviceID, "device-1")
+        XCTAssertEqual(try HealthDeviceStore(directory: fixture.directory).state.channelGrant, Self.linkGrant)
+    }
+
+    /// Signing out removes a consent record left behind by an unanswered one.
+    @MainActor
+    func testSignOutRemovesAnUnansweredConsentsRecord() async throws {
+        let fixture = try coordinatorFixture()
+        fixture.coordinator.accountIDProvider = { "account-1" }
+        _ = try await runConnect(fixture, linkRequest(origin: fixture.origin.serialized), linkHooks(LinkProbe(), consent: .unavailable))
+        XCTAssertNotNil(HealthConsentJournal.read(in: fixture.directory))
+        await fixture.coordinator.logout()
+        XCTAssertNil(HealthConsentJournal.read(in: fixture.directory))
+    }
+
     /// The grant is assigned, then the manifest asked for, then the recent
     /// window sent; and the receipt waits for the window's ACK.
     @MainActor
