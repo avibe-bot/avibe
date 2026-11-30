@@ -114,6 +114,17 @@ struct HealthLinkHooks {
     let isOpen: @MainActor () -> Bool
 }
 
+/// The first of several results for a continuation; later ones are ignored.
+@MainActor
+private final class FirstResult<T> {
+    private var continuation: CheckedContinuation<T?, Never>?
+    init(_ continuation: CheckedContinuation<T?, Never>) { self.continuation = continuation }
+    func finish(_ value: T?) {
+        continuation?.resume(returning: value)
+        continuation = nil
+    }
+}
+
 /// One live setup owns its deadline and every late callback. This is not a
 /// second device identity: provisional credentials never publish authorization.
 @MainActor
@@ -2546,17 +2557,32 @@ final class HealthSyncCoordinator: ObservableObject {
             return .receipt(Self.failedReceipt(request.metrics, code: "user_declined"))
         }
         let frozen = sheet.displayID ?? displayID
-        // 2. The system's authorization (not evidence that reads were granted).
-        do {
-            reader.configure(metrics: request.metrics)
-            defer { reader.configure(metrics: confirmedMetrics) }
-            try await reader.authorize()
-        } catch {
-            guard current() else { return .leave }
+        // 2. The system's authorization (not evidence that reads were granted),
+        // within the request's own time: a system sheet left unanswered
+        // releases this connect when the request ends, and what the system
+        // answers later is ignored.
+        reader.configure(metrics: request.metrics)
+        let authorization: Result<Void, Error>? = await withCheckedContinuation { continuation in
+            let first = FirstResult(continuation)
+            Task { @MainActor [reader] in
+                do {
+                    try await reader.authorize()
+                    first.finish(.success(()))
+                } catch {
+                    first.finish(.failure(error))
+                }
+            }
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(max(0, request.expiresAt.timeIntervalSince(self?.now() ?? Date()))))
+                first.finish(nil)
+            }
+        }
+        reader.configure(metrics: confirmedMetrics)
+        guard current(), let authorization else { return .leave }
+        if case .failure(let error) = authorization {
             failed()
             return .receipt(Self.failedReceipt(request.metrics, code: Self.phoneCode(error)))
         }
-        guard current() else { return .leave }
         // 3. The page's signed approval of the frozen decision.
         guard let pageAnswer = await hooks.approval(frozen), current() else {
             if current() { failed() }

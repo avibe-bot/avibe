@@ -4088,6 +4088,31 @@ final class HealthSyncTests: XCTestCase {
         XCTAssertFalse(fixture.coordinator.consentInProgress)
     }
 
+    /// A system authorization sheet left unanswered releases the connect when
+    /// the request ends, and what it answers later is ignored.
+    @MainActor
+    func testAnUnansweredHealthKitSheetIsReleasedByTheDeadline() async throws {
+        let fixture = try coordinatorFixture()
+        fixture.coordinator.accountIDProvider = { "account-1" }
+        fixture.reader.holdAuthorization = true
+        let probe = LinkProbe()
+        let task = Task { @MainActor in
+            await fixture.coordinator.connectOnLink(
+                self.linkRequest(origin: fixture.origin.serialized, lasts: 0.5), hooks: self.linkHooks(probe)
+            )
+        }
+        _ = try await answerSheet(fixture, allow: true)
+        try await eventually { fixture.reader.authorizationHeld }
+        let outcome = await task.value
+        XCTAssertTrue(isLeave(outcome))
+        XCTAssertFalse(fixture.coordinator.consentInProgress, "connecting is released")
+        XCTAssertTrue(probe.asked.isEmpty)
+        fixture.reader.releaseAuthorization()
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertTrue(probe.asked.isEmpty, "a late answer from the system starts nothing")
+        XCTAssertNil(fixture.credentials.identity)
+    }
+
     /// An account authorization lapse during a consent pauses; the device that
     /// is here, its credentials and its state, survive.
     @MainActor
