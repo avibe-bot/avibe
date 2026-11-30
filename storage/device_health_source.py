@@ -75,7 +75,7 @@ def slot(reg, owner):
             if value['replay'] is not None and (not isinstance(value['replay'], list) or len(value['replay']) != 2
                     or not all(re.fullmatch('[a-f0-9]{64}',v) for v in value['replay'])):
                 raise ValueError
-        elif value['kind'] == 'legacy':
+        elif value['kind'] in {'legacy', 'ended_legacy'}:
             if not (re.fullmatch('mdev_[a-f0-9]{32}',value['mobile']) and re.fullmatch('[a-f0-9]{64}',value['digest'])
                     and value['account'] == owner.subject and isinstance(value['device'],str) and value['device']):
                 raise ValueError
@@ -124,6 +124,8 @@ def current(reg, owner, now):
     value = slot(reg,owner)
     if value is None:
         return Source('initial')
+    if value['kind'] == 'ended_legacy':
+        return Source('retired-legacy:'+value['digest'], prior_mobile=value['mobile'])
     if value['kind'] == 'legacy':
         return Source('legacy:'+value['digest'], legacy=value, prior_mobile=value['mobile'])
     grant = data.Grant(**value['grant'])
@@ -174,12 +176,16 @@ def _link_key(owner, row):
             (c.credential_hash == row['credential_hash']) & (c.grant_revision == row['grant_revision']))
 
 
-def legacy_device(reg, private, owner, old, now):
-    """The *actual* still-current private enrollment and its pre-cutover association."""
-    row = private.execute('SELECT * FROM devices WHERE revoked_at IS NULL ORDER BY created_at DESC LIMIT 1').fetchone()
-    if (not row or (row['instance_id'],row['owner_subject'],row['credential_hash'],row['id']) !=
-            (owner.instance, owner.subject,old['digest'],old['mobile'])):
-        raise MobileError('device_unauthorized', 401)
+def legacy_device(reg, private, owner, old, now, *, allow_ended=False):
+    """Classify the indexed row, never substitute an older surviving enrollment."""
+    row = private.execute('SELECT * FROM devices WHERE id=?',(old['mobile'],)).fetchone()
+    if (not row or (row['instance_id'],row['owner_subject'],row['credential_hash']) !=
+            (owner.instance, owner.subject,old['digest'])):
+        raise MobileError('instance_eligibility_unavailable', 503)
+    if row['revoked_at'] is not None:
+        if allow_ended:
+            return None
+        raise MobileError('device_revoked', 403)
     try:
         seen = datetime.fromisoformat(row['last_seen'])
         if seen.tzinfo is None or seen.timestamp() < 0 or seen.timestamp() > now:
@@ -187,7 +193,12 @@ def legacy_device(reg, private, owner, old, now):
     except (TypeError, ValueError, OverflowError):
         raise MobileError('instance_eligibility_unavailable', 503) from None
     if now - seen.timestamp() >= registry.IDLE:
+        if allow_ended:
+            return None
         raise MobileError('device_revoked', 403)
+    latest = private.execute('SELECT id FROM devices WHERE revoked_at IS NULL ORDER BY created_at DESC LIMIT 1').fetchone()
+    if not latest or latest[0] != old['mobile']:
+        raise MobileError('instance_eligibility_unavailable', 503)
     assoc = _association(reg,owner,old['account'],old['device'],old['mobile'])
     if assoc['code_hash'] or reg.scalar(select(registry.digests.c.state).where(
             registry.digests.c.digest == old['digest'], registry.digests.c.adoption_id == old['mobile'])) != 'adoptable':
@@ -208,8 +219,24 @@ def index_legacy(reg, private, owner, now):
         raise MobileError('instance_eligibility_unavailable', 503)
     value = dict(kind='legacy',mobile=row['id'],digest=row['credential_hash'],account=assoc['subject'],device=assoc['device_id'])
     reg.execute(registry.digests.insert().values(digest=value['digest'],adoption_id=value['mobile'],state='adoptable'))
-    legacy_device(reg,private,owner,value,now)
-    _set(reg,owner,value,now)
+    if legacy_device(reg,private,owner,value,now,allow_ended=True) is None:
+        end_legacy(reg,owner,value,now)
+    else:
+        _set(reg,owner,value,now)
+
+
+def _spend_legacy(reg, old):
+    d = registry.digests
+    spent = reg.execute(d.update().where(d.c.digest == old['digest'], d.c.adoption_id == old['mobile'],
+                                         d.c.state == 'adoptable').values(state='adoption_spent'))
+    if spent.rowcount != 1:
+        raise MobileError('instance_eligibility_unavailable', 503)
+
+
+def end_legacy(reg, owner, old, now):
+    _spend_legacy(reg,old)
+    _set(reg,owner,{**old,'kind':'ended_legacy'},now)
+    return Source('retired-legacy:'+old['digest'],prior_mobile=old['mobile'])
 
 
 def publish(reg, owner, link, source, grant, now, *, replay=None):
@@ -221,12 +248,7 @@ def publish(reg, owner, link, source, grant, now, *, replay=None):
         if retired.rowcount != 1:
             raise MobileError('source_changed', 409)
     if source.legacy:
-        old = source.legacy
-        spent = reg.execute(registry.digests.update().where(registry.digests.c.digest == old['digest'],
-                            registry.digests.c.adoption_id == old['mobile'],registry.digests.c.state == 'adoptable')
-                            .values(state='adoption_spent'))
-        if spent.rowcount != 1:
-            raise MobileError('instance_eligibility_unavailable', 503)
+        _spend_legacy(reg,source.legacy)
     changed = reg.execute(registry.links.update().where(_link_key(owner,link)).values(
         health_device_id=grant.mobile, grant_id=grant.id, grant_revision=grant.revision))
     if changed.rowcount != 1:

@@ -115,6 +115,9 @@ def test_member_approval_replay_rotation_expansion_and_recent_evidence(phones):
     b = add('member','one').enroll()
     claim, approval, first = b.setup(['steps'])
     assert registry.usable_epoch(first) and b.consume(claim,['steps'],approval) == first
+    recovered = b.claim(claim['id'])
+    assert recovered['lease_token'] == claim['lease_token']
+    assert b.consume(recovered,['steps'],approval) == first
     with live_writer() as w:
         grant, _, dev = w.recover(b.token,first)
         assert (grant.account,grant.owner,dev['owner_subject']) == ('member','owner','owner')
@@ -172,3 +175,53 @@ def test_racing_sheets_require_new_display_and_keep_old_days_and_links(phones):
         assert history.progress(w.private, dev['id'])[1] == 0
     with store.transaction(read_only=True) as db:
         assert db.execute('SELECT COUNT(DISTINCT device_id) FROM health_days').fetchone()[0] == 2
+
+
+def test_approval_needs_exact_signed_installation_lease_scope_and_live_window(phones):
+    store, add = phones
+    b = add('member','target').enroll()
+    other = add('owner','other').enroll()
+    claim = b.claim(b.enqueue())
+    with pytest.raises(MobileError, match='request_not_found'):
+        other.approve(claim,['steps'])
+    proof = b.approve(claim,['steps'])
+    for phone, lease, names in [(other,claim['lease_token'],['steps']),(b,None,['steps']),
+                                 (b,secrets.token_urlsafe(32),['steps']),(b,claim['lease_token'],['sleep'])]:
+        with pytest.raises(MobileError), live_writer() as w:
+            w.consume(phone.token,claim['id'],lease,names,proof)
+    with live_writer() as w:
+        assert sources.current(w.reg,w.owner,w.now).grant is None
+        code = registry.known_code(w.reg,proof,w.now,kind='consent')
+        w.reg.execute(registry.codes.update().where(registry.codes.c.digest == code['digest']).values(expires_at=int(w.now)))
+    with pytest.raises(MobileError,match='device_unauthorized'):
+        b.consume(claim,['steps'],proof)
+    fresh = b.approve(claim,['steps'])
+    with live_writer() as w:
+        w.reg.execute(registry.sessions.update().where(registry.sessions.c.session_id == b.viewer[3]).values(cookie_exp=0))
+    with pytest.raises(MobileError,match='instance_not_eligible'):
+        b.consume(claim,['steps'],fresh)
+    with store.transaction(read_only=True) as db:
+        assert not db.execute('SELECT 1 FROM channel_health_proposals').fetchone()
+
+
+def test_bad_evidence_never_completes_work_or_widens_scope(phones):
+    store, add = phones
+    p = add('member','evidence').enroll()
+    _, _, gid = p.setup(['steps','sleep'])
+    req = p.claim(p.enqueue('health.refresh',['steps','sleep']))
+    p.upload(gid,1,['steps'])
+    p.upload(gid,2,['sleep'])
+    assert not p.acked(req)  # no one ACK covered both metrics
+    for bad in [None,'',{},gid.upper()]:
+        with pytest.raises(MobileError,match='grant_retired'):
+            p.upload(bad,3,['steps'])
+    with store.transaction() as db:
+        db.execute('UPDATE channel_health_recent SET seq=? WHERE grant_id=?',('bad',gid))
+    with pytest.raises(MobileError) as err:
+        p.acked(req)
+    assert err.value.status == 503
+    with store.transaction() as db:
+        db.execute('UPDATE channel_health_proposals SET metrics=? WHERE id=?',(json.dumps(['steps']),gid))
+    with pytest.raises(MobileError) as err:
+        p.upload(gid,3,['steps'])
+    assert err.value.status == 503

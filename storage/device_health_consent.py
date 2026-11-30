@@ -44,6 +44,16 @@ def _names(presented):
     return sorted(metrics(presented))
 
 
+def check_issued(code, now):
+    # SQLite will compare a damaged TEXT expiry greater than a number. A
+    # malformed or future-issued lifetime cannot be a live authority window.
+    expiry = code['expires_at']
+    if type(expiry) is not int or expiry > int(now) + 120:
+        raise MobileError('registry_unavailable', 503)
+    if expiry <= now:
+        raise MobileError('device_unauthorized', 401)
+
+
 def _known(reg, owner, link, proof, now):
     digest = registry.digest(proof)
     saved = sources.slot(reg,owner)
@@ -52,6 +62,7 @@ def _known(reg, owner, link, proof, now):
         if (g['account'],g['device'],g['epoch']) == (link['subject'],link['device_id'],link['epoch']):
             return None, saved['replay'][1]
     code = registry.known_code(reg,proof,now,kind='consent')
+    check_issued(code, now)
     if (code['binding'],code['subject'],code['device_id'],code['instance_id'],code['epoch'],code['pairing_epoch']) != (
             owner.binding,link['subject'],link['device_id'],owner.instance,link['epoch'],owner.pairing_epoch):
         raise MobileError('device_unauthorized', 401)
@@ -87,7 +98,8 @@ class _HealthWriter:
         self._check_unpublished()
         src = sources.current(self.reg,self.owner,self.now)
         if src.legacy:
-            sources.legacy_device(self.reg,self.private,self.owner,src.legacy,self.now)
+            if sources.legacy_device(self.reg,self.private,self.owner,src.legacy,self.now,allow_ended=True) is None:
+                return sources.end_legacy(self.reg,self.owner,src.legacy,self.now)
         elif src.stamp == 'initial' and self.store.active_device(self.private) is not None:
             # A surviving pre-channel enrollment is not permission to replace
             # it. Cutover must establish its provenance first.
@@ -206,6 +218,7 @@ class _HealthWriter:
 
     def adopt(self, code, candidate, old_token):
         record, candidate_digest = registry.precheck_redeem(self.reg,code,candidate,old_token,self.now,adoption=True)
+        check_issued(record, self.now)
         src = self._source()
         if (not src.legacy or record['prior_digest'] is not None or record['epoch'] is not None or
                 (src.legacy['account'],src.legacy['device'],src.legacy['digest']) != (
@@ -241,6 +254,8 @@ class _HealthWriter:
         link = self._native(token)
         grant, _, _ = self.recover(token,link['grant_id'])
         req = queue.require_lease(self.private,data.target(link),rid,lease)
+        if req['created'] > self.now:
+            raise MobileError('instance_eligibility_unavailable', 503)
         return (req['operation'] in {'health.connect','health.refresh'} and req['state'] in queue.PENDING and
-                req['grant_revision'] == grant.revision and req['created'] <= self.now < req['deadline'] and
+                req['grant_revision'] == grant.revision and self.now < req['deadline'] and
                 data.covers(self.private,req,grant))

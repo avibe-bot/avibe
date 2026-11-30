@@ -82,6 +82,30 @@ def test_only_current_proven_legacy_installation_can_be_adopted(phones, replace_
             registry.digests.c.digest == registry.digest(current['credential']))) == 'adoption_spent'
 
 
+@pytest.mark.parametrize('end', ['withdraw', 'idle'])
+def test_ended_legacy_source_requires_new_signed_consent(phones, end):
+    store, add = phones
+    old_phone = add('owner','ending-legacy')
+    old, _ = legacy_phone(store,old_phone)
+    index(store)
+    if end == 'withdraw':
+        store.revoke(device_id=old['device_id'],notify=False)
+    else:
+        with store.transaction() as db:
+            db.execute('UPDATE devices SET last_seen=? WHERE id=?',('2000-01-01T00:00:00+00:00',old['device_id']))
+    new = add('member','fresh').enroll()
+    claim = new.claim(new.enqueue())
+    assert 'replaces_device_name' not in claim['args']
+    with tx.live_writer() as w:
+        assert source.slot(w.reg,w.owner)['kind'] == 'ended_legacy'
+    raw, code = old_phone.admission()
+    with pytest.raises(MobileError), tx.live_writer() as w:
+        w.adopt(code,raw,old['credential'])
+    gid = new.consume(claim,['sleep'],new.approve(claim,['sleep']))
+    with tx.live_writer() as w:
+        assert w.recover(new.token,gid)[2]['device_seq'] == 0
+
+
 def test_private_stage_is_not_publication_and_erase_fences_lost_reply(phones,monkeypatch):
     store, add = phones
     phone = add('member','cut').enroll()

@@ -172,6 +172,11 @@ def display(db, req, generation):
     if not lease:
         raise unavailable()
     if a['displayed'] is not None and a['displayed'] != generation:
+        # The winning request can itself be redelivered after publication. It
+        # is recovering the same decision, not asking to replace that grant.
+        if db.execute('SELECT 1 FROM channel_health_proposals WHERE id=? AND request_id=? AND applied=1',
+                      (generation, req['id'])).fetchone():
+            return lease
         # Signed page requests do not carry a lease. A stale native sheet must
         # never be able to consume the replacement sheet's approval.
         lease = secrets.token_urlsafe(32)
