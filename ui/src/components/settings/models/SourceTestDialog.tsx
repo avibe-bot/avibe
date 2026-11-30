@@ -29,6 +29,9 @@ const UNREACHED_STAGE_KEY: Partial<Record<SourceProbeStage, TranslationKey>> = {
   engine: 'settings.models.sourceTest.unreached.engine',
 };
 
+const FOLD_LINE_THRESHOLD = 8;
+const FOLD_CHAR_THRESHOLD = 280;
+
 function formatProviderResponse(response: SourceProbeProviderResponse, t: TFunction): string {
   const status = response.http_status !== null && response.http_status !== undefined
     ? String(response.http_status)
@@ -41,6 +44,13 @@ function formatProviderResponse(response: SourceProbeProviderResponse, t: TFunct
   if (!response.reached) {
     const lead = t(UNREACHED_STAGE_KEY[response.stage] ?? 'settings.models.sourceTest.unreached.generic') as string;
     return localError ? `${lead}\n${localError}` : lead;
+  }
+
+  const body = typeof response.body === 'string' && response.body.trim().length > 0
+    ? response.body
+    : null;
+  if (body !== null) {
+    return status ? `${status}\n${body}` : body;
   }
 
   if (response.stage === 'success' && !errorType && !errorMessage) {
@@ -82,6 +92,67 @@ function formatUnconfirmedFallback(error: unknown, t: TFunction): string | null 
   return lead;
 }
 
+async function executeSourceProbe(
+  trackMutation: TrackSourceMutation,
+  selected: string,
+): Promise<Exclude<TestStatus, null>> {
+  let resultStatus: Exclude<TestStatus, null> = { kind: 'unconfirmed' };
+  try {
+    await trackMutation(async (latest, settlement) => {
+      let answer: SourceProbeResult;
+      try {
+        answer = await modelsApi.probeSource(latest.id, selected);
+      } catch (error) {
+        const failure = apiFailure(error);
+        const providerResponse = failure?.providerResponse ?? null;
+        const fallbackError = providerResponse ? undefined : error;
+        try {
+          if (failure?.code === 'source_not_found') await settlement.gone(latest.id);
+          else await settlement.unread();
+        } catch {
+          // Keep the probe failure's own diagnostics even if post-failure reconciliation throws.
+        }
+        resultStatus = { kind: 'unconfirmed', providerResponse, fallbackError };
+        return;
+      }
+      const providerResponse = answer.provider_response ?? null;
+      // Reconciliation, not an old dialog snapshot, owns the current identity.
+      // A read this dialog cannot complete leaves the probe unconfirmed rather
+      // than retrying the same read here.
+      let landing: Awaited<ReturnType<typeof settlement.unread>>;
+      try {
+        landing = await settlement.unread();
+      } catch (error) {
+        resultStatus = {
+          kind: 'unconfirmed',
+          providerResponse,
+          fallbackError: providerResponse ? undefined : error,
+        };
+        return;
+      }
+      const current = landing === null ? undefined : foldRegionRead<Source[], Source | undefined>(landing.sources, {
+        loading: () => undefined,
+        ready: (sources) => sources.find((item) => item.id === latest.id),
+        unread: () => undefined,
+        degraded: () => undefined,
+      });
+      const matches = current && current.credential_ref === latest.credential_ref
+        && current.base_url === latest.base_url && current.protocol === latest.protocol
+        // Every credential change mints a new generation, which verification keeps.
+        && (current.credential_generation ?? null) === (latest.credential_generation ?? null)
+        && current.models.some((model) => model.id === selected && !model.retired);
+      // Only a verified reply lifts a cooldown, so the reconciled state, not
+      // `reachable`, says whether this test restored the provider.
+      resultStatus = matches
+        ? { kind: 'result', result: answer, stillCooling: current.state.status === 'cooldown' }
+        : { kind: 'unconfirmed', providerResponse };
+    });
+  } catch (error) {
+    resultStatus = { kind: 'unconfirmed', fallbackError: error };
+  }
+  return resultStatus;
+}
+
 export const SourceTestDialog: React.FC<{
   source: Source;
   onClose: () => void;
@@ -91,6 +162,7 @@ export const SourceTestDialog: React.FC<{
   const [selection, setSelection] = React.useState(() => selectTestModel(source.models));
   const [busy, setBusy] = React.useState(false);
   const [status, setStatus] = React.useState<TestStatus>(null);
+  const [expandedFor, setExpandedFor] = React.useState<TestStatus>(null);
   const [continuation] = React.useState(createContinuationSettlement);
   const running = React.useRef(false);
   // Every credential change, a same-handle reauthentication included, mints a new generation that verification keeps.
@@ -111,64 +183,8 @@ export const SourceTestDialog: React.FC<{
     setStatus(null);
     const ticket = continuation.begin();
     try {
-      await trackMutation(async (latest, settlement) => {
-        let answer: SourceProbeResult;
-        try {
-          answer = await modelsApi.probeSource(latest.id, selected);
-        } catch (error) {
-          const failure = apiFailure(error);
-          const providerResponse = failure?.providerResponse ?? null;
-          const fallbackError = providerResponse ? undefined : error;
-          try {
-            if (failure?.code === 'source_not_found') await settlement.gone(latest.id);
-            else await settlement.unread();
-          } catch {
-            // Keep the probe failure's own diagnostics even if post-failure reconciliation throws.
-          }
-          continuation.settle(ticket, () => setStatus({
-            kind: 'unconfirmed',
-            providerResponse,
-            fallbackError,
-          }));
-          return;
-        }
-        const providerResponse = answer.provider_response ?? null;
-        // Reconciliation, not an old dialog snapshot, owns the current identity.
-        // A read this dialog cannot complete leaves the probe unconfirmed rather
-        // than retrying the same read here.
-        let landing: Awaited<ReturnType<typeof settlement.unread>>;
-        try {
-          landing = await settlement.unread();
-        } catch (error) {
-          continuation.settle(ticket, () => setStatus({
-            kind: 'unconfirmed',
-            providerResponse,
-            fallbackError: providerResponse ? undefined : error,
-          }));
-          return;
-        }
-        const current = landing === null ? undefined : foldRegionRead<Source[], Source | undefined>(landing.sources, {
-          loading: () => undefined,
-          ready: (sources) => sources.find((item) => item.id === latest.id),
-          unread: () => undefined,
-          degraded: () => undefined,
-        });
-        const matches = current && current.credential_ref === latest.credential_ref
-          && current.base_url === latest.base_url && current.protocol === latest.protocol
-          // Every credential change mints a new generation, which verification keeps.
-          && (current.credential_generation ?? null) === (latest.credential_generation ?? null)
-          && current.models.some((model) => model.id === selected && !model.retired);
-        // Only a verified reply lifts a cooldown, so the reconciled state, not
-        // `reachable`, says whether this test restored the provider.
-        continuation.settle(ticket, () => setStatus(matches
-          ? { kind: 'result', result: answer, stillCooling: current.state.status === 'cooldown' }
-          : { kind: 'unconfirmed', providerResponse }));
-      });
-    } catch (error) {
-      continuation.settle(ticket, () => setStatus({
-        kind: 'unconfirmed',
-        fallbackError: error,
-      }));
+      const nextStatus = await executeSourceProbe(trackMutation, selected);
+      continuation.settle(ticket, () => setStatus(nextStatus));
     } finally {
       running.current = false;
       setBusy(false);
@@ -186,6 +202,12 @@ export const SourceTestDialog: React.FC<{
     : status?.kind === 'unconfirmed'
       ? formatUnconfirmedFallback(status.fallbackError, t)
       : null;
+  const expanded = status !== null && expandedFor === status;
+  const canToggleExpand = providerResponseText !== null && (
+    expanded
+    || providerResponseText.split('\n').length > FOLD_LINE_THRESHOLD
+    || providerResponseText.length > FOLD_CHAR_THRESHOLD
+  );
   return (
     <Dialog open onOpenChange={(open) => { if (!open) onClose(); }}>
       <DialogContent closeLabel={t('common.close')}>
@@ -217,12 +239,39 @@ export const SourceTestDialog: React.FC<{
             /* ui/design: models/source-detail/test-response-failed */
             <div className="flex min-w-0 flex-col gap-1.5 pt-0.5">
               <div className="flex items-center justify-between gap-2">
-                <span className="text-[11.5px] font-semibold text-muted">{t('settings.models.sourceTest.providerResponse')}</span>
-                <CopyButton value={providerResponseText} variant="ghost" size="2xs" className="shrink-0" />
+                <div className="flex min-w-0 items-center gap-1.5">
+                  <span className="text-[11.5px] font-semibold text-muted">{t('settings.models.sourceTest.providerResponse')}</span>
+                  {providerResponse?.truncated && (
+                    <span
+                      data-provider-response-truncated
+                      className="rounded border border-border bg-background/70 px-1.5 py-0.5 text-[10.5px] font-medium leading-none text-muted"
+                    >
+                      {t('settings.models.sourceTest.truncated')}
+                    </span>
+                  )}
+                </div>
+                <div className="flex shrink-0 items-center gap-1">
+                  {canToggleExpand && (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="2xs"
+                      aria-expanded={expanded}
+                      onClick={() => setExpandedFor(expanded ? null : status)}
+                    >
+                      {t(expanded ? 'settings.models.sourceTest.collapse' : 'settings.models.sourceTest.expand')}
+                    </Button>
+                  )}
+                  <CopyButton value={providerResponseText} variant="ghost" size="2xs" className="shrink-0" />
+                </div>
               </div>
               <pre
                 data-provider-response
-                className="max-h-36 min-w-0 overflow-y-auto whitespace-pre-wrap break-words [overflow-wrap:anywhere] rounded-lg border border-border bg-background/70 px-3 py-2 font-mono text-[11.5px] leading-relaxed text-foreground"
+                data-expanded={expanded ? 'true' : 'false'}
+                className={cn(
+                  'min-w-0 whitespace-pre-wrap break-words [overflow-wrap:anywhere] rounded-lg border border-border bg-background/70 px-3 py-2 font-mono text-[11.5px] leading-relaxed text-foreground',
+                  expanded ? 'overflow-visible' : 'max-h-44 overflow-y-auto',
+                )}
               >
                 {providerResponseText}
               </pre>

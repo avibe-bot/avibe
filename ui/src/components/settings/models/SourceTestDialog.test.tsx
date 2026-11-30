@@ -339,11 +339,15 @@ describe('SourceTestDialog', () => {
     expect(await screen.findByRole('button', { name: 'Copied' })).toBeTruthy();
   });
 
-  it('shows HTTP status, provider error type, and message on provider failure and copies verbatim', async () => {
+  it.each([
+    { lng: 'en' as const, expectedLine: 'did not pass this test: Request refused', copyLabel: 'Copy' },
+    { lng: 'zh' as const, expectedLine: '本次测试未通过：请求被拒绝', copyLabel: '复制' },
+  ])('shows request-refused reading and 403 provider error in $lng and copies verbatim', async ({ lng, expectedLine, copyLabel }) => {
+    await i18n.changeLanguage(lng);
     vi.spyOn(modelsApi, 'probeSource').mockResolvedValue(answer({
       reachable: false,
       latency_ms: 225,
-      error: 'models.source.cooldown.server_error',
+      error: 'models.probe.request_refused',
       provider_response: {
         reached: true,
         http_status: 403,
@@ -356,12 +360,12 @@ describe('SourceTestDialog', () => {
       },
     }));
     render(view());
-    await userEvent.click(screen.getByRole('button', { name: 'Run test' }));
-    expect((await screen.findByRole('status')).textContent).toContain('did not pass this test');
+    await userEvent.click(screen.getByRole('button', { name: i18n.t('settings.models.sourceTest.run') }));
+    expect((await screen.findByRole('status')).textContent).toContain(expectedLine);
     const box = document.querySelector('[data-provider-response]');
     expect(box?.textContent).toBe('403 forbidden · Request not allowed');
 
-    await userEvent.click(screen.getByRole('button', { name: 'Copy' }));
+    await userEvent.click(screen.getByRole('button', { name: copyLabel }));
     await waitFor(() => expect(clipboardWrite).toHaveBeenCalledWith('403 forbidden · Request not allowed'));
   });
 
@@ -488,7 +492,7 @@ describe('SourceTestDialog', () => {
     vi.spyOn(modelsApi, 'probeSource').mockResolvedValue(answer({
       reachable: false,
       latency_ms: 225,
-      error: 'models.source.cooldown.server_error',
+      error: 'models.probe.request_refused',
       provider_response: {
         reached: true,
         http_status: 403,
@@ -514,7 +518,7 @@ describe('SourceTestDialog', () => {
     vi.spyOn(modelsApi, 'probeSource').mockResolvedValue(answer({
       reachable: false,
       latency_ms: 225,
-      error: 'models.source.cooldown.server_error',
+      error: 'models.probe.request_refused',
       provider_response: {
         reached: true,
         http_status: 403,
@@ -569,5 +573,120 @@ describe('SourceTestDialog', () => {
 
     await userEvent.click(screen.getByRole('button', { name: 'Copy' }));
     await waitFor(() => expect(clipboardWrite).toHaveBeenCalledWith(expected));
+  });
+
+  it('renders pretty-printed response body with fold/expand toggle and copies the whole body while folded', async () => {
+    const body = JSON.stringify({
+      id: 'msg_019a2f',
+      type: 'message',
+      role: 'assistant',
+      model: 'claude-sonnet-5',
+      content: [{ type: 'text', text: 'Pong!' }],
+      stop_reason: 'end_turn',
+      usage: { input_tokens: 12, output_tokens: 3 },
+    }, null, 2);
+    vi.spyOn(modelsApi, 'probeSource').mockResolvedValue(answer({
+      reachable: true,
+      latency_ms: 340,
+      provider_response: {
+        reached: true,
+        http_status: 200,
+        stage: 'success',
+        error_type: null,
+        error_message: null,
+        reply_excerpt: 'Pong!',
+        local_error: null,
+        elapsed_ms: 340,
+        body,
+        body_format: 'json',
+        truncated: false,
+      },
+    }));
+    render(view());
+    await userEvent.click(screen.getByRole('button', { name: 'Run test' }));
+    await screen.findByRole('status');
+    const expected = `200\n${body}`;
+    const pre = document.querySelector('[data-provider-response]');
+    expect(pre?.textContent).toBe(expected);
+    expect(pre?.getAttribute('data-expanded')).toBe('false');
+    expect(pre?.className).toContain('max-h-44');
+    expect(document.querySelector('[data-provider-response-truncated]')).toBeNull();
+
+    await userEvent.click(screen.getByRole('button', { name: 'Copy' }));
+    await waitFor(() => expect(clipboardWrite).toHaveBeenCalledWith(expected));
+
+    const expandBtn = screen.getByRole('button', { name: 'Expand' });
+    expect(expandBtn.getAttribute('aria-expanded')).toBe('false');
+    await userEvent.click(expandBtn);
+    expect(pre?.getAttribute('data-expanded')).toBe('true');
+    expect(pre?.className).not.toContain('max-h-44');
+    const collapseBtn = screen.getByRole('button', { name: 'Collapse' });
+    expect(collapseBtn.getAttribute('aria-expanded')).toBe('true');
+
+    await userEvent.click(collapseBtn);
+    expect(pre?.getAttribute('data-expanded')).toBe('false');
+    expect(pre?.className).toContain('max-h-44');
+  });
+
+  it('renders 403 JSON response body verbatim with request-refused reading in zh and en', async () => {
+    const body = JSON.stringify({ error: { type: 'forbidden', message: 'Request not allowed' } }, null, 2);
+    await i18n.changeLanguage('zh');
+    vi.spyOn(modelsApi, 'probeSource').mockResolvedValue(answer({
+      reachable: false,
+      latency_ms: 225,
+      error: 'models.probe.request_refused',
+      provider_response: {
+        reached: true,
+        http_status: 403,
+        stage: 'provider',
+        error_type: 'forbidden',
+        error_message: 'Request not allowed',
+        reply_excerpt: null,
+        local_error: null,
+        elapsed_ms: 225,
+        body,
+        body_format: 'json',
+        truncated: false,
+      },
+    }));
+    render(view());
+    await userEvent.click(screen.getByRole('button', { name: i18n.t('settings.models.sourceTest.run') }));
+    expect((await screen.findByRole('status')).textContent).toContain('本次测试未通过：请求被拒绝');
+    const expected = `403\n${body}`;
+    expect(document.querySelector('[data-provider-response]')?.textContent).toBe(expected);
+    expect(screen.queryByRole('button', { name: '展开' })).toBeNull();
+
+    await userEvent.click(screen.getByRole('button', { name: '复制' }));
+    await waitFor(() => expect(clipboardWrite).toHaveBeenCalledWith(expected));
+  });
+
+  it.each([
+    { lng: 'en' as const, badge: 'Truncated' },
+    { lng: 'zh' as const, badge: '已截断' },
+  ])('renders a truncated incomplete JSON prefix without reparsing and marks it in $lng', async ({ lng, badge }) => {
+    await i18n.changeLanguage(lng);
+    const incompletePrefix = '{"id": "msg_big", "content": [{"type": "text", "text": "partial';
+    vi.spyOn(modelsApi, 'probeSource').mockResolvedValue(answer({
+      reachable: true,
+      latency_ms: 410,
+      provider_response: {
+        reached: true,
+        http_status: 200,
+        stage: 'success',
+        error_type: null,
+        error_message: null,
+        reply_excerpt: 'partial',
+        local_error: null,
+        elapsed_ms: 410,
+        body: incompletePrefix,
+        body_format: 'json',
+        truncated: true,
+      },
+    }));
+    render(view());
+    await userEvent.click(screen.getByRole('button', { name: i18n.t('settings.models.sourceTest.run') }));
+    await screen.findByRole('status');
+    expect(document.querySelector('[data-provider-response-truncated]')?.textContent).toBe(badge);
+    expect(document.querySelector('[data-provider-response]')?.textContent).toBe(`200\n${incompletePrefix}`);
   });
 });

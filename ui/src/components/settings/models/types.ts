@@ -1440,6 +1440,8 @@ export type ApiKeySourceObservation = {
 
 export type SourceProbeStage = 'success' | 'credential' | 'network' | 'timeout' | 'provider' | 'parse' | 'engine';
 
+export type SourceProbeBodyFormat = 'json' | 'text';
+
 export type SourceProbeProviderResponse = {
   /** Whether an upstream model HTTP response was observed (not the legacy `reachable` pass flag). */
   reached: boolean;
@@ -1455,6 +1457,11 @@ export type SourceProbeProviderResponse = {
   /** Safe low-level diagnostic when no provider result is available, or null. */
   local_error: string | null;
   elapsed_ms: number;
+  /** Redacted, backend-pretty-printed response body (capped at 256 KiB), or null when not reached / absent. */
+  body?: string | null;
+  body_format?: SourceProbeBodyFormat | null;
+  /** True only if the backend's 256 KiB runaway safety cap was hit. */
+  truncated?: boolean;
 };
 
 export type SourceProbeResult = {

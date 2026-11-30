@@ -2794,6 +2794,9 @@
         "unknown": "模型请求失败。",
         "requestFailed": "暂时无法确认测试结果，供应商配置仍已保存。",
         "providerResponse": "供应商返回",
+        "expand": "展开",
+        "collapse": "收起",
+        "truncated": "已截断",
         "unreached": {
           "network": "未能连接到供应商",
           "timeout": "请求超时，未收到供应商返回",

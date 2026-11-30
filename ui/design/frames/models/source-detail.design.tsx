@@ -23,6 +23,21 @@ const probeRunClicks = [
   'role=button[name="{t:settings.models.sourceTest.open}"]',
   'role=button[name="{t:settings.models.sourceTest.run}"]',
 ];
+const probePassedBody = JSON.stringify({
+  id: 'msg_019a2f',
+  type: 'message',
+  role: 'assistant',
+  model: 'claude-sonnet-5',
+  content: [{ type: 'text', text: 'Pong!' }],
+  stop_reason: 'end_turn',
+  usage: { input_tokens: 12, output_tokens: 3 },
+}, null, 2);
+const probeFailedBody = JSON.stringify({
+  error: {
+    type: 'forbidden',
+    message: 'Request not allowed',
+  },
+}, null, 2);
 const probePassed: SourceProbeResult = {
   source_id: relayClaude.id,
   model_id: 'claude-sonnet-5',
@@ -39,6 +54,9 @@ const probePassed: SourceProbeResult = {
     reply_excerpt: 'Pong!',
     local_error: null,
     elapsed_ms: 340,
+    body: probePassedBody,
+    body_format: 'json',
+    truncated: false,
   },
 };
 const probeFailedProvider: SourceProbeResult = {
@@ -47,7 +65,7 @@ const probeFailedProvider: SourceProbeResult = {
   protocol: 'anthropic',
   reachable: false,
   latency_ms: 225,
-  error: 'models.source.cooldown.server_error',
+  error: 'models.probe.request_refused',
   provider_response: {
     reached: true,
     http_status: 403,
@@ -57,6 +75,9 @@ const probeFailedProvider: SourceProbeResult = {
     reply_excerpt: null,
     local_error: null,
     elapsed_ms: 225,
+    body: probeFailedBody,
+    body_format: 'json',
+    truncated: false,
   },
 };
 const probeUnreached: SourceProbeResult = {
@@ -75,6 +96,9 @@ const probeUnreached: SourceProbeResult = {
     reply_excerpt: null,
     local_error: 'Connection refused',
     elapsed_ms: 6,
+    body: null,
+    body_format: null,
+    truncated: false,
   },
 };
 const tools = readyRegion(hostedTools());
