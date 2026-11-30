@@ -26,13 +26,13 @@ class FakeService:
         self.answers = answers
         self.calls = []
         self.gate_calls = 0
+        self.outputs = 0
 
     def invocation(self):
         return "ctx"
 
     def run_with_output(self, write, command, *args, **kwargs):
         # The real wrapper settles an owed callback only once ``write`` has returned.
-        self.outputs = getattr(self, "outputs", 0)
         response = command(*args, **kwargs)
         write(response)
         self.outputs += 1
@@ -306,4 +306,4 @@ def test_calls_that_may_owe_a_callback_write_their_output_through_the_service(mo
     service = FakeService(**{answer: shape})
     code, body, out = run(monkeypatch, capsys, line, service)
     assert code == 0 and body["ok"] and "not for printing" not in out.out
-    assert getattr(service, "outputs", 0) == (1 if owes_output else 0)
+    assert service.outputs == (1 if owes_output else 0)
