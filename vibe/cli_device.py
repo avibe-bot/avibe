@@ -774,20 +774,21 @@ def _service():
 
 
 def _health_gate():
-    from core.mobile_health_authority import require_health_command_authority
+    """The Health gate (#4559) for the whole ``vibe device health`` call, arguments included."""
 
-    return require_health_command_authority
+    from core.mobile_health_authority import admitted_health_command, resolve_health_command_context
+
+    return admitted_health_command(resolve_health_command_context())
 
 
 def dispatch_health_cli(argv: list[str]) -> int:
     """``vibe device health ...``: the Health gate runs before parsing, so a refused account gets the
     same answer even for malformed arguments (as ``vibe mobile`` did on master)."""
 
-    from core.mobile_health_authority import admitted_health_command, resolve_health_command_context
     from vibe.cli import _json_text, build_parser, cache_running_vibe_path
 
     try:
-        with admitted_health_command(resolve_health_command_context()):
+        with _health_gate():  # to drop the gate, use contextlib.nullcontext() here
             cache_running_vibe_path()
             return cmd_device(build_parser().parse_args(argv))
     except Exception as error:  # noqa: BLE001 - only the gate's refusal is answered here
@@ -822,8 +823,8 @@ def execute(args, write: Callable[[dict], None]) -> int:
     try:
         service = _service()
         ctx = service.invocation()
-        # The service itself leaves Health out of `list` and refuses Health requests for a caller
-        # the Health gate refuses; Health commands run that gate here first.
+        # Health commands pass the Health gate in dispatch_health_cli, before parsing; the service
+        # itself leaves Health out of `list` and refuses Health requests for a refused caller.
         if args.device_command == "list":
             call = Call("device_list", service.list_devices, (ctx,))
         elif args.device_command == "request":
@@ -834,8 +835,6 @@ def execute(args, write: Callable[[dict], None]) -> int:
                 verb = service.show_request if args.device_verb == "show" else service.cancel_request
                 call = Call("device_request", verb, (ctx, args.request_id))
         else:
-            if capability is HEALTH:
-                _health_gate()()
             call = capability.run(service, ctx, args)
 
         def shown(response: dict) -> dict:

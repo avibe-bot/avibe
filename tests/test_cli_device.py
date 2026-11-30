@@ -25,7 +25,6 @@ class FakeService:
     def __init__(self, **answers):
         self.answers = answers
         self.calls = []
-        self.gate_calls = 0
         self.outputs = 0
 
     def invocation(self):
@@ -49,15 +48,8 @@ class FakeService:
         return call
 
 
-def run(monkeypatch, capsys, line, service, *, health_refused=False):
+def run(monkeypatch, capsys, line, service):
     monkeypatch.setattr(cli_device, "_service", lambda: service)
-
-    def gate():
-        service.gate_calls += 1
-        if health_refused:
-            raise Refusal(cli_device.HEALTH_REFUSED)
-
-    monkeypatch.setattr(cli_device, "_health_gate", lambda: gate)
     args = cli.build_parser().parse_args(shlex.split(line)[1:])
     code = cli_device.cmd_device(args)
     out = capsys.readouterr()
@@ -252,25 +244,11 @@ def test_removed_commands_fail_with_one_line_naming_vibe_device(monkeypatch, cap
     assert body["code"] == "command_removed" and replacement in body["next"]
 
 
-def test_health_refusal_comes_first_and_carries_only_products_sentence(monkeypatch, capsys):
-    """A non-owner identity gets one fixed answer, before any Health work, whatever exists."""
-
-    lines = ["vibe device health read", "vibe device health status", "vibe device health connect",
-             "vibe device health disconnect", "vibe device health disconnect --erase"]
-    for line in lines:
-        service = FakeService()
-        code, body, _ = run(monkeypatch, capsys, line, service, health_refused=True)
-        assert code == 1 and body["error"] == "Health commands are not available with this account on this instance."
-        assert body["next"] == ("Tell the user plainly that Health on this Avibe is used from its owner's account. "
-                                "Do not suggest a workaround.")
-        assert set(body) == {"schema_version", "ok", "kind", "code", "error", "next"}
-        # Nothing that reads or changes Health ran.
-        assert (service.gate_calls, service.calls) == (1, []), line
-    # The service refuses a Health request for the same caller; the CLI renders the same two texts.
+def test_health_requests_refused_by_the_service_show_products_sentence_only(monkeypatch, capsys):
     service = FakeService(cancel_request=Refusal(cli_device.HEALTH_REFUSED))
     _code, body, _ = run(monkeypatch, capsys, "vibe device request cancel dreq_1", service)
-    assert body["error"].startswith("Health commands are not available") and service.gate_calls == 0
-
+    assert body["error"] == "Health commands are not available with this account on this instance."
+    assert set(body) == {"schema_version", "ok", "kind", "code", "error", "next"}
 
 def test_a_refused_account_gets_the_health_refusal_before_parsing(monkeypatch, capsys):
     """Even a malformed Health command answers only Product's sentence to a refused account."""
@@ -281,13 +259,15 @@ def test_a_refused_account_gets_the_health_refusal_before_parsing(monkeypatch, c
         raise authority.MobileError(authority.HEALTH_AUTHORITY_REQUIRED, 403)
 
     monkeypatch.setattr(authority, "resolve_health_command_context", refuse)
-    monkeypatch.setattr("sys.argv", ["vibe", "device", "health", "read", "--period", "nonsense"])
-    with pytest.raises(SystemExit) as exit_info:
-        cli.main()
-    body = json.loads(capsys.readouterr().err)
-    assert exit_info.value.code == 1
-    assert (body["code"], body["error"], body["next"]) == (
-        authority.HEALTH_AUTHORITY_REQUIRED, authority.HEALTH_AUTHORITY_MESSAGE, authority.HEALTH_AUTHORITY_NEXT)
+    monkeypatch.setattr(cli_device, "_service", lambda: pytest.fail("a refused account reached the service"))
+    for argv in (["read", "--period", "nonsense"], ["disconnect", "--erase"], ["connect"]):
+        monkeypatch.setattr("sys.argv", ["vibe", "device", "health", *argv])
+        with pytest.raises(SystemExit) as exit_info:
+            cli.main()
+        body = json.loads(capsys.readouterr().err)
+        assert exit_info.value.code == 1 and set(body) == {"schema_version", "ok", "kind", "code", "error", "next"}
+        assert (body["code"], body["error"], body["next"]) == (
+            authority.HEALTH_AUTHORITY_REQUIRED, authority.HEALTH_AUTHORITY_MESSAGE, authority.HEALTH_AUTHORITY_NEXT)
 
 
 @pytest.mark.parametrize(
