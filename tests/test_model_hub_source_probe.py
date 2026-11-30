@@ -518,13 +518,31 @@ def test_source_probe_crosses_real_adapter_and_http_transport(tmp_path, protocol
                         "error_message": shown, "reply_excerpt": None, "local_error": None,
                         "elapsed_ms": failed["latency_ms"],
                     }
+                # CPA v8.1.7's ordinary Claude handler rebuilds an upstream text
+                # error as a JSON envelope. Show that envelope, not reconstructed bytes.
+                refusal = {"type": "error", "error": {"type": "permission_error", "message": "Request not allowed"}}
+                wrapped = (await service.probe_source(source.id, {"model": model_id}))["provider_response"]
+                assert json.loads(wrapped["body"]) == refusal
+                # Display truncation must not erase a late machine error in the actual call.
+                refusal = {"padding": "padding " * 210000, "error": {"type": "invalid_api_key", "message": "Rejected"}}
+                failed = await service.probe_source(source.id, {"model": model_id})
+                assert failed["error"] == "models.source.needs_action.credential_revoked"
                 # Locally generated engine envelopes do not prove an upstream response.
                 for status, refusal, expected in [
                     (502, {"type": "error", "error": {"type": "api_error", "message":
                         'Post "https://relay.invalid/private": dial tcp: connection refused'}},
                      (False, None, "network", "connection refused")),
+                    (503, {"type": "error", "error": {"type": "api_error", "message":
+                         "auth_not_found: no auth available (providers=claude, model=private; last upstream error: private)"}},
+                     (False, None, "credential", "auth_not_found")),
+                    (503, {"error": {"type": "server_error", "code": "internal_server_error", "message":
+                         "auth_unavailable: no auth available (providers=codex, model=private)"}},
+                     (False, None, "credential", "auth_unavailable")),
+                    (502, {"type": "error", "error": {"type": "api_error", "message":
+                         'Post "https://relay.invalid/private": x509: certificate signed by unknown authority'}},
+                     (False, None, "network", "x509: certificate signed by unknown authority")),
                     (503, {"error": {"type": "auth_not_found", "message": "no auth available"}},
-                     (False, None, "credential", "no auth available")),
+                     (False, None, "credential", "auth_not_found")),
                 ]:
                     response = (await service.probe_source(source.id, {"model": model_id}))["provider_response"]
                     assert tuple(response[k] for k in ("reached", "http_status", "stage", "local_error")) == expected
@@ -536,20 +554,25 @@ def test_source_probe_crosses_real_adapter_and_http_transport(tmp_path, protocol
                     ("fixture-token" if vendor else "fixture-key", "[redacted]"),
                     ("pong " * 4000, ("pong " * 4000)[:120]),
                     ("pong " * 60000, ("pong " * 60000)[:120]),
+                    ("pong " * 320000, ("pong " * 320000)[:120]),
                 ]:
-                    refusal = {"type": "message", "content": [{"type": "text", "text": text}]}
+                    refusal = {"type": "message", "content": [{"type": "text", "text": text}],
+                               "usage": {"input_tokens": 2, "output_tokens": 4}}
                     response = (await service.probe_source(source.id, {"model": model_id}))["provider_response"]
                     assert response["reply_excerpt"] == shown
                     if len(text) > 4000:
                         rendered = json.dumps(refusal, indent=2)
                         assert response["body"] == rendered[:262144]
                         assert response["truncated"] is (len(rendered) > 262144)
+                        assert response["stage"] == "success"
+                        assert service._meter_call.call_args.kwargs["outcome"].usage is not None
                 if vendor:
                     # With custody unavailable the engine may still explain why it didn't dial:
                     # carry only its closed local credential code, never fields from that body.
                     (runtime_store.auth_dir / "fixture.json").unlink()
                     status = 503
-                    refusal = {"error": {"type": "auth_not_found", "message": "private grant metadata"}}
+                    refusal = {"type": "error", "error": {"type": "api_error", "message":
+                        "auth_not_found: no auth available (providers=claude, model=private)"}}
                     response = (await service.probe_source(source.id, {"model": model_id}))["provider_response"]
                     assert (response["reached"], response["stage"], response["http_status"], response["local_error"]) == (
                         False, "credential", None, "auth_not_found",

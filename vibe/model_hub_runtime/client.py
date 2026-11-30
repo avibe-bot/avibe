@@ -71,7 +71,7 @@ from vibe.model_hub_runtime.api_key_vendors import (
     official_api_key_base_urls,
     validate_api_key_auth_scheme,
 )
-from vibe.model_hub_runtime.probe_body import PROBE_READ_BYTES
+from vibe.model_hub_runtime.probe_large import diagnostic_input
 from vibe.model_hub_runtime.probe_text import project_probe_text
 from vibe.model_hub_runtime.state import SourceRecord
 
@@ -85,7 +85,7 @@ _ENGINE_TRANSPORT_FAILURE = re.compile(
     r"connection refused|broken pipe|\bunexpected EOF\b|: EOF$|TLS handshake timeout|"
     r"Client\.Timeout exceeded|context deadline exceeded|timeout awaiting response headers|"
     r"http2: (?:client connection lost|server sent GOAWAY)|server closed idle connection|"
-    r"no such host|network is unreachable|proxyconnect"
+    r"no such host|network is unreachable|proxyconnect|x509: certificate signed by unknown authority"
 )
 # This threshold only selects memory or a temporary file; it never rejects or
 # truncates upstream response bytes.
@@ -736,7 +736,7 @@ class EngineClient:
         # bound, and one that runs out closes the engine connection, which
         # cancels the upstream request. A buffered response sends nothing until
         # it is complete, so it has none.
-        bound = PROBE_READ_BYTES + 1 if probe_secrets is not None else _BUFFERED_RESPONSE_MAX_BYTES.get(request_protocol)
+        bound = _BUFFERED_RESPONSE_MAX_BYTES.get(request_protocol)
         # A body can carry megabytes of images: encoded off the controller loop.
         encoded = await run_owned_in_thread(lambda: json.dumps(body).encode("utf-8"))
         trace_configs: list[aiohttp.TraceConfig] = []
@@ -799,28 +799,29 @@ class EngineClient:
                 )
             return completed_handle(outcome)
 
-        async def with_probe_text(outcome: RawCallOutcome, payload: bytes) -> RawCallOutcome:
+        display_secrets = (*probe_secrets, self.connection.gateway_token, self.connection.management_key) if probe_secrets else ()
+
+        async def diagnostic(prelude: _StreamPrelude) -> tuple[bytes, bool]:
+            if probe_secrets is None:
+                return b"", False
+            def project():
+                try:
+                    return diagnostic_input(prelude.reader(), prelude.stored_bytes, display_secrets)
+                except (OSError, UnicodeError, ValueError, RecursionError, OverflowError):
+                    # Display failure cannot synthesize a different invocation verdict.
+                    return b"", False
+            return await run_owned_in_thread(project)
+
+        async def with_probe_text(outcome: RawCallOutcome, capture: tuple[bytes, bool]) -> RawCallOutcome:
             if probe_secrets is None:
                 return outcome
             if outcome.kind is RawOutcomeKind.NETWORK_ERROR and outcome.upstream_detail:
-                # A Go transport error may include an entire credentialed URL before the
-                # OS/TLS reason. Only the closed transport phrase may leave the runtime.
                 reasons = _ENGINE_TRANSPORT_FAILURE.findall(outcome.upstream_detail)
                 return replace(outcome, probe_text=ProbeText(error_message=reasons[-1] if reasons else None))
+            payload, shortened = capture
             return replace(outcome, probe_text=await run_owned_in_thread(
-                project_probe_text, payload, request_protocol, outcome,
-                (*probe_secrets, self.connection.gateway_token, self.connection.management_key) if probe_secrets else (),
+                project_probe_text, payload, request_protocol, outcome, display_secrets, shortened,
             ))
-
-        async def probe_cut(status: int, prelude: _StreamPrelude) -> EngineInvokeHandle:
-            # No unbounded spool on an explicit diagnostic. A partial buffered success
-            # is not proof of a protocol terminal; do not verify credentials from it.
-            outcome = _outcome(
-                kind=RawOutcomeKind.HTTP_ERROR if status >= 300 else RawOutcomeKind.PROTOCOL_ERROR,
-                source=source, model_id=model_id, http_status=status,
-            )
-            prefix = await prelude.prefix_async(PROBE_READ_BYTES + 1)
-            return ended(await with_probe_text(outcome, prefix))
 
         def cut(status: int) -> EngineInvokeHandle:
             # A local cut, like a transport failure: nothing past the bound was read or observed.
@@ -869,16 +870,15 @@ class EngineClient:
                         machine_error_codes=UPSTREAM_DIAGNOSTIC_CODES,
                         deadline=time.monotonic() + _LOCAL_PROJECTION_TIMEOUT_SECONDS,
                     )
-                    diagnostic_payload = await error_body.prefix_async(PROBE_READ_BYTES + 1) if probe_secrets is not None else b""
+                    diagnostic_payload = await diagnostic(error_body)
                     payload = await error_body.prefix_async(_ERROR_OBSERVATION_BYTES)
                 except (asyncio.TimeoutError, aiohttp.ClientError):
-                    payload = diagnostic_payload = b""
+                    payload = b""
+                    diagnostic_payload = (b"", False)
                     observed_payload = ProtocolObservation()
                 except _ResponseTooLarge:
                     response.close()
                     await session.close()
-                    if probe_secrets is not None:
-                        return await probe_cut(response.status, error_body)
                     return cut(response.status)
                 finally:
                     error_body.close()
@@ -967,8 +967,6 @@ class EngineClient:
                 except _ResponseTooLarge:
                     response.close()
                     await session.close()
-                    if probe_secrets is not None:
-                        return await probe_cut(response.status, buffered_body)
                     buffered_body.close()
                     return cut(response.status)
                 observation = await _observe_buffered_protocol_response_async(
@@ -990,7 +988,7 @@ class EngineClient:
                 response.close()
                 await session.close()
                 if probe_secrets is not None:
-                    outcome = await with_probe_text(outcome, await buffered_body.prefix_async(PROBE_READ_BYTES + 1))
+                    outcome = await with_probe_text(outcome, await diagnostic(buffered_body))
                 ownership_transferred = True
                 if outcome.kind != RawOutcomeKind.SUCCESS:
                     buffered_body.close()
@@ -1991,8 +1989,7 @@ async def _read_response_into(
     while chunk := await content.read(_STREAM_CHUNK_BYTES):
         received += len(chunk)
         if max_bytes is not None and received > max_bytes:
-            # Keep the complete bounded prefix, never the overflow.
-            await target.write_async(chunk[:len(chunk) - (received - max_bytes)])
+            # Stop reading: what is past the bound is never written anywhere.
             raise _ResponseTooLarge
         await target.write_async(chunk)
 

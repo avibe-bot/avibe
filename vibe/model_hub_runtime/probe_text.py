@@ -40,9 +40,11 @@ def _reply(body: dict, protocol: str):
 
 
 def project_probe_text(
-    payload: bytes, protocol: str, outcome: RawCallOutcome, secrets: tuple[str, ...],
+    payload: bytes, protocol: str, outcome: RawCallOutcome, secrets: tuple[str, ...], shortened: bool = False,
 ) -> ProbeText:
-    base, body = display_body(payload, secrets)
+    base, body = display_body(payload, secrets, model=outcome.model_id, shortened=shortened, status=outcome.http_status)
+    if base.credential_error:
+        return base
 
     def safe(value: object, limit: int, *, first_line: bool = False) -> str | None:
         if not secrets or not isinstance(value, str) or not value.strip():
@@ -58,16 +60,8 @@ def project_probe_text(
         text = next((v for v in _reply(body, protocol) if isinstance(v, str) and v.strip()), None)
         return replace(base, reply_excerpt=safe(text, 120, first_line=True))
     error = _object(body.get('error')) or _object(_object(body.get('response')).get('error'))
-    # Even if custody is missing, a closed code proves this was a local admission
-    # refusal. Never authorize display of its free text based on the code.
-    credential_error = None
-    if outcome.http_status == 503:
-        for code in ('auth_not_found', 'auth_unavailable', 'session_auth_unavailable'):
-            if code in (error.get('code'), error.get('type')) or error.get('message') == f'{code}: no auth available':
-                credential_error = code
-                break
     return replace(
-        base, credential_error=credential_error,
+        base,
         error_type=safe(error.get('type') or error.get('status') or error.get('code'), 80),
         error_message=safe(error.get('message'), 400),
     )
