@@ -50,6 +50,13 @@ def _signed(db, binding, now, subject):
     return phones
 
 
+def onboarding_subject(caller, owner):
+    # The shared pool consists of links, not other accounts' sign-in records.
+    if not caller.is_remote:
+        return owner.subject
+    return caller.subject if caller.is_instance_owner and caller.subject == owner.subject else None
+
+
 def refuse_unlinked(db, binding, subject, device):
     phone = _signed(db, binding, int(time.time()), subject).get(device)
     if phone:
@@ -77,7 +84,7 @@ def list_devices(ctx):
             phones = _signed(db, binding, now, auth.subject) if not active and auth.is_remote and auth.is_instance_owner else {}
     if active:
         with service._release(ctx=ctx, registry_only=True) as (db, _, owner, now, _):
-            phones = _signed(db, owner.binding, now, owner.subject)
+            phones = _signed(db, owner.binding, now, onboarding_subject(auth, owner))
             for row in service._rows(db, owner, now):
                 if not service._usable(row, now):
                     phones.pop(row['device_id'], None)  # Unknown is not an unlinked installation.
@@ -88,7 +95,7 @@ def list_devices(ctx):
                 caps = {cap: ('off' if not enabled else 'needs_permission' if perm in ('denied', 'restricted') else 'ready')
                         for cap, perm in manifest.get('capabilities', {}).items() if cap in ('alarm', 'reminder')}
                 live = service.present(row, 'alarm.create', time.time())
-                reach = 'live' if live else 'push' if exact_native_target(db, owner.binding, owner.subject, row['device_id']) else 'none'
+                reach = 'live' if live else 'push' if exact_native_target(db, owner.binding, row['subject'], row['device_id']) else 'none'
                 phones[row['device_id']] = {'id': row['device_id'], 'kind': 'iphone', 'name': row['display_name'] or 'iPhone',
                                             'linked': True, 'reach': reach, 'capabilities': caps}
     return {'devices': [_host(), *(phones[key] for key in sorted(phones))]}

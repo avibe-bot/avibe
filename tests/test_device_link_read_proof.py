@@ -34,6 +34,8 @@ def channel(tmp_path, monkeypatch):
     monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
     ensure_sqlite_state()
     now = int(time.time())
+    from tests.device_channel_fixture import accept_instance_account
+    accept_instance_account(cloud.instance_id, SUBJECT, 'owner')
     viewer = (device_binding(cfg), SUBJECT, True, 'synthetic-sid')
     with get_cached_sqlite_engine().begin() as db:
         db.execute(registry.sessions.insert().values(binding=viewer[0], subject=SUBJECT, session_id=viewer[3],
@@ -385,7 +387,10 @@ def test_health_first_shares_this_observation(channel, store, monkeypatch, fligh
             release.set()
         assert leader.result(5) is False and waiter.result(5) is False
     assert len(calls) == 1 and not store.active_device()
-    assert validated(cfg)  # A separate caller retains the original bounded link proof.
+    assert validated(cfg) is None  # The ordered observation fenced the old pool even without the optional veto.
+    from tests.test_mobile_health_read_proof import run
+    status = run('status')
+    assert len(calls) > 1 and status['read_allowed'] and not status['connected']
 
 
 @pytest.mark.parametrize('link_ok', [False, True])

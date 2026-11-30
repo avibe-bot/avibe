@@ -17,6 +17,8 @@ from vibe import ui_server, ui_device_channel_routes as routes
 def flow(enrollment, monkeypatch):
     from core import inbox_events
     monkeypatch.setattr(inbox_events, 'is_controller_process', lambda: True)  # local bus only, no controller IPC
+    from tests.device_channel_fixture import accept_instance_account
+    accept_instance_account('instance', enrollment[1], 'owner')
     token, challenge = candidate()
     admission = devices.issue_link(enrollment, 'instance', {'challenge': challenge})
     devices.redeem_link({'code': admission['code'], 'credential': token}, None)

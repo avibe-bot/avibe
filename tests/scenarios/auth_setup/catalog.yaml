@@ -1688,6 +1688,6 @@ scenarios:
     test: tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_signed_account_reports_iphone_and_enrolls_then_withdraws_channel
     reason: >-
       The signed callback sets the page cookie; the installation report and link issuance use that
-      cookie with CSRF. A separate native client redeems the code for that installation, withdraws,
-      and observes retirement. The owner case also publishes its manifest. Only test-owned state enables the dormant channel.
+      cookie with CSRF. A separate native client redeems the code, recovers that exact device and epoch
+      on manifest without opening Health storage, withdraws, and observes retirement. Only test-owned state enables the dormant channel.
 next_priority: []
