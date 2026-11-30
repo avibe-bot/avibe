@@ -1493,12 +1493,12 @@ def _backup_config_file(
     return backup
 
 
-def _config_file_lock(path: Path, *, timeout_seconds=CONFIG_FILE_LOCK_TIMEOUT_SECONDS):
+def _config_file_lock(path: Path, *, timeout_seconds: float | None = None):
     """The shared cross-process lock guarding one config file."""
 
     return _path_file_lock(
         path.with_name(f".{path.name}.lock"),
-        timeout_seconds=timeout_seconds,
+        timeout_seconds=CONFIG_FILE_LOCK_TIMEOUT_SECONDS if timeout_seconds is None else timeout_seconds,
     )
 
 
