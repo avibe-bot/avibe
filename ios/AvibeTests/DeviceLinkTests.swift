@@ -446,9 +446,15 @@ final class DeviceLinkTests: XCTestCase {
     func testALinkTheInstanceStillHoldsIsNamed() async throws {
         let coordinator = makeCoordinator()
         let (attempt, _) = try await challenge(coordinator, context())
-        channel.respond = { _ in DeviceChannelResponse(status: 409, body: ["ok": false, "code": "link_exists"], retryAfter: nil) }
+        // The instance's own recorded refusal (tests/fixtures/device_channel_wire).
+        let refusal = try DeviceChannelWireFixture.load("error_409_link_exists")
+        channel.respond = { _ in refusal.channelResponse }
         let body = try answer(await coordinator.redeem(context(), attempt: attempt, code: code, isCurrent: isLive))
         XCTAssertEqual(body["reason"] as? String, "link_exists")
+        let sent = try XCTUnwrap(channel.requests.last)
+        XCTAssertEqual(sent.method, refusal.method)
+        XCTAssertEqual(sent.path.rawValue, refusal.path)
+        XCTAssertEqual(Set((sent.body ?? [:]).keys), Set(refusal.requestBody.keys))
         XCTAssertNil(store.records.first?.candidate)
     }
 
