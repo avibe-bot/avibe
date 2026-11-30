@@ -1188,7 +1188,7 @@ final class AppModel: ObservableObject {
     /// confirmation (or carries out a removal as a catch-up would). It is a
     /// way back to the pending request, never an action of its own: an old,
     /// duplicate or foreign ID claims nothing.
-    private func handleDeviceRequestTap(_ notice: DeviceRequestNotice) {
+    func handleDeviceRequestTap(_ notice: DeviceRequestNotice) {
         handlePushTap(PushNotificationTap(accountID: notice.accountID, instanceOrigin: notice.instanceOrigin, url: "/"))
         Task { @MainActor [weak self] in
             // Health's decision needs its instance open; a schedule's does not,
@@ -1205,7 +1205,7 @@ final class AppModel: ObservableObject {
     /// A create's notification in front: its decision is up already (the
     /// open instance's poll took it), or an exact claim puts it up within a
     /// moment. False leaves the banner, whose tap claims it again.
-    private func presentDeviceRequestInFront(_ notice: DeviceRequestNotice) async -> Bool {
+    func presentDeviceRequestInFront(_ notice: DeviceRequestNotice) async -> Bool {
         func shown() -> Bool { systemScheduleConfirmation?.request.requestID == notice.requestID }
         guard notice.isCreate else { return false }
         if shown() { return true }

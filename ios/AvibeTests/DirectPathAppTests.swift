@@ -882,6 +882,102 @@ final class DirectPathAppTests: XCTestCase {
         }
     }
 
+    // MARK: Request notifications (#4510 PR 5)
+
+    private func requestNotice(_ operation: DeviceRequestOperation, _ id: String) -> DeviceRequestNotice {
+        DeviceRequestNotice(
+            operation: operation, requestID: id, instanceID: "instance-1", accountID: "account-1",
+            instanceOrigin: "https://instance-one.example"
+        )
+    }
+
+    private func exactClaims(_ channel: FakeDeviceChannel, for id: String) -> [FakeDeviceChannel.Request] {
+        channel.requests.filter { $0.path == .claim && $0.body?["request_id"] as? String == id }
+    }
+
+    /// A create's notification while another instance is open: the exact
+    /// claim, with zero wait, puts the decision up at the root, and the
+    /// banner is suppressed.
+    @MainActor
+    func testAnInFrontCreateOfAnotherInstanceComesUpOverTheOpenOne() async throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let platform = RuntimeSystemSchedulePlatform()
+        let (app, instance, _, channel, page) = try await claimedScheduleApp(now: now, platform: platform)
+        page.close()
+        let other = try await showRuntimePage(app, try await select("instance-2", in: app))
+        defer { other.close() }
+        let id = "dreq_00000000000000000000000000000041"
+        instance.enqueue(scheduleClaim("alarm.create", id: id, item: id, now: now))
+        let shown = await app.presentDeviceRequestInFront(requestNotice(.alarmCreate, id))
+        XCTAssertTrue(shown)
+        let confirmation = try XCTUnwrap(app.systemScheduleConfirmation)
+        XCTAssertEqual(confirmation.request.requestID, id)
+        XCTAssertEqual(confirmation.request.instanceID, "instance-1")
+        let sent = try XCTUnwrap(exactClaims(channel, for: id).first)
+        XCTAssertEqual(sent.body?["wait_seconds"] as? Int, 0)
+        XCTAssertEqual(sent.body?["allow_create"] as? Bool, true)
+        XCTAssertEqual(platform.systemCreationCalls, 0, "a notification never writes")
+        app.confirmSystemSchedule(id: confirmation.id)
+        try await eventually { self.receipts(channel, for: id).last?["state"] as? String == "scheduled" }
+    }
+
+    /// What a banner answers: a decision already up for another request, or
+    /// a request that is not a create, is not claimed from a delivery.
+    @MainActor
+    func testAnInFrontDeliveryLeasesNothingItCannotShow() async throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let platform = RuntimeSystemSchedulePlatform()
+        let (app, instance, _, channel, page) = try await claimedScheduleApp(now: now, platform: platform)
+        defer { page.close() }
+        let first = "dreq_00000000000000000000000000000042"
+        instance.enqueue(scheduleClaim("alarm.create", id: first, item: first, now: now))
+        try await eventually { app.systemScheduleConfirmation != nil }
+
+        // Another create while that decision is up: no lease for it.
+        let second = "dreq_00000000000000000000000000000043"
+        instance.enqueue(scheduleClaim("alarm.create", id: second, item: second, now: now))
+        let shown = await app.presentDeviceRequestInFront(requestNotice(.alarmCreate, second))
+        XCTAssertFalse(shown)
+        XCTAssertEqual(exactClaims(channel, for: second).first?.body?["allow_create"] as? Bool, false)
+        XCTAssertEqual(app.systemScheduleConfirmation?.request.requestID, first)
+        XCTAssertTrue(receipts(channel, for: second).isEmpty)
+
+        // The decision that is up is the notification's own: nothing is claimed.
+        let before = channel.requests.count
+        let own = await app.presentDeviceRequestInFront(requestNotice(.alarmCreate, first))
+        XCTAssertTrue(own)
+        XCTAssertEqual(channel.requests.count, before)
+
+        // A removal or a Health request is a banner, which a tap answers.
+        let cancel = await app.presentDeviceRequestInFront(requestNotice(.alarmCancel, "dreq_00000000000000000000000000000044"))
+        XCTAssertFalse(cancel)
+        XCTAssertTrue(exactClaims(channel, for: "dreq_00000000000000000000000000000044").isEmpty)
+    }
+
+    /// A tap on a removal's notification claims exactly its ID and the
+    /// removal is carried out as a catch-up would: no second question.
+    @MainActor
+    func testATapOnARemovalClaimsItsOwnRequestOnly() async throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let platform = RuntimeSystemSchedulePlatform()
+        let (app, instance, _, channel, page) = try await claimedScheduleApp(now: now, platform: platform)
+        defer { page.close() }
+        let create = "dreq_00000000000000000000000000000045"
+        instance.enqueue(scheduleClaim("alarm.create", id: create, item: create, now: now))
+        try await eventually { app.systemScheduleConfirmation != nil }
+        app.confirmSystemSchedule(id: try XCTUnwrap(app.systemScheduleConfirmation).id)
+        try await eventually { self.receipts(channel, for: create).last?["state"] as? String == "scheduled" }
+
+        let cancel = "dreq_00000000000000000000000000000046"
+        instance.enqueue(scheduleClaim("alarm.cancel", id: cancel, item: create, now: now))
+        app.handleDeviceRequestTap(requestNotice(.alarmCancel, cancel))
+        try await eventually { self.receipts(channel, for: cancel).last?["state"] as? String == "cancelled" }
+        XCTAssertEqual(platform.cancelCalls, 1)
+        let sent = try XCTUnwrap(exactClaims(channel, for: cancel).first)
+        XCTAssertEqual(sent.body?["wait_seconds"] as? Int, 0)
+        XCTAssertNil(app.systemScheduleConfirmation)
+    }
+
     // MARK: The old bridge once the App announces the channel (#4510 D1)
 
     /// With the switch on, the old bridge refuses a marked binding, and an
