@@ -24,7 +24,7 @@ final class ShowShareTests: XCTestCase {
         defer { fixture.close() }
         let ownerURL = "https://cloud.example/show/ses_visible/"
         fixture.state.update { $0.publicURL = ownerURL }
-        _ = try await fixture.webView.evaluateJavaScript("window.fetch = async () => { throw new Error('untrusted page fetch'); }")
+        _ = try await fixture.webView.evaluateJavaScript("void (window.fetch = async () => { throw new Error('untrusted page fetch'); })")
         let allowed = try await fixture.homeScreen(ownerURL)
         XCTAssertEqual(allowed["opened"] as? Bool, true)
         XCTAssertEqual(fixture.presenter.safariURLs, [URL(string: ownerURL)!])

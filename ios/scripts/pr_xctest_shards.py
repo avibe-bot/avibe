@@ -159,7 +159,8 @@ def unpack(temp, plan):
 
 def run_methods(products, target, row, methods, result, log, temp):
     sim = os.environ['SIMULATOR_ID']
-    if any(s.startswith('AvibeTests/ShowShareForegroundTests/') for s in methods) and not Path('ui/node_modules/vite').is_dir():
+    if any(s.startswith(('AvibeTests/ShowShareForegroundTests/', 'AvibeSheetFixtureTests/ShowHomeScreenUITests/'))
+           for s in methods) and not Path('ui/node_modules/vite').is_dir():
         subprocess.run(['npm', 'ci'], cwd='ui', check=True)  # fixture server, not a second mobile build
     if runfile(products, target) != row['runfile']:
         raise ValueError('Wrong test configuration')
@@ -169,6 +170,7 @@ def run_methods(products, target, row, methods, result, log, temp):
     common = ['xcodebuild', '-xctestrun', str(products / row['runfile']), '-destination', 'platform=iOS Simulator,id=' + sim,
               '-parallel-testing-enabled', 'NO', '-resultBundlePath', str(result)]
     with native.fixture_env(methods, os.environ, temp) as env:
+        common[common.index("-destination") + 1] = "platform=iOS Simulator,id=" + env["SIMULATOR_ID"]
         return native.run_logged([*common, *['-only-testing:' + s for s in methods], 'test-without-building'], env, log)
 
 

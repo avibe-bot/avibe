@@ -15,6 +15,7 @@ import tempfile
 import time
 
 from ios.scripts.xctest_stall_retry import record_rerun, stalled_failures
+from ios.scripts.show_home_fixture import show_home_env
 from scripts.ci_docs_only import git
 from scripts.ci_fast_pr import native_path_receipt
 
@@ -31,6 +32,13 @@ MASTER_INTEROP = "AvibeTests/DirectIrohInteropTests"
 
 @contextmanager
 def fixture_env(required, env, temp):
+    with show_home_env(required, env, temp) as home_env:
+        with sharing_fixture_env(required, home_env, temp) as child_env:
+            yield child_env
+
+
+@contextmanager
+def sharing_fixture_env(required, env, temp):
     child_env = dict(env)
     if any(s.startswith("AvibeTests/NativeScreenCaptureTests/") for s in required):
         child_env["TEST_RUNNER_AVIBE_NATIVE_CAPTURES"] = "1"
@@ -554,7 +562,9 @@ def main():
             subprocess.run(['xcrun', 'simctl', 'install', env['SIMULATOR_ID'],
                             temp / 'AvibeDerivedData/Build/Products/Debug-iphonesimulator/Avibe.app'], check=True)
         with fixture_env(required, env, temp) as test_env:
-            remaining -= execute_tests(common, target, selectors, required, skip, test_env, temp, remaining)
+            test_common = list(common)
+            test_common[test_common.index("-destination") + 1] = "platform=iOS Simulator,id=" + test_env["SIMULATOR_ID"]
+            remaining -= execute_tests(test_common, target, selectors, required, skip, test_env, temp, remaining)
     if sharding:
         if deferred:
             from ios.scripts.pr_xctest_shards import pack
