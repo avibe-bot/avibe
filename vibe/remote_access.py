@@ -1829,13 +1829,23 @@ def _local_ui_healthy(config: V2Config) -> bool:
         return False
 
 
+def _reported_local_version() -> str:
+    from vibe import UNKNOWN_VERSION, __version__
+
+    if __version__ == UNKNOWN_VERSION:
+        return "dev"
+    # Runtime status accepts 80 characters. Mark a clipped version so its
+    # prefix cannot be mistaken for an exact release number. Package versions are ASCII.
+    return __version__ if len(__version__) <= 80 else __version__[:77] + "..."
+
+
 def runtime_status_payload(config: V2Config | None = None, event: str = "heartbeat", last_error: str | None = None) -> dict[str, Any]:
     config = config or V2Config.load()
     current = status(config)
     observed_origin_service = _observed_cloudflared_origin_service()
     payload = {
         "event": event,
-        "local_version": "dev",
+        "local_version": _reported_local_version(),
         "ui_healthy": _local_ui_healthy(config),
         "tunnel_running": bool(current.get("running")),
         "cloudflared_found": bool(current.get("binary_found")),
@@ -6567,7 +6577,7 @@ def _pair_key(pairing_key, backend_url, device_name, *, unbound_only):
     return _redeem_pairing_claim(claim, backend, {
         "pairing_key": pairing_key,
         "device_name": device_name,
-        "local_version": "dev",
+        "local_version": _reported_local_version(),
         "origin_service": origin_service,
     })
 
@@ -6578,7 +6588,7 @@ def _with_redeem_request(claim, backend_url: str, device_name: str, key: str) ->
         "request_fingerprint": _pairing_request_fingerprint(backend_url, key, claim["session_secret"]),
         "redeem_request": {
             "pairing_key": key, "redeem_request_id": secrets.token_urlsafe(32), "device_name": device_name,
-            "local_version": "dev", "origin_service": origin_service_for_pairing(),
+            "local_version": _reported_local_version(), "origin_service": origin_service_for_pairing(),
         },
     }
 
