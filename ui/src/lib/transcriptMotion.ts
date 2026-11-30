@@ -181,18 +181,25 @@ function laidOutBy(head: HTMLElement, item: HTMLElement): boolean {
 // ----- A disclosure: what the reader opens unfolds, and folds back (docs/plans/web-ui-motion.md M3) -----
 //
 // What opens is revealed top to bottom, and the rows below make room on the same curve; closing is the
-// same the other way. The edge is a curtain: a band of the transcript's own background laid over what is
-// not revealed yet, from the edge down, that the rows below are drawn over. It lives in the item that holds
-// what it covers, inside a box that clips it to that content, so it moves with that item whatever moves it.
-// The curtain and the rows move by transform, what cross-fades by opacity, so the compositor runs all of it
-// and nothing is repainted on the way; no layout changes and nothing writes a scroll position. Disclosures
-// can overlap in time (a reader opening two a moment apart, or one while the conversation glides): each
-// has its own share in how far a row below it is drawn, and a row is drawn at their sum.
+// same the other way. The reveal edge is drawn by animating `clip-path: inset(...)` on the disclosing
+// elements themselves (with generous top/horizontal bleed so shadows, focus rings, and Harness group
+// rails are never cut), leaving the ambient console gradient behind the transcript untouched. The rows
+// below move by `translate` and what cross-fades by `opacity`; no layout property changes and nothing
+// writes a scroll position. Disclosures can overlap in time (a reader opening two a moment apart, or
+// one while the conversation glides): each has its own share in how far a row below it is drawn, and a
+// row is drawn at their sum.
 
 /** How far past the content's bottom the edge travels, so its last row's shadow is never cut. */
 const EDGE_PAD = 8;
-/** How far the curtain reaches past the column at each side (the transcript pads the column by 16px). */
-const CURTAIN_REACH = 16;
+/** How far above a disclosing node's top edge its clip reaches (covers focus rings, shadows, and a
+ *  Harness group member's `-top-3` / 12px left rail). */
+const CLIP_BLEED_TOP = 16;
+/** How far past a disclosing node's left and right edges its clip reaches (covers shadows and focus rings). */
+const CLIP_BLEED_X = 24;
+/** Formats `clip-path: inset(...)` with generous top/horizontal bleed and `bottom` px inset from the bottom edge. */
+const clipInset = (bottom: number) => `inset(${-CLIP_BLEED_TOP}px ${-CLIP_BLEED_X}px ${bottom}px ${-CLIP_BLEED_X}px)`;
+/** Clamps `bottom` so an unrevealed node collapses cleanly at its top bleed and a revealed one keeps `EDGE_PAD` below its bottom. */
+const clampBottomInset = (bottom: number, height: number) => Math.max(-EDGE_PAD, Math.min(height + CLIP_BLEED_TOP, bottom));
 /** How long a fold holds the rows below where it lifted them, still running, until the layout lets go of what
  *  closed (it does as the fold ends): the scroller never takes a held row as its anchor (transcriptScrollAnchor
  *  skips what is animating), and the hold ends as soon as the content is gone. */
@@ -207,7 +214,7 @@ const tagged = (animation: Animation) => {
 /** One disclosure's share in how far a row below it is drawn from where the layout puts it (px, down), as a
  *  function of the document's time: `from` at `start`, then `to` on `curve` over `duration`. `hold`: it keeps
  *  `to` until it is taken away (a fold's, until what closed is gone). */
-type Share = { start: number; duration: number; from: number; to: number; curve: (x: number) => number; hold: boolean };
+type Share = { start: number; duration: number; from: number; to: number; curve: (x: number) => number; easing?: string; hold: boolean };
 const shareAt = (share: Share, time: number) => {
   const x = share.duration > 0 ? (time - share.start) / share.duration : 1;
   return x <= 0 ? share.from : x >= 1 ? share.to : share.from + (share.to - share.from) * share.curve(x);
@@ -231,15 +238,21 @@ const clockNow = () => {
   const moving = document.getAnimations().some((animation) => animation.id === DISCLOSE && animation.playState === 'running');
   return moving ? timeline : Math.max(timeline, now - STALE_TIMELINE_MS);
 };
+/** Registered CSS `<length>` custom property (src/index.css) that moves rows below a disclosure via
+ *  `translate: 0 var(--transcript-disclose-y, 0px)`. Animating this custom property keeps row offsets on the
+ *  exact same `document.timeline.currentTime` frame clock as `clip-path: inset(...)` in WebKit, preventing
+ *  compositor-accelerated `translate` from racing ahead of the folding clip edge and overlapping content. */
+const DISCLOSE_Y_VAR = '--transcript-disclose-y';
 /** Every share a row has, and the animation drawing their sum. */
 const sharesOf = new WeakMap<HTMLElement, Set<Share>>();
 const drawing = new WeakMap<HTMLElement, Animation>();
 /** Keyframes a row's sum is sampled at: two to a frame, so it is drawn as smoothly as one curve. */
 const SAMPLE_MS = 1000 / 120;
 
-/** Draws `row` at the sum of its shares from now on: one animation of its `translate`, sampled from the sum and
- *  started at the document's current time, so it goes on exactly where the last one was, on the compositor.
- *  Shares that are over at no offset are let go, and so is the animation once the sum has settled at none. */
+/** Draws `row` at the sum of its shares from now on: one animation of `--transcript-disclose-y` applied through
+ *  `translate`, sampled from the sum and started on the shared disclosure clock so it stays in lockstep with
+ *  the `clip-path` reveal/fold edge in both Chromium and WebKit. Shares that are over at no offset are let go,
+ *  and so is the animation and inline `translate` once the sum has settled at none. */
 function redraw(row: HTMLElement) {
   const shares = sharesOf.get(row) ?? new Set<Share>();
   const now = clockNow();
@@ -249,16 +262,24 @@ function redraw(row: HTMLElement) {
     previous?.cancel();
     drawing.delete(row);
     sharesOf.delete(row);
+    row.style.translate = '';
     return;
   }
   const list = [...shares];
   const end = Math.max(now, ...list.map((share) => share.start + share.duration));
-  const steps = Math.max(1, Math.ceil((end - now) / SAMPLE_MS));
+  const firstStart = Math.min(...list.map((share) => share.start));
+  const sampleStart = Math.max(now, Math.min(firstStart, end));
+  const spanMs = Math.max(0, end - sampleStart);
+  const steps = Math.max(1, Math.ceil(spanMs / SAMPLE_MS));
   const sum = (time: number) => list.reduce((total, share) => total + shareAt(share, time), 0);
-  const keyframes = Array.from({ length: steps + 1 }, (_, step) => ({ offset: step / steps, translate: `0 ${sum(now + ((end - now) * step) / steps)}px` }));
+  row.style.translate = `0 var(${DISCLOSE_Y_VAR}, 0px)`;
+  const keyframes = Array.from({ length: steps + 1 }, (_, step) => ({
+    offset: step / steps,
+    [DISCLOSE_Y_VAR]: `${sum(sampleStart + (spanMs * step) / steps)}px`,
+  }));
   const hold = list.some((share) => share.hold);
-  const animation = tagged(row.animate(keyframes, { duration: Math.max(1, end - now), easing: 'linear', fill: 'both', endDelay: hold ? FOLD_HOLD_MS : 0 }));
-  animation.startTime = now;
+  const animation = tagged(row.animate(keyframes, { duration: Math.max(1, spanMs), easing: 'linear', fill: 'both', endDelay: hold ? FOLD_HOLD_MS : 0 }));
+  animation.startTime = sampleStart;
   previous?.cancel();
   drawing.set(row, animation);
   if (!hold && list.every((share) => Math.abs(share.to) < 0.01)) {
@@ -361,15 +382,6 @@ function layoutSpan(column: HTMLElement, els: Element[]): { top: number; bottom:
   return { top: Math.min(...boxes.map((box) => box.top)), bottom: Math.max(...boxes.map((box) => box.bottom)) };
 }
 
-/** The colour the transcript is drawn on: the curtain is laid in it. */
-function backdropOf(column: HTMLElement): string {
-  for (let el: HTMLElement | null = column; el; el = el.parentElement) {
-    const colour = getComputedStyle(el).backgroundColor;
-    if (colour && colour !== 'transparent' && !/rgba\(.*,\s*0\)$/.test(colour)) return colour;
-  }
-  return 'var(--background)';
-}
-
 /** A part what closes shares with the summary (`el`, and `twin`, the summary copy's own), and where `el` would
  *  have to be drawn to lie on `twin`: a translate and a scale (by font size, from its top-left corner). */
 type Shared = { el: HTMLElement; twin: HTMLElement; translate: string; scale: string };
@@ -409,32 +421,12 @@ function trailingOf(item: Element, nodes: HTMLElement[]): HTMLElement[] {
   }
   return out;
 }
-/** The inline position and stacking an element had before a disclosure drew it over its curtain. */
-const lifted = new WeakMap<HTMLElement, { position: string; zIndex: string }>();
-/** Draws `els` over the curtain (which lies after the item that holds them) while they move with the edge. */
-function lift(els: HTMLElement[]) {
-  for (const el of els) {
-    if (lifted.has(el)) continue;
-    lifted.set(el, { position: el.style.position, zIndex: el.style.zIndex });
-    if (getComputedStyle(el).position === 'static') el.style.position = 'relative';
-    el.style.zIndex = '1';
-  }
-}
-function unlift(els: HTMLElement[]) {
-  for (const el of els) {
-    const was = lifted.get(el);
-    if (!was) continue;
-    lifted.delete(el);
-    el.style.position = was.position;
-    el.style.zIndex = was.zIndex;
-  }
-}
 
 /** A disclosure unfolding or folding: its content, the summary copy it cross-fades with, the shared parts
  *  that move onto the summary's, the rows below it that move with its edge (and what its own item draws after
- *  it, `trail`, drawn over the curtain), the curtain, and where the edge
- *  stops each way (px below the content's top). Closing or opening again while it runs starts the other
- *  way from wherever all of these are drawn, on that way's own curves, over the share of the way left. */
+ *  it, `trail`), its clip state, and where the edge stops each way (px below the content's top). Closing or
+ *  opening again while it runs starts the other way from wherever all of these are drawn, on that way's own
+ *  curves, over the share of the way left. */
 type Disclosing = {
   column: HTMLElement;
   nodes: HTMLElement[];
@@ -446,12 +438,15 @@ type Disclosing = {
   copy: HTMLElement | null;
   late: HTMLElement[];
   shared: Shared[];
-  curtain: HTMLElement | null;
-  /** Where its curtain's edge is going, as shares of its own (its slide, and what grew as it loaded): read
-   *  from these rather than from the curtain's style, which an engine may give at another time than the
+  /** Whether a `clip-path` reveal or fold is currently active on `nodes`. */
+  clipping: boolean;
+  /** Monotonic generation counter so stale clip-cleanup callbacks never clear a replacement clip. */
+  clipGen: number;
+  /** Where its reveal edge is going, as shares of its own (its slide, and what grew as it loaded): read
+   *  from these rather than from computed styles, which an engine may sample at another time than the
    *  timeline's. */
   edge: Share[];
-  /** What its curtain covers, as it was laid: the items holding its content, and where the layout put each
+  /** What its clip covers, as it was laid: the items holding its content, and where the layout put each
    *  (px from the first one's top). */
   laid?: { items: HTMLElement[]; spans: { top: number; bottom: number }[] };
   animations: Animation[];
@@ -471,7 +466,7 @@ const disclosing = new WeakMap<Element, Disclosing>();
 const active = (entry: Disclosing | undefined): entry is Disclosing =>
   !!entry && (entry.animations.some((animation) => animation.playState === 'running' || (
     animation.playState === 'finished'
-    && animation.effect?.getComputedTiming().fill === 'forwards'
+    && (animation.effect?.getComputedTiming().fill === 'forwards' || animation.effect?.getComputedTiming().fill === 'both')
     && ((animation.effect as KeyframeEffect).target?.isConnected ?? false)
   )) || [...entry.moves.values()].some((share) => !shareOver(share, clockNow())));
 
@@ -490,7 +485,7 @@ const headOf = (entry: Disclosing) => entry.nodes.map((node) => node.querySelect
 function drawnState(entry: Disclosing): State {
   const style = (el: Element) => getComputedStyle(el);
   return {
-    edge: entry.curtain?.isConnected ? edgeNow(entry) : entry.open,
+    edge: entry.clipping ? edgeNow(entry) : entry.open,
     rows: entry.rows.map((row) => {
       const share = entry.moves.get(row);
       return share ? shareAt(share, clockNow()) : 0;
@@ -508,25 +503,19 @@ function drawnState(entry: Disclosing): State {
   };
 }
 
-/** The inline `position` an item had before a curtain was laid in it (it needs one to hold the curtain). */
-const positioned = new WeakMap<HTMLElement, string>();
-/** The disclosure each curtain is down for. */
-const curtainOf = new WeakMap<HTMLElement, Disclosing>();
-
-// ----- Where a curtain is drawn, whatever else moves: one rule for every other disclosure -----
+// ----- Where a disclosure's clip edge is drawn, whatever else moves: one rule for every other disclosure -----
 //
-// A curtain lies in the item that holds the end of what it covers (a group's collapse bar), so that what follows
-// is drawn over it. That item is not always moved with the rest of what it covers: a disclosure inside moves only
-// what follows it, one above moves only the rows on screen. So nothing about where the curtain is drawn is left to
-// the item it lies in:
-// - its box lies on the first item of what it covers: laid from the layout again whenever it is drawn, and drawn
-//   by what that first item is drawn by, less what the item it lies in is;
-// - its band goes, besides its own slide and what grew under it, with what it covered at its edge when it was
-//   laid: as far as the layout has moved that from the first item since, and as that is drawn besides the first
-//   item (across the gap between two items, in proportion).
-// Whatever opens or folds above it, inside it or below it, then moves the curtain exactly as it moves what the
-// curtain covers. Each is one `translate`, sampled from the shares as a row's is, and drawn again after every
-// change of shares or layout.
+// Each disclosing node clips itself with `clip-path: inset(-top -x bottom -x)`. Because the clip lives in
+// the node's own coordinate space, it automatically follows any glide or disclosure above it and stays
+// completely transparent to the console gradient behind the transcript. For multi-node disclosures (a
+// Harness group's members and collapse bar), each node's bottom inset is computed from the shared reveal
+// edge and carried with any inner disclosure or layout change between items, then sampled onto one
+// `clipPath` animation per node and refreshed whenever shares or layout change.
+
+/** Active clipping disclosures in each transcript column. */
+const clippingIn = new WeakMap<HTMLElement, Set<Disclosing>>();
+/** The active `clipPath` animation on each disclosing node. */
+const clipDrawing = new WeakMap<HTMLElement, Animation>();
 
 /** How far `el` is drawn from where the layout puts it by the shares it has, at `time`. */
 function drawnBy(el: Element, time: number): number {
@@ -534,10 +523,10 @@ function drawnBy(el: Element, time: number): number {
   for (const share of sharesOf.get(el as HTMLElement) ?? []) sum += shareAt(share, time);
   return sum;
 }
-/** Where a curtain's edge is, at `time` (px below the top of what it covers, as laid): its slide, and what grew
+/** Where a disclosure's edge is, at `time` (px below the top of what it covers, as laid): its slide, and what grew
  *  under it. */
 const edgeAt = (entry: Disclosing, time: number) => entry.edge.reduce((sum, share) => sum + shareAt(share, time), 0);
-/** How far what a curtain covered at `edge` (as laid) is drawn from where it lay, besides the first item: what the
+/** How far what a disclosure covered at `edge` (as laid) is drawn from where it lay, besides the first item: what the
  *  layout moved it by since (`moved`, per item), and, with `shares`, what it is drawn by. */
 function carried(entry: Disclosing, edge: number, time: number, moved: number[], shares = true): number {
   const { items, spans } = entry.laid!;
@@ -553,13 +542,13 @@ function carried(entry: Disclosing, edge: number, time: number, moved: number[],
   }
   return at(items.length - 1);
 }
-/** How far the layout has moved each item of what a curtain covers from its first item, since it was laid. */
+/** How far the layout has moved each item of what a disclosure covers from its first item, since it was laid. */
 function movedSinceLaid(entry: Disclosing): number[] {
   const { items, spans } = entry.laid!;
   const base = layoutBox(entry.column, items[0]).top;
   return items.map((item, index) => (item.isConnected ? layoutBox(entry.column, item).top - base - spans[index].top : 0));
 }
-/** Where a curtain's edge is drawn now, in the terms a curtain laid now would be: what it covered there moved with
+/** Where a disclosure's edge is drawn now, in the terms a clip laid now would be: what it covered there moved with
  *  the layout. */
 function edgeNow(entry: Disclosing): number {
   const now = clockNow();
@@ -567,49 +556,63 @@ function edgeNow(entry: Disclosing): number {
   return entry.laid ? edge + carried(entry, edge, now, movedSinceLaid(entry), false) : edge;
 }
 
-const boxDrawing = new WeakMap<HTMLElement, Animation>();
-const bandDrawing = new WeakMap<HTMLElement, Animation>();
-/** Draws `el` at `value` at each of `times` (from `now` to `end`) from now on, instead of what drew it. */
-function drawAlong(entry: Disclosing, el: HTMLElement, drawings: WeakMap<HTMLElement, Animation>, times: number[], value: (time: number) => number, now: number, end: number) {
-  const previous = drawings.get(el);
-  const values = times.map(value);
-  if (!previous && values.every((each) => Math.abs(each) < 0.01)) return;
-  const span = Math.max(1, end - now);
-  const animation = tagged(el.animate(values.map((each, index) => ({ offset: Math.min(1, Math.max(0, (times[index] - now) / span)), translate: `0 ${each}px` })), { duration: span, easing: 'linear', fill: 'both' }));
-  animation.startTime = now;
-  previous?.cancel();
-  drawings.set(el, animation);
-  entry.animations = [...entry.animations.filter((each) => each !== previous), animation];
-}
-/** Lays a disclosure's curtain where it belongs again, and draws it there from now on. */
-function drawCurtain(entry: Disclosing) {
-  const curtain = entry.curtain;
-  const clip = curtain?.parentElement;
-  const host = clip?.parentElement;
-  if (!entry.laid || !curtain?.isConnected || !clip || !host || !entry.nodes.every((node) => node.isConnected)) return;
+/** Records where the layout puts each item holding `entry.nodes`, relative to the first item's top. */
+function captureLaid(entry: Disclosing) {
   const { column, nodes } = entry;
-  const [first] = entry.laid.items;
-  const span = layoutSpan(column, nodes);
-  const moved = movedSinceLaid(entry);
-  clip.style.top = `${span.top - layoutBox(column, host).top - host.clientTop}px`;
-  const height = `${Math.max(entry.open, span.bottom - span.top + EDGE_PAD)}px`;
-  clip.style.height = height;
-  curtain.style.height = height;
-  const now = clockNow();
-  const shares = [...new Set([host, ...entry.laid.items])].flatMap((el) => [...(sharesOf.get(el) ?? [])]);
-  const end = Math.max(now, ...[...shares, ...entry.edge].map((share) => share.start + share.duration));
-  const steps = Math.max(1, Math.ceil((end - now) / SAMPLE_MS));
-  const times = Array.from({ length: steps + 1 }, (_, step) => now + ((end - now) * step) / steps);
-  drawAlong(entry, clip, boxDrawing, times, (time) => drawnBy(first, time) - drawnBy(host, time), now, end);
-  drawAlong(entry, curtain, bandDrawing, withCrossings(entry, times), (time) => {
-    const grown = entry.edge.slice(1).reduce((sum, share) => sum + shareAt(share, time), 0);
-    return grown + carried(entry, edgeAt(entry, time), time, moved);
-  }, now, end);
+  const items = [...new Set(nodes.map((node) => itemOf(column, node) as HTMLElement))];
+  const base = layoutBox(column, items[0]).top;
+  entry.laid = {
+    items,
+    spans: items.map((item) => {
+      const box = layoutBox(column, item);
+      return { top: box.top - base, bottom: box.bottom - base };
+    }),
+  };
 }
-/** `times`, and the moments in between when the curtain's edge crosses where an item of what it covers begins or
- *  ends: the band's way turns there (it goes with another item), sharper than any sampling between. */
-function withCrossings(entry: Disclosing, times: number[]): number[] {
-  const bounds = entry.laid!.spans.flatMap(({ top, bottom }) => [top, bottom]);
+
+/** Marks `entry` as actively clipping in its column so `drawClips` updates it once this commit's shares are set. */
+function activateClip(entry: Disclosing) {
+  entry.clipping = true;
+  const activeSet = clippingIn.get(entry.column) ?? new Set<Disclosing>();
+  activeSet.add(entry);
+  clippingIn.set(entry.column, activeSet);
+}
+
+/** Cancels a disclosure's `clipPath` animations and leaves its nodes unclipped (`clip-path: none`). */
+function removeClip(entry: Disclosing) {
+  entry.clipGen += 1;
+  const cancelled = new Set<Animation>();
+  for (const node of entry.nodes) {
+    const animation = clipDrawing.get(node);
+    if (!animation) continue;
+    animation.cancel();
+    clipDrawing.delete(node);
+    cancelled.add(animation);
+  }
+  if (cancelled.size > 0) entry.animations = entry.animations.filter((animation) => !cancelled.has(animation));
+  entry.clipping = false;
+  entry.edge = [];
+  clippingIn.get(entry.column)?.delete(entry);
+}
+
+/** Drops the clip once every active `clipPath` animation for an opening disclosure has finished. */
+function dropClipWhenStill(entry: Disclosing, gen: number) {
+  if (entry.clipGen !== gen || !entry.clipping || entry.folding) return;
+  const moving = entry.nodes
+    .map((node) => clipDrawing.get(node))
+    .filter((animation): animation is Animation => !!animation && animation.playState === 'running');
+  if (moving.length > 0) {
+    const again = () => dropClipWhenStill(entry, gen);
+    void Promise.all(moving.map((animation) => animation.finished)).then(again, again);
+    return;
+  }
+  removeClip(entry);
+}
+
+/** `times`, and the moments in between when the reveal edge crosses an item's top/bottom or clip clamp bounds:
+ *  each node's clip inset turns sharply there, finer than any regular sampling step. */
+function withClipCrossings(entry: Disclosing, times: number[]): number[] {
+  const bounds = entry.laid!.spans.flatMap(({ top, bottom }) => [top - CLIP_BLEED_TOP, top, bottom, bottom + EDGE_PAD]);
   const crossings: number[] = [];
   for (let index = 1; index < times.length; index += 1) {
     for (const bound of bounds) {
@@ -626,94 +629,101 @@ function withCrossings(entry: Disclosing, times: number[]): number[] {
   }
   return [...times, ...crossings].sort((a, b) => a - b);
 }
-/** Draws every curtain down in the column again (after shares or the layout changed). */
-function drawCurtains(column: HTMLElement) {
-  for (const curtain of column.querySelectorAll<HTMLElement>(':scope > * > [data-transcript-curtain-clip] > [data-transcript-curtain]')) {
-    const entry = curtainOf.get(curtain);
-    if (entry?.curtain === curtain) drawCurtain(entry);
-  }
-}
 
-/** The curtain over what `nodes` do not show yet: a band of the transcript's background, as wide as the column
- *  and its padding, in a box that clips it to the content (and the pad under it). Both are laid at the end of
- *  the item that holds the last of the nodes, so the rows below are drawn over it; where they are drawn, whatever
- *  moves what it covers, is `drawCurtain`'s. */
-function curtainFor(entry: Disclosing): HTMLElement {
-  const { column, nodes } = entry;
-  const host = itemOf(column, nodes[nodes.length - 1]) as HTMLElement;
-  if (!positioned.has(host) && getComputedStyle(host).position === 'static') {
-    positioned.set(host, host.style.position);
-    host.style.position = 'relative';
-  }
-  // Where the content starts, from the host's own top, as the layout puts both.
-  const top = layoutSpan(column, nodes).top - layoutBox(column, host).top - host.clientTop;
-  const [hostBox, columnBox] = atOneMoment([column, host], () => [host.getBoundingClientRect(), column.getBoundingClientRect()]);
-  const clip = document.createElement('div');
-  clip.setAttribute('aria-hidden', 'true');
-  clip.dataset.transcriptCurtainClip = '';
-  Object.assign(clip.style, {
-    position: 'absolute',
-    top: `${top}px`,
-    left: `${columnBox.left - hostBox.left - host.clientLeft - CURTAIN_REACH}px`,
-    width: `${columnBox.width + 2 * CURTAIN_REACH}px`,
-    height: `${entry.open}px`,
-    overflow: 'hidden',
-    pointerEvents: 'none',
-  });
-  const curtain = document.createElement('div');
-  curtain.dataset.transcriptCurtain = '';
-  Object.assign(curtain.style, { height: `${entry.open}px`, background: backdropOf(column) });
-  clip.append(curtain);
-  host.append(clip);
-  curtainOf.set(curtain, entry);
-  const items = [...new Set(nodes.map((node) => itemOf(column, node) as HTMLElement))];
-  const base = layoutBox(column, items[0]).top;
-  entry.laid = {
-    items,
-    spans: items.map((item) => {
-      const box = layoutBox(column, item);
-      return { top: box.top - base, bottom: box.bottom - base };
-    }),
-  };
-  return curtain;
-}
-
-/** Takes a disclosure's curtain away, and gives its item back the position it had. */
-function removeCurtain(entry: Disclosing) {
-  const clip = entry.curtain?.parentElement;
-  const host = clip?.parentElement;
-  for (const animation of clip?.getAnimations({ subtree: true }) ?? []) animation.cancel();
-  clip?.remove();
-  entry.curtain = null;
-  entry.edge = [];
-  if (host && positioned.has(host) && !host.querySelector(':scope > [data-transcript-curtain-clip]')) {
-    host.style.position = positioned.get(host)!;
-    positioned.delete(host);
-  }
-}
-
-/** Takes the curtain away once nothing moves it any more (it is only needed while what it covers unfolds). What
- *  moves it may be replaced on the way (its growth, drawn again as more grows under it): it looks again then. */
-function dropWhenStill(entry: Disclosing, curtain: HTMLElement) {
-  const moving = curtain.getAnimations().filter((animation) => animation.playState === 'running');
-  if (moving.length > 0) {
-    const again = () => dropWhenStill(entry, curtain);
-    void Promise.all(moving.map((animation) => animation.finished)).then(again, again);
+/** Draws `entry`'s `clipPath` animations from now on, tracking its edge and any nested or overlapping movement. */
+function drawClip(entry: Disclosing) {
+  if (!entry.clipping || !entry.laid) return;
+  if (!entry.nodes.every((node) => node.isConnected)) {
+    removeClip(entry);
     return;
   }
-  if (entry.curtain === curtain) {
-    removeCurtain(entry);
-    unlift(entry.trail);
+  const { column, nodes } = entry;
+  const [first] = entry.laid.items;
+  const span = layoutSpan(column, nodes);
+  const now = clockNow();
+  const shares = [...new Set(entry.laid.items)].flatMap((el) => [...(sharesOf.get(el) ?? [])]);
+  const allShares = [...shares, ...entry.edge];
+  const end = Math.max(now, ...allShares.map((share) => share.start + share.duration));
+  if (!entry.folding && end <= now) {
+    removeClip(entry);
+    return;
   }
+  entry.clipGen += 1;
+  const gen = entry.clipGen;
+
+  // Single-node, single-share disclosure: animate `clipPath` directly on its native CSS easing curve.
+  const single = nodes.length === 1 && entry.laid.items.length === 1 && entry.edge.length === 1 && entry.edge[0].easing
+    ? entry.edge[0]
+    : null;
+  if (single) {
+    const [node] = nodes;
+    const height = span.bottom - span.top;
+    const fromBottom = clampBottomInset(height - single.from, height);
+    const toBottom = clampBottomInset(height - single.to, height);
+    const previous = clipDrawing.get(node);
+    const animation = tagged(node.animate(
+      [{ clipPath: clipInset(fromBottom) }, { clipPath: clipInset(toBottom) }],
+      { duration: Math.max(1, single.duration), easing: single.easing, fill: 'both' },
+    ));
+    animation.startTime = single.start;
+    previous?.cancel();
+    clipDrawing.set(node, animation);
+    entry.animations = [...entry.animations.filter((each) => each !== previous), animation];
+    if (!entry.folding) dropClipWhenStill(entry, gen);
+    return;
+  }
+
+  // Multi-node or multi-share (resettling / nested) disclosure: sample each node's bottom inset along the
+  // shared edge and any relative item movement.
+  const moved = movedSinceLaid(entry);
+  const firstStart = allShares.length > 0 ? Math.min(...allShares.map((share) => share.start)) : now;
+  const sampleStart = Math.max(now, Math.min(firstStart, end));
+  const spanMs = Math.max(0, end - sampleStart);
+  const steps = Math.max(1, Math.ceil(spanMs / SAMPLE_MS));
+  const baseTimes = Array.from({ length: steps + 1 }, (_, step) => sampleStart + (spanMs * step) / steps);
+  const times = spanMs > 0 ? withClipCrossings(entry, baseTimes) : baseTimes;
+  const duration = Math.max(1, spanMs);
+  const removed = new Set<Animation>();
+  const added: Animation[] = [];
+  for (const node of nodes) {
+    const box = layoutBox(column, node);
+    const height = box.bottom - box.top;
+    const offsetFromSpan = box.bottom - span.top;
+    const nodeItem = itemOf(column, node) as HTMLElement;
+    const keyframes = times.map((time, index) => {
+      const edge = edgeAt(entry, time);
+      const edgeDrawn = edge + carried(entry, edge, time, moved);
+      const itemDelta = nodeItem === first ? 0 : drawnBy(nodeItem, time) - drawnBy(first, time);
+      const bottom = clampBottomInset(offsetFromSpan + itemDelta - edgeDrawn, height);
+      return {
+        offset: spanMs > 0 ? Math.min(1, Math.max(0, (time - sampleStart) / spanMs)) : index / Math.max(1, times.length - 1),
+        clipPath: clipInset(bottom),
+      };
+    });
+    const previous = clipDrawing.get(node);
+    const animation = tagged(node.animate(keyframes, { duration, easing: 'linear', fill: 'both' }));
+    animation.startTime = sampleStart;
+    previous?.cancel();
+    if (previous) removed.add(previous);
+    clipDrawing.set(node, animation);
+    added.push(animation);
+  }
+  entry.animations = [...entry.animations.filter((each) => !removed.has(each)), ...added];
+  if (!entry.folding) dropClipWhenStill(entry, gen);
 }
 
-/** Plays `entry` from `from` the way `closing` says, over `duration`: the curtain and the rows to that way's
+/** Refreshes every active disclosure clip in the column (after shares or layout changed). */
+function drawClips(column: HTMLElement) {
+  for (const entry of [...(clippingIn.get(column) ?? [])]) drawClip(entry);
+}
+
+/** Plays `entry` from `from` the way `closing` says, over `duration`: the clip and the rows to that way's
  *  edge, the cross-fade, and the shared parts. Reduced motion: only the fades, and nothing moves. */
 function play(entry: Disclosing, from: State, closing: boolean, duration: number, tokens: Tokens, reduced: boolean) {
   // Read while what it turns from still runs (it joins that).
   const start = clockNow();
   entry.animations.forEach((animation) => animation.cancel());
-  removeCurtain(entry);
+  removeClip(entry);
   const animations: Animation[] = [];
   const add = (animation: Animation) => {
     animation.startTime = start;
@@ -728,22 +738,16 @@ function play(entry: Disclosing, from: State, closing: boolean, duration: number
   const edge = closing ? entry.keep : entry.open;
   if (!reduced) {
     if (Math.abs(from.edge - edge) >= 0.5 || from.edge < entry.open) {
-      const curtain = curtainFor(entry);
-      entry.curtain = curtain;
-      const slide = add(curtain.animate([{ transform: `translateY(${from.edge}px)` }, { transform: `translateY(${edge}px)` }], { duration, easing: curve, fill: 'both' }));
-      entry.edge = [{ start, duration, from: from.edge, to: edge, curve: curveOf(curve), hold: false }];
-      // Opened all the way, it is not needed any more; closed, it stays until what it covers is gone.
-      if (!closing) void slide.finished.then(() => dropWhenStill(entry, curtain), () => {});
+      captureLaid(entry);
+      entry.edge = [{ start, duration, from: from.edge, to: edge, curve: curveOf(curve), easing: curve, hold: closing }];
+      activateClip(entry);
     }
     // Its share in each row below, from where it has them now; what other disclosures add goes on as it was.
     entry.rows.forEach((row, index) => {
       setShare(entry.moves, row, { start, duration, from: from.rows[index] ?? 0, to: closing ? -(entry.rise - (entry.owned?.get(row) ?? 0)) : 0, curve: curveOf(curve), hold: closing });
     });
   }
-  // What fades is the content, but not the item the curtain lies in when that is part of it (a group's collapse
-  // bar, the last of the items it laid out): the curtain covers it, and fading it would fade the curtain too.
-  const host = entry.curtain?.parentElement?.parentElement ?? null;
-  const fading = entry.nodes.filter((node) => node !== host);
+  const fading = entry.nodes;
   if (entry.copy) {
     // Closing, the summary's frame and its words fade in and the content out; opening, the other way round. What
     // the two share (a chip's icon and label) is never drawn twice: the content's moves onto the summary's, and
@@ -807,12 +811,12 @@ function unfold(column: HTMLElement, item: Element, nodes: HTMLElement[], growth
   const copy = item.querySelector<HTMLElement>(`[${SUMMARY_ATTRIBUTE}]`);
   const trail = growth >= 0.5 && !reduced ? trailingOf(item, nodes) : [];
   const rows = [...trail, ...(next && growth >= 0.5 && !reduced ? [next, ...itemsBelow(next, viewportBottom, growth)] : [])];
-  lift(trail);
   const entry: Disclosing = {
     column, nodes, rows, trail, rise: growth, keep, open: height + EDGE_PAD, copy,
     late: copy ? Array.from(copy.querySelectorAll<HTMLElement>(`[${SUMMARY_LATE_ATTRIBUTE}]`)) : [],
     shared: copy ? sharedMoves(column, copy, nodes) : [],
-    curtain: null,
+    clipping: false,
+    clipGen: 0,
     edge: [],
     animations: [],
     moves: new Map(),
@@ -917,7 +921,8 @@ function fold(column: HTMLElement, nodes: HTMLElement[], tokens: Tokens, viewpor
       column, nodes, rows: [...trail, ...(next ? [next, ...itemsBelow(next, viewportBottom(), rise)] : [])], trail, rise, keep, open: height + EDGE_PAD, copy,
       late: copy ? Array.from(copy.querySelectorAll<HTMLElement>(`[${SUMMARY_LATE_ATTRIBUTE}]`)) : [],
       shared: copy ? sharedMoves(column, copy, nodes) : [],
-      curtain: null,
+      clipping: false,
+      clipGen: 0,
       edge: [],
       animations: [],
       moves: new Map(),
@@ -940,7 +945,6 @@ function fold(column: HTMLElement, nodes: HTMLElement[], tokens: Tokens, viewpor
   entry.owned = new Map(entry.rows.map((row) => [row, inner.reduce((sum, { owned }) => sum + (owned.get(row) ?? 0), 0)]));
   play(entry, from, true, tokens.discloseClose.duration * shareLeft(entry, from, true, reduced), tokens, reduced);
   const { rows } = entry;
-  lift(entry.trail);
   const anchor = stays;
   // How far after the item that stays the layout puts what follows the content (the next item, else what
   // the item itself draws after it).
@@ -961,7 +965,7 @@ function fold(column: HTMLElement, nodes: HTMLElement[], tokens: Tokens, viewpor
       // Part of what closed has left before the rest (a member's body, which closes with its group on a timer of
       // its own, can go a frame before the members): the layout moved the rows up by that much at once. Each
       // row's share takes on what is not another fold's to take, so the row stays drawn where it was and goes on
-      // as it went; the curtain is laid where it belongs again.
+      // as it went; any active clips refresh against the new layout.
       if (!known) return;
       const shrunk = before - gap();
       let moved = false;
@@ -974,12 +978,11 @@ function fold(column: HTMLElement, nodes: HTMLElement[], tokens: Tokens, viewpor
         const own = settled.moves.get(row);
         if (own) setShare(settled.moves, row, { ...own, from: own.from + delta, to: own.to + delta });
       }
-      if (moved) drawCurtains(column);
+      if (moved) drawClips(column);
       return;
     }
     settle.disconnect();
-    removeCurtain(settled);
-    unlift(settled.trail);
+    removeClip(settled);
     // The layout let go of (the rest of) what closed: its share in each row becomes what is left of the way to
     // where the layout puts the row now, and that glides out; what other disclosures add goes on as it was.
     const shrunk = known ? before - gap() : 0;
@@ -993,8 +996,8 @@ function fold(column: HTMLElement, nodes: HTMLElement[], tokens: Tokens, viewpor
       const glides = known && row.isConnected && Math.abs(left) >= 0.5;
       setShare(settled.moves, row, glides ? { start: now, duration: tokens.discloseOpen.duration, from: left, to: 0, curve: curveOf(tokens.discloseOpen.easing), hold: false } : null);
     });
-    // A curtain still down around or below what closed goes on with what it covers.
-    drawCurtains(column);
+    // Any clip still active around or below what closed goes on with what it covers.
+    drawClips(column);
   });
   settle.observe(column, { childList: true, subtree: true });
   entry.watch = settle;
@@ -1025,9 +1028,8 @@ function refold(nodes: HTMLElement[], tokens: Tokens, reduced: boolean) {
 
 /** What an open disclosure was loading has landed (its skeleton replaced by the rows): it grew or shrank by
  *  `delta`, all at once in the layout. Nothing it is playing restarts: the rows below take a share of their
- *  own that starts where the layout moved them from and settles on the move curve, and the edge goes on by
- *  `delta` the same way (a translate on the curtain, besides its transform), so what grew is revealed and
- *  nothing jumps or grows twice. */
+ *  own that starts where the layout moved them from and settles on the move curve, and the clip edge goes on by
+ *  `delta` the same way, so what grew is revealed and nothing jumps or grows twice. */
 function resettle(entry: Disclosing, delta: number, viewportBottom: number, tokens: Tokens, reduced: boolean) {
   if (reduced || Math.abs(delta) < 0.5) return;
   const { column, nodes } = entry;
@@ -1044,23 +1046,15 @@ function resettle(entry: Disclosing, delta: number, viewportBottom: number, toke
   const opened = entry.open;
   entry.open += delta;
   entry.rise += delta;
-  if (entry.curtain?.isConnected) {
-    // Still unfolding: the curtain (and the box clipping it) covers what grew too, and its edge goes on that
-    // much further.
-    const height = `${Math.max(opened, entry.open)}px`;
-    entry.curtain.style.height = height;
-    if (entry.curtain.parentElement) entry.curtain.parentElement.style.height = height;
+  if (entry.clipping) {
+    // Still unfolding: the clip's edge goes on by `delta` too (`drawClips` refreshes the clip animations).
     entry.edge.push({ start: now, duration: tokens.discloseOpen.duration, from: 0, to: delta, curve: curveOf(tokens.discloseOpen.easing), hold: false });
-    drawCurtain(entry);
   } else if (delta > 0) {
     // Opened all the way already: what grew is revealed from where the content ended.
-    const curtain = curtainFor(entry);
-    entry.curtain = curtain;
-    const slide = tagged(curtain.animate([{ transform: `translateY(${opened}px)` }, { transform: `translateY(${entry.open}px)` }], { ...tokens.discloseOpen, fill: 'both' }));
-    slide.startTime = now;
-    entry.animations.push(slide);
-    entry.edge = [{ start: now, duration: tokens.discloseOpen.duration, from: opened, to: entry.open, curve: curveOf(tokens.discloseOpen.easing), hold: false }];
-    void slide.finished.then(() => dropWhenStill(entry, curtain), () => {});
+    captureLaid(entry);
+    const from = Math.max(0, opened - EDGE_PAD);
+    entry.edge = [{ start: now, duration: tokens.discloseOpen.duration, from, to: entry.open, curve: curveOf(tokens.discloseOpen.easing), easing: tokens.discloseOpen.easing, hold: false }];
+    activateClip(entry);
   }
 }
 
@@ -1296,8 +1290,8 @@ export function useTranscriptMotion({
     const folding = outermost(newClosing);
     const settling = landed.filter(({ node, delta }) => Math.abs(delta) >= 0.5 && disclosing.has(node));
     if (!shouldGlide && leaving.length === 0 && entering.length === 0 && revealing.length === 0 && folding.length === 0 && reopened.length === 0 && settling.length === 0) {
-      // Nothing of its own to move, but the layout may have changed under a curtain still down.
-      drawCurtains(column);
+      // Nothing of its own to move, but the layout may have changed under an active disclosure clip.
+      drawClips(column);
       return;
     }
     // Everything this commit's motion reads, before it writes anything.
@@ -1349,8 +1343,8 @@ export function useTranscriptMotion({
     for (const run of runsOf(outermost(reopened))) refold(run, tokens, reduced);
     for (const run of runsOf(folding)) fold(column, run, tokens, viewportBottom, reduced);
     for (const { node, delta } of settling) resettle(disclosing.get(node)!, delta, viewportBottom(), tokens, reduced);
-    // Every curtain down, after what this commit started to move: with what it covers.
-    drawCurtains(column);
+    // Every active disclosure clip, after what this commit started to move: with what it covers.
+    drawClips(column);
 
     const withMessage = entering.some((item) => !isWorking(item));
     for (const item of entering) {

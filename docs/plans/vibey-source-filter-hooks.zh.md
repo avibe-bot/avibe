@@ -4,8 +4,8 @@
 
 ## 实现要点（第一阶段）
 
-- 开关存为 `model_hub.hosted_tools.web_search.source_filter`，仅机主可改：`GET` / `PUT /api/settings/experimental/source-filter`。从下一轮生效。
-- 开启后主模型不再原生搜索；`web_search` / `web_fetch` 每次逻辑调用前后各跑一次对应脚本。
+- 策略存为 `model_hub.hosted_tools.web_search.source_filter_policy`（`enabled`、`scope`、`session_ids`），仅机主可改：现有 `GET` / `PUT /api/settings/experimental/source-filter` 支持按字段保存，`GET .../sessions` 查询候选会话。旧 `source_filter: true` 兼容「所有会话」；新开启默认「指定会话」，空名单不生效。旧布尔值只在已启用的「所有会话」模式下写 true，降级不会把指定范围扩大为全局；策略损坏则关闭。协议和兼容细节见 [Session scope API](vibey-source-filter-session-scope-api.md)。
+- 每轮首次解析按真实会话 ID 和当前可用的 Vibey 身份确定是否生效，冻结为 `TurnHostedTools.source_filter`。只有适用的会话停用主模型原生搜索，`web_search` / `web_fetch` 每次逻辑调用前后各跑一次对应脚本；read/bash 复用同一冻结值。修改范围、名单或会话状态从下一轮生效；缺少会话上下文不生效。
 - 模型原始参数先走常规检查；before 改写的参数在真正发出时再检查一次，没通过就作为失败输出交给 after。
 - 每次运行最长 600 秒、stdout 最多 4 MB；有 `.venv` 用 `.venv` 的 Python，否则用 Avibe 自带的 Python。
 - 脚本的 `result` 会映射到标准记录：搜索取 `url`、`title`、`snippet`、`page_age`（最多 50 条）；读取取 `url`、`final_url`、`title`、`content`。其他字段不传给模型。搜索失败但已找到部分来源时，失败输出也带上这些来源（`result.results`），after 可以保留其中一部分。真实执行过的尝试和费用照常保留。

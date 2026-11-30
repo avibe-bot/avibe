@@ -63,8 +63,16 @@ def test_owner_confirmation_seals_before_stop_and_does_not_send(machine, monkeyp
     reply = browser.post(ROOT + '/commit', headers=hdr, json={'confirmation_id': confirmation})
     assert reply.status_code == 202 and reply.get_json() == {'state': 'unbinding'}
     assert seen == ['cloud'] and gate.reset_in_progress()
+    from storage import mobile_store
+    from unittest.mock import Mock
+    private_path = Mock(side_effect=AssertionError('unbinding callers must not inspect Health SQLite'))
+    monkeypatch.setattr(mobile_store, 'mobile_store_path', private_path)
     devices = browser.get('/api/devices')
     assert devices.status_code == 200 and devices.get_json()['unbind'] == {'state': 'unbinding'}
+    assert 'health_history' not in devices.get_json()
+    clear = browser.post('/api/devices/health/clear', headers=hdr, json={})
+    assert clear.status_code == 403 and clear.get_json() == {'error': 'device_access_forbidden'}
+    private_path.assert_not_called()
     # Readback is local-only and must not advance the journal.
     assert binding_reset._read()['phase'] == 'cloud' and seen == ['cloud']
     assert browser.post(ROOT + '/commit', headers=hdr, json={'confirmation_id': confirmation}).status_code == 409

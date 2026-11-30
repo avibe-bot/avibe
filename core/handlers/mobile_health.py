@@ -46,6 +46,15 @@ def live_owner(config=None):
 
 
 def current_identity(store: MobileStore, *, retire=True, service_sweep=False) -> dict:
+    return _checked_identity(store, retire=retire, service_sweep=service_sweep)[0]
+
+
+def refresh_health_owner(store: MobileStore) -> bool:
+    """Return this sweep's publication outcome, never infer it from an older slot."""
+    return _checked_identity(store, retire=True, service_sweep=True)[1]
+
+
+def _checked_identity(store, *, retire, service_sweep):
     """Only live owner proof can migrate or retire an enrollment."""
     from config.v2_config import V2Config, config_file_lock
     from vibe.account_session_revoke import pairing_epoch
@@ -62,41 +71,53 @@ def current_identity(store: MobileStore, *, retire=True, service_sweep=False) ->
     if service_sweep:
         from storage import mobile_read_proof
         reservation = mobile_read_proof.reserve(store, config, observed)
+    published = False
     identity = live_owner(config)
+    if reservation:
+        from core import device_channel_release
+        if device_channel_release.SHIPS_V1:
+            # This GET establishes ownership only. Even failed legacy Health
+            # reconciliation below must not turn a link-only owner into consent.
+            from storage.device_link_read_proof import publish_base
+            published = bool(publish_base(reservation, identity))
     # External I/O never owns local locks. Preserve both epoch and enrollment fences.
     with config_file_lock():
         current = V2Config.load()
         if (reset_in_progress() or current.remote_access.vibe_cloud.runtime_credentials() is None
                 or pairing_epoch(current) != pairing_epoch(config) or device_binding(current) != device_binding(config)):
             raise owner_unavailable("cloud_unavailable")
-        kwargs = dict(instance=identity["id"], owner=identity["owner"], owner_subject=identity["owner_subject"],
-                      expected_device=observed["id"] if observed else None, retire=retire)
         if identity["owner_subject"] is not None:
             from storage.db import get_cached_sqlite_engine
             from storage.importer import ensure_sqlite_state
-            from storage.models import device_health_links
-            from sqlalchemy import select
             ensure_sqlite_state()
             with get_cached_sqlite_engine().begin() as conn:
                 conn.exec_driver_sql("BEGIN IMMEDIATE")
-                def proof_for(column, value):
-                    # The private transaction asks only for exact live migration candidates.
-                    return conn.execute(select(device_health_links).where(
-                        device_health_links.c.binding == device_binding(current),
-                        device_health_links.c[column] == value)).mappings().first()
-                try:
-                    store.retire_other_identities(**kwargs, proof_for=proof_for)
-                except MobileError as error:
-                    if (error.details or {}).get('reason') == 'legacy_owner_unproven':
-                        from storage.mobile_read_proof import invalidate_device_locked
-                        if observed:
-                            invalidate_device_locked(observed['id'])
-                    raise
+                reconcile_live_owner(store, identity, observed, retire, conn, device_binding(current))
         else:
-            store.retire_other_identities(**kwargs)
+            reconcile_live_owner(store, identity, observed, retire, None, None)
         if reservation:
             mobile_read_proof.publish(store, reservation, identity)
-    return identity
+    return identity, published
+
+
+def reconcile_live_owner(store, identity, observed, retire, conn, binding):
+    """Apply an already verified identity under the caller's config and registry fences."""
+    from sqlalchemy import select
+    from storage.models import device_health_links
+
+    def proof_for(column, value):
+        return conn.execute(select(device_health_links).where(
+            device_health_links.c.binding == binding, device_health_links.c[column] == value)).mappings().first()
+
+    try:
+        store.retire_other_identities(instance=identity['id'], owner=identity['owner'], owner_subject=identity['owner_subject'],
+                                     expected_device=observed['id'] if observed else None, retire=retire,
+                                     proof_for=proof_for if identity['owner_subject'] is not None else None)
+    except MobileError as exc:
+        if observed and (exc.details or {}).get('reason') == 'legacy_owner_unproven':
+            from storage.mobile_read_proof import invalidate_device_locked
+            invalidate_device_locked(observed['id'])
+        raise
 
 
 def context_is_owner(context, identity):

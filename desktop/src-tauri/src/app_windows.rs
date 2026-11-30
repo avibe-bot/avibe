@@ -952,6 +952,10 @@ async fn launch_owned(source: &Source, request: &Request, protocol: bool) -> Sta
         }
     };
     entry.document.bind(window.as_ref());
+    // Built hidden and without focus: its page gets the keyboard now, so
+    // that typing works as soon as the window is brought forward.
+    #[cfg(target_os = "macos")]
+    crate::macos_first_responder::give_to_page(&window);
     if source.runtime.disposable {
         crate::direct::shell::app_window_created(app, &label, &source.runtime.origin, direct_route);
     }

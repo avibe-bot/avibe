@@ -1433,7 +1433,14 @@ class ModelHubRuntimeRouter:
                 else None
             )
             if backend == "vibey" and frozen is None:
-                frozen = await asyncio.to_thread(self.service.freeze_turn_hosted_tools, config)
+                # Vibey owns this scope (vibey:<actual Session id>); never infer
+                # identity from a parent, title, active Session or requested model.
+                session_id = (
+                    process_scope[len("vibey:"):] if process_scope and process_scope.startswith("vibey:") else None
+                )
+                frozen = await asyncio.to_thread(
+                    self.service.freeze_turn_hosted_tools, config, session_id=session_id,
+                )
             hosted_tools = (
                 await asyncio.to_thread(self.service.hosted_tools_for_hop, source, target_model, frozen)
                 if frozen is not None

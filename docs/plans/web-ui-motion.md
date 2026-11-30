@@ -156,11 +156,19 @@ The target device is a mid-range iPhone running the Home Screen app or the iOS
 shell's `WKWebView`, where #3256 measured Inbox renders of 100 ms or more under
 live traffic before its fix.
 
-- **Transform and opacity only.** They run on the compositor, so they keep
-  their frame rate while the main thread renders a live update. Height, width,
-  top, left, margin, `clip-path`, filters, and shadows never animate. Color and
-  shadow may change on a single small element with a `fast` transition (a
-  badge, a pressed card), never across a list.
+- **Compositor-friendly properties only (no layout animation).** Transform,
+  translate, and opacity run on the compositor, so they keep their frame rate
+  while the main thread renders a live update. Transcript disclosures (M3)
+  animate `clip-path: inset(...)` on the disclosing items themselves so the
+  reveal stays transparent over the desktop ambient console gradient
+  (`--gradient-console`) instead of painting a flat solid-color curtain, and
+  drive the rows below through the registered `--transcript-disclose-y` custom
+  property (`translate: 0 var(--transcript-disclose-y, 0px)`) so both the clip
+  edge and the rows below evaluate on the exact same `document.timeline.currentTime`
+  frame clock in WebKit (avoiding compositor-ahead overlap during folds). Height,
+  width, top, left, margin, filters, and shadows never animate. Color and shadow
+  may change on a single small element with a `fast` transition (a badge, a
+  pressed card), never across a list.
 - **FLIP for anything that moves in a list or transcript.** Measure once
   (all reads, then all writes), apply the inverse transform, and play it with
   the Web Animations API (`element.animate`) so it runs off the main thread.
@@ -346,19 +354,21 @@ reduced-motion form.
   owner, 2026-11-08, variant D of the disclosure lab at 0.5×): the layout
   changes at once in that commit, and the scroller holds the item the reader
   tapped where it was, leaving the tail if it was following it (#3307).
-  - **Reveal and make room.** What opened is revealed top to bottom: a band of
-    the transcript's own backdrop laid over it moves down with the revealing
-    edge, and the rows below slide down with that edge, from where they were
-    to where the layout put them (so does what the tapped item draws after
-    the content, such as a Harness row's time). The tapped item stays still. Closing mirrors
-    it: the edge folds back up to the summary's size (none for a Harness row's
-    body) while the content still holds its layout, the rows below rise with
-    it, and the layout lets go of the content in one commit as they land.
-    Only `transform`, `translate` and `opacity` animate, all on the compositor;
-    no clip-path, no layout property, and the boxes the scroller measures
-    never move. The band lives in the item that holds what it covers, inside
-    a box clipped to that content, so it moves with that item whatever else
-    moves it (a glide, a disclosure above, a layout change above).
+  - **Reveal and make room.** What opened is revealed top to bottom by animating
+    `clip-path: inset(...)` on the disclosing elements themselves (with generous
+    top and horizontal bleed so shadows, focus rings, and Harness group rails
+    are never cut), and the rows below slide down with that edge, from where
+    they were to where the layout put them (so does what the tapped item draws
+    after the content, such as a Harness row's time). The tapped item stays
+    still. Closing mirrors it: the clip folds back up to the summary's size
+    (none for a Harness row's body) while the content still holds its layout,
+    the rows below rise with it, and the layout lets go of the content in one
+    commit as they land. Only `clip-path: inset(...)`, `transform`, `translate`,
+    and `opacity` animate; no layout property changes and the boxes the scroller
+    measures never move. Because the clip lives on each disclosing element
+    itself, it stays transparent over the ambient console gradient behind the
+    transcript, moves automatically with any glide or disclosure above it, and
+    cleans up to `clip-path: none` as soon as the opening comes to rest.
   - **Overlapping disclosures.** Two opened a moment apart, or one opened
     while the conversation glides, add up: each has its own share in how far
     a row below it is drawn, a row is drawn at their sum, and each turns or

@@ -96,6 +96,7 @@ from vibe import declared_proxy, ui_network_access
 from vibe.network_position import BindingState, binding_state, position_snapshot
 from vibe.setup_network_stream import serve_setup_connection
 from vibe.http_request_diagnostics import RequestCounterMiddleware, RequestCounters
+from core import device_channel_release
 from vibe.ui_mobile_routes import register_mobile_routes
 from vibe.ui_connection_routes import register_connection_routes
 from vibe.i18n import get_supported_languages, t
@@ -192,6 +193,9 @@ class _UIApp(CompatApp):
     """Backstop for middleware denials and framework errors that bypass after_request."""
 
     async def __call__(self, scope, receive, send):
+        if device_channel_release.SHIPS_V1:
+            from vibe.ui_device_channel_routes import guard_workbench_document
+            send = guard_workbench_document(scope, send)
         if scope["type"] != "http" or not scope["path"].startswith("/api/"):
             return await super().__call__(scope, receive, send)
 
@@ -204,6 +208,9 @@ class _UIApp(CompatApp):
 
 
 app = _UIApp(title="avibe UI", docs_url=None, redoc_url=None, openapi_url=None)
+if device_channel_release.SHIPS_V1:
+    from vibe.ui_device_channel_routes import register_device_channel_routes
+    register_device_channel_routes(app)
 register_mobile_routes(app)
 register_connection_routes(app)
 
@@ -2585,8 +2592,14 @@ def enforce_remote_access_cookie():
     docker_probe_request = _is_trusted_docker_loopback_probe()
     from vibe.ui_mobile_routes import canonical_device_route, is_device_route
 
-    if is_device_route(request.method, request.path):
-        if not canonical_device_route(request._request):
+    channel_route = False
+    if device_channel_release.SHIPS_V1:
+        from vibe.ui_device_channel_routes import CHANNEL_NATIVE_ROUTES
+        channel_route = (request.method, request.path) in CHANNEL_NATIVE_ROUTES
+    if channel_route or is_device_route(request.method, request.path):
+        canonical = (request._request.scope.get('raw_path') == request.path.encode('ascii')
+                     and not request._request.scope.get('query_string')) if channel_route else canonical_device_route(request._request)
+        if not canonical:
             return jsonify({"ok": False, "code": "device_unauthorized"}), 401
         # Keep the existing origin-host fence, then delegate authentication to
         # the device handler. This route never receives browser Owner authority.
@@ -5560,6 +5573,12 @@ def _config_payload_for_context(config: Any, authorization_context: Any) -> dict
         if authorization_context is None or not authorization_context.is_instance_owner:
             for key in ("direct", "public_relay_trial"):
                 result["remote_access"]["vibe_cloud"].pop(key, None)
+            # Members can manage ordinary config, but this Owner-only policy
+            # names private Sessions. Redact only the HTTP projection: saves
+            # must still use the complete persistence serializer.
+            web_search = result["model_hub"].get("hosted_tools", {}).get("web_search", {})
+            web_search.pop("source_filter_policy", None)
+            web_search.pop("source_filter", None)
         return result
     return api.non_owner_config_payload(config)
 
@@ -6133,9 +6152,33 @@ async def model_hub_source_filter_put(starlette_request: FastAPIRequest):
 
         try:
             body = _model_hub_json_object("invalid_parameter")
-            if set(body) != {"enabled"}:
+            return _model_hub_success(**await _model_hub_service().set_source_filter(body))
+        except ModelHubError as exc:
+            return _model_hub_error(exc)
+
+    return await _dispatch_native_ui_request(starlette_request, handler)
+
+
+@app.get("/api/settings/experimental/source-filter/sessions", include_in_schema=False)
+async def model_hub_source_filter_sessions(starlette_request: FastAPIRequest):
+    async def handler():
+        from core.handlers.model_hub import ModelHubError
+
+        try:
+            query = dict(starlette_request.query_params)
+            if set(query) - {"q", "include_background", "page", "limit"}:
                 raise ModelHubError("invalid_parameter", status=400)
-            return _model_hub_success(**await _model_hub_service().set_source_filter(body["enabled"]))
+            background = query.get("include_background", "false")
+            if background not in {"true", "false", "1", "0"}:
+                raise ModelHubError("invalid_parameter", status=400)
+            try:
+                page, limit = int(query.get("page", "1")), int(query.get("limit", "50"))
+            except ValueError:
+                raise ModelHubError("invalid_parameter", status=400) from None
+            return _model_hub_success(**await _model_hub_service().source_filter_sessions({
+                "q": query.get("q", ""), "include_background": background in {"true", "1"},
+                "page": page, "limit": limit,
+            }))
         except ModelHubError as exc:
             return _model_hub_error(exc)
 
@@ -10043,6 +10086,71 @@ def _device_owner_scope(viewer):
     return instance,None
 
 
+@contextmanager
+def _device_health_access(viewer, *, clearing=False):
+    """Prove a human owner before private I/O. Serialize remote use with logout and re-pair."""
+    from config.v2_config import config_file_lock
+    from core.handlers.mobile_health import context_is_owner, live_owner
+    from core.mobile_health_contract import MobileError
+    from storage.db import get_cached_sqlite_engine
+    from storage.device_functions import DeviceError, live_caller
+    from storage.remote_access_authorization_service import current_instance_binding_generation
+    from vibe.account_session_revoke import pairing_epoch
+    from vibe.authorization import current_invocation_authority
+    from vibe.binding_admission import reset_in_progress
+    from vibe.remote_access import device_binding
+
+    context = _request_authorization_context()
+    denied = DeviceError('device_access_forbidden', 403)
+    if (not viewer or not context or not context.is_instance_owner or not viewer[2]
+            or current_invocation_authority() is not None or 'X-Avibe-Delegated-Caller' in request.headers
+            or 'X-Vibe-Delegated-Change' in request.headers):
+        raise denied
+    binding, subject, _, sid = viewer
+    if not context.is_remote:
+        if sid or not _is_direct_loopback_connection() or reset_in_progress():
+            raise denied
+        if clearing:
+            with config_file_lock():
+                if reset_in_progress() or _device_viewer() != viewer:
+                    raise denied
+                yield context, None, None
+        else:
+            yield context, None, None
+        return
+    if not sid or not binding or not subject or context.subject != subject or context.instance_access_source != 'owner':
+        raise denied
+
+    def fence(config):
+        epoch = pairing_epoch(config)
+        if (not epoch or reset_in_progress() or not context.instance_id or device_binding(config) != binding
+                or context.instance_id != config.remote_access.vibe_cloud.instance_id):
+            raise denied
+        return epoch, current_instance_binding_generation(ensure=False)
+
+    engine = get_cached_sqlite_engine()
+    config = _load_remote_access_config()
+    before = fence(config)
+    with engine.connect() as conn:
+        live_caller(conn, viewer, int(time.time()))
+    try:
+        identity = live_owner(config)
+    except MobileError:
+        raise denied from None
+    # Only an immutable account ID proves remote ownership for history and full erasure.
+    # Other Health commands can still accept a legacy email-only projection.
+    if not identity.get('owner_subject') or not context_is_owner(context, identity):
+        raise denied
+    # Lock order matches binding publication, session sign-out and enrollment migration:
+    # config -> shared registry -> private store. No cloud lookup under either lock.
+    with config_file_lock(), engine.begin() as conn:
+        conn.exec_driver_sql('BEGIN IMMEDIATE')
+        if fence(_load_remote_access_config()) != before:
+            raise denied
+        live_caller(conn, viewer, int(time.time()))
+        yield context, conn, identity
+
+
 def _device_health_identity(viewer):
     """Verify Health separately from the unchanged general device permissions."""
     from core.handlers.mobile_health import current_identity, context_is_owner
@@ -10246,17 +10354,49 @@ async def device_list():
         paths.setdefault(key, {"kind": "tunnel", "family": None, "rtt_ms": None})
 
     def load():
+        import sqlite3
+        from sqlalchemy.exc import SQLAlchemyError
+        from core.handlers.mobile_health import reconcile_live_owner
+        from core.mobile_health_authority import require_health_authority
+        from core.mobile_health_contract import MobileError
+        from storage.device_account_signout import recent
         from storage.importer import ensure_sqlite_state
+        from storage.mobile_store import MobileStore, has_health_history, mobile_store_path
+        from vibe.binding_admission import reset_in_progress
+
         ensure_sqlite_state()
-        scope = _device_owner_scope(viewer)
-        health_identity = _device_health_identity(viewer)
-        with get_cached_sqlite_engine().connect() as conn:
-            conn.exec_driver_sql('BEGIN')
-            from storage.device_account_signout import recent
+        scope = (None, None) if not caller and reset_in_progress() else _device_owner_scope(viewer)
+
+        def snapshot(conn, health_identity):
             now = int(time.time())
-            return (*device_catalog.snapshot(conn, viewer, *scope, now, paths=paths, health_identity=health_identity), recent(conn, _device_issuer_scope(viewer) or binding, subject, owner, now))
+            snap = device_catalog.snapshot(conn, viewer, *scope, now, paths=paths, health_identity=health_identity)
+            sign_outs = recent(conn, _device_issuer_scope(viewer) or binding, subject, owner, now)
+            return *snap, sign_outs
+
+        def ordinary(health_identity):
+            with get_cached_sqlite_engine().connect() as conn:
+                conn.exec_driver_sql('BEGIN')
+                return snapshot(conn, health_identity)
+
+        try:
+            with _device_health_access(viewer) as (context, conn, identity):
+                require_health_authority(context)
+                fields = {'health_history': has_health_history()}
+                try:
+                    if conn is None:
+                        return *ordinary(_device_health_identity(viewer)), fields
+                    if mobile_store_path().exists():
+                        store = MobileStore(existing_only=True)
+                        reconcile_live_owner(store, identity, store.active_device(), False, conn, binding)
+                    return *snapshot(conn, identity), fields
+                except (MobileError, sqlite3.Error, OSError):
+                    # A private-store problem must not take the rest of the Devices page down.
+                    return *(snapshot(conn, {}) if conn is not None else ordinary({})), fields
+        except (DeviceError, MobileError, SQLAlchemyError):
+            # Catalog authorization still applies (in particular, a signed-out SID gets no list).
+            return *ordinary({}), {}
     try:
-        rows, _, unlinked, history = await asyncio.to_thread(load)
+        rows, _, unlinked, history, health_fields = await asyncio.to_thread(load)
     except DeviceError as exc:
         return jsonify({'error':exc.code}),exc.status
     for row in rows.values():
@@ -10268,8 +10408,46 @@ async def device_list():
         if effective=='ready' and await internal_client.health_identity() is None:
             effective = 'unavailable'
         host['functions'] = [{'kind':'computerUse','fixed':True,'can_change':False,'on':status.enabled,'status':effective}]
-    fields = await asyncio.to_thread(_device_owner_fields) if owner else {}
+    fields = {**(await asyncio.to_thread(_device_owner_fields)), **health_fields} if owner else {}
     return jsonify({**groups, **fields, 'unlinked_health':unlinked, 'recent_sign_outs':history, 'bulk_action': ('other_sessions' if caller else 'all_remote') if binding else None})
+
+
+@app.post('/api/devices/health/clear', include_in_schema=False)
+async def device_health_clear(starlette_request: FastAPIRequest):
+    async def handler():
+        import sqlite3
+        from sqlalchemy.exc import SQLAlchemyError
+        from core.mobile_health_authority import admitted_health_command
+        from core.mobile_health_contract import MobileError
+        from storage.device_functions import DeviceError
+        from storage.mobile_store import MobileStore, existing_mobile_store_path, publish_mobile_schedule_changed
+
+        viewer = _device_viewer()
+
+        def clear():
+            with _device_health_access(viewer, clearing=True) as (context, _, _), admitted_health_command(context):
+                path = existing_mobile_store_path()
+                if path is None:
+                    return {'ok': True, 'purged': True}
+                result = MobileStore(path, existing_only=True).revoke(caller='devices', notify=False)
+            # Controller notification is IPC. Never wait for it with the logout or pairing lock held.
+            publish_mobile_schedule_changed()
+            return {'ok': True, **result}
+
+        try:
+            result = await asyncio.to_thread(clear)
+        except (DeviceError, MobileError) as exc:
+            return jsonify({'error': exc.code}), exc.status
+        except SQLAlchemyError:
+            # An unreadable registry cannot prove the original SID / binding is still current.
+            return jsonify({'error': 'device_access_forbidden'}), 403
+        except (OSError, sqlite3.Error):
+            return jsonify({'error': 'private_storage_unavailable'}), 503
+        response = jsonify(result)
+        response.headers['Cache-Control'] = 'no-store'
+        return response
+
+    return await _dispatch_native_ui_request(starlette_request, handler)
 
 
 @app.route('/api/devices/<device_id>/notifications', methods=['PUT'])
@@ -10394,7 +10572,9 @@ def device_sign_out(device_id=None):
     try:
         context = _request_authorization_context()
         delegate = bool(binding and owner and (not caller or context.instance_access_source == 'owner'))
+        retired_channel_devices = set() if device_channel_release.SHIPS_V1 else None
         ids, count, results, deferred = device_registry.sign_out(binding, subject, owner=owner, caller=caller, device_id=device_id,
+                                      retired_channel_devices=retired_channel_devices,
                                       now=int(time.time()), lifetime=remote_access.SESSION_ABSOLUTE_TTL_SECONDS,
                                       delegate=delegate, host_epoch=host_epoch, receipt_scope=issuer_scope,
                                       # Only the real owner's action (or this computer): never a
@@ -10402,7 +10582,7 @@ def device_sign_out(device_id=None):
                                       by_owner=delegate)
     except PermissionError:
         return jsonify({'error': 'session_revoked'}), 403
-    if device_id is not None and not (ids or results):
+    if device_id is not None and not (ids or results or (retired_channel_devices and device_id in retired_channel_devices)):
         return jsonify({'error': 'device_not_found'}), 404
     for sid in ids:
         remote_access.publish_browser_session_revoked(sid)
@@ -15778,6 +15958,8 @@ def asr_telemetry():
             "off", "viewport", "unlisted", "closed", "hidden", "covered", "limit",
             "pending", "refused", "outside", "failed", "gone", "unanswered",
         },
+        # On a page press-and-hold, where the applied hold-start threshold came from.
+        "holdStartSource": {"status", "default"},
     }
     outcome = payload.get("outcome")
     if not isinstance(outcome, str) or outcome not in enum_fields["outcome"]:
@@ -15845,6 +16027,16 @@ def asr_telemetry():
         "recorderBytes",
         "decodedSegments",
         "fileSegments",
+        # On a page press-and-hold (Chrome, Desktop App), the applied hold-start threshold and
+        # aggregate stats of presses lifted before hold recognition since the last trace.
+        "holdStartThresholdMs",
+        "holdTaps",
+        "holdTapsOpen",
+        "holdTapsW50",
+        "holdTapsW80",
+        "holdTapsW100",
+        "holdTapsW120",
+        "holdTapsMedianMs",
     }
     for key in integer_fields:
         if key not in payload:
@@ -15907,6 +16099,7 @@ def asr_status():
     the composer can show/hide the mic button instead of guessing."""
     from core.audio_asr import AudioAsrService
     from core.services import settings as settings_service
+    from storage import message_deliveries
 
     try:
         config = settings_service.load_config()
@@ -15941,6 +16134,10 @@ def asr_status():
                 # Whether the App may activate its audio session before the
                 # microphone starts (``audio_asr.app_hold_prepare_at_touch``).
                 "app_hold_prepare_at_touch": getattr(audio_asr_config, "app_hold_prepare_at_touch", True) is not False,
+                # How long a message's ``metadata.client_message_id`` names one
+                # send (storage/message_deliveries.py): the iOS App repeats a
+                # voice message whose answer it lost within it, never after.
+                "client_message_id_hours": message_deliveries.COMPOSER_DEDUPE_HOURS,
             }
         )
     except Exception:
@@ -21935,6 +22132,16 @@ def _ui_static_file_response(resolved_path: Path, *, content_type: str, cache_co
     return Response(content=compressed, headers=headers)
 
 
+def _mark_workbench_document(response: Response) -> Response:
+    # Stamp the actual index response, not merely its request. If middleware
+    # substitutes another document before send, it cannot inherit admission.
+    if request.method == 'GET':
+        stamp = secrets.token_hex(16)
+        request._request.scope['avibe.workbench_document']['stamp'] = stamp
+        response.headers['X-Avibe-Workbench'] = stamp
+    return response
+
+
 @app.route("/", defaults={"path": ""}, methods=["GET", "HEAD"])
 @app.route("/<path:path>", methods=["GET", "HEAD"])
 def serve_static(path):
@@ -21972,11 +22179,14 @@ def serve_static(path):
             ui_asset_archive.record_served_build(ui_dist)
         else:
             cache_control = "public, max-age=3600"
-        return _ui_static_file_response(
+        response = _ui_static_file_response(
             resolved_path,
             content_type=mime_type or "application/octet-stream",
             cache_control=cache_control,
         )
+        if device_channel_release.SHIPS_V1 and path in {'', 'index.html'} and resolved_path == ui_dist.resolve() / 'index.html':
+            return _mark_workbench_document(response)
+        return response
 
     # SPA fallback: serve index.html for routes without file extension
     if "." not in path:
@@ -21991,11 +22201,11 @@ def serve_static(path):
                     (request.args.get("msg") or "")[:80],
                 )
             ui_asset_archive.record_served_build(ui_dist)
-            return _ui_static_file_response(
-                index_path,
-                content_type="text/html",
-                cache_control="no-store, private",
-            )
+            response = _ui_static_file_response(index_path, content_type='text/html', cache_control='no-store, private')
+            if (device_channel_release.SHIPS_V1 and not _is_show_page_response_path('/' + path) and path != 'assets' and not path.startswith('assets/')
+                    and index_path.resolve() == ui_dist.resolve() / 'index.html'):
+                return _mark_workbench_document(response)
+            return response
 
     return jsonify({"error": "not_found"}), 404
 

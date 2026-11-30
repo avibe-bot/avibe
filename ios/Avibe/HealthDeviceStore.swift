@@ -132,6 +132,8 @@ struct HealthSyncState: Codable {
     var suspended = false
     var cleanupPending = false
     var committedDeviceID: String?
+    /// History walk progress; nil until the instance first offers history.
+    var history: HealthHistoryState?
 }
 
 /// Only health sync owns this directory; no payload is placed in app groups.
@@ -183,6 +185,33 @@ final class HealthDeviceStore {
 
     func file(_ id: String) -> URL { directory.appendingPathComponent(id + ".json") }
 
+    /// Queues one history slice on the history sequence, above both what the
+    /// instance accepted and what this phone sent.
+    func enqueueHistory(_ payload: (Int64) -> [String: Any]) throws -> String {
+        guard var history = state.history else { throw HealthSyncError.code("not_connected") }
+        let base = max(history.sequence, history.acceptedSeq)
+        guard base < Int64.max else { throw HealthSyncError.code("sequence_exhausted") }
+        let data = try JSONSerialization.data(withJSONObject: payload(base + 1), options: [.sortedKeys])
+        guard data.count <= 256 * 1024 else { throw HealthSyncError.code("invalid_payload") }
+        let id = UUID().uuidString
+        try data.write(to: file(id), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        history.sequence = base + 1
+        history.uploads.append(id)
+        try update { $0.history = history }
+        return id
+    }
+
+    func removeHistoryUploads(prepare: (inout HealthHistoryState) -> Void = { _ in }) throws {
+        let ids = state.history?.uploads ?? []
+        try update {
+            $0.history?.uploads.removeAll()
+            if $0.history != nil { prepare(&$0.history!) }
+        }
+        for id in ids where FileManager.default.fileExists(atPath: file(id).path) {
+            try FileManager.default.removeItem(at: file(id))
+        }
+    }
+
     func removeUpload(_ id: String, prepare: (inout HealthSyncState) -> Void = { _ in }) throws {
         try update {
             $0.uploads.removeAll { $0 == id }
@@ -199,6 +228,7 @@ final class HealthDeviceStore {
             $0.committedDeviceID = nil
             $0.uploads.removeAll()
             $0.completed.removeAll()
+            $0.history = nil
         }
         for file in try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
             where file.lastPathComponent != "state.json" {

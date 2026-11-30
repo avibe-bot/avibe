@@ -214,13 +214,7 @@ async fn probe(
 }
 
 fn selected(link: &super::Link) -> Option<(TransportAddr, Leg)> {
-    if link.remaining().is_zero() || link.conn.close_reason().is_some() {
-        return None;
-    }
-    let paths = link.conn.paths();
-    let path = paths.iter().find(|p| p.is_selected())?;
-    let addr = path.remote_addr();
-    let selected = link.offer.selected(link.conn.remote_id(), addr)?;
+    let (addr, selected) = link.authorized_path().ok()??;
     let leg = match selected {
         SelectedPath::Lan(f) | SelectedPath::Punched(f) => Leg::new(
             match f {
@@ -235,7 +229,7 @@ fn selected(link: &super::Link) -> Option<(TransportAddr, Leg)> {
             None,
         ),
         SelectedPath::Relay => {
-            let TransportAddr::Relay(url) = addr else { return None };
+            let TransportAddr::Relay(url) = &addr else { return None };
             let region = match url.as_str() {
                 "https://use1-1.relay.n0.iroh.link./" => Some("use1"),
                 "https://usw1-1.relay.n0.iroh.link./" => Some("usw1"),
@@ -246,20 +240,23 @@ fn selected(link: &super::Link) -> Option<(TransportAddr, Leg)> {
             Leg::new("relay", None, region)
         }
     };
-    Some((addr.clone(), leg))
+    Some((addr, leg))
 }
 
 // Read every transition already published since subscription. Selection is
 // measured from one original path only; stop at its first change, even if it
 // changes back in the same scheduler turn. Never reconstruct lost history.
 fn unchanged(events: &mut (impl futures_util::Stream<Item = bool> + Unpin)) -> bool {
-    loop {
-        match events.next().now_or_never() {
+    for _ in 0..=32 {
+        // A cooperative yield can occur even with a transition queued. Only
+        // an unconstrained empty poll certifies this sample. Bound the work.
+        match tokio::task::unconstrained(events.next()).now_or_never() {
             None => return true,
             Some(Some(false)) => continue,
             _ => return false,
         }
     }
+    false
 }
 
 async fn current_leg(

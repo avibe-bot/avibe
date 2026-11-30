@@ -155,6 +155,8 @@ def enumeration(report, target):
             identifier = row["identifier"].removesuffix("()")
             if identifier.split("/")[0] != target or len(identifier.split("/")) != 3:
                 raise ValueError(f"Unexpected {target} test identity: {identifier}")
+            if identifier in result:
+                raise ValueError(f"Duplicate enumerated XCTest: {identifier}")
             result.add(identifier)
         return result
 
@@ -265,7 +267,30 @@ def selection(target, sources, enabled, disabled):
     return sorted(s for s in selectors if not any(s.startswith(parent + "/") for parent in selectors)), required
 
 
-def verify(report, target, required, *, stalled=frozenset(), isolated=False):
+def verify_assigned(outcomes, assigned, required, stalled):
+    """Classify terminal receipts for a shard, or for both shards of a target.
+
+    A zero-exit driver may report an incidental skip or expected failure. The
+    exit-65 stall policy admits only Passed/Skipped beside nominated failures;
+    required (including isolated retries) must pass unless awaiting recovery.
+    None of these non-passing outcomes is positive evidence.
+    """
+    if outcomes.keys() != assigned or not (required | stalled) <= assigned:
+        raise ValueError('Result and assigned methods differ')
+    for method, result in outcomes.items():
+        if method in stalled:
+            allowed = ('Failed',)
+        elif method in required:
+            allowed = ('Passed',)
+        elif stalled:
+            allowed = ('Passed', 'Skipped')
+        else:
+            allowed = ('Passed', 'Skipped', 'Expected Failure')
+        if result not in allowed:
+            raise ValueError(f'{method}: {result!r} not allowed; expected {allowed}')
+
+
+def verify(report, target, required, *, stalled=frozenset(), isolated=False, assigned=None):
     """Target, test identity and outcome must all come from the same result bundle."""
     cases = defaultdict(list)
 
@@ -273,8 +298,8 @@ def verify(report, target, required, *, stalled=frozenset(), isolated=False):
         kind = node["nodeType"]
         if kind in ("Unit test bundle", "UI test bundle"):
             bundle = node["name"]
-        if kind == "Test Case" and (isolated or stalled) and bundle != target:
-            raise ValueError(f"Unexpected XCTest bundle in stall recovery: {bundle}")
+        if kind == "Test Case" and (isolated or stalled or assigned is not None) and bundle != target:
+            raise ValueError(f"Unexpected XCTest bundle: {bundle}")
         if kind == "Test Case" and bundle == target:
             identifier = node["nodeIdentifier"].removesuffix("()")
             cases[f"{target}/{identifier}"].append(node.get("result"))
@@ -283,8 +308,14 @@ def verify(report, target, required, *, stalled=frozenset(), isolated=False):
 
     for node in report["testNodes"]:
         visit(node)
-    if isolated and set(cases) != required:
-        raise ValueError(f"Isolated rerun ran unexpected cases: {sorted(cases)}")
+    if assigned is not None or isolated:
+        if any(len(results) != 1 for results in cases.values()):
+            raise ValueError('Duplicate XCTest receipt')
+        outcomes = {method: results[0] for method, results in cases.items()}
+        verify_assigned(outcomes, required if isolated else assigned, required, stalled)
+        return outcomes
+    # The unsharded selector still relies on xcodebuild's overall exit status
+    # and checks its named contracts. It has no exact assignment inventory.
     if stalled:
         # A log can nominate a retry, never excuse an absent receipt or a
         # second failure. Broad selections can include unrelated opt-in skips.
@@ -296,6 +327,7 @@ def verify(report, target, required, *, stalled=frozenset(), isolated=False):
     missing = sorted(s for s in required - stalled if cases.get(s) != ["Passed"])
     if missing:
         raise ValueError(f"Missing, skipped, duplicate or failed required XCTest: {missing}")
+    return {method: results[0] for method, results in cases.items() if len(results) == 1}
 
 
 def verify_membership(target, sources, derived):
@@ -455,7 +487,9 @@ def main():
     env = os.environ
     base, paths = verified_merge_paths(Path.cwd(), env['NATIVE_PATH_RECEIPT'])
     changes = changed_sources(paths, Path.cwd(), base)
-    remaining = 3  # Per PR simulator job, not per scheme.
+    remaining = 3  # Shared by inline tests and both PR shards.
+    deferred = {}
+    sharding = env.get('GITHUB_EVENT_NAME') == 'pull_request' and env.get('PR_FULL_SHARDS') == 'true'
     for target, scheme in SCHEMES.items():
         sources = changes.get(target, [])
         compile_only = target == 'AvibeSheetFixtureTests' and not sources
@@ -508,8 +542,26 @@ def main():
             with Path(env["GITHUB_STEP_SUMMARY"]).open("a") as summary:
                 print(note, file=summary)
             skip = ["-skip-testing:" + MASTER_INTEROP]
+        if sharding and selectors == [target]:
+            from ios.scripts.pr_xctest_shards import catalog
+
+            row = catalog(target, enabled, required)
+            if len(row['enabled']) - len(row['excluded']) >= 2:
+                deferred[target] = row
+                continue
+        if target == 'AvibeSheetFixtureTests' and 'AvibeTests' in deferred:
+            # The deferred app test would otherwise have installed its host.
+            subprocess.run(['xcrun', 'simctl', 'install', env['SIMULATOR_ID'],
+                            temp / 'AvibeDerivedData/Build/Products/Debug-iphonesimulator/Avibe.app'], check=True)
         with fixture_env(required, env, temp) as test_env:
             remaining -= execute_tests(common, target, selectors, required, skip, test_env, temp, remaining)
+    if sharding:
+        if deferred:
+            from ios.scripts.pr_xctest_shards import pack
+
+            pack(temp, deferred, remaining)
+        with open(env['GITHUB_OUTPUT'], 'a') as output:
+            print('route=' + ('split' if deferred else 'inline'), file=output)
 
 
 if __name__ == "__main__":

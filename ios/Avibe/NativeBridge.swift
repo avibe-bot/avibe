@@ -61,6 +61,9 @@ struct NativeShellMetadata: Equatable {
     let directOnly: Bool
     /// Whether it answers `direct.measure()`: the `directMeasure` capability.
     let directMeasure: Bool
+    /// Whether it answers `device.linkChallenge` and `device.linkRedeem`: the
+    /// `deviceLink` capability (#4510).
+    var deviceLink = DeviceChannelRelease.shipsV1
 
     init(
         shellVersion: String,
@@ -114,6 +117,10 @@ struct NativeShellMetadata: Equatable {
         if directMeasure {
             // `direct.measure()`: both paths measured on demand.
             capabilities["directMeasure"] = 1
+        }
+        if deviceLink {
+            // `device.linkChallenge` and `device.linkRedeem` (#4510).
+            capabilities["deviceLink"] = 1
         }
         return capabilities
     }
@@ -250,6 +257,8 @@ enum NativeBridgeMethod: String, CaseIterable {
     case appShowInstances = "app.showInstances"
     case badgeSet = "badge.set"
     case deviceDescribe = "device.describe"
+    case deviceLinkChallenge = "device.linkChallenge"
+    case deviceLinkRedeem = "device.linkRedeem"
     case directStatus = "direct.status"
     case directHandover = "direct.handover"
     case directPreference = "direct.preference"
@@ -499,17 +508,20 @@ enum NativeBridgeConfiguration {
             SystemScheduleAdmission
         ) async -> [String: Any]? = { _, _, _ in
             nil
-        }
+        },
+        deviceLinkAdmission: @escaping @MainActor (WKWebView, WebOrigin) -> DeviceLinkAdmission? = { _, _ in nil },
+        deviceLinkEnabled: Bool = DeviceChannelRelease.shipsV1
     ) -> WKWebViewConfiguration {
         // `direct` exists only with a provider: a shell with no direct
         // transport neither advertises it nor answers `direct.status`.
-        let metadata = metadata.withDirect(
+        var metadata = metadata.withDirect(
             directStatus != nil,
             handover: directHandover != nil,
             preference: directPreference != nil,
             directOnly: directPreference?.acceptsDirectOnly == true,
             measure: directPreference?.measure != nil
         )
+        metadata.deviceLink = deviceLinkEnabled
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = websiteDataStore
         let controller = WKUserContentController()
@@ -545,7 +557,8 @@ enum NativeBridgeConfiguration {
             systemScheduleAdmission: systemScheduleAdmission,
             systemScheduleCapabilities: systemScheduleCapabilities,
             systemScheduleRequest: systemScheduleRequest,
-            systemScheduleCancel: systemScheduleCancel
+            systemScheduleCancel: systemScheduleCancel,
+            deviceLinkAdmission: deviceLinkAdmission
         )
         controller.addScriptMessageHandler(
             handler,
@@ -856,6 +869,7 @@ private final class NativeBridgeHandler: NSObject, WKScriptMessageHandlerWithRep
         SystemScheduleCancelRequest,
         SystemScheduleAdmission
     ) async -> [String: Any]?
+    private let deviceLinkAdmission: @MainActor (WKWebView, WebOrigin) -> DeviceLinkAdmission?
 
     init(
         policy: NativeBridgePolicy,
@@ -918,9 +932,11 @@ private final class NativeBridgeHandler: NSObject, WKScriptMessageHandlerWithRep
             WKWebView,
             SystemScheduleCancelRequest,
             SystemScheduleAdmission
-        ) async -> [String: Any]?
+        ) async -> [String: Any]?,
+        deviceLinkAdmission: @escaping @MainActor (WKWebView, WebOrigin) -> DeviceLinkAdmission? = { _, _ in nil }
     ) {
         self.policy = policy
+        self.deviceLinkAdmission = deviceLinkAdmission
         self.metadata = metadata
         self.setOuterScrollLocked = setOuterScrollLocked
         self.setAccountActionAvailable = setAccountActionAvailable
@@ -982,6 +998,15 @@ private final class NativeBridgeHandler: NSObject, WKScriptMessageHandlerWithRep
             {
                 handlePush(
                     request,
+                    instanceOrigin: policy.instanceOrigin,
+                    replyHandler: replyHandler
+                )
+                return
+            }
+            if request.method == .deviceLinkChallenge || request.method == .deviceLinkRedeem {
+                handleDeviceLink(
+                    request,
+                    sourceWebView: message.webView,
                     instanceOrigin: policy.instanceOrigin,
                     replyHandler: replyHandler
                 )
@@ -1142,6 +1167,65 @@ private final class NativeBridgeHandler: NSObject, WKScriptMessageHandlerWithRep
             reply(replyHandler, result: [:])
         default:
             reply(replyHandler, error: .unsupported)
+        }
+    }
+
+    /// `device.linkChallenge` and `device.linkRedeem` (#4510): only the live
+    /// primary document of the selected instance, on the settled account,
+    /// in front (`DeviceLinkAdmission`); every outcome of the link itself is
+    /// a result, and the page shows none of them.
+    private func handleDeviceLink(
+        _ request: NativeBridgeRequest,
+        sourceWebView: WKWebView?,
+        instanceOrigin: WebOrigin,
+        replyHandler: @escaping (Any?, String?) -> Void
+    ) {
+        guard metadata.deviceLink else {
+            reply(replyHandler, error: .unsupported)
+            return
+        }
+        var redeem: (attempt: String, code: String)?
+        if request.method == .deviceLinkChallenge {
+            guard request.params.isEmpty else {
+                reply(replyHandler, error: .invalidArgument("device.linkChallenge does not accept parameters."))
+                return
+            }
+        } else {
+            guard
+                request.params.count == 2,
+                let attempt = request.params["attempt"] as? String,
+                let code = request.params["code"] as? String,
+                DeviceLinkEncoding.isBase64url(attempt, length: 22),
+                DeviceLinkEncoding.isBase64url(code, length: 43)
+            else {
+                reply(
+                    replyHandler,
+                    error: .invalidArgument("device.linkRedeem requires exactly attempt and code from the link answer.")
+                )
+                return
+            }
+            redeem = (attempt, code)
+        }
+        guard let sourceWebView, let admission = deviceLinkAdmission(sourceWebView, instanceOrigin) else {
+            reply(replyHandler, error: .forbidden)
+            return
+        }
+        Task { @MainActor [weak self] in
+            let outcome: DeviceLinkOutcome
+            if let redeem {
+                outcome = await admission.redeem(redeem.attempt, redeem.code)
+            } else {
+                outcome = await admission.challenge()
+            }
+            guard let self else {
+                replyHandler(nil, nil)
+                return
+            }
+            switch outcome {
+            case .answer(let answer): self.reply(replyHandler, result: answer)
+            case .forbidden: self.reply(replyHandler, error: .forbidden)
+            case .busy: self.reply(replyHandler, error: .busy)
+            }
         }
     }
 
@@ -1714,7 +1798,7 @@ private final class NativeBridgeHandler: NSObject, WKScriptMessageHandlerWithRep
             }
         case .pushStatus, .pushSubscribe, .pushUnsubscribe, .pushOpenedAck,
              .systemScheduleCapabilities, .systemScheduleRequest,
-             .systemScheduleCancel:
+             .systemScheduleCancel, .deviceLinkChallenge, .deviceLinkRedeem:
             reply(replyHandler, error: .unsupported)
         case .hapticsImpact:
             guard

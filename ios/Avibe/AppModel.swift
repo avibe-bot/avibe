@@ -1,5 +1,6 @@
 import os
 import SwiftUI
+import HealthKit
 import WebKit
 
 @MainActor
@@ -287,7 +288,10 @@ final class AppModel: ObservableObject {
         case invalid
     }
 
-    @Published private(set) var route: AppRoute = .loading
+    @Published private(set) var route: AppRoute = .loading {
+        // The open instance's held device-channel poll follows (#4510).
+        didSet { if deviceRequestsReady { deviceRequests.refresh() } }
+    }
     /// Chosen once when the one runtime-preserving sheet opens. Repeated
     /// presentation requests never replace its document or change its mode.
     @Published private(set) var accountSheetStartScreen: MobileOnboardingStartScreen = .sheet
@@ -427,6 +431,73 @@ final class AppModel: ObservableObject {
     /// on its unread set, not a zero badge, retires notifications.
     private var reconciledRuntimeIdentity: Int?
     private weak var runtimeController: WebViewController?
+    /// The device channel's links (#4510).
+    private lazy var deviceLink = DeviceLinkCoordinator(
+        store: DeviceLinkKeychainStore(),
+        defaults: defaults,
+        client: DeviceChannelClient(),
+        shellVersion: NativeShellMetadata().shellVersion,
+        route: { [weak self] origin in
+            guard let url = URL(string: origin) else { return .unavailable }
+            return self?.directPathController?.nativeRoute(forInstanceURL: url) ?? .normal
+        },
+        manifestBody: {
+            DeviceChannelManifest.body(
+                appVersion: NativeShellMetadata().shellVersion,
+                osVersion: "\(UIDevice.current.systemName) \(UIDevice.current.systemVersion)",
+                timeZone: TimeZone.current.identifier
+            )
+        },
+        adoption: { [weak self] accountID, instanceID in
+            // Health moves onto the link in its own change (#4510 D7); until
+            // then an instance it is paired with is not linked, and neither
+            // is any while its pairing cannot be read.
+            guard let self else { return .blocked }
+            let identity: HealthDeviceIdentity?
+            do { identity = try self.healthCredentials.load() } catch { return .blocked }
+            return identity?.accountID == accountID && identity?.instanceID == instanceID ? .blocked : .none
+        },
+        isActive: { UIApplication.shared.applicationState == .active }
+    )
+    /// Requests claimed over the device links (#4510).
+    private var deviceRequestsReady = false
+    private lazy var deviceRequests = DeviceRequestLoop(
+        links: deviceLink,
+        client: DeviceChannelClient(),
+        route: { [weak self] origin in
+            guard let url = URL(string: origin) else { return .unavailable }
+            return self?.directPathController?.nativeRoute(forInstanceURL: url) ?? .normal
+        },
+        results: DeviceResultFileStore.standard().map { $0 as DeviceResultStoring } ?? DeviceResultUnavailableStore(),
+        accountID: { [weak self] in self?.sessionCoordinator.settledAccountID },
+        openInstanceID: { [weak self] in self?.openDeviceInstanceID },
+        isActive: { UIApplication.shared.applicationState == .active },
+        presentable: { [weak self] instanceID in
+            // A decision can be put in front of the person for this
+            // instance now: it is open, in front, and nothing else asks.
+            guard let self, UIApplication.shared.applicationState == .active else { return false }
+            return self.openDeviceInstanceID == instanceID && self.pendingSystemSchedule == nil
+        },
+        manifestBody: { [weak self] in
+            DeviceChannelManifest.body(
+                appVersion: NativeShellMetadata().shellVersion,
+                osVersion: "\(UIDevice.current.systemName) \(UIDevice.current.systemVersion)",
+                timeZone: TimeZone.current.identifier,
+                capabilities: self.map {
+                    DeviceChannelManifest.capabilities(
+                        schedule: $0.systemScheduleCoordinator.capabilities(),
+                        healthAvailable: HKHealthStore.isHealthDataAvailable()
+                    )
+                } ?? [:]
+            )
+        }
+    )
+
+    /// The instance open in front, for the device channel.
+    private var openDeviceInstanceID: String? {
+        guard case .browser(let runtime) = route, sessionCoordinator.isSelectedRuntime(runtime) else { return nil }
+        return runtime.instance.id
+    }
     private var pendingRuntimeReleaseBarriers: [
         WebsiteDataStoreReleaseBarrier
     ] = []
@@ -471,6 +542,7 @@ final class AppModel: ObservableObject {
         },
         onHealthAccountEvent: { [weak self] event in
             self?.healthSync?.accountEvent(event)
+            self?.deviceLinkAccountEvent(event)
         },
         onPreparePushLogout: { [weak self] reason in
             // Signing out or another account: the badge counted this
@@ -804,51 +876,14 @@ final class AppModel: ObservableObject {
         }
         _ = nativePushCoordinator
         _ = directPathController
-        // The Action Button's hidden WebView loads through the same local
-        // listener as the page, so it asks the same gate before its load.
-        // And it tells the direct path of each load, as the page's view does,
-        // on the model's current store only (the routes are that store's).
-        VoiceCaptureInstanceLoads.note = { [weak self] origin, storeIdentifier in
-            guard let self, storeIdentifier == self.websiteDataStore.identifier else {
-                return
-            }
-            self.directOnlyControl?.noteVoiceLoad(forInstanceURL: origin.url)
-        }
-        // A request the App itself makes through a WebView of the current
-        // store, in the background: its routes get fail-over back first. A
-        // store this model no longer uses has no route of this process.
+        // A request the account's own WebView makes on the current store,
+        // in the background: its routes get fail-over back first. A store
+        // this model no longer uses has no route of this process.
         DirectAppRequests.begin = { [weak self] storeIdentifier in
             guard let self, storeIdentifier == nil || storeIdentifier == self.websiteDataStore.identifier else {
                 return nil
             }
             return self.directPathController?.beginAppRequest()
-        }
-        VoiceCaptureLoadGate.provider = { [weak self] origin, storeIdentifier in
-            guard let self, let controller = self.directPathController else {
-                return .open
-            }
-            // Asked by the take's own host, with no runtime: a take kept
-            // for an instance that is no longer the one shown still goes
-            // through the listener its host is routed to.
-            return VoiceCaptureLoadGate.gate(
-                for: origin, store: storeIdentifier, currentStore: self.websiteDataStore.identifier
-            ) { url in
-                controller.settleRecordedFault()
-                return controller.loadGate(forInstanceURL: url)
-            }
-        }
-        // And, right before a load in the background, the same gate with the
-        // listener's port asked first (something else may hold it then).
-        VoiceCaptureLoadGate.backgroundProvider = { [weak self] origin, storeIdentifier in
-            guard let self, let controller = self.directPathController else {
-                return .gate(.open)
-            }
-            return await VoiceCaptureLoadGate.backgroundCheck(
-                for: origin, store: storeIdentifier, currentStore: self.websiteDataStore.identifier
-            ) { url in
-                controller.settleRecordedFault()
-                return await controller.backgroundLoadCheck(forInstanceURL: url)
-            }
         }
         runtimeOpenLifecycleObservers = [
             runtimeOpenNotificationCenter.addObserver(
@@ -883,6 +918,41 @@ final class AppModel: ObservableObject {
                 MainActor.assumeIsolated {
                     self?.runtimeOpenWillEnterForeground()
                 }
+            },
+            // Each activation, the first one at launch included: ended
+            // device links not yet confirmed withdrawn go out (#4510).
+            runtimeOpenNotificationCenter.addObserver(
+                forName: UIApplication.didBecomeActiveNotification,
+                object: nil,
+                queue: nil
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    Task {
+                        if self.deviceLink.hasPendingWithdrawal { await self.deviceLink.withdrawPending() }
+                        await self.deviceRequests.activated()
+                    }
+                }
+            },
+            // The manifest reports the time zone (#4510).
+            runtimeOpenNotificationCenter.addObserver(
+                forName: .NSSystemTimeZoneDidChange,
+                object: nil,
+                queue: nil
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    NSTimeZone.resetSystemTimeZone()
+                    Task { await self.deviceRequests.manifestChanged() }
+                }
+            },
+            // Leaving the front fences the held poll at once.
+            runtimeOpenNotificationCenter.addObserver(
+                forName: UIApplication.willResignActiveNotification,
+                object: nil,
+                queue: nil
+            ) { [weak self] _ in
+                MainActor.assumeIsolated { self?.deviceRequests.refresh() }
             }
         ]
 
@@ -890,6 +960,10 @@ final class AppModel: ObservableObject {
             await self?.systemScheduleCoordinator.retryPendingCleanup()
             await self?.bootstrap()
         }
+        // Ended device links their instances have not confirmed withdrawn:
+        // sent now and whenever the network returns (#4510).
+        deviceLink.watchNetwork()
+        deviceRequestsReady = true
     }
 
     deinit {
@@ -1089,7 +1163,8 @@ final class AppModel: ObservableObject {
               WebOrigin(url: runtime.instance.url) == origin,
               runtimeIdentity == context.runtimeIdentity,
               runtimeController?.primaryScheduleWebViewIdentity == context.webViewIdentity,
-              runtimeController?.trustedPrimaryScheduleNavigationEpoch(origin: origin) == context.navigationEpoch
+              runtimeController?.trustedPrimaryScheduleNavigationEpoch(origin: origin) == context.navigationEpoch,
+              !deviceLink.isMarkedV1(accountID: context.accountID, instanceID: context.instanceID)
         else { return false }
         return systemScheduleCoordinator.isActive(owner: context.owner)
     }
@@ -1433,7 +1508,10 @@ final class AppModel: ObservableObject {
             WebOrigin(url: runtime.instance.url)?.serialized == origin.serialized,
             let navigationEpoch = runtimeController?
                 .trustedPrimaryScheduleNavigationEpoch(origin: origin),
-            sessionCoordinator.currentAccount?.id == runtime.account.id
+            sessionCoordinator.currentAccount?.id == runtime.account.id,
+            // A binding that has shown device channel v1 never uses the old
+            // bridge again, whatever page asks (#4510 D1).
+            !deviceLink.isMarkedV1(accountID: runtime.account.id, instanceID: runtime.instance.id)
         else {
             return .invalid
         }
@@ -3778,6 +3856,87 @@ final class AppModel: ObservableObject {
             appVersion: NativeShellMetadata().shellVersion,
             systemVersion: "\(UIDevice.current.systemName) \(UIDevice.current.systemVersion)"
         )
+    }
+
+    /// Admits `device.linkChallenge` and `device.linkRedeem` from `origin`'s
+    /// page (the bridge has already checked it is the live primary
+    /// document): only for the selected instance, on the settled account,
+    /// in front. What it admits is checked again after every wait.
+    func captureDeviceLinkAdmission(origin: WebOrigin) -> DeviceLinkAdmission? {
+        guard let context = currentDeviceLinkContext(origin: origin) else { return nil }
+        let isCurrent: @MainActor () -> Bool = { [weak self] in
+            self?.currentDeviceLinkContext(origin: origin) == context
+        }
+        return DeviceLinkAdmission(
+            challenge: { [weak self] in
+                guard let self else { return .forbidden }
+                let outcome = await self.deviceLink.challenge(context, isCurrent: isCurrent)
+                // A link confirmed or recovered on the way: its poll follows.
+                if case .answer(let answer) = outcome, answer["state"] as? String == "linked" {
+                    Task { await self.deviceRequests.linked(instanceID: context.instanceID) }
+                }
+                return outcome
+            },
+            redeem: { [weak self] attempt, code in
+                guard let self else { return .forbidden }
+                let outcome = await self.deviceLink.redeem(context, attempt: attempt, code: code, isCurrent: isCurrent)
+                if case .answer(let answer) = outcome, answer["state"] as? String == "linked" {
+                    Task { await self.deviceRequests.linked(instanceID: context.instanceID) }
+                }
+                return outcome
+            }
+        )
+    }
+
+    private func currentDeviceLinkContext(origin: WebOrigin) -> DeviceLinkContext? {
+        guard
+            DeviceChannelRelease.shipsV1,
+            UIApplication.shared.applicationState == .active,
+            case .browser(let runtime) = route,
+            sessionCoordinator.isSelectedRuntime(runtime),
+            WebOrigin(url: runtime.instance.url)?.serialized == origin.serialized,
+            let accountID = sessionCoordinator.settledAccountID,
+            accountID == runtime.account.id,
+            sessionCoordinator.currentAccount?.id == accountID,
+            let controller = runtimeController,
+            controller.hasLivePrimaryDocument,
+            let navigationEpoch = controller.trustedPrimaryScheduleNavigationEpoch(origin: origin),
+            let webViewIdentity = controller.primaryScheduleWebViewIdentity
+        else {
+            return nil
+        }
+        return DeviceLinkContext(
+            accountID: accountID,
+            instanceID: runtime.instance.id,
+            origin: origin.serialized,
+            installationID: nativePushCoordinator.deviceIdentifier(forInstanceID: runtime.instance.id),
+            document: DeviceLinkDocument(
+                runtimeIdentity: runtimeIdentity,
+                webViewIdentity: webViewIdentity,
+                navigationEpoch: navigationEpoch
+            )
+        )
+    }
+
+    /// Links follow the account: the person signing out ends them all;
+    /// a lapsed or unknown account session only stops their use until
+    /// avibe.bot confirms the same account, whose answer also ends another
+    /// account's links and those of instances it no longer lists.
+    private func deviceLinkAccountEvent(_ event: HealthAccountEvent) {
+        switch event {
+        case .signedOut(explicit: true):
+            deviceLink.signedOut()
+        case .signedOut(explicit: false), .authorizationUnavailable:
+            deviceLink.suspend()
+        case .authenticated(let accountID, let instanceIDs):
+            deviceLink.authenticated(accountID: accountID, instanceIDs: instanceIDs)
+            // The account is settled now: links are confirmed and caught up
+            // as at an activation (one made before this answer could not);
+            // the poll follows from it.
+            Task { await deviceRequests.activated() }
+            return
+        }
+        deviceRequests.refresh()
     }
 
     /// A one-use Health binding ticket for the selected instance's page

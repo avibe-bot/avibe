@@ -1,5 +1,7 @@
 # Device channel v1
 
+Read this with the [v1 admission, withdrawal, claim and receipt amendment](device-channel-admission-amendment.md), which supersedes the corresponding wire rules below.
+
 [#4510](https://github.com/avibe-bot/avibe/issues/4510) replaces two delivery mechanisms with one: select the owner's device, persist an intent, deliver it to that device's native code and settle it from its receipt. A link identifies a phone; it is **not** Health consent, permission to set an alarm, proof of an OS write or access to a Session. Settings remains the source of switches. The authoritative registry reverses constraint 2 of [device functions](device-functions-activity.md): an Agent may now target a device by ID instead of letting the first phone claim.
 
 ## Link on first open after sign-in

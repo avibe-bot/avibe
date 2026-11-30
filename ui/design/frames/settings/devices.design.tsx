@@ -388,6 +388,41 @@ const designFrames = frames([
     ] }),
   frame('unlinked-health-confirm', '断开一条未对应的健康连接：同步停止，已同步的数据保留，先确认', at(1100),
     { reach: on, devices: all('host'), activity, confirm: { unlinkedHealth: 'p1' }, unlinkedHealth: [{ id: 'p1', device: 'iPhone 13 mini', data: ['steps', 'sleep'], lastSeenAt: ago(9 * DAY) }] }),
+
+  // 7b. Clearing Health data (desktop 1440 and 390 wide, shot in zh and en).
+  ...(() => {
+    const iphoneHealthOff = iphone({ functions: [iphoneFunctions[0], iphoneFunctions[2]] });
+    const devicesWithoutHealth = [macbook({ self: true }), iphoneHealthOff, macMini, safari, chrome];
+    const clearedToast = { fixtures: fixtures({ toasts: [{ key: 'devices.health.clearedToast', type: 'success' }] }) };
+    return [
+      frame('health-clear-detail', '设备详情 · 健康已连接：开关下安静的「清空健康数据」', TALL,
+        { reach: on, devices: all('host'), activity, detail: 'iphone', healthHistory: true }),
+      frame('health-clear-detail-phone', '设备详情 · 健康已连接 · 390 宽', { width: 390, height: 900 },
+        { ...remote, devices: all('safari'), activity, detail: 'iphone', healthHistory: true }),
+      frame('health-clear-confirm', '清空健康数据 · 确认弹窗：一句平实说明，取消和清空', at(860),
+        { reach: on, devices: all('host'), activity, detail: 'iphone', confirm: 'health-clear', healthHistory: true }),
+      frame('health-clear-confirm-phone', '清空健康数据 · 确认弹窗 · 390 宽', { width: 390, height: 820 },
+        { ...remote, devices: all('safari'), activity, detail: 'iphone', confirm: 'health-clear', healthHistory: true }),
+      frame('health-clear-after', '清空健康数据后：健康回到无数据未连接状态，带平实提示条', TALL,
+        { reach: on, devices: devicesWithoutHealth, activity, detail: 'iphone', healthHistory: false }, clearedToast),
+      frame('health-clear-after-phone', '清空健康数据后 · 390 宽', { width: 390, height: 900 },
+        { ...remote, devices: devicesWithoutHealth.map((each) => ({ ...each, self: each.id === 'safari' || undefined })), activity, detail: 'iphone', healthHistory: false }, clearedToast),
+      frame('health-clear-no-phone', '没有手机连接健康但仍有健康历史：设备列表下安静的一行', TALL,
+        { reach: on, devices: devicesWithoutHealth, activity, bulk: 'all_remote', healthHistory: true }),
+      frame('health-clear-no-phone-phone', '没有手机连接健康但仍有健康历史 · 390 宽', PHONE_390,
+        { reach: on, devices: devicesWithoutHealth, activity, bulk: 'all_remote', healthHistory: true }),
+      frame('health-clear-unlinked', '已有未关联健康配对：UnlinkedHealthPanel 页脚的「清空健康数据」', at(1200),
+        { reach: on, devices: devicesWithoutHealth, activity, bulk: 'all_remote', unlinkedHealth: [
+          { id: 'p1', device: 'iPhone 13 mini', data: ['steps', 'sleep'], lastSeenAt: ago(9 * DAY) },
+          { id: 'p2', device: '', data: [], lastSeenAt: undefined },
+        ] }),
+      frame('health-clear-unlinked-phone', '已有未关联健康配对 · 390 宽', { width: 390, height: 1450 },
+        { reach: on, devices: devicesWithoutHealth, activity, bulk: 'all_remote', unlinkedHealth: [
+          { id: 'p1', device: 'iPhone 13 mini', data: ['steps', 'sleep'], lastSeenAt: ago(9 * DAY) },
+          { id: 'p2', device: '', data: [], lastSeenAt: undefined },
+        ] }),
+    ];
+  })(),
   frame('problem-function', '开关没有改成：要先在那台设备上打开这一项', TALL,
     { reach: on, devices: all('host'), activity, problem: 'functionNeedsDevice' }),
   frame('problem-gone', '要操作的设备已经不在列表里', TALL, { reach: on, devices: all('host'), activity, problem: 'gone' }),

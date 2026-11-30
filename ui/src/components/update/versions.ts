@@ -85,14 +85,17 @@ export function keepCheckedOffer<T extends UpdateSnapshot>(read: T, checked: Upd
 
 const TERMINAL_REMOTE_PHASES = ['completed', 'failed', 'declined', 'expired'];
 
+/** Bounded reconnect window while a restarting desktop-managed host does not answer. */
+export const RECONNECT_LIMIT_MS = 120_000;
+
 /** A remote install request has ended: failed, declined, expired, or completed and confirmed by the running version. */
 export function remoteRequestSettled(request: DesktopRemoteUpdateRequest | null | undefined, current: string): boolean {
   return Boolean(request && TERMINAL_REMOTE_PHASES.includes(request.phase)
     && (request.phase !== 'completed' || normalizeVersion(current) === normalizeVersion(request.target)));
 }
 
-/** An install or its restart is under way on this Avibe: a standalone Runtime reports it (`install`),
- *  a desktop-managed host relays its desktop app's request (`remote_request`). */
+/** An install or its restart is under way on this Avibe: an install reported in `install` (standalone
+ *  Runtime or host-started desktop install), or a desktop-managed host's unsettled `remote_request`. */
 export function installRunning(info: UpdateSnapshot | null | undefined): boolean {
   if (!info) return false;
   if (info.install) return true;

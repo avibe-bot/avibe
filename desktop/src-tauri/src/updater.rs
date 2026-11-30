@@ -7,7 +7,7 @@ use avibe_runtime_host::{
     download::{self, Length},
     update::{self, Channel, Manifest, Release, REPOSITORY},
     update_status::{
-        read_desktop_update_request, DesktopUpdateRequest, DesktopUpdateRequestError, RemoteRequestPhase,
+        read_desktop_update_request, DesktopUpdateRequest, DesktopUpdateRequestError, LocalInstall, RemoteRequestPhase,
         RemoteRequestStatus, UpdateStatusPhase, UpdateStatusRecord, UpdateStatusStore, DESKTOP_UPDATE_REQUEST_FILE,
         UPDATE_STATUS_FILE,
     },
@@ -153,6 +153,7 @@ struct State {
     manifest: Option<Manifest>,
     availability_interactive: bool,
     auto_update: bool,
+    install: Option<LocalInstall>,
     remote_request: Option<RemoteRequestStatus>,
     /// The accepted request owns its deadline even if the mailbox is replaced.
     active_request: Option<DesktopUpdateRequest>,
@@ -218,7 +219,27 @@ fn status_for_publish(
     previous: Option<UpdateStatusRecord>,
     checked_at: SystemTime,
 ) -> Option<UpdateStatusRecord> {
-    check_record(state, current, checked_at).or(previous)
+    // A local install is an overlay on the last check, including while an
+    // error/deferral is settling. Neither edge performed a new check.
+    if state.install.is_some() {
+        return previous;
+    }
+    check_record(state, current, checked_at).or_else(|| {
+        previous.map(|mut record| {
+            // On startup the running app itself confirms its old offer was installed.
+            // Keep the original check time; a rollback still has that offer.
+            if record.install.as_ref().is_some_and(|install| {
+                install.restarting_at.is_some()
+                    && install.target == current
+                    && record.latest.as_deref() == Some(current)
+            }) {
+                record.current = current.to_owned();
+                record.has_update = false;
+                record.phase = UpdateStatusPhase::Current;
+            }
+            record
+        })
+    })
 }
 
 fn base_status(app: &AppHandle, state: &State) -> Option<UpdateStatusRecord> {
@@ -231,6 +252,14 @@ fn base_status(app: &AppHandle, state: &State) -> Option<UpdateStatusRecord> {
     )
 }
 
+fn overlay_status(mut record: UpdateStatusRecord, state: &State) -> UpdateStatusRecord {
+    record.install = state.install.clone();
+    record
+        .with_remote(true, state.remote_request.clone())
+        .with_auto_update(Some(state.auto_update))
+        .with_control(state.control_request.clone())
+}
+
 fn publish_status(app: &AppHandle) {
     let updater = app.state::<Updater>();
     let state = updater.state.lock().expect("updater state");
@@ -239,10 +268,7 @@ fn publish_status(app: &AppHandle) {
         // invent a current result or checked_at timestamp.
         return;
     };
-    let record = record
-        .with_remote(true, state.remote_request.clone())
-        .with_auto_update(Some(state.auto_update))
-        .with_control(state.control_request.clone());
+    let record = overlay_status(record, &state);
     if let Err(error) = updater.status.write(&record) {
         eprintln!("desktop update status: {error}");
     }
@@ -254,10 +280,7 @@ fn publish_check(app: &AppHandle) {
     let Some(record) = check_record(&state, &app.package_info().version.to_string(), SystemTime::now()) else {
         return;
     };
-    let record = record
-        .with_remote(true, state.remote_request.clone())
-        .with_auto_update(Some(state.auto_update))
-        .with_control(state.control_request.clone());
+    let record = overlay_status(record, &state);
     if let Err(error) = updater.status.write(&record) {
         eprintln!("desktop update status: {error}");
     }
@@ -303,6 +326,14 @@ fn settle(
     outcome: Settlement,
     now: SystemTime,
 ) -> bool {
+    // A committed local replacement keeps the gate until the new process.
+    if state
+        .install
+        .as_ref()
+        .is_some_and(|install| install.restarting_at.is_some())
+    {
+        return false;
+    }
     if let Some(context) = context {
         if !remote_request_can_transition(state.remote_request.as_ref(), &context.request_id, &context.target) {
             return false;
@@ -338,6 +369,7 @@ fn settle(
     {
         return false;
     }
+    state.install = None;
     finish(busy);
     true
 }
@@ -355,10 +387,7 @@ fn settle_update(app: &AppHandle, context: Option<&RemoteInstallContext>, outcom
         let settled = settle(&mut state, &updater.busy, context, outcome, SystemTime::now());
         if settled {
             if let Some(record) = record {
-                let record = record
-                    .with_remote(true, state.remote_request.clone())
-                    .with_auto_update(Some(state.auto_update))
-                    .with_control(state.control_request.clone());
+                let record = overlay_status(record, &state);
                 if let Err(error) = updater.status.write(&record) {
                     eprintln!("desktop update status: {error}");
                 }
@@ -605,6 +634,7 @@ pub fn init(app: &AppHandle) -> tauri::Result<()> {
             manifest: None,
             availability_interactive: false,
             auto_update,
+            install: None,
             remote_request,
             active_request: None,
             control_request,
@@ -852,6 +882,7 @@ pub(crate) fn e2e_menu(app: &AppHandle, path: &Path) -> bool {
                 auto_update: false,
                 remote_request: None,
                 active_request: None,
+                install: None,
                 control_request: None,
             }),
             busy: AtomicBool::new(false),
@@ -1201,23 +1232,6 @@ fn decision_current(app: &AppHandle, presentation: CheckPresentation) -> bool {
     }
 }
 fn check_with_presentation(app: AppHandle, interactive: bool, presentation: CheckPresentation) -> Result<(), String> {
-    // Install progress and outcomes stay in memory: a failed install keeps
-    // the last `Available`, and the new app's startup check publishes
-    // `Current` after a successful hand-over.
-    fn publish_check(app: &AppHandle) {
-        let updater = app.state::<Updater>();
-        let state = updater.state.lock().expect("updater state");
-        let Some(record) = check_record(&state, &app.package_info().version.to_string(), SystemTime::now()) else {
-            return;
-        };
-        let record = record
-            .with_remote(true, state.remote_request.clone())
-            .with_auto_update(Some(state.auto_update))
-            .with_control(state.control_request.clone());
-        if let Err(error) = updater.status.write(&record) {
-            eprintln!("desktop update status: {error}");
-        }
-    }
     let updater = app.state::<Updater>();
     if updater.busy.swap(true, Ordering::SeqCst) {
         if interactive && !matches!(presentation, CheckPresentation::TrustedPanel(_)) {
@@ -1689,6 +1703,11 @@ fn install_in_generation(
             return;
         }
         publish_status(&app);
+    } else {
+        let updater = app.state::<Updater>();
+        updater.state.lock().expect("updater state").install =
+            Some(LocalInstall::start(manifest.version.clone(), SystemTime::now()));
+        publish_status(&app);
     }
     set_state(&app, Phase::Downloading, None);
     tauri::async_runtime::spawn(async move {
@@ -1785,6 +1804,12 @@ fn install_in_generation(
                                     None,
                                     None,
                                 );
+                            } else {
+                                let updater = before_exit_app.state::<Updater>();
+                                if let Some(install) = &mut updater.state.lock().expect("updater state").install {
+                                    install.handoff(SystemTime::now());
+                                }
+                                publish_status(&before_exit_app);
                             }
                         },
                     )
@@ -1807,8 +1832,9 @@ fn install_in_generation(
                         None,
                     );
                 } else {
+                    // Replacement has committed. The next shell reconciles the
+                    // handoff; never admit another worker before this one exits.
                     set_state(&app, Phase::Installed, None);
-                    settle_update(&app, None, Settlement::Completed);
                 }
                 #[cfg(target_os = "macos")]
                 {
@@ -1866,6 +1892,7 @@ mod tests {
 
     fn state_with_manifest() -> State {
         State {
+            install: None,
             control_request: None,
             active_request: None,
             phase: Phase::Available,
@@ -1938,6 +1965,7 @@ mod tests {
 
     fn state_with_remote_request(request_id: &str, target: &str, phase: RemoteRequestPhase) -> State {
         State {
+            install: None,
             control_request: None,
             active_request: None,
             phase: Phase::Available,
@@ -1976,6 +2004,7 @@ mod tests {
         for auto_update in [false, true] {
             for availability_interactive in [false, true] {
                 let mut state = State {
+                    install: None,
                     control_request: None,
                     active_request: None,
                     phase: Phase::Checking,
@@ -2014,6 +2043,7 @@ mod tests {
     #[test]
     fn current_result_uses_native_feedback_only_without_a_usable_workbench_owner() {
         let mut state = State {
+            install: None,
             control_request: None,
             active_request: None,
             phase: Phase::Current,
@@ -2201,6 +2231,46 @@ mod tests {
     }
 
     #[test]
+    fn local_handoff_owns_gate_until_relaunch_and_only_the_target_consumes_the_offer() {
+        let now = SystemTime::now();
+        let mut state = state_with_manifest();
+        let offer = check_record(&state, "3.1.1", now).unwrap();
+        state.install = Some(LocalInstall::start("3.1.2".into(), now));
+        state.phase = Phase::Error;
+        let busy = AtomicBool::new(true);
+        // Aborting a local attempt keeps the completed check verbatim.
+        let before = status_for_publish(&state, "3.1.1", Some(offer.clone()), now).unwrap();
+        assert!(settle(
+            &mut state,
+            &busy,
+            None,
+            Settlement::Failed("install_failed"),
+            now
+        ));
+        assert_eq!(overlay_status(before, &state).phase, UpdateStatusPhase::Available);
+        assert!(state.install.is_none());
+        let mut install = LocalInstall::start("3.1.2".into(), now);
+        install.handoff(now);
+        state.install = Some(install);
+        busy.store(true, Ordering::SeqCst);
+        assert!(!settle(&mut state, &busy, None, Settlement::Completed, now));
+        assert!(busy.load(Ordering::SeqCst));
+        let handoff = overlay_status(offer, &state);
+        state.install = None;
+        state.phase = Phase::Idle;
+        for (version, still_offered) in [("3.1.2", false), ("3.1.1", true)] {
+            let record = overlay_status(
+                status_for_publish(&state, version, Some(handoff.clone()), now).unwrap(),
+                &state,
+            );
+            assert_eq!(record.current, version);
+            assert_eq!(record.has_update, still_offered);
+            assert_eq!(record.checked_at, handoff.checked_at);
+            assert!(record.install.is_none());
+        }
+    }
+
+    #[test]
     fn check_results_produce_their_record_and_other_phases_publish_nothing() {
         for phase in [
             Phase::Idle,
@@ -2214,6 +2284,7 @@ mod tests {
             Phase::Error,
         ] {
             let state = State {
+                install: None,
                 control_request: None,
                 active_request: None,
                 phase,
@@ -2242,6 +2313,7 @@ mod tests {
     #[test]
     fn policy_changes_without_a_completed_check_do_not_fabricate_status() {
         let state = State {
+            install: None,
             control_request: None,
             active_request: None,
             phase: Phase::Idle,
@@ -2273,6 +2345,7 @@ mod tests {
             SystemTime::UNIX_EPOCH,
         );
         let mut state = State {
+            install: None,
             control_request: None,
             active_request: None,
             phase: Phase::Error,
@@ -2360,6 +2433,7 @@ mod tests {
         )
         .unwrap();
         let mut state = State {
+            install: None,
             control_request: None,
             active_request: None,
             phase: Phase::Idle,

@@ -734,6 +734,8 @@ async fn run(
     ask_now: Arc<Notify>,
 ) {
     let mut lifetime = client.listener_lifetime();
+    // The local listener deliberately survives the loss of a QUIC connection.
+    let mut links = client.links.subscribe();
     let mut pace = Pace::default();
     let mut due = Instant::now();
     let mut glanced = (Instant::now(), SystemTime::now());
@@ -746,6 +748,10 @@ async fn run(
                     break true;
                 }
                 continue;
+            }
+            lost = Client::wait_link_loss(&mut links) => {
+                if lost.is_err() { break true; }
+                due = pace.lost(Instant::now(), due);
             }
             // A direct-only session that connects again asks at once.
             _ = ask_now.notified() => due = Instant::now(),

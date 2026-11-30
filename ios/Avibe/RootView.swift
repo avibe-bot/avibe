@@ -408,6 +408,7 @@ private struct BrowserScreen: View {
                         systemScheduleCapabilities: appModel.systemScheduleCapabilities,
                         systemScheduleRequest: appModel.requestSystemSchedule,
                         systemScheduleCancel: appModel.cancelSystemSchedule,
+                        deviceLinkAdmission: appModel.captureDeviceLinkAdmission,
                         accountFallbackVisibilityChanged: {
                             showsAccountFallback = $0
                         },
