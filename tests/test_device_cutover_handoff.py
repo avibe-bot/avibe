@@ -7,7 +7,9 @@ from pathlib import Path
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -37,6 +39,11 @@ def test_startup_classifies_authoritative_registry_without_creating_a_private_st
         db.execute("INSERT INTO state_meta VALUES('device.storage.cut.v1', ?)", (json.dumps({'phase': 'main'}),))
         db.commit()
         assert handoff.cut_state() == 'main'
+        db.execute('CREATE TABLE alembic_version(version_num TEXT PRIMARY KEY)')
+        db.execute("DELETE FROM state_meta WHERE key='compatibility_epoch'")
+        db.commit()
+        with pytest.raises(handoff.InvalidCutoverState):
+            handoff.cut_state()  # a cut receipt cannot predate the epoch protocol
     assert not (db_path.parent / 'mobile').exists()
 
 
@@ -141,6 +148,74 @@ def test_promoted_stop_rediscovers_when_record_changes_and_rejects_pid_reuse(mon
     assert not handoff._unchanged_stop(stable, {q})
 
 
+def test_contended_start_rechecks_state_in_canonical_lock_order(monkeypatch):
+    # While the service drops its lock to wait for UI admission, another
+    # candidate may finish pairing. The second attempt must not seal again.
+    entered, released = threading.Event(), threading.Event()
+    state = iter(('main', 'paired'))
+    monkeypatch.setattr(handoff, 'cut_state', lambda: next(state))
+    monkeypatch.setattr(handoff.processes, 'discover', lambda **_: pytest.fail('rediscovered for a paired registry'))
+    monkeypatch.setattr(handoff, '_storage_scope', lambda _: pytest.fail('resealed a paired registry'))
+    def hold_ui():
+        with runtime.ui_start_exclusion():
+            entered.set()
+            assert released.wait(5)
+    release_service = runtime.release_service_instance_lock
+    def release_before_waiting():
+        release_service()
+        released.set()
+    monkeypatch.setattr(runtime, 'release_service_instance_lock', release_before_waiting)
+    with ThreadPoolExecutor(1) as pool:
+        holder = pool.submit(hold_ui)
+        try:
+            assert entered.wait(5)
+            runtime.acquire_service_instance_lock()
+            with handoff.storage_start(set()):
+                assert released.is_set() and runtime.current_process_owns_service_instance()
+                with pytest.raises(handoff.DeviceNotReady):
+                    handoff.current_guard()
+        finally:
+            released.set()
+            release_service()
+        holder.result(timeout=5)
+
+
+@pytest.mark.parametrize('published,container,stop_finished,unknown', [
+    (False, False, True, False),  # stale runtime status still names retiring P
+    (True, False, False, False),  # ordinary full job still stopping its known target
+    (True, True, True, True),     # independent container has republished after stop
+])
+def test_active_job_waits_for_known_retiree_not_a_respawning_source(monkeypatch, published, container,
+                                                                    stop_finished, unknown):
+    p = handoff.processes.Generation(71, 'P', 'ui')
+    clock = [0]
+    def tick(_):
+        clock[0] += 1
+        assert clock[0] < 10
+    monkeypatch.setattr(handoff, 'time', SimpleNamespace(monotonic=lambda: clock[0], sleep=tick))
+    monkeypatch.setattr(handoff.processes.Generation, 'exited', lambda _: clock[0] >= 4)
+    monkeypatch.setattr(handoff.processes, 'discover', lambda **_: set() if p.exited() else {p})
+    monkeypatch.setattr(handoff.processes, 'recorded_pids', lambda: {p.pid})
+    monkeypatch.setattr(handoff, '_role_pids', lambda: {'ui': p.pid if published else None, 'service': None})
+    job = {'stage_durations': {'wait_service_lock_release_seconds': 0} if stop_finished else {}}
+    monkeypatch.setattr(handoff, '_active_supervisor', lambda: job)
+    monkeypatch.setattr(handoff.processes, 'has_container_ui_supervisor', lambda g: g == p and container)
+    monkeypatch.setattr(handoff, '_storage_scope', lambda _: pytest.fail('unverified storage admission'))
+    runtime.acquire_service_instance_lock()
+    try:
+        if unknown:
+            with pytest.raises(handoff.DeviceNotReady):
+                with handoff.storage_start(set()):
+                    pytest.fail('started private work behind a respawning listener')
+            assert handoff.local_status()['reason'] == 'coverage_unknown'
+            assert not p.exited()
+        else:
+            handoff._drain(set())
+            assert p.exited()
+    finally:
+        runtime.release_service_instance_lock()
+
+
 def test_off_fresh_interpreter_never_imports_handoff_or_reads_handoff_status(tmp_path):
     # Stop the real service entry at config load; stop the real supervisor at
     # its normal operations. This checks runtime behavior, not source spelling.
@@ -178,6 +253,13 @@ with ExitStack() as stack:
         except Stop: pass
         else: raise AssertionError('normal stop entry not reached')
         assert stop.call_args.kwargs['stop_ui'] is (scope == 'all')
+# The real Alembic online environment also takes the original off path.
+from alembic import command
+from storage.migrations import alembic_config
+from config import paths
+path = paths.get_sqlite_state_path()
+path.parent.mkdir(parents=True, exist_ok=True)
+command.stamp(alembic_config(path), 'base')
 '''
     home = tmp_path / 'subprocess-home'
     home.mkdir()

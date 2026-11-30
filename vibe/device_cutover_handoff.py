@@ -56,19 +56,25 @@ def cut_state() -> str:
         db.execute('PRAGMA query_only=ON')
         db.execute('BEGIN')
         epoch = read_compatibility_epoch(db)
+        # A cut receipt with a missing epoch is damage, not a predecessor.
+        # The metadata table itself is absent in some pre-protocol registries.
+        has_meta = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='state_meta'").fetchone()
+        row = (db.execute('SELECT CASE WHEN length(CAST(value_json AS BLOB)) <= 1024 THEN value_json END '
+                          'FROM state_meta WHERE key=?', (_PHASE_KEY,)).fetchone() if has_meta else None)
         if epoch is None:
-            # The normal migration owner validates the actual predecessor before
-            # doing work. An empty or unrelated file is not a fresh home.
-            if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='alembic_version'").fetchone():
+            if row is not None or not db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='alembic_version'"
+            ).fetchone():
                 raise InvalidCutoverState('Unrecognized device storage registry')
             return 'predecessor'
-        row = db.execute('SELECT CASE WHEN length(CAST(value_json AS BLOB)) <= 1024 THEN value_json END '
-                         'FROM state_meta WHERE key=?', (_PHASE_KEY,)).fetchone()
         if epoch < _CUT_EPOCH and row is None:
             return 'predecessor'
         if epoch != _CUT_EPOCH or row is None:
             raise InvalidCutoverState('Device storage cut receipt does not match the registry epoch')
-        record = json.loads(row[0])
+        try:
+            record = json.loads(row[0])
+        except (TypeError, ValueError, RecursionError) as exc:
+            raise InvalidCutoverState('Malformed device storage cut receipt') from exc
         phase = record.get('phase') if isinstance(record, dict) else None
         if phase not in ('main', 'sealed', 'paired'):
             raise InvalidCutoverState('Unrecognized device storage cut receipt')
@@ -140,7 +146,11 @@ def stopped_generations() -> set[processes.Generation]:
     retained = previous_service()
     for _ in range(3):
         records = _role_pids()
-        observed = processes.discover(retained=retained, recorded=processes.recorded_pids())
+        try:
+            observed = processes.discover(retained=retained, recorded=processes.recorded_pids())
+        except processes.CoverageUnknown:
+            _status('coverage_unknown')
+            raise
         if _unchanged_stop(records, observed):
             return {g for g in observed if g.role == 'service' or g.pid == records['ui']}
         retained = observed
@@ -149,11 +159,15 @@ def stopped_generations() -> set[processes.Generation]:
 
 
 def wait_for_stopped(generations: set[processes.Generation]) -> None:
-    for generation in sorted(generations, key=lambda item: (item.role, item.pid)):
-        if not generation.exited():
-            _status('waiting_for_previous_' + generation.role, generation)
-            while not generation.exited():
-                time.sleep(0.1)
+    try:
+        for generation in sorted(generations, key=lambda item: (item.role, item.pid)):
+            if not generation.exited():
+                _status('waiting_for_previous_' + generation.role, generation)
+                while not generation.exited():
+                    time.sleep(0.1)
+    except processes.CoverageUnknown:
+        _status('coverage_unknown')
+        raise
 
 
 def service_ready_before_ui(service_pid: int) -> int:
@@ -171,11 +185,13 @@ def service_ready_before_ui(service_pid: int) -> int:
             raise DeviceNotReady('Service did not complete its device storage handoff')
 
 
-def _supervisor_active() -> bool:
+def _active_supervisor() -> dict | None:
     entry = runtime.read_json(runtime.get_restart_status_path()) or {}
     pid, start = entry.get('supervisor_pid'), entry.get('supervisor_start_token')
-    return bool(entry.get('state') in ('scheduled', 'running') and type(pid) is int and pid > 0
-                and isinstance(start, str) and runtime.process_start_token(pid) == start)
+    if (entry.get('state') in ('scheduled', 'running') and type(pid) is int and pid > 0
+            and isinstance(start, str) and start and runtime.process_start_token(pid) == start):
+        return entry
+    return None
 
 
 class _RequestRestart(Exception):
@@ -184,11 +200,10 @@ class _RequestRestart(Exception):
 
 
 def _drain(previous: set[processes.Generation]) -> None:
-    roles = _role_pids()
     recorded = processes.recorded_pids()
     live = processes.discover(retained=previous, recorded=recorded)
     announced = None
-    requested = time.monotonic()
+    next_check = time.monotonic() + 2
     while live:
         # Retiring reload parents and a service's last worker can legitimately
         # outlive their records. Do not signal them or discard their identity.
@@ -196,21 +211,36 @@ def _drain(previous: set[processes.Generation]) -> None:
         if current != announced:
             _status('waiting_for_previous_' + current.role, current)
             announced = current
-        if time.monotonic() - requested >= 2 and any(g.role == 'ui' and g.pid in recorded for g in live):
-            if not _supervisor_active():
-                own_start = runtime.process_start_token(os.getpid())
-                if not own_start:
+        if time.monotonic() >= next_check:
+            # Status can keep naming a retiring P long after the real UI PID
+            # file publishes Q. Only the *currently published* UI is a stop
+            # target. Rediscover a new publication rather than signalling P.
+            roles = _role_pids()
+            if roles['ui'] and not any(g.role == 'ui' and g.pid == roles['ui'] for g in live):
+                updated = processes.recorded_pids()
+                if roles['ui'] not in recorded or updated != recorded:
+                    recorded = updated
+                    live = processes.discover(retained=live, recorded=recorded)
+            published = next((g for g in live if g.role == 'ui' and g.pid == roles['ui']), None)
+            if published is not None:
+                job = _active_supervisor()
+                if job is None:
+                    own_start = runtime.process_start_token(os.getpid())
+                    if not own_start:
+                        raise processes.CoverageUnknown
+                    raise _RequestRestart(roles, live | {processes.Generation(os.getpid(), own_start, 'service')})
+                if ('wait_service_lock_release_seconds' in (job.get('stage_durations') or {})
+                        and processes.has_container_ui_supervisor(published)):
+                    # After the job waited for the exact stopped targets, an
+                    # independent entrypoint has a published UI again. Do not
+                    # launch another restart or mistake a respawn for exit.
                     raise processes.CoverageUnknown
-                raise _RequestRestart(roles, live | {processes.Generation(os.getpid(), own_start, 'service')})
-            # An independently supervising released container can republish a
-            # UI even after our full restart stopped it. Do not bounce forever.
-            raise processes.CoverageUnknown
+            next_check = time.monotonic() + 2
         time.sleep(0.1)
         if not runtime.current_process_owns_service_instance():
             raise processes.CoverageUnknown
         live = {g for g in live if not g.exited()}
         if not live:
-            roles = _role_pids()
             recorded = processes.recorded_pids()
             live = processes.discover(retained=set(), recorded=recorded)
 
@@ -226,6 +256,22 @@ def current_guard():
     guard = getattr(_THREAD, 'guard', None)
     if guard is None:
         raise DeviceNotReady('Device storage migration requires the service handoff')
+    return guard
+
+
+def alembic_guard(url: str):
+    """Borrow only in the issuer thread, and never redirect a different DB.
+
+    Absence is ordinary Alembic behavior, not permission for a breaking
+    revision. The revision itself must require current_guard().
+    """
+    guard = getattr(_THREAD, 'guard', None)
+    if guard is not None:
+        from storage.db import sqlite_url
+
+        guard.require_live()
+        if url != sqlite_url(paths.get_sqlite_state_path()):
+            raise InvalidCutoverState('Guarded migration target is not the instance registry')
     return guard
 
 
@@ -247,6 +293,11 @@ def _admitted_start(previous: set[processes.Generation]):
                     raise DeviceNotReady('Device storage handoff could not close UI admission') from None
                 previous = previous | previous_service()
                 runtime.acquire_service_instance_lock()
+                # Another candidate may have completed the cut while this
+                # service owned neither lock. Never reissue on paired state.
+                if cut_state() == 'paired':
+                    yield
+                    return
             _drain(previous)
             with _storage_scope(gate) as guard:
                 _THREAD.guard = guard
@@ -255,6 +306,7 @@ def _admitted_start(previous: set[processes.Generation]):
                     yield  # Normal preflight, backup, outer Alembic transaction and commit.
                     from storage.device_cutover import verify_sealed_source
 
+                    guard.require_live()
                     verify_sealed_source(guard=guard)
                 finally:
                     del _THREAD.guard

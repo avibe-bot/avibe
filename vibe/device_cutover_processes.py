@@ -171,6 +171,27 @@ def _observe(pid: int, recorded: set[int], home: os.stat_result, user: str, *, r
         raise CoverageUnknown from exc
 
 
+def has_container_ui_supervisor(generation: Generation) -> bool:
+    """Recognize the full-mode entrypoint of a *published* UI after stop.
+
+    This only explains a refusal. An absent/dead parent never proves that the
+    UI exited, and a container environment alone is not evidence of respawn.
+    """
+    if not sys.platform.startswith('linux') or generation.role != 'ui' or generation.exited():
+        return False
+    try:
+        parent = psutil.Process(generation.pid).parent()
+        if parent is None:
+            return False
+        args = parent.cmdline()
+        return (args[-2:] == ['/docker-entrypoint.sh', 'full'] and len(args) in (2, 3)
+                and (len(args) == 2 or Path(args[0]).name == 'bash') and not generation.exited())
+    except psutil.NoSuchProcess:
+        return False
+    except (psutil.Error, OSError) as exc:
+        raise CoverageUnknown from exc
+
+
 def recorded_pids() -> set[int]:
     status = runtime.read_status()
     values = [status.get(key) for key in ('ui_pid', 'service_pid')]
