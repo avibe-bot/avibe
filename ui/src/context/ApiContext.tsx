@@ -3090,7 +3090,10 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const openWorkbenchEventsRef = useRef<() => void>(() => {});
   const syncSessionDraftsRef = useRef<() => void>(() => {});
   const stopWorkbenchEventsRef = useRef<() => void>(() => {});
-  const lastWakeGapAtRef = useRef(-Infinity);
+  const wakeBurstStateRef = useRef<{ announcedAt: number; timer: number | null }>({
+    announcedAt: -Infinity,
+    timer: null,
+  });
   const sessionArchivedHandlersRef = useRef(new Set<(sessionId: string) => void>());
   const sessionDraftPersistence = useMemo(() => new SessionDraftPersistence(), []);
 
@@ -3374,7 +3377,11 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   /** The stream may have missed something. Tail claims end, a remote reader's
    *  access is checked again (an ``authorization.changed`` the stream missed
    *  would otherwise go unnoticed), and every surface catches up. */
-  const announceStreamGap = () => {
+  const announceStreamGap = ({ evictInFlight = true }: { evictInFlight?: boolean } = {}) => {
+    // Evict pre-gap / pre-handshake in-flight GETs before dispatching `onConnected`
+    // so catch-up readers never join a response started before the subscription
+    // or recovery, while still deduplicating simultaneous `onConnected` callers.
+    if (evictInFlight) invalidateInFlightGets();
     noteLocalStoreStreamGap();
     clearLiveSessionTitles();
     if (remoteReaderRef.current) void readAuthSession({ quiet: true }).catch(() => undefined);
@@ -4028,13 +4035,27 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     // replacement's later `connected` is a second catch-up in exactly the case
     // that already paid for two.
     if (!survivedTheGap) {
-      lastWakeGapAtRef.current = Date.now();
-      invalidateInFlightGets(
-        awaySince !== null
-          ? (_path, startedAt) => startedAt < awaySince
-          : undefined,
-      );
-      announceStreamGap();
+      const burst = wakeBurstStateRef.current;
+      burst.announcedAt = Date.now();
+      if (burst.timer !== null) window.clearTimeout(burst.timer);
+      // Coalesce only signals from the same synchronous foreground-wake tick;
+      // a subsequent `online` event arriving in a later task (e.g. lid-open
+      // Wi-Fi reassociation without an `offline` event) always refreshes.
+      burst.timer = window.setTimeout(() => {
+        burst.timer = null;
+        burst.announcedAt = -Infinity;
+      }, 0);
+      if (awaySince !== null) {
+        // Evict reads started before the page left OR while the page was away
+        // (background reads during suspension), while keeping reads genuinely
+        // launched on this return by sibling `onPageReactivated` listeners.
+        invalidateInFlightGets((_path, startedAt, startedWhileActive) => (
+          !startedWhileActive || startedAt < awaySince
+        ));
+        announceStreamGap({ evictInFlight: false });
+      } else {
+        announceStreamGap();
+      }
     }
   };
   resumeWorkbenchEventsRef.current = wakeWorkbenchEvents;
@@ -4270,22 +4291,20 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   useEffect(() => {
-    // Coalesce overlapping wake signals from a single foreground return
-    // (`visibilitychange` / `focus` / `pageshow` / `online` arriving in one
-    // burst) into one stream check and one gap catch-up.
-    const WAKE_COALESCE_MS = 250;
+    const burst = wakeBurstStateRef.current;
     const resetWakeCoalesce = () => {
-      lastWakeGapAtRef.current = -Infinity;
+      if (burst.timer !== null) {
+        window.clearTimeout(burst.timer);
+        burst.timer = null;
+      }
+      burst.announcedAt = -Infinity;
       invalidateInFlightGets();
     };
     const wakeIfVisible: PageReactivationListener = (awaySince) => {
       if (document.visibilityState !== 'visible') return;
-      const now = Date.now();
-      const lastWakeGapAt = lastWakeGapAtRef.current;
       const sameWakeBurst =
-        now >= lastWakeGapAt
-        && now - lastWakeGapAt < WAKE_COALESCE_MS
-        && (awaySince === null || awaySince < lastWakeGapAt);
+        burst.timer !== null
+        && (awaySince === null || awaySince < burst.announcedAt);
       if (sameWakeBurst) return;
       resumeWorkbenchEventsRef.current(awaySince);
       syncSessionDraftsRef.current();
@@ -4358,6 +4377,11 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       handover.disposed = true;
       window.removeEventListener('online', wakeFromNetwork);
       window.removeEventListener('offline', resetWakeCoalesce);
+      if (burst.timer !== null) {
+        window.clearTimeout(burst.timer);
+        burst.timer = null;
+      }
+      burst.announcedAt = -Infinity;
       stopWorkbenchEventsRef.current();
     };
   }, []);

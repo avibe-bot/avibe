@@ -659,7 +659,7 @@ describe('apiFetch single-flight in-flight GET de-duplication', () => {
     expect(fetchMock).toHaveBeenCalledTimes(3);
   });
 
-  it('isolates in-flight GETs across credentials, query strings, cache modes, and custom headers', async () => {
+  it('isolates in-flight GETs across credentials, query strings, cache modes, and custom headers, and bypasses no-store/reload', async () => {
     const resolvers: Array<(response: Response) => void> = [];
     const fetchMock = vi.fn(
       () => new Promise<Response>((resolve) => {
@@ -674,10 +674,13 @@ describe('apiFetch single-flight in-flight GET de-duplication', () => {
       apiFetch('/api/inbox?limit=1', { credentials: 'omit' }),
       apiFetch('/api/inbox?limit=1', { credentials: 'include' }),
       apiFetch('/api/inbox?limit=1', { cache: 'no-store' }),
+      apiFetch('/api/inbox?limit=1', { cache: 'no-store' }),
+      apiFetch('/api/inbox?limit=1', { cache: 'reload' }),
+      apiFetch('/api/inbox?limit=1', { cache: 'reload' }),
       apiFetch('/api/inbox?limit=1', { headers: { 'X-Avibe-Background-Push': '1' } }),
     ];
 
-    expect(fetchMock).toHaveBeenCalledTimes(6);
+    expect(fetchMock).toHaveBeenCalledTimes(9);
 
     for (const resolve of resolvers) resolve(Response.json({ ok: true }));
     await Promise.all(pending);
@@ -764,5 +767,121 @@ describe('apiFetch single-flight in-flight GET de-duplication', () => {
     expect(fetchMock).toHaveBeenCalledTimes(3);
     resolvers[2](Response.json({ in_flight: true }));
     expect(await (await p4).json()).toEqual({ in_flight: true });
+  });
+
+  it('preserves caller cancellation through response body reads for both single and joined callers', async () => {
+    const encoder = new TextEncoder();
+    const issuedSignals: Array<AbortSignal | undefined> = [];
+    let bodyControllers: Array<ReadableStreamDefaultController<Uint8Array>> = [];
+    const fetchMock = vi.fn((_input: RequestInfo | URL, init?: RequestInit) => {
+      issuedSignals.push(init?.signal ?? undefined);
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          bodyControllers.push(controller);
+          controller.enqueue(encoder.encode('{"part":'));
+          init?.signal?.addEventListener('abort', () => {
+            try {
+              controller.error(init.signal?.reason);
+            } catch {
+              // Already closed or errored.
+            }
+          }, { once: true });
+        },
+      });
+      return Promise.resolve(new Response(body, { headers: { 'Content-Type': 'application/json' } }));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    // Single caller: headers arrive, body stalls -> deadline abort rejects body read and aborts upstream.
+    const singleController = new AbortController();
+    const singleResponse = await apiFetch('/api/slow-body', { signal: singleController.signal });
+    const singleRead = singleResponse.text();
+    const singleTimeout = new DOMException('deadline', 'TimeoutError');
+    singleController.abort(singleTimeout);
+    await expect(singleRead).rejects.toBe(singleTimeout);
+    expect(issuedSignals[0]?.aborted).toBe(true);
+
+    // Two joined callers: caller 1 aborts during body read -> caller 1 rejects, caller 2 completes.
+    bodyControllers = [];
+    const c1 = new AbortController();
+    const c2 = new AbortController();
+    const [r1, r2] = await Promise.all([
+      apiFetch('/api/slow-body-shared', { signal: c1.signal }),
+      apiFetch('/api/slow-body-shared', { signal: c2.signal }),
+    ]);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    const read1 = r1.text();
+    const read2 = r2.text();
+    const c1Abort = new DOMException('caller 1 cancelled', 'TimeoutError');
+    c1.abort(c1Abort);
+    await expect(read1).rejects.toBe(c1Abort);
+    expect(issuedSignals[1]?.aborted).toBe(false);
+
+    bodyControllers[0].enqueue(encoder.encode('"done"}'));
+    bodyControllers[0].close();
+    expect(await read2).toBe('{"part":"done"}');
+  });
+
+  it('evicts in-flight GETs even when a mutation fails or aborts', async () => {
+    let resolvePreGet!: (response: Response) => void;
+    let resolvePostGet!: (response: Response) => void;
+    let callIndex = 0;
+    const fetchMock = vi.fn(() => {
+      callIndex += 1;
+      if (callIndex === 1) {
+        return new Promise<Response>((resolve) => {
+          resolvePreGet = resolve;
+        });
+      }
+      if (callIndex === 2) {
+        return Promise.reject(new TypeError('network reset'));
+      }
+      return new Promise<Response>((resolve) => {
+        resolvePostGet = resolve;
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const preGet = apiFetch('/api/sessions/s2');
+    const failedPost = apiFetch('/api/sessions/s2/messages', { method: 'POST', body: '{}' });
+    await expect(failedPost).rejects.toThrow('network reset');
+
+    // A GET launched after a failed mutation must not join a pre-mutation GET.
+    const postGet = apiFetch('/api/sessions/s2');
+    expect(callIndex).toBe(3);
+
+    resolvePreGet(Response.json({ seq: 1 }));
+    resolvePostGet(Response.json({ seq: 2 }));
+    expect(await (await preGet).json()).toEqual({ seq: 1 });
+    expect(await (await postGet).json()).toEqual({ seq: 2 });
+  });
+
+  it('does not join a hung no-deadline GET older than the max join age', async () => {
+    vi.useFakeTimers();
+    try {
+      const resolvers: Array<(response: Response) => void> = [];
+      const fetchMock = vi.fn(
+        () => new Promise<Response>((resolve) => {
+          resolvers.push(resolve);
+        }),
+      );
+      vi.stubGlobal('fetch', fetchMock);
+
+      const hung = apiFetch('/api/bots');
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      vi.advanceTimersByTime(10_000);
+      const fresh = apiFetch('/api/bots');
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+
+      resolvers[1](Response.json({ bots: ['fresh'] }));
+      expect(await (await fresh).json()).toEqual({ bots: ['fresh'] });
+
+      resolvers[0](Response.json({ bots: ['old'] }));
+      expect(await (await hung).json()).toEqual({ bots: ['old'] });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

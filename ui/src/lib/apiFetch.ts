@@ -227,6 +227,32 @@ function isOwnSessionRead(input: RequestInfo | URL): boolean {
   }
 }
 
+async function attachOwnSessionPageReport(
+  input: RequestInfo | URL,
+  fetchInit: RequestInit,
+  headers: Headers,
+  signal?: AbortSignal,
+): Promise<void> {
+  // Why the page has not moved onto the App's direct path (lib/pageReport)
+  // rides the page's own session read and no other request. With it that
+  // read is same-origin by contract: the instance always answers it itself,
+  // and a redirect to another origin, which never gave this page an answer
+  // it could use, is now an error instead of carrying the header along.
+  if (fetchInit.mode !== undefined || !isOwnSessionRead(input)) return;
+  // The word is taken when the read can leave, not when it was asked for:
+  // a session read made during a return's hold (lib/native) then says how
+  // long that hold was. The request itself waits for the same holds.
+  await pageRequestsReleased();
+  if (signal?.aborted) {
+    throw signal.reason ?? new DOMException('request aborted', 'AbortError');
+  }
+  const report = takePageReport();
+  if (report !== null) {
+    headers.set(PAGE_REPORT_HEADER, report);
+    fetchInit.mode = 'same-origin';
+  }
+}
+
 export async function apiFetch(
   input: RequestInfo | URL,
   init: RequestInit = {},
@@ -246,11 +272,15 @@ export async function apiFetch(
     headers.set('Accept', 'application/json');
   }
 
+  // Honor explicit cache-bypass reads (`no-store`/`reload`), Request objects,
+  // keepalive beacons, and non-GET requests without joining another in-flight GET.
   const isDeduplicableGet =
     method === 'GET'
     && !(typeof Request !== 'undefined' && input instanceof Request)
     && init.body == null
-    && !init.keepalive;
+    && !init.keepalive
+    && init.cache !== 'no-store'
+    && init.cache !== 'reload';
 
   if (isDeduplicableGet) {
     const key = buildInFlightGetKey(input as string | URL, nextInit, headers);
@@ -263,24 +293,8 @@ export async function apiFetch(
         delete fetchInit.signal;
       }
 
-      // Why the page has not moved onto the App's direct path (lib/pageReport)
-      // rides the page's own session read and no other request. With it that
-      // read is same-origin by contract: the instance always answers it itself,
-      // and a redirect to another origin, which never gave this page an answer
-      // it could use, is now an error instead of carrying the header along.
       if (fetchInit.mode === undefined && isOwnSessionRead(input)) {
-        // The word is taken when the read can leave, not when it was asked for:
-        // a session read made during a return's hold (lib/native) then says how
-        // long that hold was. The request itself waits for the same holds.
-        await pageRequestsReleased();
-        if (sharedSignal?.aborted) {
-          throw sharedSignal.reason ?? new DOMException('request aborted', 'AbortError');
-        }
-        const report = takePageReport();
-        if (report !== null) {
-          requestHeaders.set(PAGE_REPORT_HEADER, report);
-          fetchInit.mode = 'same-origin';
-        }
+        await attachOwnSessionPageReport(input, fetchInit, requestHeaders, sharedSignal);
       }
 
       const response = await fetch(input, fetchInit);
@@ -292,16 +306,32 @@ export async function apiFetch(
     });
   }
 
+  const isMutating = MUTATING_METHODS.has(method);
   let csrfToken = '';
-  if (MUTATING_METHODS.has(method)) {
+  if (isMutating) {
     // Any GET started after a mutation begins must not join a pre-mutation GET.
     invalidateInFlightGets();
     csrfToken = await ensureCsrfToken(init.signal ?? undefined);
     headers.set(CSRF_HEADER_NAME, csrfToken);
   }
 
+  if (method === 'GET' && nextInit.mode === undefined && isOwnSessionRead(input)) {
+    await attachOwnSessionPageReport(input, nextInit, headers, init.signal ?? undefined);
+  }
+
   nextInit.headers = headers;
-  let response = await fetch(input, nextInit);
+  let response: Response;
+  if (isMutating) {
+    // Evict synchronously as soon as the mutation settles or rejects/aborts,
+    // before any CSRF body inspection, so post-mutation GETs never join a stale GET.
+    try {
+      response = await fetch(input, nextInit);
+    } finally {
+      invalidateInFlightGets();
+    }
+  } else {
+    response = await fetch(input, nextInit);
+  }
   // The CSRF guard rejects before the endpoint runs, so this exact response is
   // safe to replay once. It covers a cookie/header race or a stale page without
   // turning arbitrary 403s or non-replayable request streams into retries.
@@ -315,10 +345,11 @@ export async function apiFetch(
     // Read once more at the replay boundary in case another tab won the race.
     csrfToken = readCookie(CSRF_COOKIE_NAME) || recoveredToken;
     headers.set(CSRF_HEADER_NAME, csrfToken);
-    response = await fetch(input, { ...nextInit, headers });
-  }
-  if (MUTATING_METHODS.has(method)) {
-    invalidateInFlightGets();
+    try {
+      response = await fetch(input, { ...nextInit, headers });
+    } finally {
+      invalidateInFlightGets();
+    }
   }
   // Global remote-access auth recovery. The AuthGuard validates the session
   // once and then stops re-running on ordinary navigation (so it doesn't

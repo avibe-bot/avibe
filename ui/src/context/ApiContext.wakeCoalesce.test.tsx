@@ -361,4 +361,200 @@ describe('ApiProvider foreground wake coalescing and in-flight GET dedup', () =>
     expect(await preEvent).toEqual({ requests: [{ id: 'old' }] });
     expect(await postEvent).toEqual({ requests: [{ id: 'new' }] });
   });
+
+  it('evicts background reads started while hidden before issuing wake catch-up requests', async () => {
+    const vaultResolvers: Array<(payload: unknown) => void> = [];
+    const fetchMock = vi.fn((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.startsWith('/api/vault/requests')) {
+        return new Promise<Response>((resolve) => {
+          vaultResolvers.push((payload) => resolve(Response.json(payload)));
+        });
+      }
+      return Promise.resolve(Response.json({ ok: true }));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    let apiHandle!: ReturnType<typeof useApi>;
+    let returnRead!: Promise<unknown>;
+    const Harness = () => {
+      const api = useApi();
+      apiHandle = api;
+      useEffect(() => api.connectWorkbenchEvents({
+        onConnected: () => {
+          returnRead = api.getVaultRequests({ status: 'pending' }, { cache: false, handleError: false });
+        },
+      }), [api]);
+      return null;
+    };
+
+    render(<ApiProvider><Harness /></ApiProvider>);
+    emitHandshake(1);
+    emitControllerLeg(true);
+    vaultResolvers.splice(0).forEach((resolve) => resolve({ requests: [] }));
+
+    // Page goes hidden; while hidden, a background event triggers a GET that stays pending.
+    setVisibility('hidden');
+    vi.advanceTimersByTime(100);
+    const backgroundRead = apiHandle.getVaultRequests({ status: 'pending' }, { cache: false, handleError: false });
+    expect(vaultResolvers).toHaveLength(1);
+
+    // Return triggers onConnected catch-up: it must NOT join the background read from the away gap.
+    vi.advanceTimersByTime(500);
+    setVisibility('visible');
+    expect(vaultResolvers).toHaveLength(2);
+
+    vaultResolvers[0]({ requests: [{ id: 'stale-during-gap' }] });
+    vaultResolvers[1]({ requests: [{ id: 'fresh-on-return' }] });
+    expect(await backgroundRead).toEqual({ requests: [{ id: 'stale-during-gap' }] });
+    expect(await returnRead).toEqual({ requests: [{ id: 'fresh-on-return' }] });
+  });
+
+  it('evicts in-flight GETs on stream handshake and controller-leg recovery while deduplicating onConnected callers', async () => {
+    const inboxResolvers: Array<(payload: unknown) => void> = [];
+    const fetchMock = vi.fn((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.startsWith('/api/inbox')) {
+        return new Promise<Response>((resolve) => {
+          inboxResolvers.push((payload) => resolve(Response.json(payload)));
+        });
+      }
+      return Promise.resolve(Response.json({ ok: true }));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    let apiHandle!: ReturnType<typeof useApi>;
+    const SubscriberA = () => {
+      const api = useApi();
+      apiHandle = api;
+      useEffect(() => api.connectWorkbenchEvents({
+        onConnected: () => {
+          void api.listInbox({ platform: 'avibe', limit: 30, cache: false, handleError: false });
+        },
+      }), [api]);
+      return null;
+    };
+    const SubscriberB = () => {
+      const api = useApi();
+      useEffect(() => api.connectWorkbenchEvents({
+        onConnected: () => {
+          void api.listInbox({ platform: 'avibe', limit: 30, cache: false, handleError: false });
+        },
+      }), [api]);
+      return null;
+    };
+
+    render(<ApiProvider><SubscriberA /><SubscriberB /></ApiProvider>);
+    // Before handshake completes, a pre-subscription GET starts.
+    const preHandshake = apiHandle.listInbox({ platform: 'avibe', limit: 30, cache: false, handleError: false });
+    expect(inboxResolvers).toHaveLength(1);
+
+    // Handshake evicts the pre-subscription GET, then SubscriberA + SubscriberB share 1 fresh GET.
+    emitHandshake(1);
+    emitControllerLeg(true);
+    expect(inboxResolvers).toHaveLength(2);
+    inboxResolvers.splice(0).forEach((resolve) => resolve({ sessions: [], unread_by_session: {} }));
+    await preHandshake;
+
+    // Controller leg drops; a GET starts while disconnected, then leg recovers.
+    emitControllerLeg(false);
+    const duringOutage = apiHandle.listInbox({ platform: 'avibe', limit: 30, cache: false, handleError: false });
+    expect(inboxResolvers).toHaveLength(1);
+
+    emitControllerLeg(true);
+    expect(inboxResolvers).toHaveLength(2);
+    inboxResolvers.splice(0).forEach((resolve) => resolve({ sessions: [], unread_by_session: {} }));
+    await duringOutage;
+  });
+
+  it('does not swallow online arriving 50 ms after a gap wake (lid-open without offline event)', () => {
+    const onConnected = vi.fn();
+    const Subscriber = () => {
+      const api = useApi();
+      useEffect(() => api.connectWorkbenchEvents({ onConnected }), [api]);
+      return null;
+    };
+
+    render(<ApiProvider><Subscriber /></ApiProvider>);
+    emitHandshake(1);
+    emitControllerLeg(true);
+    emitHeartbeat();
+    onConnected.mockClear();
+
+    // Lid opens: visibilitychange fires while Wi-Fi is not yet associated (no offline event).
+    setVisibility('hidden');
+    vi.advanceTimersByTime(5_000);
+    setVisibility('visible');
+    expect(onConnected).toHaveBeenCalledTimes(1);
+
+    // 50 ms later (well within 250 ms), Wi-Fi finishes associating and fires online.
+    vi.advanceTimersByTime(50);
+    window.dispatchEvent(new Event('online'));
+    expect(onConnected).toHaveBeenCalledTimes(2);
+  });
+
+  it('handles a reactivation-time POST interleaved with wake GETs without returning pre-POST data', async () => {
+    document.cookie = 'vibe_csrf_token=test-csrf';
+    const resolvers: Array<{ url: string; method: string; resolve: (payload: unknown) => void }> = [];
+    const fetchMock = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method || 'GET').toUpperCase();
+      if (url === '/api/asr/status') return Promise.resolve(Response.json({ ok: true }));
+      return new Promise<Response>((resolve) => {
+        resolvers.push({ url, method, resolve: (payload) => resolve(Response.json(payload)) });
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    let postReturnRead!: Promise<unknown>;
+    const InterleavedSurface = () => {
+      const api = useApi();
+      useEffect(() => {
+        const stopReactivation = onPageReactivated(() => {
+          void api.listInbox({ platform: 'avibe', limit: 30, cache: false, handleError: false });
+          void api.markSessionRead('ses_1', undefined, { handleError: false });
+        });
+        const stopEvents = api.connectWorkbenchEvents({
+          onConnected: () => {
+            postReturnRead = api.listInbox({ platform: 'avibe', limit: 30, cache: false, handleError: false });
+            void api.getTurnState('ses_1', { handleError: false });
+          },
+        });
+        return () => {
+          stopReactivation();
+          stopEvents();
+        };
+      }, [api]);
+      return null;
+    };
+
+    render(<ApiProvider><InterleavedSurface /></ApiProvider>);
+    emitHandshake(1);
+    emitControllerLeg(true);
+    resolvers.splice(0).forEach((entry) => entry.resolve({ ok: true, sessions: [], unread_by_session: {} }));
+
+    setVisibility('hidden');
+    await vi.advanceTimersByTimeAsync(400);
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+    document.dispatchEvent(new Event('visibilitychange'));
+    window.dispatchEvent(new Event('focus'));
+    window.dispatchEvent(new Event('online'));
+    window.dispatchEvent(new Event('pageshow'));
+    await vi.advanceTimersByTimeAsync(0);
+
+    // Coarse invalidation on markSessionRead POST separates the pre-POST and post-POST inbox GETs
+    // (2 inbox GETs + 1 turn-state GET + 1 mark-read POST = 4 requests total, still 1 wake wave).
+    const inboxGets = resolvers.filter((entry) => entry.method === 'GET' && entry.url.startsWith('/api/inbox'));
+    const turnGets = resolvers.filter((entry) => entry.method === 'GET' && entry.url.endsWith('/turn-state'));
+    const posts = resolvers.filter((entry) => entry.method === 'POST');
+    expect(inboxGets).toHaveLength(2);
+    expect(turnGets).toHaveLength(1);
+    expect(posts).toHaveLength(1);
+
+    inboxGets[0].resolve({ sessions: [], unread_by_session: { ses_1: 1 } });
+    posts[0].resolve({ ok: true, updated: 1, unread_by_session: {} });
+    inboxGets[1].resolve({ sessions: [], unread_by_session: {} });
+    turnGets[0].resolve({ in_flight: false });
+    expect(await postReturnRead).toEqual({ sessions: [], unread_by_session: {} });
+  });
 });
