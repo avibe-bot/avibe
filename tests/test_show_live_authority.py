@@ -248,6 +248,159 @@ async def test_authority_deadlines_stop_or_revalidate_on_the_delivery_boundary(
         await frames.aclose()
 
 
+@pytest.mark.parametrize("source", ["previous-instance", "memory-ahead", "durable-regression"])
+async def test_watermark_uses_canonical_effective_revision_without_trusting_regression(session, monkeypatch, source):
+    config, cookie = session
+    fence = ShowFence.remote("live_test", cookie, "alex.avibe.bot")
+    frames = await _stream(fence)
+    path = remote._authorization_revision_state_path()
+    snapshot = json.loads(path.read_text())
+    try:
+        assert "connected" in await anext(frames)
+        if source == "previous-instance":
+            path.write_text(json.dumps({**snapshot, "instance_id": "previous-instance"}))
+            assert remote.current_authorization_revision(config) is None
+            expected = "still-current"  # canonical unknown-revision grace
+        elif source == "memory-ahead":
+            with monkeypatch.context() as patch:
+                patch.setattr(remote.runtime, "write_json", Mock(side_effect=OSError("unavailable")))
+                remote.acknowledge_authorization_revision(config, 42)
+            assert json.loads(path.read_text())["authorization_revision"] == 41
+            assert remote.current_authorization_revision(config) == 42
+            expected = '"state":"revoked"'  # effective revision requires a real resolve
+        else:
+            path.write_text(json.dumps({**snapshot, "authorization_revision": 40}))
+            expected = '"state":"unavailable"'
+        _dispatch("still-current")
+        assert expected in await anext(frames)
+    finally:
+        await frames.aclose()
+
+
+async def test_refresh_committing_during_admission_keeps_the_before_snapshot(session, monkeypatch, tmp_path):
+    _, cookie = session
+    resolve = remote.resolve_current_authorization
+
+    def concurrent_confirmation(*args, **kwargs):
+        result = resolve(*args, **kwargs)
+        if calls.call_count == 1:
+            _other_writer(
+                tmp_path,
+                [
+                    (
+                        "update remote_access_authorizations set claims_json=json_set(claims_json,'$.claims_issued_at',?) where id=?",
+                        [result.payload["claims_issued_at"] - 1, result.payload["authorization_ref"]],
+                    )
+                ],
+            )
+        return result
+
+    calls = Mock(side_effect=concurrent_confirmation)
+    monkeypatch.setattr(remote, "resolve_current_authorization", calls)
+    fence = ShowFence.remote("live_test", cookie, "alex.avibe.bot")
+    assert calls.call_count == 1
+    frames = await _stream(fence)
+    try:
+        assert "connected" in await anext(frames)
+        assert calls.call_count == 2
+        _dispatch()
+        assert "permitted" in await anext(frames)
+        assert calls.call_count == 2
+    finally:
+        await frames.aclose()
+
+
+async def test_idle_checks_do_not_move_grace_or_retry_ordinary_unknown_revision(session, monkeypatch):
+    config, cookie = session
+    issued = remote.parse_session_identity(config, cookie)["iat"]
+    clock = [issued + 65.0]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    calls = Mock(wraps=remote.resolve_current_authorization)
+    monkeypatch.setattr(remote, "resolve_current_authorization", calls)
+    fence = ShowFence.remote("live_test", cookie, "alex.avibe.bot")
+    # A later matching confirmation is durable new evidence, but cannot
+    # silently move the grant end sampled by THIS resolve.
+    auth.mark_matching_revision_checked(instance_id="inst_123", authorization_revision=41, checked_at=int(clock[0]))
+    for delta in (100, 1000, 21599, 21600):
+        clock[0] = issued + delta
+        await fence.check()
+    assert calls.call_count == 1
+    clock[0] = issued + 21601
+    await fence.check()
+    assert calls.call_count == 2
+    clock[0] += 65
+    from vibe.show_live_authority import ShowAccessEnded
+
+    with pytest.raises(ShowAccessEnded) as denied:
+        await fence.check()
+    assert denied.value.state == "unavailable"
+    assert calls.call_count == 3
+
+
+async def test_due_background_refresh_retries_on_backoff_then_recovers_without_reconnect(session, monkeypatch):
+    import threading
+    from tests.test_remote_authorization_revision import _authorization_context_response
+
+    config, cookie = session
+    issued = remote.parse_session_identity(config, cookie)["iat"]
+    clock = [float(issued + 12 * 3600)]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    remote_clock = Mock(wraps=time)
+    remote_clock.monotonic.side_effect = lambda: clock[0]
+    monkeypatch.setattr(remote, "time", remote_clock)
+    monkeypatch.setattr(remote, "_AUTHORIZATION_REFRESH_FAILURES", {})
+    monkeypatch.setattr(remote, "_AUTHORIZATION_REFRESH_RESULTS", {})
+    remote._replace_authorization_revision(config, 41)
+    auth.mark_matching_revision_checked(instance_id="inst_123", authorization_revision=41, checked_at=int(clock[0]))
+    finished, allow_recovery = threading.Event(), threading.Event()
+    workers = []
+    refreshed = remote._refresh_authorization_context
+
+    def notify(*args, **kwargs):
+        workers.append(threading.current_thread())
+        try:
+            return refreshed(*args, **kwargs)
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(remote, "_refresh_authorization_context", notify)
+
+    def service(_config, method, suffix, payload, **kwargs):
+        if service_calls.call_count == 1:
+            raise remote.BackendRequestError(503, {"error": "unavailable"})
+        assert allow_recovery.wait(2)
+        return _authorization_context_response(config, payload, revision=41)
+
+    service_calls = Mock(side_effect=service)
+    monkeypatch.setattr(remote, "_device_json_request", service_calls)
+    calls = Mock(wraps=remote.resolve_current_authorization)
+    monkeypatch.setattr(remote, "resolve_current_authorization", calls)
+    fence = ShowFence.remote("live_test", cookie, "alex.avibe.bot")
+    assert await asyncio.to_thread(finished.wait, 2)
+    await asyncio.to_thread(workers[0].join, 2)
+    assert not workers[0].is_alive()
+    assert service_calls.call_count == 1
+    for _ in range(5):
+        await fence.check()
+    assert calls.call_count == 1
+    finished.clear()
+    clock[0] += remote.AUTHORIZATION_REFRESH_FAILURE_BACKOFF_SECONDS
+    try:
+        await fence.check()
+    finally:
+        allow_recovery.set()
+    assert await asyncio.to_thread(finished.wait, 2)
+    await asyncio.to_thread(workers[1].join, 2)
+    assert not workers[1].is_alive()
+    await fence.check()  # adopt the actual durable refreshed claims
+    settled = calls.call_count
+    assert service_calls.call_count == 2
+    for _ in range(4):
+        clock[0] += 1
+        await fence.check()
+    assert calls.call_count == settled
+
+
 async def test_same_role_refresh_stays_live_but_binding_generation_requires_reconnect(session, tmp_path):
     _, cookie = session
     fence = ShowFence.remote("live_test", cookie, "alex.avibe.bot")

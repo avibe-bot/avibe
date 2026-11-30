@@ -64,6 +64,21 @@ class _Inputs:
     record: dict | None
     page_allowed: bool
 
+    def freshness_only_refresh(self, other):
+        if self.files != other.files or self.binding != other.binding:
+            return False
+
+        def unchanged_authority(record):
+            if not record or record["authorization_state"] != "current" or not record["id"]:
+                return None
+            return {
+                **{k: v for k, v in record.items() if k not in {"updated_at", "last_checked_at"}},
+                "claims": {k: v for k, v in record["claims"].items() if k != "claims_issued_at"},
+            }
+
+        before = unchanged_authority(self.record)
+        return before is not None and before == unchanged_authority(other.record)
+
     def key(self):
         # A successful poll may only extend outage freshness. It is not a new
         # role, claims set, or binding. Its deadline is evaluated separately.
@@ -81,6 +96,7 @@ class ShowFence:
         self.share_id = share_id
         self.identity = self.cookie = self.host = self.config = None
         self.resolution = self.baseline = self.terminal = None
+        self.grant_until = self.retry_at = None
         self.decided_at = 0
         self.lock = asyncio.Lock()
 
@@ -88,29 +104,33 @@ class ShowFence:
         if _stamp(self.reset_path, optional=True, follow=False) is not None:
             raise ShowAccessEnded("invalid_identity")
         revision = self.revisions.read()
-        number = current = None
         if revision is not None:
             number = remote._normalize_authorization_revision(revision["authorization_revision"])
             source_time = revision["source_updated_at"]
             if type(source_time) not in (int, float):
                 raise ValueError("invalid revision timestamp")
             updated = float(source_time)
-            if revision["instance_id"] != self.identity["instance_id"] or not math.isfinite(updated):
+            if (
+                not isinstance(revision["instance_id"], str)
+                or not revision["instance_id"]
+                or not math.isfinite(updated)
+                or updated <= 0
+                or updated > time.time()
+            ):
                 raise ValueError("invalid revision source")
-            if self.high_water is not None and number < self.high_water:
-                raise ValueError("regressed revision")
-            self.high_water = number
-            age = time.time() - updated
-            if age < 0:
-                raise ValueError("future revision source")
-            if age <= remote.AUTHORIZATION_REVISION_MAX_AGE_SECONDS:
-                current = number
-        # Includes a local acknowledgment not yet reflected on disk. Do not
-        # accept a stale durable watermark when the resolver has seen a newer one.
-        if remote._authorization_revision_sync_configured(self.config):
-            observed = remote.current_authorization_revision(self.config)
-            if observed != current:
-                raise ValueError("inconsistent revision sources")
+            if revision["instance_id"] == self.identity["instance_id"]:
+                if self.high_water is not None and number < self.high_water:
+                    raise ValueError("regressed revision")
+                self.high_water = number
+        # A previous instance's file isn't this pairing's authority. The
+        # resolver also retains legitimate local acknowledgments if persistence
+        # fails. Use its effective value AND its own producer timestamp.
+        snapshot = remote._load_authorization_revision_snapshot(self.config)
+        number = snapshot[0] if snapshot else None
+        now = time.time()
+        if snapshot and (not math.isfinite(snapshot[1]) or snapshot[1] > now):
+            raise ValueError("invalid effective revision time")
+        current = remote._fresh_authorization_revision(snapshot, now=now)
         hosts = self.hostnames.read() if self.custom_host else None
         if self.custom_host and (
             not hosts
@@ -189,18 +209,25 @@ class ShowFence:
         after = self._read(require_page=require_page)
         if after.record is None:
             raise ValueError("missing admitted authorization")
+        baseline = before
         if before.key() != after.key():
             # A successful refresh can write its own row. Only its exact
             # committed claims may become the baseline. The file and binding
             # decision still have to be stable across the resolve.
-            if (
-                before.files != after.files
-                or before.binding != after.binding
-                or not result.refreshed
-                or after.record["authorization_state"] != "current"
-                or after.record["id"] != result.payload.get("authorization_ref")
-                or {**identity, **after.record["claims"], "authorization_ref": after.record["id"]} != result.payload
+            if admission and before.freshness_only_refresh(after):
+                # Keep BEFORE. The accept/first frame must observe the newly
+                # committed claims and resolve them before its handoff.
+                pass
+            elif (
+                before.files == after.files
+                and before.binding == after.binding
+                and result.refreshed
+                and after.record["authorization_state"] == "current"
+                and after.record["id"] == result.payload.get("authorization_ref")
+                and {**identity, **after.record["claims"], "authorization_ref": after.record["id"]} == result.payload
             ):
+                baseline = after
+            else:
                 if admission and (before.record is None or before.binding is None):
                     # First use may materialize legacy claims or bootstrap the
                     # binding. Verify that newly committed state, never attach
@@ -211,8 +238,10 @@ class ShowFence:
             self._context(result) != self._context(self.resolution) or self.baseline.binding != after.binding
         ):
             raise ShowAccessEnded("changed")
-        self.resolution, self.baseline, self.decided_at = result, after, decided_at
-        if time.time() >= self._deadline(after):
+        self.resolution, self.baseline, self.decided_at = result, baseline, decided_at
+        self.grant_until = self._deadline(baseline)
+        self.retry_at = result.live_retry_deadline(decided_at=time.time())
+        if time.time() >= self.grant_until:
             raise ShowAccessEnded("unavailable")
 
     @staticmethod
@@ -233,7 +262,11 @@ class ShowFence:
             checked = inputs.record["last_checked_at"] or inputs.record["created_at"]
             if checked > time.time():
                 raise ValueError("future claims check")
-        if self.identity and (self.baseline.key() != inputs.key() or time.time() >= self._deadline(inputs)):
+        if self.identity and (
+            self.baseline.key() != inputs.key()
+            or time.time() >= min(self.grant_until, self._deadline(inputs))
+            or (self.retry_at is not None and time.time() >= self.retry_at)
+        ):
             self._resolve()
 
     async def check(self):

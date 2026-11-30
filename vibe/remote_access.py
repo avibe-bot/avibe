@@ -222,6 +222,11 @@ class AuthorizationResolution:
     policy: str | None = None
     refreshed: bool = False
     reason: str | None = None
+    refresh_pending: bool = False
+
+    def live_retry_deadline(self, *, decided_at: float) -> float | None:
+        """Revisit an unfinished refresh, never extend a positive grant."""
+        return decided_at + AUTHORIZATION_REFRESH_FAILURE_BACKOFF_SECONDS if self.refresh_pending else None
 
     @property
     def current(self) -> bool:
@@ -978,11 +983,14 @@ def current_authorization_revision(
     """Return the current fresh device-synchronized authorization revision."""
 
     snapshot = _load_authorization_revision_snapshot(config)
+    return _fresh_authorization_revision(snapshot, now=time.time() if now is None else now)
+
+
+def _fresh_authorization_revision(snapshot: tuple[int, float] | None, *, now: float) -> int | None:
     if snapshot is None:
         return None
     revision, source_updated_at = snapshot
-    current = time.time() if now is None else now
-    age = current - source_updated_at
+    age = now - source_updated_at
     if age < 0 or age > AUTHORIZATION_REVISION_MAX_AGE_SECONDS:
         return None
     return revision
@@ -8461,6 +8469,7 @@ def resolve_current_authorization(
             and allow_refresh
         ):
             _schedule_authorization_refresh(config, identity, record, now=current)
+            return AuthorizationResolution("current", payload=payload, policy="personal", refresh_pending=True)
         return AuthorizationResolution("current", payload=payload, policy="personal")
 
     if instance_kind == "organization":
@@ -8485,6 +8494,7 @@ def resolve_current_authorization(
                 payload=payload,
                 policy="organization",
                 reason="authorization_refresh_scheduled",
+                refresh_pending=True,
             )
         if (revision_changed or scheduled_refresh) and allow_refresh:
             refreshed = _refresh_authorization_context(config, identity, record, now=current)
@@ -8497,6 +8507,7 @@ def resolve_current_authorization(
                     payload=payload,
                     policy="organization",
                     reason="authorization_grace",
+                    refresh_pending=allow_refresh and (revision_changed or scheduled_refresh),
                 )
             return AuthorizationResolution(
                 "unavailable",
