@@ -49,6 +49,8 @@ def observe(conn, owner, sequence, now):
     current = conn.execute(select(observations).where(key)).mappings().one()
     contrary = (current['subject'], current['pairing_epoch']) != (owner.subject, owner.pairing_epoch)
     if contrary:
+        from storage.device_health_source import fence_legacy_interval
+        fence_legacy_interval(conn,owner,now)
         revoke(conn, and_(links.c.binding == owner.binding, links.c.instance_id == owner.instance), now)
         conn.execute(codes.update().where(codes.c.binding == owner.binding, codes.c.instance_id == owner.instance)
                      .values(digest=None))
@@ -234,7 +236,7 @@ def known_device(conn, credential, now):
         state = conn.scalar(select(digests.c.state).where(digests.c.digest == key))
         if state == 'retired':
             raise MobileError('link_revoked', 403)
-        if state not in {None, 'open', 'closed'}:
+        if state not in {None, 'open', 'closed', 'adoptable', 'adoption_spent'}:
             # A missing link with an installed (or unreadable) ledger state
             # proves neither revocation nor an unknown credential.
             raise MobileError('instance_eligibility_unavailable', 503)
@@ -276,8 +278,6 @@ def issuer(conn, binding, subject, sid, now):
 
 def issue(conn, owner, subject, sid, now, *, challenge=None, consent=None, rotate=False):
     installation = issuer(conn, owner.binding, subject, sid, now)
-    if consent is not None and subject != owner.subject:
-        raise MobileError('instance_not_eligible', 403)
     device = installation['device_id']
     link_scope = scoped(links, owner, device, link_subject=subject)
     rows = read_links(conn, link_scope, now)
@@ -324,7 +324,7 @@ def _consume(conn, code):
     conn.execute(codes.update().where(codes.c.digest == code['digest']).values(digest=None))
 
 
-def precheck_redeem(conn, code_value, candidate, prior, now):
+def precheck_redeem(conn, code_value, candidate, prior, now, *, adoption=False):
     code = known_code(conn, code_value, now)
     candidate_digest = digest(candidate)
     challenge = base64.urlsafe_b64encode(bytes.fromhex(candidate_digest)).decode().rstrip('=')
@@ -343,13 +343,19 @@ def precheck_redeem(conn, code_value, candidate, prior, now):
         if exact['link_state'] != 'usable' or active['pairing_epoch'] != code['pairing_epoch']:
             raise MobileError('link_changed', 409)
     elif prior is not None:
-        # Legacy adoption is not available until the old credential consumer is retired.
-        raise MobileError('device_unauthorized', 401)
+        # Only an explicitly admitted adoption may continue past this check.
+        if not adoption or not conn.scalar(select(digests.c.adoption_id).where(
+                digests.c.digest == digest(prior), digests.c.state == 'adoptable')):
+            raise MobileError('device_unauthorized', 401)
     return code, candidate_digest
 
 
 def redeem(conn, owner, code_value, candidate, prior, now):
     code, candidate_digest = precheck_redeem(conn, code_value, candidate, prior, now)
+    return _install_link(conn, owner, code, candidate_digest, now)
+
+
+def _install_link(conn, owner, code, candidate_digest, now):
     require_pairing(code, owner)
     subject = code['subject']
     installation = issuer(conn, owner.binding, subject, code['issuer_sid'], now)

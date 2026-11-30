@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from datetime import date, datetime, timedelta, timezone
 import hashlib
 import json
@@ -609,11 +609,12 @@ class MobileStore:
         if row is None or row["revoked_at"]:
             raise MobileError("device_revoked", 403)
 
-    def upload(self, device: dict, payload: dict) -> dict:
+    def upload(self, device: dict, payload: dict, *, _writer=None) -> dict:
         confirmed = json.loads(device["metrics"])
         validate_upload(payload, allowed_metrics=confirmed)
         now = _now()
-        with self.transaction() as conn:
+        # Channel callers own the writer through both the day write and its ACK evidence.
+        with (self.transaction() if _writer is None else nullcontext(_writer)) as conn:
             self._ensure_active(conn, device["id"])
             current = conn.execute("SELECT device_seq,metrics FROM devices WHERE id=?", (device["id"],)).fetchone()
             scope = set(json.loads(current["metrics"]))

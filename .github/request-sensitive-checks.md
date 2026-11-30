@@ -1,1 +1,1 @@
-Run sensitive-proof: the device pool shares the released sign-in authorization predicates in vibe/remote_access.py and adds a non-waiting config lock mode.
+Run sensitive-proof: device Health approval, grant publication and legacy adoption change the consent boundary between a linked phone and private Health data.

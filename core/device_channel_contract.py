@@ -8,6 +8,18 @@ from core.mobile_health_contract import METRICS, MobileError, metrics, object_fi
 
 SCHEDULE = frozenset({'alarm.create', 'alarm.cancel', 'reminder.create', 'reminder.cancel'})
 HEALTH = frozenset({'health.connect', 'health.refresh'})
+ALREADY_CONNECTED = 'already_connected'
+_CALLBACK_REASONS = frozenset({'deadline_elapsed', 'withdrawn', 'permission_denied', 'user_denied',
+                               'failed', 'expired', 'cancelled'})
+
+
+def callback_facts(req):
+    facts = {k: req[k] for k in ('id', 'operation', 'state')}
+    reason = req['reason']
+    if reason in _CALLBACK_REASONS or (req['operation'],req['state'],reason) == (
+            'health.connect','canceled',ALREADY_CONNECTED):
+        facts['reason'] = reason
+    return facts
 
 
 def manifest(body: dict) -> dict:

@@ -24,7 +24,6 @@ from vibe.authorization import instance_owner_context
 
 
 _TERMINALS = {'done', 'failed', 'declined', 'expired', 'canceled'}
-_REASONS = {'deadline_elapsed', 'withdrawn', 'permission_denied', 'user_denied', 'failed', 'expired', 'cancelled'}
 _OWED = ("epoch=? AND ended IS NOT NULL AND continuation IN ('pending','claimed') "
          "AND operation IN ('alarm.create','alarm.cancel','reminder.create','reminder.cancel')")
 
@@ -225,9 +224,7 @@ def _dispatch(store, caller, hint, rid):
             return False
         if not queue.claim_callback(private, req, now, waiter_status=_waiter_status):
             return False
-        facts = {k: req[k] for k in ('id', 'operation', 'state')}
-        if req['reason'] in _REASONS:
-            facts['reason'] = req['reason']
+        facts = wire.callback_facts(req)
         try:
             accepted = enqueue_session_callback(store, session_id=req['session_id'], message=json.dumps(facts),
                                                 source_actor=f'device:{rid}', run_id=req['callback_run'],
