@@ -51,10 +51,30 @@ def _slot_key(owner):
     return 'device.health.source.v1:' + fingerprint(owner.instance,owner.binding,owner.pairing_epoch,owner.subject)
 
 
-def _set(reg, owner, value, now):
+def _set_meta(reg, key, value, now):
     values = dict(value_json=data.encode(value), updated_at=datetime.fromtimestamp(now, timezone.utc).isoformat())
-    reg.execute(insert(state_meta).values(key=_slot_key(owner),**values).on_conflict_do_update(
-        index_elements=['key'], set_=values))
+    reg.execute(insert(state_meta).values(key=key,**values).on_conflict_do_update(index_elements=['key'], set_=values))
+
+
+def _set(reg, owner, value, now):
+    _set_meta(reg,_slot_key(owner),value,now)
+
+
+def _displacement(owner, link, revision):
+    # At most one pending repair per logical phone. Rotation keeps it; another
+    # epoch, pairing, owner, private enrollment or revision cannot spend it.
+    key = 'device.health.displaced.v1:' + fingerprint(owner.instance,owner.binding,link['subject'],link['device_id'])
+    return key, fingerprint(owner.subject,owner.pairing_epoch,link['epoch'],link['health_device_id'],revision)
+
+
+def take_displacement(reg, owner, link):
+    """Only a committed replacement can reopen an offer; grant absence alone cannot."""
+    if link['grant_id'] is not None or link['health_device_id'] is None:
+        return False
+    key, stamp = _displacement(owner,link,link['grant_revision'])
+    # The calling writer commits this spend only after private re-offers commit.
+    return reg.execute(state_meta.delete().where(state_meta.c.key == key,
+                                                state_meta.c.value_json == data.encode(stamp))).rowcount == 1
 
 
 def slot(reg, owner):
@@ -247,6 +267,8 @@ def publish(reg, owner, link, source, grant, now, *, replay=None):
                               .values(grant_id=None,grant_revision=source.grant.revision+1))
         if retired.rowcount != 1:
             raise MobileError('source_changed', 409)
+        key, stamp = _displacement(owner,source.link,source.grant.revision+1)
+        _set_meta(reg,key,stamp,now)
     if source.legacy:
         _spend_legacy(reg,source.legacy)
     changed = reg.execute(registry.links.update().where(_link_key(owner,link)).values(

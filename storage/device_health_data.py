@@ -189,6 +189,23 @@ def display(db, req, generation):
     return lease
 
 
+def reoffer_displaced(db, target, now):
+    """Apply a proved displacement, never an arbitrary revision mismatch."""
+    args = wire.health_args('health.connect', {}, [])
+    for req in queue.pending_connects_at_revision(db,target,target.grant_revision-1):
+        if req['created'] > now:
+            raise MobileError('instance_eligibility_unavailable', 503)
+        if req['deadline'] <= now or attempt(db,req)['grant_id'] is not None:
+            continue  # expired or already waiting for evidence under the old grant
+        # Preserve the invocation, deadline and callback. The old lease cannot
+        # speak for a different offer; normal admission issues its successor.
+        dedup = queue.request_dedup(target,req['operation'],args,req['session_id'])
+        queue.update_request(db,req,"args=?,dedup=?,grant_revision=?,state='waiting_for_device',"
+                             'lease_token=NULL,lease_until=NULL',(encode(args),dedup,target.grant_revision))
+        db.execute('UPDATE channel_health_attempts SET seq_floor=0,displayed=NULL,display_lease=NULL WHERE '+_ATTEMPT,
+                   attempt_key(req))
+
+
 def bind_attempt(db, req, grant):
     db.execute('UPDATE channel_health_attempts SET grant_id=? WHERE '+_ATTEMPT, (grant.id,*attempt_key(req)))
     queue.update_request(db, req, 'grant_revision=?', (grant.revision,))

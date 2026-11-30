@@ -118,6 +118,13 @@ class _HealthWriter:
     def _active(self, src):
         return data.activate(self.private, src.grant, src.link, self.now) if src.grant else None
 
+    def _reconcile_displacement(self, link):
+        self._check_unpublished()
+        target = data.target(link)
+        if sources.take_displacement(self.reg,self.owner,link):
+            data.reoffer_displaced(self.private,target,self.now)
+        return target
+
     def enqueue(self, account, device, epoch, operation, requested, session, **kwargs):
         """Caller selected the exact account and link. Freeze its sequence in the enqueue commit."""
         link = sources.scoped_link(self.reg,self.owner,account,device,self.now,epoch=epoch)
@@ -139,7 +146,8 @@ class _HealthWriter:
             if data.previously_synced(self.private, src.grant, confirmed):
                 return None, False
             operation, args = 'health.refresh', wire.health_args('health.refresh',{},confirmed)
-        req, created = queue.create(self.private,data.target(link),operation,args,session,self.now,**kwargs)
+        target = self._reconcile_displacement(link)
+        req, created = queue.create(self.private,target,operation,args,session,self.now,**kwargs)
         if created:
             data.remember(self.private,req,src.grant if mine else None,current if mine else None)
         return req, created
@@ -154,7 +162,7 @@ class _HealthWriter:
         link = self._native(token)
         if link['grant_id'] is not None:
             self._recover_link(link, link['grant_id'])
-        return data.target(link)
+        return self._reconcile_displacement(link)
 
     def display_connect(self, token, claim):
         """Bind source+lease at claim disclosure, not later at page approval."""

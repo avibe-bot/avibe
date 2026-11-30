@@ -51,9 +51,9 @@ class Phone:
                 manifest=json.dumps(manifest)))
         return self
 
-    def enqueue(self, op='health.connect', requested=None):
+    def enqueue(self, op='health.connect', requested=None, *, session=None):
         with live_writer() as w:
-            req, _ = w.enqueue(self.ctx.subject,self.device,self.epoch,op,requested,None)
+            req, _ = w.enqueue(self.ctx.subject,self.device,self.epoch,op,requested,session)
             return req['id'] if req else None
 
     def claim(self, rid=None):
@@ -210,6 +210,66 @@ def test_racing_sheets_require_new_display_and_keep_old_days_and_links(phones):
         assert history.progress(w.private, dev['id'])[1] == 0
     with store.transaction(read_only=True) as db:
         assert db.execute('SELECT COUNT(DISTINCT device_id) FROM health_days').fetchone()[0] == 2
+
+
+@pytest.mark.parametrize('by_id', [True, False], ids=['exact-id', 'next-pending'])
+def test_displaced_expansion_reclaims_as_new_offer_without_inheriting_approval(phones, by_id):
+    store, add = phones
+    a, b = add('member','expanding').enroll(), add('owner','replacement').enroll()
+    first, _, ga = a.setup(['steps'])
+    a.upload(ga,21,['steps'])
+    refresh = a.claim(a.enqueue('health.refresh',['steps']))
+    expansion = a.claim(a.enqueue(session='origin'))
+    assert expansion['args']['confirmed_metrics'] == ['steps']
+    stale = a.approve(expansion,['sleep'])
+    b_claim, _, gb = b.setup(['hrv'])
+    with pytest.raises(MobileError, match='source_changed'):
+        a.consume(expansion,['sleep'],stale)
+    with pytest.raises(MobileError, match='source_changed'):
+        a.approve(expansion,['sleep'])
+
+    if by_id:
+        # An enqueue may be the first observer of the committed displacement.
+        assert a.enqueue(session='origin') == expansion['id']
+        with pytest.raises(MobileError):
+            a.approve(expansion,['steps'])  # no new lease or display yet
+    recovered = a.claim(expansion['id'] if by_id else None)
+    assert recovered['id'] == expansion['id'] and recovered['deadline_at'] == expansion['deadline_at']
+    assert recovered['lease_token'] != expansion['lease_token']
+    assert recovered['args'] == dict(metrics=list(METRICS),confirmed_metrics=[],replaces_device_name='Work device')
+    assert a.enqueue(session='origin') == recovered['id']  # same continuation, including after redelivery
+    with pytest.raises(MobileError):
+        a.consume(recovered,['sleep'],stale)
+    fresh = a.approve(recovered,['steps'])  # formerly confirmed is now an addition
+    with pytest.raises(MobileError, match='claim_mismatch'):
+        a.consume(expansion,['steps'],fresh)
+    new = a.consume(recovered,['steps'],fresh)
+    assert new not in (ga,gb)
+    a.upload(new,1,['steps'])
+    assert a.acked(recovered) and not a.acked(refresh)
+    assert not a.acked(first)
+    with store.transaction(read_only=True) as db:
+        for old in (first,refresh,b_claim):
+            row = db.execute('SELECT lease_token FROM channel_requests WHERE id=?',(old['id'],)).fetchone()
+            assert row[0] == old['lease_token']
+
+
+def test_ungranted_revision_alone_cannot_reopen_a_connect(phones):
+    _, add = phones
+    p = add('member','withdrawn').enroll()
+    _, _, gid = p.setup(['steps'])
+    expansion = p.claim(p.enqueue(session='origin'))
+    with live_writer() as w:
+        _, link, _ = w.recover(p.token,gid)
+        # A Health-off fence is not replacement consent, even on the same
+        # still-usable link and with its old private enrollment retained.
+        w.reg.execute(registry.links.update().where(sources._link_key(w.owner,link),registry.links.c.grant_id == gid)
+                      .values(grant_id=None,grant_revision=link['grant_revision']+1))
+    with live_writer() as w:
+        target = w.prepare_claim_target(p.token)
+        assert not queue.claim(w.private,target,w.now,allow_create=True,exclude=[],request_id=expansion['id'],
+                               allowed=lambda req: True)['requests']
+    assert p.enqueue(session='origin') != expansion['id']
 
 
 def test_approval_needs_exact_signed_installation_lease_scope_and_live_window(phones):

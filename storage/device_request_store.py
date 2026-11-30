@@ -407,10 +407,27 @@ def _direct(predicate):
     return predicate()
 
 
+def pending_connects_at_revision(db, target, revision):
+    """Read the exact link's pending offers through the normal queue decoder."""
+    return list(_rows(db, f"SELECT * FROM channel_requests WHERE {_WORK_SCOPE} AND state IN (?,?) "
+                      "AND operation='health.connect' AND grant_revision=?",
+                      (*target.work_scope, *PENDING, revision), **_scope(target)))
+
+
+def request_dedup(target, operation, args, session):
+    if not session:
+        return None
+    identity = [target.binding, target.instance, target.subject, target.device_id, target.epoch, session, operation, args]
+    if operation in wire.HEALTH:
+        # A pending request bound to a retired revision cannot satisfy a new
+        # caller or collide with a freshly presented connect on the same phone.
+        identity.append(target.grant_revision)
+    return hashlib.sha256(_json(identity).encode()).hexdigest()
+
+
 def _create_decision(db, target, operation, args, session, now):
     managed = operation.endswith('.create') and session is not None
-    identity = [target.binding, target.instance, target.subject, target.device_id, target.epoch, session, operation, args]
-    dedup = hashlib.sha256(_json(identity).encode()).hexdigest() if session else None
+    dedup = request_dedup(target, operation, args, session)
     if managed:
         match = next(_rows(db, "SELECT * FROM channel_items WHERE origin_intent=? AND state!='absent'", (dedup,)), None)
         if match:
