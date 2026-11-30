@@ -108,12 +108,31 @@ enum HealthLinkOutcome {
 struct HealthLinkHooks {
     let presented: @MainActor () -> Void
     let approval: @MainActor (_ displayID: String) async -> HealthPageAnswer?
-    /// Sent only if the request and the proof are both still open.
+    /// Sent only if the request and the proof are both still open; the same
+    /// approval may be sent again (the instance answers it identically).
     let consent: @MainActor (_ approval: HealthPageApproval) async -> DeviceConsentOutcome
     /// The claim's own link and account are still the current ones.
     let isOpen: @MainActor () -> Bool
     /// The instance's current retry floor, if one currently delays claims.
     var retryFloor: @MainActor () -> Date? = { nil }
+    /// The App is in front: the consent is a foreground act, and so is its route.
+    var isInFront: @MainActor () -> Bool = { true }
+}
+
+/// How a consent that was not applied yet (or whose reply was lost) is sent
+/// again by itself while its proof is still good. Fixed and short: the same
+/// approval, the same body, a bounded number of times.
+struct HealthConsentRetry {
+    /// Waits before the second, third, ... attempt; the last one repeats.
+    var waits: [Duration] = [.seconds(1), .seconds(2), .seconds(4), .seconds(5)]
+    /// Attempts in all, the first included.
+    var maxAttempts = 8
+    /// No attempt is begun this close to the proof's end.
+    var proofMargin: TimeInterval = 3
+
+    func wait(afterAttempt attempt: Int) -> Duration {
+        waits.isEmpty ? .zero : waits[min(attempt - 1, waits.count - 1)]
+    }
 }
 
 /// The first of several results for a continuation; later ones are ignored.
@@ -175,6 +194,7 @@ final class HealthSyncCoordinator: ObservableObject {
     // repeat a dismissed offer; no new persisted health or permission state.
     private var firstSyncHelpDeviceID: String?
     private let connectionTimeout: Duration
+    private let consentRetry: HealthConsentRetry
     private static let logger = Logger(subsystem: "bot.avibe.ios", category: "health-connection")
     private var connecting: UUID?
     private var cleanupTask: Task<Void, Never>?
@@ -369,6 +389,7 @@ final class HealthSyncCoordinator: ObservableObject {
          uploader: HealthUploading = HealthBackgroundUploader(),
          directory: URL = URL.applicationSupportDirectory.appendingPathComponent("HealthSync", isDirectory: true),
           connectionTimeout: Duration = .seconds(90),
+         consentRetry: HealthConsentRetry = HealthConsentRetry(),
          historyEnabled: Bool = DeviceChannelRelease.shipsV1,
          now: @escaping () -> Date = Date.init) {
         self.historyEnabled = historyEnabled
@@ -379,6 +400,7 @@ final class HealthSyncCoordinator: ObservableObject {
         self.directory = directory
         self.now = now
         self.connectionTimeout = connectionTimeout
+        self.consentRetry = consentRetry
         uploader.onComplete = { [weak self] id, result in
             self?.uploadCompleted(id: id, result: result)
         }
@@ -2677,6 +2699,14 @@ final class HealthSyncCoordinator: ObservableObject {
             await stopLocal(unregister: false, expectedEpoch: token)
             return !cleanupPending
         }
+        // Another send is begun only with the proof not about to lapse, the
+        // request open, the App in front and this task not cancelled.
+        func mayRetryConsent() -> Bool {
+            let moment = now()
+            return !Task.isCancelled && hooks.isInFront()
+                && page.expiresAt.addingTimeInterval(-consentRetry.proofMargin) > moment
+                && request.expiresAt > moment
+        }
         // 5. The consent journaled, then sent over the link while the proof,
         // the lease and the request are all still open.
         do {
@@ -2693,15 +2723,43 @@ final class HealthSyncCoordinator: ObservableObject {
             failed(willAskAgain: true)
             return .leave
         }
-        let answer = await hooks.consent(page)
-        guard ownsConsent() else { return .leave }
+        // The same approval and body are sent again, by itself, only while
+        // nothing definite has been answered and everything that allowed the
+        // first send still holds; whatever stops it falls back to the
+        // handling of the last answer.
+        var attempts = 1
+        var answer = await hooks.consent(page)
+        while true {
+            guard ownsConsent() else { return .leave }
+            guard answer == .unavailable || answer == .notSentYet, attempts < consentRetry.maxAttempts,
+                  mayRetryConsent()
+            else {
+                break
+            }
+            var pause = consentRetry.wait(afterAttempt: attempts)
+            if let floor = hooks.retryFloor() {
+                // Under the instance's floor nothing goes out: wait for it, or
+                // give up at once if it outlasts the proof or the request.
+                guard floor < page.expiresAt.addingTimeInterval(-consentRetry.proofMargin),
+                      floor < request.expiresAt
+                else {
+                    break
+                }
+                pause = max(pause, .seconds(max(0, floor.timeIntervalSince(now()))))
+            }
+            try? await Task.sleep(for: pause)
+            guard ownsConsent() else { return .leave }
+            guard mayRetryConsent() else { break }
+            attempts += 1
+            answer = await hooks.consent(page)
+        }
         let grantID: String
         switch answer {
         case .granted(let grant):
             grantID = grant
         case .sourceChanged:
             return await undo() ? .claimAgain : .leave
-        case .notSent:
+        case .notSent, .notSentYet:
             _ = await undo()
             failed(willAskAgain: true)
             return .leave

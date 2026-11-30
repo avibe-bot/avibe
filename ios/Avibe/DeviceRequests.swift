@@ -332,10 +332,13 @@ enum DeviceConsentOutcome: Equatable {
     /// Another definite refusal (the request is over or invisible, the
     /// approval unusable): nothing was consumed for this attempt.
     case refused
-    /// Definitely not applied: nothing was sent (a floor, no route, the link
-    /// or account not current), or the instance answered with a link-level
-    /// refusal or a retry floor (401/403/426/429/503) that consumed nothing.
+    /// Definitely not applied, and not to be sent again: nothing was sent
+    /// (the link or account not current, the proof or request ended), or the
+    /// instance refused the link (401/403/426).
     case notSent
+    /// Not applied for now, and may be sent again: nothing was sent under a
+    /// retry floor or without a route, or the instance answered 429/503.
+    case notSentYet
     /// Sent, and no answer to act on (a lost reply, a reply that is not a
     /// grant, a link or account that changed meanwhile): the instance may or
     /// may not have consumed the approval.
@@ -638,10 +641,10 @@ final class DeviceRequestLoop {
         // no retry floor, a route, and the proof, the lease and the request
         // still open. Whatever fails here, nothing was sent.
         guard claim.operation == .healthConnect, isOpen(claim), notAfter > now() else { return .notSent }
-        if let wait = notBefore[link.instanceID]?.until, wait > now() { return .notSent }
+        if let wait = notBefore[link.instanceID]?.until, wait > now() { return .notSentYet }
         guard route(link.origin) != .unavailable else {
             backOff(link)
-            return .notSent
+            return .notSentYet
         }
         let sent = await exchangeDetailed(
             link, method: "POST", path: .consent,
@@ -665,7 +668,10 @@ final class DeviceRequestLoop {
         case 409 where typed && response.errorCode == "source_changed": return .sourceChanged
         case 409 where typed && response.errorCode == "link_changed": return .linkChanged
         case 404, 409, 410, 413, 422: return typed ? .refused : .unavailable
-        case 401, 403, 426, 429, 503:
+        case 429, 503:
+            handleFailure(link, response)
+            return .notSentYet
+        case 401, 403, 426:
             handleFailure(link, response)
             return .notSent
         default:

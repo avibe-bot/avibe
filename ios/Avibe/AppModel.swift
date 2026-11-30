@@ -1001,6 +1001,7 @@ final class AppModel: ObservableObject {
             deviceRequests.register(HealthRequestClaimHandler(
                 health: { [weak self] in self?.healthSync },
                 canPresent: { [weak self] instanceID in self?.canPresentHealthDecision(instanceID: instanceID) ?? false },
+                isInFront: { UIApplication.shared.applicationState == .active },
                 approval: { [weak self] claim, displayID in await self?.askHealthApproval(claim, displayID: displayID) }
             ))
             // Health's device moves onto the link of its instance (#4510 D7):
