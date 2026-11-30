@@ -1077,7 +1077,9 @@ def test_stop_process_delegates_to_windows_terminator(tmp_path, monkeypatch):
     pid_path = tmp_path / "service.pid"
     pid_path.write_text("4321", encoding="utf-8")
 
-    monkeypatch.setattr(runtime.os, "name", "nt", raising=False)
+    # Only the runtime's termination dispatch is Windows here. The temporary
+    # pid files and their advisory lock still use the host filesystem.
+    monkeypatch.setattr(runtime, "os", SimpleNamespace(name="nt", fstat=os.fstat))
     monkeypatch.setattr(runtime, "pid_alive", lambda pid: pid == 4321)
     monkeypatch.setattr(runtime, "_runtime_stop_target", lambda *_: object())
     monkeypatch.setattr(runtime, "_terminate_process_windows", lambda pid, **kwargs: pid == 4321)

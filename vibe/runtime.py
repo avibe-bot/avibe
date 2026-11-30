@@ -27,7 +27,7 @@ from typing import Callable, NamedTuple
 import psutil
 
 from config import paths
-from config.atomic_io import write_atomic
+from config.atomic_io import replace_snapshot, write_atomic
 from config.v2_config import V2Config
 from core.process_isolation import fingerprint_process_marker, isolated_subprocess_kwargs, processes_carrying_marker
 from vibe.log_sink import RUNTIME_LOG_MAX_BYTES, RUNTIME_LOG_RETAIN_BYTES
@@ -1660,12 +1660,29 @@ def _pid_stamp(stat: os.stat_result) -> list[int]:
     return [stat.st_ino, stat.st_mtime_ns]
 
 
+def _pid_record_lock(path: Path):
+    from storage.lock import MigrationFileLock
+
+    return MigrationFileLock(path.with_suffix(".pid.lock"))
+
+
 def _write_runtime_pid(path: Path, pid: int) -> None:
-    # Released CLIs and container supervisors read this file as a decimal
-    # integer. Bind the companion to this publication, not a later legacy write.
+    # Keep the released decimal PID file. Prepare its successor under the
+    # writer lock, then publish the identity *before* the numeric-file rename.
+    # The companion covers both sides of that rename if the writer dies.
     token = process_start_token(pid)
-    write_atomic(path, str(pid))
-    write_json(path.with_suffix(".pid.json"), {"pid": pid, "stamp": _pid_stamp(path.stat()), "start_token": token})
+    with _pid_record_lock(path):
+        previous = _RuntimePidRecord._read_locked(path)
+        staged = path.with_suffix(".pid.next")
+        write_atomic(staged, str(pid))
+        try:
+            identities = [{"pid": pid, "stamp": _pid_stamp(staged.stat()), "start_token": token}]
+            if previous and previous.start_token is not None:
+                identities.append({"pid": previous.pid, "stamp": previous.stamp, "start_token": previous.start_token})
+            write_json(path.with_suffix(".pid.json"), identities)
+            replace_snapshot(staged, path)
+        finally:
+            staged.unlink(missing_ok=True)
 
 
 @dataclass
@@ -1677,6 +1694,15 @@ class _RuntimePidRecord:
 
     @classmethod
     def read(cls, path: Path) -> "_RuntimePidRecord | None":
+        # No record is a valid snapshot; avoid creating a directory just to
+        # establish absence. Otherwise take the same gate as both writers.
+        if not path.exists():
+            return None
+        with _pid_record_lock(path):
+            return cls._read_locked(path)
+
+    @classmethod
+    def _read_locked(cls, path: Path) -> "_RuntimePidRecord | None":
         try:
             with path.open(encoding="utf-8") as stream:
                 pid = int(stream.read().strip())
@@ -1686,24 +1712,25 @@ class _RuntimePidRecord:
         if pid <= 0:
             return None
         try:
-            identity = json.loads(path.with_suffix(".pid.json").read_text(encoding="utf-8"))
+            identities = json.loads(path.with_suffix(".pid.json").read_text(encoding="utf-8"))
         except FileNotFoundError:
-            identity = {}  # Released numeric-only record.
+            identities = []  # Released numeric-only record.
         except (OSError, ValueError) as exc:
             raise RuntimeError(f"Cannot verify process identity for {path}") from exc
-        if not isinstance(identity, dict):
+        if not isinstance(identities, list) or not all(isinstance(item, dict) for item in identities):
             raise RuntimeError(f"Invalid process identity for {path}")
-        token = None
-        if identity.get("pid") == pid and identity.get("stamp") == stamp:
-            token = identity["start_token"]
-        return cls(pid, path, stamp, token)
+        for identity in identities:
+            if identity.get("pid") == pid and identity.get("stamp") == stamp:
+                return cls(pid, path, stamp, identity["start_token"])
+        return cls(pid, path, stamp, None)
 
     def forget(self) -> None:
-        try:
-            if _pid_stamp(self.path.stat()) == self.stamp:
-                self.path.unlink(missing_ok=True)
-        except FileNotFoundError:
-            pass
+        with _pid_record_lock(self.path):
+            try:
+                if _pid_stamp(self.path.stat()) == self.stamp:
+                    self.path.unlink(missing_ok=True)
+            except FileNotFoundError:
+                pass
 
 
 def _runtime_stop_target(pid: int, role: str, record: _RuntimePidRecord | None) -> psutil.Process:

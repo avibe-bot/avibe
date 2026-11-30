@@ -3,6 +3,8 @@ import os
 import signal
 import subprocess
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 
 import pytest
@@ -29,6 +31,54 @@ def home(tmp_path, monkeypatch):
     # Never discover other processes, even if the machine is running Avibe.
     monkeypatch.setattr(runtime, "extra_service_process_pids", lambda **_: [])
     return tmp_path
+
+
+def test_competing_reservations_do_not_lose_the_service_birth_token(home, monkeypatch):
+    # Launcher reservation and service self-registration publish the same PID.
+    # Make the contender publish between the first writer's stamp and companion
+    # if those steps are not serialized. No kernel lookup or signal is needed.
+    path = paths.get_runtime_pid_path()
+    monkeypatch.setattr(runtime, "process_start_token", lambda pid: "service birth")
+    first_publishing, contender_started = threading.Event(), threading.Event()
+    write = runtime.write_json
+
+    def publish(path, payload):
+        if not first_publishing.is_set():
+            first_publishing.set()
+            assert contender_started.wait(5)
+            contender_done.wait(0.3)  # With exclusion this expires; without it the contender finishes first.
+        write(path, payload)
+
+    contender_done = threading.Event()
+    monkeypatch.setattr(runtime, "write_json", publish)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        def contend():
+            assert first_publishing.wait(5)
+            contender_started.set()
+            runtime._record_service_pid_reservation(123)
+            contender_done.set()
+
+        contender = pool.submit(contend)
+        runtime._record_service_pid_reservation(123)
+        contender.result(timeout=5)
+    assert runtime._RuntimePidRecord.read(path).start_token == "service birth"
+
+
+def test_interrupted_publication_keeps_the_visible_record_verifiable(home, monkeypatch):
+    path = paths.get_runtime_pid_path()
+    monkeypatch.setattr(runtime, "process_start_token", lambda pid: f"birth-{pid}")
+    runtime._record_service_pid_reservation(123)
+    write = runtime.write_json
+
+    def interrupt_after_companion(path, payload):
+        write(path, payload)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(runtime, "write_json", interrupt_after_companion)
+    with pytest.raises(KeyboardInterrupt):
+        runtime._record_service_pid_reservation(456)
+    record = runtime._RuntimePidRecord.read(path)
+    assert (record.pid, record.start_token) == (123, "birth-123")
 
 
 @pytest.mark.parametrize("role", ["service", "ui"])
