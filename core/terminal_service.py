@@ -11,7 +11,7 @@ import signal
 import struct
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 from typing import Any
@@ -55,6 +55,15 @@ class TerminalConnection:
 
     def touch(self) -> None:
         self.last_seen = time.monotonic()
+
+
+@dataclass
+class _TerminalInput:
+    """One websocket receiver: remember only the latest pre-spawn size, never queue keys."""
+
+    ready: asyncio.Event = field(default_factory=asyncio.Event)
+    size: tuple[int, int] | None = None
+    connection: TerminalConnection | None = None
 
 
 class _Phase(Enum):
@@ -131,30 +140,38 @@ class TerminalService:
         self, websocket: WebSocket, raw_session_id: str, *, initial_cwd: str | None = None
     ) -> None:
         session_id = sanitize_session_id(raw_session_id)
-        connection = await self.open(session_id, initial_cwd=initial_cwd)
+        input_state = _TerminalInput()
+        input_task = asyncio.create_task(self._pump_input(websocket, input_state), name=f"terminal-input-{session_id}")
+        connection: TerminalConnection | None = None
+        output_task = wait_task = None
         try:
+            # Let the receiver consume a queued leading resize, but don't wait for one.
+            # Set the PTY size before exec so even the child's first render sees it.
+            await asyncio.sleep(0)
+            if input_task.done():
+                await input_task
+                return
+            connection = await self.open(session_id, initial_cwd=initial_cwd, input_state=input_state)
             os.set_blocking(connection.master_fd, False)
+            # A resize received across the spawn awaits a live pid for SIGWINCH.
+            # Apply it before handing subsequent resizes to the input task.
+            if input_state.size is not None:
+                fcntl.ioctl(connection.master_fd, termios.TIOCSWINSZ, _winsize(*input_state.size))
+                _signal_winch(connection.process.pid)
+            input_state.connection = connection
             first_chunk = b""
             if connection.persistent:
-                # Spawning tmux isn't attaching: wait for its first draw before accepting
-                # keystrokes. A silent client must not hold the handshake indefinitely.
-                try:
-                    first_chunk = await asyncio.wait_for(self._read_output(connection), timeout=1.5)
-                except asyncio.TimeoutError:
-                    pass
+                # A spawned tmux client can discard keys until it attaches. Bound the
+                # read itself rather than racing a child task against cancellation.
+                first_chunk = await self._read_output(connection, deadline=time.monotonic() + 1.5)
             await websocket.send_text(json.dumps({"type": "ready", "persistent": connection.persistent}))
             if first_chunk:
                 await websocket.send_bytes(first_chunk)
-        except BaseException:
-            # The browser can drop right after accept; open() already registered the PTY, so
-            # close it here or it leaks against max_sessions until the service restarts.
-            await self.close(connection)
-            raise
-        output_task = asyncio.create_task(self._pump_output(websocket, connection), name=f"terminal-output-{session_id}")
-        input_task = asyncio.create_task(self._pump_input(websocket, connection), name=f"terminal-input-{session_id}")
-        wait_task = asyncio.create_task(connection.process.wait(), name=f"terminal-process-{session_id}")
-        exit_code: int | None = None
-        try:
+            input_state.ready.set()
+            output_task = asyncio.create_task(
+                self._pump_output(websocket, connection), name=f"terminal-output-{session_id}"
+            )
+            wait_task = asyncio.create_task(connection.process.wait(), name=f"terminal-process-{session_id}")
             while True:
                 done, _pending = await asyncio.wait(
                     {output_task, input_task, wait_task},
@@ -205,12 +222,16 @@ class TerminalService:
             # shutdown closes the PTY fd) would otherwise propagate out of the loop leaving
             # input/wait still reading the old socket or awaiting the old process. Cancelling
             # an already-finished task is a no-op, so this is safe over the happy paths too.
-            for task in (output_task, input_task, wait_task):
+            tasks = [t for t in (input_task, output_task, wait_task) if t is not None]
+            for task in tasks:
                 task.cancel()
-            await asyncio.gather(output_task, input_task, wait_task, return_exceptions=True)
-            await self.close(connection)
+            await asyncio.gather(*tasks, return_exceptions=True)
+            if connection is not None:
+                await self.close(connection)
 
-    async def open(self, session_id: str, *, initial_cwd: str | None = None) -> TerminalConnection:
+    async def open(
+        self, session_id: str, *, initial_cwd: str | None = None, input_state: _TerminalInput | None = None
+    ) -> TerminalConnection:
         # Claim the id as OPENING under the lock. A single registry entry per id means a
         # concurrent open for the same id is rejected here (the slot is already OPENING), and
         # reconnecting an existing attached/detached id reuses its slot rather than allocating
@@ -273,6 +294,9 @@ class TerminalService:
 
             master_fd, slave_fd = os.openpty()
             try:
+                if input_state is not None and input_state.size is not None:
+                    fcntl.ioctl(master_fd, termios.TIOCSWINSZ, _winsize(*input_state.size))
+                    input_state.size = None
                 process = await asyncio.create_subprocess_exec(
                     *cmd,
                     stdin=slave_fd,
@@ -471,10 +495,7 @@ class TerminalService:
             await _terminate_process(connection.process, signum)
 
     async def resize(self, connection: TerminalConnection, cols: int, rows: int) -> None:
-        rows = max(1, min(int(rows), 1000))
-        cols = max(1, min(int(cols), 1000))
-        payload = struct.pack("HHHH", rows, cols, 0, 0)
-        await asyncio.to_thread(fcntl.ioctl, connection.master_fd, termios.TIOCSWINSZ, payload)
+        await asyncio.to_thread(fcntl.ioctl, connection.master_fd, termios.TIOCSWINSZ, _winsize(cols, rows))
         # TIOCSWINSZ updates the PTY winsize, but the kernel only raises SIGWINCH on the
         # slave's foreground process group — and our child has none. open() spawns it with
         # start_new_session=True and the slave dup'd onto its std fds (never opened by the
@@ -500,32 +521,23 @@ class TerminalService:
                 continue
             view = view[written:]
 
-    async def _pump_input(self, websocket: WebSocket, connection: TerminalConnection) -> None:
+    async def _pump_input(self, websocket: WebSocket, state: _TerminalInput) -> None:
         while True:
             message = await websocket.receive()
             if message["type"] == "websocket.disconnect":
-                raise WebSocketDisconnect(message.get("code", 1000))
+                return
             if bytes_payload := message.get("bytes"):
-                await self._write_all(connection.master_fd, bytes_payload)
-                connection.touch()
-            elif text_payload := message.get("text"):
-                await self._handle_control_message(connection, text_payload)
+                await state.ready.wait()  # Leave subsequent frames in ASGI until this one can be written.
+                assert state.connection is not None
+                await self._write_all(state.connection.master_fd, bytes_payload)
+                state.connection.touch()
+            elif size := _resize_dimensions(message.get("text")):
+                if state.connection is None:
+                    state.size = size
+                else:
+                    await self.resize(state.connection, *size)
 
-    async def _handle_control_message(self, connection: TerminalConnection, payload: str) -> None:
-        try:
-            message = json.loads(payload)
-        except json.JSONDecodeError:
-            return
-        if not isinstance(message, dict) or message.get("type") != "resize":
-            return
-        try:
-            cols = int(message.get("cols"))
-            rows = int(message.get("rows"))
-        except (TypeError, ValueError):
-            return
-        await self.resize(connection, cols, rows)
-
-    async def _read_output(self, connection: TerminalConnection) -> bytes:
+    async def _read_output(self, connection: TerminalConnection, *, deadline: float | None = None) -> bytes:
         while True:
             try:
                 chunk = os.read(connection.master_fd, 8192)
@@ -538,7 +550,7 @@ class TerminalService:
             if chunk:
                 connection.touch()
                 return chunk
-            if connection.process.returncode is not None:
+            if connection.process.returncode is not None or (deadline is not None and time.monotonic() >= deadline):
                 return b""
             await asyncio.sleep(0.02)
 
@@ -617,6 +629,22 @@ class TerminalService:
 
 class TerminalServiceError(Exception):
     pass
+
+
+def _resize_dimensions(payload: str | None) -> tuple[int, int] | None:
+    if not payload:
+        return None
+    try:
+        message = json.loads(payload)
+        if isinstance(message, dict) and message.get("type") == "resize":
+            return int(message.get("cols")), int(message.get("rows"))
+    except (TypeError, ValueError, OverflowError):
+        pass
+    return None
+
+
+def _winsize(cols: int, rows: int) -> bytes:
+    return struct.pack("HHHH", max(1, min(int(rows), 1000)), max(1, min(int(cols), 1000)), 0, 0)
 
 
 def sanitize_session_id(raw_session_id: str) -> str:

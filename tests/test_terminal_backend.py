@@ -201,6 +201,59 @@ async def test_terminal_ready_and_first_io(monkeypatch, draw):
             await asyncio.wait_for(handler, timeout=5)
 
 
+@pytest.mark.asyncio
+async def test_cancel_on_first_draw_closes_terminal_without_ready(monkeypatch):
+    service = TerminalService()
+    conn = _make_persistent_connection("cancel-draw")
+    monkeypatch.setattr(service, "open", AsyncMock(return_value=conn))
+    started = asyncio.Event()
+    draw = asyncio.get_running_loop().create_future()
+
+    async def first_read(*args, **kwargs):
+        if started.is_set():
+            return b""  # EOF on subsequent reads if a broken handler starts the pump
+        started.set()
+        return await draw
+
+    monkeypatch.setattr(service, "_read_output", first_read)
+    ws = _FakeWebSocket([{"type": "websocket.disconnect", "after": "done"}])
+    handler = asyncio.create_task(service.handle_websocket(ws, conn.session_id))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        # Both happen in one turn: wait_for used to swallow this cancellation on
+        # 3.10/3.11 if its child finished before the parent ran again.
+        draw.set_result(b"draw")
+        handler.cancel()
+        await asyncio.wait({handler}, timeout=1)
+        assert handler.cancelled()
+        assert not ws.sent_text
+        assert conn.master_fd == -1
+    finally:
+        ws._sent("done").set()
+        handler.cancel()
+        await asyncio.gather(handler, return_exceptions=True)
+        terminal_service._close_fd(conn.master_fd)
+
+
+@pytest.mark.asyncio
+async def test_terminal_queued_resize_sets_startup_winsize(monkeypatch, tmp_path):
+    # The child's first action samples its PTY size before writing anything;
+    # applying a queued resize after its first draw can't fix that snapshot.
+    (tmp_path / "home").mkdir()
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(terminal_service, "resolve_tmux_binary", lambda: "stub")
+    monkeypatch.setattr(terminal_service, "_tmux_launch_command", lambda *_: ["/bin/stty", "size"])
+    await _set_tmux_has_session(monkeypatch, False)
+    ws = _FakeWebSocket(
+        [
+            {"type": "websocket.receive", "text": json.dumps({"type": "resize", "cols": 140, "rows": 45})},
+            {"type": "websocket.disconnect", "after": "exit"},
+        ]
+    )
+    await asyncio.wait_for(TerminalService().handle_websocket(ws, "wide"), timeout=5)
+    assert b"".join(ws.sent_bytes).strip() == b"45 140"
+
+
 def test_terminal_websocket_cancels_siblings_on_pump_failure(monkeypatch, tmp_path):
     asyncio.run(_terminal_websocket_cancels_siblings_on_pump_failure(monkeypatch, tmp_path))
 
