@@ -527,7 +527,10 @@ REASON_NEXT = {
     "permission_denied": "iOS does not allow Avibe this on {device}. The user can allow it in iOS Settings > Avibe.",
 }
 
-_UNAVAILABLE = "Avibe could not do this just now, so nothing was sent. Try once more; if it fails again, tell the user."
+_UNAVAILABLE = (
+    "Avibe could not do this just now, so this command did nothing: nothing new was sent and nothing changed. "
+    "Try once more; if it fails again, tell the user."
+)
 
 #: The Health gate (#4559) refuses only an invalid or unbound remote identity (owner, 11-30: a
 #: member's Agent uses Health exactly as the owner's). Raised with no details; the answer does not
@@ -564,15 +567,15 @@ ERROR_NEXT = {
     "session_not_found": "Run this from the conversation that asked for it; this Session cannot use it.",
     "instance_access_forbidden": "Only the owner's own Agents can use the owner's devices. Tell the user.",
     "instance_eligibility_unavailable": (
-        "Avibe could not check its devices just now, so nothing was sent and nothing was changed. Try again in a "
-        "minute; this is a passing problem, not that no device can do it."
+        "Avibe could not check its devices just now, so this command did nothing: nothing new was sent and "
+        "nothing changed. Try again in a minute; this is a passing problem, not that no device can do it."
     ),
     "registry_unavailable": _UNAVAILABLE,
     "private_storage_unavailable": _UNAVAILABLE,
-    "service_unavailable": "Avibe is not running, so nothing was sent. Tell the user.",
+    "service_unavailable": "Avibe is not running, so this command did nothing. Tell the user.",
     "invalid_wait": f"Use --wait between 0 and {MAX_WAIT:g} seconds.",
     "link_revoked": (
-        "This iPhone's connection to Avibe has ended, so nothing was sent. Do not retry or switch phones. "
+        "This iPhone's connection to Avibe has ended, so this command did nothing. Do not retry or switch phones. "
         "If the user wants it back, they sign in to this instance in Avibe on that iPhone; then run "
         "`vibe device list` again."
     ),
