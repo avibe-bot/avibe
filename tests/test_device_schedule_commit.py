@@ -85,7 +85,8 @@ def test_detach_after_selection_aborts_lease(flow,monkeypatch):
         assert db.execute('SELECT lease_token FROM channel_requests').fetchone()[0] is None
 
 
-def test_immediate_held_return_supersedes_sleeping_poll(flow,monkeypatch):
+@pytest.mark.parametrize('boundary', ['work', 'deadline', 'interrupt'])
+def test_immediate_held_return_supersedes_sleeping_poll(flow,monkeypatch,boundary):
     ctx, _, _, post = flow
     next_id, tokens = [], []
     worker = service.claim_once
@@ -97,8 +98,41 @@ def test_immediate_held_return_supersedes_sleeping_poll(flow,monkeypatch):
         first = create(ctx)
         # The outer request owns the test client's ASGI portal; the second
         # worker is independent, as it would be on another native connection.
-        immediate = worker(tokens[0],{**POLL,'wait_seconds':3})
-        assert [r['id'] for r in immediate['requests']] == [first['id']]
+        # Observe B in a separate committed snapshot, before its candidate
+        # transaction. No holding/sleeping request is presenting at this point.
+        release = service._release
+        @contextmanager
+        def after_replacement(**kwargs):
+            if kwargs.get('attachment') and kwargs.get('admission'):
+                with get_cached_sqlite_engine().connect() as reader:
+                    record = reader.execute(registry.links.select()).mappings().one()
+                    assert record['poll_id'] and record['poll_until'] is None
+                    assert not service.present(record, 'alarm.create', time.time())
+                if boundary == 'interrupt':
+                    raise InterruptedError('worker interrupted before candidate scan')
+            with release(**kwargs) as context:
+                yield context
+        with monkeypatch.context() as child:
+            child.setattr(service, '_release', after_replacement)
+            if boundary == 'deadline':
+                stamp = time.time()
+                with MobileStore(existing_only=True).transaction() as db:
+                    db.execute('UPDATE channel_requests SET deadline=? WHERE id=?', (stamp+1,first['id']))
+                wall = [stamp]
+                child.setattr(service,'time',SimpleNamespace(time=lambda:wall[0],monotonic=time.monotonic))
+                original = queue.claim
+                def cross(*args, **kw):
+                    selected = original(*args, **kw)
+                    assert selected['requests']
+                    wall[0] += 2
+                    return selected
+                child.setattr(queue,'claim',cross)
+            if boundary == 'interrupt':
+                with pytest.raises(InterruptedError):
+                    worker(tokens[0],{**POLL,'wait_seconds':3})
+            else:
+                immediate = worker(tokens[0],{**POLL,'wait_seconds':3})
+                assert [r['id'] for r in immediate['requests']] == ([first['id']] if boundary == 'work' else [])
         next_id.append(devices.create_request(ctx,'alarm.create',{'title':'Other','at':first['fire_at']})['request']['id'])
     monkeypatch.setattr(service,'_poll_sleep',sleeping)
     assert post(routes.CLAIM_PATH,{**POLL,'wait_seconds':4}).json() == {'requests':[]}
