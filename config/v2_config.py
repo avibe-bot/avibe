@@ -277,6 +277,7 @@ class _MenuInputs:
     # Legacy menus derive from the shipped catalog. Track whether a parse
     # actually needed it and whether that read succeeded before caching.
     catalog: dict | None = None
+    complete: bool = True
 
 
 _MENU_INPUTS: ContextVar[_MenuInputs | None] = ContextVar("config_menu_inputs", default=None)
@@ -290,7 +291,10 @@ def _bundled_menu_entries(backend: str) -> list[dict]:
         return backend_model_entries(backend, load_bundled_catalog())
     if inputs.catalog is None:
         inputs.catalog = load_bundled_catalog()
-    return backend_model_entries(backend, inputs.catalog)
+    entries = backend_model_entries(backend, inputs.catalog)
+    if not entries:
+        inputs.complete = False  # This required fixed menu was missing or unreadable.
+    return entries
 
 
 def model_hub_fixed_menu_ids(backend: str) -> tuple[str, ...]:
@@ -4142,6 +4146,18 @@ class NetworkConfigSnapshot(NamedTuple):
     def _recovery_guard(self) -> _RecoveredSectionGuard | None:
         return self.recovery_guard
 
+    def recovered_network_input(self) -> bool:
+        if self.recovery_guard is None:
+            return bool(self.load_warnings)
+        # Recovery's regions fence entire sections or individual fields. The
+        # UI writer's broader refusal must not penalize a healthy network read
+        # when only a display preference was repaired.
+        return any(
+            region[0] == "remote_access" or
+            (region[0] == "ui" and (len(region) == 1 or region[1] in _NetworkUi._fields))
+            for region, _ in self.recovery_guard.regions
+        )
+
     @classmethod
     def from_config(cls, config: "V2Config") -> "NetworkConfigSnapshot":
         cloud = config.remote_access.vibe_cloud
@@ -4342,8 +4358,8 @@ class V2Config:
         # If only an unrelated section was recovered and evidence is secured,
         # these network fields still come from a successful read. Mutable loads
         # always retry recovery instead of reusing a fallback.
-        intact_network = guard and guard.backup and not guard.scope_refusal(("ui", "remote_access"))
-        if (not config.load_warnings or intact_network) and inputs.catalog != {} and before == after and before[1]:
+        intact_network = guard and guard.backup and not revision.network.recovered_network_input()
+        if (not config.load_warnings or intact_network) and inputs.complete and before == after and before[1]:
             # The key belongs to the descriptor, never to a later replacement.
             key = (cls, path, before)
             with _READ_LOCK:

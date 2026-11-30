@@ -121,22 +121,24 @@ def test_late_reader_cannot_publish_old_config_under_new_stamp(installed):
     assert V2Config.load().ui.setup_port == 7654
 
 
-def test_uncached_missing_catalog_retries_before_edit(installed, monkeypatch):
+@pytest.mark.parametrize('degraded', [None, {'schema_version': 1, 'backends': {}}])
+def test_uncached_missing_catalog_retries_before_edit(installed, monkeypatch, degraded):
     from vibe import backend_model_catalog
 
     legacy = json.loads(installed.read_bytes())
     del legacy['model_hub']['agents']['claude']['models']
     write_atomic(installed, json.dumps(legacy))
     with monkeypatch.context() as m:
-        m.setattr(backend_model_catalog, '_read_catalog', lambda path: None)
+        m.setattr(backend_model_catalog, '_read_catalog', lambda path: degraded)
         assert not V2Config.load().model_hub.agents['claude'].models
     update_config_fields(lambda cfg: setattr(cfg, 'language', 'zh'))
     assert json.loads(installed.read_bytes())['model_hub']['agents']['claude']['models']
 
 
-def test_only_intact_network_with_recovery_evidence_is_reused(installed, monkeypatch):
+@pytest.mark.parametrize(('section', 'field'), [('audio_asr', 'timeout_seconds'), ('ui', 'chat_message_font_size')])
+def test_only_intact_network_with_recovery_evidence_is_reused(installed, section, field):
     original = json.loads(installed.read_bytes())
-    original['audio_asr']['timeout_seconds'] = 'invalid'
+    original[section][field] = 'invalid'
     write_atomic(installed, json.dumps(original))
     with patch.object(v2_config, '_backup_config_file', return_value=None) as backup:
         assert V2Config.read_network() is not V2Config.read_network()
