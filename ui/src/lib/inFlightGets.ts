@@ -134,6 +134,8 @@ function wrapAbortableResponse(
   const sourceBody = response.body;
   if (
     !sourceBody
+    || sourceBody.locked
+    || response.bodyUsed
     || typeof ReadableStream === 'undefined'
     || response.status === 204
     || response.status === 205
@@ -288,8 +290,12 @@ export function runSingleFlightGet(
         activeEntry.waiters.clear();
         // Clone synchronously for every extra waiter before any waiter's stream
         // wrapper or consumer can lock `response.body`.
+        const canClone =
+          typeof response.clone === 'function'
+          && !response.bodyUsed
+          && !response.body?.locked;
         const copies = activeWaiters.map((_, i) => (
-          i < activeWaiters.length - 1 && typeof response.clone === 'function'
+          i < activeWaiters.length - 1 && canClone
             ? response.clone()
             : response
         ));
