@@ -3587,142 +3587,6 @@ def test_definitive_p1_refusal_stays_behind_the_started_fifo_head(managers) -> N
     assert [text for _turn, text in starts].count("older backlog") == 1
 
 
-@pytest.mark.parametrize("caller", ["member", "editor", "anonymous", "local", "owner", "stop"])
-def test_opencode_busy_replacement_checks_input_before_interrupt(managers, caller):
-    from tests.scenarios.permissions.test_cli_invocation_authority import _pair_instance, _snapshot
-
-    manager, _, engine, _, starts = managers
-    _pair_instance()
-    session = "ses_fsm"
-    with engine.begin() as conn:
-        conn.execute(update(agent_sessions).where(agent_sessions.c.id == session).values(agent_backend="opencode"))
-        queued = delivery_store.enqueue_queued(conn, scope_id=None, session_id=session, text="owner work")
-        row = delivery_store.get_delivery(conn, queued["id"])
-        delivery_store.claim_start_batch(conn, turn_id="original", session_id=session, backend="opencode",
-                                         deliveries=[row], dispatch_text="owner work")
-        turn = delivery_store.get_turn(conn, "original")
-        assert delivery_store.bind_native_start(conn, "original", expected_version=turn["version"],
-                    runtime_key="runtime", runtime_turn_id="native", native_turn_id="native-original")
-        assert delivery_store.materialize_start_acceptance(conn, turn_id="original", evidence={"kind": "start"})
-        prior = delivery_store.get_turn(conn, "original")
-    manager._active_identity = lambda *_: ("original", "native-original")
-    snapshot = _snapshot(caller) if caller in ("owner", "member", "editor") else {}
-    synthetic = caller in ("member", "editor")
-    author = ("definition" if synthetic else "remote:owner-subject" if caller == "owner" else
-              "remote:unknown" if caller in ("anonymous", "stop") else "local")
-    kind = "harness" if synthetic else "user"
-    request = DeliveryRequest(session_id=session, priority="p0", content=None if caller == "stop" else "new input",
-                              author_id=author, author=kind, source=kind, message_type=kind,
-                              metadata={"resource_user_context": snapshot} if caller != "local" else {})
-    context = _context()
-    context.platform_specific["agent_session_target"]["agent_backend"] = "opencode"
-    result = asyncio.run(manager._admit_p0(request, "opencode", context))
-    denied = caller in ("member", "editor", "anonymous")
-    with engine.connect() as conn:
-        notices = list(conn.scalars(select(messages.c.content_text).where(messages.c.type == "notify")))
-        if denied:
-            assert result.reason == "opencode_owner_only" and result.state == "retired"
-            assert starts == []
-            manager.controller.command_handler.handle_stop.assert_not_awaited()
-            assert delivery_store.get_turn(conn, "original") == prior
-            assert notices == ["OpenCode Agents on this Avibe can be used only by its owner. Choose another Agent."]
-        else:
-            manager.controller.command_handler.handle_stop.assert_awaited_once()
-            assert not any("only by its owner" in text for text in notices)
-
-
-async def test_idle_opencode_policy_refusal_settles_once_and_drains(managers):
-    """A policy decision is not a transient native startup failure."""
-    from core.message_context import resolve_turn_sink_key
-    from modules.agents.opencode.agent import OpenCodeAgent
-    from tests.scenarios.permissions.test_cli_invocation_authority import _pair_instance, _snapshot
-    from tests.test_agent_steering import _primary_request
-    from vibe.i18n import t
-
-    manager, _, engine, _, _ = managers
-    _pair_instance()
-    session = "ses_fsm"
-    manager._run = SessionTurnManager._run.__get__(manager)
-    controller = manager.controller
-    for name in ("register_turn_sink", "get_turn_sink", "pop_turn_sink"):
-        setattr(controller, name, getattr(manager, name))
-
-    def context_for(session_id):
-        ctx = _context(session_id)
-        ctx.platform_specific["agent_session_target"]["agent_backend"] = "opencode"
-        return ctx
-
-    manager._build_context = context_for
-    notices, native, dispatched = [], [], []
-    with engine.begin() as conn:
-        conn.execute(update(agent_sessions).where(agent_sessions.c.id == session).values(agent_backend="opencode"))
-        first = delivery_store.enqueue_queued(conn, scope_id=None, session_id=session, text="first",
-            author_id="remote:member-subject", metadata={"resource_user_context": _snapshot("member")})
-        turn_id = delivery_store.new_turn_id()
-        delivery_store.claim_start_batch(conn, turn_id=turn_id, session_id=session, backend="opencode",
-            deliveries=[delivery_store.get_delivery(conn, first["id"])], dispatch_text="first")
-        second = delivery_store.enqueue_queued(conn, scope_id=None, session_id=session, text="next owner input")
-        row = delivery_store.get_delivery(conn, first["id"])
-    ctx = context_for(session)
-    manager._hydrate_delivery_context(ctx, row)
-
-    async def emit(context, kind, text, **kwargs):
-        if kind == "notify":
-            notices.append(text)
-        elif kind == "result":
-            sink = manager.get_turn_sink(resolve_turn_sink_key(controller, context))
-            manager.on_terminal_result(context, is_error=bool(kwargs.get("is_error")),
-                                       terminal_evidence={"terminal_error": kwargs.get("terminal_error")})
-            sink["settled_by"] = SETTLED_BY_TERMINAL_RESULT
-            manager.on_terminal_delivery_complete(context)
-            sink["done_event"].set()
-        return None
-
-    controller.emit_agent_message = emit
-    adapter = object.__new__(OpenCodeAgent)
-    adapter.controller = controller
-    adapter._session_manager = Mock()
-    adapter._session_manager.get_session_lock.return_value = asyncio.Lock()
-    adapter._active_requests = {}
-
-    async def capture_native(request):
-        native.append(request.context.platform_specific["delivery_id"])
-        assert native == [second["id"]]
-        logical = request.context.platform_specific["turn_token"]
-        with engine.begin() as conn:
-            turn = delivery_store.get_turn(conn, logical)
-            assert delivery_store.bind_native_start(conn, logical, expected_version=turn["version"],
-                runtime_key="capture", runtime_turn_id=logical, native_turn_id="owner-capture")
-            assert delivery_store.materialize_start_acceptance(conn, turn_id=logical, evidence={"kind": "capture"})
-        await emit(request.context, "result", "receipt")
-
-    adapter._process_message = capture_native
-
-    async def handle(context, text, **_kwargs):
-        set_dispatch_phase(context, DISPATCH_PHASE_PREWRITE)
-        dispatched.append(context.platform_specific["delivery_id"])
-        request = _primary_request(backend="opencode", session_id=session)
-        request.context = context
-        await adapter.handle_message(request)
-
-    controller.message_handler = SimpleNamespace(handle_user_message=handle)
-    await manager._run(session, ctx, "first", logical_turn_id=turn_id, delivery_id=first["id"], durable_preallocated=True)
-    await asyncio.wait_for(manager.in_flight[session].task, 5)
-    await manager.drain_delivery_queue(session)
-    if current := manager.in_flight.get(session):
-        await asyncio.wait_for(current.task, 5)
-    await manager.drain_delivery_queue(session)
-    assert dispatched == [first["id"], second["id"]]
-    assert native == [second["id"]]
-    assert notices == [t("error.opencodeOwnerOnly", "en")]
-    with engine.connect() as conn:
-        denied = delivery_store.get_delivery(conn, first["id"])
-        assert denied["state"] == "retired" and not delivery_store.requires_explicit_start_retry(denied)
-        assert delivery_store.get_turn(conn, turn_id)["terminal_outcome"] == "not_written"
-        assert delivery_store.get_delivery(conn, second["id"])["state"] == "accepted"
-        assert not delivery_store.list_queued(conn, session)
-
-
 def test_p0_successor_persistence_failure_never_calls_stop(managers, monkeypatch) -> None:
     """MESSAGE-DELIVERY-013: successor Delivery and Turn commit before Stop."""
 
@@ -6770,8 +6634,8 @@ def _insert_queued_delivery_with_run(
     run_id: str | None = None,
     run_status: str = "queued",
     cancel_requested: int = 0,
+    author_id: str | None = None,
     input_metadata: dict | None = None,
-    run_type: str = "agent",
 ) -> None:
     with engine.begin() as conn:
         delivery_store.insert_delivery(
@@ -6787,6 +6651,7 @@ def _insert_queued_delivery_with_run(
                 author="user",
                 source="user",
                 text=text,
+                author_id=author_id,
                 metadata=input_metadata,
             ),
             dispatch_text=text,
@@ -6796,7 +6661,7 @@ def _insert_queued_delivery_with_run(
             conn.execute(
                 agent_runs.insert().values(
                     id=run_id,
-                    run_type=run_type,
+                    run_type="agent",
                     status=run_status,
                     session_id="ses_fsm",
                     delivery_id=delivery_id,
@@ -6808,97 +6673,56 @@ def _insert_queued_delivery_with_run(
             )
 
 
-@pytest.mark.parametrize("order", [("local", "anonymous"), ("anonymous", "local")])
-def test_fifo_claim_keeps_local_and_anonymous_inputs_separate(managers, order):
-    from core.caller_context import permits_opencode_start
-
+@pytest.mark.parametrize("order", [("absent", "null"), ("null", "absent")])
+@pytest.mark.parametrize("author", [None, "local"])
+def test_fresh_claim_compares_the_caller_that_will_be_restored(managers, order, author):
     manager, _, engine, _, _ = managers
-    with engine.begin() as conn:
-        conn.execute(update(agent_sessions).where(agent_sessions.c.id == "ses_fsm").values(agent_backend="opencode"))
     for n, name in enumerate(order):
-        _insert_queued_delivery_with_run(engine, delivery_id=name, text="receipt", now=f"2026-08-01T00:00:0{n}Z",
-            run_id=f"run-{name}", input_metadata={} if name == "local" else {"resource_user_context": None})
-    for name in order:
-        with manager._runtime_start_owner("ses_fsm", "opencode") as owner, engine.begin() as conn:
-            tid = manager._claim_fifo_batch_in_transaction(conn, owner=owner, session_id="ses_fsm", backend="opencode")
+        _insert_queued_delivery_with_run(engine, delivery_id=name, text=name, now=f"2026-08-01T00:00:0{n}Z",
+            author_id=author, run_id=f"run-{name}", input_metadata={} if name == "absent" else {"resource_user_context": None})
+    # With an explicit local Workbench author, unused metadata changes neither
+    # caller. On authorless input, a present but unreadable caller is anonymous.
+    expected = [order] if author else [(name,) for name in order]
+    for group in expected:
+        with manager._runtime_start_owner("ses_fsm", "codex") as owner, engine.begin() as conn:
+            tid = manager._claim_fifo_batch_in_transaction(conn, owner=owner, session_id="ses_fsm", backend="codex")
             assert tid
-            rows = delivery_store.initial_deliveries_for_turn(conn, tid)
-            assert [row["id"] for row in rows] == [name]
-        ctx = _context()
-        manager._hydrate_delivery_context(ctx, rows[0])
-        assert permits_opencode_start(ctx) is (name == "local")
-        if name == "anonymous":
-            manager._settle_durable_prewrite_failure(tid, outcome=SETTLED_BY_NO_TERMINAL_RESULT,
-                failure_evidence={"retire_input": True, "reason": "opencode_owner_only"}, resume_successors=False)
-        else:
-            with engine.begin() as conn:
-                turn = delivery_store.get_turn(conn, tid)
-                assert delivery_store.bind_native_start(conn, tid, expected_version=turn["version"],
-                    runtime_key="capture", runtime_turn_id=tid, native_turn_id="local-receipt")
-                assert delivery_store.materialize_start_acceptance(conn, turn_id=tid, evidence={"kind": "capture"})
-            manager._terminalize_durable_turn(tid, "completed", settled_by="terminal_result",
-                evidence_kind="fixture", resume_successors=False)
-    with engine.connect() as conn:
-        assert delivery_store.get_delivery(conn, "local")["state"] == "accepted"
-        assert not conn.scalar(select(agent_runs.c.cancel_requested).where(agent_runs.c.id == "run-local"))
-        assert delivery_store.get_delivery(conn, "anonymous")["state"] == "retired"
-        assert conn.scalar(select(agent_runs.c.status).where(agent_runs.c.id == "run-anonymous")) == "failed"
+            batch = delivery_store.initial_deliveries_for_turn(conn, tid)
+            assert [row["id"] for row in batch] == list(group)
+            turn = delivery_store.get_turn(conn, tid)
+            assert delivery_store.bind_native_start(conn, tid, expected_version=turn["version"],
+                runtime_key="capture", runtime_turn_id=tid, native_turn_id=f"accepted-{tid}")
+            assert delivery_store.materialize_start_acceptance(conn, turn_id=tid, evidence={"kind": "capture"})
+            assert set(delivery_store.accepted_agent_run_ids_for_turn(conn, tid)) == {f"run-{name}" for name in group}
+        manager._terminalize_durable_turn(tid, "completed", settled_by="terminal_result", evidence_kind="capture",
+                                          resume_successors=False)
 
 
-@pytest.mark.parametrize("run_type", ["task", "watch"])
-@pytest.mark.parametrize("first_result", ["rolled_back", "already_failed", "already_succeeded", "user_cancel"])
-def test_policy_retirement_owns_only_refused_input_and_preserves_run_outcome(managers, run_type, first_result):
-    from storage.background import SQLiteBackgroundTaskStore
-    from vibe.i18n import t
-
-    manager, _, engine, _, _ = managers
-    notice = t("error.opencodeOwnerOnly", "en")
-    for n, name in enumerate(("refused", "owner")):
-        _insert_queued_delivery_with_run(engine, delivery_id=name, text="receipt", now=f"2026-08-01T00:00:0{n}Z",
-            run_id=name, run_status="running", run_type=run_type,
-            input_metadata={"resource_user_context": None} if name == "refused" else {})
+@pytest.mark.parametrize("author", ["local", None])
+def test_restart_records_native_acceptance_of_released_batch_once_without_resend(managers, author):
+    _, restarted, engine, _, starts = managers
+    session = "ses_fsm"
+    ids = ["first", "second"]
+    for n, name in enumerate(ids):
+        _insert_queued_delivery_with_run(engine, delivery_id=name, text=name, now=f"2026-08-01T00:00:0{n}Z",
+            author_id=author, run_id=f"run-{name}", input_metadata={} if n == 0 else {"resource_user_context": None})
+    tid = delivery_store.new_turn_id()
     with engine.begin() as conn:
-        conn.execute(update(agent_sessions).where(agent_sessions.c.id == "ses_fsm").values(agent_backend="opencode"))
-        # Exercise settlement independently of the collector, including an existing
-        # claim made by a reader that did not separate the two inputs.
-        delivery_store.claim_start_batch(conn, turn_id="original", session_id="ses_fsm", backend="opencode",
-            deliveries=[delivery_store.get_delivery(conn, name) for name in ("refused", "owner")], dispatch_text="receipt")
-    store = SQLiteBackgroundTaskStore(Path(engine.url.database))
-
-    def write_result(conn, status):
-        store.record_run_output("refused", output_id="first-terminal", text="receipt", terminal_status=status,
-                                error="original failure" if status == "failed" else None, _conn=conn)
-
-    if first_result == "rolled_back":
-        with pytest.raises(OSError, match="terminal commit"):
-            with engine.begin() as conn:
-                write_result(conn, "failed")
-                raise OSError("terminal commit failed")
-    elif first_result == "user_cancel":
-        with engine.begin() as conn:
-            conn.execute(update(agent_runs).where(agent_runs.c.id == "refused").values(cancel_requested=1))
-    else:
-        with engine.begin() as conn:
-            write_result(conn, first_result.removeprefix("already_"))
-    with engine.connect() as conn:
-        before = conn.execute(select(agent_runs).where(agent_runs.c.id == "refused")).mappings().one()
-    result = manager._settle_durable_prewrite_failure("original", outcome=SETTLED_BY_NO_TERMINAL_RESULT,
-        failure_evidence={"retire_input": True, "reason": "opencode_owner_only"}, resume_successors=False)
-    assert result["changed"]
-    with engine.connect() as conn:
-        refused = conn.execute(select(agent_runs).where(agent_runs.c.id == "refused")).mappings().one()
-        owner = conn.execute(select(agent_runs).where(agent_runs.c.id == "owner")).mappings().one()
-        assert delivery_store.get_delivery(conn, "refused")["state"] == "retired"
-        assert delivery_store.get_delivery(conn, "owner")["state"] == "queued"
-        assert owner["status"] == "running" and not owner["cancel_requested"] and owner["error"] is None
-        if first_result == "rolled_back":
-            assert refused["status"] == "failed" and not refused["cancel_requested"] and refused["error"] == notice
-            assert json.loads(refused["metadata_json"])["owed_failure_notice"]["state"] == "pending"
-        elif first_result == "user_cancel":
-            assert refused["status"] == "canceled" and refused["cancel_requested"]
-            assert "owed_failure_notice" not in json.loads(refused["metadata_json"])
-        else:
-            assert dict(refused) == dict(before)
+        batch = [delivery_store.get_delivery(conn, name) for name in ids]
+        # A released writer already claimed this ordered pair before restart.
+        delivery_store.claim_start_batch(conn, turn_id=tid, session_id=session, backend="codex",
+                                         deliveries=batch, dispatch_text="first\nsecond")
+    restarted._active_identity = lambda backend, sid, logical: (tid, "confirmed-native") if (sid, logical) == (session, tid) else None
+    for _ in range(2):
+        asyncio.run(restarted.recover_durable_delivery_state(session, service_restart=True))
+        with engine.connect() as conn:
+            accepted = delivery_store.initial_deliveries_for_turn(conn, tid)
+            assert [(r["id"], r["state"]) for r in accepted] == [(name, "accepted") for name in ids]
+            assert len({r["message_id"] for r in accepted}) == 1
+            assert conn.scalars(select(messages.c.content_text).where(messages.c.session_id == session)).all() == ["first\nsecond"]
+            assert set(delivery_store.accepted_agent_run_ids_for_turn(conn, tid)) == {"run-first", "run-second"}
+            assert delivery_store.get_turn(conn, tid)["native_turn_id"] == "confirmed-native"
+        assert starts == []
 
 
 @pytest.mark.parametrize(("denied_when", "cancel_requested"), [("fifo_claim", 0), ("native_start", 0), ("fifo_claim", 1)])

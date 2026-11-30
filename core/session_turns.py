@@ -96,7 +96,7 @@ from core.runtime_activation import (
     RuntimeActivationResolution,
 )
 from modules.agents.catalog import display_name_for_backend
-from core.caller_context import RecordedRemoteCaller, permits_opencode_start
+from core.caller_context import RecordedRemoteCaller
 from vibe.i18n import t as i18n_t
 
 if TYPE_CHECKING:
@@ -437,12 +437,20 @@ def _scheduled_merge_key(row: dict[str, Any]) -> Optional[tuple[str, ...]]:
     )
 
 
+def _fresh_delivery_merge_identity(row: dict[str, Any]) -> tuple[Any, ...]:
+    # The released Message comparator also validates historical native acceptance.
+    # Only a new dispatch must agree on the caller that hydration would restore.
+    metadata = row.get("metadata") or {}
+    author = delivery_store.effective_stored_author(row, metadata)
+    return (*delivery_store.message_merge_identity(row), RecordedRemoteCaller.from_input(row, metadata, author))
+
+
 def _collect_delivery_segment(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Return the one compatible leading segment a Turn may claim."""
 
     if not rows:
         return []
-    message_identity = delivery_store.message_merge_identity(rows[0])
+    message_identity = _fresh_delivery_merge_identity(rows[0])
     scheduled_key = _scheduled_merge_key(rows[0])
     if _scheduled_provenance(rows[0]) is not None and scheduled_key is None:
         return [rows[0]]
@@ -453,7 +461,7 @@ def _collect_delivery_segment(rows: list[dict[str, Any]]) -> list[dict[str, Any]
             previous = _parse_queue_timestamp(latest.get("submitted_at"))
             current = _parse_queue_timestamp(row.get("submitted_at"))
             if (
-                delivery_store.message_merge_identity(row) != message_identity
+                _fresh_delivery_merge_identity(row) != message_identity
                 or _scheduled_merge_key(row) != scheduled_key
                 or previous is None
                 or current is None
@@ -470,7 +478,7 @@ def _collect_delivery_segment(rows: list[dict[str, Any]]) -> list[dict[str, Any]
     for row in rows:
         if _scheduled_provenance(row) is not None:
             break
-        if delivery_store.message_merge_identity(row) != message_identity:
+        if _fresh_delivery_merge_identity(row) != message_identity:
             break
         native_message_id = str(row.get("native_message_id") or "").strip()
         if native_message_id:
@@ -2219,22 +2227,6 @@ class SessionTurnManager:
             attempt_id=attempt_id,
         )
 
-    def _fail_opencode_refused_runs(self, conn: Connection, delivery: dict[str, Any]) -> None:
-        """A policy refusal fails only live Runs attached to the refused input."""
-        from storage.background import TEARDOWN_CONDEMNED_RUN_STATUSES, settle_agent_runs_for_turn_in_connection
-
-        run_ids = list(conn.scalars(select(agent_runs.c.id).where(
-            agent_runs.c.session_id == delivery["session_id"],
-            agent_runs.c.delivery_id == delivery["id"],
-            agent_runs.c.status.in_(TEARDOWN_CONDEMNED_RUN_STATUSES),
-        )))
-        if run_ids:
-            # The guarded writer keeps real cancellations and records any owed
-            # Harness notice in this same transaction, before generic retirement.
-            settle_agent_runs_for_turn_in_connection(
-                conn, run_ids, ok=False, error=i18n_t("error.opencodeOwnerOnly", self._controller_language()),
-            )
-
     @staticmethod
     def _fail_denied_harness_reports(conn: Connection, delivery: dict[str, Any], reason: str) -> None:
         """An access refusal is a failed failure-report handoff, not a user cancel.
@@ -3957,22 +3949,6 @@ class SessionTurnManager:
                             str(delivery["state"]),
                             str(delivery.get("current_target_turn_id") or "") or None,
                         )
-                if delivery is not None and backend == "opencode":
-                    # A content replacement may interrupt an unrelated live turn
-                    # before the adapter is reached. Check the reserved input,
-                    # not the caller whose context happened to wake the queue.
-                    check = replace(context, platform_specific=dict(context.platform_specific or {}))
-                    self._hydrate_delivery_context(check, delivery)
-                    if not permits_opencode_start(check):
-                        reason = "opencode_owner_only"
-                        self._fail_opencode_refused_runs(conn, delivery)
-                        if not self._retire_delivery_not_written(conn, request.session_id, delivery_id, reason=reason):
-                            raise RuntimeError("replacement authorization retirement lost")
-                        scope = conn.scalar(select(agent_sessions.c.scope_id).where(agent_sessions.c.id == request.session_id))
-                        messages_service.append(conn, scope_id=scope, session_id=request.session_id, platform="avibe",
-                            author="agent", source="agent", message_type="notify",
-                            text=i18n_t("error.opencodeOwnerOnly", self._controller_language()))
-                        return DeliveryResult(delivery_id, None, "retired", reason=reason)
                 if control_in_progress:
                     joined = True
                     if request.content is None and current.get("control_mode") == "replace":
@@ -5553,14 +5529,6 @@ class SessionTurnManager:
                     elif outcome == "not_written":
                         for initial in initial_batch:
                             receipt = {"kind": evidence_kind, **(evidence or {})}
-                            retire_unwritten = str(initial["id"]) in forced_retire_ids
-                            if retire_unwritten_attempt_outcome == "opencode_owner_only":
-                                if retire_unwritten:
-                                    self._fail_opencode_refused_runs(conn, initial)
-                                else:
-                                    # The adapter classified only the leader. A sibling
-                                    # gets its own dispatch, not the leader's refusal.
-                                    receipt = {"kind": "unwritten_batch_sibling"}
                             if (
                                 evidence_kind == "definitive_prewrite_failure"
                                 and receipt.get("reason") == SETTLED_BY_NO_TERMINAL_RESULT
@@ -5570,6 +5538,7 @@ class SessionTurnManager:
                                 # Batch membership does not transfer one input's
                                 # exhausted retry budget to newer inputs.
                                 receipt["requires_explicit_retry"] = True
+                            retire_unwritten = str(initial["id"]) in forced_retire_ids
                             if retire_unwritten and settled_by == "remote_authorization_denied":
                                 reason = receipt["denials"].get(str(initial["id"]), settled_by)
                                 self._fail_denied_harness_reports(conn, initial, reason)
@@ -6005,21 +5974,16 @@ class SessionTurnManager:
         """
         retire_ids: set[str] | None = None
         retire_session_id = ""
-        retirement_outcome = "not_written"
         if (failure_evidence or {}).get("retire_input") is True:
+            # Its surface cannot retry it (``mark_prewrite_input_retired``).
             with self._sqlite_engine().connect() as conn:
-                turn = delivery_store.get_turn(conn, turn_id) or {}
-                retire_session_id = str(turn.get("session_id") or "")
-                if turn.get("backend") == "opencode" and failure_evidence.get("reason") == "opencode_owner_only":
-                    # Take the leader from the durable Turn, not a routing overlay.
-                    retire_ids = {str(turn["initial_delivery_id"])}
-                    retirement_outcome = "opencode_owner_only"
-                else:
-                    retire_ids = {
-                        str(row["id"])
-                        for row in delivery_store.initial_deliveries_for_turn(conn, turn_id)
-                        if row["state"] == "claimed"
-                    }
+                turn = delivery_store.get_turn(conn, turn_id)
+                retire_session_id = str((turn or {}).get("session_id") or "")
+                retire_ids = {
+                    str(row["id"])
+                    for row in delivery_store.initial_deliveries_for_turn(conn, turn_id)
+                    if row["state"] == "claimed"
+                }
         result = self._terminalize_durable_turn(
             turn_id,
             "not_written",
@@ -6027,7 +5991,7 @@ class SessionTurnManager:
             evidence_kind="definitive_prewrite_failure",
             evidence={"reason": outcome, **(failure_evidence or {})},
             retire_unwritten_delivery_ids=retire_ids,
-            retire_unwritten_attempt_outcome=retirement_outcome,
+            retire_unwritten_attempt_outcome="not_written",
             resume_successors=resume_successors,
         )
         if result.get("changed"):

@@ -87,22 +87,6 @@ class RecordedRemoteCaller:
         return cls(json.dumps(claims or {}, separators=(",", ":"), sort_keys=True))
 
 
-def permits_opencode_start(message: object) -> bool:
-    """Native descendants need not share the parent binding. Admit only owners."""
-    caller = caller_context_from_platform_payload(getattr(message, "platform_specific", None), message=message)
-    if caller is None or not caller.is_remote:
-        return True
-    if not caller.resource_user_context:
-        return False
-    from storage.resource_access_service import ResourceAccessError, resource_user_context_from_metadata
-
-    try:
-        actor = resource_user_context_from_metadata({_RESOURCE_USER_CONTEXT_METADATA_KEY: caller.resource_user_context})
-        return bool(actor and actor.is_instance_owner)
-    except (ResourceAccessError, OSError):
-        return False
-
-
 @dataclass(frozen=True)
 class CallerContext:
     """Caller identity resolved from Avibe-owned execution context.

@@ -204,61 +204,6 @@ def _admitted_task_context(tmp_path, role, *, target=None, watch=False, callback
     return fresh
 
 
-def _check_native_start(context, *, allowed, occupied=False):
-    """Exercise the OpenCode adapter. No live client, lock or backend is needed for a refusal."""
-    import asyncio
-    from unittest.mock import AsyncMock, Mock, patch
-
-    from modules.agents.opencode import agent as opencode
-    from tests.test_agent_steering import _primary_request
-    from vibe.i18n import t
-
-    async def exercise():
-        request = _primary_request(backend="opencode")
-        request.context = context
-        adapter = object.__new__(opencode.OpenCodeAgent)
-        adapter.controller = SimpleNamespace(config=SimpleNamespace(language="en"))
-        adapter._session_manager = Mock()
-        adapter._session_manager.get_session_lock.return_value = asyncio.Lock()
-        adapter._process_message = AsyncMock()
-        previous = asyncio.get_running_loop().create_future()
-        adapter._active_requests = {request.base_session_id: previous} if occupied else {}
-        try:
-            with patch.object(opencode, "emit_backend_failure", new_callable=AsyncMock) as report:
-                await adapter.handle_message(request)
-                if allowed:
-                    adapter._process_message.assert_awaited_once_with(request)
-                    report.assert_not_awaited()
-                else:
-                    adapter._session_manager.get_session_lock.assert_not_called()
-                    adapter._process_message.assert_not_awaited()
-                    assert not previous.done()
-                    notice = t("error.opencodeOwnerOnly", "en")
-                    report.assert_awaited_once_with(adapter.controller, context, "opencode", notice,
-                                                    display_text=notice, request=request)
-        finally:
-            previous.cancel()
-
-    asyncio.run(exercise())
-
-
-@pytest.mark.parametrize("entry", ["fresh", "resume", "fork", "reuse"])
-@pytest.mark.parametrize("role", ["member", "editor"])
-def test_opencode_checks_before_native_session_access(tmp_path, entry, role):
-    from core.services.session_fork import pending_native_fork_source
-
-    context = _admitted_task_context(tmp_path, role)
-    target = context.platform_specific["agent_session_target"]
-    target["agent_backend"] = "opencode"
-    target.pop("native_session_id", None)
-    if entry in ("resume", "reuse"):
-        target["native_session_id"] = "existing"
-    elif entry == "fork":
-        target["native_session_fork"] = {"source_backend": "opencode", "source_native_session_id": "fork-source"}
-        assert pending_native_fork_source(context, "opencode") == "fork-source"
-    _check_native_start(context, allowed=False, occupied=entry == "reuse")
-
-
 def _backend_envs(context, directory):
     from core.handlers.session_handler import SessionHandler
     from modules.agents.antigravity.agent import AntigravityAgent
@@ -284,7 +229,6 @@ def test_permissions_026_saved_task_child_keeps_admitted_authority(tmp_path, rol
     from core.caller_context import env_declares_remote_caller
 
     context = _admitted_task_context(tmp_path, role)
-    _check_native_start(context, allowed=role in ("owner", None))
     called = []
     monkeypatch.setattr(cli, "_dispatch_parsed_command", lambda *args: called.append(True) or sys.exit(0))
     for env in _backend_envs(context, tmp_path):
@@ -342,7 +286,6 @@ def test_permissions_026_direct_claude_turn_keeps_its_command_floor(tmp_path, ro
 def test_permissions_026_watch_follow_up_keeps_its_authority(tmp_path, role):
     """PERMISSIONS-026: a persisted Watch event starts its child with the Watch's actor."""
     ctx = _admitted_task_context(tmp_path, role, watch=True)
-    _check_native_start(ctx, allowed=role in (None, "owner"))
     for env in _backend_envs(ctx, tmp_path):
         authority = cli._cli_invocation_authority(env)
         assert (authority.instance_role if authority else None) == (None if role == "owner" else role)
@@ -415,7 +358,6 @@ def test_recorded_input_identity_not_routing_metadata(tmp_path, author, kind, ev
     context = _rebuilt_input(tmp_path, author_id=author, metadata=metadata, harness=kind == "harness")
     if kind == "harness":
         assert context.platform_specific["message_metadata"][key]["vibe_instance_role"] == "owner"
-    _check_native_start(context, allowed=expected in ("local", "owner"))
     for env in _backend_envs(context, tmp_path):
         actor = cli._cli_invocation_authority(env)
         if expected == "local":
@@ -438,7 +380,6 @@ def test_recorded_member_without_route_stays_remote(tmp_path):
 
 def test_intact_callback_carries_only_its_own_actor(tmp_path):
     context = _admitted_task_context(tmp_path, "member", callback=True)
-    _check_native_start(context, allowed=False)
     for env in _backend_envs(context, tmp_path):
         actor = cli._cli_invocation_authority(env)
         assert actor and (actor.instance_role, actor.subject) == ("member", "creator")
