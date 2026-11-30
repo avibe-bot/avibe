@@ -1,0 +1,9 @@
+"AVIBE_PUSH_FALLBACK" = "New Avibe notification";
+"DEVICE_ALARM_CREATE_TITLE" = "Create an Alarm?";
+"DEVICE_REMINDER_CREATE_TITLE" = "Add a Reminder?";
+"DEVICE_CREATE_BODY" = "“%1$@” at %2$@";
+"DEVICE_ALARM_CANCEL_TITLE" = "Remove this alarm";
+"DEVICE_REMINDER_CANCEL_TITLE" = "Remove this reminder";
+"DEVICE_CANCEL_BODY" = "Tap to remove it.";
+"DEVICE_HEALTH_CONNECT_TITLE" = "Connect Apple Health?";
+"DEVICE_HEALTH_CONNECT_BODY" = "Sync to %@";

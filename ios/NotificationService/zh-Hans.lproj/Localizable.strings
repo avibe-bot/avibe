@@ -1,0 +1,9 @@
+"AVIBE_PUSH_FALLBACK" = "新的 Avibe 通知";
+"DEVICE_ALARM_CREATE_TITLE" = "要创建闹钟吗？";
+"DEVICE_REMINDER_CREATE_TITLE" = "要添加提醒事项吗？";
+"DEVICE_CREATE_BODY" = "“%1$@”，%2$@";
+"DEVICE_ALARM_CANCEL_TITLE" = "移除这个闹钟";
+"DEVICE_REMINDER_CANCEL_TITLE" = "移除这条提醒事项";
+"DEVICE_CANCEL_BODY" = "轻点移除。";
+"DEVICE_HEALTH_CONNECT_TITLE" = "要连接 Apple 健康吗？";
+"DEVICE_HEALTH_CONNECT_BODY" = "同步到 %@";
