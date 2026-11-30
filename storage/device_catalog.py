@@ -16,7 +16,7 @@ def _owns_health(row, viewer, owner_email, identity):
                 and (viewer[1] is None or viewer[1] == subject))
 
 
-def snapshot(conn, viewer, instance, owner_email, now, *, paths=None, health_identity=None):
+def snapshot(conn, viewer, instance, owner_email, now, *, paths=None, health_identity=None, paired_store=None):
     binding, subject, owner, caller = viewer
     gates.live_caller(conn, viewer, now)
     listed = device_registry.list_devices(binding, subject, owner=owner, caller=caller, now=now, paths=paths, conn=conn)
@@ -52,9 +52,9 @@ def snapshot(conn, viewer, instance, owner_email, now, *, paths=None, health_ide
     health_scope = health_identity if health_identity is not None else (
         {"id": instance, "owner": owner_email} if instance and owner_email else {}
     )
-    if owner and health_scope and mobile_store_path().exists():
-        store = MobileStore()
-        with store.transaction() as mobile:
+    if owner and health_scope and (paired_store is not None or mobile_store_path().exists()):
+        store = paired_store if paired_store is not None else MobileStore()
+        with store.transaction(read_only=paired_store is not None) as mobile:
             for mid, func, legacy in mobile_registry.scoped_rows(mobile, health_scope["id"], health_scope["owner"], health_scope.get("owner_subject")):
                 link = (
                     conn.execute(select(health).where(health.c.mobile_id == mid, health.c.binding == binding))
@@ -78,11 +78,11 @@ def snapshot(conn, viewer, instance, owner_email, now, *, paths=None, health_ide
                     if func.get("syncedAt", "") > existing.get("syncedAt", ""):
                         existing["syncedAt"] = func["syncedAt"]
     if owner and health_scope.get('owner_subject') and health_scope.get('id') == instance:
-        _published_health(conn, rows, active_ids, viewer, instance, owner_email, health_scope, now)
+        _published_health(conn, rows, active_ids, viewer, instance, owner_email, health_scope, now, paired_store=paired_store)
     return rows, active_ids, unlinked
 
 
-def _published_health(conn, rows, active, viewer, instance, owner_email, identity, now):
+def _published_health(conn, rows, active, viewer, instance, owner_email, identity, now, *, paired_store=None):
     """Consent is published before the first private enrollment row exists."""
     from core import device_channel_release
     if not device_channel_release.SHIPS_V1:
@@ -98,7 +98,20 @@ def _published_health(conn, rows, active, viewer, instance, owner_email, identit
         owner = retire.observed_owner(conn, scope)
         if owner is None or owner.subject != identity['owner_subject']:
             return
-        grant = sources.current(conn, owner, now).grant
+        current = sources.current(conn, owner, now)
+        grant = current.grant
+        legacy = current.legacy
+        if paired_store is not None and legacy and legacy['mobile'] in active.get(legacy['device'], ()):
+            from storage.models import state_meta
+            if conn.scalar(select(state_meta.c.key).where(state_meta.c.key == 'device.health.disconnect.'+legacy['mobile'])):
+                return
+            with paired_store.transaction(read_only=True) as private:
+                import time
+                proved = sources.legacy_device(conn, private, owner, legacy, time.time(), allow_ended=True)
+            if proved is not None:
+                for function in rows[legacy['device']]['functions']:
+                    if function['kind'] == 'health':
+                        function['legacy_health_awaiting_adoption'] = True
     except MobileError:
         return  # no new Settings authority on unavailable evidence
     row = rows.get(grant.device) if grant else None

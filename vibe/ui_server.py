@@ -10333,9 +10333,10 @@ async def device_list():
 
         list_viewer = viewer
 
-        def snapshot(conn, health_identity):
+        def snapshot(conn, health_identity, *, paired_store=None):
             now = int(time.time())
-            snap = device_catalog.snapshot(conn, list_viewer, *scope, now, paths=paths, health_identity=health_identity)
+            snap = device_catalog.snapshot(conn, list_viewer, *scope, now, paths=paths, health_identity=health_identity,
+                                           paired_store=paired_store)
             sign_outs = recent(conn, _device_issuer_scope(list_viewer) or binding, subject, list_viewer[2], now)
             return *snap, sign_outs, list_viewer[2]
 
@@ -10344,11 +10345,31 @@ async def device_list():
                 conn.exec_driver_sql('BEGIN')
                 return snapshot(conn, health_identity)
 
+        def paired_catalog(reg, identity):
+            from storage.device_legacy_provider import serving_store
+            try:
+                store = serving_store(reg)
+                with store.transaction(read_only=True) as private:
+                    history = private.execute('SELECT 1 FROM health_days LIMIT 1').fetchone() is not None
+                return *snapshot(reg, identity or {}, paired_store=store), {'health_history': history}
+            except ChannelRegistryUnavailable:
+                raise  # never widen authorization on a registry failure
+            except (MobileError, sqlite3.Error, OSError):
+                return *snapshot(reg, {}), {'health_history': None}
+
         try:
             with _device_health_access(viewer) as (context, conn, identity):
                 # Fresh access may narrow ordinary listing privileges, never widen them.
                 list_viewer = binding, subject, viewer[2] and context.is_instance_owner, caller
                 require_health_authority(context)
+                if device_channel_release.SHIPS_V1:
+                    if conn is not None:
+                        return paired_catalog(conn, identity)
+                    from core.handlers.mobile_health import live_owner
+                    identity = live_owner(_load_remote_access_config()) if list_viewer[2] and scope[0] else {}
+                    with get_cached_sqlite_engine().connect() as reg:
+                        reg.exec_driver_sql('BEGIN')
+                        return paired_catalog(reg, identity)
                 fields = {'health_history': has_health_history()}
                 try:
                     if conn is None:

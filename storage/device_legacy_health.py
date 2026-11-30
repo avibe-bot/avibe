@@ -72,5 +72,9 @@ def index_health(source: VerifiedSource, reg, owner: links.Owner) -> bool:
             # The exact signed association proved this row; an email alone never can. This
             # promotion may commit first: a retry accepts only the identical proven subject.
             private.execute('UPDATE devices SET owner_subject=? WHERE id=? AND owner_subject IS NULL', (owner.subject, mid))
+            # The released request can still be queued after the pairing and first upload committed.
+            for field in ('device_id', 'consent_device_id'):
+                private.execute(f'UPDATE requests SET owner_subject=? WHERE {field}=? AND instance_id=? AND owner_subject IS NULL',
+                                (owner.subject, mid, owner.instance))
         sources.index_legacy(reg, private, owner, now)
         return True
