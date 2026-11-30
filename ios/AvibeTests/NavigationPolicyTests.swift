@@ -5448,6 +5448,7 @@ extension NavigationPolicyTests {
                 var before = events.count
                 _ = try await webView.evaluateJavaScript("location.href = '/other'; true")
                 try await waitUntil { events.dropFirst(before).contains { $0.stage == .finished } }
+                try await waitUntil { controller.hasLivePrimaryDocument }
                 XCTAssertTrue(controller.hasLivePrimaryDocument, row.name)
                 XCTAssertTrue(webView.canGoBack, row.name)
                 before = events.count
@@ -5456,7 +5457,12 @@ extension NavigationPolicyTests {
                 // Restored as it was (the mark is there): no live document.
                 // Loaded again from the instance: live.
                 let restored = try await webView.evaluateJavaScript("window.shownFromCache === true") as? Bool
-                XCTAssertEqual(controller.hasLivePrimaryDocument, restored != true, row.name)
+                if restored == true {
+                    XCTAssertFalse(controller.hasLivePrimaryDocument, row.name)
+                } else {
+                    try await waitUntil { controller.hasLivePrimaryDocument }
+                    XCTAssertTrue(controller.hasLivePrimaryDocument, row.name)
+                }
             } else if row.live {
                 try await waitUntil { controller.hasLivePrimaryDocument }
             } else {
