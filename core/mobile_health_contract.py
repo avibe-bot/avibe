@@ -26,6 +26,12 @@ class MobileError(Exception):
         super().__init__(code)
 
 
+class ChannelRegistryUnavailable(MobileError):
+    """The enabled channel's registry query failed, not a Health authorization decision."""
+    def __init__(self):
+        super().__init__('instance_eligibility_unavailable', 503)
+
+
 def object_fields(value: Any, required: set[str], optional: set[str] = frozenset()) -> dict:
     if not isinstance(value, dict) or not required <= value.keys() or value.keys() - required - optional:
         raise MobileError("invalid_payload")

@@ -57,6 +57,46 @@ def _other_writer(tmp_path, statements):
     )
 
 
+@pytest.mark.parametrize("lookup", ["reference", "legacy-scope"])
+def test_authority_lookup_borrows_the_show_witness_snapshot(session, tmp_path, lookup):
+    from sqlalchemy import event
+    from storage.db import get_cached_sqlite_engine
+
+    config, cookie = session
+    identity = remote.parse_session_identity(config, cookie)
+    reference = identity["authorization_ref"]
+    if lookup == "legacy-scope":
+        del identity["authorization_ref"]
+    now = int(time.time())
+    engine = get_cached_sqlite_engine()
+    with engine.connect() as conn:
+        conn.exec_driver_sql("BEGIN")
+        # Select the page as the Show witness does, pinning a real WAL snapshot.
+        assert conn.exec_driver_sql("SELECT access_mode FROM show_pages WHERE session_id=?", ("live_test",)).one()
+        _other_writer(
+            tmp_path,
+            [("UPDATE remote_access_authorizations SET authorization_state='revoked' WHERE id=?", [reference])],
+        )
+        reads = []
+
+        @event.listens_for(conn, "before_cursor_execute")
+        def record_grant_read(_conn, _cursor, statement, parameters, *_):
+            if statement.startswith("SELECT") and "FROM remote_access_authorizations" in statement:
+                reads.append((statement, parameters))
+
+        _, _, record = auth.live_authority_rows(conn, identity, now)
+        assert record["id"] == reference and record["authorization_state"] == "current"
+        ((sql, args),) = reads
+        plan = [row[-1] for row in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, args)]
+        assert any("SEARCH remote_access_authorizations" in line for line in plan)
+        if lookup == "legacy-scope":
+            assert any("instance_id=? AND subject=? AND scope_kind=? AND scope_ref=?" in line for line in plan)
+        assert conn.connection.driver_connection.in_transaction
+    with engine.connect() as conn:
+        conn.exec_driver_sql("BEGIN")
+        assert auth.live_authority_rows(conn, identity, now)[2]["authorization_state"] == "revoked"
+
+
 def _dispatch(value="permitted"):
     broker.publish("show.dispatch", {"session_id": "live_test", "event": "turn.chunk", "data": {"text": value}})
 

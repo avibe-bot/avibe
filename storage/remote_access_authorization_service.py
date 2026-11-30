@@ -139,16 +139,21 @@ def load_scoped(
     subject: str,
     scope_kind: str,
     scope_ref: str,
-    connection=None,
 ) -> dict[str, Any] | None:
-    with (nullcontext(connection) if connection is not None else get_cached_sqlite_engine().connect()) as conn:
-        row = conn.execute(
-            select(remote_access_authorizations)
-            .where(remote_access_authorizations.c.instance_id == instance_id)
-            .where(remote_access_authorizations.c.subject == subject)
-            .where(remote_access_authorizations.c.scope_kind == scope_kind)
-            .where(remote_access_authorizations.c.scope_ref == scope_ref)
-        ).one_or_none()
+    engine = get_cached_sqlite_engine()
+    with engine.connect() as conn:
+        return load_scoped_in_transaction(conn, instance_id=instance_id, subject=subject,
+                                          scope_kind=scope_kind, scope_ref=scope_ref)
+
+
+def load_scoped_in_transaction(conn, *, instance_id: str, subject: str, scope_kind: str, scope_ref: str):
+    row = conn.execute(
+        select(remote_access_authorizations)
+        .where(remote_access_authorizations.c.instance_id == instance_id)
+        .where(remote_access_authorizations.c.subject == subject)
+        .where(remote_access_authorizations.c.scope_kind == scope_kind)
+        .where(remote_access_authorizations.c.scope_ref == scope_ref)
+    ).one_or_none()
     return _record_from_row(row) if row is not None else None
 
 
@@ -385,8 +390,8 @@ def live_authority_rows(conn, identity: Mapping[str, Any], now: int):
         record = load_reference_record(reference=reference, instance_id=instance, subject=subject,
                                        now=now, connection=conn)
     if not reference or (not record and 'vibe_instance_role' in identity):
-        record = load_scoped(instance_id=instance, subject=subject, scope_kind='instance',
-                             scope_ref=instance, connection=conn)
+        record = load_scoped_in_transaction(conn, instance_id=instance, subject=subject,
+                                            scope_kind='instance', scope_ref=instance)
     return revoked, binding, record
 
 
@@ -883,8 +888,9 @@ def instance_binding_generation(
     *,
     instance_id: str,
     instance_kind: str,
+    conn=None,
 ) -> int | None:
-    state = load_instance_binding_state()
+    state = load_instance_binding_state() if conn is None else _load_binding_state_from_connection(conn)
     if (
         state is None
         or state["state"] != INSTANCE_BINDING_STATE_READY

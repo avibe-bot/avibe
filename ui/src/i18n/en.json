@@ -2732,7 +2732,7 @@
         "empty": "No configuration found to migrate.",
         "sharedFiles": "These backends share authentication saved in files and must migrate together: {{backends}}. Changing one selection updates the others.",
         "scanFailed": "Couldn't scan native configs, please retry",
-        "applyFailed": "Migration failed, please retry",
+        "applyFailed": "Migration failed. Please retry. If a sign-in no longer works, sign in again from the provider in Model Hub.",
         "blocked": {
           "config": "The config file is malformed.",
           "environment": "Keys in environment variables can't be migrated. Add them manually.",
@@ -2756,7 +2756,7 @@
           "recoveryPending": "Migration is unfinished. Retry to continue.",
           "itemConflict": "The selected configuration could not be migrated safely. Reopen the migration dialog to scan the latest configuration. If it still fails, check the file format and access permissions.",
           "configurationBlocked": "Adjust the native configuration, then scan again.",
-          "credentialsInvalid": "Authentication has expired. Sign in again in Model Hub.",
+          "credentialsInvalid": "This sign-in is no longer valid. Sign in again from the provider in Model Hub.",
           "reauthorizationRequired": "This backend was already migrated, and the changed native login cannot be verified as a new authorization. The original files are unchanged. Sign in again for the existing provider in Model Hub instead of importing this login."
         },
         "applied_one": "Migration complete",
@@ -2792,7 +2792,18 @@
         "success": "{{model}} responded successfully · {{ms}} ms",
         "failure": "{{model}} did not pass this test: {{reason}}",
         "unknown": "The model request failed.",
-        "requestFailed": "The test result could not be confirmed. Your provider is still saved."
+        "requestFailed": "The test result could not be confirmed. Your provider is still saved.",
+        "providerResponse": "Provider response",
+        "expand": "Expand",
+        "collapse": "Collapse",
+        "truncated": "Truncated",
+        "unreached": {
+          "network": "Could not reach the provider",
+          "timeout": "Request timed out before a provider response arrived",
+          "credential": "No usable credential; request was not sent to the provider",
+          "engine": "Model Hub unavailable",
+          "generic": "No response received from the provider"
+        }
       },
       "sourceDetail": {
         "advanced": "Advanced settings",

@@ -7846,6 +7846,43 @@ def session_identity_is_current(payload: Mapping[str, Any], *, now: int | None =
     return expires_at > current and not _browser_session_is_revoked(payload, now=current)
 
 
+def _device_health_revision_matches(config: V2Config, payload: Mapping[str, Any]) -> bool:
+    """Read the persisted watermark under config_file_lock; never consult or update the session cache."""
+    try:
+        saved = _read_authorization_revision_payload(_authorization_revision_state_path())
+    except (OSError, RecursionError):
+        return False
+    if (not isinstance(saved, dict) or type(saved.get('schema_version')) is not int or saved['schema_version'] != 1
+            or saved.get('instance_id') != config.remote_access.vibe_cloud.instance_id):
+        return False
+    try:
+        revision = _normalize_authorization_revision(saved.get('authorization_revision'))
+    except ValueError:
+        return False
+    checked = saved.get('source_updated_at')
+    now = time.time()
+    return (type(checked) in (int, float) and now - AUTHORIZATION_REVISION_MAX_AGE_SECONDS <= checked <= now
+            and revision == _authorization_revision_from_claims(payload))
+
+
+def live_authorization_is_current(config: V2Config, payload: Mapping[str, Any], *, now: int) -> bool:
+    """Check the live answer under the pairing and registry write fences, without cloud I/O."""
+    from storage import remote_access_authorization_service
+
+    # Revision sync installs its watermark under the same config lock. It does not revoke
+    # every older subject row, so a still-current row alone cannot authorize this operation.
+    if not session_identity_is_current(payload, now=now) or not _device_health_revision_matches(config, payload):
+        return False
+    record = remote_access_authorization_service.load_reference_record(
+        reference=payload[_SESSION_AUTHORIZATION_REFERENCE_KEY], instance_id=payload['instance_id'],
+        subject=payload['sub'], now=now,
+    )
+    # A second request may have checked the same grant a second later. Compare authority, not timestamps.
+    return bool(record and record['authorization_state'] == 'current' and record['email'] == payload['email']
+                and all(record['claims'].get(key) == payload.get(key)
+                        for key in (*_SESSION_AUTHORIZATION_CLAIM_KEYS, 'vibe_instance_kind')))
+
+
 def _load_authorization_record(
     config: V2Config,
     identity: Mapping[str, Any],
@@ -7928,6 +7965,47 @@ def _load_authorization_record(
         }
 
 
+def _validated_authorization_claims(config, record, *, binding_gate):
+    if not binding_gate:
+        return None
+    if _known_kind_requires_runtime_pairing(config) and not _runtime_pairing_available(config):
+        return None
+    claims = record.get('claims')
+    if not isinstance(claims, Mapping):
+        return None
+    from vibe.authorization import instance_kind_is_unsupported
+
+    if instance_kind_is_unsupported(claims.get('vibe_instance_kind')):
+        return None
+    try:
+        return session_claims_from_oidc(config, claims)
+    except OAuthCodeExchangeError:
+        return None
+
+
+def _authorization_kind_needs_refresh(instance_kind, record):
+    if instance_kind is None or record is None:
+        return False
+    claims = record.get('claims')
+    stored = _normalized_instance_kind(claims.get('vibe_instance_kind')) if isinstance(claims, Mapping) else None
+    return stored != instance_kind if stored is not None else record.get('authorization_state') in ('stale', 'current')
+
+
+def accepted_link_account_context(config, record, *, binding_gate):
+    """Project accepted account evidence, not a browser session or a request to refresh it."""
+    from vibe.authorization import context_from_session_payload
+
+    kind = _normalized_instance_kind(config.remote_access.vibe_cloud.instance_kind)
+    if (not record or record['authorization_state'] != 'current' or kind is None
+            or _authorization_kind_needs_refresh(kind, record)):
+        return None
+    claims = _validated_authorization_claims(config, record, binding_gate=binding_gate)
+    if claims is None:
+        return None
+    return context_from_session_payload({**claims, 'sub': record['subject'], 'email': record['email'],
+                                         'vibe_instance_kind': kind, 'claims_issued_at': record['claims'].get('claims_issued_at')})
+
+
 def _validated_authorization_payload(
     config: V2Config,
     identity: Mapping[str, Any],
@@ -7939,32 +8017,13 @@ def _validated_authorization_payload(
     # Callers that already captured the gate pass it in; this function must
     # not trigger a second live read inside the same evaluation.
     gate = binding_is_ready(config, identity) if binding_gate is None else binding_gate
-    if not gate:
-        return None
-    if (
-        _known_kind_requires_runtime_pairing(config)
-        and not _runtime_pairing_available(config)
-    ):
-        return None
-    claims = record.get("claims")
-    if not isinstance(claims, Mapping):
-        return None
-    from vibe.authorization import instance_kind_is_unsupported
-
-    if instance_kind_is_unsupported(claims.get("vibe_instance_kind")):
-        # A present-but-unrecognized persisted kind (corruption or a newer
-        # release's artifact) is not a legacy no-kind row. Fail closed so the
-        # row revalidates instead of falling through to legacy-current.
+    if _validated_authorization_claims(config, record, binding_gate=gate) is None:
         return None
     payload = dict(identity)
-    payload.update(claims)
+    payload.update(record['claims'])
     reference = record.get("id")
     if isinstance(reference, str):
         payload[_SESSION_AUTHORIZATION_REFERENCE_KEY] = reference
-    try:
-        session_claims_from_oidc(config, claims)
-    except OAuthCodeExchangeError:
-        return None
     return payload
 
 
@@ -8336,8 +8395,9 @@ def resolve_current_authorization(
     now: int | None = None,
     allow_refresh: bool = True,
     refresh_revoked: bool = False,
+    require_live: bool = False,
 ) -> AuthorizationResolution:
-    """Resolve current access without turning control-plane failure into logout."""
+    """Resolve instance access. require_live never admits from cache or outage grace."""
 
     revision_now = None if now is None else float(now)
     current = int(time.time()) if now is None else now
@@ -8359,6 +8419,13 @@ def resolve_current_authorization(
             "invalid_identity",
             reason="authorization_record_missing",
         )
+    if require_live:
+        if record is not None and record.get('authorization_state') == 'revoked':
+            return AuthorizationResolution('revoked', reason='access_denied')
+        if not allow_refresh or not _runtime_pairing_available(config):
+            return AuthorizationResolution('unavailable', reason='authorization_context_unavailable')
+        # No recent result, personal background refresh, or organization outage grace.
+        return _refresh_authorization_context(config, identity, record, now=current, force=True)
     if record is not None and record.get("authorization_state") == "revoked":
         claims = record.get("claims")
         record_revision = (
@@ -8424,32 +8491,7 @@ def resolve_current_authorization(
         if _authorization_revision_sync_configured(config)
         else None
     )
-    stored_kind = None
-    if record is not None:
-        stored_claims = record.get("claims")
-        if isinstance(stored_claims, Mapping):
-            stored_kind = _normalized_instance_kind(stored_claims.get("vibe_instance_kind"))
-    kindless_current_needs_refresh = (
-        instance_kind is not None
-        and stored_kind is None
-        and record is not None
-        and record.get("authorization_state") == "current"
-    )
-    kind_mismatch = (
-        (
-            instance_kind is not None
-            and stored_kind is not None
-            and stored_kind != instance_kind
-        )
-        or (
-            instance_kind is not None
-            and stored_kind is None
-            and record is not None
-            and record.get("authorization_state") == "stale"
-        )
-        or kindless_current_needs_refresh
-    )
-    if kind_mismatch:
+    if _authorization_kind_needs_refresh(instance_kind, record):
         # A row tagged with the previous kind (or invalidated by a
         # reclassification) must revalidate before EITHER kind-specific
         # policy runs — returning it as current under the new kind would let

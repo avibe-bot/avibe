@@ -151,15 +151,12 @@ def test_inbox_preview_and_settlement_types_match_current_query() -> None:
 
     expected_preview = ("output", "result", "notify", "vault", "error")
     expected_settlement = ("result", "notify", "error")
-    expected_unread = ("result",)
     assert types_with("inboxPreview") == expected_preview
     assert types_with("inboxSettlesReply") == expected_settlement
-    assert types_with("unread") == expected_unread
     assert current_query_sets == {
         messages_service.INBOX_ACTIVITY_TYPES,
         expected_preview,
         expected_settlement,
-        expected_unread,
     }
 
 
@@ -173,10 +170,14 @@ def test_unread_types_match_current_queries(query: Any) -> None:
 
     expected = ("result",)
     assert types_with("unread") == expected
-    # The catalog branch binds the unread types; the workspace-notice branch (a second
-    # statement for session counts) compares one literal type and binds no type set.
-    bound = set().union(*(_message_type_sequences(statement) for statement in connection.statements))
-    assert bound == {expected}
+    # Separate equality probes cover each catalog type; the by-Session surface
+    # also probes the reserved Session's badge-eligible notices.
+    bound = [
+        value for statement in connection.statements
+        for key, value in statement.compile().params.items() if key.startswith("type_")
+    ]
+    notice = ("notify",) if query is messages_service.unread_counts_by_session else ()
+    assert tuple(bound) == expected + notice
 
 
 def test_input_turn_pairs_match_current_constant() -> None:

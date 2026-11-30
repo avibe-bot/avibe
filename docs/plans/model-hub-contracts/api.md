@@ -48,7 +48,7 @@ runtime open. Once models are configured it participates in the runtime Stop gua
 | DELETE `/api/models/sources/<id>?force=<bool>` | `{would_remove_hops?: RouteHopRef[], would_interrupt?: SupplyGap[]}` → guarded `409` or `{removed_hops, interrupted}` | A confirmed delete removes the Source from every backend Source order and Route chain in one transaction. A nonempty destructive plan commits only when the body exactly echoes the current refusal plan. |
 | POST `/api/models/sources/<id>/refresh` | `{force?: boolean, would_remove_hops?: RouteHopRef[], would_interrupt?: SupplyGap[]}` → guarded Source-mutation envelope | The sole saved connectivity/discovery/recovery mutation. |
 | POST `/api/models/sources/<id>/reenable` | `{}` → `{source: Source, removed_hops: [], interrupted: [], trial_armed?: boolean}` | Tool-only `search` Source recovery. It advances the Source settlement generation without interrupting work. When the catalog's free check can classify the current blocker, `pass` clears the state, `invalid` moves to the existing invalid-key state, and `balance`, `limit` or `unknown` keep or reclassify the current state without arming a trial. Without a check that can classify that blocker, the Source keeps persisted `needs_action` and arms a process-local one-shot trial, reported as `trial_armed: true`; `Source.trial_pending` is true while that trial is armed or in flight, and a repeated request returns the current trial without advancing the generation. S2's search gate owns its admission and settlement. No paid search is sent. |
-| POST `/api/models/sources/<id>/probe` | `{model}` → `{probe: SourceProbeResult}` | Explicit test of the saved Hub API key or subscription through the managed invocation adapter, using this exact Source/model/protocol. The model must be a non-retired saved inventory row. No Agent routing, fallback, discovery or credential refresh. A protocol-verified success can lift a cooldown or the tested current grant’s `credential_revoked` mark; a stale attempt or another blocker does not recover. No upgrade reset. Only a successful matching credential invocation clears pending verification. Usage is metered; the total invocation deadline is 60 seconds. |
+| POST `/api/models/sources/<id>/probe` | `{model}` → `{probe: SourceProbeResult}` | Explicit test of the saved Hub API key or subscription through the managed invocation adapter, using this exact Source/model/protocol. The additive `probe.provider_response` reports observed status, stage, elapsed time and the buffered response as delivered by the managed engine (pretty JSON or text), not raw vendor bytes. For example, the engine can wrap a vendor text error in JSON or rebuild a Claude refusal from its type and message. It never includes request data or headers. The runtime redacts credentials and identities before limiting display to 256 KiB of UTF-8; `truncated` distinguishes a safety cut from the dialog's normal folding. A pre-admission engine refusal retains its error envelope with this block at top level. The model must be a non-retired saved inventory row. No Agent routing, fallback, discovery or credential refresh. A protocol-verified success can lift a cooldown or the tested current grant’s `credential_revoked` mark; a stale attempt or another blocker does not recover. No upgrade reset. Only a successful matching credential invocation clears pending verification. Usage is metered; the total invocation deadline is 60 seconds. |
 | POST `/api/models/sources/<source_id>/models` | `{model_id, display_name?, reasoning_efforts}` → `{source: Source}` | Creates one user-authored model entry. The Source identity comes only from the path. |
 | PATCH `/api/models/sources/<source_id>/models/<model_id>` | `{reasoning_efforts}` → `{source: Source}` | Replaces the complete capability list only when `reasoning_efforts_source` is `user` or null, without changing identity, origin, or Routes. An `upstream` or `catalog` declaration returns HTTP 409 `source_model_tiers_managed` with its provenance in the `reasoning_efforts_source` sibling. |
 | DELETE `/api/models/sources/<source_id>/models/<model_id>` | `{force?: boolean, would_remove_hops?: RouteHopRef[], would_interrupt?: SupplyGap[]}` → guarded `409` or Source-mutation success | Deletes a manual entry; for a discovered entry it persists `retired: true` without deleting the row. Both outcomes use the same exact-hop and supply guards. |
@@ -1431,8 +1431,24 @@ closed live key and validates only as `channel: hub`, `reachable: false`, and
 It never reports the removed persistent network/timeout cooldown keys.
 
 The independently selected saved-Source model test (`probe_source`) is not an
-Agent probe or recovery request: it calls once without changing Source health
-or scheduling retry. Its legacy `models.source.cooldown.network` and
+Agent probe or recovery request. It calls once. Only protocol-verified success on the
+selected model and still-current grant can clear Source-wide health and pending verification;
+failed Tests, including unrecognized HTTP 200 responses, change neither. A later grant or
+blocker wins. A Test never verifies other models, efforts, hosted tools, or token renewal.
+A successful manual Test records private proof for that exact credential generation in the same
+Source write as health and verification, even if it was already available. Subsequent inventory
+warnings alone cannot block that grant, regardless of their date, including across restart.
+The proof is private to the config document, not part of a public Source or settings response.
+Released v3.2.9 and rc3 readers ignore it and can load all Sources unchanged. An older writer
+may drop the proof on save; after upgrading again, a fresh Test can establish it.
+Untested and replacement grants retain the normal bound terminal sign-in warning behavior.
+A verified result reports inference even if the save is refused; in that case the proof,
+health and verification do not change and no recovery event is emitted.
+
+Later classified Source-wide failures on actual routed calls can still block the Source.
+A failed manual Test remains diagnostic, even for an explicit upstream revocation or 401.
+Without qualifying traffic, availability can remain stale indefinitely; no polling, expiry
+estimate, or synthetic probe bounds that interval. The Test's legacy `models.source.cooldown.network` and
 `models.source.cooldown.timeout` error identities remain display-only results,
 not persisted cooldowns. It must not use the live backoff copy that promises
 a forthcoming retry. This distinction is explicit at the shared probe-result

@@ -317,13 +317,13 @@ async def test_overlapping_partial_updates_do_not_clobber_other_fields(tmp_path,
     save = service._save_config
     first = True
 
-    async def held_save(config):
+    async def held_save(config, **kwargs):
         nonlocal first
         if first:
             first = False
             entered.set()
             await release.wait()
-        await save(config)
+        await save(config, **kwargs)
 
     monkeypatch.setattr(service, "_save_config", held_save)
     select = asyncio.create_task(service.set_source_filter({"session_ids": ["sesSelected"]}))
