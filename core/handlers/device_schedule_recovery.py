@@ -128,16 +128,16 @@ def _waiter_status(waiter):
     return probe_lock_holder(mobile_store_path().parent / 'waiters' / (waiter + '.lock'))
 
 
-def _same_owner(owner, hint):
-    return (hint['binding'], hint['instance'], hint['subject']) == (owner.binding, owner.instance, owner.subject)
+def _same_pool(owner, hint):
+    return (hint['binding'], hint['instance']) == (owner.binding, owner.instance)
 
 
 def _target(db, owner, now, hint):
     """A scan hint never establishes authority. Bind only this exact target to the final gate."""
-    if not _same_owner(owner, hint):
+    if not _same_pool(owner, hint):
         return None
     c = links.links.c
-    scope = (links.scoped(links.links, owner, hint['device']) & (c.pairing_epoch == owner.pairing_epoch) &
+    scope = (links.scoped(links.links, owner, hint['device'], link_subject=hint['subject']) & (c.pairing_epoch == owner.pairing_epoch) &
              c.credential_hash.is_not(None))
     rows = links.read_links(db, scope, now, expected_epoch=hint['epoch'])
     return service._used(rows[0]) if rows and rows[0]['link_state'] == 'usable' else None
@@ -165,9 +165,9 @@ def _committed(db, req):
 
 
 def _request(private, owner, hint, rid):
-    if not _same_owner(owner, hint):
+    if not _same_pool(owner, hint):
         return None
-    req = queue.find_request(private, rid, instance=owner.instance, subject=owner.subject,
+    req = queue.find_request(private, rid, instance=owner.instance, subject=hint['subject'],
                              device_id=hint['device'], epoch=hint['epoch'])
     if (req is not None and req['operation'] in wire.SCHEDULE and req['state'] in _TERMINALS
             and req['continuation'] in ('pending', 'claimed') and req['session_id']):

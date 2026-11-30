@@ -14,11 +14,12 @@ import { apiFailure, modelsApi } from './modelsApi';
 import { createContinuationSettlement, type TrackSourceMutation } from './mutationSettlement';
 import { foldRegionRead } from './regionRead';
 import { serverText } from './serverCopy';
+import { classifySourceStatus } from './sourceStateClassification';
 import { selectTestModel } from './testModelPreference';
 import type { Source, SourceProbeProviderResponse, SourceProbeResult, SourceProbeStage } from './types';
 
 type TestStatus =
-  | { kind: 'result'; result: SourceProbeResult; stillCooling: boolean }
+  | { kind: 'result'; result: SourceProbeResult; stillBlocked: boolean }
   | { kind: 'unconfirmed'; providerResponse?: SourceProbeProviderResponse | null; fallbackError?: unknown }
   | null;
 
@@ -138,10 +139,10 @@ async function executeSourceProbe(
         // Every credential change mints a new generation, which verification keeps.
         && (current.credential_generation ?? null) === (latest.credential_generation ?? null)
         && current.models.some((model) => model.id === selected && !model.retired);
-      // Only a verified reply lifts a cooldown, so the reconciled state, not
-      // `reachable`, says whether this test restored the provider.
+      // Only a verified reply clears a Source-wide block, so the reconciled
+      // state, not `reachable`, says whether the provider is available.
       resultStatus = matches
-        ? { kind: 'result', result: answer, stillCooling: current.state.status === 'cooldown' }
+        ? { kind: 'result', result: answer, stillBlocked: classifySourceStatus(current.state.status) !== null }
         : { kind: 'unconfirmed', providerResponse };
     });
   } catch (error) {
@@ -190,7 +191,7 @@ export const SourceTestDialog: React.FC<{
     }
   };
   const result = status?.kind === 'result' ? status.result : null;
-  const stillCooling = status?.kind === 'result' && status.stillCooling;
+  const stillBlocked = status?.kind === 'result' && status.stillBlocked;
   const providerResponse = status?.kind === 'result'
     ? status.result.provider_response ?? null
     : status?.kind === 'unconfirmed'
@@ -231,7 +232,7 @@ export const SourceTestDialog: React.FC<{
         <DialogDescription>
           {/* ui/design: models/source-detail/hub-subscription-test */}
           {t(source.kind === 'subscription' ? 'settings.models.sourceTest.subscriptionHint' : 'settings.models.sourceTest.hint')}
-          {source.state.status === 'cooldown' && ` ${t('settings.models.sourceTest.cooldownHint')}`}
+          {classifySourceStatus(source.state.status) !== null && ` ${t('settings.models.sourceTest.cooldownHint')}`}
         </DialogDescription>
         <Field label={t('settings.models.sourceTest.model')}>
           {(id) => <Combobox id={id} ariaLabel={t('settings.models.sourceTest.model')} options={options}
@@ -248,7 +249,7 @@ export const SourceTestDialog: React.FC<{
                 model: result.model_id,
                 reason: serverText(t, result.error, 'settings.models.sourceTest.unknown'),
               })}
-            {result.reachable && stillCooling && ` ${t('settings.models.sourceTest.stillUnavailable')}`}
+            {result.reachable && stillBlocked && ` ${t('settings.models.sourceTest.stillUnavailable')}`}
           </p>}
           {status.kind === 'unconfirmed' && <p role="alert" className="text-sm text-destructive-ink">{t('settings.models.sourceTest.requestFailed')}</p>}
           {providerResponseText !== null && (

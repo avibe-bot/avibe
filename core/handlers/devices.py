@@ -179,12 +179,12 @@ def report_manifest(token, data):
     manifest = wire.manifest(data)
     with _live_transaction() as (db, owner, now):
         row = registry.known_device(db, token, now)
-        registry.require_owner(row, owner)
+        registry.require_pairing(row, owner)
         result = {'device_channel': 1, 'device_id': row['device_id'], 'link_epoch': row['epoch'],
                   'accepted_at': datetime.fromtimestamp(now, timezone.utc).isoformat()}
         if row['grant_id']:
             result.update(grant_id=row['grant_id'], history=_history(row))
-        db.execute(registry.links.update().where(registry.scoped(registry.links, owner, row['device_id']),
+        db.execute(registry.links.update().where(registry.scoped(registry.links, owner, row['device_id'], link_subject=row['subject']),
             registry.links.c.epoch == row['epoch'], registry.links.c.pairing_epoch == owner.pairing_epoch,
             registry.links.c.credential_hash == row['credential_hash']).values(
             manifest=json.dumps(manifest, separators=(',', ':')), last_seen=now))

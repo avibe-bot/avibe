@@ -109,16 +109,32 @@ describe('SourceTestDialog', () => {
   });
 
   it.each([
-    ['lifted', 'standby', false],
-    ['kept', 'cooldown', true],
-  ] as const)('reports a passing test that %s the cooldown', async (_case, landed, warned) => {
-    const cooling: Source = { ...source, state: { status: 'cooldown', retry_at: null, detail_key: 'models.source.cooldown.server_error' } };
-    vi.mocked(settlement.unread).mockResolvedValue(landing([{ ...cooling, state: { ...cooling.state, status: landed } }]));
+    ['cooldown', 'models.source.cooldown.server_error', 'standby', false],
+    ['cooldown', 'models.source.cooldown.server_error', 'cooldown', true],
+    ['needs_action', 'models.source.needs_action.credential_revoked', 'standby', false],
+    ['needs_action', 'models.source.needs_action.credential_revoked', 'needs_action', true],
+    ['error', 'models.source.error.unclassified', 'standby', false],
+    ['error', 'models.source.error.unclassified', 'error', true],
+    ['error', 'models.source.error.unclassified', 'needs_action', true],
+  ] as const)('hints before testing a %s source and reports whether %s remains blocked', async (initial, detailKey, landed, warned) => {
+    const blocked: Source = { ...source, state: { status: initial, retry_at: null, detail_key: detailKey } };
+    vi.mocked(settlement.unread).mockResolvedValue(landing([{
+      ...blocked,
+      state: landed === 'standby'
+        ? { status: 'standby', retry_at: null, detail_key: null }
+        : { status: landed, retry_at: null, detail_key: detailKey },
+    }]));
     vi.spyOn(modelsApi, 'probeSource').mockResolvedValue(answer());
-    render(view(cooling));
+    render(view(blocked));
+    expect(screen.getByText(/makes this provider available again right away/)).toBeTruthy();
     await userEvent.click(screen.getByRole('button', { name: 'Run test' }));
     const reported = await screen.findByText(/responded successfully/);
     expect(reported.textContent?.includes('still marked unavailable')).toBe(warned);
+  });
+
+  it.each(['standby', 'active'] as const)('omits the recovery hint when a %s source is not blocked', (status) => {
+    render(view({ ...source, state: { status, retry_at: null, detail_key: null } }));
+    expect(screen.queryByText(/makes this provider available again right away/)).toBeNull();
   });
 
   it('keeps the result when success clears pending verification', async () => {

@@ -1,4 +1,4 @@
-"""Isolated CLI worker for the schedule output/SQLite commit crash-order test."""
+"""Isolated schedule-command writer for commit-order and IPC tests."""
 import json
 import os
 from pathlib import Path
@@ -25,6 +25,11 @@ def run():
                             age_seconds=1, decision_wall=lambda *, wall, elapsed: wall())
     service.mobile_read_proof = SimpleNamespace(prepare_schedule_proof=lambda: True,
                                                 validate_schedule_proof_locked=lambda config, db: proof)
+    if entry == 'enqueue':
+        from datetime import datetime, timedelta, timezone
+        args = {'title': 'IPC wake', 'at': (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()}
+        print(json.dumps(devices.create_request(devices.invocation(), 'alarm.create', args)), flush=True)
+        return
     service._schedule_changed = lambda: None
     service.present = lambda *args: True  # Presence/proof aren't the boundary under test.
 

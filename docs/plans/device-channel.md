@@ -6,7 +6,7 @@ Read this with the [v1 admission, withdrawal, claim and receipt amendment](devic
 
 ## Pool implementation scope
 
-Pool PR 1 implements signed enrollment and rotation only. The release switch stays off. The rest of this document describes the v1 contract, not behavior available at this stage: manifest recovery still requires the link account to be the Cloud owner, and a witness account is not yet independent of that owner. After #4570, pool PR 2 covers non-owner manifest recovery, pooled discovery and selection, target-account Session checks at first claim and title-push handoff, the proof witness split, and the admission amendment's command admission, ensure identity and native removal recovery rules (lines 30, 32 and 45 of the reviewed draft).
+Signed enrollment, manifest recovery and scheduling share one instance pool. The release switch stays off: this build neither exposes the channel routes nor uses linked devices to witness the running service's proof. Linking or listing a device does not select a Health source.
 
 ## Link on first open after sign-in
 

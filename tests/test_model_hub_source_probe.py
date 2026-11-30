@@ -94,6 +94,9 @@ def test_probe_invokes_selected_source_even_without_agent_routes_and_isolates_fa
         after = store.config.to_payload()
         if answer["reachable"]:
             assert not store.config.sources[0].verification_pending
+            from core.handlers.model_hub.capability_evidence import identity_digest
+
+            assert after["sources"][0].pop("manual_test_identity") == identity_digest(store.config.sources[0])
             before["sources"][0].pop("verification_pending", None)
             after["sources"][0].pop("verification_pending", None)
         assert before == after
@@ -171,7 +174,7 @@ async def test_inventory_refresh_never_recovers_or_replaces_a_revoked_grant(tmp_
     'balance_exhausted', 'account_banned', 'oauth_expired', 'plan_excludes_product', 'spend_limit_reached',
     'renewal_mark', 'replacement_blocker',
 ])
-async def test_saved_test_does_not_restore_without_current_matching_revocation_and_live_proof(tmp_path, case):
+async def test_saved_test_requires_current_matching_proof_to_restore_a_blocker(tmp_path, case):
     service, store, adapter = _service(tmp_path)
     await service.create_source(_draft())
     source = store.config.sources[0]
@@ -202,11 +205,19 @@ async def test_saved_test_does_not_restore_without_current_matching_revocation_a
         ))
 
     adapter.invoke = AsyncMock(side_effect=invoke)
-    await service.probe_source(source.id, {'model': source.models[0].id})
+    result = await service.probe_source(source.id, {'model': source.models[0].id})
     current = store.config.sources[0].state
-    assert current.status == 'needs_action'
-    assert current.detail_key == ('models.source.needs_action.oauth_expired' if case == 'replacement_blocker' else detail)
-    assert not [e for e in service.events.list() if e['kind'] == 'recover']
+    recovered = [e for e in service.events.list() if e['kind'] == 'recover']
+    assert result['reachable'] is (case not in {'unverified_200', 'wrong_source', 'wrong_model', 'test_refused'})
+    if case in blockers | {'renewal_mark'}:
+        assert current.status == 'standby'
+        assert len(recovered) == 1
+        assert not store.config.sources[0].verification_pending
+    else:
+        assert current.status == 'needs_action'
+        assert current.detail_key == ('models.source.needs_action.oauth_expired' if case == 'replacement_blocker' else detail)
+        assert not recovered
+        assert store.config.sources[0].verification_pending
     assert adapter.invoke.await_count == 1
 
 
@@ -732,7 +743,7 @@ def test_known_success_settles_once_despite_cancellation(tmp_path, phase, change
     async def scenario():
         source = (await service.create_source(_draft()))["source"]
         entered, release = asyncio.Event(), asyncio.Event()
-        original_invoke, original_verify = adapter.invoke, service._verify_successful_source
+        original_invoke, original_verify = adapter.invoke, service._record_recovery_success
         steps = []
 
         async def barrier(step):
@@ -741,9 +752,9 @@ def test_known_success_settles_once_despite_cancellation(tmp_path, phase, change
                 entered.set()
                 await release.wait()
 
-        async def verify(*args):
+        async def verify(*args, **kwargs):
             await barrier("verification")
-            await original_verify(*args)
+            await original_verify(*args, **kwargs)
 
         async def close():
             await barrier("close")
@@ -757,7 +768,7 @@ def test_known_success_settles_once_despite_cancellation(tmp_path, phase, change
             return handle
 
         adapter.invoke = AsyncMock(side_effect=invoke)
-        service._verify_successful_source = AsyncMock(side_effect=verify)
+        service._record_recovery_success = AsyncMock(side_effect=verify)
         service._meter_call = AsyncMock(side_effect=meter)
         task = asyncio.create_task(service.probe_source(source["id"], {"model": source["models"][0]["id"]}))
         await asyncio.wait_for(entered.wait(), timeout=1)
@@ -780,7 +791,7 @@ def test_known_success_settles_once_despite_cancellation(tmp_path, phase, change
         assert still_settling
         assert steps == ["verification", "close", "meter"]
         adapter.invoke.assert_awaited_once()
-        service._verify_successful_source.assert_awaited_once()
+        service._record_recovery_success.assert_awaited_once()
         service._meter_call.assert_awaited_once()
         assert service._meter_call.call_args.kwargs["outcome"].kind is RawOutcomeKind.SUCCESS
         assert not service._mutation_lock.locked()
@@ -852,7 +863,7 @@ def test_probe_latency_excludes_local_preparation_acquisition_and_settlement(tmp
         source = (await service.create_source(_draft()))["source"]
         clock = SimpleNamespace(now=0.0)
         monkeypatch.setattr(service_module, "time", SimpleNamespace(monotonic=lambda: clock.now))
-        prepare, invoke, verify = service._prepare_engine_for_demand, adapter.invoke, service._verify_successful_source
+        prepare, invoke, verify = service._prepare_engine_for_demand, adapter.invoke, service._record_recovery_success
 
         async def prepare_slowly():
             clock.now += 20
@@ -876,14 +887,14 @@ def test_probe_latency_excludes_local_preparation_acquisition_and_settlement(tmp
         async def meter_slowly(**kwargs):
             clock.now += 50
 
-        async def verify_slowly(*args):
+        async def verify_slowly(*args, **kwargs):
             clock.now += 60
-            await verify(*args)
+            await verify(*args, **kwargs)
 
         service._prepare_engine_for_demand = prepare_slowly
         adapter.invoke = invoke_after_acquisition
         service._meter_call = meter_slowly
-        service._verify_successful_source = verify_slowly
+        service._record_recovery_success = verify_slowly
         answer = await service.probe_source(source["id"], {"model": source["models"][0]["id"]})
         assert answer["reachable"]
         assert answer["latency_ms"] == 125

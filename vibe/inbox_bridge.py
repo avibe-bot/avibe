@@ -22,7 +22,8 @@ import logging
 import threading
 from collections import deque
 
-from core.inbox_events import WORKBENCH_EVENTS_BRIDGE_STATUS_EVENT
+from core import device_channel_release
+from core.inbox_events import DEFINITIONS_UPDATED_EVENT, WORKBENCH_EVENTS_BRIDGE_STATUS_EVENT
 from vibe import internal_client
 from vibe.sse_broker import broker
 
@@ -115,6 +116,10 @@ async def run_inbox_bridge() -> None:
                 )
                 if _consume_local_event(event_id):
                     continue
+                if (device_channel_release.SHIPS_V1 and event_type == DEFINITIONS_UPDATED_EVENT
+                        and data == {"definition_type": "device-channel"}):
+                    from core import device_poll_wake
+                    device_poll_wake.changed()
                 broker.publish(event_type, data)
         except asyncio.CancelledError:
             _set_bridge_connected(False)
