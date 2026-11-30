@@ -778,6 +778,7 @@ def schedule_restart(
     prepare_show_runtime: bool = False,
     python_executable: str | None = None,
     source_checkout: Path | None = None,
+    try_activation: bool = False,
 ) -> dict:
     """Serialize restart seeding with staged install activation.
 
@@ -805,7 +806,7 @@ def schedule_restart(
             raise ValueError('source restart must name this running checkout and interpreter')
         arguments['source_checkout'] = source_checkout
     outside = outside_desktop_session()
-    with atomic_upgrade_lock():
+    with atomic_upgrade_lock(timeout_seconds=0) if try_activation else atomic_upgrade_lock():
         if outside and source_checkout is None:
             # Activation stays held here until the service answers: its seed is
             # serialized by this lock, which it therefore does not take.

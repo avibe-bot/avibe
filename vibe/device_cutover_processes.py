@@ -6,6 +6,7 @@ The caller freezes UI admission and service entry before relying on the result.
 """
 from __future__ import annotations
 
+import ast
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -66,8 +67,21 @@ def _target_path(proc: psutil.Process, value: str) -> Path:
     target = Path(value)
     if sys.platform.startswith('linux'):
         base = Path('/proc') / str(proc.pid)
-        return base / ('root' if target.is_absolute() else 'cwd') / target.relative_to(target.anchor)
-    return target if target.is_absolute() else Path(proc.cwd()) / target
+        # Absolute symlinks in a foreign root would be followed in *our* root.
+        # Don't make a positive or negative identification across that boundary.
+        if not (base.joinpath('ns/mnt').samefile('/proc/self/ns/mnt') and base.joinpath('root').samefile('/proc/self/root')):
+            raise CoverageUnknown
+        if not target.is_absolute():
+            cwd = proc.cwd()
+            if not cwd or not Path(cwd).is_absolute() or not base.joinpath('cwd').samefile(cwd):
+                raise CoverageUnknown
+            return Path(cwd) / target
+    if target.is_absolute():
+        return target
+    cwd = proc.cwd()
+    if not cwd or not Path(cwd).is_absolute():
+        raise CoverageUnknown
+    return Path(cwd) / target
 
 
 def _same_home(proc: psutil.Process, home: os.stat_result) -> bool | None:
@@ -103,18 +117,21 @@ def _same_home(proc: psutil.Process, home: os.stat_result) -> bool | None:
         known_other = True
         # A long-lived process may have selected the legacy directory before
         # the modern default was created. Consider both physical identities.
-    return False if known_other else None
+    # A long-lived process can chdir after expanding a relative AVIBE_HOME.
+    # Its current directory proves no negative about the originally selected home.
+    return False if known_other and all(Path(name).is_absolute() for name in candidates) else None
 
 
 def _python_entry(args):
     """Parse only interpreter switches. Arguments after the entry belong to the application."""
     i = 0
     ambiguous = False
+    switches = set()
     while i < len(args):
         arg = args[i]
         i += 1
         if arg == '--':
-            return 'script', args[i] if i < len(args) else '', ambiguous
+            return 'script', args[i] if i < len(args) else '', ambiguous, switches
         if arg == '--check-hash-based-pycs':
             i += 1
             continue
@@ -123,7 +140,7 @@ def _python_entry(args):
                 # Could be an operand of an unknown switch. If a recognizable
                 # entry follows, make no affirmative role/stop selection.
                 continue
-            return 'script', arg, ambiguous
+            return 'script', arg, ambiguous, switches
         flags = arg[1:]
         for n, flag in enumerate(flags):
             if flag in 'mcWX':
@@ -132,12 +149,76 @@ def _python_entry(args):
                     operand = args[i] if i < len(args) else ''
                     i += 1
                 if flag in 'mc':
-                    return flag, operand, ambiguous
+                    return flag, operand, ambiguous, switches
                 break
+            switches.add(flag)
             if flag not in 'bBdEhiIOPqRsSuvVx':
                 ambiguous = True
                 break
-    return None, '', ambiguous
+    return None, '', ambiguous, switches
+
+
+def _product_entry(file: Path, leaf: str) -> bool:
+    """A physical entry in this build or in an independently recognizable older tree."""
+    current = runtime.get_project_root()
+    roots = [current, file.parent, file.parent.parent]
+    for root in roots:
+        if not (root / 'vibe/runtime.py').is_file() or not (root / 'core/controller.py').is_file():
+            continue
+        candidate = root / leaf
+        try:
+            if file.samefile(candidate):
+                return True
+        except FileNotFoundError:
+            continue
+    return False
+
+
+def _entry_file(proc, path):
+    # A newly published file or retargeted link is not evidence of what a
+    # still-live interpreter ran. Timestamps can veto a match, never prove one.
+    born = proc.create_time()
+    for part in (path, *path.parents):
+        if part.is_symlink() and part.lstat().st_ctime > born:
+            raise CoverageUnknown
+    file = path.resolve(strict=True)
+    info = file.stat()
+    if not stat.S_ISREG(info.st_mode) or info.st_ctime > born:
+        raise CoverageUnknown
+    return file
+
+
+def _import_role(proc, argv, switches, leaf, role):
+    """Inspect ordinary launch roots only. Never load a module, .pth file or entry code."""
+    env = proc.environ()
+    ignore_env = bool({'I', 'E'} & switches)
+    roots = [] if ({'I', 'P'} & switches or (not ignore_env and env.get('PYTHONSAFEPATH'))) else ['.']
+    if not ignore_env and env.get('PYTHONPATH'):
+        roots.extend(value or '.' for value in env['PYTHONPATH'].split(os.pathsep))
+    # The supported installed launcher uses the absolute venv interpreter. Do
+    # not infer its import root from our sys.path or the base Python symlink.
+    python = Path(argv[0])
+    if python.is_absolute() and 'S' not in switches:
+        prefix = _target_path(proc, str(python.parent.parent))
+        if (prefix/'pyvenv.cfg').is_file() and _target_path(proc, str(python)).samefile(proc.exe()):
+            sites = [prefix/'Lib/site-packages'] if os.name == 'nt' else list(prefix.glob('lib/python*/site-packages'))
+            if len(sites) == 1:
+                # Already in the process's filesystem context.
+                roots.append(str(sites[0].resolve(strict=True)))
+    parts = Path(leaf).parts
+    for root in roots:
+        location = _target_path(proc, root)
+        # A zip or a shadowing module/package is not proof of our import.
+        if location.is_file() or (len(parts) > 1 and (location/(parts[0]+'.py')).is_file()):
+            return 'unknown'
+        if len(parts) > 1 and not (location/parts[0]/'__init__.py').is_file():
+            continue
+        path = location/leaf
+        if len(parts) == 1 and not path.exists():
+            continue
+        file = _entry_file(proc, path)
+        return role if _product_entry(file, leaf) else 'unknown'
+    return 'unknown'
 
 
 def _role(proc: psutil.Process, argv: list[str]) -> Role | Literal['unknown'] | None:
@@ -145,44 +226,41 @@ def _role(proc: psutil.Process, argv: list[str]) -> Role | Literal['unknown'] | 
         return None  # Only the independently enumerated child opens the stores.
     executable = Path(argv[0]).name.lower()
     if executable in ('service_main.py', 'main.py'):
-        kind, entry, uncertain = 'script', argv[0], False
+        kind, entry, uncertain, switches = 'script', argv[0], False, set()
     else:
-        kind, entry, uncertain = _python_entry(argv[1:])
+        kind, entry, uncertain, switches = _python_entry(argv[1:])
         uncertain |= not executable.startswith(('python', 'pypy'))
     if kind == 'c':
-        return ('unknown' if uncertain else 'ui') if _UI_ENTRY.match(entry) else None
-    if kind == 'm':
-        if entry == 'vibe.service_main':
-            return 'unknown' if uncertain else 'service'
-        if entry != 'main':
+        if not _UI_ENTRY.match(entry):
             return None
-        entry = 'main.py'
-    elif kind != 'script':
-        return None
-    path = Path(entry)
-    if path.name == 'service_main.py':
-        if path.parent.name == 'vibe':
-            return 'unknown' if uncertain else 'service'  # Installed generations can move after launch.
-        # A bare entry can name the installed script when launched from inside
-        # its package. Use the observed process's directory, never our own.
-        if path.parent == Path('.'):
-            cwd = proc.cwd()
-            if not cwd:
-                return 'unknown'
-            if Path(cwd).name == 'vibe':
-                return 'unknown' if uncertain else 'service'
-            _target_path(proc, entry).stat()  # missing/moved entry is inconclusive
-    if path.name == 'main.py':
-        root = _target_path(proc, entry).parent
+        if uncertain or len(entry) > 8192:
+            return 'unknown'
         try:
-            root.stat()
-            for marker in ('vibe/runtime.py', 'core/controller.py'):
-                (root / marker).stat()
-        except FileNotFoundError:
-            # Only a still-identifiable unrelated main.py is negative evidence.
-            _target_path(proc, entry).stat()
+            called = any(isinstance(node, ast.Expr) and isinstance(node.value, ast.Call)
+                         and isinstance(node.value.func, ast.Name) and node.value.func.id == 'run_ui_server'
+                         for node in ast.parse(entry).body)
+        except (SyntaxError, ValueError, RecursionError):
+            called = False
+        return _import_role(proc, argv, switches, 'vibe/ui_server.py', 'ui') if called else 'unknown'
+    if kind == 'm':
+        leaf = {'main': 'main.py', 'vibe.service_main': 'vibe/service_main.py'}.get(entry)
+        if leaf is None:
             return None
-        return 'unknown' if uncertain else 'service'
+        return 'unknown' if uncertain else _import_role(proc, argv, switches, leaf, 'service')
+    if kind != 'script' or entry in ('', '-'):
+        return None
+    plausible = Path(entry).name.lower() in ('service_main.py', 'main.py')
+    if uncertain:
+        return 'unknown' if plausible else None
+    if not plausible and Path(entry).suffix.lower() in ('.pyz', '.zip') and not _target_path(proc, entry).is_symlink():
+        return None  # A user zipapp with no visible supported entry.
+    file = _entry_file(proc, _target_path(proc, entry))
+    if any(_product_entry(file, leaf) for leaf in ('main.py', 'vibe/service_main.py')):
+        return 'service'
+    # A moved install or changed cwd can leave a different accessible main.py.
+    # Lack of a layout match is not sufficient to dismiss that execution.
+    if plausible or file.name in ('main.py', 'service_main.py') or file.stat().st_nlink != 1:
+        return 'unknown'
     return None
 
 
@@ -197,7 +275,7 @@ def _observe(pid: int, recorded: set[int], home: os.stat_result, user: str, *, r
         if argv:
             try:
                 role = _role(proc, argv)
-            except _READ_ERRORS:
+            except (psutil.AccessDenied, OSError, RuntimeError):
                 role = 'unknown'
             if role is None:
                 return None
@@ -279,7 +357,10 @@ def discover(*, retained: set[Generation], recorded: set[int]) -> set[Generation
         pids = set(psutil.pids())
         if os.getpid() not in pids:
             raise CoverageUnknown
-        for pid in (pids | recorded | {g.pid for g in retained}) - {os.getpid()}:
+        # A witnessed birth is not reclassified by its later argv or files.
+        # Stop selection intentionally does a separate *fresh* observation.
+        witnessed = {g.pid for g in live}
+        for pid in (pids | recorded | {g.pid for g in retained}) - witnessed - {os.getpid()}:
             generation = _observe(pid, recorded, home, user)
             if generation is not None:
                 live.add(generation)

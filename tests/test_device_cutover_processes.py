@@ -11,6 +11,7 @@ import psutil
 import pytest
 
 from config import paths
+from tests.fixtures.device_handoff_entry import prior_install
 from vibe import device_cutover_processes as inventory
 from vibe import runtime
 
@@ -21,8 +22,7 @@ def test_unrecorded_process_of_aliased_home_remains_until_os_exit(tmp_path, monk
     home.mkdir(exist_ok=True, parents=True)
     alias = tmp_path / 'alias'
     alias.symlink_to(home, target_is_directory=True)
-    pkg = tmp_path / 'vibe'
-    pkg.mkdir()
+    pkg = prior_install(tmp_path)
     (pkg / '__init__.py').touch()
     wait = 'import sys; print("ready", flush=True); sys.stdin.readline()'
     (pkg / 'ui_server.py').write_text('def run_ui_server(*args):\n    ' + wait + '\n')
@@ -59,12 +59,52 @@ def test_unrecorded_process_of_aliased_home_remains_until_os_exit(tmp_path, monk
         # Publication disappeared and the next enumeration omitted P. Still
         # wait for its exact retained execution, not merely its lock or port.
         pids.remove(p.pid)
+        # Its entry can cease to be recognizable after the original witness.
+        with monkeypatch.context() as m:
+            m.setattr(psutil.Process, 'cmdline', lambda self: ['python', '-m', 'unrelated'])
+            assert p.pid in {g.pid for g in inventory.discover(retained=live, recorded=set())}
         prior.stdin.close()
         prior.wait(timeout=5)
         assert {item.pid for item in inventory.discover(retained=live, recorded=set())} == {p.pid}
         p.stdin.close()
         p.wait(timeout=5)
         assert not inventory.discover(retained=live, recorded=set())
+
+
+@pytest.mark.parametrize('failure', ['cwd', 'replaced', 'unresolved-module', 'unresolved-ui'])
+def test_plausible_live_execution_with_unproved_origin_never_becomes_a_stop_target(tmp_path, monkeypatch, failure):
+    import time
+    from types import SimpleNamespace
+
+    home = paths.get_vibe_remote_dir()
+    home.mkdir(parents=True, exist_ok=True)
+    pkg = prior_install(tmp_path)
+    file = pkg/'service_main.py'
+    file.touch()
+    monkeypatch.chdir(pkg)
+    born = time.time()
+    if failure == 'replaced':
+        new = pkg/'new'
+        new.write_text('# different program')
+        new.replace(file)
+        assert file.stat().st_ctime > born
+    argv = ['python', 'service_main.py']
+    if failure.startswith('unresolved-'):
+        argv = (['python', '-Im', 'vibe.service_main'] if failure == 'unresolved-module' else
+                ['python', '-Ic', 'from vibe.ui_server import run_ui_server; run_ui_server()'])
+    def cwd():
+        if failure == 'cwd':
+            raise psutil.AccessDenied(os.getpid())
+        return str(pkg)
+    proc = SimpleNamespace(pid=os.getpid(), create_time=lambda: born, cmdline=lambda: argv, cwd=cwd,
+                           status=lambda: psutil.STATUS_SLEEPING, environ=lambda: {'AVIBE_HOME': str(home)},
+                           username=lambda: 'test-user')
+    monkeypatch.setattr(psutil, 'Process', lambda _: proc)
+    monkeypatch.setattr(runtime, 'process_start_token', lambda _: 'stable-birth')
+    # Use an actual test-owned cwd/root, no host census. Even a published PID
+    # cannot upgrade incomplete entry evidence into an affirmative stop role.
+    with pytest.raises(inventory.CoverageUnknown):
+        inventory._observe(proc.pid, {proc.pid}, home.stat(), 'test-user')
 
 
 def test_only_plausible_unresolvable_process_blocks(monkeypatch, tmp_path):

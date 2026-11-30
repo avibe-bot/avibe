@@ -92,12 +92,15 @@ def prepare_sqlite_state(config: Any):
 
 @contextmanager
 def _shipping_preparation():
-    from vibe.device_cutover_handoff import storage_start
+    from vibe.device_cutover_handoff import PartialCutDeferred, RegistryUnknown, storage_start
 
     with storage_start() as outcome:
+        # Even config/bootstrap must not start DB-backed work on a refused home.
+        if isinstance(outcome, (PartialCutDeferred, RegistryUnknown)):
+            outcome.before_preparation()
+
         def prepare(config):
-            if outcome is not None:  # A validated, already-paired home owes no cut.
-                outcome.before_preparation()
+            outcome.before_preparation()
             return prepare_sqlite_state(config)
         yield prepare
 
@@ -332,7 +335,10 @@ def main():
                         or getattr(controller, "service_lock_safe_to_release", True)
                     )
                     if lock_acquired and lock_safe:
-                        release_service_instance_lock()
+                        if device_channel_release.SHIPS_V1:
+                            release_service_instance_lock(verify_owner=True)
+                        else:
+                            release_service_instance_lock()
                 finally:
                     # This is main's exit boundary, not process-exit evidence:
                     # Python may still be joining workers. Keep diagnostics armed.

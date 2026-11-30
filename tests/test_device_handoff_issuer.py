@@ -16,6 +16,7 @@ from config import paths
 from storage import device_cutover as cut, migrations
 from storage.importer import ensure_sqlite_state
 from storage.mobile_store import MobileStore
+from tests.fixtures.device_handoff_entry import prior_install
 from tests.fixtures.device_handoff_graph import cut_graph
 from vibe import device_cutover_handoff as handoff, runtime
 
@@ -118,16 +119,46 @@ raise AssertionError('did not die at the selected boundary')
     root = Path(__file__).resolve().parents[1]
     assert subprocess.run([sys.executable,'-c',code,fault,str(attempt)], cwd=root, env=env, timeout=40).returncode == 71
     expected_phase = {'during-bootstrap': 'initial', 'before-proof': 'predecessor'}.get(fault, 'main')
-    assert handoff.cut_state() == expected_phase
+    with cut_graph(tmp_path/'inspection'):
+        assert handoff.cut_state() == expected_phase
     if fault == 'during-bootstrap':
         assert not paths.get_sqlite_state_path().exists()
-    # private committed. It gets a fresh proof; recovery cannot consume a receipt.
-    pkg = tmp_path/'retiree'/'vibe'
-    pkg.mkdir(parents=True)
+    # With the exact main cut committed, incomplete coverage must refuse even
+    # config/bootstrap, not enter the pre-cut parent or attempt a private open.
+    if fault == 'after-main':
+        import main
+        def incomplete(**_):
+            raise handoff.processes.CoverageUnknown
+        with cut_graph(tmp_path/'deferred'), monkeypatch.context() as m:
+            m.setattr(handoff.processes, 'discover', incomplete)
+            m.setattr(cut, 'verify_sealed_source', lambda **_: pytest.fail('private recovery on deferral'))
+            m.setattr(main, 'prepare_sqlite_state', lambda *_: pytest.fail('ordinary migration on partial cut'))
+            try:
+                with pytest.raises(handoff.DeviceNotReady, match='Partial device storage cut'), main._shipping_preparation():
+                    pytest.fail('partial cut entered service initialization')
+                assert handoff.local_status()['reason'] == 'partial_cut_waiting_for_recovery'
+                assert handoff.cut_state() == 'main'
+            finally:
+                runtime.release_service_instance_lock()
+        # The same receipt with a revision this binary does not support proves
+        # neither a usable main schema nor a verified partial cut.
+        with monkeypatch.context() as m:
+            m.setattr(handoff.processes, 'discover', lambda **_: pytest.fail('issued on an unrecognized stamp'))
+            m.setattr(handoff, '_active_supervisor', lambda: None)
+            from core import device_channel_release
+            m.setattr(device_channel_release, 'SHIPS_V1', True)
+            try:
+                with pytest.raises(handoff.InvalidCutoverState), main._shipping_preparation():
+                    pytest.fail('unknown registry entered service initialization')
+                assert handoff.local_status()['reason'] == 'registry_phase_unknown'
+            finally:
+                runtime.release_service_instance_lock()
+    # Recovery always gets a fresh proof; it cannot consume a receipt.
+    pkg = prior_install(tmp_path/'retiree')
     (pkg/'__init__.py').touch()
     (pkg/'ui_server.py').write_text('def run_ui_server():\n    pass\n')
     with subprocess.Popen([sys.executable,'-c', 'from vibe.ui_server import run_ui_server; '
-                           'import sys; print("draining", flush=True); sys.stdin.readline()'],
+                           'run_ui_server(); import sys; print("draining", flush=True); sys.stdin.readline()'],
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, cwd=pkg.parent, env=env) as p:
         monkeypatch.setattr(handoff.processes.psutil, 'pids', lambda: [p.pid,os.getpid()])
         assert p.stdout.readline().strip() == 'draining'

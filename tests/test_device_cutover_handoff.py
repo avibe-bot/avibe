@@ -14,6 +14,7 @@ from types import SimpleNamespace
 import pytest
 
 from config import paths
+from tests.fixtures.device_handoff_entry import prior_install
 from vibe import device_cutover_handoff as handoff, runtime
 
 pytestmark = pytest.mark.no_sqlite_template
@@ -31,8 +32,7 @@ def test_startup_classifies_authoritative_registry_without_creating_a_private_st
     assert not db_path.exists()
     db_path.parent.mkdir(exist_ok=True, parents=True)
     db_path.write_bytes(b'')
-    with pytest.raises(handoff.InvalidCutoverState):
-        handoff.cut_state()
+    assert handoff.cut_state() == 'uninitialized'
     with closing(sqlite3.connect(db_path)) as db:
         db.execute('CREATE TABLE state_meta(key TEXT PRIMARY KEY, value_json TEXT)')
         db.execute("INSERT INTO state_meta VALUES('compatibility_epoch', '3')")
@@ -50,8 +50,10 @@ def test_startup_classifies_authoritative_registry_without_creating_a_private_st
         record = {'phase': 'main', 'cut': 'ab'*16, 'main_file': [info.st_dev,info.st_ino], 'file': None}
         db.execute("UPDATE state_meta SET value_json=? WHERE key='device.storage.cut.v1'", (json.dumps(record),))
         db.commit()
-        assert handoff.cut_state() == 'main'
         db.execute('CREATE TABLE alembic_version(version_num TEXT PRIMARY KEY)')
+        db.commit()
+        with pytest.raises(handoff.InvalidCutoverState):
+            handoff.cut_state()  # A receipt without the exact stamp and sealed tables is not a partial cut.
         db.execute("DELETE FROM state_meta WHERE key='compatibility_epoch'")
         db.commit()
         with pytest.raises(handoff.InvalidCutoverState):
@@ -66,7 +68,7 @@ def test_cannot_enter_storage_behind_an_inaccessible_predecessor(monkeypatch):
     monkeypatch.setattr(handoff.admission, 'CutoverAdmissionGuard', lambda *_: pytest.fail('issued before exit'))
     try:
         with handoff.storage_start() as outcome:
-            assert outcome == handoff.DeviceDeferred('coverage_unknown')
+            assert outcome == handoff.PreCutDeferred('coverage_unknown')
             assert runtime.current_process_owns_service_instance()
             with runtime.ui_start_exclusion(timeout_seconds=0), pytest.raises(handoff.DeviceNotReady):
                 handoff.current_guard()
@@ -79,13 +81,13 @@ def test_cannot_enter_storage_behind_an_inaccessible_predecessor(monkeypatch):
     assert not paths.get_sqlite_state_path().exists()
 
 
-@pytest.mark.parametrize('as_module', [False, True], ids=['options-script', 'options-module'])
-def test_prior_service_worker_outlives_released_lock_and_missing_record(monkeypatch, tmp_path, as_module):
+@pytest.mark.parametrize('shape', ['script', 'relative', 'directory-alias', 'module', 'checkout'])
+def test_prior_service_worker_outlives_released_lock_and_missing_record(monkeypatch, tmp_path, shape):
     # The worker owns no record when the new startup takes service.lock. Only
     # an inert test-owned process runs; no controller or listener is started.
     monkeypatch.setenv('AVIBE_HOME', str(tmp_path / 'instance'))
-    script = tmp_path / 'released' / 'vibe' / 'service_main.py'
-    script.parent.mkdir(parents=True)
+    pkg = prior_install(tmp_path / 'released')
+    script = pkg.parent/'main.py' if shape == 'checkout' else pkg/'service_main.py'
     script.write_text('''from vibe import runtime
 import sys
 runtime.acquire_service_instance_lock()
@@ -98,10 +100,20 @@ sys.stdin.readline()
     root = Path(__file__).resolve().parents[1]
     env = {key: os.environ[key] for key in ('PATH', 'HOME', 'SYSTEMROOT', 'AVIBE_HOME') if key in os.environ}
     # A tiny module overlay runs only this worker, never the real service main.
-    (script.parent/'__init__.py').write_text('from pkgutil import extend_path\n__path__ = extend_path(__path__, __name__)\n')
-    entry = ['-u', '-m', 'vibe.service_main'] if as_module else ['-BsO', '-X', 'utf8', str(script)]
+    (pkg/'__init__.py').write_text('from pkgutil import extend_path\n__path__ = extend_path(__path__, __name__)\n')
+    cwd = pkg.parent
+    arg = str(script)
+    if shape == 'relative':
+        cwd = pkg/'subdir'
+        cwd.mkdir()
+        arg = '../service_main.py'
+    elif shape == 'directory-alias':
+        alias = tmp_path/'active-package'
+        alias.symlink_to(pkg, target_is_directory=True)
+        arg = str(alias/script.name)
+    entry = ['-u', '-m', 'vibe.service_main'] if shape == 'module' else ['-BsO', '-X', 'utf8', arg]
     with subprocess.Popen([sys.executable, *entry], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
-                          cwd=script.parent.parent, env={**env, 'PYTHONPATH': str(root)}) as child:
+                          cwd=cwd, env={**env, 'PYTHONPATH': str(root)}) as child:
         try:
             assert child.stdout.readline().strip() == 'held'
             assert {g.pid for g in handoff.previous_service()} == {child.pid}
@@ -175,8 +187,8 @@ def test_contended_start_rechecks_state_in_canonical_lock_order(monkeypatch):
             entered.set()
             assert released.wait(5)
     release_service = runtime.release_service_instance_lock
-    def release_before_waiting():
-        release_service()
+    def release_before_waiting(**kw):
+        release_service(**kw)
         released.set()
     monkeypatch.setattr(runtime, 'release_service_instance_lock', release_before_waiting)
     with ThreadPoolExecutor(1) as pool:
@@ -218,7 +230,7 @@ def test_active_job_waits_for_known_retiree_not_a_respawning_source(monkeypatch,
     try:
         if unknown:
             with handoff.storage_start() as outcome:
-                assert outcome == handoff.DeviceDeferred('coverage_unknown')
+                assert outcome == handoff.PreCutDeferred('coverage_unknown')
                 with pytest.raises(handoff.DeviceNotReady):
                     handoff.current_guard()
             assert handoff.local_status()['reason'] == 'coverage_unknown'
@@ -359,7 +371,7 @@ def test_direct_candidate_abandons_gate_before_request_and_never_uses_stop_recei
     monkeypatch.setattr(supervisor, 'schedule_restart', schedule)
     try:
         with handoff.storage_start() as outcome:
-            assert outcome == handoff.DeviceDeferred('waiting_for_previous_ui')
+            assert outcome == handoff.PreCutDeferred('waiting_for_previous_ui')
             assert runtime.current_process_owns_service_instance()
             with pytest.raises(handoff.DeviceNotReady):
                 handoff.current_guard()

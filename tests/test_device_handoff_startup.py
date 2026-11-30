@@ -12,6 +12,7 @@ import pytest
 
 from config import paths
 from core import device_channel_release
+from tests.fixtures.device_handoff_entry import prior_install
 from vibe import device_cutover_handoff as handoff, runtime
 
 pytestmark = pytest.mark.no_sqlite_template
@@ -25,8 +26,146 @@ pytestmark = pytest.mark.no_sqlite_template
     (['tool.py', '-c', 'from vibe.ui_server import run_ui_server; run_ui_server()'], None),
     (['-c', 'pass', '/some/vibe/service_main.py'], None),
 ])
-def test_entry_boundary(flags, role):
-    assert handoff.processes._role(None, ['python', *flags]) == role
+def test_entry_boundary(flags, role, tmp_path, monkeypatch):
+    pkg = prior_install(tmp_path)
+    for name in ('__init__.py', 'service_main.py', 'ui_server.py'):
+        (pkg/name).touch()
+    (tmp_path/'tool.py').touch()
+    # This is a synthetic observation, not the candidate's interpreter state.
+    proc = SimpleNamespace(pid=os.getpid(), cwd=lambda: str(tmp_path), environ=lambda: {},
+                           create_time=lambda: float('inf'))
+    monkeypatch.chdir(tmp_path)  # /proc/<pid>/cwd on Linux must agree.
+    assert handoff.processes._role(proc, ['python', *flags]) == role
+
+
+def test_hot_registry_with_incomplete_coverage_is_not_pre_cut_or_partial(tmp_path, monkeypatch):
+    import main
+    from tests.test_migration_space import _crashed_database, protected_bytes
+
+    crashed = _crashed_database(tmp_path, wal=False)
+    monkeypatch.setattr(paths, 'get_sqlite_state_path', lambda: crashed)
+    monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
+    def incomplete(**_):
+        raise handoff.processes.CoverageUnknown
+    monkeypatch.setattr(handoff.processes, 'discover', incomplete)
+    before = protected_bytes(crashed)
+    assert handoff.cut_state() == 'registry_recovery'
+    try:
+        with pytest.raises(handoff.InvalidCutoverState), main._shipping_preparation():
+            pytest.fail('a hot journal admitted ordinary preparation')
+        assert handoff.local_status()['reason'] == 'registry_phase_unknown'
+        assert protected_bytes(crashed) == before
+    finally:
+        runtime.release_service_instance_lock()
+
+
+def test_deferred_first_create_death_resumes_real_preparation_in_place(tmp_path, monkeypatch):
+    import main
+    from tests.test_device_health_release_compat import phone_env
+
+    home = tmp_path/'first-create'
+    home.mkdir()
+    env = phone_env(home)
+    monkeypatch.setenv('AVIBE_HOME', env['AVIBE_HOME'])
+    code = '''
+from types import SimpleNamespace
+import os, main
+from sqlalchemy import event
+from sqlalchemy.engine import Engine
+from core import device_channel_release
+from vibe import device_cutover_handoff as h
+device_channel_release.SHIPS_V1 = True
+def incomplete(**_): raise h.processes.CoverageUnknown
+h.processes.discover = incomplete
+@event.listens_for(Engine, 'after_cursor_execute')
+def die(conn, cursor, sql, *rest):
+    if sql.lstrip().upper().startswith('CREATE TABLE'):
+        os._exit(71)
+with main._shipping_preparation() as prepare:
+    prepare(SimpleNamespace(platform='avibe'))
+'''
+    result = subprocess.run([sys.executable, '-c', code], env=env, cwd=Path(__file__).resolve().parents[1], timeout=30)
+    assert result.returncode == 71
+    path = paths.get_sqlite_state_path()
+    before = path.stat()
+    assert before.st_size > 0
+    with closing(sqlite3.connect(path.as_uri()+'?mode=ro', uri=True)) as db:
+        assert db.execute('SELECT version_num FROM alembic_version').fetchall() == []
+    assert handoff.cut_state() == 'uninitialized'
+    monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
+    monkeypatch.setattr(handoff.processes, 'discover', lambda **_: pytest.fail('not a cut admission'))
+    try:
+        with main._shipping_preparation() as prepare:
+            assert prepare(SimpleNamespace(platform='avibe')).db_path == path
+        assert os.path.samestat(before, path.stat())
+        assert handoff.cut_state() == 'predecessor'
+    finally:
+        runtime.release_service_instance_lock()
+
+
+@pytest.mark.parametrize('when', ['in-census', 'before-repair', 'after-repair'])
+def test_lost_physical_service_lock_refuses_start_and_preserves_successor(monkeypatch, when):
+    import main
+
+    monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
+    lock = runtime.get_service_lock_path()
+    pid = paths.get_runtime_pid_path()
+    def replace():
+        lock.rename(lock.with_suffix('.displaced'))
+        lock.write_text('successor-generation')
+        pid.write_text('900001')
+    def incomplete(**_):
+        if when == 'in-census':
+            replace()
+        raise handoff.processes.CoverageUnknown
+    monkeypatch.setattr(handoff.processes, 'discover', incomplete)
+    def repair(_):
+        assert when == 'after-repair'
+        replace()
+    monkeypatch.setattr(main, 'prepare_sqlite_state', repair)
+    try:
+        with pytest.raises(runtime.ServiceAlreadyRunningError), main._shipping_preparation() as prepare:
+            if when == 'before-repair':
+                replace()
+            prepare(SimpleNamespace(platform='avibe'))
+        assert not runtime.current_process_owns_service_instance()
+    finally:
+        runtime.release_service_instance_lock(verify_owner=True)
+    assert pid.read_text() == '900001' and lock.read_text() == 'successor-generation'
+    assert not paths.get_sqlite_state_path().exists()
+
+
+def test_busy_installer_does_not_seed_or_hold_up_deferred_service(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+    from vibe import restart_supervisor as supervisor, upgrade
+
+    monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
+    old = handoff.processes.Generation(700000, 'released', 'ui')
+    monkeypatch.setattr(handoff.processes, 'discover', lambda **_: {old})
+    monkeypatch.setattr(handoff.processes, 'has_listener', lambda _: True)
+    monkeypatch.setattr(handoff, '_active_supervisor', lambda: None)
+    monkeypatch.setattr(supervisor, 'outside_desktop_session', lambda: False)
+    monkeypatch.setattr(supervisor, '_schedule_restart_locked', lambda **_: pytest.fail('seeded while installing'))
+    acquired, done = threading.Event(), threading.Event()
+    def install():
+        with upgrade.atomic_upgrade_lock():
+            acquired.set()
+            assert done.wait(3), 'candidate waited on the installer'
+    with ThreadPoolExecutor(1) as pool:
+        installing = pool.submit(install)
+        try:
+            assert acquired.wait(3)
+            with handoff.storage_start() as outcome:
+                assert outcome == handoff.PreCutDeferred('installer_busy')
+                assert runtime.current_process_owns_service_instance()
+                assert not runtime.get_restart_status_path().exists()
+                with runtime.ui_start_exclusion(timeout_seconds=0):
+                    outcome.before_preparation()
+        finally:
+            done.set()
+            runtime.release_service_instance_lock()
+        installing.result(timeout=3)
 
 
 def test_deferred_preparation_rejects_registered_cut_before_repair(monkeypatch, tmp_path):
@@ -57,8 +196,7 @@ def test_published_child_can_register_while_deferred_service_prepares_and_runs(m
     monkeypatch.setattr(handoff, '_active_supervisor', lambda: {'stage_durations': {'wait_service_lock_release_seconds': 0}})
     # A released supervisor published the child immediately after service spawn.
     # This child uses the real registration lock, but never constructs a server.
-    pkg = tmp_path/'vibe'
-    pkg.mkdir()
+    pkg = prior_install(tmp_path)
     (pkg/'__init__.py').write_text('from pkgutil import extend_path\n__path__=extend_path(__path__,__name__)\n')
     (pkg/'ui_server.py').write_text('from vibe.runtime import register_ui_start as run_ui_server\n')
     env = {k: os.environ[k] for k in ('HOME', 'AVIBE_HOME', 'PATH')}
@@ -166,7 +304,7 @@ def test_unpublished_ui_never_turns_timeout_into_permission(monkeypatch, serving
     monkeypatch.setattr(supervisor, 'schedule_restart', lambda **kw: restarts.append(kw))
     try:
         with handoff.storage_start() as outcome:
-            assert outcome == handoff.DeviceDeferred('waiting_for_previous_ui')
+            assert outcome == handoff.PreCutDeferred('waiting_for_previous_ui')
             with runtime.ui_start_exclusion(timeout_seconds=0), pytest.raises(handoff.DeviceNotReady):
                 handoff.current_guard()
             assert not paths.get_sqlite_state_path().exists()

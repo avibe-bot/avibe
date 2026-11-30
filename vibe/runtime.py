@@ -702,7 +702,7 @@ def service_borrow_is_live(token: object) -> bool:
             and handle.owner == (os.getpid(), threading.current_thread()) and current_process_owns_service_instance())
 
 
-def release_service_instance_lock() -> None:
+def release_service_instance_lock(*, verify_owner: bool = False) -> None:
     global _SERVICE_INSTANCE_LOCK_HANDLE, _SERVICE_INSTANCE_LOCK_OWNER_PID, _PENDING_SQLITE_BACKUP_READINESS
     lock_file = _SERVICE_INSTANCE_LOCK_HANDLE
     # Test the very object this call would release. There is no mutable
@@ -712,9 +712,14 @@ def release_service_instance_lock() -> None:
     _PENDING_SQLITE_BACKUP_READINESS = None
     if lock_file is None:
         return
+    remove_records = not verify_owner or current_process_owns_service_instance()
     _SERVICE_INSTANCE_LOCK_HANDLE = None
     _SERVICE_INSTANCE_LOCK_OWNER_PID = None
     try:
+        if not remove_records:
+            # The pathname may already belong to a successor. Close only our
+            # original descriptor; neither of the current records is ours.
+            return
         try:
             paths.get_runtime_pid_path().unlink(missing_ok=True)
         except OSError:
