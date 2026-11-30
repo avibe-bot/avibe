@@ -11,18 +11,17 @@ from config.v2_config import V2Config
 from core import device_channel_release
 from core.handlers import devices, device_schedule as schedule, device_health_service as health, device_health_transaction as tx
 from core.mobile_health_contract import MobileError
-from storage import device_channel_registry as links, device_cutover as cut, device_legacy_attach as legacy
-from storage import device_legacy_health as index, device_legacy_notice as notice, mobile_health_history as history
+from storage import device_channel_registry as links, device_cutover as cut
+from storage import mobile_health_history as history
 from storage.db import get_cached_sqlite_engine
 from storage.importer import ensure_sqlite_state
 from storage.mobile_store import mobile_store_path
 from tests.fixtures.sealed_health_guards import guard_released_calls
 from tests.test_device_channel_service import candidate
-from tests.test_device_cutover import main_seal
+from tests.test_device_cutover import main_seal, service, verified as guarded_source  # noqa: F401
 from tests.test_device_health_cleanup import pair_health_install, phone
 from tests.test_device_health_release_compat import run_phone, source as released_source
 from tests.test_mobile_health import upload_payload
-from vibe import runtime
 from vibe.authorization import AuthorizationContext
 
 
@@ -39,7 +38,9 @@ def private_digest(store):
 
 
 @pytest.mark.parametrize('variant', ['pair','pair-signed-null'])
-def test_signed_first_link_carries_actual_tagged_receipt(tmp_path,monkeypatch,variant):
+def test_signed_first_link_carries_actual_tagged_receipt(tmp_path,monkeypatch,variant,request):
+    legacy = pytest.importorskip('storage.device_legacy_attach', reason='composed upgrade case requires S1b')
+    from storage import device_legacy_health as index, device_legacy_notice as notice
     producer, home = tmp_path/'producer', tmp_path/'released'
     producer.mkdir(); home.mkdir(mode=0o700)
     run_phone(released_source('v3.2.9', producer),home,variant)
@@ -58,12 +59,12 @@ def test_signed_first_link_carries_actual_tagged_receipt(tmp_path,monkeypatch,va
     who = AuthorizationContext(is_remote=True,subject=viewer[1],instance_id=cfg.remote_access.vibe_cloud.instance_id,
                                instance_role='owner',instance_kind='personal')
     ctx = schedule.Invocation(None,who)
-    runtime.acquire_service_instance_lock()
-    try:
-        main_seal(); verified = cut.verify_sealed_source()
+    # Acquire the landed guard only after the tagged process exits and its home is selected.
+    with request.getfixturevalue('service'):
+        main_seal(); verified = guarded_source()
         engine=get_cached_sqlite_engine(); store=verified.mobile_store()
         monkeypatch.setattr(device_channel_release,'SHIPS_V1',True)
-        guard_released_calls(monkeypatch)
+        guard_released_calls(monkeypatch, root_erase=True)
         writer=tx.private_writer
         monkeypatch.setattr(tx,'private_writer',lambda reg,*a,**kw:writer(reg,*a,**kw,source=cut.open_paired_source(reg)))
         legacy.prepare(verified,engine,0)
@@ -101,6 +102,12 @@ def test_signed_first_link_carries_actual_tagged_receipt(tmp_path,monkeypatch,va
         new,challenge=candidate()
         code=devices.issue_link(viewer,who.instance_id,{'challenge':challenge})['code']
         assert devices.redeem_link({'code':code,'credential':new},old['credential'])['device_id']==did
+        # Before manifest/upload: the first signed link itself published the grant.
+        # No separate consent code or Health connect request was issued.
+        with engine.connect() as reg:
+            assert not reg.scalar(select(links.codes.c.kind).where(links.codes.c.kind == 'consent'))
+        with store.transaction(read_only=True) as db:
+            assert not db.execute("SELECT 1 FROM channel_requests WHERE operation='health.connect'").fetchone()
         manifest=devices.report_manifest(new,{'contract':1,'app_version':'1','os_version':'1','timezone':'UTC',
                                              'capabilities':{'health':'available'}})
         gid=manifest['grant_id']
@@ -119,5 +126,60 @@ def test_signed_first_link_carries_actual_tagged_receipt(tmp_path,monkeypatch,va
         ack=devices.upload_health_days(new,dict(payload,stream='recent',grant_id=gid))
         assert (ack['accepted_seq'],ack['grant_id'])==(21,gid)
         assert values()==[{'count':987654321},{'count':42}]
-    finally:
-        runtime.release_service_instance_lock()
+        # Exercise both paths, not merely a successful read while the optional cache is empty.
+        from core.handlers import mobile_health
+        from storage import mobile_read_proof as proof
+        mobile_health.maintenance_pass(None, check_eligibility=True, open_source=cut.open_paired_source)
+        assert proof._slot()['health']['device'] == mid
+        with monkeypatch.context() as patch:
+            patch.setattr(devices, '_live_transaction', lambda *a,**kw:pytest.fail('cache hit fell back to live'))
+            assert values()==[{'count':987654321},{'count':42}]
+        proof._path().unlink()
+        # A successful staged reduction is not authority to append an audit. Deny the
+        # proposal read only inside the actual release snapshot and check for rollback.
+        from storage.mobile_store import MobileStore
+        release_snapshot = MobileStore._release_snapshot
+        denied = []
+        def final_snapshot(db, version, admission):
+            def fail_proposal(action, table, column, *_):
+                if action == sqlite3.SQLITE_READ and table == 'channel_health_proposals' and column == 'applied':
+                    denied.append(True)
+                    return sqlite3.SQLITE_DENY
+                return sqlite3.SQLITE_OK
+            db.set_authorizer(fail_proposal)
+            try:
+                return release_snapshot(db,version,admission)
+            finally:
+                db.set_authorizer(None)
+        before_refusal = private_digest(store)
+        with monkeypatch.context() as patch:
+            patch.setattr(MobileStore,'_release_snapshot',staticmethod(final_snapshot))
+            with pytest.raises(MobileError,match='private_storage_unavailable'):
+                values()
+        assert denied and private_digest(store) == before_refusal
+        assert values()==[{'count':987654321},{'count':42}]
+        with store.transaction(read_only=True) as db:
+            saved = evidence(db,mid)[1]
+        if variant == 'pair':
+            assert health.disconnect(ctx, device=did, open_source=cut.open_paired_source)['disconnected']
+        else:
+            from core.handlers import device_schedule_recovery as recovery
+            from storage import device_health_retirement as retire
+            # Commit only the main revocation. The actual worker must finish this
+            # grant's journal, without an interactive caller or a released writer.
+            with devices._live_transaction() as (reg,owner,now,_):
+                links.revoke(reg,links.links.c.grant_id == gid,now)
+                assert retire.cleanup_due(reg)
+            with store.transaction(read_only=True) as db:
+                assert db.execute('SELECT revoked_at FROM devices WHERE id=?',(mid,)).fetchone()[0] is None
+            recovery.recover(None,open_source=cut.open_paired_source)
+            with engine.connect() as reg:
+                assert not retire.cleanup_due(reg)
+        with store.transaction(read_only=True) as db:
+            assert db.execute('SELECT revoked_at FROM devices WHERE id=?',(mid,)).fetchone()[0]
+            assert evidence(db,mid)[1] == saved
+        with pytest.raises(MobileError,match='not_connected'):
+            health.read(ctx,['steps'],period='today',open_source=cut.open_paired_source)
+        assert health.erase(ctx,open_source=cut.open_paired_source)=={'purged':True}
+        with store.transaction(read_only=True) as db:
+            assert evidence(db,mid)[1] == () and evidence(db,mid)[0][-1] == 0

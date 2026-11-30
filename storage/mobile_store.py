@@ -1172,7 +1172,7 @@ class MobileStore:
                             from zoneinfo import ZoneInfo
                             today = datetime.fromisoformat(_now()).astimezone(ZoneInfo(zone)).date()
                         else:
-                            today = self._device_today(conn, device)
+                            today = self._calendar_today(conn) if selection is None else self._device_today(conn, device)
                         start, end = window(today)
                     first, last = day(start), day(end)
                     selected = health_reads.grouping(by, (last - first).days + 1)

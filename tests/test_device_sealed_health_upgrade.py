@@ -12,7 +12,7 @@ from config.v2_config import V2Config
 from core import device_channel_release
 from core.handlers import device_schedule as schedule, devices, device_health_service as health, device_health_transaction as tx
 from core.mobile_health_contract import MobileError
-from storage import device_health_source as sources, device_legacy_attach as legacy, device_legacy_health as index
+from storage import device_health_source as sources
 from storage import device_cutover as cut
 from storage.db import get_cached_sqlite_engine
 from storage.importer import ensure_sqlite_state
@@ -21,14 +21,15 @@ from tests.test_device_channel_schedule_flow import create as create_alarm
 from tests.test_device_health_cleanup import pair_health_install, phone
 from tests.test_device_health_consent import Phone
 from tests.test_device_health_release_compat import run_phone, source as released_source
-from tests.test_device_cutover import main_seal
-from vibe import runtime
+from tests.test_device_cutover import main_seal, service, verified  # noqa: F401
 from vibe.authorization import AuthorizationContext
 
 
 @pytest.mark.parametrize('tag,phase', [('v3.2.9','pair-local'),('gh-v3.2.10rc4','pair-ended')])
 @pytest.mark.parametrize('first', ['alarm','health'])
-def test_first_private_work_without_an_index(tmp_path, monkeypatch, tag, phase, first):
+def test_first_private_work_without_an_index(tmp_path, monkeypatch, tag, phase, first, request):
+    legacy = pytest.importorskip('storage.device_legacy_attach', reason='composed upgrade case requires S1b')
+    from storage import device_legacy_health as index
     from core import inbox_events
     producer, home = tmp_path/'producer', tmp_path/'released-home'
     producer.mkdir(); home.mkdir(mode=0o700)
@@ -46,10 +47,9 @@ def test_first_private_work_without_an_index(tmp_path, monkeypatch, tag, phase, 
     p = Phone(viewer,did,who)
     ctx = schedule.Invocation(None,who)
     engine = get_cached_sqlite_engine()
-    runtime.acquire_service_instance_lock()
-    try:
+    with request.getfixturevalue('service'):
         main_seal()
-        paired = cut.verify_sealed_source()
+        paired = verified()
         guard_released_calls(monkeypatch)
         monkeypatch.setattr(device_channel_release,'SHIPS_V1',True)
         # Wire the real serving resolver at the admitted seams, as the switch will do.
@@ -87,7 +87,26 @@ def test_first_private_work_without_an_index(tmp_path, monkeypatch, tag, phase, 
         def connect():
             result = devices.create_request(ctx,'health.connect',{},device=did)['request']
             claim = p.claim(result['id'])
-            grant = p.consume(claim,['steps'],p.approve(claim,['steps']))
+            approval = p.approve(claim,['steps'])
+            if phase == 'pair-local' and first == 'health':
+                # Change the incumbent generation after its sheet was approved. Even the
+                # same private ID must not let yesterday's approval displace today's producer.
+                from tests.test_device_sealed_health_adopt import private_digest
+                store = paired.mobile_store()
+                with store.transaction() as db:
+                    db.execute('UPDATE devices SET credential_hash=? WHERE id=?',('a'*64,old['device_id']))
+                frozen = private_digest(store)
+                with pytest.raises(MobileError,match='source_changed'):
+                    p.consume(claim,['steps'],approval)
+                assert private_digest(store) == frozen
+                with devices._live_transaction() as (reg,owner,now,_):
+                    assert sources.slot(reg,owner) is None
+                with tx.live_writer() as w:
+                    refreshed = w.display_connect(raw,claim)
+                assert refreshed['display_id'] != claim['display_id'] and refreshed['lease_token'] != claim['lease_token']
+                claim = refreshed
+                approval = p.approve(claim,['steps'])
+            grant = p.consume(claim,['steps'],approval)
             assert p.upload(grant,1,['steps'])['accepted_seq'] == 1
             return grant
         if first=='alarm':
@@ -103,5 +122,3 @@ def test_first_private_work_without_an_index(tmp_path, monkeypatch, tag, phase, 
                 assert db.execute('SELECT revoked_at FROM devices WHERE id=?',(old['device_id'],)).fetchone()[0]
                 assert [tuple(r) for r in db.execute('SELECT device_id,metric,day,item FROM health_days WHERE device_id=?',
                                                      (old['device_id'],))] == days
-    finally:
-        runtime.release_service_instance_lock()

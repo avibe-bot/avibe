@@ -101,6 +101,10 @@ def _live_row(grant, mobile, source):
 
 def _device(db, grant, source=None):
     where, args = _live_row(grant, grant.mobile, source)
+    if source is not None:
+        # Channel uploads and attempt evidence use the id, scope, metrics and sequence;
+        # the stored person label is neither fetched nor consulted.
+        return db.execute('SELECT id,instance_id,metrics,device_seq FROM devices WHERE ' + where, args).fetchone()
     return db.execute('SELECT * FROM devices WHERE ' + where, args).fetchone()
 
 

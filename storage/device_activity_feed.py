@@ -15,8 +15,8 @@ from storage.models import (
     device_activity_events as events,
     device_health_links as links,
     device_schedule_links as schedule_links,
-    system_schedule_operations as ops,
-    system_schedule_attempts as attempts,
+    system_schedule_operations as released_ops,
+    system_schedule_attempts as released_attempts,
 )
 from storage.workbench_sessions_service import get_active_session
 
@@ -58,7 +58,7 @@ def window(cursor, source, quantum, stamp):
     return stamp(ts // quantum * quantum), 2**63 - 1 if ts % quantum or source < src else (key if source == src else 0)
 
 
-def list_page(conn, viewer, context, instance, owner_email, *, limit, raw_cursor, device=None, health_only=False, health_identity=None):
+def list_page(conn, viewer, context, instance, owner_email, *, limit, raw_cursor, device=None, health_only=False, health_identity=None, source=None):
     now = int(time.time())
     live_caller(conn, viewer, now)
     if not 1 <= limit <= 100:
@@ -79,6 +79,13 @@ def list_page(conn, viewer, context, instance, owner_email, *, limit, raw_cursor
         return conn.execute(stmt.order_by(ts.desc(), pk.desc()).limit(limit + 1)).mappings()
 
     if not health_only:
+        ops, attempts = released_ops, released_attempts
+        if source is not None:
+            # The released activity query is read-only. Point it at the two immutable
+            # historical relations; do not recreate names usable by a released writer.
+            from sqlalchemy import column, table
+            from storage.device_cutover import PREFIX
+            ops, attempts = (table(PREFIX + t.name, *(column(c.name, c.type) for c in t.columns)) for t in (ops, attempts))
         stmt = select(events).where(events.c.binding == binding, events.c.at > cutoff)
         if not owner:
             stmt = stmt.where(events.c.subject == subject)
@@ -171,31 +178,37 @@ def list_page(conn, viewer, context, instance, owner_email, *, limit, raw_cursor
     health_scope = health_identity if health_identity is not None else (
         {"id": instance, "owner": owner_email} if instance and owner_email else {}
     )
-    if owner and health_scope and mobile_store_path().exists():
-        # Health is owner-only. Restrict both the proven registry links AND private
+    store = None
+    if owner and health_scope:
+        store = source.existing_store() if source is not None else MobileStore() if mobile_store_path().exists() else None
+    if store is not None:
+        # Keep signed scope and exact registry association even for same-instance days.
         # pairing's actual owner/instance before pagination. An old audit without a
         # proven pairing never gains a device through a guess based on time.
         stmt = select(links.c.mobile_id, links.c.device_id, links.c.linked_at).where(
             links.c.binding == binding, links.c.linked_at.is_not(None)
         )
+        if source is not None:
+            if health_scope.get('id') != instance or not health_scope.get('owner_subject'):
+                raise DeviceError('device_access_forbidden', 403)
+            stmt = stmt.where(links.c.subject == health_scope['owner_subject'])
         if subject:
             stmt = stmt.where(links.c.subject == subject)
         if device:
             stmt = stmt.where(links.c.device_id == device)
         linked = {r.mobile_id: (r.device_id, r.linked_at) for r in conn.execute(stmt)}
         if linked:
-            with MobileStore().transaction() as m:
+            with store.transaction(read_only=source is not None) as m:
                 sql = """WITH proof(mid,linked) AS (SELECT key,value FROM json_each(?))
                     SELECT a.id,a.at,a.device_id,a.metrics,a.from_day,a.to_day,a.session_id FROM accesses a
                     JOIN proof ON proof.mid=a.device_id AND a.at>=proof.linked JOIN devices d ON d.id=a.device_id
-                    WHERE d.instance_id=? AND d.owner_subject IS ? AND (d.owner_subject IS NOT NULL OR d.owner=?) AND a.operation='health.read' AND a.caller!='local' AND a.at>?"""
-                params = [
-                    json.dumps({k: v[1] for k, v in linked.items()}),
-                    health_scope["id"],
-                    health_scope.get("owner_subject"),
-                    health_scope["owner"],
-                    instant(cutoff).isoformat(),
-                ]
+                    WHERE d.instance_id=? """
+                params = [json.dumps({k: v[1] for k, v in linked.items()}), health_scope['id']]
+                if source is None:
+                    sql += 'AND d.owner_subject IS ? AND (d.owner_subject IS NOT NULL OR d.owner=?) '
+                    params.extend((health_scope.get('owner_subject'),health_scope['owner']))
+                sql += "AND a.operation='health.read' AND a.caller!='local' AND a.at>?"
+                params.append(instant(cutoff).isoformat())
                 if cursor:
                     bound, tie = window(cursor, "h", 1, lambda t: instant(t / 1e6).isoformat())
                     sql += " AND (a.at<? OR (a.at=? AND a.id<?))"

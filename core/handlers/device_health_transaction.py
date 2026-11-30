@@ -10,6 +10,7 @@ from core.handlers.device_schedule import _incarnation
 from core.handlers.devices import _existing_store, _live_transaction
 from core.mobile_health_contract import MobileError
 from storage import device_channel_registry as registry, device_health_source as sources, device_request_store as queue
+from storage.device_cutover_admission import CutoverNotReady
 from storage.device_health_consent import _HealthWriter
 from vibe.connection_settings import suspend_elapsed
 
@@ -54,7 +55,7 @@ def private_writer(reg, owner, *, started, attachment=None, token=None, receipt=
 
 
 @contextmanager
-def live_writer(*, attachment=None, token=None, callback=False, upload=None, receipt=None, observation=None):
+def live_writer(*, attachment=None, token=None, callback=False, upload=None, receipt=None, observation=None, open_source=None):
     """Caller preflights credentials locally. Only a committed change may wake consumers."""
     try:
         if observation is None:
@@ -70,9 +71,11 @@ def live_writer(*, attachment=None, token=None, callback=False, upload=None, rec
                     # A never-granted link has no reason to have a private store.
                     # Establish retirement from the registry, not a missing file.
                     sources.exact(reg, owner, row, upload.get('grant_id'), now)
-            with private_writer(reg, owner, attachment=attachment, started=started, token=token, receipt=receipt) as w:
+            from storage.device_health_retirement import paired
+            selected = {'source': paired(reg, open_source)} if open_source is not None else {}
+            with private_writer(reg, owner, attachment=attachment, started=started, token=token, receipt=receipt, **selected) as w:
                 yield w
-    except (sqlite3.Error, OSError):
+    except (sqlite3.Error, OSError, CutoverNotReady):
         raise MobileError('private_storage_unavailable', 503) from None
     except SQLAlchemyError:
         raise MobileError('registry_unavailable', 503) from None

@@ -237,7 +237,10 @@ def _link_key(owner, row):
 
 def legacy_device(reg, private, owner, old, now, *, allow_ended=False, source=None):
     """Classify the indexed row, never substitute an older surviving enrollment."""
-    row = private.execute('SELECT * FROM devices WHERE id=?',(old['mobile'],)).fetchone()
+    if source is None:
+        source = getattr(private, 'paired_source', None)
+    columns = '*' if source is None else 'id,instance_id,credential_hash,last_seen,metrics,revoked_at,device_seq'
+    row = private.execute(f'SELECT {columns} FROM devices WHERE id=?',(old['mobile'],)).fetchone()
     if reg.scalar(select(owner_checks.c.mobile_id).where(owner_checks.c.mobile_id == old['mobile'])):
         raise MobileError('instance_eligibility_unavailable', 503)
     if (not row or (row['instance_id'], row['credential_hash']) != (owner.instance, old['digest'])

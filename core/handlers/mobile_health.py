@@ -316,7 +316,16 @@ def deliver_callbacks(store: MobileStore, request_store) -> bool:
     return bool(callbacks)
 
 
-def maintenance_pass(request_store, *, check_eligibility: bool = False) -> bool:
+def maintenance_pass(request_store, *, check_eligibility: bool = False, open_source=None) -> bool:
+    if open_source is not None:
+        # No released GC, callback sender or person reconciliation past the seal.
+        # The new queue and cut notices have their own recovery lifecycles.
+        if check_eligibility:
+            from core import device_channel_release
+            from storage.device_link_read_proof import coordinated_refresh
+            if device_channel_release.SHIPS_V1:
+                coordinated_refresh(None, periodic=True, open_source=open_source)
+        return False
     path = mobile_store_path()
     if not path.exists():
         publish_mobile_schedule_changed()  # Store removed outside the normal revoke flow.

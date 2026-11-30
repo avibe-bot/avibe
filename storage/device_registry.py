@@ -591,7 +591,7 @@ def revoke_sid(conn, sid, expiry, now):
 
 
 def sign_out(binding, subject, *, owner, caller, device_id, now, lifetime, host_epoch=None, delegate=False, receipt_scope=None,
-             prepare=None, by_owner=False, retired_channel_devices=None):
+             prepare=None, by_owner=False, retired_channel_devices=None, open_source=None):
     """One atomic selection + revocation; None device means the caller's bulk scope.
 
     ``prepare(conn)`` runs first inside the same transaction, while the rows this
@@ -717,5 +717,6 @@ def sign_out(binding, subject, *, owner, caller, device_id, now, lifetime, host_
         prune(conn, now)
     if retired_channel_devices is not None:
         retired_channel_devices.update(row['device_id'] for row in retired)
-    deferred = device_health_registry.finish_pending(get_cached_sqlite_engine(), pending)
+    selection = {'open_source': open_source} if open_source is not None else {}
+    deferred = device_health_registry.finish_pending(get_cached_sqlite_engine(), pending, **selection)
     return ids, visible_count, results, deferred

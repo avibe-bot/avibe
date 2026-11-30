@@ -12,7 +12,8 @@ import time
 
 from core.mobile_health_authority import require_health_command_authority
 from core.mobile_health_contract import MobileError
-from storage import device_channel_registry as registry, device_health_source as sources
+from storage import device_channel_registry as registry, device_health_data as data, device_health_source as sources
+from storage import device_request_store as queue
 
 
 def unavailable():
@@ -56,7 +57,8 @@ def local_source(reg, db, owner, src, now):
     if row is None:
         return src
     mid, digest = row['id'], row['credential_hash']
-    if not sources.valid_digest(digest):
+    if not sources.valid_digest(digest) or reg.exec_driver_sql(
+            f'SELECT 1 FROM {registry.digests.name} WHERE digest=? OR adoption_id=? LIMIT 1', (digest,mid)).first():
         # A channel-created row cannot become a legacy source if its grant
         # disappeared or belongs to a different registry generation.
         raise unavailable()
@@ -85,6 +87,21 @@ class Selection:
     source: object
     instance: str
     mobile: str
+    grant: data.Grant | None = None
+    digest: str | None = None
+    queue_id: str | None = None
+    local_stamp: str | None = None
+
+    @classmethod
+    def published(cls, source, reg, producer):
+        """Resolve only the grant from the checked registry row, never one named by a phone."""
+        import json
+        execute = getattr(reg, 'exec_driver_sql', None) or reg.execute
+        marker = execute("SELECT value_json FROM state_meta WHERE key='device_channel_queue_incarnation_v1'").fetchone()
+        if marker is None:
+            raise unavailable()
+        grant = data.Grant(**json.loads(producer['published_identity']))
+        return cls(source, grant.instance, grant.mobile, grant=grant, queue_id=queue.marker_identity(marker[0]))
 
     def status(self, *, proof):
         require_health_command_authority()
@@ -96,9 +113,25 @@ class Selection:
                             max_age=max_age, by=by, proof=proof, window=window, selection=self)
 
     def device(self, db):
+        self.source.mobile_store()._check_transaction(db)
         row = incumbent(db, self.instance, time.time())
-        if row is None or row['id'] != self.mobile:
+        if self.queue_id is not None:
+            queue.require_incarnation(db, self.queue_id)
+        if row is None or row['id'] != self.mobile or (self.digest is not None and row['credential_hash'] != self.digest):
             raise unavailable()
+        if self.local_stamp is not None and self.local_stamp != 'local:' + sources.fingerprint(self.instance,self.mobile,row['credential_hash']):
+            raise unavailable()
+        if self.grant is not None:
+            g = self.grant
+            proposal = db.execute('SELECT * FROM channel_health_proposals WHERE id=? AND identity=? AND applied=1',
+                                  (g.id, g.identity)).fetchone()
+            if not proposal or (g.instance,g.mobile) != (self.instance,self.mobile):
+                raise unavailable()
+            names = data.stored_metrics(proposal['metrics'])
+            if (g.proposal_digest != data._seal(g.id,names,proposal['previous_mobile'],proposal['mode'],proposal['request_id'])
+                    or set(data.stored_metrics(row['metrics'])) != set(names)
+                    or type(row['device_seq']) is not int or row['device_seq'] < 0):
+                raise unavailable()
         return row
 
     def snapshot(self, db, device, name, start, end, history):
