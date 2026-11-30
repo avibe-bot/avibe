@@ -210,39 +210,20 @@ final class DeviceRequestPushTests: XCTestCase {
         XCTAssertEqual(try process(differ).title, "relay title")
     }
 
-    // The instance's own payloads, as `tests/fixtures/device_channel_wire/push_*.json` hold them (#4631);
-    // replace with that directory once it is on master. Health connect has no title or body.
+    /// The instance's own payloads: `tests/fixtures/device_channel_wire/push_*.json`
+    /// (generated from the producer, #4631). Health connect has no title or body.
     func testTheProducersOwnPayloadsRender() throws {
-        let epoch = "750ac853d220ba33ac1eb72f4280cc10", device = "7df2a31cc48c244bc6e3914e103166ecfec5dff3f7fdc07b716a002a93564ccf"
-        let create: [String: Any] = [
-            "body": "Open Avibe on iPhone to handle this request.", "device_id": device,
-            "expires_at": "2026-11-30T13:00:00.000Z", "instance_id": "inst_fixture_001",
-            "intent": [
-                "fire_at": "2026-11-30T13:00:00.000Z", "instance_id": "inst_fixture_001", "kind": "alarm",
-                "link_epoch": epoch, "session_id": "ses_fixture_001", "time_zone": "America/Los_Angeles",
-                "title": "Take medicine",
-            ],
-            "kind": "device.request", "link_epoch": epoch, "operation": "alarm.create",
-            "request_id": "dreq_a72396740f1077fc9b24c27f507c6ea3", "tag": "device:dreq_a72396740f1077fc9b24c27f507c6ea3",
-            "title": "Avibe",
-        ]
-        let cancel: [String: Any] = [
-            "body": "Open Avibe on iPhone to handle this request.", "device_id": device,
-            "expires_at": "2026-12-01T12:00:00.000Z", "instance_id": "inst_fixture_001", "kind": "device.request",
-            "link_epoch": epoch, "operation": "alarm.cancel", "request_id": "dreq_605c9971927ab492cd542f55919bc94a",
-            "tag": "device:dreq_605c9971927ab492cd542f55919bc94a", "title": "Avibe",
-        ]
-        let health: [String: Any] = [
-            "device_id": device, "expires_at": "2026-12-01T12:00:00.000Z", "instance_id": "inst_fixture_001",
-            "kind": "device.request", "link_epoch": epoch, "operation": "health.connect",
-            "request_id": "dreq_bd41365282eea0107ac17081e41869ff", "tag": "device:dreq_bd41365282eea0107ac17081e41869ff",
-        ]
+        let create = try DeviceChannelWireFixture.json("push_alarm_create")["payload"] as? [String: Any] ?? [:]
+        let cancel = try DeviceChannelWireFixture.json("push_alarm_cancel")["payload"] as? [String: Any] ?? [:]
+        let health = try DeviceChannelWireFixture.json("push_health_connect")["payload"] as? [String: Any] ?? [:]
+        XCTAssertNil(health["title"])
+        XCTAssertNil(health["body"])
         let before = Date(timeIntervalSince1970: 1_796_040_000) // 2026-11-30T12:00:00Z
         let created = try process(create, now: before)
         XCTAssertEqual(created.title, "Create an Alarm?")
         XCTAssertTrue(created.body.hasPrefix("“Take medicine” at "), created.body)
         XCTAssertTrue(created.body.contains("5:00"), "13:00 UTC in Los Angeles is 5:00 AM: \(created.body)")
-        XCTAssertEqual(created.userInfo["request_id"] as? String, "dreq_a72396740f1077fc9b24c27f507c6ea3")
+        XCTAssertEqual(created.userInfo["request_id"] as? String, create["request_id"] as? String)
         let removed = try process(cancel, now: before)
         XCTAssertEqual(removed.title, "Remove this alarm")
         XCTAssertEqual(removed.body, "Tap to remove it.")
@@ -250,8 +231,25 @@ final class DeviceRequestPushTests: XCTestCase {
         let connect = try process(health, now: before)
         XCTAssertEqual(connect.title, "Connect Apple Health?")
         XCTAssertEqual(connect.body, "home.example.com would like to sync your Health data.")
-        XCTAssertEqual(connect.threadIdentifier, "device:dreq_bd41365282eea0107ac17081e41869ff")
+        XCTAssertEqual(connect.threadIdentifier, health["tag"] as? String)
         XCTAssertEqual(connect.userInfo["instance_id"] as? String, "inst_fixture_001")
+        // Past its own deadline, the same payload shows nothing.
+        XCTAssertEqual(try process(create, now: before.addingTimeInterval(86_400)).title, "relay title")
+    }
+
+    /// The extension compiles none of the App's `LinkEpoch`; its own check must
+    /// agree with it on what an epoch is (a bounded string, never a number).
+    func testTheExtensionsEpochCheckAgreesWithTheApps() throws {
+        let values: [Any] = [
+            "750ac853d220ba33ac1eb72f4280cc10", "a", "A-b_9", String(repeating: "a", count: 128), String(repeating: "a", count: 129),
+            "", "a b", "é", "#", "a.b", 3, 3.0, true, NSNull(), ["e": 1],
+        ]
+        for value in values {
+            var object = payload(operation: "alarm.cancel")
+            object["link_epoch"] = value
+            let rendered = try process(object).title == "Remove this alarm"
+            XCTAssertEqual(rendered, LinkEpoch.valid(value) != nil, "\(value)")
+        }
     }
 
     func testAnIntentOnAnotherKindOfRequestIsNotRendered() throws {

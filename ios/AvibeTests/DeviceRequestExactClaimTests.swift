@@ -75,14 +75,14 @@ final class DeviceRequestExactClaimTests: XCTestCase {
     private func record(_ instance: String, _ origin: String, _ bearer: String) -> DeviceLinkRecord {
         DeviceLinkRecord(
             accountID: "account-1", instanceID: instance, origin: origin, installationID: "installation",
-            current: DeviceLinkCredential(bearer: bearer, deviceID: "dev_1", linkEpoch: 3, shellVersion: "2.0 (100)"),
+            current: DeviceLinkCredential(bearer: bearer, deviceID: "dev_1", linkEpoch: testEpoch(3), shellVersion: "2.0 (100)"),
             candidate: nil
         )
     }
 
     private func claimBody(id: String, operation: String, lease: String, instance: String = "instance-1") -> [String: Any] {
         [
-            "id": id, "operation": operation, "instance_id": instance, "device_id": "dev_1", "link_epoch": 3,
+            "id": id, "operation": operation, "instance_id": instance, "device_id": "dev_1", "link_epoch": testEpoch(3),
             "item_id": id, "session_id": "ses123", "generation": 1, "lease_token": lease,
             "deadline_at": "2026-11-30T10:00:00Z", "lease_expires_at": "2026-11-30T08:00:00Z",
             "args": operation.hasSuffix(".create")
