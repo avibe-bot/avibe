@@ -33,7 +33,7 @@ const own = (name: string, title: string, spec: Pick<FrameSpec, 'fixtures' | 'ro
 const healthMetrics = ['steps', 'activity', 'workouts', 'sleep', 'heart_rate', 'resting_heart_rate', 'hrv'];
 
 type Lang = 'zh' | 'en';
-const L = <T,>(lang: Lang, zh: T, en: T) => (lang === 'en' ? en : zh);
+const byLang = <T,>(lang: Lang, zh: T, en: T) => (lang === 'en' ? en : zh);
 
 // Store shots name no model (Product, 11-30): every Agent runs its backend's default, so the
 // composer's trigger shows the real no-model state, 「模型」/"Model", and no effort.
@@ -57,34 +57,34 @@ const names: Record<string, [string, string]> = {
 };
 const teamFor = (lang: Lang) => (lang === 'zh' ? team : team.map((each) => (names[each.handle] ? { ...each, display_name: names[each.handle][0], role: names[each.handle][1] } : each)));
 const inboxFor = (lang: Lang) => [
-  inboxRow('ses_pm', null, L(lang, '产品经理', 'Product Manager'), L(lang, '发布清单整理好了：12 项完成 9 项，**剩下三项**都有负责人和截止时间。', 'The launch checklist is ready: 9 of 12 done, and **the last three** each have an owner and a due date.'), 6, 2),
-  inboxRow('ses_site', 'website', L(lang, '首页改版', 'Homepage redesign'), L(lang, '新首页做好了，PR #128 已就绪，等你 review。', 'The new homepage is built. PR #128 is ready for your review.'), 12, 3),
-  inboxRow('ses_main', null, '', L(lang, '本周周报写好了，要现在发给团队吗？', 'This week’s report is written. Send it to the team now?'), 18, 1),
-  inboxRow('ses_cso', null, L(lang, '首席安全官', 'Security Lead'), L(lang, '新登录流程的审查完成了，可以按计划周一上线。', 'The review of the new sign-in flow is done. It can go live on Monday as planned.'), 40, 1),
-  inboxRow('ses_research', null, L(lang, '市场研究员', 'Market Researcher'), L(lang, '本周行业动态：两家公司发布了桌面 Agent。', 'This week: two companies shipped desktop agents.'), 180),
+  inboxRow('ses_pm', null, byLang(lang, '产品经理', 'Product Manager'), byLang(lang, '发布清单整理好了：12 项完成 9 项，**剩下三项**都有负责人和截止时间。', 'The launch checklist is ready: 9 of 12 done, and **the last three** each have an owner and a due date.'), 6, 2),
+  inboxRow('ses_site', 'website', byLang(lang, '首页改版', 'Homepage redesign'), byLang(lang, '新首页做好了，PR #128 已就绪，等你 review。', 'The new homepage is built. PR #128 is ready for your review.'), 12, 3),
+  inboxRow('ses_main', null, '', byLang(lang, '本周周报写好了，要现在发给团队吗？', 'This week’s report is written. Send it to the team now?'), 18, 1),
+  inboxRow('ses_cso', null, byLang(lang, '首席安全官', 'Security Lead'), byLang(lang, '新登录流程的审查完成了，可以按计划周一上线。', 'The review of the new sign-in flow is done. It can go live on Monday as planned.'), 40, 1),
+  inboxRow('ses_research', null, byLang(lang, '市场研究员', 'Market Researcher'), byLang(lang, '本周行业动态：两家公司发布了桌面 Agent。', 'This week: two companies shipped desktop agents.'), 180),
 ];
 const mainTranscriptFor = (lang: Lang) => [
-  message('ses_main', 'm1', 'user', L(lang, '早，今天有什么安排？', 'Morning! What’s on today?'), 9),
-  message('ses_main', 'm2', 'agent', L(lang, '新版欢迎流程周一上线：产品经理在收尾发布清单，首页改版的 PR 也等你看一眼。本周周报我已经写好了。', 'The new onboarding goes live on Monday. The Product Manager is wrapping up the launch checklist, and the homepage PR is waiting for your look. I’ve written this week’s report.'), 8),
-  message('ses_main', 'm3', 'agent', L(lang, '要我现在把周报发给团队吗？', 'Shall I send the report to the team now?'), 4),
+  message('ses_main', 'm1', 'user', byLang(lang, '早，今天有什么安排？', 'Morning! What’s on today?'), 9),
+  message('ses_main', 'm2', 'agent', byLang(lang, '新版欢迎流程周一上线：产品经理在收尾发布清单，首页改版的 PR 也等你看一眼。本周周报我已经写好了。', 'The new onboarding goes live on Monday. The Product Manager is wrapping up the launch checklist, and the homepage PR is waiting for your look. I’ve written this week’s report.'), 8),
+  message('ses_main', 'm3', 'agent', byLang(lang, '要我现在把周报发给团队吗？', 'Shall I send the report to the team now?'), 4),
 ];
 const pmTranscriptFor = (lang: Lang) => [
-  message('ses_pm', 'p1', 'user', L(lang, '帮我整理一下周一发布的清单，今天下班前给我。', 'Please put together Monday’s launch checklist by end of day.'), 40),
-  message('ses_pm', 'p2', 'agent', L(lang, '发布清单整理好了：12 项完成 9 项。剩下的文案定稿、商店截图和发布公告，各有负责人和截止时间。', 'The launch checklist is ready: 9 of 12 are done. The final copy, the store screenshots and the announcement each have an owner and a due date.'), 12),
+  message('ses_pm', 'p1', 'user', byLang(lang, '帮我整理一下周一发布的清单，今天下班前给我。', 'Please put together Monday’s launch checklist by end of day.'), 40),
+  message('ses_pm', 'p2', 'agent', byLang(lang, '发布清单整理好了：12 项完成 9 项。剩下的文案定稿、商店截图和发布公告，各有负责人和截止时间。', 'The launch checklist is ready: 9 of 12 are done. The final copy, the store screenshots and the announcement each have an owner and a due date.'), 12),
 ];
-const spokenFor = (lang: Lang) => L(lang,
+const spokenFor = (lang: Lang) => byLang(lang,
   { text: '文案定稿交给我，截图让设计周五前出，', stash: '公告等我看过再发' },
   { text: 'I’ll take the final copy. Ask design for the screenshots by Friday, ', stash: 'and hold the announcement until I’ve read it' });
 // Shot 6b (an alternative for the owner): the main Bot answers from synced Health data. Synthetic
 // numbers, a friendly tone, one gentle suggestion; no medical claims.
 const healthChatFor = (lang: Lang) => [
-  message('ses_main', 'h1', 'user', L(lang, '这周我睡得怎么样，走得够吗？', 'How did I sleep and move this week?'), 6),
-  message('ses_main', 'h2', 'agent', L(lang,
+  message('ses_main', 'h1', 'user', byLang(lang, '这周我睡得怎么样，走得够吗？', 'How did I sleep and move this week?'), 6),
+  message('ses_main', 'h2', 'agent', byLang(lang,
     '看了你同步过来的健康数据：\n\n- 昨晚睡了 **7 小时 12 分**，比这周平均多 25 分钟。\n- 这周日均 **8,460 步**，周三最多，走了 11,200 步。\n\n周末可以找一天出去多走走，把这周的步数再往上提一点。',
     'Here’s what your synced Health data shows:\n\n- Last night you slept **7 h 12 min**, 25 minutes more than your average this week.\n- You averaged **8,460 steps** a day; Wednesday was your best at 11,200.\n\nMaybe plan a longer walk one day this weekend to round off the week?'), 5),
   // The follow-up: the Agent sets a reminder (a Harness Task), something it really does.
-  message('ses_main', 'h3', 'user', L(lang, '好，周六上午帮我留一小时散步', 'OK, keep an hour free on Saturday morning for a walk'), 2),
-  message('ses_main', 'h4', 'agent', L(lang, '已经记下：周六 9:00–10:00 散步。前一晚我会提醒你。', 'Done: Saturday 9:00–10:00, walk. I’ll remind you the evening before.'), 1),
+  message('ses_main', 'h3', 'user', byLang(lang, '好，周六上午帮我留一小时散步', 'OK, keep an hour free on Saturday morning for a walk'), 2),
+  message('ses_main', 'h4', 'agent', byLang(lang, '已经记下：周六 9:00–10:00 散步。前一晚我会提醒你。', 'Done: Saturday 9:00–10:00, walk. I’ll remind you the evening before.'), 1),
 ];
 const config = (lang: Lang) => ({ '/api/config': { ...settingsConfig, language: lang } });
 
