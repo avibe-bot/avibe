@@ -1,0 +1,15 @@
+{
+  "request": {
+    "body": {
+      "id": "dreq_a72396740f1077fc9b24c27f507c6ea3",
+      "lease_token": "yMYN5G33U31XOfWPAfuSTqFXFKxACsJszH7HzIWj-Kw",
+      "phase": "waiting_for_user"
+    },
+    "method": "POST",
+    "path": "/api/device/v1/requests/progress"
+  },
+  "response": {
+    "state": "waiting_for_user"
+  },
+  "status": 200
+}
