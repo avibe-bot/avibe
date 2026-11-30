@@ -127,6 +127,323 @@ def _caller_env(
     ).to_env()
 
 
+def _admitted_task_context(tmp_path, role, *, target=None, watch=False, callback=False):
+    """Save a definition, queue its firing, then discard the submitting context."""
+    import asyncio
+
+    from core import internal_server
+    from core.scheduled_tasks import ScheduledTaskService, resolve_session_id_target
+    from core.watches import ManagedWatchService
+    from storage import message_deliveries as deliveries
+    from tests.test_internal_server import _build_controller_double, _create_active_test_turn, _seed_remote_worker
+
+    engine, session, _ = target or _create_active_test_turn(tmp_path, native_id="saved-task")
+    session_id = session["id"]
+    key = resolve_session_id_target(session_id).session_key.to_key()
+    authority = (
+        AuthorizationContext(instance_role=role, subject="creator", instance_kind="organization",
+                             instance_id=_INSTANCE_ID, organization_id="org-1", organization_role="member",
+                             instance_access_source="email", email="creator@example.com", organization_member_id="creator-member", is_remote=True)
+        if role else None
+    )
+    _seed_remote_worker()
+    controller = _build_controller_double()
+    controller.agent_service = None  # No live native backend/generation in this fixture.
+    controller.runtime_activation = None
+    controller.platform_settings_managers = {}
+    controller.im_clients = {"avibe": object(), "slack": object()}
+    internal_server.create_app(controller)
+    scheduler = ScheduledTaskService(controller)
+    if callback:
+        from core.scheduled_tasks import enqueue_session_callback
+
+        metadata = metadata_with_resource_user_context({}, authority)
+        run = enqueue_session_callback(scheduler.request_store, session_id=session_id, message="record a receipt",
+                                       source_actor="callback-control", metadata=metadata)
+        assert run is not None
+        run_id = run.id
+    elif watch:
+        watcher = ManagedWatchService(controller, request_store=scheduler.request_store)
+        task = watcher.store.add_watch(name="actor", session_key=key, session_id=session_id, agent_name="worker",
+            command=["unused"], shell_command=None, prefix="receipt", cwd=str(tmp_path), mode="once", timeout_seconds=10,
+            lifetime_timeout_seconds=0, retry_exit_codes=[], retry_delay_seconds=1, post_to=None, deliver_key=None,
+            user_context=authority)
+        saved = watcher.store.get_watch(task.id)
+        run_id = "watch-receipt"
+        assert watcher._commit_cycle_result(saved, exit_code=0, error=None, event_detected=True,
+            prompt="record a receipt", request_id=run_id)
+    else:
+        task = scheduler.store.add_task(session_key=key, session_id=session_id, agent_name="worker",
+            prompt="record a receipt", schedule_type="cron", cron="0 * * * *", timezone_name="UTC", user_context=authority)
+        saved = scheduler.store.get_task(task.id)
+        run_id = scheduler.request_store.enqueue_task_run(saved.id, task=saved, source_kind="scheduler").id
+    claimed = scheduler.request_store.claim(run_id)
+    assert claimed is not None
+    asyncio.run(scheduler._execute_claimed_request(claimed))
+    with engine.begin() as conn:
+        result = scheduler.request_store.get_run(run_id)
+        queued_inputs = [entry for entry in deliveries.list_queued(conn, session_id)
+                         if entry["id"] == result.get("delivery_id")]
+        assert queued_inputs, (result.get("status"), result.get("error"), result.get("delivery_id"))
+        [queued] = queued_inputs
+        row = deliveries.get_delivery(conn, queued["id"])
+        previous = deliveries.active_turn(conn, session_id)
+        if previous:
+            deliveries.terminalize_turn(conn, previous["id"], outcome="completed", settled_by="test", evidence_kind="test_terminal")
+        turn_id = deliveries.new_turn_id()
+        deliveries.claim_start_batch(conn, turn_id=turn_id, session_id=session_id,
+                                     backend=session["agent_backend"], deliveries=[row], dispatch_text=row["dispatch_text"])
+        turn = deliveries.get_turn(conn, turn_id)
+        row = deliveries.get_delivery(conn, queued["id"])
+    if not callback:
+        assert queued["author_id"] == task.id
+        metadata = saved.metadata
+    assert queued["metadata"].get(RESOURCE_USER_CONTEXT_METADATA_KEY) == metadata.get(RESOURCE_USER_CONTEXT_METADATA_KEY)
+    fresh = internal_server._build_session_context(session_id)
+    controller.session_turns._prepare_turn_dispatch(fresh, turn, [row])
+    return fresh
+
+
+def _check_native_start(context, *, allowed, occupied=False):
+    """Exercise the OpenCode adapter. No live client, lock or backend is needed for a refusal."""
+    import asyncio
+    from unittest.mock import AsyncMock, Mock, patch
+
+    from modules.agents.opencode import agent as opencode
+    from tests.test_agent_steering import _primary_request
+    from vibe.i18n import t
+
+    async def exercise():
+        request = _primary_request(backend="opencode")
+        request.context = context
+        adapter = object.__new__(opencode.OpenCodeAgent)
+        adapter.controller = SimpleNamespace(config=SimpleNamespace(language="en"))
+        adapter._session_manager = Mock()
+        adapter._session_manager.get_session_lock.return_value = asyncio.Lock()
+        adapter._process_message = AsyncMock()
+        previous = asyncio.get_running_loop().create_future()
+        adapter._active_requests = {request.base_session_id: previous} if occupied else {}
+        try:
+            with patch.object(opencode, "emit_backend_failure", new_callable=AsyncMock) as report:
+                await adapter.handle_message(request)
+                if allowed:
+                    adapter._process_message.assert_awaited_once_with(request)
+                    report.assert_not_awaited()
+                else:
+                    adapter._session_manager.get_session_lock.assert_not_called()
+                    adapter._process_message.assert_not_awaited()
+                    assert not previous.done()
+                    notice = t("error.opencodeOwnerOnly", "en")
+                    report.assert_awaited_once_with(adapter.controller, context, "opencode", notice,
+                                                    display_text=notice, request=request)
+        finally:
+            previous.cancel()
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("entry", ["fresh", "resume", "fork", "reuse"])
+@pytest.mark.parametrize("role", ["member", "editor"])
+def test_opencode_checks_before_native_session_access(tmp_path, entry, role):
+    from core.services.session_fork import pending_native_fork_source
+
+    context = _admitted_task_context(tmp_path, role)
+    target = context.platform_specific["agent_session_target"]
+    target["agent_backend"] = "opencode"
+    target.pop("native_session_id", None)
+    if entry in ("resume", "reuse"):
+        target["native_session_id"] = "existing"
+    elif entry == "fork":
+        target["native_session_fork"] = {"source_backend": "opencode", "source_native_session_id": "fork-source"}
+        assert pending_native_fork_source(context, "opencode") == "fork-source"
+    _check_native_start(context, allowed=False, occupied=entry == "reuse")
+
+
+def _backend_envs(context, directory):
+    from core.handlers.session_handler import SessionHandler
+    from modules.agents.antigravity.agent import AntigravityAgent
+    from modules.agents.codex.agent import CodexAgent
+    from modules.agents.opencode import caller_context as bridge
+    from modules.agents.vibey.agent import VibeyAgent
+
+    request = SimpleNamespace(context=context, working_path=str(directory))
+    adapter = SimpleNamespace(controller=SimpleNamespace(), config=SimpleNamespace())
+    yield SessionHandler._caller_env_for_context(object.__new__(SessionHandler), context)
+    yield CodexAgent._caller_env_for_request(adapter, request)
+    yield AntigravityAgent._caller_env(adapter, request)
+    yield VibeyAgent._turn_environment(adapter, request, str(directory))
+    path = directory / "binding.json"
+    assert bridge.bind_session("native", context.platform_specific, message=context, path=path,
+                               base_env={}, working_dir=directory)
+    yield json.loads(path.read_text())["sessions"]["native"]["env"]
+
+
+@pytest.mark.parametrize("role", ["member", "editor", "owner", None])
+def test_permissions_026_saved_task_child_keeps_admitted_authority(tmp_path, role, invoke, monkeypatch, capsys):
+    """PERMISSIONS-026: each backend's rebuilt child reaches the real command floor."""
+    from core.caller_context import env_declares_remote_caller
+
+    context = _admitted_task_context(tmp_path, role)
+    _check_native_start(context, allowed=role in ("owner", None))
+    called = []
+    monkeypatch.setattr(cli, "_dispatch_parsed_command", lambda *args: called.append(True) or sys.exit(0))
+    for env in _backend_envs(context, tmp_path):
+        assert env_declares_remote_caller(env) is (role in ("editor", "member")), "rebuilt child lost its admitted origin"
+        authority = cli._cli_invocation_authority(env)
+        assert (authority.instance_role if authority else None) == (None if role == "owner" else role)
+        assert invoke(["version"], caller=env) == 0
+        assert "avibe" in capsys.readouterr().out
+        for argv, allowed in ((["bot", "list"], role in ("owner", None)),
+                              (["remote", "status"], role != "editor"),
+                              (["autostart", "status"], role in ("owner", None)),
+                              (["runtime", "status"], role != "editor")):
+            called.clear()
+            assert invoke(argv, caller=env) == (0 if allowed else 1)
+            assert called == ([True] if allowed else [])
+            if not allowed:
+                assert _refusal(capsys)["code"] == "instance_access_forbidden"
+
+
+@pytest.mark.parametrize(("role", "argv"), [("member", ["bot", "list"]), ("editor", ["remote", "status"])])
+def test_permissions_026_direct_claude_turn_keeps_its_command_floor(tmp_path, role, argv, invoke, monkeypatch, capsys):
+    """Controls for the paired saved-Task baseline: same command, direct Workbench input."""
+    from core import internal_server
+    from core.handlers.session_handler import SessionHandler
+    from storage import message_deliveries as deliveries
+    from tests.test_internal_server import _build_controller_double, _create_test_session, _reserve_submission
+
+    engine, session = _create_test_session(tmp_path, native_id="direct-control", backend="claude")
+    controller = _build_controller_double()
+    internal_server.create_app(controller)
+    claims = _snapshot(role)
+    with engine.begin() as conn:
+        delivery = _reserve_submission(conn, scope_id=session["scope_id"], session_id=session["id"],
+                                       text="Check command access", author_id=f"remote:{claims['sub']}",
+                                       metadata={RESOURCE_USER_CONTEXT_METADATA_KEY: claims})
+        turn_id = deliveries.new_turn_id()
+        deliveries.insert_turn(conn, turn_id=turn_id, session_id=session["id"], state="starting",
+                               backend="claude", initial_delivery_id=delivery["id"])
+        row = deliveries.open_start_attempt(conn, delivery["id"], expected_version=1, turn_id=turn_id,
+                                            attempt_id=deliveries.new_attempt_id())
+        assert row is not None
+        turn = deliveries.get_turn(conn, turn_id)
+        inputs = deliveries.initial_deliveries_for_turn(conn, turn_id)
+    context = internal_server._build_session_context(session["id"])
+    controller.session_turns._prepare_turn_dispatch(context, turn, inputs)
+    env = SessionHandler._caller_env_for_context(object.__new__(SessionHandler), context)
+    authority = cli._cli_invocation_authority(env)
+    assert (authority.subject, authority.instance_role) == (claims["sub"], role)
+    monkeypatch.setattr(cli, "_dispatch_parsed_command", lambda *args: pytest.fail("refused command reached leaf"))
+    assert invoke(argv, caller=env) == 1
+    assert _refusal(capsys)["code"] == "instance_access_forbidden"
+
+
+@pytest.mark.parametrize("role", ["member", "owner", None])
+def test_permissions_026_watch_follow_up_keeps_its_authority(tmp_path, role):
+    """PERMISSIONS-026: a persisted Watch event starts its child with the Watch's actor."""
+    ctx = _admitted_task_context(tmp_path, role, watch=True)
+    _check_native_start(ctx, allowed=role in (None, "owner"))
+    for env in _backend_envs(ctx, tmp_path):
+        authority = cli._cli_invocation_authority(env)
+        assert (authority.instance_role if authority else None) == (None if role == "owner" else role)
+
+
+def test_permissions_026_im_task_child_keeps_its_creator_not_the_im_address(tmp_path):
+    """PERMISSIONS-026: a real Slack-targeted Task preserves its remote creator."""
+    from storage.db import create_sqlite_engine
+    from tests.test_internal_server import _activate_test_session, _seed_slack_dm_session
+
+    engine = create_sqlite_engine()
+    with engine.begin() as conn:
+        session = _seed_slack_dm_session(conn, tmp_path, dm_chat_id="D-channel")
+    target = _activate_test_session(engine, session, "claude")
+    ctx = _admitted_task_context(tmp_path, "member", target=target)
+    assert ctx.platform == "slack"
+    for env in _backend_envs(ctx, tmp_path):
+        authority = cli._cli_invocation_authority(env)
+        assert authority.subject == "creator" and authority.instance_role == "member"
+
+
+def test_permissions_026_same_session_role_changes_replace_child_authority(tmp_path):
+    """PERMISSIONS-026: a later admitted input never inherits the previous turn's actor."""
+    from tests.test_internal_server import _create_active_test_turn
+    target = _create_active_test_turn(tmp_path, native_id="shared")
+    for role in ("owner", "editor", None, "member", "owner"):
+        ctx = _admitted_task_context(tmp_path, role, target=target)
+        for env in _backend_envs(ctx, tmp_path):
+            authority = cli._cli_invocation_authority(env)
+            assert (authority.instance_role if authority else None) == (None if role == "owner" else role)
+
+
+def _rebuilt_input(tmp_path, *, author_id, metadata, harness=False):
+    """Reserve input, then rebuild a fresh routing context only from persisted data."""
+    from core import internal_server
+    from storage import message_deliveries as deliveries
+    from tests.test_internal_server import _build_controller_double, _create_test_session, _reserve_submission
+
+    engine, session = _create_test_session(tmp_path, native_id="rebuilt-input")
+    controller = _build_controller_double()
+    internal_server.create_app(controller)
+    kind = "harness" if harness else "user"
+    with engine.begin() as conn:
+        row = _reserve_submission(conn, scope_id=session["scope_id"], session_id=session["id"], text="receipt",
+                                  author=kind, source=kind, message_type=kind, author_id=author_id, metadata=metadata)
+        turn_id = deliveries.new_turn_id()
+        deliveries.claim_start_batch(conn, turn_id=turn_id, session_id=session["id"], backend="claude",
+                                     deliveries=[row], dispatch_text="receipt")
+        turn = deliveries.get_turn(conn, turn_id)
+        rows = deliveries.initial_deliveries_for_turn(conn, turn_id)
+    context = internal_server._build_session_context(session["id"])
+    controller.session_turns._prepare_turn_dispatch(context, turn, rows)
+    return context
+
+
+@pytest.mark.parametrize("author,kind,evidence,expected", [
+    (None, "user", "member", "member"), (None, "user", "missing", "local"),
+    (None, "user", "malformed", "anonymous"), ("definition", "harness", "member", "member"),
+    ("definition", "harness", "stale-member", "anonymous"),
+    ("definition", "harness", "owner", "local"), ("definition", "harness", "stale-owner", "local"),
+    ("definition", "harness", "missing", "local"), ("remote:other", "harness", "owner", "anonymous"),
+    ("remote:owner-subject", "user", "owner", "owner"), ("remote:other", "user", "missing", "anonymous"),
+])
+def test_recorded_input_identity_not_routing_metadata(tmp_path, author, kind, evidence, expected):
+    key = RESOURCE_USER_CONTEXT_METADATA_KEY
+    metadata = {} if evidence == "missing" else {key: None if evidence == "malformed" else _snapshot(
+        evidence.removeprefix("stale-"), instance_id="previous" if evidence.startswith("stale-") else _INSTANCE_ID)}
+    if kind == "harness":
+        metadata["scheduled_provenance"] = {"platform_specific": {"message_metadata": {key: _snapshot("owner")}}}
+    context = _rebuilt_input(tmp_path, author_id=author, metadata=metadata, harness=kind == "harness")
+    if kind == "harness":
+        assert context.platform_specific["message_metadata"][key]["vibe_instance_role"] == "owner"
+    _check_native_start(context, allowed=expected in ("local", "owner"))
+    for env in _backend_envs(context, tmp_path):
+        actor = cli._cli_invocation_authority(env)
+        if expected == "local":
+            assert actor is None
+        elif expected == "anonymous":
+            assert actor and actor.is_remote and not actor.subject and not actor.instance_role
+        else:
+            assert actor and (actor.subject, actor.instance_role) == (f"{expected}-subject", expected)
+
+
+def test_recorded_member_without_route_stays_remote(tmp_path):
+    from core.caller_context import caller_env_for_platform_payload
+
+    context = _rebuilt_input(tmp_path, author_id=None, metadata={RESOURCE_USER_CONTEXT_METADATA_KEY: _snapshot("member")})
+    context.platform_specific = {}
+    env = caller_env_for_platform_payload({}, message=context)
+    actor = cli._cli_invocation_authority(env)
+    assert actor and actor.is_remote and not actor.subject
+
+
+def test_intact_callback_carries_only_its_own_actor(tmp_path):
+    context = _admitted_task_context(tmp_path, "member", callback=True)
+    _check_native_start(context, allowed=False)
+    for env in _backend_envs(context, tmp_path):
+        actor = cli._cli_invocation_authority(env)
+        assert actor and (actor.instance_role, actor.subject) == ("member", "creator")
+
+
 def _parser_paths(parser: argparse.ArgumentParser, prefix: tuple[str, ...] = ()):
     """Every path the parser can reach, and whether it is a terminal command."""
 

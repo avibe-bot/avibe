@@ -297,6 +297,10 @@ def _create_active_test_turn(
     backend: str = "claude",
 ):
     engine, session = _create_test_session(tmp_path, native_id=native_id, backend=backend)
+    return _activate_test_session(engine, session, backend)
+
+
+def _activate_test_session(engine, session, backend):
     with engine.begin() as conn:
         delivery = _reserve_submission(
             conn,

@@ -3587,6 +3587,50 @@ def test_definitive_p1_refusal_stays_behind_the_started_fifo_head(managers) -> N
     assert [text for _turn, text in starts].count("older backlog") == 1
 
 
+@pytest.mark.parametrize("caller", ["member", "editor", "anonymous", "local", "owner", "stop"])
+def test_opencode_busy_replacement_checks_input_before_interrupt(managers, caller):
+    from tests.scenarios.permissions.test_cli_invocation_authority import _pair_instance, _snapshot
+
+    manager, _, engine, _, starts = managers
+    _pair_instance()
+    session = "ses_fsm"
+    with engine.begin() as conn:
+        conn.execute(update(agent_sessions).where(agent_sessions.c.id == session).values(agent_backend="opencode"))
+        queued = delivery_store.enqueue_queued(conn, scope_id=None, session_id=session, text="owner work")
+        row = delivery_store.get_delivery(conn, queued["id"])
+        delivery_store.claim_start_batch(conn, turn_id="original", session_id=session, backend="opencode",
+                                         deliveries=[row], dispatch_text="owner work")
+        turn = delivery_store.get_turn(conn, "original")
+        assert delivery_store.bind_native_start(conn, "original", expected_version=turn["version"],
+                    runtime_key="runtime", runtime_turn_id="native", native_turn_id="native-original")
+        assert delivery_store.materialize_start_acceptance(conn, turn_id="original", evidence={"kind": "start"})
+        prior = delivery_store.get_turn(conn, "original")
+    manager._active_identity = lambda *_: ("original", "native-original")
+    snapshot = _snapshot(caller) if caller in ("owner", "member", "editor") else {}
+    synthetic = caller in ("member", "editor")
+    author = ("definition" if synthetic else "remote:owner-subject" if caller == "owner" else
+              "remote:unknown" if caller in ("anonymous", "stop") else "local")
+    kind = "harness" if synthetic else "user"
+    request = DeliveryRequest(session_id=session, priority="p0", content=None if caller == "stop" else "new input",
+                              author_id=author, author=kind, source=kind, message_type=kind,
+                              metadata={"resource_user_context": snapshot} if caller != "local" else {})
+    context = _context()
+    context.platform_specific["agent_session_target"]["agent_backend"] = "opencode"
+    result = asyncio.run(manager._admit_p0(request, "opencode", context))
+    denied = caller in ("member", "editor", "anonymous")
+    with engine.connect() as conn:
+        notices = list(conn.scalars(select(messages.c.content_text).where(messages.c.type == "notify")))
+        if denied:
+            assert result.reason == "opencode_owner_only" and result.state == "retired"
+            assert starts == []
+            manager.controller.command_handler.handle_stop.assert_not_awaited()
+            assert delivery_store.get_turn(conn, "original") == prior
+            assert notices == ["OpenCode Agents on this Avibe can be used only by its owner. Choose another Agent."]
+        else:
+            manager.controller.command_handler.handle_stop.assert_awaited_once()
+            assert not any("only by its owner" in text for text in notices)
+
+
 def test_p0_successor_persistence_failure_never_calls_stop(managers, monkeypatch) -> None:
     """MESSAGE-DELIVERY-013: successor Delivery and Turn commit before Stop."""
 

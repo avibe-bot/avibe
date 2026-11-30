@@ -6419,7 +6419,8 @@ _REMOTE_SNAPSHOT = {
 
 
 async def _remote_turn_with_open_call(
-    harness: _Harness, tmp_path: Path, *, snapshot: Optional[dict], author_id: str = "remote:remote-user-1"
+    harness: _Harness, tmp_path: Path, *, snapshot: Optional[dict], author_id: str = "remote:remote-user-1",
+    saved_task: bool = False,
 ) -> str:
     """A Workbench Turn (by a remote principal unless ``author_id`` says otherwise) whose response opened a bash call; returns its job id."""
     from core.vibe_agents import VibeAgentStore
@@ -6435,8 +6436,10 @@ async def _remote_turn_with_open_call(
             priority="p3",
             state="reserved",
             snapshot=message_deliveries.message_snapshot(
-                scope_id=_SCOPES["avibe"], session_id=SESSION, platform="avibe", author="user", source="user",
-                message_type="user", text="run the release", metadata=metadata, author_id=author_id,
+                scope_id=_SCOPES["avibe"], session_id=SESSION, platform="avibe",
+                author="harness" if saved_task else "user", source="harness" if saved_task else "user",
+                message_type="harness" if saved_task else "user", text="run the release", metadata=metadata,
+                author_id=author_id,
             ),
             dispatch_text="run the release",
             now=NOW,
@@ -6464,12 +6467,17 @@ def _job_watch(job_id: str):
     return store.get_watch(watch_id) if watch_id else None
 
 
-async def test_a_remote_turns_job_watch_carries_its_authorization(engine, session, tmp_path, published, monkeypatch) -> None:
+@pytest.mark.parametrize("saved_task", [False, True], ids=["workbench", "saved-task"])
+async def test_a_remote_turns_job_watch_carries_its_authorization(engine, session, tmp_path, published, monkeypatch, saved_task) -> None:
     import storage.resource_access_service as access
 
     harness = _Harness(engine, tmp_path, "avibe", [])
     harness.agent._tool_suite = None  # the adapter's own job host and hand-over
-    job_id = await _remote_turn_with_open_call(harness, tmp_path, snapshot=_REMOTE_SNAPSHOT)
+    snapshot = {**_REMOTE_SNAPSHOT, "vibe_instance_role": "member"} if saved_task else _REMOTE_SNAPSHOT
+    job_id = await _remote_turn_with_open_call(
+        harness, tmp_path, snapshot=snapshot, saved_task=saved_task,
+        author_id="saved-task-id" if saved_task else "remote:remote-user-1",
+    )
     try:
         # The same hand-over bash's watch=true and its foreground window use.
         await harness.agent._tools().jobs.hand_over(job_id)
