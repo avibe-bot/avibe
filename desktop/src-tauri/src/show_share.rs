@@ -2314,17 +2314,58 @@ mod tests {
         // share fails.
         #[tokio::test]
         async fn a_show_without_a_link_exports_but_shares_no_link() {
-            let without_link = || {
+            let without_link = |hooks| {
                 Arc::new(Fake {
                     no_link: true,
-                    ..Arc::into_inner(Fake::new(Hooks::default())).unwrap()
+                    ..Arc::into_inner(Fake::new(hooks)).unwrap()
                 })
             };
-            let mut run = start(Kind::Image, Some(ROUTE), without_link());
-            menu_shown(&run).await;
+            let (ready, mut menu_ready) = oneshot::channel();
+            let ready = Mutex::new(Some(ready));
+            let mut run = start(
+                Kind::Image,
+                Some(ROUTE),
+                without_link(Hooks {
+                    presented: Some(Box::new(move |_, fake, token| {
+                        // This hook runs after menu registration and reporter publication.
+                        if fake.open.lock().unwrap().open.contains_key(&token) && fake.report.lock().unwrap().is_some()
+                        {
+                            if let Some(ready) = ready.lock().unwrap().take() {
+                                let _ = ready.send(());
+                            }
+                        }
+                    })),
+                    ..Hooks::default()
+                }),
+            );
+            // Keep the former 40 * 25 ms budget, starting immediately after start().
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(1000);
+            tokio::select! {
+                biased;
+                answer = &mut run.answer => panic!("export ended before menu readiness: {answer:?}"),
+                _ = tokio::time::sleep_until(deadline) => panic!(
+                    "menu readiness deadline: facts={}, writes={}, menus={}, reporter={}",
+                    run.fake.facts_read.load(Ordering::SeqCst),
+                    run.fake.writes.load(Ordering::SeqCst),
+                    run.fake.menus.lock().unwrap().len(),
+                    run.fake.report.lock().unwrap().is_some(),
+                ),
+                ready = &mut menu_ready => ready.expect("menu readiness sender dropped"),
+            }
+            // A simultaneous terminal answer must not be mistaken for readiness.
+            match run.answer.try_recv() {
+                Err(oneshot::error::TryRecvError::Empty) => {}
+                answer => panic!("export ended at menu readiness: {answer:?}"),
+            }
+            assert_eq!(*run.fake.menus.lock().unwrap(), vec![run.token]);
+            assert!(run.fake.report.lock().unwrap().is_some());
+            assert_eq!(
+                std::fs::read(run.root.path().join("shares").join(ID).join("Show.png")).unwrap(),
+                b"pixels"
+            );
             service(&run, Status::Completed, None);
             assert_eq!(status(&mut run).await.as_deref(), Some("completed"));
-            let mut run = start(Kind::Link, Some(ROUTE), without_link());
+            let mut run = start(Kind::Link, Some(ROUTE), without_link(Hooks::default()));
             let answer = tokio::time::timeout(Duration::from_secs(2), &mut run.answer)
                 .await
                 .unwrap()
