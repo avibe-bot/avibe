@@ -3631,6 +3631,98 @@ def test_opencode_busy_replacement_checks_input_before_interrupt(managers, calle
             assert not any("only by its owner" in text for text in notices)
 
 
+async def test_idle_opencode_policy_refusal_settles_once_and_drains(managers):
+    """A policy decision is not a transient native startup failure."""
+    from core.message_context import resolve_turn_sink_key
+    from modules.agents.opencode.agent import OpenCodeAgent
+    from tests.scenarios.permissions.test_cli_invocation_authority import _pair_instance, _snapshot
+    from tests.test_agent_steering import _primary_request
+    from vibe.i18n import t
+
+    manager, _, engine, _, _ = managers
+    _pair_instance()
+    session = "ses_fsm"
+    manager._run = SessionTurnManager._run.__get__(manager)
+    controller = manager.controller
+    for name in ("register_turn_sink", "get_turn_sink", "pop_turn_sink"):
+        setattr(controller, name, getattr(manager, name))
+
+    def context_for(session_id):
+        ctx = _context(session_id)
+        ctx.platform_specific["agent_session_target"]["agent_backend"] = "opencode"
+        return ctx
+
+    manager._build_context = context_for
+    notices, native, dispatched = [], [], []
+    with engine.begin() as conn:
+        conn.execute(update(agent_sessions).where(agent_sessions.c.id == session).values(agent_backend="opencode"))
+        first = delivery_store.enqueue_queued(conn, scope_id=None, session_id=session, text="first",
+            author_id="remote:member-subject", metadata={"resource_user_context": _snapshot("member")})
+        turn_id = delivery_store.new_turn_id()
+        delivery_store.claim_start_batch(conn, turn_id=turn_id, session_id=session, backend="opencode",
+            deliveries=[delivery_store.get_delivery(conn, first["id"])], dispatch_text="first")
+        second = delivery_store.enqueue_queued(conn, scope_id=None, session_id=session, text="next owner input")
+        row = delivery_store.get_delivery(conn, first["id"])
+    ctx = context_for(session)
+    manager._hydrate_delivery_context(ctx, row)
+
+    async def emit(context, kind, text, **kwargs):
+        if kind == "notify":
+            notices.append(text)
+        elif kind == "result":
+            sink = manager.get_turn_sink(resolve_turn_sink_key(controller, context))
+            manager.on_terminal_result(context, is_error=bool(kwargs.get("is_error")),
+                                       terminal_evidence={"terminal_error": kwargs.get("terminal_error")})
+            sink["settled_by"] = SETTLED_BY_TERMINAL_RESULT
+            manager.on_terminal_delivery_complete(context)
+            sink["done_event"].set()
+        return None
+
+    controller.emit_agent_message = emit
+    adapter = object.__new__(OpenCodeAgent)
+    adapter.controller = controller
+    adapter._session_manager = Mock()
+    adapter._session_manager.get_session_lock.return_value = asyncio.Lock()
+    adapter._active_requests = {}
+
+    async def capture_native(request):
+        native.append(request.context.platform_specific["delivery_id"])
+        assert native == [second["id"]]
+        logical = request.context.platform_specific["turn_token"]
+        with engine.begin() as conn:
+            turn = delivery_store.get_turn(conn, logical)
+            assert delivery_store.bind_native_start(conn, logical, expected_version=turn["version"],
+                runtime_key="capture", runtime_turn_id=logical, native_turn_id="owner-capture")
+            assert delivery_store.materialize_start_acceptance(conn, turn_id=logical, evidence={"kind": "capture"})
+        await emit(request.context, "result", "receipt")
+
+    adapter._process_message = capture_native
+
+    async def handle(context, text, **_kwargs):
+        set_dispatch_phase(context, DISPATCH_PHASE_PREWRITE)
+        dispatched.append(context.platform_specific["delivery_id"])
+        request = _primary_request(backend="opencode", session_id=session)
+        request.context = context
+        await adapter.handle_message(request)
+
+    controller.message_handler = SimpleNamespace(handle_user_message=handle)
+    await manager._run(session, ctx, "first", logical_turn_id=turn_id, delivery_id=first["id"], durable_preallocated=True)
+    await asyncio.wait_for(manager.in_flight[session].task, 5)
+    await manager.drain_delivery_queue(session)
+    if current := manager.in_flight.get(session):
+        await asyncio.wait_for(current.task, 5)
+    await manager.drain_delivery_queue(session)
+    assert dispatched == [first["id"], second["id"]]
+    assert native == [second["id"]]
+    assert notices == [t("error.opencodeOwnerOnly", "en")]
+    with engine.connect() as conn:
+        denied = delivery_store.get_delivery(conn, first["id"])
+        assert denied["state"] == "retired" and not delivery_store.requires_explicit_start_retry(denied)
+        assert delivery_store.get_turn(conn, turn_id)["terminal_outcome"] == "not_written"
+        assert delivery_store.get_delivery(conn, second["id"])["state"] == "accepted"
+        assert not delivery_store.list_queued(conn, session)
+
+
 def test_p0_successor_persistence_failure_never_calls_stop(managers, monkeypatch) -> None:
     """MESSAGE-DELIVERY-013: successor Delivery and Turn commit before Stop."""
 

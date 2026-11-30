@@ -6458,6 +6458,71 @@ async def _remote_turn_with_open_call(
     return await _real_job(harness.agent._tools(), "sleep 30", call=_instance(response, "call_release"), cwd=tmp_path)
 
 
+@pytest.mark.parametrize(("kind", "author", "legacy", "claims", "expected"), [
+    ("user", None, "remote:member-subject", "member", "member"),
+    ("user", None, "remote:member-subject", "editor", "anonymous"),
+    ("user", None, "remote:member-subject", None, "anonymous"),
+    ("user", None, "remote:owner-subject", "owner", "owner"),
+    ("user", None, "remote:owner-subject", "stale-owner", "anonymous"),
+    ("user", "remote:member-subject", "remote:owner-subject", "member", "member"),
+    ("user", None, None, "member", "member"),
+    ("harness", "task-id", None, "editor", "editor"),
+    ("harness", "task-id", None, "owner", "local"),
+])
+async def test_same_input_keeps_its_caller_through_acceptance_and_job_handover(
+    engine, session, tmp_path, kind, author, legacy, claims, expected,
+):
+    from core.caller_context import caller_env_for_platform_payload
+    from tests.scenarios.permissions.test_cli_invocation_authority import _INSTANCE_ID, _pair_instance, _snapshot
+    from vibe.cli import _cli_invocation_authority
+
+    _pair_instance()
+    harness = _Harness(engine, tmp_path, "avibe", [])
+    manager = SessionTurnManager(harness.controller, build_context=lambda _: None)
+    manager._engine = engine
+    turn_id, delivery_id = message_deliveries.new_turn_id(), message_deliveries.new_delivery_id()
+    metadata = {"resource_user_context": _snapshot(claims.removeprefix("stale-"),
+                instance_id="previous" if claims.startswith("stale-") else _INSTANCE_ID)} if claims else {}
+    stored = message_deliveries.message_snapshot(scope_id=_SCOPES["avibe"], session_id=session, platform="avibe",
+        author=kind, source=kind, message_type=kind, text="record a receipt", author_id=author, metadata=metadata)
+    if legacy:
+        # Read the released representation. Current writers strip the retired private key.
+        stored.pop("message_kind")
+        stored["metadata_json"] = json.dumps({**metadata, "_memory_user_id": legacy})
+    with engine.begin() as conn:
+        row = message_deliveries.insert_delivery(conn, delivery_id=delivery_id, session_id=session, priority="p3",
+            state="queued", snapshot=stored, dispatch_text="record a receipt")
+        message_deliveries.claim_start_batch(conn, turn_id=turn_id, session_id=session, backend="vibey",
+            deliveries=[row], dispatch_text="record a receipt")
+
+    def hydrated(accepted):
+        with engine.connect() as conn:
+            row = message_deliveries.get_delivery(conn, delivery_id)
+        assert bool(row["message_id"]) == accepted
+        ctx = _context("avibe", session, turn_id=turn_id, delivery_id=delivery_id)
+        manager._hydrate_delivery_context(ctx, row)
+        actor = _cli_invocation_authority(caller_env_for_platform_payload(ctx.platform_specific, message=ctx))
+        return ctx, actor
+
+    before_context, before = hydrated(False)
+    harness.controller._native_start(before_context)
+    _, after = hydrated(True)
+    await harness.agent.store.consume_input(session, delivery_id, UserMessage((text("record a receipt"),)))
+    harness.agent.store.bind_agent(session, "vibey")
+    response = await harness.agent.store.append_response(session, assistant("receipt"), final=False)
+    route = harness.agent._job_route({"session_id": session, "response_id": response.row_id,
+                                      "response_seq": response.context_seq, "tool_call_id": "fixture"})
+    assert before == after
+    if expected == "local":
+        assert before is None and "user_context" not in route and not route.get("unverifiable_remote")
+    elif expected == "anonymous":
+        assert before and before.is_remote and not before.subject and not before.instance_role
+        assert route.get("unverifiable_remote") is True and "user_context" not in route
+    else:
+        assert before and (before.subject, before.instance_role) == (f"{expected}-subject", expected)
+        assert route["user_context"] == before
+
+
 def _job_watch(job_id: str):
     from core.watches import ManagedWatchStore
 

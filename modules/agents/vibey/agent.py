@@ -1798,12 +1798,13 @@ class VibeyAgent(BaseAgent):
             return {"unverifiable_remote": True}
         route: dict[str, Any] = {"agent_name": owner.author_name} if owner.author_name else {}
         metadata = _json_object(origin["metadata_json"])
+        author_id = delivery_store.effective_stored_author(origin, metadata)
         caller = caller_context_from_platform_payload(
             {"agent_session_id": session_id, "platform": origin["platform"], "message_metadata": metadata},
             message=SimpleNamespace(
-                platform=origin["platform"], user_id=origin["author_id"] or "", channel_id=None,
+                platform=origin["platform"], user_id=author_id or "", channel_id=None,
                 message_id=None, thread_id=None,
-                recorded_remote_caller=RecordedRemoteCaller.from_input(origin, metadata, origin["author_id"]),
+                recorded_remote_caller=RecordedRemoteCaller.from_input(origin, metadata, author_id),
             ),
         )
         if caller is None or not caller.is_remote:

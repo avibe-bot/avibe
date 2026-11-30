@@ -2605,17 +2605,7 @@ class SessionTurnManager:
             metadata = delivery_store.metadata_without_delegated_owner(metadata)
             metadata.pop(SCHEDULED_PROVENANCE_KEY, None)
             payload["metadata"] = metadata
-        raw_snapshot = delivery.get("snapshot_json")
-        try:
-            snapshot = json.loads(raw_snapshot) if isinstance(raw_snapshot, str) else {}
-        except (TypeError, ValueError):
-            snapshot = {}
-        legacy_workbench = not delivery.get("message_id") and context.platform == "avibe" and (
-            not isinstance(snapshot, dict) or "message_kind" not in snapshot
-        )
-        author_id = payload.get("author_id")
-        if legacy_workbench and not author_id:
-            author_id = delivery_store.legacy_admitted_user_id(metadata)
+        author_id = delivery_store.effective_stored_author(payload, metadata)
         context.recorded_remote_caller = RecordedRemoteCaller.from_input(payload, metadata, author_id)
         if author_id:
             context.user_id = str(author_id)

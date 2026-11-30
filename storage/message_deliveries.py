@@ -82,6 +82,19 @@ def legacy_admitted_user_id(metadata: object) -> str | None:
     return value.strip() if isinstance(value, str) and value.strip() else None
 
 
+def effective_stored_author(record: Mapping[str, Any], metadata: Mapping[str, Any]) -> str | None:
+    """Read the author of this host-stored input, before or after acceptance.
+
+    New writers strip private memory metadata. Released Workbench inputs can
+    retain their admitted author there even when the accepted Message does not
+    have an author_id. Never use a display author or routing overlay here.
+    """
+    author = record.get("author_id")
+    if author:
+        return str(author)
+    return legacy_admitted_user_id(metadata) if record.get("platform") == "avibe" else None
+
+
 def message_kind_from_metadata(metadata: object) -> str:
     """Translate persisted metadata into the core message vocabulary."""
 

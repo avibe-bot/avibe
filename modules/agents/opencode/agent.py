@@ -41,6 +41,7 @@ from core.managed_skills import (
 from core.processing_indicator import STOPPED_REACTION_EMOJI
 from core.native_dispatch_phase import (
     mark_backend_dispatch_attempted,
+    mark_prewrite_input_retired,
     prewrite_user_stop_requested,
 )
 from core.resource_governance import (
@@ -1479,6 +1480,9 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
     async def handle_message(self, request: AgentRequest) -> None:
         # Reject before touching the native Session, including reuse and fork.
         if not await asyncio.to_thread(permits_opencode_start, request.context):
+            # No native write was attempted. Settle this input instead of retrying
+            # the same policy refusal or holding the queue behind it.
+            mark_prewrite_input_retired(request.context, "opencode_owner_only")
             text = str(i18n_t("error.opencodeOwnerOnly", self.controller.config.language))
             await emit_backend_failure(self.controller, request.context, self.name, text, display_text=text, request=request)
             return
