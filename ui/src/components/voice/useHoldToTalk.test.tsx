@@ -26,7 +26,8 @@ type Fake = {
     nativeCapture?: boolean | { adopt: string };
     pressedAt?: number;
     holdMiss?: string;
-    holdStart?: { ms: number; source: 'status' | 'default' };
+    holdStart?: { ms: number; source: 'mouse_status' | 'status' | 'default' };
+    holdSurface?: 'composer' | 'bot_avatar' | 'main_bot_tab';
     stream?: Promise<MediaStream>;
   };
   done: Promise<string>;
@@ -569,8 +570,8 @@ describe('useHoldToTalk', () => {
   describe('the microphone during a press', () => {
     // Most of these were written for a start at 150 ms, the number before one was set for every
     // surface: the instance says it here, as it may.
-    beforeEach(() => noteAppVoice({ app_hold_start_ms: 150 }));
-    afterEach(() => noteAppVoice({ app_hold_start_ms: null }));
+    beforeEach(() => noteAppVoice({ app_hold_start_ms: 150, mouse_hold_start_ms: null }));
+    afterEach(() => noteAppVoice({ app_hold_start_ms: null, mouse_hold_start_ms: null }));
     const openStream = () => {
       const track = { stop: vi.fn() };
       vi.mocked(navigator.mediaDevices.getUserMedia).mockImplementation(async () => ({ getTracks: () => [track] }) as unknown as MediaStream);
@@ -973,6 +974,101 @@ describe('useHoldToTalk', () => {
       } finally {
         window.localStorage.removeItem(key);
       }
+    });
+
+    it('uses mouse_hold_start_ms for mouse presses while touch and pen keep app_hold_start_ms, and opens at recognition when >= holdMs', async () => {
+      openStream();
+      noteAppVoice({ app_hold_start_ms: 100, mouse_hold_start_ms: 180 });
+      const el = await mount({
+        gesture: (pointerType) => (pointerType === 'mouse' ? MOUSE_HOLD_GESTURE : {}),
+        holdSurface: 'bot_avatar',
+      });
+      new VoiceCaptureTrace('hold').finish('cancelled');
+      telemetry.emit.mockClear();
+
+      // Mouse uses mouse_hold_start_ms (180 ms), not app_hold_start_ms (100 ms).
+      down(el, 500, 'mouse');
+      await elapse(179);
+      await flush();
+      expect(opened()).toBe(0);
+      await elapse(1);
+      await flush();
+      expect(opened()).toBe(1);
+      await elapse(170);
+      await flush();
+      expect(pipeline.takes.at(-1)!.input.holdStart).toEqual({ ms: 180, source: 'mouse_status' });
+      expect(pipeline.takes.at(-1)!.input.holdSurface).toBe('bot_avatar');
+      fireEvent.keyDown(window, { key: 'Escape' });
+      await flush();
+
+      // Touch and pen ignore mouse_hold_start_ms and keep app_hold_start_ms (100 ms).
+      for (const pointerType of ['touch', 'pen'] as const) {
+        const before = opened();
+        down(el, 500, pointerType);
+        await elapse(99);
+        await flush();
+        expect(opened()).toBe(before);
+        await elapse(1);
+        await flush();
+        expect(opened()).toBe(before + 1);
+        await elapse(100);
+        await flush();
+        expect(pipeline.takes.at(-1)!.input.holdStart).toEqual({ ms: 100, source: 'status' });
+        fireEvent.keyDown(window, { key: 'Escape' });
+        await flush();
+      }
+
+      // Mouse threshold at or above holdMs (350 ms): no pre-open timer races recognition.
+      for (const highMs of [350, 450]) {
+        const before = opened();
+        noteAppVoice({ app_hold_start_ms: 100, mouse_hold_start_ms: highMs });
+        down(el, 500, 'mouse');
+        await elapse(349);
+        await flush();
+        expect(opened()).toBe(before);
+        await elapse(1);
+        await flush();
+        // Take opens its own microphone at recognition; no press stream was pre-opened.
+        expect(opened()).toBe(before);
+        expect(pipeline.takes.at(-1)!.input.stream).toBeUndefined();
+        expect(pipeline.takes.at(-1)!.input.holdStart).toEqual({ ms: highMs, source: 'mouse_status' });
+        fireEvent.keyDown(window, { key: 'Escape' });
+        await flush();
+      }
+
+      // Plain click on bot_avatar tags its clicks under bot_avatar with mouse_status.
+      noteAppVoice({ app_hold_start_ms: 100, mouse_hold_start_ms: 200 });
+      down(el, 500, 'mouse');
+      await elapse(110);
+      await flush();
+      up(el);
+      await flush();
+      expect(onTap).toHaveBeenCalledTimes(1);
+
+      const flushed = new VoiceCaptureTrace('hold');
+      flushed.holdSurface('composer');
+      flushed.holdStart(200, 'mouse_status');
+      flushed.finish('sent');
+      const event = telemetry.emit.mock.calls.map(([e]) => e).find((e) => e.event === 'capture_trace');
+      expect(event).toMatchObject({
+        holdSurface: 'composer',
+        holdStartThresholdMs: 200,
+        holdStartSource: 'mouse_status',
+        holdTapsBySurface: {
+          bot_avatar: {
+            holdTaps: 1,
+            holdTapsOpen: 0,
+            holdTapsW50: 1,
+            holdTapsW80: 1,
+            holdTapsW100: 1,
+            holdTapsW120: 0,
+            holdTapsMedianMs: 110,
+            holdStartThresholdMs: 200,
+            holdStartSource: 'mouse_status',
+          },
+        },
+      });
+      expect(event).not.toHaveProperty('holdTaps');
     });
   });
 

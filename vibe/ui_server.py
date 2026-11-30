@@ -15811,15 +15811,27 @@ _VOICE_CAPTURE_ATTEMPT_INTS = {
     "holdCfgToCh",
 }
 _VOICE_RECORDER_TYPES = {"audio/mp4", "audio/webm", "audio/ogg"}
+_VOICE_HOLD_SURFACES = {"composer", "bot_avatar", "main_bot_tab"}
+_VOICE_HOLD_START_SOURCES = {"mouse_status", "status", "default"}
+_VOICE_HOLD_TAP_SUMMARY_INTS = {
+    "holdTaps",
+    "holdTapsOpen",
+    "holdTapsW50",
+    "holdTapsW80",
+    "holdTapsW100",
+    "holdTapsW120",
+    "holdTapsMedianMs",
+    "holdStartThresholdMs",
+}
 _VOICE_CAPTURE_MAX_ATTEMPTS = 8
 _VOICE_CAPTURE_MAX_STALLED_RATES = 4
 _VOICE_CAPTURE_MAX_TRACK_EVENTS = 24
 
 
-def _app_hold_start_ms(audio_asr_config: Any) -> int | None:
-    """``audio_asr.app_hold_start_ms`` as the page may send it to the App: a whole number of ms
-    from 0 to 500, else null (the App's own default)."""
-    value = getattr(audio_asr_config, "app_hold_start_ms", None)
+def _hold_start_ms(audio_asr_config: Any, field: str) -> int | None:
+    """An ``audio_asr.*_hold_start_ms`` value as ``/api/asr/status`` emits it: a whole number of ms
+    from 0 to 500, else null (unset / fallback)."""
+    value = getattr(audio_asr_config, field, None)
     if isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 500:
         return value
     return None
@@ -15889,6 +15901,28 @@ def _sanitize_voice_capture_lists(payload: dict[str, Any]) -> tuple[dict[str, An
         ):
             return {}, "stalledRates"
         sanitized["stalledRates"] = list(rates)
+    if "holdTapsBySurface" in payload:
+        by_surface = payload["holdTapsBySurface"]
+        if not isinstance(by_surface, dict):
+            return {}, "holdTapsBySurface"
+        kept_surfaces: dict[str, dict[str, Any]] = {}
+        for surface_name, summary in by_surface.items():
+            if surface_name not in _VOICE_HOLD_SURFACES or not isinstance(summary, dict):
+                return {}, "holdTapsBySurface"
+            entry: dict[str, Any] = {}
+            for key in _VOICE_HOLD_TAP_SUMMARY_INTS:
+                if key not in summary:
+                    continue
+                if not _voice_count(summary[key]):
+                    return {}, "holdTapsBySurface"
+                entry[key] = summary[key]
+            if "holdStartSource" in summary:
+                source = summary["holdStartSource"]
+                if not isinstance(source, str) or source not in _VOICE_HOLD_START_SOURCES:
+                    return {}, "holdTapsBySurface"
+                entry["holdStartSource"] = source
+            kept_surfaces[surface_name] = entry
+        sanitized["holdTapsBySurface"] = kept_surfaces
     return sanitized, None
 
 
@@ -15958,8 +15992,10 @@ def asr_telemetry():
             "off", "viewport", "unlisted", "closed", "hidden", "covered", "limit",
             "pending", "refused", "outside", "failed", "gone", "unanswered",
         },
-        # On a page press-and-hold, where the applied hold-start threshold came from.
-        "holdStartSource": {"status", "default"},
+        # On a page press-and-hold, which surface produced the trace or click batch, and where
+        # the applied hold-start threshold came from.
+        "holdSurface": _VOICE_HOLD_SURFACES,
+        "holdStartSource": _VOICE_HOLD_START_SOURCES,
     }
     outcome = payload.get("outcome")
     if not isinstance(outcome, str) or outcome not in enum_fields["outcome"]:
@@ -16130,7 +16166,12 @@ def asr_status():
                 # The earliest a hold's microphone may start in the App, in ms
                 # after touch-down (``audio_asr.app_hold_start_ms``); null: the
                 # App's own default. A value out of 0..500 is said as null.
-                "app_hold_start_ms": _app_hold_start_ms(audio_asr_config),
+                "app_hold_start_ms": _hold_start_ms(audio_asr_config, "app_hold_start_ms"),
+                # The earliest a mouse hold's microphone may start in the browser
+                # or Desktop App, in ms after press-down
+                # (``audio_asr.mouse_hold_start_ms``); null: fall back to
+                # ``app_hold_start_ms`` (or default). Out of 0..500 is null.
+                "mouse_hold_start_ms": _hold_start_ms(audio_asr_config, "mouse_hold_start_ms"),
                 # Whether the App may activate its audio session before the
                 # microphone starts (``audio_asr.app_hold_prepare_at_touch``).
                 "app_hold_prepare_at_touch": getattr(audio_asr_config, "app_hold_prepare_at_touch", True) is not False,

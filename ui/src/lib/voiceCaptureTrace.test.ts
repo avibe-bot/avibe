@@ -150,4 +150,94 @@ describe('voiceCaptureTrace page hold clicks and threshold', () => {
       holdTapsMedianMs: 90,
     });
   });
+
+  it('keeps composer and bot_avatar click stats separable and flushes all surfaces on the next trace', () => {
+    notePageHoldTap({ durationMs: 60, opened: false, holdSurface: 'composer', holdStart: { ms: 180, source: 'mouse_status' } });
+    notePageHoldTap({ durationMs: 110, opened: false, holdSurface: 'composer', holdStart: { ms: 180, source: 'mouse_status' } });
+    notePageHoldTap({ durationMs: 90, opened: false, holdSurface: 'bot_avatar', holdStart: { ms: 180, source: 'mouse_status' } });
+    notePageHoldTap({ durationMs: 190, opened: true, holdSurface: 'bot_avatar', holdStart: { ms: 180, source: 'mouse_status' } });
+    notePageHoldTap({ durationMs: 130, opened: false, holdSurface: 'bot_avatar', holdStart: { ms: 180, source: 'mouse_status' } });
+
+    expect(telemetry.emit).not.toHaveBeenCalled();
+
+    // Flushing on a composer hold keeps top-level holdTaps pure composer while flushing bot_avatar too.
+    const composerHold = new VoiceCaptureTrace('hold');
+    composerHold.holdSurface('composer');
+    composerHold.holdStart(180, 'mouse_status');
+    composerHold.finish('sent');
+
+    expect(telemetry.emit).toHaveBeenCalledTimes(1);
+    expect(telemetry.emit.mock.calls[0]![0]).toMatchObject({
+      holdSurface: 'composer',
+      holdStartThresholdMs: 180,
+      holdStartSource: 'mouse_status',
+      holdTaps: 2,
+      holdTapsOpen: 0,
+      holdTapsW50: 2,
+      holdTapsW80: 1,
+      holdTapsW100: 1,
+      holdTapsW120: 0,
+      holdTapsMedianMs: 85,
+      holdTapsBySurface: {
+        composer: {
+          holdTaps: 2,
+          holdTapsOpen: 0,
+          holdTapsW50: 2,
+          holdTapsW80: 1,
+          holdTapsW100: 1,
+          holdTapsW120: 0,
+          holdTapsMedianMs: 85,
+          holdStartThresholdMs: 180,
+          holdStartSource: 'mouse_status',
+        },
+        bot_avatar: {
+          holdTaps: 3,
+          holdTapsOpen: 1,
+          holdTapsW50: 3,
+          holdTapsW80: 3,
+          holdTapsW100: 2,
+          holdTapsW120: 2,
+          holdTapsMedianMs: 130,
+          holdStartThresholdMs: 180,
+          holdStartSource: 'mouse_status',
+        },
+      },
+    });
+
+    // Both surfaces were drained; the next hold with no clicks emits no click fields.
+    const clean = new VoiceCaptureTrace('hold');
+    clean.holdSurface('bot_avatar');
+    clean.holdStart(180, 'mouse_status');
+    clean.finish('sent');
+    const second = telemetry.emit.mock.calls[1]![0];
+    expect(second.holdSurface).toBe('bot_avatar');
+    expect(second).not.toHaveProperty('holdTaps');
+    expect(second).not.toHaveProperty('holdTapsBySurface');
+  });
+
+  it('on a non-hold trace, names the single surface when one clicked and avoids merging when multiple clicked', () => {
+    notePageHoldTap({ durationMs: 75, opened: false, holdSurface: 'bot_avatar', holdStart: { ms: 150, source: 'mouse_status' } });
+    new VoiceCaptureTrace('tap').finish('success');
+    expect(telemetry.emit.mock.calls[0]![0]).toMatchObject({
+      entry: 'tap',
+      holdSurface: 'bot_avatar',
+      holdStartThresholdMs: 150,
+      holdStartSource: 'mouse_status',
+      holdTaps: 1,
+      holdTapsBySurface: {
+        bot_avatar: { holdTaps: 1, holdTapsMedianMs: 75, holdStartThresholdMs: 150, holdStartSource: 'mouse_status' },
+      },
+    });
+
+    notePageHoldTap({ durationMs: 60, opened: false, holdSurface: 'composer', holdStart: { ms: 100, source: 'status' } });
+    notePageHoldTap({ durationMs: 95, opened: false, holdSurface: 'bot_avatar', holdStart: { ms: 150, source: 'mouse_status' } });
+    new VoiceCaptureTrace('tap').finish('success');
+    const multi = telemetry.emit.mock.calls[1]![0];
+    expect(multi).not.toHaveProperty('holdSurface');
+    expect(multi).not.toHaveProperty('holdTaps');
+    expect(multi.holdTapsBySurface).toMatchObject({
+      composer: { holdTaps: 1, holdTapsMedianMs: 60, holdStartThresholdMs: 100, holdStartSource: 'status' },
+      bot_avatar: { holdTaps: 1, holdTapsMedianMs: 95, holdStartThresholdMs: 150, holdStartSource: 'mouse_status' },
+    });
+  });
 });

@@ -159,7 +159,7 @@ describe('ShowPageVoiceDictation', () => {
   it('records its capture in the same trace it reads its microphone from', async () => {
     const { stream } = fakeStream();
     let options: VoiceRecordingPipelineOptions | undefined;
-    const dictation = new ShowPageVoiceDictation({ before: '', after: '', entry: 'hold', holdStart: { ms: 100, source: 'status' } }, {
+    const dictation = new ShowPageVoiceDictation({ before: '', after: '', entry: 'hold', holdStart: { ms: 100, source: 'status' }, holdSurface: 'composer' }, {
       getUserMedia: async () => stream,
       createRealtime: () => ({
         start: async () => undefined,
@@ -179,7 +179,7 @@ describe('ShowPageVoiceDictation', () => {
     options?.trace?.attempt('initial', stream);
     options?.trace?.observePcm(new Int16Array(2048).fill(8000));
     expect(options?.trace).toMatchObject({ entry: 'hold', dictationId: dictation.id });
-    expect(options?.trace?.toEvent('sent')).toMatchObject({ holdStartThresholdMs: 100, holdStartSource: 'status' });
+    expect(options?.trace?.toEvent('sent')).toMatchObject({ holdStartThresholdMs: 100, holdStartSource: 'status', holdSurface: 'composer' });
     expect(dictation.captureClass()).toBe('sound');
     dictation.abort();
   });

@@ -38,13 +38,30 @@ export type VoiceTrackState = 'none' | 'ended' | 'live' | 'live_muted' | 'live_d
 /** Why a prewarmed audio context was not used for this take. */
 export type VoicePrewarmDrop = 'hidden' | 'state' | 'constructor' | 'module_failed' | 'stalled' | 'rate';
 
-/** Where the page's hold-start threshold came from: `/api/asr/status` (`status`) or the page's default (`default`). */
-export type HoldStartSource = 'status' | 'default';
+/** Where the page's hold-start threshold came from: `/api/asr/status` (`mouse_status` for the
+ *  mouse-specific override, `status` for `app_hold_start_ms`) or the page's default (`default`). */
+export type HoldStartSource = 'mouse_status' | 'status' | 'default';
 
 /** The page's hold-start threshold actually applied to a press, and where it came from. */
 export type HoldStartApplied = {
   ms: number;
   source: HoldStartSource;
+};
+
+/** Which page press-and-hold surface produced the press or click counts, so sidebar Bot avatar
+ *  clicks are separable from composer clicks. */
+export type VoiceHoldSurface = 'composer' | 'bot_avatar' | 'main_bot_tab';
+
+export type VoiceHoldTapSummary = {
+  holdTaps: number;
+  holdTapsOpen: number;
+  holdTapsW50: number;
+  holdTapsW80: number;
+  holdTapsW100: number;
+  holdTapsW120: number;
+  holdTapsMedianMs: number;
+  holdStartThresholdMs?: number;
+  holdStartSource?: HoldStartSource;
 };
 
 const MIC_ERRORS = new Set([
@@ -83,8 +100,10 @@ const ms = (value: number): number => Math.max(0, Math.round(value));
 const safeMs = (value: number): number => (Number.isFinite(value) ? ms(value) : 0);
 
 // Page hold-to-talk presses lifted before the hold was recognised (plain clicks/taps), aggregated
-// in memory and flushed on the next capture trace (no per-click flood, no content).
+// per hold surface in memory and flushed on the next capture trace (no per-click flood, no content).
 const MAX_HOLD_TAP_SAMPLES = 512;
+const NAMED_HOLD_SURFACES: readonly VoiceHoldSurface[] = ['composer', 'bot_avatar', 'main_bot_tab'];
+type TapBucketKey = VoiceHoldSurface | 'unspecified';
 
 type PageHoldTapStats = {
   count: number;
@@ -110,7 +129,7 @@ const emptyPageHoldTaps = (): PageHoldTapStats => ({
   lastHoldStart: undefined,
 });
 
-let pageHoldTaps = emptyPageHoldTaps();
+const pageHoldTapBuckets = new Map<TapBucketKey, PageHoldTapStats>();
 
 const medianMs = (samples: readonly number[]): number => {
   const sorted = [...samples].sort((a, b) => a - b);
@@ -119,28 +138,48 @@ const medianMs = (samples: readonly number[]): number => {
   return Math.round((sorted[mid - 1]! + sorted[mid]!) / 2);
 };
 
+const summarizeHoldTaps = (stats: PageHoldTapStats): VoiceHoldTapSummary => ({
+  holdTaps: stats.count,
+  holdTapsOpen: stats.opened,
+  holdTapsW50: stats.w50,
+  holdTapsW80: stats.w80,
+  holdTapsW100: stats.w100,
+  holdTapsW120: stats.w120,
+  holdTapsMedianMs: medianMs(stats.samples),
+  ...(stats.lastHoldStart
+    ? { holdStartThresholdMs: stats.lastHoldStart.ms, holdStartSource: stats.lastHoldStart.source }
+    : {}),
+});
+
 /** Records a page hold-to-talk press lifted before the hold was recognised (a plain click/tap),
  *  to be flushed in aggregate on the next capture trace. */
 export const notePageHoldTap = (tap: {
   durationMs: number;
   opened: boolean;
   holdStart?: HoldStartApplied | null;
+  holdSurface?: VoiceHoldSurface;
 }): void => {
+  const key: TapBucketKey = tap.holdSurface ?? 'unspecified';
+  let bucket = pageHoldTapBuckets.get(key);
+  if (!bucket) {
+    bucket = emptyPageHoldTaps();
+    pageHoldTapBuckets.set(key, bucket);
+  }
   const duration = safeMs(tap.durationMs);
-  pageHoldTaps.count += 1;
-  if (tap.opened) pageHoldTaps.opened += 1;
-  if (duration >= 50) pageHoldTaps.w50 += 1;
-  if (duration >= 80) pageHoldTaps.w80 += 1;
-  if (duration >= 100) pageHoldTaps.w100 += 1;
-  if (duration >= 120) pageHoldTaps.w120 += 1;
-  if (pageHoldTaps.samples.length < MAX_HOLD_TAP_SAMPLES) {
-    pageHoldTaps.samples.push(duration);
+  bucket.count += 1;
+  if (tap.opened) bucket.opened += 1;
+  if (duration >= 50) bucket.w50 += 1;
+  if (duration >= 80) bucket.w80 += 1;
+  if (duration >= 100) bucket.w100 += 1;
+  if (duration >= 120) bucket.w120 += 1;
+  if (bucket.samples.length < MAX_HOLD_TAP_SAMPLES) {
+    bucket.samples.push(duration);
   } else {
-    pageHoldTaps.samples[pageHoldTaps.sampleCursor] = duration;
-    pageHoldTaps.sampleCursor = (pageHoldTaps.sampleCursor + 1) % MAX_HOLD_TAP_SAMPLES;
+    bucket.samples[bucket.sampleCursor] = duration;
+    bucket.sampleCursor = (bucket.sampleCursor + 1) % MAX_HOLD_TAP_SAMPLES;
   }
   if (tap.holdStart && Number.isFinite(tap.holdStart.ms)) {
-    pageHoldTaps.lastHoldStart = { ms: ms(tap.holdStart.ms), source: tap.holdStart.source };
+    bucket.lastHoldStart = { ms: ms(tap.holdStart.ms), source: tap.holdStart.source };
   }
 };
 
@@ -310,6 +349,8 @@ export type VoiceCaptureTraceEvent = {
   pressMs?: number;
   /** In the iOS App, why the App did not follow the press this take came from (lib/nativeVoiceHold). */
   holdMiss?: HoldMiss;
+  /** Which page press-and-hold surface produced this trace (or single-surface flushed click batch). */
+  holdSurface?: VoiceHoldSurface;
   /** On a page press-and-hold (or a trace flushing page clicks), the hold-start threshold actually
    *  applied (ms) and whether it came from `/api/asr/status` (`status`) or the page default (`default`). */
   holdStartThresholdMs?: number;
@@ -324,6 +365,9 @@ export type VoiceCaptureTraceEvent = {
   holdTapsW100?: number;
   holdTapsW120?: number;
   holdTapsMedianMs?: number;
+  /** Per-surface breakdown of flushed plain clicks, so sidebar Bot avatar clicks stay separable
+   *  from composer clicks even when flushed on another surface's trace. */
+  holdTapsBySurface?: Partial<Record<VoiceHoldSurface, VoiceHoldTapSummary>>;
   micMs?: number;
   mic?: string;
   totalMs: number;
@@ -371,6 +415,7 @@ export class VoiceCaptureTrace {
   readonly entry: VoiceCaptureEntry;
   /** In the iOS App, why the App did not follow the press this take came from. */
   holdMiss: HoldMiss | undefined;
+  private holdSurfaceName: VoiceHoldSurface | undefined;
   private holdStartConfig: HoldStartApplied | undefined;
   private pressMs: number | undefined;
   dictationId: string | undefined;
@@ -424,6 +469,11 @@ export class VoiceCaptureTrace {
   holdStart(thresholdMs: number, source: HoldStartSource): void {
     if (!Number.isFinite(thresholdMs)) return;
     this.holdStartConfig = { ms: ms(thresholdMs), source };
+  }
+
+  /** Which page press-and-hold surface produced this press. */
+  holdSurface(surface: VoiceHoldSurface): void {
+    this.holdSurfaceName = surface;
   }
 
   /** A start time for `micSettled`. */
@@ -542,8 +592,18 @@ export class VoiceCaptureTrace {
     const session = audioSession();
     const stateEnd = session?.state && AUDIO_SESSION_STATES.has(session.state) ? session.state : undefined;
     const peak = this.activity.peak();
-    const taps = pageHoldTaps.count > 0 ? pageHoldTaps : null;
-    const holdStart = this.holdStartConfig ?? taps?.lastHoldStart;
+    const namedSurfaces = NAMED_HOLD_SURFACES.filter((name) => (pageHoldTapBuckets.get(name)?.count ?? 0) > 0);
+    const holdTapsBySurface = namedSurfaces.length > 0
+      ? Object.fromEntries(namedSurfaces.map((name) => [name, summarizeHoldTaps(pageHoldTapBuckets.get(name)!)])) as Partial<Record<VoiceHoldSurface, VoiceHoldTapSummary>>
+      : undefined;
+    const unspecified = pageHoldTapBuckets.get('unspecified');
+    const unspecifiedTaps = unspecified && unspecified.count > 0 ? unspecified : null;
+    const resolvedSurface = this.holdSurfaceName
+      ?? (!unspecifiedTaps && namedSurfaces.length === 1 ? namedSurfaces[0] : undefined);
+    const topTaps = this.holdSurfaceName
+      ? ((pageHoldTapBuckets.get(this.holdSurfaceName)?.count ?? 0) > 0 ? pageHoldTapBuckets.get(this.holdSurfaceName)! : null)
+      : (unspecifiedTaps ?? (namedSurfaces.length === 1 ? pageHoldTapBuckets.get(namedSurfaces[0]!)! : null));
+    const holdStart = this.holdStartConfig ?? topTaps?.lastHoldStart;
     return {
       event: 'capture_trace',
       outcome,
@@ -556,18 +616,20 @@ export class VoiceCaptureTrace {
       ...(this.stopKind ? { stop: this.stopKind } : {}),
       ...(this.pressMs !== undefined ? { pressMs: this.pressMs } : {}),
       ...(this.holdMiss ? { holdMiss: this.holdMiss } : {}),
+      ...(resolvedSurface ? { holdSurface: resolvedSurface } : {}),
       ...(holdStart ? { holdStartThresholdMs: holdStart.ms, holdStartSource: holdStart.source } : {}),
-      ...(taps
+      ...(topTaps
         ? {
-            holdTaps: taps.count,
-            holdTapsOpen: taps.opened,
-            holdTapsW50: taps.w50,
-            holdTapsW80: taps.w80,
-            holdTapsW100: taps.w100,
-            holdTapsW120: taps.w120,
-            holdTapsMedianMs: medianMs(taps.samples),
+            holdTaps: topTaps.count,
+            holdTapsOpen: topTaps.opened,
+            holdTapsW50: topTaps.w50,
+            holdTapsW80: topTaps.w80,
+            holdTapsW100: topTaps.w100,
+            holdTapsW120: topTaps.w120,
+            holdTapsMedianMs: medianMs(topTaps.samples),
           }
         : {}),
+      ...(holdTapsBySurface ? { holdTapsBySurface } : {}),
       ...(this.micMs !== undefined ? { micMs: this.micMs, mic: this.micResult } : {}),
       totalMs: ms(now() - this.startedAt),
       pageAgeMs: ms(now()),
@@ -617,7 +679,14 @@ export class VoiceCaptureTrace {
     try {
       const event = this.toEvent(outcome);
       emitVoiceTelemetry(event);
-      if (event.holdTaps !== undefined) pageHoldTaps = emptyPageHoldTaps();
+      if (event.holdTapsBySurface) {
+        for (const name of Object.keys(event.holdTapsBySurface) as VoiceHoldSurface[]) {
+          pageHoldTapBuckets.delete(name);
+        }
+      }
+      if (event.holdTaps !== undefined && !event.holdSurface) {
+        pageHoldTapBuckets.delete('unspecified');
+      }
     } catch {
       // Instrumentation cannot change what the take did.
     }
