@@ -137,8 +137,8 @@ struct PushNotificationProcessor {
         case .alarmCreate, .reminderCreate:
             let alarm = request.operation == .alarmCreate
             content.title = localize(alarm ? "DEVICE_ALARM_CREATE_TITLE" : "DEVICE_REMINDER_CREATE_TITLE")
-            // A malformed intent gets the title alone: no title or time of it
-            // is shown.
+            // No usable details: a line that asks to open the App, never any
+            // part of the intent.
             content.body = request.intent.map {
                 String(
                     format: localize("DEVICE_CREATE_BODY"),
@@ -146,7 +146,7 @@ struct PushNotificationProcessor {
                     $0.title,
                     Self.timeText($0.fireAt, timeZone: $0.timeZone, locale: locale)
                 )
-            } ?? ""
+            } ?? localize("DEVICE_FALLBACK_BODY")
         case .alarmCancel, .reminderCancel:
             // Generic: the instance sends no title or time of a cancel, and
             // the extension cannot read the App's record of the item.
@@ -155,13 +155,14 @@ struct PushNotificationProcessor {
             )
             content.body = localize("DEVICE_CANCEL_BODY")
         case .healthConnect:
-            // Generic, naming the instance only: never a metric or a value.
+            // Generic, naming the instance by its host only: never a metric or
+            // a value. The host is shown as the origin has it (a punycode
+            // label stays punycode: showing the Unicode form safely needs the
+            // address bar's spoof check, which is not available here).
             content.title = localize("DEVICE_HEALTH_CONNECT_TITLE")
-            content.body = String(
-                format: localize("DEVICE_HEALTH_CONNECT_BODY"),
-                locale: locale,
-                URL(string: record.instanceOrigin)?.host ?? record.instanceOrigin
-            )
+            content.body = DeviceRequestPush.displayHost(origin: record.instanceOrigin).map {
+                String(format: localize("DEVICE_HEALTH_CONNECT_BODY"), locale: locale, $0)
+            } ?? localize("DEVICE_FALLBACK_BODY")
         case .healthRefresh:
             // No approved text: the relay's fallback stays.
             break
@@ -221,6 +222,26 @@ struct DeviceRequestPush: Equatable {
     let intent: Intent?
 
     private static let maximumTitleLength = 200
+    static let maximumHostLength = 80
+
+    /// The instance's host as plain text for a notification line: untrusted
+    /// like any name, so no control or format character (which could hide or
+    /// reorder text), trimmed, and bounded. nil when nothing is left.
+    static func displayHost(origin: String) -> String? {
+        URL(string: origin)?.host.flatMap { sanitizedHostText($0.lowercased()) }
+    }
+
+    static func sanitizedHostText(_ text: String) -> String? {
+        let kept = String(String.UnicodeScalarView(text.unicodeScalars.filter {
+            switch $0.properties.generalCategory {
+            case .control, .format, .lineSeparator, .paragraphSeparator: return false
+            default: return true
+            }
+        }))
+        let trimmed = kept.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        return String(trimmed.prefix(maximumHostLength))
+    }
 
     /// nil when the payload fits nothing: not an allowlisted operation, no
     /// valid request or instance ID, or a tag that is not the request's.

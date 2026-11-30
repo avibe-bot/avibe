@@ -44,7 +44,8 @@ final class DeviceRequestPushTests: XCTestCase {
         XCTAssertEqual(try process(payload(operation: "alarm.cancel"), localize: { zh[$0] ?? $0 }).title, "移除这个闹钟")
         let health = try process(payload(operation: "health.connect"), localize: { zh[$0] ?? $0 })
         XCTAssertEqual(health.title, "要连接 Apple 健康吗？")
-        XCTAssertEqual(health.body, "同步到 home.example.com")
+        XCTAssertEqual(health.body, "home.example.com 请求同步你的健康数据。")
+        XCTAssertEqual(zh["DEVICE_FALLBACK_BODY"], "打开 Avibe 查看请求。")
         XCTAssertEqual(zh["DEVICE_REMINDER_CREATE_TITLE"], "要添加提醒事项吗？")
     }
 
@@ -71,7 +72,36 @@ final class DeviceRequestPushTests: XCTestCase {
         object["metrics"] = ["steps", "heart_rate"]
         let content = try process(object)
         XCTAssertEqual(content.title, "Connect Apple Health?")
-        XCTAssertEqual(content.body, "Sync to home.example.com")
+        XCTAssertEqual(content.body, "home.example.com would like to sync your Health data.")
+    }
+
+    func testTheHostIsUntrustedTextAndShownAsPlainText() throws {
+        // Control and format characters (which can hide or reorder text) are
+        // removed, the rest trimmed and bounded; a host is never a full URL.
+        XCTAssertEqual(DeviceRequestPush.sanitizedHostText("  ex\u{202E}am\u{200B}ple\n.com\u{0007} "), "example.com")
+        XCTAssertEqual(DeviceRequestPush.sanitizedHostText("a\u{2028}b"), "ab")
+        XCTAssertNil(DeviceRequestPush.sanitizedHostText(" \u{200B}\n "))
+        let long = String(repeating: "a", count: 300) + ".example.com"
+        XCTAssertEqual(DeviceRequestPush.sanitizedHostText(long)?.count, DeviceRequestPush.maximumHostLength)
+        XCTAssertEqual(DeviceRequestPush.displayHost(origin: "https://Home.Example.com:8443/path?q=1"), "home.example.com")
+        // A punycode label is shown as it is (no unsafe Unicode decoding).
+        XCTAssertEqual(DeviceRequestPush.displayHost(origin: "https://xn--80ak6aa92e.com"), "xn--80ak6aa92e.com")
+        XCTAssertNil(DeviceRequestPush.displayHost(origin: "not a url"))
+        // An origin with no usable host: the generic line, never the origin.
+        let key = P256.KeyAgreement.PrivateKey()
+        let base = makeRecord(key: key, authSecret: Data(repeating: 7, count: 16))
+        let record = PushKeyRecord(
+            kid: base.kid, instanceOrigin: "not a url", accountID: base.accountID, accountGeneration: 1,
+            bindGeneration: 1, privateKey: base.privateKey, authSecret: base.authSecret,
+            vapidKeyHash: base.vapidKeyHash, state: .active, pendingRevoke: false, replacementRegistrationIDs: []
+        )
+        let body = try encrypt(
+            JSONSerialization.data(withJSONObject: payload(operation: "health.connect")),
+            to: key.publicKey, authSecret: record.authSecret
+        )
+        let content = run(record: record, body: body)
+        XCTAssertEqual(content.title, "Connect Apple Health?")
+        XCTAssertEqual(content.body, "Open Avibe to review the request.")
     }
 
     func testARefreshIsAllowedButGetsNoRequestText() throws {
@@ -90,7 +120,7 @@ final class DeviceRequestPushTests: XCTestCase {
         // Nor for a malformed intent.
         let bad = try process(payload(operation: "alarm.create", title: "EVIL title", body: "EVIL body", intent: nil))
         XCTAssertEqual(bad.title, "Create an Alarm?")
-        XCTAssertEqual(bad.body, "")
+        XCTAssertEqual(bad.body, "Open Avibe to review the request.")
     }
 
     func testTheNotificationNamesItsRequestAndCarriesNoSecret() throws {
@@ -133,7 +163,8 @@ final class DeviceRequestPushTests: XCTestCase {
         for (name, value) in variants {
             let content = try process(payload(operation: "alarm.create", intent: value ?? nil))
             XCTAssertEqual(content.title, "Create an Alarm?", name)
-            XCTAssertEqual(content.body, "", name)
+            XCTAssertEqual(content.body, "Open Avibe to review the request.", name)
+            XCTAssertFalse(content.body.contains("Wake up"), name)
             XCTAssertEqual(content.threadIdentifier, "device:" + requestID, name)
             XCTAssertEqual(content.userInfo["request_id"] as? String, requestID, name)
         }
@@ -142,7 +173,7 @@ final class DeviceRequestPushTests: XCTestCase {
     func testAnIntentOnAnotherKindOfRequestIsNotRendered() throws {
         let content = try process(payload(operation: "reminder.create", intent: intent(kind: "alarm")))
         XCTAssertEqual(content.title, "Add a Reminder?")
-        XCTAssertEqual(content.body, "")
+        XCTAssertEqual(content.body, "Open Avibe to review the request.")
     }
 
     func testAPayloadThatFitsNothingShowsNoRequestText() throws {
