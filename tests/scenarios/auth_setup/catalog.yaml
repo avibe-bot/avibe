@@ -1541,25 +1541,19 @@ scenarios:
       covers: the page side, offering exactly the ways an answer names, email alone before any read, and the last ones kept when an answer names none
       test: "ui/src/mobile/MobileOnboarding.test.tsx::AUTH-SETUP-185 not read"
   - id: AUTH-SETUP-186
-    name: A personal or shared organization instance owner pairs a fake health device with route-scoped credentials and local-only reads
+    name: The owner connects Health on a linked phone, reads it and erases it through vibe device health
     status: covered
     kind: authorization
     layer: scenario
     backend: mobile
-    test: tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_mobile_health_fake_device_connect_read_and_revoke_closed_loop
+    test: tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_device_health_connect_read_and_erase_closed_loop
     reason: >-
-      Real CLI, message mirror, owner CSRF, device HTTP, private storage and
-      revocation run with synthetic data; control-plane and push transports
-      are fixtures. An abandoned pre-pair attempt leaves the request queued;
-      an explicit retry obtains a fresh code, pairs and completes the same
-      request, and the abandoned code cannot replay after pairing. Native
-      consent dismissal, bounded setup/cleanup, callback ownership and optional
-      empty-step help are owned by HealthSyncTests; page retry and legacy
-      pending-owner recovery by HealthRequest.lifecycle.test.tsx. An explicit heart-metric
-      expansion retains the credential and original data, negotiates capabilities,
-      uploads all three synthetic summaries, and completes through the local CLI.
-      Both old email-only Cloud and new subject Cloud run this loop; null Cloud
-      email and a later email change retain the subject-bound connection and data.
+      The real `vibe device health` CLI and device service run against a linked
+      test phone with real consent (link, claim, approval, consent, upload) and
+      private storage: connect returns a request with its next step, status names
+      the source phone, read returns the uploaded days, and disconnect --erase
+      deletes them. The removed `vibe mobile` pairing flow it replaced is gone with
+      #4510; native consent, setup and callbacks stay with the iOS tests.
   - id: AUTH-SETUP-914
     name: The initiating owner browser completes a personal installation claim without disclosing the pairing key
     status: covered

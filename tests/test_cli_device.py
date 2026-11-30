@@ -161,9 +161,9 @@ def test_create_echoes_the_resolved_clock_time_in_the_device_zone(monkeypatch, c
         ("alarm", "instance_eligibility_unavailable", "legacy_owner_unproven", "if it fails again, tell the user"),
         ("health", "health_read_changed", None, "still arriving on this instance; nothing failed"),
         ("alarm", "device_not_linked", None, "open this instance once in Avibe"),
-        ("alarm", "link_revoked", None, "ask before using another linked phone"),
+        ("alarm", "link_revoked", None, "to use that iPhone again, they sign in"),
         ("health", "link_revoked", None, "connected again from a linked phone"),
-        ("reminder", "app_update_required", None, "update the Avibe App on the device"),
+        ("reminder", "app_update_required", None, "update the Avibe App on the iPhone you asked for"),
         ("reminder", "execution_unknown", None, "Run `vibe device reminder list` before anything else"),
         ("alarm", "a_code_added_later", None, "It did not go through (a_code_added_later)"),
     ],
@@ -330,13 +330,15 @@ import re  # noqa: E402
 from pathlib import Path  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
-#: Where the service raises what `vibe device` can receive. When slice C adds the Health service functions
-#: (health_status, health_read, disconnect_health, erase_health), add the file that holds them here, or this
-#: test will not see their codes.
+#: Where the service raises what `vibe device` can receive: the device and Health handlers, the stores they
+#: call, and the shared contracts. A new service file belongs here, or this test will not see its codes.
 SERVICE_SOURCES = (
     "core/handlers/devices.py", "core/handlers/device_discovery.py", "storage/device_request_store.py",
     "core/device_channel_contract.py", "storage/device_channel_registry.py", "core/mobile_health_authority.py",
-    *sorted(str(path.relative_to(ROOT)) for path in (ROOT / "core/handlers").glob("device_schedule*.py")),
+    "core/mobile_health_contract.py", "storage/mobile_store.py",
+    *sorted(str(path.relative_to(ROOT)) for pattern in ("core/handlers/device_schedule*.py",
+            "core/handlers/device_health*.py", "storage/device_health*.py", "storage/mobile_health*.py")
+            for path in ROOT.glob(pattern)),
 )
 #: Raised only on the phone's routes (link, claim, receipt, push), never to a CLI caller; each with its reason.
 NATIVE_ONLY = {
@@ -346,11 +348,13 @@ NATIVE_ONLY = {
     "link_rate_limited": "link issue", "poll_detached": "held poll", "push_delivery_unavailable": "alert handoff",
     "receipt_conflict": "receipt", "receipt_mismatch": "receipt", "recovery_required": "receipt",
     "unknown_credential": "bearer",
+    "binding_ticket_rate_limited": "pairing ticket", "grant_retired": "health upload", "history_conflict": "health upload",
+    "source_changed": "phone consent", "stale_seq": "health upload",
 }
 #: Request reasons the service can set: native receipt states, phone errors, and its own.
 REASONS = ("user_denied", "permission_denied", "unsupported", "failed", "expired", "stale_context", "cancelled",
            "withdrawn", "link_revoked", "app_update_required", "user_declined", "protected_data_unavailable",
-           "capability_unavailable", "internal")
+           "capability_unavailable", "internal", "already_connected", "deadline_elapsed")
 OPERATIONS = ("alarm.create", "alarm.cancel", "reminder.create", "reminder.cancel", "health.connect", "health.refresh")
 
 
@@ -522,3 +526,28 @@ def test_item_lists_are_paged_like_every_other_list(monkeypatch, capsys):
     assert [item["id"] for item in small["items"]] == [item["id"] for item in items[10:20]]
     _code, bad, _ = run(monkeypatch, capsys, "vibe device alarm list --page 0", service)
     assert bad["code"] == "invalid_page"
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        ({"read_allowed": False, "sync_state": "unknown", "diagnostic": {"code": "instance_eligibility_unavailable"}},
+         "Try again in a minute"),
+        ({"read_allowed": False, "sync_state": "unknown", "diagnostic": {
+            "code": "instance_eligibility_unavailable", "details": {"reason": "legacy_owner_unproven"}}},
+         "Ask the user first"),
+        ({"disconnected": False, "reason": "not_source"}, "not the Health source"),
+        ({"disconnected": False}, "nothing changed"),
+    ],
+)
+def test_health_service_bodies_that_say_nothing_happened_carry_their_next(body, expected):
+    assert expected in cli_device.present("health", body)["next"]
+
+
+def test_connect_already_satisfied_says_so(monkeypatch, capsys):
+    service = FakeService(create_request={"connected": True, "already_connected": True})
+    _code, body, _ = run(monkeypatch, capsys, "vibe device health connect --wait 0", service)
+    assert body["ok"] and "already connected" in body["next"]
+    request = {"capability": "health", "operation": "health.connect", "state": "canceled",
+               "reason": "already_connected", "notified": True, "device": "My iPhone"}
+    assert "Another request already connected Health" in cli_device.next_for_request(cli_device.HEALTH, request)

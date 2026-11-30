@@ -22,9 +22,6 @@ from storage.mobile_store import MobileStore
 from tests.ui_server_test_helpers import _save_config, csrf_headers
 from vibe import cli, permissions, ui_server
 
-# vibe/cli_mobile.py is removed by #4510 (`vibe device health` replaces `vibe mobile`). The cases below that
-# still call it are ported when slice C's Health service is on master; until then they fail, and only they.
-cli_mobile = None
 
 IDENTITY = {"id": "inst_123", "name": "Synthetic instance", "owner": "owner@example.test"}
 
@@ -526,46 +523,6 @@ with MigrationFileLock(store.waiter_path(sys.argv[3]), timeout_seconds=0):
             process.stderr.close()
 
 
-@pytest.mark.parametrize("callback_session", [None, "ses_synthetic"])
-def test_reclaimed_cli_waiter_keeps_results_and_rejects_the_old_continuation(
-    store, clock, monkeypatch, callback_session,
-):
-    from storage.lock import MigrationFileLock
-
-    request, _ = store.create_request(
-        "health.connect", IDENTITY, names=["steps", "sleep"], callback_session=callback_session,
-    )
-    paired, _ = pair_device(store)
-    device = device_for(store, paired)
-    old_waiter = "a" * 32
-    with MigrationFileLock(store.waiter_path(old_waiter), timeout_seconds=0):
-        assert store.arm_wait(request["id"], old_waiter, 20)
-    clock[0] += timedelta(seconds=21)
-    claim = store.claim(device["id"], maximum=1, request_id=request["id"])["requests"][0]
-    store.upload(device, upload_payload())
-    store.result(device, request["id"], {
-        "claim_token": claim["claim_token"], "outcome": "succeeded",
-        "result": {"metrics": {"steps": "ok", "sleep": "ok"}},
-    })
-    before = store.show_request(request["id"])
-    wait = cli_mobile.wait_for_request
-
-    def old_waiter_arrives_late(*args, **kwargs):
-        assert not store.finish_wait(request["id"], old_waiter, consumed=True)
-        with pytest.raises(MobileError, match="device_wait_timeout"):
-            mobile_health.wait_for_request(store, request["id"], 0, waiter_id=old_waiter)
-        assert store.pending_callbacks() == []
-        return wait(*args, **kwargs)
-
-    monkeypatch.setattr(cli_mobile, "wait_for_request", old_waiter_arrives_late)
-    args = cli.build_parser().parse_args(["mobile", "requests", "await", request["id"], "--timeout", "20"])
-    assert cli_mobile.execute(args)["request"] == before
-    assert store.show_request(request["id"]) == before
-    assert store.pending_callbacks() == []
-    with pytest.raises(MobileError, match="continuation_owned"):
-        cli_mobile.execute(args)
-
-
 def test_concurrent_reclaimers_elect_one_waiter(store, clock):
     from concurrent.futures import ThreadPoolExecutor
     import threading
@@ -588,41 +545,6 @@ def test_concurrent_reclaimers_elect_one_waiter(store, clock):
     for waiter, armed in results:
         assert store.finish_wait(request["id"], waiter, consumed=True) == armed
     assert not store.finish_wait(request["id"], old, consumed=True)
-
-
-def test_refresh_timeout_retains_existing_data_and_never_reports_success(store, monkeypatch, capsys):
-    """A phone that does not answer must produce the documented error envelope."""
-    paired, _ = pair_device(store)
-    store.upload(device_for(store, paired), upload_payload())
-    monkeypatch.setattr(cli_mobile, "current_identity", lambda _store: IDENTITY)
-    monkeypatch.setattr(cli_mobile, "notify_phone", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(cli_mobile, "publish_request_card", lambda *_args, **_kwargs: None)
-    args = cli.build_parser().parse_args([
-        "mobile", "health", "read", "--metric", "steps", "--from", "2026-11-18", "--to", "2026-11-18",
-        "--refresh", "--wait", "0", "--no-callback",
-    ])
-    assert cli_mobile.cmd_mobile(args) == 1
-    result = json.loads(capsys.readouterr().out)
-    assert result["schema_version"] == 1 and not result["ok"]
-    assert result["code"] == "device_wait_timeout"
-    assert result["details"]["request_id"]
-    assert result["details"]["data"]["metrics"]["steps"]["items"][0]["value"]["count"] == 987654321
-
-
-def test_skill_examples_parse_with_real_cli_parser_and_invalid_windows_fail():
-    """Agent-visible examples remain actual callers of the shipped parser."""
-    skill = Path(__file__).resolve().parents[1] / "skills/use-mobile-health/SKILL.md"
-    examples = [line for line in skill.read_text().splitlines() if line.startswith("vibe mobile ")]
-    parser = cli.build_parser()
-    for example in examples:
-        args = parser.parse_args(shlex.split(example)[1:])
-        assert args.command == "mobile"
-    for suffix in (
-        ["--period", "today", "--from", "2026-11-01"],
-        ["--callback-session-id", "ses_test", "--no-callback"],
-    ):
-        with pytest.raises(SystemExit):
-            parser.parse_args(["mobile", "health", "read", *suffix])
 
 
 @pytest.fixture
@@ -936,25 +858,6 @@ def test_private_storage_without_descriptor_chmod_still_rejects_links(tmp_path, 
     with pytest.raises(MobileError, match="private_storage_unavailable"):
         MobileStore(link)
     assert ordinary.read_bytes() == b"synthetic"
-
-
-def test_relative_cli_windows_use_phone_calendar_and_freshness_uses_instants(store):
-    paired, _ = pair_device(store)
-    device = device_for(store, paired)
-    store.manifest(device, {
-        "contract": 1, "app_version": "1", "os_version": "26", "timezone": "America/Los_Angeles",
-        "metrics": ["steps", "sleep"], "background_delivery": True, "push_wake": True,
-    })
-    args = cli.build_parser().parse_args(["mobile", "health", "read", "--period", "today"])
-    assert cli_mobile._window(args, today=store.calendar_today()) == ("2026-11-17", "2026-11-17")
-    payload = upload_payload(names=("steps",), day="2026-11-17")
-    payload["window"]["to"] = "2026-11-18"
-    earlier = {**payload["items"][0], "queried_at": "2026-11-18T01:00:00+08:00"}
-    later = {**earlier, "day": "2026-11-18", "queried_at": "2026-11-17T23:00:00+00:00"}
-    payload["items"] = [earlier, later]
-    store.upload(device, payload)
-    data = store.read(["steps"], "2026-11-17", "2026-11-18", caller="test")
-    assert data["metrics"]["steps"]["freshness"]["queried_at"] == earlier["queried_at"]
 
 
 def test_browser_file_media_and_show_surfaces_cannot_export_mobile_storage(store, mobile_http, tmp_path):
@@ -1719,81 +1622,6 @@ def test_unknown_expired_and_used_pairing_codes_do_not_query_live_permissions(
     assert len(checks) == 1
 
 
-def test_invalid_callback_and_notification_failure_release_waiter(store, monkeypatch, capsys):
-    """Failure before polling must leave a future callback free to continue."""
-    monkeypatch.setattr(cli_mobile, "current_identity", lambda _store: IDENTITY)
-    args = cli.build_parser().parse_args([
-        "mobile", "health", "connect", "--callback-session-id", "ses_missing",
-    ])
-    assert cli_mobile.cmd_mobile(args) == 1
-    assert json.loads(capsys.readouterr().out)["code"] == "invalid_session_id"
-    def failed_card(*_args):
-        raise MobileError("request_notification_unavailable", 503)
-    monkeypatch.setattr(cli_mobile, "publish_request_card", failed_card)
-    args = cli.build_parser().parse_args(["mobile", "health", "connect", "--wait", "1", "--no-callback"])
-    assert cli_mobile.cmd_mobile(args) == 1
-    with store.transaction() as conn:
-        assert conn.execute("SELECT waiter_id FROM requests").fetchone()[0] is None
-
-
-@pytest.mark.parametrize("operation", ["health.connect", "health.refresh"])
-@pytest.mark.parametrize("failed_step", ["publish_request_card", "notify_phone"])
-def test_initial_delivery_failure_cancels_only_new_request_and_retry_can_deliver(
-    store, monkeypatch, operation, failed_step,
-):
-    """A concurrent coalesced caller cannot cancel or strand the creator's request."""
-    from concurrent.futures import ThreadPoolExecutor
-    import threading
-
-    if operation == "health.refresh":
-        pair_device(store)
-    entered, release = threading.Event(), threading.Event()
-    calls = []
-    failed_request = []
-
-    def card(request, _session):
-        calls.append(("publish_request_card", request["id"]))
-        fail_if_selected("publish_request_card", request)
-
-    def phone(_store, request, _identity, **_kwargs):
-        calls.append(("notify_phone", request["id"]))
-        fail_if_selected("notify_phone", request)
-
-    def fail_if_selected(step, request):
-        if step == failed_step and not failed_request:
-            failed_request.append(request["id"])
-            entered.set()
-            assert release.wait(5)
-            raise MobileError("request_notification_unavailable", 503)
-
-    monkeypatch.setattr(cli_mobile, "publish_request_card", card)
-    monkeypatch.setattr(cli_mobile, "notify_phone", phone)
-    monkeypatch.setattr(cli_mobile, "_callback", lambda _args: "ses_synthetic")
-    initial_args = SimpleNamespace(wait=1)
-    retry_args = SimpleNamespace(wait=0)
-    with ThreadPoolExecutor(max_workers=1) as executor:
-        future = executor.submit(cli_mobile._request, store, operation, IDENTITY, initial_args)
-        try:
-            assert entered.wait(5)
-            coalesced = cli_mobile._request(store, operation, IDENTITY, retry_args)
-            assert coalesced["id"] == failed_request[0] and coalesced["state"] == "queued"
-            # Coalescing never reruns delivery or changes continuation ownership.
-            assert sum(step == failed_step for step, _ in calls) == 1
-        finally:
-            release.set()
-        with pytest.raises(MobileError, match="request_notification_unavailable"):
-            future.result(timeout=5)
-    assert store.show_request(failed_request[0])["state"] == "canceled"
-    assert store.pending_callbacks() == []
-    with store.transaction() as conn:
-        row = conn.execute("SELECT * FROM requests WHERE id=?", (failed_request[0],)).fetchone()
-        assert row["waiter_id"] is None and row["callback_state"] == "consumed"
-    retry = cli_mobile._request(store, operation, IDENTITY, retry_args)
-    assert retry["id"] != failed_request[0] and retry["state"] == "queued"
-    assert ("publish_request_card", retry["id"]) in calls
-    assert ("notify_phone", retry["id"]) in calls
-
-
 def test_native_health_push_filters_owner_and_keeps_budget_across_endpoint_rotation(
     store, mobile_http, monkeypatch, clock,
 ):
@@ -2025,13 +1853,6 @@ def test_bound_connect_still_waiting_for_sync_is_the_only_pending_connect(store)
     _, bound = pair_device(store)
     repeated, created = store.create_request("health.connect", IDENTITY)
     assert not created and repeated["id"] == bound["id"]
-
-
-def test_connect_flag_is_removed_while_read_metric_stays_selective():
-    with pytest.raises(SystemExit):
-        cli.build_parser().parse_args(["mobile", "health", "connect", "--metric", "hrv"])
-    args = cli.build_parser().parse_args(["mobile", "health", "read", "--metric", "hrv"])
-    assert args.metric == "hrv"
 
 
 @pytest.mark.parametrize("expand", [False, True])

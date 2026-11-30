@@ -130,7 +130,7 @@ def test_remote_request_creation_keeps_the_installation_admitted_before_observat
     with store.transaction(read_only=True) as db:
         before = list(db.execute('SELECT id FROM channel_requests ORDER BY id'))
     monkeypatch.setattr(devices, '_live_observation', after_repair)
-    with pytest.raises(MobileError, match='health_owner_session_required'):
+    with pytest.raises(MobileError, match='health_sign_in_required'):
         devices.create_request(ctx, operation, {} if operation == 'health.connect' else {'metrics':['steps']})
     assert observations == ['inst_successor']
     with store.transaction(read_only=True) as db:

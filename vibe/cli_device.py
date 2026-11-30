@@ -61,7 +61,7 @@ class Capability:
     add_verbs: Callable[[argparse._SubParsersAction], None]
     #: ``next`` for this capability's request states, over ``REQUEST_NEXT``; an
     #: ``"<action>:<state>"`` key applies to one action only, ``"<state>+notified"``
-    #: when the device was sent a notification, and a reason name over ``REASON_NEXT``.
+    #: when the device was sent a notification, and ``"reason:<reason>"`` over ``REASON_NEXT``.
     request_next: dict[str, str] = field(default_factory=dict)
     #: ``next`` for errors only this capability raises, over ``ERROR_NEXT``; an
     #: ``"<code>:<reason>"`` key applies to one reason only.
@@ -126,8 +126,9 @@ def _timed_item(noun: str, *, example: str, at_help: str, title_help: str):
             description=_para(
                 f"{noun.capitalize()}s Avibe set on the device, from any conversation. state: pending (the user "
                 "has not confirmed), set, canceling, or unknown (the device did not report back; do not "
-                f"say it is set or gone). {noun.capitalize()}s Avibe did not set, or set before it recorded the "
-                "device, may not be listed."
+                f"say it is set or gone). An item whose at has passed already rang or was due; it stays listed "
+                f"until it ages out. {noun.capitalize()}s Avibe did not set, or set before it recorded the device, "
+                "may not be listed."
             ),
             error_help_command=f"vibe device {noun} list --help",
         )
@@ -196,9 +197,9 @@ _TIMED_REQUEST_NEXT = {
         "It stays set until {device} receives the cancel; a notification was sent there. This Session is "
         "called back when it ends."
     ),
-    "link_revoked": (
+    "reason:link_revoked": (
         "This request was dropped because the phone's connection to Avibe ended, so whether it is on {device} is "
-        "unknown: check `vibe device {capability} list`. Tell the user, and ask before using another linked phone."
+        "unknown: check `vibe device {capability} list` and tell the user."
     ),
     "cancel:declined": (
         "{device} did not confirm the removal, so whether it remains is unknown: check `vibe device {capability} list` "
@@ -354,7 +355,7 @@ def _health_verbs(verbs) -> None:
         "status",
         help="Connection, allowed metrics, last sync and history reach",
         description=_para(
-            "Whether Health is connected, the phone it syncs from (one at a time), which metrics the user "
+            "Whether Health is connected, the phone it syncs from (device; one at a time), which metrics the user "
             "allowed, when each last synced, and "
             "history: {from, complete}. Days before history.from are still arriving while complete is false; "
             "complete means the iPhone reached the oldest data Health gave it. If it is complete and "
@@ -421,7 +422,8 @@ def _health_verbs(verbs) -> None:
         "connect",
         help="Ask the user to connect Health on the iPhone",
         description=_para(
-            "Ask the user to connect Health. It asks on that phone: they approve in Avibe there, then "
+            "Ask the user to connect Health. It asks on the phone you name with --device, or on the only one "
+            "that can: they approve in Avibe there, then "
             "choose in iOS which data to share. If another phone is the source, approving replaces it, and "
             "the data stays. It covers every metric not yet connected; asking again while one is open "
             "returns that request."
@@ -541,7 +543,19 @@ HEALTH = Capability(
     ),
     add_verbs=_health_verbs,
     request_next={
-        "link_revoked": _HEALTH_LINK_ENDED,
+        "reason:link_revoked": _HEALTH_LINK_ENDED,
+        "connect:waiting_for_device": (
+            "Sent to {device}. Ask the user to open Avibe on {device} and approve. This Session is called back "
+            "when it ends."
+        ),
+        "connect:waiting_for_device+notified": (
+            "Sent to {device} as a notification; the user opens it and approves. This Session is called back "
+            "when it ends."
+        ),
+        "reason:already_connected": (
+            "Another request already connected Health, so this one was not needed. `vibe device health status` "
+            "names the source phone."
+        ),
         "waiting_for_user": (
             "The user approves on {device}, then chooses in iOS what to share. "
             "This Session is called back when it ends."
@@ -552,17 +566,10 @@ HEALTH = Capability(
     },
     error_next={
         "link_revoked": _HEALTH_LINK_ENDED,
-        "health_read_changed": (
-            "Run the same read again. If the user is waiting, say that Health history is still arriving on "
-            "this instance; nothing failed."
-        ),
         "instance_eligibility_unavailable:legacy_owner_unproven": (
             "Health has to be reconnected, which deletes the Health data on this instance. Ask the user first; "
             "if they agree, run `vibe device health disconnect --erase`, then `vibe device health connect`."
         ),
-        "invalid_window": "Use --period, or --from and --to as 2026-11-01 with --from not after --to.",
-        "invalid_metric": "Use metrics from: " + ", ".join(HEALTH_METRICS) + ".",
-        "invalid_max_age": "Use --max-age like 30m, 6h or 2d.",
     },
     run=_run_health,
 )
@@ -605,9 +612,8 @@ REASON_NEXT = {
     **LINK_NEXT,
     "app_update_required": "Tell the user to update the Avibe App on {device}, then ask again.",
     "link_revoked": (
-        "This request was dropped because the iPhone's connection to Avibe ended. Tell the user, and ask before "
-        "sending it to another linked phone; to use that iPhone again, they sign in to this instance in Avibe "
-        "there."
+        "This request was dropped because the iPhone's connection to Avibe ended. Tell the user; to use that "
+        "iPhone again, they sign in to this instance in Avibe there."
     ),
     "permission_denied": "iOS does not allow Avibe this on {device}. The user can allow it in iOS Settings > Avibe.",
     "unsupported": "{device} cannot do this on its iOS version. Tell the user; do not try another device or a Task.",
@@ -637,7 +643,7 @@ ERROR_SENTENCE = {HEALTH_REFUSED: "Sign in to this Avibe again to use Health."}
 ERROR_NEXT = {
     **LINK_NEXT,
     # Targeting an iPhone whose old App cannot take requests (device_discovery.refuse_unlinked).
-    "app_update_required": "Tell the user to update the Avibe App on {device}, then ask again.",
+    "app_update_required": "Tell the user to update the Avibe App on the iPhone you asked for, then ask again.",
     HEALTH_REFUSED: "Health was not used. Tell the user to sign in to this Avibe again to use Health.",
     "device_required": (
         "Several devices can do this: {candidates}. Ask the user which one, then rerun with --device ID."
@@ -685,8 +691,8 @@ ERROR_NEXT = {
         "Tell the user."
     ),
     "instance_access_forbidden": (
-        "This account cannot use devices on this instance (it may only view here, or is not signed in to this "
-        "instance). Tell the user; do not retry or try another way."
+        "This account cannot use devices on this instance (it may only view here, is not signed in to this "
+        "instance, or this instance was reset). Tell the user; do not retry or try another way."
     ),
     "instance_eligibility_unavailable": (
         "Avibe could not check its devices just now, so this command did nothing: nothing new was sent and "
@@ -698,10 +704,28 @@ ERROR_NEXT = {
     "service_unavailable": "Avibe is not running, so this command did nothing. Tell the user.",
     "invalid_wait": f"Use --wait between 0 and {MAX_WAIT:g} seconds.",
     "invalid_page": "Use --page 1 or more and --limit between 1 and 100.",
+    # Raised only by Health; shared so each code has one text wherever it surfaces.
+    "already_connected": (
+        "Health is already connected from that phone, so nothing new was asked. `vibe device health status` "
+        "names the source phone."
+    ),
+    "not_source": "That phone is not the Health source, so nothing changed. `vibe device health status` names it.",
+    "nothing_to_disconnect": "Health was not syncing from a phone, so nothing changed.",
+    "health_read_changed": (
+        "Run the same read again. If the user is waiting, say that Health history is still arriving on "
+        "this instance; nothing failed."
+    ),
+    "invalid_window": "Use --period, or --from and --to as 2026-11-01 with --from not after --to.",
+    "invalid_metric": "Use metrics from: " + ", ".join(HEALTH_METRICS) + ".",
+    "invalid_max_age": "Use --max-age like 30m, 6h or 2d.",
+    "invalid_period": (
+        "That range is too long for this grouping (--by day up to 366 days; week or month up to about ten "
+        "years). Use --by week or --by month, or a shorter range."
+    ),
+    "summary_overflow": "A summary for this range could not be computed. Try --by day or a shorter range.",
     "link_revoked": (
-        "This iPhone's connection to Avibe has ended, so this command did nothing. Tell the user, and ask before "
-        "using another linked phone; to use that iPhone again, they sign in to this instance in Avibe there, then "
-        "run `vibe device list` again."
+        "This iPhone's connection to Avibe has ended, so this command did nothing. Tell the user; to use that "
+        "iPhone again, they sign in to this instance in Avibe there, then run `vibe device list` again."
     ),
     "not_found": (
         "This Avibe version does not offer device commands. Tell the user it needs an Avibe update; do not "
@@ -747,7 +771,7 @@ def next_for_request(capability: Capability | None, request: dict) -> str | None
     action = str(request.get("operation", "")).rpartition(".")[2]
     notified = bool(request.get("notified"))
     template = (
-        (reason and own.get(reason))
+        (reason and own.get(f"reason:{reason}"))
         or REASON_NEXT.get(reason)
         or (notified and own.get(f"{action}:{state}+notified"))
         or own.get(f"{action}:{state}")
@@ -879,8 +903,8 @@ def add_device_parser(subparsers) -> None:
         "list",
         help="Devices and the state of each capability; start here",
         description=_para(
-            "The devices linked to this instance and the state of each capability. Anyone signed in here can "
-            "link a phone, so a listed iPhone may not belong to the person you are talking to."
+            "The devices linked to this instance and the state of each capability. health_source marks the "
+            "phone Health syncs from."
         ),
         epilog=_LIST_EPILOG,
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -1033,6 +1057,8 @@ def present(kind: str, body: dict) -> dict:
             key: present_request(value) if key in {"request", "cleanup_request"} else value
             for key, value in body.items()
         }
+        if shown.get("already_connected"):
+            shown["next"] = next_for_error(HEALTH, "already_connected", {})
         if "cleanup_request" in shown and "request" in shown:
             # The phone may already have set it: it is gone only when the removal is done.
             shown["request"] = {**shown["request"], "next": _CLEANUP_NEXT.format_map(_Fields(shown["request"]))}
@@ -1075,8 +1101,15 @@ def present_health(body: dict) -> dict:
     if "refresh" in shown:
         shown["refresh"] = present_request(shown["refresh"])
     texts = []
+    diagnostic = shown.get("diagnostic") if isinstance(shown.get("diagnostic"), dict) else None
+    if shown.get("read_allowed") is False and diagnostic:
+        reason = (diagnostic.get("details") or {}).get("reason")
+        texts.append(next_for_error(HEALTH, str(diagnostic.get("code")), {"reason": reason}))
     if shown.get("connected") is False:
         texts.append(next_for_error(HEALTH, "not_connected", {}))
+    if shown.get("disconnected") is False:
+        texts.append(next_for_error(HEALTH, "not_source" if shown.get("reason") == "not_source" else "nothing_to_disconnect",
+                                    {}))
     metrics = shown.get("metrics") if isinstance(shown.get("metrics"), dict) else {}
     if any(isinstance(value, dict) and value.get("confirmation_required") for value in metrics.values()):
         texts.append(next_for_error(HEALTH, "confirmation_required", {}))
