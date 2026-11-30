@@ -6,7 +6,7 @@ import signal
 import sys
 import logging
 import time
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from typing import Any
 
 from core import device_channel_release
@@ -88,6 +88,18 @@ def prepare_sqlite_state(config: Any):
 
     with service_database_preparation():
         return repair_sqlite_state(primary_platform=config.platform, include_counts=False)
+
+
+@contextmanager
+def _shipping_preparation():
+    from vibe.device_cutover_handoff import storage_start
+
+    with storage_start() as outcome:
+        def prepare(config):
+            if outcome is not None:  # A validated, already-paired home owes no cut.
+                outcome.before_preparation()
+            return prepare_sqlite_state(config)
+        yield prepare
 
 
 def _record_database_disk_full(exc: BaseException, logger: logging.Logger) -> None:
@@ -192,16 +204,13 @@ def main():
         # Before anything opens files, and inherited by every Agent and worker.
         raise_open_file_limit()
         if device_channel_release.SHIPS_V1:
-            from vibe import device_cutover_handoff
-
-            # Born pinned, not an ordinary service handle promoted after scan.
-            storage_start = device_cutover_handoff.storage_start()
+            storage_start = _shipping_preparation()
         else:
             acquire_service_instance_lock()
-            storage_start = nullcontext()
+            storage_start = nullcontext(prepare_sqlite_state)
         # Final release is a no-op if the shipping acquisition was refused.
         lock_acquired = True
-        with storage_start:
+        with storage_start as prepare:
             clear_service_start_failure()
             config = load_config()
             setup_logging(config.runtime.log_level)
@@ -234,7 +243,7 @@ def main():
                 log_process_snapshot(logger, "service-start")
             sqlite_started_at = time.monotonic()
             try:
-                report = prepare_sqlite_state(config)
+                report = prepare(config)
                 # The controller never attests proxy policy from its own launch environment.
             except Exception as exc:
                 _record_database_disk_full(exc, logger)

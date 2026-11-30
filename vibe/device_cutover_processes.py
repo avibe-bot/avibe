@@ -106,21 +106,72 @@ def _same_home(proc: psutil.Process, home: os.stat_result) -> bool | None:
     return False if known_other else None
 
 
-def _role(proc: psutil.Process, argv: list[str]) -> Role | None:
-    if runtime._systemd_scope_target_argv(argv):
+def _python_entry(args):
+    """Parse only interpreter switches. Arguments after the entry belong to the application."""
+    i = 0
+    ambiguous = False
+    while i < len(args):
+        arg = args[i]
+        i += 1
+        if arg == '--':
+            return 'script', args[i] if i < len(args) else '', ambiguous
+        if arg == '--check-hash-based-pycs':
+            i += 1
+            continue
+        if not arg.startswith('-') or arg == '-':
+            if ambiguous and arg != 'main.py' and Path(arg).name not in ('main.py', 'service_main.py'):
+                # Could be an operand of an unknown switch. If a recognizable
+                # entry follows, make no affirmative role/stop selection.
+                continue
+            return 'script', arg, ambiguous
+        flags = arg[1:]
+        for n, flag in enumerate(flags):
+            if flag in 'mcWX':
+                operand = flags[n+1:]
+                if not operand:
+                    operand = args[i] if i < len(args) else ''
+                    i += 1
+                if flag in 'mc':
+                    return flag, operand, ambiguous
+                break
+            if flag not in 'bBdEhiIOPqRsSuvVx':
+                ambiguous = True
+                break
+    return None, '', ambiguous
+
+
+def _role(proc: psutil.Process, argv: list[str]) -> Role | Literal['unknown'] | None:
+    if not argv or runtime._systemd_scope_target_argv(argv):
         return None  # Only the independently enumerated child opens the stores.
-    if len(argv) >= 3 and '-c' in argv[1:]:
-        index = argv.index('-c', 1) + 1
-        if index < len(argv) and _UI_ENTRY.match(argv[index]):
-            return 'ui'
-    if len(argv) >= 3 and argv[1:3] == ['-m', 'vibe.service_main']:
-        return 'service'
-    entry = 'main.py' if argv[1:3] == ['-m', 'main'] else runtime._service_entry_arg_from_argv(argv)
-    if not entry:
+    executable = Path(argv[0]).name.lower()
+    if executable in ('service_main.py', 'main.py'):
+        kind, entry, uncertain = 'script', argv[0], False
+    else:
+        kind, entry, uncertain = _python_entry(argv[1:])
+        uncertain |= not executable.startswith(('python', 'pypy'))
+    if kind == 'c':
+        return ('unknown' if uncertain else 'ui') if _UI_ENTRY.match(entry) else None
+    if kind == 'm':
+        if entry == 'vibe.service_main':
+            return 'unknown' if uncertain else 'service'
+        if entry != 'main':
+            return None
+        entry = 'main.py'
+    elif kind != 'script':
         return None
     path = Path(entry)
-    if path.name == 'service_main.py' and path.parent.name == 'vibe':
-        return 'service'  # Installed generations can move after launch.
+    if path.name == 'service_main.py':
+        if path.parent.name == 'vibe':
+            return 'unknown' if uncertain else 'service'  # Installed generations can move after launch.
+        # A bare entry can name the installed script when launched from inside
+        # its package. Use the observed process's directory, never our own.
+        if path.parent == Path('.'):
+            cwd = proc.cwd()
+            if not cwd:
+                return 'unknown'
+            if Path(cwd).name == 'vibe':
+                return 'unknown' if uncertain else 'service'
+            _target_path(proc, entry).stat()  # missing/moved entry is inconclusive
     if path.name == 'main.py':
         root = _target_path(proc, entry).parent
         try:
@@ -131,7 +182,7 @@ def _role(proc: psutil.Process, argv: list[str]) -> Role | None:
             # Only a still-identifiable unrelated main.py is negative evidence.
             _target_path(proc, entry).stat()
             return None
-        return 'service'
+        return 'unknown' if uncertain else 'service'
     return None
 
 
@@ -173,6 +224,19 @@ def _observe(pid: int, recorded: set[int], home: os.stat_result, user: str, *, r
         return Generation(pid, start, role)
     except psutil.NoSuchProcess:
         return None
+    except (psutil.Error, OSError) as exc:
+        raise CoverageUnknown from exc
+
+
+def has_listener(generation: Generation) -> bool:
+    """A serving UI can motivate abandonment; a closed port never grants admission."""
+    try:
+        if generation.exited():
+            return False
+        proc = psutil.Process(generation.pid)
+        return any(c.status == psutil.CONN_LISTEN for c in proc.net_connections(kind='inet'))
+    except psutil.NoSuchProcess:
+        return False
     except (psutil.Error, OSError) as exc:
         raise CoverageUnknown from exc
 

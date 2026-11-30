@@ -6,12 +6,14 @@ this thread. Restart status, command arguments and environment never grant admis
 from __future__ import annotations
 
 from contextlib import closing, contextmanager, ExitStack
+from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
 import sqlite3
 import stat
 import sys
+import tempfile
 import threading
 import time
 
@@ -28,10 +30,36 @@ from vibe import runtime
 _CUT_EPOCH = 4
 _PHASE_KEY = 'device.storage.cut.v1'
 _RESTART_TRIGGER = 'device-storage-handoff'
+# Leave ordinary controller startup its own budget. A deadline abandons this
+# attempt; it is never evidence that a generation exited.
+_DRAIN_SECONDS = 15.0
 
 
 class DeviceNotReady(RuntimeError):
     code = 'device_channel_not_ready'
+
+
+@dataclass(frozen=True)
+class GuardHeld:
+    guard: admission.CutoverAdmissionGuard
+
+    def before_preparation(self):
+        self.guard.require_live()
+
+
+@dataclass(frozen=True)
+class DeviceDeferred:
+    reason: str
+
+    def before_preparation(self):
+        # S3 must bind the common migration owner before registering the cut:
+        # only a live grant targets it; every deferred caller targets its parent.
+        from alembic.script import ScriptDirectory
+        from storage.migrations import alembic_config, declared_compatibility_epoch
+
+        graph = ScriptDirectory.from_config(alembic_config(paths.get_sqlite_state_path()))
+        if declared_compatibility_epoch(graph, set(graph.get_heads())) >= _CUT_EPOCH:
+            raise InvalidCutoverState('Deferred device start requires the pre-cut migration fence')
 
 
 class InvalidCutoverState(RuntimeError):
@@ -78,7 +106,7 @@ def _read_cut_state() -> str:
         if epoch is None:
             if row is not None or not db.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='alembic_version'"
-            ).fetchone():
+            ).fetchone() or not db.execute('SELECT 1 FROM alembic_version WHERE length(version_num)>0 LIMIT 1').fetchone():
                 raise InvalidCutoverState('Unrecognized device storage registry')
             return 'predecessor'
         if epoch < _CUT_EPOCH and row is None:
@@ -183,11 +211,14 @@ def stopped_generations() -> set[processes.Generation]:
 
 
 def wait_for_stopped(generations: set[processes.Generation]) -> None:
+    deadline = time.monotonic() + _DRAIN_SECONDS
     try:
         for generation in sorted(generations, key=lambda item: (item.role, item.pid)):
             if not generation.exited():
                 _status('waiting_for_previous_' + generation.role, generation)
                 while not generation.exited():
+                    if time.monotonic() >= deadline:
+                        return  # Not an exit proof. The candidate must rediscover.
                     time.sleep(0.1)
     except processes.CoverageUnknown:
         _status('coverage_unknown')
@@ -195,31 +226,29 @@ def wait_for_stopped(generations: set[processes.Generation]) -> None:
 
 
 def service_ready_before_ui(service_pid: int) -> int:
-    """A known retiree outliving an ordinary ready timeout does not fail this job."""
-    while True:
-        pid = runtime.wait_for_service_ready(service_pid, timeout=runtime.SERVICE_SLOW_START_TIMEOUT_SECONDS)
-        if pid is not None:
-            return pid
-        entry = local_status() or {}
-        owner = runtime.read_service_instance_lock_record() or {}
-        expected = entry.get('writer_start')
-        if (entry.get('reason') not in {'waiting_for_previous_ui', 'waiting_for_previous_service'}
-                or not expected or owner.get('pid') != entry.get('writer_pid')
-                or owner.get('start_token') != expected or runtime.process_start_token(owner['pid']) != expected):
-            raise DeviceNotReady('Service did not complete its device storage handoff')
+    """One ordinary readiness budget, including its bounded database-prep allowance."""
+    pid = runtime.wait_for_service_ready(service_pid, timeout=runtime.SERVICE_SLOW_START_TIMEOUT_SECONDS)
+    if pid is None:
+        raise DeviceNotReady('Service did not complete its device storage handoff')
+    return pid
 
 
 def _active_supervisor() -> dict | None:
-    entry = runtime.read_json(runtime.get_restart_status_path()) or {}
-    pid, start = entry.get('supervisor_pid'), entry.get('supervisor_start_token')
-    if (entry.get('state') in ('scheduled', 'running') and type(pid) is int and pid > 0
-            and isinstance(start, str) and start and runtime.process_start_token(pid) == start):
-        return entry
-    return None
+    from vibe.upgrade import restart_record_is_pending
+
+    path = runtime.get_restart_status_path()
+    entry = runtime.read_json(path) or {}
+    return entry if restart_record_is_pending(entry, path) else None
 
 
-class _RequestRestart(Exception):
-    def __init__(self, records, generations):
+class _Abandon(Exception):
+    def __init__(self, reason, generation=None):
+        self.reason, self.generation = reason, generation
+
+
+class _RequestRestart(_Abandon):
+    def __init__(self, generation, records, generations):
+        super().__init__('waiting_for_previous_ui', generation)
         self.records, self.generations = records, generations
 
 
@@ -227,7 +256,8 @@ def _drain(previous: set[processes.Generation]) -> None:
     recorded = processes.recorded_pids()
     live = processes.discover(retained=previous, recorded=recorded)
     announced = None
-    next_check = time.monotonic() + 2
+    deadline = time.monotonic() + _DRAIN_SECONDS
+    next_check = 0.0
     while live:
         # Retiring reload parents and a service's last worker can legitimately
         # outlive their records. Do not signal them or discard their identity.
@@ -246,51 +276,73 @@ def _drain(previous: set[processes.Generation]) -> None:
                     recorded = updated
                     live = processes.discover(retained=live, recorded=recorded)
             published = next((g for g in live if g.role == 'ui' and g.pid == roles['ui']), None)
-            if published is not None:
-                job = _active_supervisor()
-                if job is None:
-                    own_start = runtime.process_start_token(os.getpid())
-                    if not own_start:
-                        raise processes.CoverageUnknown
-                    raise _RequestRestart(roles, {published, processes.Generation(os.getpid(), own_start, 'service')})
-                if ('wait_service_lock_release_seconds' in (job.get('stage_durations') or {})
-                        and processes.has_container_ui_supervisor(published)):
-                    # After the job waited for the exact stopped targets, an
-                    # independent entrypoint has a published UI again. Do not
-                    # launch another restart or mistake a respawn for exit.
+            job = _active_supervisor()
+            serving = next((g for g in live if g.role == 'ui' and g != published and processes.has_listener(g)), None)
+            stopped = job is not None and 'wait_service_lock_release_seconds' in (job.get('stage_durations') or {})
+            if published is not None and stopped and processes.has_container_ui_supervisor(published):
+                raise processes.CoverageUnknown
+            incumbent = published or serving
+            if incumbent is not None and (job is None or stopped or serving is not None):
+                if job is not None:
+                    raise _Abandon('waiting_for_previous_ui', incumbent)  # join; never recursively seed
+                own_start = runtime.process_start_token(os.getpid())
+                if not own_start:
                     raise processes.CoverageUnknown
+                raise _RequestRestart(incumbent, roles, live | {processes.Generation(os.getpid(), own_start, 'service')})
             next_check = time.monotonic() + 2
+        if time.monotonic() >= deadline:
+            raise _Abandon('waiting_for_previous_' + current.role, current)
         time.sleep(0.1)
         if not runtime.current_process_owns_service_instance():
             raise processes.CoverageUnknown
+        if time.monotonic() >= deadline:
+            raise _Abandon('waiting_for_previous_' + current.role, current)
         live = {g for g in live if not g.exited()}
         if not live:
             recorded = processes.recorded_pids()
             live = processes.discover(retained=set(), recorded=recorded)
 
 
+def _publish_initial_registry(main):
+    """Publish one closed, fully stamped database; a failed attempt owns only its staging dir."""
+    from config.atomic_io import _fsync_directory
+    from storage.migrations import INITIAL_REVISION, run_migrations
+    from storage.mobile_store_file import rename_exclusive
+
+    with tempfile.TemporaryDirectory(prefix='.handoff-', dir=main.parent) as directory:
+        staged = Path(directory) / main.name
+        run_migrations(staged, revision=INITIAL_REVISION, prune_backups_after_upgrade=False)
+        with closing(sqlite3.connect(staged)) as db:
+            if (db.execute('PRAGMA journal_mode=DELETE').fetchone() != ('delete',)
+                    or db.execute('SELECT version_num FROM alembic_version').fetchall() != [(INITIAL_REVISION,)]):
+                raise InvalidCutoverState('Cannot publish incomplete initial registry')
+        if cut_state() != 'initial':
+            raise InvalidCutoverState('Instance registry changed during initialization')
+        if os.name == 'nt':
+            os.rename(staged, main)  # Windows rename already refuses an existing destination.
+        else:
+            rename_exclusive(staged, main)
+        _fsync_directory(main.parent)
+
+
 def _drained_registry():
-    """Resolve the phase and inode together under ordinary migration exclusion."""
-    from storage.lock import MigrationFileLock, migration_lock_path_for
-    from storage.migrations import INITIAL_REVISION, guard_source_checkout_default_state_migration, preflight_for_write, run_migrations
+    """Called holding the ordinary migration lock through preparation and pairing."""
+    from storage.migrations import guard_source_checkout_default_state_migration, preflight_for_write
 
     main = paths.get_sqlite_state_path()
     guard_source_checkout_default_state_migration(main)
-    with MigrationFileLock(migration_lock_path_for(main), timeout_seconds=None):
-        phase = cut_state()
-        if phase == 'registry_recovery':
-            preflight_for_write(main)  # The ordinary owner enforces space admission before recovery.
-            phase = _read_cut_state()
-        if phase == 'initial':
-            # The guard binds a real registry inode. On a fresh home, run only
-            # the first released revision; it cannot reach private storage.
-            run_migrations(main, revision=INITIAL_REVISION, prune_backups_after_upgrade=False)
-            phase = _read_cut_state()
-        return phase, admission._location()
+    phase = cut_state()
+    if phase == 'registry_recovery':
+        preflight_for_write(main)
+        phase = _read_cut_state()
+    if phase == 'initial':
+        _publish_initial_registry(main)
+        phase = _read_cut_state()
+    return phase, admission._location()
 
 
 @contextmanager
-def _reconciled_storage(gate, borrow, previous):
+def _reconciled_storage(held, gate, borrow, previous):
     """The sole runtime issuer. No separate factory taking an all-clear."""
     ui_path = paths.get_runtime_dir() / 'ui-start.lock'
     acquisition = gate.held_acquisition(ui_path)
@@ -306,7 +358,14 @@ def _reconciled_storage(gate, borrow, previous):
     check_exclusion()
     _drain(previous)
     check_exclusion()
-    phase, binding = _drained_registry()  # Never use the pre-drain phase to authorize a seal.
+    from storage.lock import MigrationFileLock, migration_lock_path_for
+
+    try:
+        held.enter_context(MigrationFileLock(migration_lock_path_for(paths.get_sqlite_state_path()),
+                                             timeout_seconds=_DRAIN_SECONDS))
+    except MigrationLockTimeout:
+        raise _Abandon('waiting_for_admission') from None
+    phase, binding = _drained_registry()
     check_exclusion()
     if phase == 'paired':
         yield
@@ -323,11 +382,13 @@ def _reconciled_storage(gate, borrow, previous):
         if phase in ('main', 'sealed'):
             # The main migration already committed. Finish forward before
             # letting normal startup construct a store or a controller.
-            verify_sealed_source(guard=guard)
-            yield
+            with runtime.service_database_preparation():
+                verify_sealed_source(guard=guard)
+            yield GuardHeld(guard)
         else:
-            yield  # Migration, including its Alembic stamp and outer commit.
-            verify_sealed_source(guard=guard)
+            yield GuardHeld(guard)  # Includes Alembic stamp and outer commit.
+            with runtime.service_database_preparation():
+                verify_sealed_source(guard=guard)
     finally:
         admission._completed_handoff.reset(token)
         for db in guard._registries:
@@ -385,7 +446,8 @@ def _admitted_start(previous: set[processes.Generation]):
                         break
                     except MigrationLockTimeout:
                         if time.monotonic() >= deadline:
-                            raise DeviceNotReady('Device storage handoff could not close UI admission') from None
+                            runtime.acquire_service_instance_lock()  # Ordinary lifetime ownership, never a grant.
+                            raise _Abandon('waiting_for_admission') from None
                         time.sleep(0.05)
                 previous = previous | previous_service()
                 borrow = held.enter_context(runtime.borrow_service_instance_lock())
@@ -394,11 +456,10 @@ def _admitted_start(previous: set[processes.Generation]):
                     gate.release()  # Not migrating; no proof to keep.
                     yield
                     return
-            with _reconciled_storage(gate, borrow, previous):
-                yield
+            with _reconciled_storage(held, gate, borrow, previous) as outcome:
+                yield outcome
     except processes.CoverageUnknown:
-        _status('coverage_unknown')
-        raise DeviceNotReady('Device storage handoff coverage is unknown') from None
+        raise _Abandon('coverage_unknown') from None
 
 
 @contextmanager
@@ -409,22 +470,38 @@ def storage_start():
     if not device_channel_release.SHIPS_V1:
         raise DeviceNotReady('This build does not issue a device storage handoff')
     previous = previous_service()
-    for _ in range(3):
-        try:
-            with _admitted_start(previous):
-                yield
-            return
-        except _RequestRestart as request:
-            # No admission was issued. A changed stop record goes back through
-            # discovery; no role is signalled from the outdated selection.
-            from vibe.restart_supervisor import schedule_restart
+    with ExitStack() as held:
+        for attempt in range(3):
+            try:
+                outcome = held.enter_context(_admitted_start(previous))
+                break
+            except _RequestRestart as request:
+                from vibe.restart_supervisor import schedule_restart
 
-            if not _unchanged_stop(request.records, request.generations):
-                previous |= {g for g in request.generations if g.pid != os.getpid()}
-                runtime.release_service_instance_lock()
-                previous |= previous_service()
-                continue
-            schedule_restart(trigger=_RESTART_TRIGGER, scope='all', python_executable=sys.executable)
-            raise DeviceNotReady('Device storage handoff requires a full restart') from None
-    _status('coverage_unknown')
-    raise DeviceNotReady('Device storage restart targets kept changing')
+                if not _unchanged_stop(request.records, request.generations):
+                    if attempt < 2:
+                        previous |= {g for g in request.generations if g.pid != os.getpid()}
+                        runtime.release_service_instance_lock()
+                        previous |= previous_service()
+                        continue
+                    reason, generation = 'coverage_unknown', None
+                else:
+                    reason, generation = request.reason, request.generation
+                    if _active_supervisor() is None:
+                        from vibe.upgrade import _get_source_checkout_root
+
+                        checkout = _get_source_checkout_root()
+                        try:
+                            schedule_restart(trigger=_RESTART_TRIGGER, scope='all', python_executable=sys.executable,
+                                             source_checkout=Path(checkout) if checkout else None)
+                        except (OSError, RuntimeError, TimeoutError):
+                            # A failed restart seed is not a reason to lose ordinary service startup.
+                            import logging
+                            logging.getLogger(__name__).warning('Device restart was not scheduled', exc_info=True)
+            except _Abandon as refused:
+                reason, generation = refused.reason, refused.generation
+            _status(reason, generation)
+            outcome = DeviceDeferred(reason)
+            break
+        # Outside the exception/retry boundary: never re-enter a failed migration.
+        yield outcome

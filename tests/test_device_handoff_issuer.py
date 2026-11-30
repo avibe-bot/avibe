@@ -71,7 +71,7 @@ def test_service_issues_on_real_exclusion_through_alembic_commit_and_pair(monkey
             runtime.release_service_instance_lock()
 
 
-@pytest.mark.parametrize('fault', ['before-proof', 'after-main', 'after-private'])
+@pytest.mark.parametrize('fault', ['before-proof', 'during-bootstrap', 'after-main', 'after-private'])
 def test_dead_holder_never_leaves_admission_for_the_next_start(monkeypatch, tmp_path, fault):
     # No listeners, signals, or machine-wide process inventory on a developer
     # host. A dying test process exercises real SQLite and both kernel locks.
@@ -81,8 +81,9 @@ def test_dead_holder_never_leaves_admission_for_the_next_start(monkeypatch, tmp_
     home.mkdir(mode=0o700)
     env = phone_env(home)
     monkeypatch.setenv('AVIBE_HOME', env['AVIBE_HOME'])
-    ensure_sqlite_state()
-    MobileStore()
+    if fault != 'during-bootstrap':
+        ensure_sqlite_state()
+        MobileStore()
     code = '''
 import os, sys
 from pathlib import Path
@@ -93,6 +94,13 @@ fault = sys.argv[1]
 handoff.processes.psutil.pids = lambda: [os.getpid()]
 if fault == 'before-proof':
     handoff.processes.discover = lambda **kw: os._exit(71)
+if fault == 'during-bootstrap':
+    from sqlalchemy import event
+    from sqlalchemy.engine import Engine
+    @event.listens_for(Engine, 'after_cursor_execute')
+    def die_during_ddl(conn, cursor, sql, *rest):
+        if sql.lstrip().upper().startswith('CREATE TABLE'):
+            os._exit(71)
 if fault == 'after-private':
     commit = cut._commit_private
     def interrupted(*args):
@@ -109,8 +117,10 @@ raise AssertionError('did not die at the selected boundary')
     attempt.mkdir()
     root = Path(__file__).resolve().parents[1]
     assert subprocess.run([sys.executable,'-c',code,fault,str(attempt)], cwd=root, env=env, timeout=40).returncode == 71
-    assert handoff.cut_state() == ('predecessor' if fault == 'before-proof' else 'main')
-    # The second issuer must discover an unrecorded retiree even after main or
+    expected_phase = {'during-bootstrap': 'initial', 'before-proof': 'predecessor'}.get(fault, 'main')
+    assert handoff.cut_state() == expected_phase
+    if fault == 'during-bootstrap':
+        assert not paths.get_sqlite_state_path().exists()
     # private committed. It gets a fresh proof; recovery cannot consume a receipt.
     pkg = tmp_path/'retiree'/'vibe'
     pkg.mkdir(parents=True)
@@ -131,7 +141,7 @@ raise AssertionError('did not die at the selected boundary')
                     assert time.monotonic() < deadline
                     time.sleep(.01)
                 assert not list(paths.get_state_dir().glob('mobile/baseline-*'))
-                assert handoff.cut_state() == ('predecessor' if fault == 'before-proof' else 'main')
+                assert handoff.cut_state() == expected_phase
             finally:
                 p.stdin.close()
                 p.wait(timeout=5)
@@ -146,7 +156,7 @@ raise AssertionError('did not die at the selected boundary')
                 done = worker.submit(retire)
                 with handoff.storage_start():
                     assert p.poll() is not None
-                    if fault == 'before-proof':
+                    if fault in ('before-proof', 'during-bootstrap'):
                         migrations.run_migrations(revision=revision)
                     else:
                         assert handoff.cut_state() == 'paired'  # recovery before ordinary store construction

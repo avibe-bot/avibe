@@ -777,6 +777,7 @@ def schedule_restart(
     scope: str = "all",
     prepare_show_runtime: bool = False,
     python_executable: str | None = None,
+    source_checkout: Path | None = None,
 ) -> dict:
     """Serialize restart seeding with staged install activation.
 
@@ -798,9 +799,14 @@ def schedule_restart(
         "prepare_show_runtime": prepare_show_runtime,
         "python_executable": python_executable,
     }
+    if source_checkout is not None:
+        if (python_executable != sys.executable or source_checkout != runtime.get_project_root()
+                or not (source_checkout / 'pyproject.toml').is_file()):
+            raise ValueError('source restart must name this running checkout and interpreter')
+        arguments['source_checkout'] = source_checkout
     outside = outside_desktop_session()
     with atomic_upgrade_lock():
-        if outside:
+        if outside and source_checkout is None:
             # Activation stays held here until the service answers: its seed is
             # serialized by this lock, which it therefore does not take.
             handed_over = _hand_over_to_service(arguments)
@@ -875,6 +881,7 @@ def _schedule_restart_locked(
     prepare_show_runtime: bool,
     python_executable: str | None,
     note: str | None = None,
+    source_checkout: Path | None = None,
 ) -> dict:
     """Spawn the detached restart job while the caller owns activation.
 
@@ -892,6 +899,12 @@ def _schedule_restart_locked(
         from vibe.device_cutover_handoff import cut_state
         from vibe.upgrade import restart_record_is_pending
 
+        if source_checkout is not None:
+            # The caller's source is not necessarily installed in this Python.
+            # -I excludes HOME/cwd and inherited paths. Pass only our own root.
+            invocation = [python_executable, '-I', '-c',
+                          'import sys; sys.path.insert(0, sys.argv.pop(1)); from vibe.cli import main; main()',
+                          str(source_checkout), 'restart']
         if cut_state() != 'paired':
             # This is a scheduling hint under the existing activation lock,
             # never an exit witness. Keep launch identity out of HTTP status.
@@ -900,8 +913,9 @@ def _schedule_restart_locked(
                         'delay': delay_seconds, 'prepare': prepare_show_runtime, 'trigger': trigger}
             restart_path = runtime.get_restart_status_path()
             active = runtime.read_json(restart_path) or {}
-            if (active.get('job_id') and restart_record_is_pending(active, restart_path)
-                    and runtime.read_json(join_path) == {'job_id': active['job_id'], 'key': join_key}):
+            pending = active.get('job_id') and restart_record_is_pending(active, restart_path)
+            if pending and (trigger == 'device-storage-handoff' or
+                            runtime.read_json(join_path) == {'job_id': active['job_id'], 'key': join_key}):
                 return active
             scope = 'all'
     command = [*invocation[:-1], "__restart-supervisor"] if invocation and invocation[-1] == "restart" else [

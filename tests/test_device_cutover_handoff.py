@@ -65,9 +65,11 @@ def test_cannot_enter_storage_behind_an_inaccessible_predecessor(monkeypatch):
     monkeypatch.setattr(handoff.processes, 'discover', unknown)
     monkeypatch.setattr(handoff.admission, 'CutoverAdmissionGuard', lambda *_: pytest.fail('issued before exit'))
     try:
-        with pytest.raises(handoff.DeviceNotReady):
-            with handoff.storage_start():
-                pytest.fail('performed database preparation')
+        with handoff.storage_start() as outcome:
+            assert outcome == handoff.DeviceDeferred('coverage_unknown')
+            assert runtime.current_process_owns_service_instance()
+            with runtime.ui_start_exclusion(timeout_seconds=0), pytest.raises(handoff.DeviceNotReady):
+                handoff.current_guard()
     finally:
         runtime.release_service_instance_lock()
     status = handoff.local_status()
@@ -77,7 +79,8 @@ def test_cannot_enter_storage_behind_an_inaccessible_predecessor(monkeypatch):
     assert not paths.get_sqlite_state_path().exists()
 
 
-def test_prior_service_worker_outlives_released_lock_and_missing_record(monkeypatch, tmp_path):
+@pytest.mark.parametrize('as_module', [False, True], ids=['options-script', 'options-module'])
+def test_prior_service_worker_outlives_released_lock_and_missing_record(monkeypatch, tmp_path, as_module):
     # The worker owns no record when the new startup takes service.lock. Only
     # an inert test-owned process runs; no controller or listener is started.
     monkeypatch.setenv('AVIBE_HOME', str(tmp_path / 'instance'))
@@ -94,8 +97,11 @@ sys.stdin.readline()
 ''')
     root = Path(__file__).resolve().parents[1]
     env = {key: os.environ[key] for key in ('PATH', 'HOME', 'SYSTEMROOT', 'AVIBE_HOME') if key in os.environ}
-    with subprocess.Popen([sys.executable, str(script)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
-                          cwd=tmp_path, env={**env, 'PYTHONPATH': str(root)}) as child:
+    # A tiny module overlay runs only this worker, never the real service main.
+    (script.parent/'__init__.py').write_text('from pkgutil import extend_path\n__path__ = extend_path(__path__, __name__)\n')
+    entry = ['-u', '-m', 'vibe.service_main'] if as_module else ['-BsO', '-X', 'utf8', str(script)]
+    with subprocess.Popen([sys.executable, *entry], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                          cwd=script.parent.parent, env={**env, 'PYTHONPATH': str(root)}) as child:
         try:
             assert child.stdout.readline().strip() == 'held'
             assert {g.pid for g in handoff.previous_service()} == {child.pid}
@@ -206,13 +212,15 @@ def test_active_job_waits_for_known_retiree_not_a_respawning_source(monkeypatch,
     monkeypatch.setattr(handoff, '_role_pids', lambda: {'ui': p.pid if published else None, 'service': None})
     job = {'stage_durations': {'wait_service_lock_release_seconds': 0} if stop_finished else {}}
     monkeypatch.setattr(handoff, '_active_supervisor', lambda: job)
+    monkeypatch.setattr(handoff.processes, 'has_listener', lambda _: False)
     monkeypatch.setattr(handoff.processes, 'has_container_ui_supervisor', lambda g: g == p and container)
     monkeypatch.setattr(handoff.admission, 'CutoverAdmissionGuard', lambda *_: pytest.fail('unverified admission'))
     try:
         if unknown:
-            with pytest.raises(handoff.DeviceNotReady):
-                with handoff.storage_start():
-                    pytest.fail('started private work behind a respawning listener')
+            with handoff.storage_start() as outcome:
+                assert outcome == handoff.DeviceDeferred('coverage_unknown')
+                with pytest.raises(handoff.DeviceNotReady):
+                    handoff.current_guard()
             assert handoff.local_status()['reason'] == 'coverage_unknown'
             assert not p.exited()
         else:
@@ -350,9 +358,11 @@ def test_direct_candidate_abandons_gate_before_request_and_never_uses_stop_recei
         requested.append((trigger,scope))
     monkeypatch.setattr(supervisor, 'schedule_restart', schedule)
     try:
-        with pytest.raises(handoff.DeviceNotReady, match='requires a full restart'):
-            with handoff.storage_start():
-                pytest.fail('candidate should have abandoned its attempt')
+        with handoff.storage_start() as outcome:
+            assert outcome == handoff.DeviceDeferred('waiting_for_previous_ui')
+            assert runtime.current_process_owns_service_instance()
+            with pytest.raises(handoff.DeviceNotReady):
+                handoff.current_guard()
         assert requested == [('device-storage-handoff','all')]
         assert not paths.get_sqlite_state_path().exists()
     finally:
