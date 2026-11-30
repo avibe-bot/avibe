@@ -768,7 +768,6 @@ final class DeviceRequestLoop {
                 self.inFlight.remove(key)
                 if self.claimAgain.remove(key) != nil {
                     // Overtaken decision: asked for again as new, never held back.
-                    self.heldBack[key] = nil
                     _ = await self.claimExact(requestID: claim.id, instanceID: claim.link.instanceID)
                     return
                 }

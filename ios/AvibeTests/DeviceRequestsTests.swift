@@ -1262,6 +1262,9 @@ final class DeviceRequestsTests: XCTestCase {
         // A bare 409 (not the instance's typed word) decides nothing.
         let bare = await answer(409, nil)
         XCTAssertEqual(bare, .unavailable)
+        // Nor is a code outside the typed envelope.
+        let untyped = await answer(409, ["code": "source_changed"])
+        XCTAssertEqual(untyped, .unavailable)
         // A grant that is not 128-bit hex is no answer.
         let bad = await answer(200, ["grant_id": "NOT-HEX"])
         XCTAssertEqual(bad, .unavailable)
@@ -1293,15 +1296,15 @@ final class DeviceRequestsTests: XCTestCase {
         let loop = makeLoop(handler: nil)
         loop.register(handler)
         var served = 0
-        var excluded: [[String]] = []
         channel.respond = { request in
             guard request.path == .claim else { return Self.ordinary(request) }
-            served += 1
-            excluded.append(request.body?["exclude"] as? [String] ?? [])
-            // The exact request, with a fresh lease each time it is asked for.
-            guard served <= 2, request.body?["request_id"] != nil || served == 1 else {
+            // The held poll gets the request once; the exact claim gets it
+            // again with a fresh lease and display; nothing else.
+            let exact = request.body?["request_id"] != nil
+            guard (served == 0 && !exact) || (served == 1 && exact) else {
                 return DeviceChannelResponse(status: 200, body: ["requests": []], retryAfter: nil)
             }
+            served += 1
             var body = self.claimBody(
                 id: "dreq_0123456789abcdef0123456789abcdef", operation: "health.connect", lease: "lease-\(served)"
             )
