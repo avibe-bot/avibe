@@ -443,6 +443,48 @@ final class DeviceLinkTests: XCTestCase {
         XCTAssertEqual(rotation["mode"] as? String, "rotate")
     }
 
+    /// The instance's recorded redeem reply (tests/fixtures/device_channel_wire;
+    /// its `instance_id` named as this test's instance) installs the link with
+    /// its opaque string epoch; anything but a valid epoch string is no answer
+    /// to trust, and nothing is installed.
+    func testTheRecordedRedeemReplyInstallsTheLinkWithItsOpaqueEpoch() async throws {
+        let recorded = try DeviceChannelWireFixture.load("redeem")
+        XCTAssertEqual(recorded.status, 200)
+        var reply = recorded.response
+        reply["instance_id"] = "instance-1"
+        let epoch = try XCTUnwrap(reply["link_epoch"] as? String)
+        let device = try XCTUnwrap(reply["device_id"] as? String)
+
+        let coordinator = makeCoordinator()
+        let (attempt, _) = try await challenge(coordinator, context())
+        let sentReply = reply
+        channel.respond = { _ in DeviceChannelResponse(status: 200, body: sentReply, retryAfter: nil) }
+        let body = try answer(await coordinator.redeem(context(), attempt: attempt, code: code, isCurrent: isLive))
+        XCTAssertEqual(body["state"] as? String, "linked")
+        XCTAssertEqual(body["device_id"] as? String, device)
+        let sent = try XCTUnwrap(channel.requests.last)
+        XCTAssertEqual(sent.method, recorded.method)
+        XCTAssertEqual(sent.path.rawValue, recorded.path)
+        XCTAssertEqual(Set((sent.body ?? [:]).keys), Set(recorded.requestBody.keys))
+        let current = try XCTUnwrap(store.records.first?.current)
+        XCTAssertEqual(current.linkEpoch, epoch)
+        XCTAssertEqual(current.deviceID, device)
+        XCTAssertNil(store.records.first?.candidate)
+
+        for bad in [3, 3.0, NSNull(), ["e": epoch], "", "a.b", "#", String(repeating: "a", count: 129)] as [Any] {
+            store.state = DeviceLinkState()
+            let other = makeCoordinator()
+            let (again, _) = try await challenge(other, context())
+            var wrong = reply
+            wrong["link_epoch"] = bad
+            let answered = wrong
+            channel.respond = { _ in DeviceChannelResponse(status: 200, body: answered, retryAfter: nil) }
+            let refused = try answer(await other.redeem(context(), attempt: again, code: code, isCurrent: isLive))
+            XCTAssertEqual(refused["reason"] as? String, "unavailable", "\(bad)")
+            XCTAssertNil(store.records.first?.current, "\(bad)")
+        }
+    }
+
     func testALinkTheInstanceStillHoldsIsNamed() async throws {
         let coordinator = makeCoordinator()
         let (attempt, _) = try await challenge(coordinator, context())

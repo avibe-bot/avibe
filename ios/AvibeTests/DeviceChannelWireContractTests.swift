@@ -175,24 +175,20 @@ final class DeviceChannelWireContractTests: XCTestCase {
 
     // MARK: Link and manifest
 
-    func testTheRedeemReplyIsReadWithAnOpaqueStringEpoch() throws {
+    /// The recorded redeem reply is read through the real redeem by
+    /// `DeviceLinkTests.testTheRecordedRedeemReplyInstallsTheLinkWithItsOpaqueEpoch`;
+    /// here, the shape the harness relies on.
+    func testTheRedeemReplyIsAnOpaqueStringEpochOnTheRedeemRoute() throws {
         let redeem = try Self.wire("redeem")
         XCTAssertEqual(redeem.method, "POST")
         XCTAssertEqual(redeem.status, 200)
         XCTAssertEqual(Set(redeem.requestBody.keys), ["code", "credential"])
-        let linked = try XCTUnwrap(DeviceLinkCoordinator.linkFields(redeem.response))
-        XCTAssertEqual(linked.deviceID, device)
-        XCTAssertEqual(linked.epoch, epoch)
         XCTAssertEqual(epoch.count, 32)
+        XCTAssertNotNil(LinkEpoch.valid(epoch))
         // Anything but a string within the bound is no epoch.
         for bad in [3, 3.0, true, NSNull(), ["e": 1], [epoch], "", "a b", "é", "#", "a.b", "a#b", String(repeating: "a", count: 129)] as [Any] {
-            var other = redeem.response
-            other["link_epoch"] = bad
-            XCTAssertNil(DeviceLinkCoordinator.linkFields(other), "\(bad)")
+            XCTAssertNil(LinkEpoch.valid(bad), "\(bad)")
         }
-        var absent = redeem.response
-        absent["link_epoch"] = nil
-        XCTAssertNil(DeviceLinkCoordinator.linkFields(absent))
     }
 
     func testTheRedeemRefusalsTheAppBranchesOnAreTheInstancesWords() throws {

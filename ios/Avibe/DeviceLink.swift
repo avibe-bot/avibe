@@ -1018,7 +1018,7 @@ final class DeviceLinkCoordinator {
         return response?.closesAdmission ?? false
     }
 
-    static func linkFields(_ body: [String: Any]) -> (deviceID: String, epoch: String)? {
+    private static func linkFields(_ body: [String: Any]) -> (deviceID: String, epoch: String)? {
         guard let deviceID = body["device_id"] as? String,
               !deviceID.isEmpty, deviceID.utf8.count <= 128,
               let epoch = LinkEpoch.valid(body["link_epoch"])
