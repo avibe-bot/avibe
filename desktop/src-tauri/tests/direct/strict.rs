@@ -45,6 +45,42 @@ async fn publication_and_dial_share_one_budget_including_relay() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn held_link_recovers_without_republication_or_restarting_a_healthy_open() {
+    let budget = Duration::from_millis(150);
+    for delay in [10, 160] {
+        let (_publication, links) = watch::channel(Some(()));
+        let (tx, _) = watch::channel(());
+        let usable = std::cell::Cell::new(false);
+        let calls = std::cell::Cell::new(0);
+        let start = Instant::now();
+        let clock = Clock(Arc::new(move || start.elapsed()));
+        let open = strict::open(links, &clock, budget, |_| async {
+            strict::when_eligible(
+                &mut tx.subscribe(),
+                || usable.get(),
+                || async {
+                    calls.set(calls.get() + 1);
+                    sleep(Duration::from_millis(20)).await;
+                    Some(())
+                },
+            )
+            .await
+        });
+        let ((result, elapsed), ()) = tokio::join!(async { (open.await, start.elapsed()) }, async {
+            sleep(Duration::from_millis(delay)).await;
+            usable.set(true);
+            tx.send_replace(());
+            sleep(Duration::from_millis(5)).await;
+            tx.send_replace(());
+        });
+        let timely = delay < 150;
+        assert_eq!(result.is_some(), timely);
+        assert_eq!(calls.get(), usize::from(timely));
+        assert_eq!(elapsed, if timely { Duration::from_millis(30) } else { budget });
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn sleep_expires_a_silent_wait_and_a_ready_dial() {
     let budget = Duration::from_secs(10);
     let ticks = Arc::new(AtomicUsize::new(0));

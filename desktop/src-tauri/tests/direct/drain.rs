@@ -117,6 +117,82 @@ async fn fixture() -> (Client, Arc<AtomicU64>, Endpoint, Endpoint, Offer) {
     (client, millis, server, ep, target)
 }
 
+/// Delay the monitor altogether. Only the authenticated path snapshot is
+/// scripted; consumers, lease, stream accounting and QUIC probe are real.
+#[tokio::test]
+async fn consumers_share_selection_loss_and_never_revive_terminal_links() {
+    use iroh::TransportAddr;
+    for episode in ["refused", "expired", "recovered"] {
+        timeout(Duration::from_secs(12), async {
+            let (client, millis, server, ep, target) = fixture().await;
+            let head = client.host.direct_head();
+            let peer = tokio::spawn(async move {
+                let conn = server.accept().await.unwrap().await.unwrap();
+                let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+                let mut req = vec![0; head.len()];
+                recv.read_exact(&mut req).await.unwrap();
+                assert_eq!(req, head);
+                send.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+                conn.closed().await;
+                server.close().await;
+            });
+            let link = transport::Link::dial(&ep, target, &client.host, client.clock.clone())
+                .await
+                .unwrap();
+            let original = link.offer.candidates[0];
+            let renewal = Offer {
+                until: link.offer.until + Duration::from_secs(1),
+                candidates: vec![original],
+                id: link.offer.id,
+                generation: link.offer.generation.clone(),
+                relay: None,
+            };
+            let committed = link.commit_stream().unwrap();
+            link.fixture_snapshot(None);
+            assert_eq!(
+                link.check_path(Stage::Connect),
+                Err(Fault(Stage::Connect, FaultCode::PathUnselected))
+            );
+            let lost = match episode {
+                "refused" => {
+                    link.fixture_snapshot(Some(TransportAddr::Relay("https://other.invalid/".parse().unwrap())));
+                    assert_eq!(
+                        link.check_path(Stage::Connect),
+                        Err(Fault(Stage::Connect, FaultCode::PathRefusedRelay))
+                    );
+                    Some(FaultCode::PathRefusedRelay)
+                }
+                "expired" => {
+                    millis.fetch_add(3_000, Ordering::SeqCst);
+                    Some(FaultCode::PathUnselected)
+                }
+                _ => None,
+            };
+            // Detach while held (or after a definitive loss), before recovery.
+            drop(committed);
+            link.fixture_snapshot(Some(TransportAddr::Ip(original)));
+            if let Some(code) = lost {
+                assert_eq!(
+                    link.open_detailed(&client.host).await.err(),
+                    Some(Fault(Stage::Open, code))
+                );
+                assert!(link.commit_stream().is_none());
+                assert!(!link.renew(&renewal));
+                assert!(link.claim_loss());
+            } else {
+                assert!(link.usable());
+                assert!(link.renew(&renewal));
+                assert!(!link.claim_loss(), "an earlier detach cannot count on idle withdrawal");
+            }
+            link.retire();
+            peer.await.unwrap();
+            ep.close().await;
+        })
+        .await
+        .expect("confined selection fixture timed out");
+    }
+}
+
 /// What a failed probe says about time is its own stage's: not the dial
 /// before it. (The drain after it does not move this test's clock; that it
 /// is left out is by where the duration is read.)

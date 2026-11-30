@@ -325,10 +325,20 @@ async fn run(changed_selection: bool) {
             candidates: link.offer.candidates.clone()
         }));
     }
-    timeout(Duration::from_secs(1), changes.wait_for(Option::is_none))
+    timeout(Duration::from_secs(1), Client::wait_link_loss(&mut changes))
         .await
         .unwrap()
         .unwrap();
+    if !changed_selection {
+        // The monitor removed the link without a rendezvous call, a network
+        // notification, or the local listener ending. This is the shell's
+        // actual wake source and the deadline used by its next select.
+        let now = tokio::time::Instant::now();
+        let mut pace = super::wiring::Pace::default();
+        let renewal = pace.next(&RefreshOutcome::Renewed, now);
+        assert!(client.route().is_some());
+        assert_eq!(pace.lost(now, renewal), now + Duration::from_secs(5));
+    }
     // Why the link was withdrawn is on record for the instance's log, once,
     // under the kind of path it was on, and counted in its minute; the
     // CONNECTs the link carried are counted there as well.
