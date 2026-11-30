@@ -595,6 +595,20 @@ Additional rules:
   worker slot until it exits, preventing worker accumulation; late or
   connector/protocol/hostname-stale evidence is discarded. The persistent probe
   session, health target and candidate evaluation policy are unchanged.
+- Automatic optimization of a live connector requires an independent `/health`
+  control at the configured origin (same loopback address family and effective
+  UI port as pairing; no proxies, redirects or netrc). Both probe workers
+  launch on the same monotonic monitor tick, each with its own DNS-inclusive
+  10.5-second budget. A missed, stale, mismatched, failed, or slow (any
+  attempt ≥250 ms) control clears recovery evidence, not public quality
+  reporting. Both public outage and tail-latency decisions use only the
+  origin-fast windows, including degradation in the last two batches. Missing
+  metrics alone do not prove that a connector needs replacing.
+- After any evaluation finishes, even an emergency or a cleared cooldown
+  waits at least one sample interval before another automatic evaluation.
+  A matched automatic tail decision admits one trial (alternate transport in
+  auto mode), plus restoration if needed; manual optimization keeps its full
+  trial sequence. A dead, explicitly requested connector needs no HTTP evidence.
 - Recovery start/completion logs identify manual versus automatic intent,
   trigger, result and cooldown deadline. Startup reconciliation uses `unknown`
   intent rather than guessing from a persisted trigger. Probe logs include

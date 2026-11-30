@@ -56,6 +56,47 @@ class RequestPathSample:
     sampled_at: float
     latency_ms: tuple[float, ...]
     successes: tuple[bool, ...]
+    # Shared monotonic launch tick for the two independent probe workers.
+    window_start: float | None = None
+
+
+class MatchedRouteWindow:
+    """Recovery-only evidence. Public quality reporting does not need a control."""
+
+    def __init__(self) -> None:
+        self.samples: deque[RequestPathSample] = deque(maxlen=REQUEST_PATH_MAX_SAMPLES)
+        self.context: object = None
+
+    def observe(
+        self, context: object, public: RequestPathSample | None, origin: RequestPathSample | None, *, now: float,
+    ) -> bool:
+        if context != self.context:
+            self.samples.clear()
+            self.context = context
+        if not (public and origin and public.window_start is not None
+                and public.window_start == origin.window_start
+                and 0 <= now - public.window_start <= 2 * SAMPLE_INTERVAL_SECONDS
+                and origin.successes and all(origin.successes)
+                and len(origin.latency_ms) == len(origin.successes) == len(public.successes)
+                and all(0 <= latency < 250 for latency in origin.latency_ms)):
+            self.samples.clear()
+            return False
+        self.samples.append(public)
+        while self.samples and now - self.samples[0].window_start > REQUEST_PATH_WINDOW_SECONDS:
+            self.samples.popleft()
+        return True
+
+    def recovery_path(self, *, baseline: float | None, profile: str) -> dict[str, Any] | None:
+        # Demand a sustained aggregate and corroboration in two distinct recent
+        # windows. One bad batch must not keep driving attempts after recovery.
+        recent_samples = list(self.samples)[-2:]
+        if len(recent_samples) < 2:
+            return None
+        for sample in recent_samples:
+            recent = summarize_request_path_samples([sample], baseline_p95_ms=baseline)
+            if not recent or not request_path_needs_recovery({**recent, 'confidence': 'high'}, profile=profile):
+                return None
+        return summarize_request_path_samples(list(self.samples), baseline_p95_ms=baseline)
 
 
 def parse_metrics(
@@ -241,7 +282,7 @@ class BackgroundRequestPathProbe:
             if self._thread is None or self._finished_at is not None:
                 self._session.close()
 
-    def poll(self, context: object, url: str | None) -> RequestPathSample | None:
+    def poll(self, context: object, url: str | None, *, window_start: float | None = None) -> RequestPathSample | None:
         """Collect this identity's result and start its next window without waiting.
 
         Passing no URL invalidates any outstanding evidence (e.g. while a
@@ -264,6 +305,7 @@ class BackgroundRequestPathProbe:
                     missing = self._attempts - len(successes)
                     result = RequestPathSample(
                         sampled_at=time.time(),
+                        window_start=self._window_start,
                         latency_ms=tuple(latencies + [self._timeout * 1000] * missing),
                         successes=tuple(successes + [False] * missing),
                     )
@@ -279,6 +321,7 @@ class BackgroundRequestPathProbe:
             if self._thread is None and url is not None:
                 self._context = context
                 self._started_at = now
+                self._window_start = window_start
                 self._finished_at = None
                 self._samples = []
                 self._reported = False

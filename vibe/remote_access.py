@@ -3328,6 +3328,9 @@ def _recovery_refusal_locked(*, manual: bool, emergency: bool, now: float) -> st
             return "route_optimization_debounce"
         return None
     next_attempt = _parse_timestamp(_RECOVERY_STATE.get("next_attempt_at"))
+    # Shared floor even after success, cooldown clearing, or a trigger change.
+    if last_attempt is not None and now < last_attempt + QUALITY_SAMPLE_SECONDS:
+        return "route_optimization_auto_wait"
     # An outage supersedes performance debt, but not the bounded outage retry.
     if emergency and _RECOVERY_STATE.get("last_trigger") != "availability":
         return None
@@ -3572,6 +3575,10 @@ def _fresh_active_comparison_snapshot(
 def _optimization_refused(current: dict[str, Any], error: str, now: float) -> dict[str, Any]:
     recovery = _recovery_payload()
     retry_at = recovery.get("next_attempt_at") if error == "route_optimization_auto_wait" else None
+    if error == "route_optimization_auto_wait":
+        last = _parse_timestamp(recovery.get("last_attempt_at"))
+        if last is not None and now < last + QUALITY_SAMPLE_SECONDS:
+            retry_at = tunnel_quality.utc_timestamp(max(last + QUALITY_SAMPLE_SECONDS, _parse_timestamp(retry_at) or 0))
     if error == "route_optimization_debounce":
         last = _parse_timestamp(recovery.get("last_attempt_at"))
         if last is not None:
@@ -3582,7 +3589,9 @@ def _optimization_refused(current: dict[str, Any], error: str, now: float) -> di
     }
 
 
-def optimize_route(config: V2Config | None = None, *, trigger: str = "manual") -> dict[str, Any]:
+def optimize_route(
+    config: V2Config | None = None, *, trigger: str = "manual", automatic_snapshot: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Reserve one evaluation; never put manual intent behind automatic debt."""
 
     global _RECOVERY_THREAD
@@ -3599,7 +3608,7 @@ def optimize_route(config: V2Config | None = None, *, trigger: str = "manual") -
                 refusal = _recovery_refusal_locked(manual=manual, emergency=True, now=now)
             if refusal in {"route_optimization_evaluating", "remote_access_busy", "route_optimization_debounce"}:
                 return _optimization_refused(current, refusal, now)
-            previous = _fresh_active_comparison_snapshot(current, trigger=trigger, now=now)
+            previous = _fresh_active_comparison_snapshot(current, trigger=trigger, now=now) if manual else automatic_snapshot
             if previous is None:
                 return _optimization_refused(current, "route_optimization_evidence_unavailable", now)
             effective_trigger = trigger
@@ -3806,6 +3815,12 @@ def _public_probe_session() -> requests.Session:
     return requests.Session()
 
 
+def _origin_probe_session() -> requests.Session:
+    session = requests.Session()
+    session.trust_env = False  # Never use a proxy or netrc to reach the listener.
+    return session
+
+
 def _measure_promoted_route(
     config: V2Config,
     protocol: str,
@@ -3877,6 +3892,8 @@ def _run_tail_protocol_recovery(
     config: V2Config,
     binary: str,
     previous: dict[str, Any],
+    *,
+    manual: bool = False,
 ) -> tuple[str, str, dict[str, Any] | None]:
     previous_path = previous.get("request_path")
     previous_protocol = str(previous.get("protocol") or "unknown")
@@ -3968,7 +3985,10 @@ def _run_tail_protocol_recovery(
 
     candidate_protocols = [previous_protocol]
     if configured_protocol == "auto":
-        candidate_protocols.append(_tail_candidate_protocol(config, previous_protocol))
+        alternate = _tail_candidate_protocol(config, previous_protocol)
+        # Automatic admission bought one matched trial, not a second switch
+        # using the first candidate's uncontrolled public measurement.
+        candidate_protocols = [previous_protocol, alternate] if manual else [alternate]
     for candidate_protocol in candidate_protocols:
         candidate_path, candidate_connector = activate_and_measure(candidate_protocol)
         candidate_snapshot = (
@@ -4106,6 +4126,7 @@ def _run_route_optimization(
                 loaded,
                 binary,
                 previous,
+                manual=manual,
             )
             _finish_recovery(
                 trigger=recovery_trigger,
@@ -4381,6 +4402,10 @@ def _quality_monitor_loop(
     request_probe = tunnel_quality.BackgroundRequestPathProbe(
         _public_probe_session, attempts=REQUEST_PATH_PROBE_ATTEMPTS, timeout=REQUEST_PATH_PROBE_TIMEOUT_SECONDS,
     )
+    origin_probe = tunnel_quality.BackgroundRequestPathProbe(
+        _origin_probe_session, attempts=REQUEST_PATH_PROBE_ATTEMPTS, timeout=REQUEST_PATH_PROBE_TIMEOUT_SECONDS,
+    )
+    matched = tunnel_quality.MatchedRouteWindow()
     try:
         while quality_path == _quality_state_path() and quality_path.parent.exists():
             started_at = time.monotonic()
@@ -4411,22 +4436,8 @@ def _quality_monitor_loop(
                 loaded = V2Config.load()
             except Exception:
                 loaded = None
-            try:
-                connection_runtime.observe_pins(
-                    pin_window, loaded, active=active, pid_state=_cloudflared_pid_state(active_pid), sample=sample,
-                    interval_seconds=interval_seconds,
-                )
-            except _ConnectorLifecycleBusy:
-                pass
-            except Exception:
-                logger.warning("Could not evaluate tunnel pin recovery", exc_info=True)
             if sample is not None and sample.ready:
                 restart_schedule = _ConnectorRestartSchedule()
-            if _restart_exited_connector(loaded, restart_schedule, started_at):
-                # This tick's samples describe the exited connector. The next tick
-                # samples the new one and resets the request window for its pid.
-                time.sleep(max(0.1, interval_seconds - (time.monotonic() - started_at)))
-                continue
             configured_protocol = _configured_protocol(loaded) if loaded is not None else "auto"
             effective_protocol = _effective_protocol(active, sample)
             _normalize_recovery_schedule(legacy=False, now=time.time())
@@ -4440,10 +4451,27 @@ def _quality_monitor_loop(
                 and _pending_tail_rollback() is None
                 and recovery_state not in {"evaluating", "draining"}
             )
-            request_path_sample = request_probe.poll(
-                (active.get("pid"), active.get("started_at"), metrics_url, effective_protocol, public_health_url),
-                public_health_url if probe_allowed else None,
-            )
+            origin_url = origin_service_for_pairing(loaded) + "/health" if probe_allowed else None
+            context = (active.get("pid"), active.get("started_at"), metrics_url, effective_protocol, public_health_url, origin_url)
+            tick = time.monotonic()
+            request_path_sample = request_probe.poll(context, public_health_url if probe_allowed else None, window_start=tick)
+            origin_sample = origin_probe.poll(context, origin_url, window_start=tick)
+            origin_fast = matched.observe(context, request_path_sample, origin_sample, now=time.monotonic())
+            try:
+                # Pin rescue is based on confirmed disconnection, never public latency.
+                # Unknown control cannot justify changing a live connector's pins.
+                connection_runtime.observe_pins(
+                    pin_window, loaded, active=active, pid_state=_cloudflared_pid_state(active_pid),
+                    sample=sample if origin_fast else None, interval_seconds=interval_seconds,
+                )
+            except _ConnectorLifecycleBusy:
+                pass
+            except Exception:
+                logger.warning("Could not evaluate tunnel pin recovery", exc_info=True)
+            if _restart_exited_connector(loaded, restart_schedule, started_at):
+                # Never evaluate the generation we just replaced.
+                time.sleep(max(0.1, interval_seconds - (time.monotonic() - started_at)))
+                continue
             # poll() returns the preceding window. Bound freshness by its start,
             # not collection time (a machine can sleep between the two ticks).
             connection_runtime.observe_public_path(loaded, active, probe_allowed, request_path_sample, previous_probe_tick)
@@ -4473,6 +4501,18 @@ def _quality_monitor_loop(
                             snapshot["recovery"] = _recovery_payload()
                         if not _persist_quality_snapshot(snapshot, expected_path=quality_path):
                             return
+                        if (origin_fast and sample is not None and loaded.remote_access.vibe_cloud.enabled
+                                and _automatic_recovery_enabled(loaded)):
+                            profile = _configured_optimization_profile(loaded)
+                            public = snapshot.get("request_path") or {}
+                            recovery_snapshot = {**snapshot, "request_path": matched.recovery_path(
+                                baseline=public.get("baseline_p95_ms"), profile=profile,
+                            )}
+                            trigger = _QUALITY_EVALUATOR.recovery_trigger(recovery_snapshot, profile=profile)
+                            if trigger:
+                                # Admission and generation check share this lifecycle lock. Don't
+                                # substitute status()'s unpaired display window at reservation.
+                                optimize_route(loaded, trigger=trigger, automatic_snapshot=recovery_snapshot)
             except _ConnectorLifecycleBusy:
                 pass
             except OSError:
@@ -4487,19 +4527,6 @@ def _quality_monitor_loop(
                 != (snapshot.get("state"), snapshot.get("grade"))
             ):
                 _report_runtime_status_async(event="tunnel_quality_changed")
-            optimization_profile = (
-                _configured_optimization_profile(loaded)
-                if loaded is not None
-                else "balanced"
-            )
-            trigger = _QUALITY_EVALUATOR.recovery_trigger(
-                snapshot,
-                profile=optimization_profile,
-            )
-            if running and not metrics_url:
-                trigger = "availability"
-            if trigger and loaded is not None and loaded.remote_access.vibe_cloud.enabled and _automatic_recovery_enabled(loaded):
-                optimize_route(trigger=trigger)
             now = time.monotonic()
             if now - last_report_at >= QUALITY_REPORT_SECONDS:
                 _report_runtime_status_async(event="tunnel_quality")
@@ -4507,6 +4534,7 @@ def _quality_monitor_loop(
             time.sleep(max(0.1, interval_seconds - (time.monotonic() - started_at)))
     finally:
         # Never join a resolver that outlives this monitor.
+        origin_probe.close()
         request_probe.close()
         with _QUALITY_MONITOR_LOCK:
             _QUALITY_MONITOR_STARTED = False

@@ -466,7 +466,7 @@ def test_ra_tq_012_tail_recovery_keeps_better_alternate_protocol(monkeypatch, tm
     }
     candidate_path = _request_path(170, 386, 621)
     spawned_protocols = []
-    spawned_pids = iter([candidate_pid, alternate_pid])
+    spawned_pids = iter([alternate_pid])
     results = []
 
     def spawn_background(args, pid_path, stdout_name, stderr_name, env=None):
@@ -499,7 +499,7 @@ def test_ra_tq_012_tail_recovery_keeps_better_alternate_protocol(monkeypatch, tm
     assert state["active"]["requested_protocol"] == "http2"
     assert state["draining"] is None
     assert active_pid not in alive
-    assert spawned_protocols == ["quic", "http2"]
+    assert spawned_protocols == ["http2"]
     assert results[0]["result"] == "improved"
     assert results[0]["previous_protocol"] == "quic"
     assert results[0]["result_protocol"] == "http2"
@@ -517,7 +517,7 @@ def test_ra_tq_013_tail_recovery_rolls_back_protocol(monkeypatch, tmp_path) -> N
     previous_path = _request_path(202, 900, 1840, slow_rate=0.08)
     previous = {**_quality(80), "protocol": "quic", "request_path": previous_path}
     worse_path = _request_path(300, 1200, 2400, slow_rate=0.12)
-    spawned_pids = iter([first_candidate_pid, alternate_pid, rollback_pid])
+    spawned_pids = iter([alternate_pid, rollback_pid])
     spawned_protocols = []
     drained = []
     results = []
@@ -550,8 +550,8 @@ def test_ra_tq_013_tail_recovery_rolls_back_protocol(monkeypatch, tmp_path) -> N
     assert state["active"]["requested_protocol"] == "quic"
     assert state["candidate"] is None
     assert state["draining"] is None
-    assert spawned_protocols == ["quic", "http2", "quic"]
-    assert drained == [active_pid, first_candidate_pid, alternate_pid]
+    assert spawned_protocols == ["http2", "quic"]
+    assert drained == [active_pid, alternate_pid]
     assert results[0]["result"] == "no_improvement"
     assert results[0]["result_protocol"] == "quic"
 
@@ -573,7 +573,7 @@ def test_ra_tq_021_tail_rollback_stays_pending_if_replacement_loses_readiness(
     previous_path = _request_path(202, 900, 1840, slow_rate=0.08)
     previous = {**_quality(80), "protocol": "quic", "request_path": previous_path}
     worse_path = _request_path(300, 1200, 2400, slow_rate=0.12)
-    spawned_pids = iter([first_candidate_pid, alternate_pid, rollback_pid])
+    spawned_pids = iter([alternate_pid, rollback_pid])
     measurement_count = 0
     rollback_lost_readiness = False
     results = []
@@ -586,7 +586,7 @@ def test_ra_tq_021_tail_rollback_stays_pending_if_replacement_loses_readiness(
     def measure_promoted_route(cfg, protocol, metrics_url):
         nonlocal measurement_count, rollback_lost_readiness
         measurement_count += 1
-        if measurement_count == 3:
+        if measurement_count == 2:
             rollback_lost_readiness = True
         return worse_path, _quality(80)
 
@@ -693,7 +693,7 @@ def test_tail_recovery_rechecks_cancellation_before_next_protocol(monkeypatch, t
     finally:
         remote_access._RECOVERY_CANCEL_EVENT.clear()
 
-    assert spawned_protocols == ["quic"]
+    assert spawned_protocols == ["http2"]
     assert remote_access._read_pid() is None
     assert results[0]["result"] == "failed"
 
@@ -821,7 +821,7 @@ def test_ra_tq_033_unavailable_route_bypasses_recovery_cooldown(
         remote_access._RECOVERY_STATE["last_trigger"] = "latency"
 
     try:
-        result = remote_access.optimize_route(trigger="availability")
+        result = remote_access.optimize_route(trigger="availability", automatic_snapshot=previous)
     finally:
         with remote_access._RECOVERY_LOCK:
             remote_access._RECOVERY_THREAD = None
@@ -1105,7 +1105,8 @@ def test_ra_tq_036_manual_measures_enough_real_samples_for_path_policy(monkeypat
         probes.append(remote_access._read_pid())
         return remote_access.tunnel_quality.RequestPathSample(time.time(), (latency,), (success,))
 
-    def evaluate_tail(config, binary, previous):
+    def evaluate_tail(config, binary, previous, *, manual):
+        assert manual
         assert previous["request_path"]["confidence"] == "high"
         assert previous["request_path"]["sample_count"] == 30
         return "no_improvement", "quic", previous["request_path"]
