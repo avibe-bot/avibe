@@ -669,11 +669,20 @@ export const TerminalView: React.FC<{
   // clipboard — permission denied, or a non-secure context where the API is absent — throws into the
   // catch and surfaces a brief hint, rather than failing silently.
   const pasteFromClipboard = async () => {
+    const term = termRef.current;
+    const canAcceptInput = canAcceptInputRef.current;
     try {
       const text = await navigator.clipboard.readText();
-      const term = termRef.current;
-      if (text && term && canAcceptInputRef.current?.()) term.paste(text);
-      term?.focus();
+      // Discard the read if this terminal/connection was replaced or unmounted while awaiting.
+      if (
+        term &&
+        termRef.current === term &&
+        canAcceptInput &&
+        canAcceptInputRef.current === canAcceptInput
+      ) {
+        if (text && canAcceptInput()) term.paste(text);
+        term.focus();
+      }
     } catch {
       setPasteBlocked(true);
       if (pasteHintTimerRef.current != null) window.clearTimeout(pasteHintTimerRef.current);

@@ -330,4 +330,38 @@ describe('TerminalView initial pre-ready input buffer', () => {
     act(() => ws2.frame({ type: 'ready', persistent: true }));
     expect(ws2.binaryStrings()).toEqual(['fresh-session']);
   });
+
+  it('discards a pending clipboard read if the terminal reconnects before it resolves', async () => {
+    let resolveClipboard!: (text: string) => void;
+    clipboardReadText.mockImplementation(
+      () =>
+        new Promise<string>((resolve) => {
+          resolveClipboard = resolve;
+        }),
+    );
+
+    render(<TerminalView sessionId="term-paste-race" />);
+    const ws1 = FakeWebSocket.latest();
+    act(() => ws1.open());
+    act(() => ws1.frame({ type: 'ready', persistent: true }));
+
+    // Trigger Paste while ws1 is live; clipboard read stays pending across drop + reconnect.
+    fireEvent.click(screen.getByRole('button', { name: 'apps.terminal.keys.paste' }));
+
+    act(() => ws1.drop(1006));
+    act(() => {
+      fireEvent.click(screen.getByRole('button', { name: /apps\.terminal\.reconnect/ }));
+    });
+    const ws2 = FakeWebSocket.latest();
+    expect(ws2).not.toBe(ws1);
+    act(() => ws2.open());
+    act(() => ws2.frame({ type: 'ready', persistent: true }));
+
+    await act(async () => {
+      resolveClipboard('stale-clipboard-command\r');
+    });
+
+    expect(ws1.binaryPayloads()).toHaveLength(0);
+    expect(ws2.binaryPayloads()).toHaveLength(0);
+  });
 });
