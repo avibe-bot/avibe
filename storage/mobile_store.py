@@ -260,7 +260,14 @@ class MobileStore:
             conn.execute("PRAGMA secure_delete=ON")
             conn.execute('BEGIN EXCLUSIVE' if exclusive else 'BEGIN' if read_only else 'BEGIN IMMEDIATE')
             yield conn
-            conn.commit()
+            try:
+                conn.commit()
+            except Exception:
+                if after_commit is not None:
+                    # The command reached COMMIT but did not get its confirmation.
+                    # Rollback/close cannot prove that the first commit did not land.
+                    raise MobileError('execution_unknown', 503) from None
+                raise
             if after_commit is not None:
                 after_commit()  # commit was confirmed; close/outer teardown is not a second commit
         except BaseException:

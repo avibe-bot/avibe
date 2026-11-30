@@ -188,6 +188,33 @@ def test_command_acceptance_begins_only_at_confirmed_private_commit(flow, monkey
     assert ids == ([accepted['id']] if after else [])
 
 
+@pytest.mark.parametrize('landed', [False, True])
+def test_unconfirmed_driver_commit_reports_no_id(flow, monkeypatch, landed):
+    ctx, _, _, _ = flow
+    create(ctx)  # Initialize schema before installing the private-driver fault.
+    orig_connect = sqlite3.connect
+    class Fault(sqlite3.Connection):
+        def commit(self):
+            if self.total_changes and self.execute('SELECT 1 FROM channel_requests WHERE args LIKE ?',
+                                                   ('%Unconfirmed%',)).fetchone():
+                if landed:
+                    super().commit()
+                raise sqlite3.OperationalError('commit reply unavailable')
+            return super().commit()
+    def connect(database, *args, **kwargs):
+        if str(database).startswith(mobile_store_path().absolute().as_uri() + '?mode=rw'):
+            kwargs['factory'] = Fault
+        return orig_connect(database, *args, **kwargs)
+    monkeypatch.setattr(sqlite3,'connect',connect)
+    from datetime import datetime, timedelta, timezone
+    args = {'title':'Unconfirmed', 'at':(datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()}
+    with pytest.raises(MobileError) as error:
+        devices.create_request(ctx, 'alarm.create', args)
+    assert (error.value.code, error.value.status, error.value.details) == ('execution_unknown', 503, None)
+    with MobileStore(existing_only=True).transaction(read_only=True) as db:
+        assert bool(db.execute('SELECT 1 FROM channel_requests WHERE args LIKE ?', ('%Unconfirmed%',)).fetchone()) is landed
+
+
 @pytest.mark.parametrize('boundary', ['age', 'ttl'])
 def test_deferred_push_checks_time_after_private_writer_acquisition(flow, monkeypatch, boundary):
     from core import web_push
