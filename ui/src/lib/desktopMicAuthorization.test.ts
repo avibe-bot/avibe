@@ -10,12 +10,12 @@ const setDesktopShell = (enabled: boolean) => {
   }
 };
 
-const setDesktopMic = (value: unknown, configurable = true) => {
+const setDesktopMic = (value: unknown) => {
   if (value === undefined) {
     Reflect.deleteProperty(window, '__AVIBE_DESKTOP_MIC__');
   } else {
     Object.defineProperty(window, '__AVIBE_DESKTOP_MIC__', {
-      configurable,
+      configurable: true,
       writable: false,
       value,
     });
@@ -34,10 +34,7 @@ beforeEach(() => {
 
 afterEach(() => {
   setDesktopShell(false);
-  const descriptor = Object.getOwnPropertyDescriptor(window, '__AVIBE_DESKTOP_MIC__');
-  if (!descriptor || descriptor.configurable) {
-    setDesktopMic(undefined);
-  }
+  setDesktopMic(undefined);
 });
 
 describe('desktopMicAuthorization', () => {
@@ -71,9 +68,9 @@ describe('desktopMicAuthorization', () => {
 
   it('ignores a read-only authorized snapshot for the rest of this page after a refusal', async () => {
     setDesktopShell(true);
-    // Matches Desktop's Object.defineProperty(window, '__AVIBE_DESKTOP_MIC__', { value: 'authorized' })
-    // (non-writable, non-configurable).
-    setDesktopMic('authorized', false);
+    // Writable is false so any attempted mutation of the snapshot throws in strict mode,
+    // while configurable stays true so afterEach cleanly resets window for any later test.
+    setDesktopMic('authorized');
     const { ignoreDesktopMicAuthorization, isDesktopMicAuthorized } = await loadModule();
     expect(isDesktopMicAuthorized()).toBe(true);
     ignoreDesktopMicAuthorization();

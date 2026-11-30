@@ -721,7 +721,6 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
         permissionAsk.current = null;
         allowedOnAsk = false;
         const outcome = microphoneFailure(error);
-        if (outcome === 'denied') noteMicOpened(false);
         reportHold(TELEMETRY_OUTCOME[outcome], null);
         setOutcome(outcome);
       }
