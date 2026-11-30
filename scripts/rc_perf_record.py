@@ -69,6 +69,45 @@ GROWING_TABLES: tuple[str, ...] = (
     "message_search_documents",
 )
 _PLAN_TABLE_RE = re.compile(r"\b(SCAN|SEARCH)\s+(?:TABLE\s+)?(?:\"?([A-Za-z_][A-Za-z0-9_]*)\"?)")
+_STR_LITERAL_RE = re.compile(r"'(?:''|[^'])*'")
+_IDENT_PART = r'(?:"([A-Za-z_][A-Za-z0-9_]*)"|`([A-Za-z_][A-Za-z0-9_]*)`|\[([A-Za-z_][A-Za-z0-9_]*)\]|([A-Za-z_][A-Za-z0-9_]*))'
+_QUALIFIED_TABLE_RE = re.compile(
+    r"(?:(?:\"[^\"]+\"|`[^`]+`|\[[^\]]+\]|[A-Za-z_][A-Za-z0-9_]*)\s*\.\s*)?" + _IDENT_PART
+)
+_FROM_CLAUSE_START_RE = re.compile(r"\b(?:FROM|JOIN|UPDATE|INTO)\b", re.IGNORECASE)
+_CLAUSE_STOP_KEYWORDS = frozenset(
+    {
+        "WHERE",
+        "ON",
+        "USING",
+        "SET",
+        "ORDER",
+        "GROUP",
+        "HAVING",
+        "LIMIT",
+        "OFFSET",
+        "JOIN",
+        "LEFT",
+        "RIGHT",
+        "FULL",
+        "INNER",
+        "OUTER",
+        "CROSS",
+        "NATURAL",
+        "UNION",
+        "EXCEPT",
+        "INTERSECT",
+        "VALUES",
+        "SELECT",
+        "INDEXED",
+        "NOT",
+        "RETURNING",
+        "WINDOW",
+        "AS",
+        "AND",
+        "OR",
+    }
+)
 _SAFE_TAG_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
 DEFAULT_TABS = "owner_a1:0,owner_a1:1,owner_a2:2"
@@ -197,30 +236,91 @@ def percentile(values: Sequence[float], q: float) -> float | None:
     return ordered[idx]
 
 
+def _ident_from_match(match: re.Match[str], start_group: int = 1) -> str:
+    for offset in range(4):
+        val = match.group(start_group + offset)
+        if val is not None:
+            return val
+    return ""
+
+
+def extract_sql_table_aliases(sql: str) -> dict[str, str]:
+    """Extract lowercase alias -> lowercase physical table name mappings from SQL."""
+    cleaned = _STR_LITERAL_RE.sub("''", sql or "")
+    aliases: dict[str, str] = {}
+    pos = 0
+    length = len(cleaned)
+    while pos < length:
+        clause = _FROM_CLAUSE_START_RE.search(cleaned, pos)
+        if clause is None:
+            break
+        cur = clause.end()
+        while cur < length:
+            while cur < length and cleaned[cur].isspace():
+                cur += 1
+            if cur >= length or cleaned[cur] in "();":
+                break
+            tbl_match = _QUALIFIED_TABLE_RE.match(cleaned, cur)
+            if tbl_match is None:
+                break
+            table_name = _ident_from_match(tbl_match).lower()
+            cur = tbl_match.end()
+            if not table_name or table_name.upper() in _CLAUSE_STOP_KEYWORDS:
+                break
+            while cur < length and cleaned[cur].isspace():
+                cur += 1
+            as_match = re.match(r"AS\b", cleaned[cur:], re.IGNORECASE)
+            if as_match:
+                cur += as_match.end()
+                while cur < length and cleaned[cur].isspace():
+                    cur += 1
+                alias_match = re.match(_IDENT_PART, cleaned[cur:])
+                if alias_match:
+                    alias_name = _ident_from_match(alias_match).lower()
+                    if alias_name and alias_name.upper() not in _CLAUSE_STOP_KEYWORDS:
+                        aliases[alias_name] = table_name
+                    cur += alias_match.end()
+            else:
+                alias_match = re.match(_IDENT_PART, cleaned[cur:])
+                if alias_match:
+                    alias_name = _ident_from_match(alias_match).lower()
+                    if alias_name and alias_name.upper() not in _CLAUSE_STOP_KEYWORDS:
+                        aliases[alias_name] = table_name
+                        cur += alias_match.end()
+            while cur < length and cleaned[cur].isspace():
+                cur += 1
+            if cur < length and cleaned[cur] == ",":
+                cur += 1
+                continue
+            break
+        pos = max(cur, clause.end())
+    return aliases
+
+
 def summarize_telemetry_window(records: Sequence[dict], t_start: float, t_end: float) -> dict[str, object]:
-    """Compute exact per-window counter deltas and SQL stats from 1 Hz telemetry records."""
+    """Compute per-window counter deltas and execution-timestamp-sliced SQL stats."""
     if not records:
         return {
             "present": False,
             "wall_s": round(max(0.0, t_end - t_start), 3),
-            "opens_total": 0,
-            "opens_per_s": 0.0,
-            "config_json_opens": 0,
-            "config_json_opens_per_s": 0.0,
-            "v2config_loads": 0,
-            "v2config_loads_per_s": 0.0,
-            "config_json_parses": 0,
-            "config_json_parses_per_s": 0.0,
-            "uncached_engines": 0,
-            "uncached_engines_per_s": 0.0,
-            "sql_count": 0,
-            "sql_total_ms": 0.0,
-            "sql_begin_immediate": 0,
-            "mobile_begin_immediate": 0,
-            "begin_immediate_total": 0,
-            "begin_immediate_per_s": 0.0,
+            "opens_total": None,
+            "opens_per_s": None,
+            "config_json_opens": None,
+            "config_json_opens_per_s": None,
+            "v2config_loads": None,
+            "v2config_loads_per_s": None,
+            "config_json_parses": None,
+            "config_json_parses_per_s": None,
+            "uncached_engines": None,
+            "uncached_engines_per_s": None,
+            "sql_count": None,
+            "sql_total_ms": None,
+            "sql_begin_immediate": None,
+            "mobile_begin_immediate": None,
+            "begin_immediate_total": None,
+            "begin_immediate_per_s": None,
             "opens_by_kind": {},
-            "sql_by_stmt": {},
+            "sql_by_id": {},
         }
 
     ordered = sorted(records, key=lambda r: float(r.get("t", 0.0)))
@@ -254,20 +354,29 @@ def summarize_telemetry_window(records: Sequence[dict], t_start: float, t_end: f
     mobile_bi = _delta("mobile_begin_immediate")
     bi_total = sql_bi + mobile_bi
 
-    sql_by_stmt: dict[str, list[float]] = {}
-    for rec in in_window:
-        for entry in rec.get("sql_delta") or []:
-            if not isinstance(entry, list) or len(entry) < 4:
+    catalog: dict[str, str] = {}
+    for rec in ordered:
+        new_q = rec.get("new_queries")
+        if isinstance(new_q, dict):
+            for qid, stmt in new_q.items():
+                catalog[str(qid)] = str(stmt)
+
+    sql_by_id: dict[str, list[float]] = {}
+    for rec in ordered:
+        for entry in rec.get("sql_events") or []:
+            if not isinstance(entry, list) or len(entry) < 3:
                 continue
-            stmt, cnt, tot_ms, max_ms = str(entry[0]), int(entry[1]), float(entry[2]), float(entry[3])
-            acc = sql_by_stmt.get(stmt)
+            t_exec, qid, dt_ms = float(entry[0]), str(entry[1]), float(entry[2])
+            if t_exec < t_start or t_exec > t_end:
+                continue
+            acc = sql_by_id.get(qid)
             if acc is None:
-                sql_by_stmt[stmt] = [cnt, tot_ms, max_ms]
+                sql_by_id[qid] = [1, dt_ms, dt_ms]
             else:
-                acc[0] += cnt
-                acc[1] += tot_ms
-                if max_ms > acc[2]:
-                    acc[2] = max_ms
+                acc[0] += 1
+                acc[1] += dt_ms
+                if dt_ms > acc[2]:
+                    acc[2] = dt_ms
 
     opens_by_kind: dict[str, int] = {}
     for rec in reversed(in_window or [end_rec]):
@@ -295,9 +404,15 @@ def summarize_telemetry_window(records: Sequence[dict], t_start: float, t_end: f
         "begin_immediate_total": bi_total,
         "begin_immediate_per_s": round(bi_total / dt, 3),
         "opens_by_kind": opens_by_kind,
-        "sql_by_stmt": {
-            stmt: {"count": int(v[0]), "total_ms": round(v[1], 2), "max_ms": round(v[2], 2)}
-            for stmt, v in sql_by_stmt.items()
+        "sql_by_id": {
+            qid: {
+                "query_id": qid,
+                "statement": catalog.get(qid, qid),
+                "count": int(v[0]),
+                "total_ms": round(v[1], 2),
+                "max_ms": round(v[2], 2),
+            }
+            for qid, v in sql_by_id.items()
         },
     }
 
@@ -305,9 +420,12 @@ def summarize_telemetry_window(records: Sequence[dict], t_start: float, t_end: f
 def analyze_explain_plan(
     plan_lines: Sequence[str],
     growing_tables: Iterable[str] = GROWING_TABLES,
+    *,
+    sql: str | None = None,
 ) -> dict[str, object]:
     """Classify SQLite EXPLAIN QUERY PLAN detail lines for growing-table scans/sorts."""
-    growing = frozenset(growing_tables)
+    growing = frozenset(t.lower() for t in growing_tables)
+    aliases = extract_sql_table_aliases(sql) if sql else {}
     touched: set[str] = set()
     scanned: set[str] = set()
     has_temp_btree = False
@@ -317,7 +435,8 @@ def analyze_explain_plan(
             has_temp_btree = True
         for match in _PLAN_TABLE_RE.finditer(text):
             op = match.group(1).upper()
-            table = match.group(2)
+            ident = match.group(2).lower()
+            table = aliases.get(ident, ident)
             if table in growing:
                 touched.add(table)
                 if op == "SCAN":
@@ -356,10 +475,13 @@ def explain_queries_against_db(
         for item in queries:
             norm_sql = str(item.get("norm_sql") or item.get("statement") or "").strip()
             raw_sql = str(item.get("raw_sql") or norm_sql).strip()
+            qid = str(item.get("query_id") or "")
+            if not qid and norm_sql:
+                qid = hashlib.sha256(norm_sql.encode("utf-8")).hexdigest()[:16]
             params = item.get("params")
-            if not norm_sql or norm_sql in seen:
+            if not qid or qid in seen:
                 continue
-            seen.add(norm_sql)
+            seen.add(qid)
             try:
                 if params is None:
                     rows = conn.execute("EXPLAIN QUERY PLAN " + raw_sql).fetchall()
@@ -370,7 +492,7 @@ def explain_queries_against_db(
                 unexplained += 1
                 continue
             explained += 1
-            verdict = analyze_explain_plan(plan_lines, growing_tables=growing)
+            verdict = analyze_explain_plan(plan_lines, growing_tables=growing, sql=raw_sql or norm_sql)
             if verdict["is_full_scan"]:
                 kinds = list(verdict["kinds"])  # type: ignore[arg-type]
                 if "SCAN" in kinds:
@@ -426,18 +548,19 @@ def parse_verify_delivery_output(stdout: str, returncode: int) -> dict[str, obje
 
 
 def extract_slowest_sql(
-    ui_sql_by_stmt: dict[str, dict] | None,
-    controller_sql_by_stmt: dict[str, dict] | None,
+    ui_sql_map: dict[str, dict] | None,
+    controller_sql_map: dict[str, dict] | None,
 ) -> tuple[dict[str, object] | None, list[dict[str, object]]]:
     """Return (slowest_statement, top_10_by_max_ms) across UI and controller."""
     combined: list[dict[str, object]] = []
-    for role, mapping in (("ui", ui_sql_by_stmt or {}), ("controller", controller_sql_by_stmt or {})):
-        for stmt, stats in mapping.items():
+    for role, mapping in (("ui", ui_sql_map or {}), ("controller", controller_sql_map or {})):
+        for key, stats in mapping.items():
             if not isinstance(stats, dict):
                 continue
+            stmt = str(stats.get("statement") or key)
             combined.append(
                 {
-                    "statement": str(stmt),
+                    "statement": stmt,
                     "role": role,
                     "count": int(stats.get("count", 0)),
                     "total_ms": round(float(stats.get("total_ms", 0.0)), 2),
@@ -449,8 +572,28 @@ def extract_slowest_sql(
     return slowest, combined[:10]
 
 
-def _sum_rates(ui_tel: dict, ctrl_tel: dict, key: str) -> float:
-    return round(float(ui_tel.get(key, 0.0) or 0.0) + float(ctrl_tel.get(key, 0.0) or 0.0), 3)
+def _opt_float(tel: dict, key: str, present: bool) -> float | None:
+    if not present or tel.get(key) is None:
+        return None
+    return float(tel[key])
+
+
+def _opt_int(tel: dict, key: str, present: bool) -> int | None:
+    if not present or tel.get(key) is None:
+        return None
+    return int(tel[key])
+
+
+def _sum_opt_floats(a: float | None, b: float | None, *, decimals: int = 3) -> float | None:
+    if a is None or b is None:
+        return None
+    return round(a + b, decimals)
+
+
+def _sum_opt_ints(a: int | None, b: int | None) -> int | None:
+    if a is None or b is None:
+        return None
+    return a + b
 
 
 def _build_window_section(raw_window: dict) -> dict[str, object]:
@@ -460,7 +603,19 @@ def _build_window_section(raw_window: dict) -> dict[str, object]:
         if isinstance(raw_window.get("controller_telemetry"), dict)
         else {}
     )
+    ui_present = bool(ui_tel.get("present"))
+    ctrl_present = bool(ctrl_tel.get("present"))
+    complete = ui_present and ctrl_present
+
     health = raw_window.get("health") if isinstance(raw_window.get("health"), dict) else {}
+
+    ui_opens = _opt_float(ui_tel, "opens_per_s", ui_present)
+    ctrl_opens = _opt_float(ctrl_tel, "opens_per_s", ctrl_present)
+    ui_bi = _opt_float(ui_tel, "begin_immediate_per_s", ui_present)
+    ctrl_bi = _opt_float(ctrl_tel, "begin_immediate_per_s", ctrl_present)
+    ui_uncached = _opt_float(ui_tel, "uncached_engines_per_s", ui_present)
+    ctrl_uncached = _opt_float(ctrl_tel, "uncached_engines_per_s", ctrl_present)
+
     return {
         "wall_s": raw_window.get("wall_s"),
         "ui_pid": raw_window.get("ui_pid"),
@@ -468,6 +623,11 @@ def _build_window_section(raw_window: dict) -> dict[str, object]:
         "ui_cpu_seconds": raw_window.get("ui_cpu_seconds"),
         "ui_cpu_pct_of_1_core": raw_window.get("ui_cpu_pct_of_1_core"),
         "other_cpu_seconds": raw_window.get("other_cpu_seconds") or {},
+        "telemetry_present": {
+            "ui": ui_present,
+            "controller": ctrl_present,
+            "complete": complete,
+        },
         "health": {
             "probe_hz": health.get("probe_hz"),
             "n": int(health.get("n", 0) or 0),
@@ -477,32 +637,46 @@ def _build_window_section(raw_window: dict) -> dict[str, object]:
             "max_ms": health.get("max_ms"),
         },
         "config_counters": {
-            "v2config_loads": int(ui_tel.get("v2config_loads", 0) or 0),
-            "v2config_loads_per_s": float(ui_tel.get("v2config_loads_per_s", 0.0) or 0.0),
-            "config_json_opens": int(ui_tel.get("config_json_opens", 0) or 0),
-            "config_json_opens_per_s": float(ui_tel.get("config_json_opens_per_s", 0.0) or 0.0),
-            "config_json_parses": int(ui_tel.get("config_json_parses", 0) or 0),
-            "config_json_parses_per_s": float(ui_tel.get("config_json_parses_per_s", 0.0) or 0.0),
+            "v2config_loads": _opt_int(ui_tel, "v2config_loads", ui_present),
+            "v2config_loads_per_s": _opt_float(ui_tel, "v2config_loads_per_s", ui_present),
+            "config_json_opens": _opt_int(ui_tel, "config_json_opens", ui_present),
+            "config_json_opens_per_s": _opt_float(ui_tel, "config_json_opens_per_s", ui_present),
+            "config_json_parses": _opt_int(ui_tel, "config_json_parses", ui_present),
+            "config_json_parses_per_s": _opt_float(ui_tel, "config_json_parses_per_s", ui_present),
         },
         "opens": {
-            "total_per_s": _sum_rates(ui_tel, ctrl_tel, "opens_per_s"),
-            "ui_per_s": float(ui_tel.get("opens_per_s", 0.0) or 0.0),
-            "controller_per_s": float(ctrl_tel.get("opens_per_s", 0.0) or 0.0),
-            "ui_by_kind": ui_tel.get("opens_by_kind") or {},
+            "total_per_s": _sum_opt_floats(ui_opens, ctrl_opens),
+            "ui_per_s": ui_opens,
+            "controller_per_s": ctrl_opens,
+            "ui_by_kind": (ui_tel.get("opens_by_kind") or {}) if ui_present else {},
         },
         "sqlite": {
-            "begin_immediate_per_s": _sum_rates(ui_tel, ctrl_tel, "begin_immediate_per_s"),
-            "ui_begin_immediate_per_s": float(ui_tel.get("begin_immediate_per_s", 0.0) or 0.0),
-            "controller_begin_immediate_per_s": float(ctrl_tel.get("begin_immediate_per_s", 0.0) or 0.0),
-            "mobile_begin_immediate": int(ui_tel.get("mobile_begin_immediate", 0) or 0),
-            "uncached_engines_per_s": _sum_rates(ui_tel, ctrl_tel, "uncached_engines_per_s"),
-            "sql_count": int(ui_tel.get("sql_count", 0) or 0) + int(ctrl_tel.get("sql_count", 0) or 0),
-            "sql_total_ms": round(
-                float(ui_tel.get("sql_total_ms", 0.0) or 0.0) + float(ctrl_tel.get("sql_total_ms", 0.0) or 0.0),
-                2,
+            "begin_immediate_per_s": _sum_opt_floats(ui_bi, ctrl_bi),
+            "ui_begin_immediate_per_s": ui_bi,
+            "controller_begin_immediate_per_s": ctrl_bi,
+            "mobile_begin_immediate": _opt_int(ui_tel, "mobile_begin_immediate", ui_present),
+            "uncached_engines_per_s": _sum_opt_floats(ui_uncached, ctrl_uncached),
+            "sql_count": _sum_opt_ints(
+                _opt_int(ui_tel, "sql_count", ui_present),
+                _opt_int(ctrl_tel, "sql_count", ctrl_present),
+            ),
+            "sql_total_ms": _sum_opt_floats(
+                _opt_float(ui_tel, "sql_total_ms", ui_present),
+                _opt_float(ctrl_tel, "sql_total_ms", ctrl_present),
+                decimals=2,
             ),
         },
     }
+
+
+def _sql_map_from_tel(tel: dict | None) -> dict[str, dict]:
+    if not isinstance(tel, dict) or not tel.get("present"):
+        return {}
+    if isinstance(tel.get("sql_by_id"), dict):
+        return tel["sql_by_id"]
+    if isinstance(tel.get("sql_by_stmt"), dict):
+        return tel["sql_by_stmt"]
+    return {}
 
 
 def build_perf_record(
@@ -523,10 +697,13 @@ def build_perf_record(
 
     idle_sec = _build_window_section(idle_raw)
     load_sec = _build_window_section(load_raw)
+    load_tel_complete = bool(load_sec["telemetry_present"]["complete"])  # type: ignore[index]
 
-    ui_load_sql = (load_raw.get("ui_telemetry") or {}).get("sql_by_stmt")
-    ctrl_load_sql = (load_raw.get("controller_telemetry") or {}).get("sql_by_stmt")
-    slowest_sql, top_sql = extract_slowest_sql(ui_load_sql, ctrl_load_sql)
+    ui_load_sql = _sql_map_from_tel(load_raw.get("ui_telemetry"))
+    ctrl_load_sql = _sql_map_from_tel(load_raw.get("controller_telemetry"))
+    slowest_sql, top_sql = (
+        extract_slowest_sql(ui_load_sql, ctrl_load_sql) if load_tel_complete else (None, [])
+    )
 
     delivery = parse_verify_delivery_output(
         str(verify_raw.get("stdout") or ""),
@@ -547,7 +724,9 @@ def build_perf_record(
     }
     load_sec["delivery"] = delivery
 
-    full_scan_count = int(explain_raw.get("full_scan_count", 0) or 0)
+    full_scan_count: int | None = (
+        int(explain_raw.get("full_scan_count", 0) or 0) if load_tel_complete else None
+    )
     cycles = int(fixture_raw.get("cycles", DEFAULT_CYCLES) or DEFAULT_CYCLES)
     period_s = float(fixture_raw.get("period_s", DEFAULT_PERIOD) or DEFAULT_PERIOD)
     tabs = list(fixture_raw.get("tabs") or DEFAULT_TABS.split(","))
@@ -606,9 +785,11 @@ def build_perf_record(
             "explained_query_count": int(explain_raw.get("explained_query_count", 0) or 0),
             "unexplained_query_count": int(explain_raw.get("unexplained_query_count", 0) or 0),
             "full_scan_count": full_scan_count,
-            "scan_query_count": int(explain_raw.get("scan_query_count", 0) or 0),
-            "temp_btree_query_count": int(explain_raw.get("temp_btree_query_count", 0) or 0),
-            "full_scan_queries": list(explain_raw.get("full_scan_queries") or []),
+            "scan_query_count": int(explain_raw.get("scan_query_count", 0) or 0) if load_tel_complete else None,
+            "temp_btree_query_count": (
+                int(explain_raw.get("temp_btree_query_count", 0) or 0) if load_tel_complete else None
+            ),
+            "full_scan_queries": list(explain_raw.get("full_scan_queries") or []) if load_tel_complete else [],
         },
         "environment": guest_raw.get("environment") or {},
     }
@@ -620,6 +801,21 @@ def _to_number(value: object, *, is_integer: bool) -> float | int | None:
     if is_integer:
         return int(value)  # type: ignore[arg-type]
     return float(value)  # type: ignore[arg-type]
+
+
+def _missing_telemetry_roles(record: dict) -> list[str]:
+    missing: list[str] = []
+    for window in ("idle", "load"):
+        sec = record.get(window)
+        if not isinstance(sec, dict):
+            continue
+        tp = sec.get("telemetry_present")
+        if not isinstance(tp, dict):
+            continue
+        for role in ("ui", "controller"):
+            if tp.get(role) is False:
+                missing.append(f"{window}.{role}")
+    return missing
 
 
 def compare_records(current: dict, previous: dict | None = None) -> ComparisonResult:
@@ -664,7 +860,19 @@ def compare_records(current: dict, previous: dict | None = None) -> ComparisonRe
         )
 
     warnings: list[str] = []
+    cur_missing = _missing_telemetry_roles(current)
+    if cur_missing:
+        warnings.append(
+            f"Probe telemetry incomplete for {current.get('rc_tag', 'this RC')} "
+            f"(missing: {', '.join(cur_missing)}); affected metrics shown as n/a."
+        )
     if previous is not None:
+        prev_missing = _missing_telemetry_roles(previous)
+        if prev_missing:
+            warnings.append(
+                f"Probe telemetry incomplete for {previous.get('rc_tag', 'previous RC')} "
+                f"(missing: {', '.join(prev_missing)}); affected metrics shown as n/a."
+            )
         cur_fix = current.get("fixture") if isinstance(current.get("fixture"), dict) else {}
         prev_fix = previous.get("fixture") if isinstance(previous.get("fixture"), dict) else {}
         cur_win = cur_fix.get("load_window_s")
@@ -910,15 +1118,38 @@ def _probe_dropin_content() -> str:
     )
 
 
+def _set_instance_hold_values(
+    runner: reg.Runner,
+    remote: str | None,
+    target: reg.RegressionTarget,
+    values: tuple[str, str, str],
+    *,
+    check: bool = True,
+) -> None:
+    runner.run(
+        reg.incus(
+            "config",
+            "set",
+            reg.remote_ref(remote, target.instance),
+            *(f"{key}={value}" for key, value in zip(reg.HOLD_CONFIG_KEYS, values)),
+            project=target.project,
+        ),
+        check=check,
+        timeout=30.0,
+    )
+
+
 def _cmd_record(args: argparse.Namespace) -> int:
+    if int(args.ui_port) != reg.DEFAULT_UI_PORT:
+        raise ValueError(
+            f"Unsupported --ui-port {args.ui_port}: frozen v3 viewers.py connects to container "
+            f"loopback port {reg.DEFAULT_UI_PORT}. Omit --ui-port or pass {reg.DEFAULT_UI_PORT}."
+        )
     harness_hashes = verify_frozen_harness(HARNESS_DIR)
     repo_root = reg.current_repo_root()
     records_dir = Path(args.records_dir).expanduser().resolve() if args.records_dir else default_records_dir(repo_root)
-    out_path = (
-        Path(args.out).expanduser().resolve()
-        if args.out
-        else (records_dir / f"{sanitize_rc_tag(args.rc_tag)}.json")
-    )
+    run_id = sanitize_rc_tag(args.rc_tag)
+    out_path = Path(args.out).expanduser().resolve() if args.out else (records_dir / f"{run_id}.json")
 
     if not args.dry_run:
         reg.require_incus()
@@ -937,133 +1168,159 @@ def _cmd_record(args: argparse.Namespace) -> int:
     )
     target = reg.resolve_target(target_ns, repo_root, dry_run=args.dry_run, allocate_port=False)
 
-    if not args.dry_run:
-        rec = reg.instance_record(runner, args.remote, target.project, target.instance)
-        if rec is None:
-            raise reg.RegressionError(
-                f"Regression instance {target.instance} in project {target.project} does not exist. "
-                "Start it first with scripts/incus_regression.py up."
-            )
-        reg.require_mutation_hold(target, rec, args.hold_owner)
+    # Hold target_update_lock across hold check, setup, measurement, and cleanup so no
+    # concurrent `up`/`down`/`delete` or second recording can race on the target.
+    with reg.target_update_lock(repo_root, args.remote, target.project, dry_run=args.dry_run, blocking=False):
+        established_temp_hold = False
+        probe_installed = False
+        try:
+            existing_hold: str | None = None
+            if not args.dry_run:
+                rec = reg.instance_record(runner, args.remote, target.project, target.instance)
+                if rec is None:
+                    raise reg.RegressionError(
+                        f"Regression instance {target.instance} in project {target.project} does not exist. "
+                        "Start it first with scripts/incus_regression.py up."
+                    )
+                reg.require_mutation_hold(target, rec, args.hold_owner)
+                existing_hold = reg.describe_instance_hold(rec)
 
-    # 1. Push frozen harness + probe scripts into guest /home/avibe/rc4probe.
-    _incus_exec(
-        runner,
-        args.remote,
-        target,
-        ["bash", "-lc", f"mkdir -p {shlex.quote(GUEST_PROBE_DIR)} {shlex.quote(GUEST_PROBE_OUT_DIR)}"],
-        timeout=30.0,
-    )
-    for filename in HARNESS_PUSH_FILES:
-        src = HARNESS_DIR / filename
-        dst = f"{GUEST_PROBE_DIR}/{filename}"
-        _incus_exec(
-            runner,
-            args.remote,
-            target,
-            ["bash", "-lc", f"cat > {shlex.quote(dst)}"],
-            input_bytes=src.read_bytes(),
-            timeout=30.0,
-        )
-    _incus_exec(
-        runner,
-        args.remote,
-        target,
-        ["chown", "-R", f"{reg.SERVICE_USER}:{reg.SERVICE_USER}", GUEST_PROBE_DIR],
-        timeout=30.0,
-    )
+            # Long-running measurement work must hold its environment (AGENTS.md).
+            # For an unheld worktree target, establish a temporary owner hold and
+            # release only that temporary hold in finally (never clear a caller's hold).
+            if existing_hold is None and (args.dry_run and target.target != reg.MASTER_TARGET or not args.dry_run):
+                temp_owner = (args.hold_owner or "").strip() or f"rc-perf:{run_id}"
+                temp_reason = f"RC perf record ({args.rc_tag})"
+                temp_since = datetime.now(timezone.utc).isoformat()
+                _set_instance_hold_values(runner, args.remote, target, (temp_owner, temp_reason, temp_since))
+                established_temp_hold = True
 
-    # 2. Ensure synthetic remote fixture & 3 Show pages exist (refuses to overwrite real pairing).
-    setup_cmd = (
-        f"{reg.VENV_DIR}/bin/python {GUEST_PROBE_DIR}/guest_runner.py setup "
-        f"--public-host {shlex.quote(args.public_host)} --port {int(args.ui_port)}"
-    )
-    _incus_exec(runner, args.remote, target, _guest_avibe_shell_cmd(setup_cmd), timeout=180.0)
-
-    # 3. Install temporary probe drop-in, restart service, run measurement, always restore clean service.
-    probe_installed = False
-    try:
-        dropin = _probe_dropin_content()
-        _incus_exec(
-            runner,
-            args.remote,
-            target,
-            [
-                "bash",
-                "-lc",
-                f"rm -rf {shlex.quote(GUEST_PROBE_OUT_DIR)} && mkdir -p {shlex.quote(GUEST_PROBE_OUT_DIR)} "
-                f"&& chown -R {reg.SERVICE_USER}:{reg.SERVICE_USER} {shlex.quote(GUEST_PROBE_OUT_DIR)} "
-                f"&& mkdir -p {shlex.quote(SYSTEMD_DROPIN_DIR)} "
-                f"&& cat > {shlex.quote(SYSTEMD_DROPIN_PATH)}",
-            ],
-            input_text=dropin,
-            timeout=30.0,
-        )
-        probe_installed = True
-        _incus_exec(runner, args.remote, target, ["systemctl", "daemon-reload"], timeout=30.0)
-        _incus_exec(runner, args.remote, target, ["systemctl", "restart", reg.SERVICE_NAME], timeout=90.0)
-        _wait_guest_health(runner, args.remote, target, int(args.ui_port))
-
-        run_id = sanitize_rc_tag(args.rc_tag)
-        guest_result_path = f"{GUEST_PROBE_OUT_DIR}/measure_{run_id}.json"
-        measure_cmd = (
-            f"{reg.VENV_DIR}/bin/python {GUEST_PROBE_DIR}/guest_runner.py measure "
-            f"--run-id {shlex.quote(run_id)} "
-            f"--port {int(args.ui_port)} "
-            f"--tabs {shlex.quote(args.tabs)} "
-            f"--cycles {int(args.cycles)} "
-            f"--period {float(args.period):g} "
-            f"--idle-duration {float(args.idle_duration):g} "
-            f"--load-duration {float(args.load_duration):g} "
-            f"--warmup {float(args.warmup):g} "
-            f"--tab-settle {float(args.tab_settle):g} "
-            f"--probe-hz {float(args.probe_hz):g} "
-            f"--probe-out {shlex.quote(GUEST_PROBE_OUT_DIR)} "
-            f"--out {shlex.quote(guest_result_path)}"
-        )
-        measure_timeout = (
-            float(args.warmup)
-            + float(args.idle_duration)
-            + float(args.tab_settle)
-            + float(args.load_duration)
-            + 180.0
-        )
-        _incus_exec(
-            runner,
-            args.remote,
-            target,
-            _guest_avibe_shell_cmd(measure_cmd),
-            timeout=measure_timeout,
-        )
-        proc = _incus_exec(
-            runner,
-            args.remote,
-            target,
-            ["cat", guest_result_path],
-            capture=True,
-            timeout=30.0,
-        )
-    finally:
-        if probe_installed and not args.keep_probe:
+            # 1. Push frozen harness + probe scripts into guest /home/avibe/rc4probe.
             _incus_exec(
                 runner,
                 args.remote,
                 target,
-                ["rm", "-f", SYSTEMD_DROPIN_PATH],
-                check=False,
+                ["bash", "-lc", f"mkdir -p {shlex.quote(GUEST_PROBE_DIR)} {shlex.quote(GUEST_PROBE_OUT_DIR)}"],
                 timeout=30.0,
             )
-            _incus_exec(runner, args.remote, target, ["systemctl", "daemon-reload"], check=False, timeout=30.0)
+            for filename in HARNESS_PUSH_FILES:
+                src = HARNESS_DIR / filename
+                dst = f"{GUEST_PROBE_DIR}/{filename}"
+                _incus_exec(
+                    runner,
+                    args.remote,
+                    target,
+                    ["bash", "-lc", f"cat > {shlex.quote(dst)}"],
+                    input_bytes=src.read_bytes(),
+                    timeout=30.0,
+                )
             _incus_exec(
                 runner,
                 args.remote,
                 target,
-                ["systemctl", "restart", reg.SERVICE_NAME],
-                check=False,
-                timeout=90.0,
+                ["chown", "-R", f"{reg.SERVICE_USER}:{reg.SERVICE_USER}", GUEST_PROBE_DIR],
+                timeout=30.0,
             )
-            if not args.dry_run:
-                _wait_guest_health(runner, args.remote, target, int(args.ui_port))
+
+            # 2. Ensure synthetic remote fixture & 3 Show pages exist (refuses to overwrite real pairing).
+            setup_cmd = (
+                f"{reg.VENV_DIR}/bin/python {GUEST_PROBE_DIR}/guest_runner.py setup "
+                f"--public-host {shlex.quote(args.public_host)} --port {int(args.ui_port)}"
+            )
+            _incus_exec(runner, args.remote, target, _guest_avibe_shell_cmd(setup_cmd), timeout=180.0)
+
+            # 3. Install temporary probe drop-in, restart service, run measurement.
+            dropin = _probe_dropin_content()
+            _incus_exec(
+                runner,
+                args.remote,
+                target,
+                [
+                    "bash",
+                    "-lc",
+                    f"rm -rf {shlex.quote(GUEST_PROBE_OUT_DIR)} && mkdir -p {shlex.quote(GUEST_PROBE_OUT_DIR)} "
+                    f"&& chown -R {reg.SERVICE_USER}:{reg.SERVICE_USER} {shlex.quote(GUEST_PROBE_OUT_DIR)} "
+                    f"&& mkdir -p {shlex.quote(SYSTEMD_DROPIN_DIR)} "
+                    f"&& cat > {shlex.quote(SYSTEMD_DROPIN_PATH)}",
+                ],
+                input_text=dropin,
+                timeout=30.0,
+            )
+            probe_installed = True
+            _incus_exec(runner, args.remote, target, ["systemctl", "daemon-reload"], timeout=30.0)
+            _incus_exec(runner, args.remote, target, ["systemctl", "restart", reg.SERVICE_NAME], timeout=90.0)
+            _wait_guest_health(runner, args.remote, target, int(args.ui_port))
+
+            guest_result_path = f"{GUEST_PROBE_OUT_DIR}/measure_{run_id}.json"
+            measure_cmd = (
+                f"{reg.VENV_DIR}/bin/python {GUEST_PROBE_DIR}/guest_runner.py measure "
+                f"--run-id {shlex.quote(run_id)} "
+                f"--port {int(args.ui_port)} "
+                f"--tabs {shlex.quote(args.tabs)} "
+                f"--cycles {int(args.cycles)} "
+                f"--period {float(args.period):g} "
+                f"--idle-duration {float(args.idle_duration):g} "
+                f"--load-duration {float(args.load_duration):g} "
+                f"--warmup {float(args.warmup):g} "
+                f"--tab-settle {float(args.tab_settle):g} "
+                f"--probe-hz {float(args.probe_hz):g} "
+                f"--probe-out {shlex.quote(GUEST_PROBE_OUT_DIR)} "
+                f"--out {shlex.quote(guest_result_path)}"
+            )
+            measure_timeout = (
+                float(args.warmup)
+                + float(args.idle_duration)
+                + float(args.tab_settle)
+                + float(args.load_duration)
+                + 180.0
+            )
+            _incus_exec(
+                runner,
+                args.remote,
+                target,
+                _guest_avibe_shell_cmd(measure_cmd),
+                timeout=measure_timeout,
+            )
+            proc = _incus_exec(
+                runner,
+                args.remote,
+                target,
+                ["cat", guest_result_path],
+                capture=True,
+                timeout=30.0,
+            )
+        finally:
+            try:
+                if probe_installed and not args.keep_probe:
+                    _incus_exec(
+                        runner,
+                        args.remote,
+                        target,
+                        ["rm", "-f", SYSTEMD_DROPIN_PATH],
+                        check=False,
+                        timeout=30.0,
+                    )
+                    _incus_exec(
+                        runner,
+                        args.remote,
+                        target,
+                        ["systemctl", "daemon-reload"],
+                        check=False,
+                        timeout=30.0,
+                    )
+                    _incus_exec(
+                        runner,
+                        args.remote,
+                        target,
+                        ["systemctl", "restart", reg.SERVICE_NAME],
+                        check=False,
+                        timeout=90.0,
+                    )
+                    if not args.dry_run:
+                        _wait_guest_health(runner, args.remote, target, int(args.ui_port))
+            finally:
+                if established_temp_hold:
+                    _set_instance_hold_values(runner, args.remote, target, ("", "", ""), check=False)
 
     if args.dry_run:
         print(f"[dry-run] Would write RC perf record to: {out_path}")
@@ -1121,7 +1378,12 @@ def build_parser() -> argparse.ArgumentParser:
     rec_p.add_argument("--slug", default=None, help="Worktree regression slug (for --target worktree).")
     rec_p.add_argument("--remote", type=reg.normalized_remote, default=None, help="Optional Incus remote name.")
     rec_p.add_argument("--hold-owner", default=None, help="Hold owner matching the target instance hold.")
-    rec_p.add_argument("--ui-port", type=int, default=reg.DEFAULT_UI_PORT)
+    rec_p.add_argument(
+        "--ui-port",
+        type=int,
+        default=reg.DEFAULT_UI_PORT,
+        help=f"In-container UI port (only {reg.DEFAULT_UI_PORT} is supported by frozen viewers.py).",
+    )
     rec_p.add_argument("--public-host", default=DEFAULT_PUBLIC_HOST)
     rec_p.add_argument("--tabs", default=DEFAULT_TABS)
     rec_p.add_argument("--cycles", type=int, default=DEFAULT_CYCLES)

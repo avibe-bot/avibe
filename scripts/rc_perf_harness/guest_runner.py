@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import glob
+import hashlib
 import http.client
 import json
 import os
@@ -25,6 +26,7 @@ import threading
 import time
 import urllib.request
 from pathlib import Path
+from urllib.parse import urlparse
 
 PROBE_ROOT = Path("/home/avibe/rc4probe")
 COOKIES_PATH = PROBE_ROOT / "cookies.json"
@@ -59,6 +61,108 @@ GROWING_TABLES = (
 )
 _GROWING_SET = frozenset(GROWING_TABLES)
 _PLAN_TABLE_RE = re.compile(r"\b(SCAN|SEARCH)\s+(?:TABLE\s+)?(?:\"?([A-Za-z_][A-Za-z0-9_]*)\"?)")
+_STR_LITERAL_RE = re.compile(r"'(?:''|[^'])*'")
+_IDENT_PART = r'(?:"([A-Za-z_][A-Za-z0-9_]*)"|`([A-Za-z_][A-Za-z0-9_]*)`|\[([A-Za-z_][A-Za-z0-9_]*)\]|([A-Za-z_][A-Za-z0-9_]*))'
+_QUALIFIED_TABLE_RE = re.compile(
+    r"(?:(?:\"[^\"]+\"|`[^`]+`|\[[^\]]+\]|[A-Za-z_][A-Za-z0-9_]*)\s*\.\s*)?" + _IDENT_PART
+)
+_FROM_CLAUSE_START_RE = re.compile(r"\b(?:FROM|JOIN|UPDATE|INTO)\b", re.IGNORECASE)
+_CLAUSE_STOP_KEYWORDS = frozenset(
+    {
+        "WHERE",
+        "ON",
+        "USING",
+        "SET",
+        "ORDER",
+        "GROUP",
+        "HAVING",
+        "LIMIT",
+        "OFFSET",
+        "JOIN",
+        "LEFT",
+        "RIGHT",
+        "FULL",
+        "INNER",
+        "OUTER",
+        "CROSS",
+        "NATURAL",
+        "UNION",
+        "EXCEPT",
+        "INTERSECT",
+        "VALUES",
+        "SELECT",
+        "INDEXED",
+        "NOT",
+        "RETURNING",
+        "WINDOW",
+        "AS",
+        "AND",
+        "OR",
+    }
+)
+
+
+def _ident_from_match(match: re.Match[str], start_group: int = 1) -> str:
+    for offset in range(4):
+        val = match.group(start_group + offset)
+        if val is not None:
+            return val
+    return ""
+
+
+def _extract_table_aliases(sql: str) -> dict[str, str]:
+    """Extract lowercase alias -> lowercase physical table name mappings from SQL."""
+    cleaned = _STR_LITERAL_RE.sub("''", sql or "")
+    aliases: dict[str, str] = {}
+    pos = 0
+    length = len(cleaned)
+    while pos < length:
+        clause = _FROM_CLAUSE_START_RE.search(cleaned, pos)
+        if clause is None:
+            break
+        cur = clause.end()
+        while cur < length:
+            while cur < length and cleaned[cur].isspace():
+                cur += 1
+            if cur >= length or cleaned[cur] in "();":
+                break
+            tbl_match = _QUALIFIED_TABLE_RE.match(cleaned, cur)
+            if tbl_match is None:
+                break
+            table_name = _ident_from_match(tbl_match).lower()
+            cur = tbl_match.end()
+            if not table_name or table_name.upper() in _CLAUSE_STOP_KEYWORDS:
+                break
+            while cur < length and cleaned[cur].isspace():
+                cur += 1
+            # Optional explicit AS keyword
+            as_match = re.match(r"AS\b", cleaned[cur:], re.IGNORECASE)
+            if as_match:
+                cur += as_match.end()
+                while cur < length and cleaned[cur].isspace():
+                    cur += 1
+                alias_match = re.match(_IDENT_PART, cleaned[cur:])
+                if alias_match:
+                    alias_name = _ident_from_match(alias_match).lower()
+                    if alias_name and alias_name.upper() not in _CLAUSE_STOP_KEYWORDS:
+                        aliases[alias_name] = table_name
+                    cur += alias_match.end()
+            else:
+                alias_match = re.match(_IDENT_PART, cleaned[cur:])
+                if alias_match:
+                    alias_name = _ident_from_match(alias_match).lower()
+                    if alias_name and alias_name.upper() not in _CLAUSE_STOP_KEYWORDS:
+                        aliases[alias_name] = table_name
+                        cur += alias_match.end()
+            # Only comma-separated FROM tables continue the table-ref list.
+            while cur < length and cleaned[cur].isspace():
+                cur += 1
+            if cur < length and cleaned[cur] == ",":
+                cur += 1
+                continue
+            break
+        pos = max(cur, clause.end())
+    return aliases
 
 
 def _clk_tck() -> int:
@@ -229,24 +333,24 @@ def _summarize_role_telemetry(records: list[dict], t_start: float, t_end: float)
         return {
             "present": False,
             "wall_s": round(max(0.0, t_end - t_start), 3),
-            "opens_total": 0,
-            "opens_per_s": 0.0,
-            "config_json_opens": 0,
-            "config_json_opens_per_s": 0.0,
-            "v2config_loads": 0,
-            "v2config_loads_per_s": 0.0,
-            "config_json_parses": 0,
-            "config_json_parses_per_s": 0.0,
-            "uncached_engines": 0,
-            "uncached_engines_per_s": 0.0,
-            "sql_count": 0,
-            "sql_total_ms": 0.0,
-            "sql_begin_immediate": 0,
-            "mobile_begin_immediate": 0,
-            "begin_immediate_total": 0,
-            "begin_immediate_per_s": 0.0,
+            "opens_total": None,
+            "opens_per_s": None,
+            "config_json_opens": None,
+            "config_json_opens_per_s": None,
+            "v2config_loads": None,
+            "v2config_loads_per_s": None,
+            "config_json_parses": None,
+            "config_json_parses_per_s": None,
+            "uncached_engines": None,
+            "uncached_engines_per_s": None,
+            "sql_count": None,
+            "sql_total_ms": None,
+            "sql_begin_immediate": None,
+            "mobile_begin_immediate": None,
+            "begin_immediate_total": None,
+            "begin_immediate_per_s": None,
             "opens_by_kind": {},
-            "sql_by_stmt": {},
+            "sql_by_id": {},
         }
 
     ordered = sorted(records, key=lambda r: float(r.get("t", 0.0)))
@@ -280,20 +384,31 @@ def _summarize_role_telemetry(records: list[dict], t_start: float, t_end: float)
     mobile_bi = _delta("mobile_begin_immediate")
     bi_total = sql_bi + mobile_bi
 
-    sql_by_stmt: dict[str, list[float]] = {}
-    for rec in in_window:
-        for entry in rec.get("sql_delta") or []:
-            if not isinstance(entry, list) or len(entry) < 4:
+    # Build full query catalog across the process lifetime, then slice SQL events
+    # strictly by per-statement execution timestamp [t_start, t_end].
+    catalog: dict[str, str] = {}
+    for rec in ordered:
+        new_q = rec.get("new_queries")
+        if isinstance(new_q, dict):
+            for qid, stmt in new_q.items():
+                catalog[str(qid)] = str(stmt)
+
+    sql_by_id: dict[str, list[float]] = {}
+    for rec in ordered:
+        for entry in rec.get("sql_events") or []:
+            if not isinstance(entry, list) or len(entry) < 3:
                 continue
-            stmt, cnt, tot_ms, max_ms = str(entry[0]), int(entry[1]), float(entry[2]), float(entry[3])
-            acc = sql_by_stmt.get(stmt)
+            t_exec, qid, dt_ms = float(entry[0]), str(entry[1]), float(entry[2])
+            if t_exec < t_start or t_exec > t_end:
+                continue
+            acc = sql_by_id.get(qid)
             if acc is None:
-                sql_by_stmt[stmt] = [cnt, tot_ms, max_ms]
+                sql_by_id[qid] = [1, dt_ms, dt_ms]
             else:
-                acc[0] += cnt
-                acc[1] += tot_ms
-                if max_ms > acc[2]:
-                    acc[2] = max_ms
+                acc[0] += 1
+                acc[1] += dt_ms
+                if dt_ms > acc[2]:
+                    acc[2] = dt_ms
 
     opens_by_kind: dict[str, int] = {}
     for rec in reversed(in_window or [end_rec]):
@@ -321,9 +436,15 @@ def _summarize_role_telemetry(records: list[dict], t_start: float, t_end: float)
         "begin_immediate_total": bi_total,
         "begin_immediate_per_s": round(bi_total / dt, 3),
         "opens_by_kind": opens_by_kind,
-        "sql_by_stmt": {
-            stmt: {"count": int(v[0]), "total_ms": round(v[1], 2), "max_ms": round(v[2], 2)}
-            for stmt, v in sql_by_stmt.items()
+        "sql_by_id": {
+            qid: {
+                "query_id": qid,
+                "statement": catalog.get(qid, qid),
+                "count": int(v[0]),
+                "total_ms": round(v[1], 2),
+                "max_ms": round(v[2], 2),
+            }
+            for qid, v in sql_by_id.items()
         },
     }
 
@@ -334,7 +455,7 @@ def _run_sample_window(
     port: int,
     probe_hz: float,
     probe_out: Path,
-) -> tuple[dict[str, object], float, float]:
+) -> dict[str, object]:
     ui_pid = _wait_for_ui_pid()
     pids_before = _find_pids()
     ctrl_pid = pids_before.get("controller")
@@ -386,8 +507,8 @@ def _run_sample_window(
     ui_cpu1, _ = _proc_cpu(ui_pid)
     named1 = _named_cpu()
 
-    # Wait briefly so the 1 Hz probe dumper flushes the final tick.
-    time.sleep(1.2)
+    # Wait briefly so the 1 Hz probe dumper flushes the final tick covering t1.
+    time.sleep(1.5)
 
     ui_cpu_s = (ui_cpu1 - ui_cpu0) if (ui_cpu0 is not None and ui_cpu1 is not None and ui_pid == ui_pid_end) else None
     ui_cpu_pct = round((ui_cpu_s / wall_s) * 100.0, 2) if ui_cpu_s is not None else None
@@ -401,7 +522,7 @@ def _run_sample_window(
         if k != "ui"
     }
 
-    summary: dict[str, object] = {
+    return {
         "wall_s": round(wall_s, 2),
         "ui_pid": ui_pid,
         "ui_pid_same_at_end": ui_pid == ui_pid_end,
@@ -419,10 +540,9 @@ def _run_sample_window(
         "ui_telemetry": ui_tel,
         "controller_telemetry": ctrl_tel,
     }
-    return summary, t0, t1
 
 
-def _explain_window_queries(probe_out: Path, active_norm_sqls: set[str]) -> dict[str, object]:
+def _explain_window_queries(probe_out: Path, active_query_ids: set[str]) -> dict[str, object]:
     entries: list[dict] = []
     for path in sorted(probe_out.glob("queries_*.jsonl")):
         entries.extend(_read_jsonl(path))
@@ -432,11 +552,14 @@ def _explain_window_queries(probe_out: Path, active_norm_sqls: set[str]) -> dict
     for item in entries:
         db_path = str(item.get("db_path") or "")
         norm_sql = str(item.get("norm_sql") or "")
-        if not db_path or not norm_sql or norm_sql not in active_norm_sqls:
+        qid = str(item.get("query_id") or "")
+        if not qid and norm_sql:
+            qid = hashlib.sha256(norm_sql.encode("utf-8")).hexdigest()[:16]
+        if not db_path or not qid or qid not in active_query_ids:
             continue
-        if (db_path, norm_sql) in seen:
+        if (db_path, qid) in seen:
             continue
-        seen.add((db_path, norm_sql))
+        seen.add((db_path, qid))
         to_explain.append(item)
 
     conns: dict[str, sqlite3.Connection] = {}
@@ -450,7 +573,7 @@ def _explain_window_queries(probe_out: Path, active_norm_sqls: set[str]) -> dict
         for item in to_explain:
             db_path = str(item["db_path"])
             raw_sql = str(item.get("raw_sql") or "")
-            norm_sql = str(item["norm_sql"])
+            norm_sql = str(item.get("norm_sql") or "")
             params = item.get("params")
             if not Path(db_path).is_file():
                 unexplained_count += 1
@@ -463,7 +586,6 @@ def _explain_window_queries(probe_out: Path, active_norm_sqls: set[str]) -> dict
                 except sqlite3.Error:
                     unexplained_count += 1
                     continue
-            plan_lines: list[str] | None = None
             try:
                 if params is None:
                     rows = conn.execute("EXPLAIN QUERY PLAN " + raw_sql).fetchall()
@@ -475,6 +597,7 @@ def _explain_window_queries(probe_out: Path, active_norm_sqls: set[str]) -> dict
                 continue
 
             explained_count += 1
+            aliases = _extract_table_aliases(raw_sql or norm_sql)
             touched_growing: set[str] = set()
             scanned_growing: set[str] = set()
             has_temp_btree = False
@@ -484,7 +607,8 @@ def _explain_window_queries(probe_out: Path, active_norm_sqls: set[str]) -> dict
                     has_temp_btree = True
                 for match in _PLAN_TABLE_RE.finditer(line):
                     op = match.group(1).upper()
-                    table = match.group(2)
+                    ident = match.group(2).lower()
+                    table = aliases.get(ident, ident)
                     if table in _GROWING_SET:
                         touched_growing.add(table)
                         if op == "SCAN":
@@ -525,7 +649,16 @@ def _explain_window_queries(probe_out: Path, active_norm_sqls: set[str]) -> dict
     }
 
 
+def _require_frozen_port(port: int) -> None:
+    if port != DEFAULT_UI_PORT:
+        raise ValueError(
+            f"Unsupported container UI port {port}: frozen v3 viewers.py connects to loopback port "
+            f"{DEFAULT_UI_PORT}. Only port {DEFAULT_UI_PORT} is supported."
+        )
+
+
 def _cmd_setup(args: argparse.Namespace) -> int:
+    _require_frozen_port(int(args.port))
     PROBE_ROOT.mkdir(parents=True, exist_ok=True)
     if str(Path("/opt/avibe/source")) not in sys.path:
         sys.path.insert(0, "/opt/avibe/source")
@@ -535,8 +668,6 @@ def _cmd_setup(args: argparse.Namespace) -> int:
     public_host = args.public_host or DEFAULT_PUBLIC_HOST
     config = V2Config.load()
     cloud = config.remote_access.vibe_cloud
-
-    from urllib.parse import urlparse
 
     existing_url = str(getattr(cloud, "public_url", "") or "").strip()
     existing_host = (urlparse(existing_url).hostname or "").lower()
@@ -657,6 +788,7 @@ def _cmd_setup(args: argparse.Namespace) -> int:
 
 
 def _cmd_measure(args: argparse.Namespace) -> int:
+    _require_frozen_port(int(args.port))
     probe_out = Path(args.probe_out)
     probe_out.mkdir(parents=True, exist_ok=True)
 
@@ -668,7 +800,7 @@ def _cmd_measure(args: argparse.Namespace) -> int:
     db_row_counts = _read_db_row_counts(SQLITE_STATE_PATH)
 
     # 1. Idle window (no simulated viewers, no workload)
-    idle_summary, _, _ = _run_sample_window(
+    idle_summary = _run_sample_window(
         duration_s=args.idle_duration,
         port=args.port,
         probe_hz=args.probe_hz,
@@ -718,7 +850,7 @@ def _cmd_measure(args: argparse.Namespace) -> int:
             text=True,
         )
 
-        load_summary, _, _ = _run_sample_window(
+        load_summary = _run_sample_window(
             duration_s=args.load_duration,
             port=args.port,
             probe_hz=args.probe_hz,
@@ -751,12 +883,12 @@ def _cmd_measure(args: argparse.Namespace) -> int:
         capture_output=True,
         text=True,
     )
-    active_norm_sqls: set[str] = set()
+    active_query_ids: set[str] = set()
     for tel_key in ("ui_telemetry", "controller_telemetry"):
         tel = load_summary.get(tel_key)
-        if isinstance(tel, dict) and isinstance(tel.get("sql_by_stmt"), dict):
-            active_norm_sqls.update(str(k) for k in tel["sql_by_stmt"].keys())
-    sql_explain = _explain_window_queries(probe_out, active_norm_sqls)
+        if isinstance(tel, dict) and isinstance(tel.get("sql_by_id"), dict):
+            active_query_ids.update(str(k) for k in tel["sql_by_id"].keys())
+    sql_explain = _explain_window_queries(probe_out, active_query_ids)
 
     result = {
         "source_sha": source_sha,
@@ -819,10 +951,14 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    if args.command == "setup":
-        return _cmd_setup(args)
-    if args.command == "measure":
-        return _cmd_measure(args)
+    try:
+        if args.command == "setup":
+            return _cmd_setup(args)
+        if args.command == "measure":
+            return _cmd_measure(args)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     return 1
 
 

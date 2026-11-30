@@ -6,10 +6,11 @@ Inert unless AVIBE_RC_PERF_PROBE=1 and running as the UI server or controller pr
 Tracks without changing product behavior:
 - File opens via sys.addaudithook("open") (excluding probe output dir and /proc/<self>)
 - Separate V2Config.load() (load-entry), config.json open(), and payload parse counters
-- SQLAlchemy BEGIN IMMEDIATE transactions, uncached engine creations, and per-second SQL
-  duration deltas (so window slicing excludes cold-start and warm-up queries)
+- SQLAlchemy BEGIN IMMEDIATE transactions, uncached engine creations, and per-execution
+  timestamped SQL events keyed by full normalized SQL digest (so window slicing uses
+  exact execution timestamps and never merges queries sharing a long SELECT prefix)
 - MobileStore BEGIN IMMEDIATE write transactions
-- First-seen query samples per (db_path, norm_sql) written to a guest-local scratch file
+- First-seen query samples per (db_path, query_id) written to a guest-local scratch file
   for post-window read-only EXPLAIN QUERY PLAN (raw parameters are never exported)
 """
 
@@ -17,6 +18,7 @@ from __future__ import annotations
 
 import collections
 import contextlib
+import hashlib
 import importlib.abc
 import importlib.machinery
 import json
@@ -51,11 +53,16 @@ def _strip_leading_comments(stmt: str) -> str:
 
 
 def _normalize_sql(stmt: str) -> str:
+    """Return the complete normalized SQL statement without truncation."""
     cleaned = _strip_leading_comments(stmt)
     s = _WS_RE.sub(" ", cleaned)
     s = _STR_RE.sub("'?'", s)
     s = _NUM_RE.sub("?", s)
-    return s[:220]
+    return s
+
+
+def _query_id(norm_sql: str) -> str:
+    return hashlib.sha256(norm_sql.encode("utf-8")).hexdigest()[:16]
 
 
 def _is_begin_immediate(stmt: str) -> bool:
@@ -116,9 +123,11 @@ def _install_probe() -> None:
         "sql_total_ms": 0.0,
         "sql_begin_immediate": 0,
         "mobile_begin_immediate": 0,
-        "tick_sql": {},  # norm_sql -> [count, total_ms, max_ms]
     }
-    seen_queries: set[tuple[str, str]] = set()
+    known_query_ids: set[str] = set()
+    pending_new_queries: dict[str, str] = {}
+    pending_sql_events: list[list[object]] = []
+    seen_explain_samples: set[tuple[str, str]] = set()
     pending_query_samples: list[dict[str, object]] = []
 
     def _audit(event: str, args: tuple[object, ...]) -> None:
@@ -157,33 +166,30 @@ def _install_probe() -> None:
         norm = _normalize_sql(stmt)
         if not norm:
             return
+        qid = _query_id(norm)
         is_begin = _is_begin_immediate(stmt)
         upper = norm.upper()
         explainable = bool(db_path and db_path != ":memory:" and upper.startswith(_EXPLAINABLE_PREFIXES))
-        now = time.time()
+        t_exec = time.time()
         with lock:
             state["sql_count"] = int(state["sql_count"]) + 1  # type: ignore[arg-type]
             state["sql_total_ms"] = float(state["sql_total_ms"]) + dt_ms  # type: ignore[arg-type]
             if is_begin:
                 state["sql_begin_immediate"] = int(state["sql_begin_immediate"]) + 1  # type: ignore[arg-type]
-            tick_sql: dict[str, list[float]] = state["tick_sql"]  # type: ignore[assignment]
-            rec = tick_sql.get(norm)
-            if rec is None:
-                tick_sql[norm] = [1, dt_ms, dt_ms]
-            else:
-                rec[0] += 1
-                rec[1] += dt_ms
-                if dt_ms > rec[2]:
-                    rec[2] = dt_ms
+            if qid not in known_query_ids:
+                known_query_ids.add(qid)
+                pending_new_queries[qid] = norm
+            pending_sql_events.append([round(t_exec, 6), qid, round(dt_ms, 3)])
             if explainable:
-                key = (db_path, norm)
-                if key not in seen_queries:
-                    seen_queries.add(key)
+                key = (db_path, qid)
+                if key not in seen_explain_samples:
+                    seen_explain_samples.add(key)
                     pending_query_samples.append(
                         {
-                            "t": now,
+                            "t": t_exec,
                             "role": role,
                             "db_path": db_path,
+                            "query_id": qid,
                             "norm_sql": norm,
                             "raw_sql": _strip_leading_comments(stmt),
                             "params": _sanitize_parameters(parameters, executemany),
@@ -313,8 +319,10 @@ def _install_probe() -> None:
             time.sleep(1.0)
             tick += 1
             with lock:
-                tick_sql = state["tick_sql"]
-                state["tick_sql"] = {}
+                events = list(pending_sql_events)
+                pending_sql_events.clear()
+                new_q = dict(pending_new_queries)
+                pending_new_queries.clear()
                 samples = list(pending_query_samples)
                 pending_query_samples.clear()
                 rec: dict[str, object] = {
@@ -331,11 +339,10 @@ def _install_probe() -> None:
                     "sql_total_ms": round(float(state["sql_total_ms"]), 3),  # type: ignore[arg-type]
                     "sql_begin_immediate": state["sql_begin_immediate"],
                     "mobile_begin_immediate": state["mobile_begin_immediate"],
-                    "sql_delta": [
-                        [stmt, int(vals[0]), round(vals[1], 3), round(vals[2], 3)]
-                        for stmt, vals in tick_sql.items()
-                    ],
+                    "sql_events": events,
                 }
+                if new_q:
+                    rec["new_queries"] = new_q
                 if tick % 5 == 0:
                     rec["opens_by_kind"] = dict(state["opens_by_kind"].most_common(20))  # type: ignore[union-attr]
             try:

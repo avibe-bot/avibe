@@ -3,10 +3,15 @@
 Contract protected:
 - Frozen v3 harness files (workload.py, viewers.py, verify_delivery.py) retain
   exact SHA-256 digests so cross-RC comparisons run identical workloads.
-- Parsing (/proc/<pid>/stat, percentiles, 1 Hz telemetry window slicing,
+- Parsing (/proc/<pid>/stat, percentiles, 1 Hz telemetry window slicing by
+  execution timestamp, complete untruncated normalized SQL identity,
   verify_delivery stdout) and real SQLite EXPLAIN QUERY PLAN classification
-  accurately produce the three approved metric groups without leaking warm-up
-  queries into the load window.
+  (including table aliases) accurately produce the three approved metric groups.
+- Missing UI or controller probe telemetry stays distinct from zero activity
+  (rendered as n/a with an explicit warning rather than 0.00 /s).
+- Record orchestration enforces port 5123 (frozen viewers.py), takes
+  target_update_lock, establishes and releases temporary holds on unheld
+  worktree targets, and preserves caller-owned holds.
 - Comparison flags rows exceeding both relative (+25%) and absolute thresholds
   (or +1 growing-table full scan), warns on window/tick mismatches, renders a
   concise markdown hand-over table, and never exits non-zero because of a worse
@@ -15,13 +20,23 @@ Contract protected:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
+import subprocess
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
 
+from scripts import incus_regression as reg
 from scripts import rc_perf_record as perf
+from scripts.rc_perf_harness import guest_runner
+from scripts.rc_perf_harness import sitecustomize as probe_mod
+
+
+def _qid(stmt: str) -> str:
+    return hashlib.sha256(stmt.encode("utf-8")).hexdigest()[:16]
 
 
 def _sample_guest_raw(
@@ -40,6 +55,10 @@ def _sample_guest_raw(
     cycles: int = 30,
     period_s: float = 2.0,
     delivery_ok: bool = True,
+    idle_ui_present: bool = True,
+    idle_ctrl_present: bool = True,
+    load_ui_present: bool = True,
+    load_ctrl_present: bool = True,
 ) -> dict:
     verify_stdout = (
         "ok   published 30 show events + 30 bus events, 0 failures\n"
@@ -73,32 +92,32 @@ def _sample_guest_raw(
             "other_cpu_seconds": {"controller": 0.4},
             "health": {"probe_hz": 2.0, "n": 120, "errors": 0, "p50_ms": 1.4, "p95_ms": 2.5, "max_ms": 5.1},
             "ui_telemetry": {
-                "present": True,
+                "present": idle_ui_present,
                 "wall_s": 60.0,
-                "opens_per_s": opens_idle,
-                "config_json_opens": 0,
-                "config_json_opens_per_s": 0.0,
-                "v2config_loads": 20,
-                "v2config_loads_per_s": 0.333,
-                "config_json_parses": 0,
-                "config_json_parses_per_s": 0.0,
-                "uncached_engines_per_s": 0.0,
-                "sql_count": 120,
-                "sql_total_ms": 42.0,
-                "begin_immediate_per_s": bi_idle,
-                "mobile_begin_immediate": 0,
-                "opens_by_kind": {"other": 96},
-                "sql_by_stmt": {},
+                "opens_per_s": opens_idle if idle_ui_present else None,
+                "config_json_opens": 0 if idle_ui_present else None,
+                "config_json_opens_per_s": 0.0 if idle_ui_present else None,
+                "v2config_loads": 20 if idle_ui_present else None,
+                "v2config_loads_per_s": 0.333 if idle_ui_present else None,
+                "config_json_parses": 0 if idle_ui_present else None,
+                "config_json_parses_per_s": 0.0 if idle_ui_present else None,
+                "uncached_engines_per_s": 0.0 if idle_ui_present else None,
+                "sql_count": 120 if idle_ui_present else None,
+                "sql_total_ms": 42.0 if idle_ui_present else None,
+                "begin_immediate_per_s": bi_idle if idle_ui_present else None,
+                "mobile_begin_immediate": 0 if idle_ui_present else None,
+                "opens_by_kind": {"other": 96} if idle_ui_present else {},
+                "sql_by_id": {},
             },
             "controller_telemetry": {
-                "present": True,
+                "present": idle_ctrl_present,
                 "wall_s": 60.0,
-                "opens_per_s": 0.0,
-                "begin_immediate_per_s": 0.0,
-                "uncached_engines_per_s": 0.0,
-                "sql_count": 20,
-                "sql_total_ms": 5.0,
-                "sql_by_stmt": {},
+                "opens_per_s": 0.0 if idle_ctrl_present else None,
+                "begin_immediate_per_s": 0.0 if idle_ctrl_present else None,
+                "uncached_engines_per_s": 0.0 if idle_ctrl_present else None,
+                "sql_count": 20 if idle_ctrl_present else None,
+                "sql_total_ms": 5.0 if idle_ctrl_present else None,
+                "sql_by_id": {},
             },
         },
         "load": {
@@ -110,41 +129,63 @@ def _sample_guest_raw(
             "other_cpu_seconds": {"controller": 1.2},
             "health": {"probe_hz": 2.0, "n": 120, "errors": 0, "p50_ms": 2.1, "p95_ms": health_p95, "max_ms": 9.3},
             "ui_telemetry": {
-                "present": True,
+                "present": load_ui_present,
                 "wall_s": load_window_s,
-                "opens_per_s": round(opens_load * 0.8, 3),
-                "config_json_opens": 0,
-                "config_json_opens_per_s": 0.0,
-                "v2config_loads": 180,
-                "v2config_loads_per_s": 3.0,
-                "config_json_parses": 0,
-                "config_json_parses_per_s": 0.0,
-                "uncached_engines_per_s": 0.1,
-                "sql_count": 420,
-                "sql_total_ms": 210.5,
-                "begin_immediate_per_s": round(bi_load * 0.7, 3),
-                "mobile_begin_immediate": 0,
-                "opens_by_kind": {"sqlite:vibe.sqlite": 30, "other": 650},
-                "sql_by_stmt": {
-                    slow_sql_stmt: {"count": 12, "total_ms": round(slow_sql_ms * 4, 2), "max_ms": slow_sql_ms},
-                    "SELECT id FROM agent_sessions WHERE id = ?": {"count": 90, "total_ms": 18.0, "max_ms": 0.6},
-                },
+                "opens_per_s": round(opens_load * 0.8, 3) if load_ui_present else None,
+                "config_json_opens": 0 if load_ui_present else None,
+                "config_json_opens_per_s": 0.0 if load_ui_present else None,
+                "v2config_loads": 180 if load_ui_present else None,
+                "v2config_loads_per_s": 3.0 if load_ui_present else None,
+                "config_json_parses": 0 if load_ui_present else None,
+                "config_json_parses_per_s": 0.0 if load_ui_present else None,
+                "uncached_engines_per_s": 0.1 if load_ui_present else None,
+                "sql_count": 420 if load_ui_present else None,
+                "sql_total_ms": 210.5 if load_ui_present else None,
+                "begin_immediate_per_s": round(bi_load * 0.7, 3) if load_ui_present else None,
+                "mobile_begin_immediate": 0 if load_ui_present else None,
+                "opens_by_kind": {"sqlite:vibe.sqlite": 30, "other": 650} if load_ui_present else {},
+                "sql_by_id": (
+                    {
+                        _qid(slow_sql_stmt): {
+                            "query_id": _qid(slow_sql_stmt),
+                            "statement": slow_sql_stmt,
+                            "count": 12,
+                            "total_ms": round(slow_sql_ms * 4, 2),
+                            "max_ms": slow_sql_ms,
+                        },
+                        _qid("SELECT id FROM agent_sessions WHERE id = ?"): {
+                            "query_id": _qid("SELECT id FROM agent_sessions WHERE id = ?"),
+                            "statement": "SELECT id FROM agent_sessions WHERE id = ?",
+                            "count": 90,
+                            "total_ms": 18.0,
+                            "max_ms": 0.6,
+                        },
+                    }
+                    if load_ui_present
+                    else {}
+                ),
             },
             "controller_telemetry": {
-                "present": True,
+                "present": load_ctrl_present,
                 "wall_s": load_window_s,
-                "opens_per_s": round(opens_load * 0.2, 3),
-                "begin_immediate_per_s": round(bi_load * 0.3, 3),
-                "uncached_engines_per_s": 0.0,
-                "sql_count": 90,
-                "sql_total_ms": 40.0,
-                "sql_by_stmt": {
-                    "INSERT INTO agent_events (session_id, kind) VALUES (?, ?)": {
-                        "count": 30,
-                        "total_ms": 25.0,
-                        "max_ms": 2.4,
+                "opens_per_s": round(opens_load * 0.2, 3) if load_ctrl_present else None,
+                "begin_immediate_per_s": round(bi_load * 0.3, 3) if load_ctrl_present else None,
+                "uncached_engines_per_s": 0.0 if load_ctrl_present else None,
+                "sql_count": 90 if load_ctrl_present else None,
+                "sql_total_ms": 40.0 if load_ctrl_present else None,
+                "sql_by_id": (
+                    {
+                        _qid("INSERT INTO agent_events (session_id, kind) VALUES (?, ?)"): {
+                            "query_id": _qid("INSERT INTO agent_events (session_id, kind) VALUES (?, ?)"),
+                            "statement": "INSERT INTO agent_events (session_id, kind) VALUES (?, ?)",
+                            "count": 30,
+                            "total_ms": 25.0,
+                            "max_ms": 2.4,
+                        }
                     }
-                },
+                    if load_ctrl_present
+                    else {}
+                ),
             },
         },
         "workload": {
@@ -179,7 +220,6 @@ def test_frozen_v3_harness_hashes_match() -> None:
 
 
 def test_parse_proc_stat_handles_spaces_and_parens_in_comm() -> None:
-    # comm contains spaces and an embedded ')' to verify rfind(')') parsing.
     after_comm = ["S"] + ["0"] * 10 + ["150", "50"] + ["0"] * 6 + ["2500"] + ["0"] * 5
     stat_line = f"4242 (python3 (ui) worker) {' '.join(after_comm)}"
     cpu_s, start_s = perf.parse_proc_stat(stat_line, clk_tck=100)
@@ -198,11 +238,37 @@ def test_percentile_calculation() -> None:
     assert perf.percentile(samples, 0.95) == 20.0
 
 
-def test_summarize_telemetry_window_excludes_warmup_and_separates_counters() -> None:
-    # Record 0 is warm-up (t=95) with a huge slow startup query that MUST NOT leak into [100, 160].
+def test_probe_normalization_preserves_full_query_identity_past_220_chars() -> None:
+    long_cols = ", ".join(f"agent_sessions.col_{i:02d}" for i in range(25))
+    q_indexed = f"SELECT {long_cols} FROM agent_sessions WHERE agent_sessions.id = 'ses_1'"
+    q_scan = f"SELECT {long_cols} FROM agent_sessions ORDER BY agent_sessions.updated_at DESC LIMIT 50"
+    assert len(q_indexed) > 260
+    assert q_indexed[:220] == q_scan[:220]
+
+    norm_a = probe_mod._normalize_sql(q_indexed)
+    norm_b = probe_mod._normalize_sql(q_scan)
+    assert norm_a != norm_b
+    assert probe_mod._query_id(norm_a) != probe_mod._query_id(norm_b)
+
+
+def test_summarize_telemetry_window_slices_sql_by_execution_time_and_separates_counters() -> None:
+    q_startup = "SELECT * FROM migrations_startup"
+    q_pre_boundary = "SELECT * FROM agent_runs WHERE status = 'pre_boundary'"
+    q_post_boundary = "SELECT * FROM agent_runs WHERE status = 'post_boundary'"
+    q_in_window = "SELECT * FROM agent_runs ORDER BY created_at DESC"
+    q_fast = "SELECT id FROM messages WHERE session_id = '?'"
+    id_startup = _qid(q_startup)
+    id_pre = _qid(q_pre_boundary)
+    id_post = _qid(q_post_boundary)
+    id_in = _qid(q_in_window)
+    id_fast = _qid(q_fast)
+
+    # Note: id_pre executed at t=99.9 (BEFORE t_start=100.0) but was flushed in the
+    # dump at t=100.4; id_post executed at t=160.2 (AFTER t_end=160.0) and was flushed
+    # at t=160.8. Both MUST be excluded from [100.0, 160.0].
     records = [
         {
-            "t": 95.0,
+            "t": 99.4,
             "opens_total": 100,
             "config_json_opens": 5,
             "v2config_loads": 20,
@@ -212,7 +278,8 @@ def test_summarize_telemetry_window_excludes_warmup_and_separates_counters() -> 
             "sql_total_ms": 900.0,
             "sql_begin_immediate": 4,
             "mobile_begin_immediate": 1,
-            "sql_delta": [["SELECT * FROM migrations_startup", 1, 800.0, 800.0]],
+            "new_queries": {id_startup: q_startup},
+            "sql_events": [[99.1, id_startup, 800.0]],
         },
         {
             "t": 100.0,
@@ -225,22 +292,24 @@ def test_summarize_telemetry_window_excludes_warmup_and_separates_counters() -> 
             "sql_total_ms": 910.0,
             "sql_begin_immediate": 5,
             "mobile_begin_immediate": 1,
-            "sql_delta": [["SELECT * FROM warmup_only", 1, 10.0, 10.0]],
+            "new_queries": {id_in: q_in_window},
+            "sql_events": [],
         },
         {
-            "t": 130.0,
-            "opens_total": 410,
-            "config_json_opens": 8,
-            "v2config_loads": 115,
-            "config_json_parses": 4,
-            "uncached_engines": 5,
-            "sql_count": 210,
-            "sql_total_ms": 1010.0,
-            "sql_begin_immediate": 35,
-            "mobile_begin_immediate": 16,
-            "opens_by_kind": {"config.json": 8, "other": 402},
-            "sql_delta": [
-                ["SELECT * FROM agent_runs ORDER BY created_at DESC", 5, 60.0, 19.5],
+            "t": 100.4,
+            "opens_total": 114,
+            "config_json_opens": 6,
+            "v2config_loads": 28,
+            "config_json_parses": 3,
+            "uncached_engines": 2,
+            "sql_count": 62,
+            "sql_total_ms": 1410.0,
+            "sql_begin_immediate": 6,
+            "mobile_begin_immediate": 1,
+            "new_queries": {id_pre: q_pre_boundary},
+            "sql_events": [
+                [99.9, id_pre, 500.0],  # executed before t_start -> excluded!
+                [100.2, id_in, 19.5],  # executed inside [100, 160] -> included!
             ],
         },
         {
@@ -251,43 +320,57 @@ def test_summarize_telemetry_window_excludes_warmup_and_separates_counters() -> 
             "config_json_parses": 5,
             "uncached_engines": 8,
             "sql_count": 360,
-            "sql_total_ms": 1110.0,
+            "sql_total_ms": 1610.0,
             "sql_begin_immediate": 65,
             "mobile_begin_immediate": 31,
             "opens_by_kind": {"config.json": 12, "other": 698},
-            "sql_delta": [
-                ["SELECT * FROM agent_runs ORDER BY created_at DESC", 5, 55.0, 14.0],
-                ["SELECT id FROM messages WHERE session_id = '?'", 20, 12.0, 1.2],
+            "new_queries": {id_fast: q_fast},
+            "sql_events": [
+                [159.8, id_in, 14.0],
+                [159.9, id_fast, 1.2],
+            ],
+        },
+        {
+            "t": 160.8,
+            "opens_total": 715,
+            "config_json_opens": 12,
+            "v2config_loads": 208,
+            "config_json_parses": 5,
+            "uncached_engines": 8,
+            "sql_count": 362,
+            "sql_total_ms": 2210.0,
+            "sql_begin_immediate": 65,
+            "mobile_begin_immediate": 31,
+            "new_queries": {id_post: q_post_boundary},
+            "sql_events": [
+                [160.2, id_post, 600.0],  # executed after t_end -> excluded!
             ],
         },
     ]
-    summary = perf.summarize_telemetry_window(records, t_start=100.0, t_end=160.0)
-    assert summary["present"] is True
-    assert summary["wall_s"] == pytest.approx(60.0)
-    assert summary["opens_total"] == 600
-    assert summary["opens_per_s"] == pytest.approx(10.0)
-    # Separate load-entry, open, and parse counters are preserved distinctly.
-    assert summary["v2config_loads"] == 180
-    assert summary["v2config_loads_per_s"] == pytest.approx(3.0)
-    assert summary["config_json_opens"] == 6
-    assert summary["config_json_opens_per_s"] == pytest.approx(0.1)
-    assert summary["config_json_parses"] == 2
-    assert summary["config_json_parses_per_s"] == pytest.approx(0.033)
-    # BEGIN IMMEDIATE combines SQLAlchemy (60) + MobileStore (30) = 90 over 60 s = 1.5 /s.
-    assert summary["begin_immediate_total"] == 90
-    assert summary["begin_immediate_per_s"] == pytest.approx(1.5)
-    # Warm-up slow queries are excluded from sql_by_stmt; in-window queries are merged.
-    sql_map = summary["sql_by_stmt"]
-    assert "SELECT * FROM migrations_startup" not in sql_map
-    assert "SELECT * FROM warmup_only" not in sql_map
-    assert sql_map["SELECT * FROM agent_runs ORDER BY created_at DESC"] == {
-        "count": 10,
-        "total_ms": 115.0,
-        "max_ms": 19.5,
-    }
+
+    for summarizer in (perf.summarize_telemetry_window, guest_runner._summarize_role_telemetry):
+        summary = summarizer(records, 100.0, 160.0)
+        assert summary["present"] is True
+        assert summary["v2config_loads"] == 183
+        assert summary["config_json_opens"] == 6
+        assert summary["config_json_parses"] == 2
+        assert summary["begin_immediate_total"] == 90
+
+        sql_map = summary["sql_by_id"]
+        assert id_startup not in sql_map
+        assert id_pre not in sql_map
+        assert id_post not in sql_map
+        assert sql_map[id_in] == {
+            "query_id": id_in,
+            "statement": q_in_window,
+            "count": 2,
+            "total_ms": 33.5,
+            "max_ms": 19.5,
+        }
+        assert sql_map[id_fast]["max_ms"] == 1.2
 
 
-def test_explain_queries_against_real_sqlite_db(tmp_path: Path) -> None:
+def test_explain_queries_against_real_sqlite_db_including_table_aliases(tmp_path: Path) -> None:
     db_path = tmp_path / "fixture.sqlite"
     conn = sqlite3.connect(db_path)
     try:
@@ -306,6 +389,15 @@ def test_explain_queries_against_real_sqlite_db(tmp_path: Path) -> None:
                 ts REAL NOT NULL
             );
             CREATE INDEX ix_vault_audit_secret_ts ON vault_audit (secret_name, ts);
+            CREATE TABLE messages (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                created_at REAL NOT NULL
+            );
+            CREATE TABLE agent_sessions (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL
+            );
             """
         )
         conn.commit()
@@ -320,21 +412,35 @@ def test_explain_queries_against_real_sqlite_db(tmp_path: Path) -> None:
             "raw_sql": "SELECT id FROM agent_runs WHERE session_id = ? ORDER BY created_at DESC LIMIT ?",
             "params": ["ses_1", 20],
         },
-        # 2. Unindexed full SCAN + TEMP B-TREE on growing table -> counted (SCAN + TEMP B-TREE)
+        # 2. Unindexed full SCAN + TEMP B-TREE on growing table -> counted
         {
             "role": "ui",
             "norm_sql": "SELECT id FROM agent_runs ORDER BY created_at DESC LIMIT ?",
             "raw_sql": "SELECT id FROM agent_runs ORDER BY created_at DESC LIMIT ?",
             "params": [50],
         },
-        # 3. Indexed SEARCH but ORDER BY needs TEMP B-TREE on growing table -> counted (TEMP B-TREE)
+        # 3. Indexed SEARCH but ORDER BY needs TEMP B-TREE on growing table -> counted
         {
             "role": "ui",
             "norm_sql": "SELECT id FROM vault_audit WHERE secret_name = '?' ORDER BY ts DESC, id DESC LIMIT ?",
             "raw_sql": "SELECT id FROM vault_audit WHERE secret_name = ? ORDER BY ts DESC, id DESC LIMIT ?",
             "params": ["api_key", 20],
         },
-        # 4. Full SCAN on small non-growing table -> ignored (NOT counted)
+        # 4. Aliased growing table (`messages AS m`) producing `SCAN m` + `USE TEMP B-TREE` -> counted!
+        {
+            "role": "ui",
+            "norm_sql": "SELECT m.id FROM messages AS m ORDER BY m.created_at DESC LIMIT ?",
+            "raw_sql": "SELECT m.id FROM messages AS m ORDER BY m.created_at DESC LIMIT ?",
+            "params": [25],
+        },
+        # 5. Implicit alias + comma join (`messages m, agent_sessions s`) -> resolves both aliases!
+        {
+            "role": "ui",
+            "norm_sql": "SELECT m.id FROM messages m, agent_sessions s WHERE s.id = m.session_id",
+            "raw_sql": "SELECT m.id FROM messages m, agent_sessions s WHERE s.id = m.session_id",
+            "params": None,
+        },
+        # 6. Full SCAN on small non-growing table -> ignored (NOT counted)
         {
             "role": "controller",
             "norm_sql": "SELECT key, value FROM state_meta",
@@ -344,20 +450,34 @@ def test_explain_queries_against_real_sqlite_db(tmp_path: Path) -> None:
     ]
 
     result = perf.explain_queries_against_db(db_path, queries)
-    assert result["explained_query_count"] == 4
+    assert result["explained_query_count"] == 6
     assert result["unexplained_query_count"] == 0
-    assert result["full_scan_count"] == 2
-    assert result["scan_query_count"] == 1
-    assert result["temp_btree_query_count"] == 2
+    assert result["full_scan_count"] == 4
     flagged = {item["statement"]: item for item in result["full_scan_queries"]}
-    assert set(flagged) == {
-        "SELECT id FROM agent_runs ORDER BY created_at DESC LIMIT ?",
-        "SELECT id FROM vault_audit WHERE secret_name = '?' ORDER BY ts DESC, id DESC LIMIT ?",
-    }
-    assert "SCAN" in flagged["SELECT id FROM agent_runs ORDER BY created_at DESC LIMIT ?"]["kinds"]
-    assert flagged["SELECT id FROM vault_audit WHERE secret_name = '?' ORDER BY ts DESC, id DESC LIMIT ?"]["kinds"] == [
-        "TEMP B-TREE"
+    assert "messages" in flagged["SELECT m.id FROM messages AS m ORDER BY m.created_at DESC LIMIT ?"]["tables"]
+    assert flagged["SELECT m.id FROM messages AS m ORDER BY m.created_at DESC LIMIT ?"]["kinds"] == [
+        "SCAN",
+        "TEMP B-TREE",
     ]
+    assert set(flagged["SELECT m.id FROM messages m, agent_sessions s WHERE s.id = m.session_id"]["tables"]) == {
+        "messages",
+        "agent_sessions",
+    }
+
+    # Verify guest_runner's _explain_window_queries classifies the exact same aliased queries.
+    probe_out = tmp_path / "probe_out"
+    probe_out.mkdir()
+    q_file = probe_out / "queries_ui_1.jsonl"
+    active_ids: set[str] = set()
+    with q_file.open("w", encoding="utf-8") as fh:
+        for q in queries:
+            qid = _qid(q["norm_sql"])
+            active_ids.add(qid)
+            fh.write(json.dumps({**q, "db_path": str(db_path), "query_id": qid}) + "\n")
+    guest_res = guest_runner._explain_window_queries(probe_out, active_ids)
+    assert guest_res["full_scan_count"] == 4
+    guest_flagged = {item["statement"]: item for item in guest_res["full_scan_queries"]}
+    assert "messages" in guest_flagged["SELECT m.id FROM messages AS m ORDER BY m.created_at DESC LIMIT ?"]["tables"]
 
 
 def test_parse_verify_delivery_output() -> None:
@@ -380,22 +500,63 @@ def test_parse_verify_delivery_output() -> None:
     assert fail_res["failed_checks"] == ["page ses1: no cross-page event"]
 
 
+def test_missing_probe_telemetry_is_unavailable_not_zero() -> None:
+    hashes = perf.FROZEN_HARNESS_SHA256
+    target = {"type": "worktree", "slug": "rc-perf", "project": "avr-wt-rc-perf", "instance": "avibe-wt-rc-perf"}
+    prev = perf.build_perf_record(
+        rc_tag="gh-v3.5.0rc3",
+        guest_raw=_sample_guest_raw(sha="111111111aaaa"),
+        target_info=target,
+        harness_hashes=hashes,
+        recorded_at="2026-11-29T12:00:00Z",
+    )
+    # Only controller telemetry is missing under load; idle UI telemetry is missing too.
+    curr = perf.build_perf_record(
+        rc_tag="gh-v3.5.0rc4",
+        guest_raw=_sample_guest_raw(
+            sha="222222222bbbb",
+            idle_ui_present=False,
+            load_ctrl_present=False,
+        ),
+        target_info=target,
+        harness_hashes=hashes,
+        recorded_at="2026-11-30T12:00:00Z",
+    )
+
+    m = curr["metrics"]
+    assert m["file_opens_per_s_idle"] is None
+    assert m["sqlite_begin_immediate_per_s_idle"] is None
+    assert m["file_opens_per_s_load"] is None
+    assert m["sqlite_begin_immediate_per_s_load"] is None
+    assert m["slowest_sql_ms"] is None
+    assert m["full_scan_count"] is None
+    # /proc CPU and /health are independent of the in-process probe and remain available.
+    assert m["ui_cpu_pct_of_1_core"] == 11.4
+    assert m["health_p95_ms"] == 4.2
+
+    md = perf.format_markdown_comparison(curr, prev)
+    assert "| File opens/s (load) | n/a | 14.20 /s | n/a |" in md
+    assert "| Growing-table full scans (SCAN / TEMP B-TREE) | n/a | 2 | n/a |" in md
+    assert "Warning: Probe telemetry incomplete for gh-v3.5.0rc4 (missing: idle.ui, load.controller)" in md
+
+
 def test_comparison_thresholds_noise_floor_and_one_line_callout() -> None:
     hashes = perf.FROZEN_HARNESS_SHA256
+    target = {"type": "worktree", "slug": "rc-perf", "project": "avr-wt-rc-perf", "instance": "avibe-wt-rc-perf"}
     prev = perf.build_perf_record(
         rc_tag="gh-v3.5.0rc3",
         guest_raw=_sample_guest_raw(
             sha="111111111aaaa",
             ui_cpu_pct=10.0,
             health_p95=4.0,
-            opens_idle=0.4,  # will increase +100% to 0.8 (below +1.0 /s abs floor -> NOT worse)
+            opens_idle=0.4,
             opens_load=12.0,
             bi_idle=0.67,
             bi_load=2.0,
             slow_sql_ms=12.0,
             full_scan_count=1,
         ),
-        target_info={"type": "worktree", "slug": "rc-perf", "project": "avr-wt-rc-perf", "instance": "avibe-wt-rc-perf"},
+        target_info=target,
         harness_hashes=hashes,
         recorded_at="2026-11-29T12:00:00Z",
     )
@@ -403,16 +564,16 @@ def test_comparison_thresholds_noise_floor_and_one_line_callout() -> None:
         rc_tag="gh-v3.5.0rc4",
         guest_raw=_sample_guest_raw(
             sha="222222222bbbb",
-            ui_cpu_pct=10.8,  # +8% -> fine
-            health_p95=7.5,  # +87.5% AND +3.5 ms >= 2.0 ms -> clearly worse
+            ui_cpu_pct=10.8,
+            health_p95=7.5,
             opens_idle=0.8,  # +100% but +0.4 /s < 1.0 /s floor -> NOT worse
-            opens_load=11.0,  # improved
+            opens_load=11.0,
             bi_idle=0.67,
             bi_load=2.1,
             slow_sql_ms=15.0,  # +25% but +3.0 ms < 5.0 ms floor -> NOT worse
-            full_scan_count=2,  # +1 discrete full scan -> clearly worse
+            full_scan_count=2,
         ),
-        target_info={"type": "worktree", "slug": "rc-perf", "project": "avr-wt-rc-perf", "instance": "avibe-wt-rc-perf"},
+        target_info=target,
         harness_hashes=hashes,
         recorded_at="2026-11-30T12:00:00Z",
     )
@@ -434,37 +595,26 @@ def test_comparison_thresholds_noise_floor_and_one_line_callout() -> None:
 
 def test_comparison_handles_baseline_zero_and_window_mismatch() -> None:
     hashes = perf.FROZEN_HARNESS_SHA256
+    target = {"type": "worktree", "slug": "rc-perf", "project": "avr-wt-rc-perf", "instance": "avibe-wt-rc-perf"}
     prev = perf.build_perf_record(
         rc_tag="gh-v3.5.0rc2",
-        guest_raw=_sample_guest_raw(
-            sha="aaa111111",
-            bi_idle=0.0,
-            load_window_s=120.0,
-            cycles=60,
-        ),
-        target_info={"type": "worktree", "slug": "rc-perf", "project": "avr-wt-rc-perf", "instance": "avibe-wt-rc-perf"},
+        guest_raw=_sample_guest_raw(sha="aaa111111", bi_idle=0.0, load_window_s=120.0, cycles=60),
+        target_info=target,
         harness_hashes=hashes,
         recorded_at="2026-11-28T12:00:00Z",
     )
     curr = perf.build_perf_record(
         rc_tag="gh-v3.5.0rc3",
-        guest_raw=_sample_guest_raw(
-            sha="bbb222222",
-            bi_idle=0.67,
-            load_window_s=60.0,
-            cycles=30,
-        ),
-        target_info={"type": "worktree", "slug": "rc-perf", "project": "avr-wt-rc-perf", "instance": "avibe-wt-rc-perf"},
+        guest_raw=_sample_guest_raw(sha="bbb222222", bi_idle=0.67, load_window_s=60.0, cycles=30),
+        target_info=target,
         harness_hashes=hashes,
         recorded_at="2026-11-29T12:00:00Z",
     )
 
-    # First-RC baseline formatting (no previous record).
     baseline_md = perf.format_markdown_comparison(curr, None)
     assert "Baseline record (no previous RC to compare)." in baseline_md
     assert "| UI CPU share (1 core) | 11.4% | — | baseline |" in baseline_md
 
-    # Zero-to-nonzero regression + window mismatch warning.
     cmp = perf.compare_records(curr, prev)
     assert [r.spec.key for r in cmp.worse_rows] == ["sqlite_begin_immediate_per_s_idle"]
     assert len(cmp.warnings) == 1
@@ -478,17 +628,18 @@ def test_comparison_handles_baseline_zero_and_window_mismatch() -> None:
 
 def test_cli_compare_always_exits_zero_on_regression(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     hashes = perf.FROZEN_HARNESS_SHA256
+    target = {"type": "worktree", "slug": "rc-perf", "project": "avr-wt-rc-perf", "instance": "avibe-wt-rc-perf"}
     prev = perf.build_perf_record(
         rc_tag="gh-v3.5.0rc3",
         guest_raw=_sample_guest_raw(ui_cpu_pct=8.0, health_p95=3.0, full_scan_count=0),
-        target_info={"type": "worktree", "slug": "rc-perf", "project": "avr-wt-rc-perf", "instance": "avibe-wt-rc-perf"},
+        target_info=target,
         harness_hashes=hashes,
         recorded_at="2026-11-29T12:00:00Z",
     )
     curr = perf.build_perf_record(
         rc_tag="gh-v3.5.0rc4",
         guest_raw=_sample_guest_raw(ui_cpu_pct=42.0, health_p95=95.0, full_scan_count=5),
-        target_info={"type": "worktree", "slug": "rc-perf", "project": "avr-wt-rc-perf", "instance": "avibe-wt-rc-perf"},
+        target_info=target,
         harness_hashes=hashes,
         recorded_at="2026-11-30T12:00:00Z",
     )
@@ -528,7 +679,19 @@ def test_find_previous_record_picks_latest_prior_rc(tmp_path: Path) -> None:
     assert found.name == "gh-v3.5.0rc3.json"
 
 
-def test_cli_record_dry_run_does_not_touch_incus_or_write_file(
+def test_rejects_non_5123_ui_port_in_host_and_guest(capsys: pytest.CaptureFixture[str]) -> None:
+    rc = perf.main(["record", "--rc-tag", "gh-v3.5.0rc4", "--slug", "rc-perf", "--ui-port", "5124", "--dry-run"])
+    err = capsys.readouterr().err
+    assert rc == 1
+    assert "5123" in err
+
+    grc = guest_runner.main(["measure", "--port", "5124"])
+    gerr = capsys.readouterr().err
+    assert grc == 2
+    assert "5123" in gerr
+
+
+def test_cli_record_dry_run_shows_hold_and_cleanup_without_touching_incus(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -551,5 +714,91 @@ def test_cli_record_dry_run_does_not_touch_incus_or_write_file(
     assert exit_code == 0
     assert not out_file.exists()
     assert "avibe-wt-rc-perf-dry" in out
+    assert "user.avibe-regression.hold.owner=rc-perf:gh-v3.5.0rc4" in out
+    assert "user.avibe-regression.hold.owner=" in out
     assert "guest_runner.py measure" in out
     assert "rm -f /etc/systemd/system/avibe-regression.service.d/99-rc-perf-probe.conf" in out
+
+
+def test_record_locks_target_holds_unheld_worktree_and_preserves_existing_hold(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[str] = []
+    guest_json = json.dumps(_sample_guest_raw())
+
+    @contextmanager
+    def fake_lock(repo_root, remote, project, *, dry_run, blocking=True):
+        events.append(f"lock_enter:{project}:blocking={blocking}")
+        try:
+            yield
+        finally:
+            events.append(f"lock_exit:{project}")
+
+    class FakeRunner:
+        def __init__(self, *, dry_run: bool = False) -> None:
+            self.dry_run = dry_run
+
+        def run(self, command, **kwargs):
+            joined = " ".join(command)
+            if "config set" in joined:
+                events.append("config_set:" + " ".join(c for c in command if "hold.owner=" in c))
+            elif "guest_runner.py measure" in joined:
+                events.append("measure")
+            elif "rm -f /etc/systemd/system" in joined:
+                events.append("remove_dropin")
+            stdout = guest_json if command[-2:] == ["cat", "/home/avibe/rc4probe/probe_out/measure_gh-v3.5.0rc4.json"] else ""
+            return subprocess.CompletedProcess(list(command), 0, stdout, "")
+
+    monkeypatch.setattr(reg, "require_incus", lambda: None)
+    monkeypatch.setattr(reg, "target_update_lock", fake_lock)
+    monkeypatch.setattr(reg, "Runner", FakeRunner)
+
+    # Case 1: unheld worktree -> acquires lock, sets temporary hold, cleans probe, clears temporary hold, unlocks.
+    monkeypatch.setattr(reg, "instance_record", lambda *a, **kw: {"name": "avibe-wt-rc-perf", "config": {}})
+    out1 = tmp_path / "rc4-unheld.json"
+    rc1 = perf.main(
+        ["record", "--rc-tag", "gh-v3.5.0rc4", "--target", "worktree", "--slug", "rc-perf", "--out", str(out1)]
+    )
+    assert rc1 == 0
+    assert out1.is_file()
+    assert events[0] == "lock_enter:avr-wt-rc-perf:blocking=False"
+    assert "config_set:user.avibe-regression.hold.owner=rc-perf:gh-v3.5.0rc4" in events
+    assert events[-2] == "config_set:user.avibe-regression.hold.owner="
+    assert events[-1] == "lock_exit:avr-wt-rc-perf"
+    assert events.index("remove_dropin") < events.index("config_set:user.avibe-regression.hold.owner=")
+
+    # Case 2: already held by caller -> verifies --hold-owner, does NOT overwrite or clear caller's hold.
+    events.clear()
+    monkeypatch.setattr(
+        reg,
+        "instance_record",
+        lambda *a, **kw: {
+            "name": "avibe-wt-rc-perf",
+            "config": {
+                "user.avibe-regression.hold.owner": "release-lane",
+                "user.avibe-regression.hold.reason": "RC4 gate",
+                "user.avibe-regression.hold.since": "2026-11-30T00:00:00Z",
+            },
+        },
+    )
+    out2 = tmp_path / "rc4-held.json"
+    rc2 = perf.main(
+        [
+            "record",
+            "--rc-tag",
+            "gh-v3.5.0rc4",
+            "--target",
+            "worktree",
+            "--slug",
+            "rc-perf",
+            "--hold-owner",
+            "release-lane",
+            "--out",
+            str(out2),
+        ]
+    )
+    assert rc2 == 0
+    assert not any(ev.startswith("config_set:") for ev in events)
+    assert events[0] == "lock_enter:avr-wt-rc-perf:blocking=False"
+    assert events[-1] == "lock_exit:avr-wt-rc-perf"

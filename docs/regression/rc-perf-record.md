@@ -27,11 +27,12 @@ Each RC cut records one fixed, repeatable **60 s** realistic-load window on an i
    ```
 
    What `record` does:
-   - Verifies the frozen v3 harness SHA-256 digests in `scripts/rc_perf_harness/`.
+   - Verifies the frozen v3 harness SHA-256 digests in `scripts/rc_perf_harness/` and enforces container loopback port `5123` (required by frozen `viewers.py`).
+   - Takes `incus_regression.target_update_lock` for the full run, verifies any existing `--hold-owner`, and establishes (then clears in `finally`) a temporary instance hold when recording on an unheld worktree target.
    - Pushes the harness and read-only in-process probe into the guest, ensures the synthetic loopback remote fixture and 3 Show pages exist (refusing to overwrite a non-synthetic `remote_access` config), installs a temporary `avibe-regression.service` systemd drop-in, and restarts the service.
    - Runs a warm-up (default `30 s`), a `60 s` idle window, then `60 s` under load (`3` simulated remote Show + Workbench + HMR tabs and `30` absolute ticks at `2 s` spacing via frozen `workload.py` + `viewers.py`), checks event delivery and cross-page isolation with frozen `verify_delivery.py`, and runs read-only `EXPLAIN QUERY PLAN` over queries observed during the load window.
-   - Always removes the temporary systemd drop-in and restarts `avibe-regression.service` clean when done.
-   - Writes the JSON record and prints the short markdown table against the previous RC record (auto-discovered, or passed with `--previous <path>`). Paste that table and the one-line callout directly into the RC hand-over.
+   - Always removes the temporary systemd drop-in, restarts `avibe-regression.service` clean, and releases any temporary hold it created.
+   - Writes the JSON record (keeping missing UI or controller probe telemetry distinct from `0.00 /s` as `n/a` with a warning) and prints the short markdown table against the previous RC record (auto-discovered, or passed with `--previous <path>`). Paste that table and the one-line callout directly into the RC hand-over.
 
 3. Re-render a comparison table offline at any time:
 
