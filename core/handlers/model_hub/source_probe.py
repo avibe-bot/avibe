@@ -2,12 +2,13 @@
 
 from core.handlers.model_hub.adapter import RawCallOutcome, RawOutcomeKind
 from core.os_errors import format_os_errno
+from vibe.i18n import t
 
 
 _LOCAL_CREDENTIAL_ERRORS = {"auth_not_found", "auth_unavailable", "session_auth_unavailable"}
 
 
-def provider_response(outcome: RawCallOutcome, elapsed_ms: int) -> dict:
+def provider_response(outcome: RawCallOutcome, elapsed_ms: int, language: str) -> dict:
     text = outcome.probe_text
     status = outcome.http_status
     stage = {
@@ -25,23 +26,22 @@ def provider_response(outcome: RawCallOutcome, elapsed_ms: int) -> dict:
             text.error_message in {f"{code}: no auth available" for code in _LOCAL_CREDENTIAL_ERRORS}
         ))
     ):
-        stage, status, local = "credential", None, "No credential available for this request"
+        stage, status = "credential", None
+        # A machine code or a sanitized engine message is evidence, not Avibe copy.
+        local = (text.error_message if text else None) or next(
+            code for code in (outcome.error_code, outcome.error_type, text.error_type if text else None)
+            if code in _LOCAL_CREDENTIAL_ERRORS
+        )
     elif outcome.kind is RawOutcomeKind.NETWORK_ERROR:
         if outcome.error_code == "engine_withdrawn" or (outcome.error_code == "engine_down" and status in {None, 400, 401}):
             stage, status = "engine", None
         local = format_os_errno(outcome.os_errno) or (text.error_message if text else None)
-        if not local and outcome.redacted_message in {
-            "engine has not registered the routed model", "engine refused Avibe's gateway key",
-            "upstream response ended before a protocol terminal event", "upstream response exceeded its bound",
-            "engine could not reach the upstream", "local response replay failed",
-        }:
-            local = outcome.redacted_message
         if not local:
-            local = "Engine connection unavailable" if stage == "engine" else "Connection failed"
+            local = t("modelHub.errors.engine_down" if stage == "engine" else "modelHub.errors.source_unreachable", language)
     elif outcome.kind is RawOutcomeKind.TIMEOUT:
-        local = "Request timed out"
+        local = t("modelHub.errors.source_timeout", language)
     elif stage == "parse":
-        local = "Invalid response for the selected protocol"
+        local = t("modelHub.errors.upstream_protocol_error", language)
     return {
         "reached": status is not None,
         "http_status": status,

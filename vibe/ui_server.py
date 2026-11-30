@@ -5696,9 +5696,13 @@ async def model_hub_sources_patch(source_id):
 @app.route("/api/models/sources/<source_id>/probe", methods=["POST"])
 async def model_hub_source_probe(source_id):
     from core.handlers.model_hub import ModelHubError
+    from core.services import settings as settings_service
 
     try:
-        result = await _model_hub_service().probe_source(source_id, _model_hub_json_object())
+        result = await _model_hub_service().probe_source(
+            source_id, _model_hub_json_object(),
+            language=(await asyncio.to_thread(settings_service.load_config_or_default)).language,
+        )
         return _model_hub_success(probe=result)
     except ModelHubError as exc:
         return _model_hub_error(exc)

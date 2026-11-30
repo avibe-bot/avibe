@@ -424,7 +424,7 @@ def test_source_probe_crosses_real_adapter_and_http_transport(tmp_path, protocol
                 ]:
                     refusal = {"error": {"type": "forbidden", "message": message}, "account_id": "private"}
                     failed = await dispatch_model_hub_rpc(service, "probe_source", {
-                        "source_id": source.id, "probe": {"model": model_id},
+                        "source_id": source.id, "probe": {"model": model_id}, "language": "zh",
                     })
                     assert not failed["reachable"]
                     assert failed["provider_response"] == {
@@ -438,7 +438,7 @@ def test_source_probe_crosses_real_adapter_and_http_transport(tmp_path, protocol
                         'Post "https://relay.invalid/private": dial tcp: connection refused'}},
                      (False, None, "network", "connection refused")),
                     (503, {"error": {"type": "auth_not_found", "message": "no auth available"}},
-                     (False, None, "credential", "No credential available for this request")),
+                     (False, None, "credential", "no auth available")),
                 ]:
                     response = (await service.probe_source(source.id, {"model": model_id}))["provider_response"]
                     assert tuple(response[k] for k in ("reached", "http_status", "stage", "local_error")) == expected
@@ -523,12 +523,12 @@ def test_pre_admission_timeout_is_a_request_failure_not_a_model_result(tmp_path,
             adapter.invoke = stalled
         try:
             with pytest.raises(ModelHubError) as error:
-                await service.probe_source(source["id"], {"model": source["models"][0]["id"]})
+                await service.probe_source(source["id"], {"model": source["models"][0]["id"]}, language="zh")
             assert error.value.code == "engine_down"
             assert error.value.status == 503
             diagnostic = error.value.data["provider_response"]
             assert not diagnostic["reached"] and diagnostic["http_status"] is None
-            assert diagnostic["local_error"] == "Timed out before engine admission"
+            assert diagnostic["local_error"] == "连接超时，请检查网络后重试。"
             assert service._mutation_lock.locked() is (phase == "selection_lock")
             assert store.config.to_payload() == before
             service._meter_call.assert_not_awaited()

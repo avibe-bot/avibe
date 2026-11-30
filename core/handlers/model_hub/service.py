@@ -9827,7 +9827,7 @@ class ModelHubService:
             }
         return ModelHubRequest(payload, protocol=request_protocol, source_probe=source_probe)
 
-    async def probe_source(self, source_id: str, payload: object) -> dict:
+    async def probe_source(self, source_id: str, payload: object, *, language: str = "en") -> dict:
         """Test one listed model on a saved Hub Source, independently of Agent route/health."""
         if not isinstance(payload, dict) or set(payload) != {"model"}:
             raise ModelHubError("discovery_failed")
@@ -9872,6 +9872,7 @@ class ModelHubService:
                 origin="opencode",
                 consume=drain,
                 timeout=_SOURCE_PROBE_TIMEOUT_SECONDS,
+                language=language,
             )
         except ModelHubError as exc:
             if exc.code in {"engine_down", "engine_withdrawn"}:
@@ -9879,7 +9880,7 @@ class ModelHubService:
                 exc.data["provider_response"] = {
                     "reached": False, "http_status": None, "stage": "engine", "error_type": None,
                     "error_message": None, "reply_excerpt": None,
-                    "local_error": exc.local_error_detail or "Engine unavailable before invocation",
+                    "local_error": exc.local_error_detail or i18n_t("modelHub.errors.engine_down", language),
                     "elapsed_ms": max(0, round((time.monotonic() - started) * 1000)),
                 }
             raise
@@ -9890,7 +9891,7 @@ class ModelHubService:
             "protocol": source.protocol,
             "reachable": succeeded,
             "latency_ms": elapsed_ms,
-            "provider_response": provider_response(outcome, elapsed_ms),
+            "provider_response": provider_response(outcome, elapsed_ms, language),
             "error": None if succeeded else self._test_call_failure(outcome),
         }
 
@@ -9913,6 +9914,7 @@ class ModelHubService:
         origin: str,
         consume: Callable[[InvokeHandle], Awaitable[None]],
         timeout: float,
+        language: str,
     ) -> UserTestCall:
         """One call a user asked for, on exactly this Source and model: no Agent route, no failover.
 
@@ -10018,7 +10020,9 @@ class ModelHubService:
             await asyncio.wait_for(invoke_selected(), timeout=timeout)
         except asyncio.TimeoutError:
             if admitted_at is None:
-                raise ModelHubError("engine_down", status=503, local_error_detail="Timed out before engine admission") from None
+                raise ModelHubError(
+                    "engine_down", status=503, local_error_detail=i18n_t("modelHub.errors.source_timeout", language),
+                ) from None
             outcome = RawCallOutcome(
                 kind=RawOutcomeKind.TIMEOUT,
                 http_status=None,
