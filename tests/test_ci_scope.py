@@ -450,6 +450,98 @@ def test_indirect_sensitive_inputs_require_the_consuming_producer(path, group, p
     assert proof in workflow()['jobs']['sensitive-proof']['needs']
 
 
+IDENTITY_PRODUCERS = {'ui-browser-checks', 'windows-control-ipc'}
+
+
+@pytest.mark.parametrize('path', [
+    'vibe/binding_admission.py', 'vibe/personal_claims.py', 'core/agent_auth_service.py',
+    'vibe/ui_server.py', 'vibe/authorization.py', 'vibe/remote_access.py',
+    'storage/resource_access_service.py', 'storage/remote_access_authorization_service.py',
+    'vibe/account_session_revoke.py', 'vibe/device_metadata.py',
+    'storage/device_registry.py', 'storage/device_account_signout.py',
+    'vibe/declared_proxy.py', 'vibe/direct_ingress.py', 'vibe/network_position.py', 'vibe/instance_address.py',
+    'config/v2_config.py', 'storage/lock.py', 'storage/db.py', 'storage/models.py',
+    'vibe/runtime.py', 'config/atomic_io.py',
+])
+def test_interactive_admission_path_alone_requires_both_identity_producers(path):
+    from scripts.ci_fast_pr import LINUX, selected
+
+    assert selected(scope(path)) == ({'identity'}, LINUX | IDENTITY_PRODUCERS)
+
+
+@pytest.mark.parametrize('path', [
+    'docs/vibe/remote_access.py', 'docs/plans/authorization.md', 'storage/unrelated.py', 'vibe/login_path.py',
+])
+def test_unrelated_paths_do_not_admit_identity_by_name(path):
+    from scripts.ci_fast_pr import LINUX, selected
+
+    assert selected(scope(path)) == (set(), LINUX)
+
+
+def test_admission_unions_with_other_named_proofs():
+    from scripts.ci_fast_pr import LINUX, selected
+
+    assert selected(scope('storage/db.py', 'storage/alembic/env.py', 'ios/Avibe/App.swift')) == (
+        {'identity', 'migration', 'ios'}, LINUX | IDENTITY_PRODUCERS | {'install-upgrade-shards', 'ios-shell'},
+    )
+
+
+def test_4608_merge_paths_require_real_identity_results_without_marker(tmp_path):
+    from scripts.ci_fast_pr import LINUX
+    from tests.test_ci_docs_only import commit, make_repo, synthetic_pr, write, writes
+
+    # Exact first-parent diff of 92b183478abbd140d5791cdd1a1801d67a5f3469.
+    # Only test_device_instance_pool.py was added; every other file was modified.
+    modified = (
+        'config/v2_config.py', 'core/handlers/device_discovery.py', 'core/handlers/device_schedule.py',
+        'core/handlers/device_schedule_recovery.py', 'core/handlers/devices.py',
+        'docs/plans/device-channel-admission-amendment.md', 'docs/plans/device-channel.md',
+        'docs/plans/issue-4389-health-owner-subject.md', 'storage/db.py', 'storage/device_link_read_proof.py',
+        'storage/mobile_read_proof.py', 'storage/remote_access_authorization_service.py', 'tests/device_channel_fixture.py',
+        'tests/scenarios/auth_setup/catalog.yaml', 'tests/scenarios/auth_setup/test_auth_setup_scenarios.py',
+        'tests/test_device_channel_schedule_flow.py', 'tests/test_device_channel_service.py',
+        'tests/test_device_link_read_proof.py', 'vibe/remote_access.py',
+    )
+    repo = make_repo(tmp_path / 'repo')
+    for path in modified:
+        write(repo, path)
+    commit(repo)
+    event, sha = synthetic_pr(repo, writes(*modified, 'tests/test_device_instance_pool.py'))
+    payload, output = tmp_path / 'event.json', tmp_path / 'scope.out'
+    payload.write_text(json.dumps(event))
+    env = {**os.environ, 'GITHUB_EVENT_NAME': 'pull_request', 'GITHUB_SHA': sha,
+           'GITHUB_EVENT_PATH': str(payload), 'GITHUB_OUTPUT': str(output), 'FAST_PR_ENABLED': 'true'}
+    subprocess.run([sys.executable, str(ROOT / 'scripts/ci_scope.py')], cwd=repo, env=env, check=True)
+    outputs = dict(line.split('=', 1) for line in output.read_text().splitlines())
+    assert outputs['portfolio'] == outputs['sensitive'] == 'true'
+    dispatch = json.loads(outputs['dispatch_jobs'])
+    assert {job for job, route in dispatch.items() if route == 'run'} == LINUX | IDENTITY_PRODUCERS
+
+    gate = workflow()['jobs']['sensitive-proof']
+    assert gate['if'] == (
+        "always() && (github.event_name == 'pull_request' || github.event_name == 'merge_group') && "
+        "(needs.changes.outputs.portfolio != 'true' || needs.changes.outputs.sensitive == 'true')"
+    )
+    step = next(s for s in gate['steps'] if s.get('env', {}).get('NEEDS_JSON'))
+    interpreter, *args = step['run'].split()
+    assert interpreter == 'python3'
+    needs = {job: {'result': 'success' if dispatch.get(job) == 'run' else 'skipped'} for job in gate['needs']}
+    needs['changes'] = {'result': 'success', 'outputs': outputs}
+
+    def check(results):
+        return subprocess.run([sys.executable, *args], cwd=ROOT, capture_output=True, text=True,
+                              env={**env, 'NEEDS_JSON': json.dumps(results)})
+
+    assert check(needs).returncode == 0
+    for job in IDENTITY_PRODUCERS:
+        assert job in gate['needs']
+        for status in ('skipped', 'failure'):
+            bad = check({**needs, job: {'result': status}})
+            assert bad.returncode == 1 and f'{job}: {status} (expected success)' in bad.stdout
+        missing = check({k: v for k, v in needs.items() if k != job})
+        assert missing.returncode == 1 and 'Missing or unexpected gate dependencies' in missing.stdout
+
+
 def test_named_files_and_manual_request_select_real_proofs():
     from scripts.ci_fast_pr import EXTRA, LINUX, selected
     from scripts.ci_targeted_paths import BOUNDARIES
