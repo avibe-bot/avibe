@@ -1032,6 +1032,75 @@ final class WebViewController: UIViewController {
         return systemScheduleNavigationEpoch
     }
 
+    /// A document is asked for Health's approval once at a time: a call whose
+    /// promise never settles is not asked again in the same navigation.
+    private var healthApprovalOutstanding: Int?
+
+    /// The page's own half of Health's signed approval (#4510 D7, part b):
+    /// `window.avibeDevice.healthApproval({id, metrics, display_id})`, asked of
+    /// the live verified primary document of this instance, in its own world,
+    /// and answered within `timeout` or not at all. The document, its
+    /// navigation generation and the WebView must be the ones the caller
+    /// captured, at the moment the call is handed to WebKit (the same actor
+    /// turn as the check) and again when it returns; anything else is no
+    /// answer. Only a small, bounded answer leaves the page (the wrapper
+    /// returns one bounded string: the approval as JSON,
+    /// `source_changed`, or null); the caller validates it again. It is
+    /// untrusted and never logged.
+    func askPageForHealthApproval(
+        origin: WebOrigin, navigationEpoch: Int, webViewIdentity: UUID,
+        id: String, metrics: [String], displayID: String, timeout: TimeInterval
+    ) async -> Any? {
+        func stillTheDocument() -> Bool {
+            hasLivePrimaryDocument && primaryScheduleWebViewIdentity == webViewIdentity
+                && trustedPrimaryScheduleNavigationEpoch(origin: origin) == navigationEpoch
+        }
+        guard stillTheDocument(), let webView = retainedWebView, timeout > 0,
+              healthApprovalOutstanding != navigationEpoch
+        else {
+            return nil
+        }
+        healthApprovalOutstanding = navigationEpoch
+        let answer: Any? = await withCheckedContinuation { continuation in
+            let once = HealthApprovalOnce(continuation)
+            // Handed to WebKit now, in the turn that checked the document.
+            webView.callAsyncJavaScript(
+                """
+                const api = window.avibeDevice;
+                if (!api || typeof api.healthApproval !== 'function') { return null; }
+                const answer = await api.healthApproval({ id: id, metrics: metrics, display_id: displayID });
+                if (answer === null || typeof answer !== 'object') { return null; }
+                // Each property is read once, and only a bounded string leaves.
+                const keys = Object.keys(answer);
+                if (keys.length === 1 && keys[0] === 'error') {
+                    return answer.error === 'source_changed' ? 'source_changed' : null;
+                }
+                if (keys.length !== 2 || !keys.includes('approval') || !keys.includes('expires_at')) { return null; }
+                const approval = answer.approval;
+                const expiresAt = answer.expires_at;
+                if (typeof approval !== 'string' || typeof expiresAt !== 'string'
+                    || approval.length > 512 || expiresAt.length > 64) { return null; }
+                return JSON.stringify({ approval: approval, expires_at: expiresAt });
+                """,
+                arguments: ["id": id, "metrics": metrics, "displayID": displayID],
+                in: nil, in: .page
+            ) { [weak self] result in
+                let value = try? result.get()
+                Task { @MainActor in
+                    if self?.healthApprovalOutstanding == navigationEpoch { self?.healthApprovalOutstanding = nil }
+                    once.finish(value)
+                }
+            }
+            // A page that never answers does not hold the caller's lease.
+            Task { @MainActor in
+                try? await Task.sleep(for: .seconds(timeout))
+                once.finish(nil)
+            }
+        }
+        guard stillTheDocument(), retainedWebView === webView else { return nil }
+        return answer
+    }
+
     func hasTrustedPrimaryScheduleSource(origin: WebOrigin) -> Bool {
         guard
             !isInvalidatedForAccountTransition,
@@ -3681,5 +3750,17 @@ private final class PopupWebViewController: UIViewController {
         }
         didRequestClose = true
         onClose()
+    }
+}
+
+/// One result for a continuation, from whichever of an answer or a deadline
+/// comes first.
+@MainActor
+private final class HealthApprovalOnce {
+    private var continuation: CheckedContinuation<Any?, Never>?
+    init(_ continuation: CheckedContinuation<Any?, Never>) { self.continuation = continuation }
+    func finish(_ value: Any?) {
+        continuation?.resume(returning: value)
+        continuation = nil
     }
 }

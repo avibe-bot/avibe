@@ -29,6 +29,7 @@
 		1D0000000000000000000013 /* PushCrypto.swift in Fixture Sources */ = {isa = PBXBuildFile; fileRef = 2000000000000000000000A3 /* PushCrypto.swift */; };
 		1D0000000000000000000003 /* DeviceRequests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2D0000000000000000000003 /* DeviceRequests.swift */; };
 		1D0000000000000000000005 /* SystemScheduleClaims.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2D0000000000000000000005 /* SystemScheduleClaims.swift */; };
+		1B0000000000000000000A01 /* HealthRequestClaims.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2B0000000000000000000A01 /* HealthRequestClaims.swift */; };
 		100000000000000000000165 /* DirectPathUse.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000165 /* DirectPathUse.swift */; };
 		100000000000000000000167 /* DirectProbation.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000167 /* DirectProbation.swift */; };
 		10000000000000000000016A /* InstanceSessionCopy.swift in Sources */ = {isa = PBXBuildFile; fileRef = 20000000000000000000016A /* InstanceSessionCopy.swift */; };
@@ -264,6 +265,7 @@
 		2D0000000000000000000001 /* DeviceLink.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceLink.swift; sourceTree = "<group>"; };
 		2D0000000000000000000003 /* DeviceRequests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceRequests.swift; sourceTree = "<group>"; };
 		2D0000000000000000000005 /* SystemScheduleClaims.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SystemScheduleClaims.swift; sourceTree = "<group>"; };
+		2B0000000000000000000A01 /* HealthRequestClaims.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HealthRequestClaims.swift; sourceTree = "<group>"; };
 		200000000000000000000165 /* DirectPathUse.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DirectPathUse.swift; sourceTree = "<group>"; };
 		200000000000000000000167 /* DirectProbation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DirectProbation.swift; sourceTree = "<group>"; };
 		20000000000000000000016A /* InstanceSessionCopy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InstanceSessionCopy.swift; sourceTree = "<group>"; };
@@ -514,6 +516,7 @@
 				2D0000000000000000000001 /* DeviceLink.swift */,
 				2D0000000000000000000003 /* DeviceRequests.swift */,
 				2D0000000000000000000005 /* SystemScheduleClaims.swift */,
+				2B0000000000000000000A01 /* HealthRequestClaims.swift */,
 				200000000000000000000165 /* DirectPathUse.swift */,
 				200000000000000000000167 /* DirectProbation.swift */,
 				20000000000000000000016A /* InstanceSessionCopy.swift */,
@@ -1131,6 +1134,7 @@
 				1D0000000000000000000001 /* DeviceLink.swift in Sources */,
 				1D0000000000000000000003 /* DeviceRequests.swift in Sources */,
 				1D0000000000000000000005 /* SystemScheduleClaims.swift in Sources */,
+				1B0000000000000000000A01 /* HealthRequestClaims.swift in Sources */,
 				100000000000000000000165 /* DirectPathUse.swift in Sources */,
 				100000000000000000000167 /* DirectProbation.swift in Sources */,
 				10000000000000000000016A /* InstanceSessionCopy.swift in Sources */,

@@ -21,6 +21,108 @@ struct HealthConsentRequest: Identifiable {
     let id = UUID()
     let target: HealthConnectionTarget
     var metrics = HealthQueryWindow.legacyMetrics
+    /// A claim over the device link: the opaque `display_id` of the decision
+    /// this sheet shows (frozen with the sheet, and the only one the signed
+    /// approval may carry), and the phone it replaces as the Health source,
+    /// already made safe to show (`safeReplacesName`).
+    var displayID: String?
+    var replacesName: String?
+
+    /// The replaced phone's name is the instance's text, not ours: control
+    /// and format characters (bidi marks, zero-width) are dropped, any
+    /// whitespace (a line or paragraph separator included) becomes one
+    /// space, the result is trimmed and capped at 80 characters (graphemes)
+    /// with an ellipsis, and nothing left means no sentence.
+    static func safeReplacesName(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        var kept = String.UnicodeScalarView()
+        for scalar in raw.unicodeScalars {
+            if scalar.properties.isWhitespace {
+                kept.append(" ")
+            } else if scalar.properties.generalCategory != .control, scalar.properties.generalCategory != .format {
+                kept.append(scalar)
+            }
+        }
+        let words = String(kept).split(separator: " ", omittingEmptySubsequences: true)
+        let collapsed = words.joined(separator: " ")
+        guard !collapsed.isEmpty else { return nil }
+        guard collapsed.count > 80 else { return collapsed }
+        return String(collapsed.prefix(80)).trimmingCharacters(in: .whitespaces) + "\u{2026}"
+    }
+}
+
+/// A `health.connect` or `health.refresh` claim over a device link, as Health
+/// takes it (#4510 D7, part b). Built by the claim handler from a validated
+/// claim; nothing in it is a credential.
+struct HealthLinkRequest {
+    let id: String
+    let operation: DeviceRequestOperation
+    let leaseToken: String
+    /// What was asked for, in the order the claim gave.
+    let metrics: [String]
+    /// `health.connect` only.
+    let displayID: String?
+    /// `health.connect` only: the instance's text, shown only once made safe.
+    let replacesName: String?
+    /// When the request or its lease ends, whichever is first: the sheet is
+    /// withdrawn then and nothing is asked after it.
+    let expiresAt: Date
+    let accountID: String
+    let instanceID: String
+    let origin: String
+    /// The link's device, and `deviceID#linkEpoch`.
+    let deviceID: String
+    let link: String
+    /// `health.connect`: what the instance still confirms for this phone.
+    var confirmedMetrics: [String] = []
+}
+
+/// What the page's approval gave: the proof to send, and when it ends.
+struct HealthPageApproval {
+    let approval: String
+    let expiresAt: Date
+}
+
+/// What the page answered: the signed approval, or that the decision it was
+/// asked about was overtaken (its signed approval endpoint's `409
+/// source_changed`). The second is never authority, only a reason to ask again.
+enum HealthPageAnswer {
+    case approval(HealthPageApproval)
+    case sourceChanged
+}
+
+/// What a request on the link ended in here.
+enum HealthLinkOutcome {
+    /// Its status-only receipt (`{outcome, result?, error?}`).
+    case receipt([String: Any])
+    /// Nothing to settle now: left to its lease, to be claimed again.
+    case leave
+    /// The decision shown was overtaken (`409 source_changed`): claimed
+    /// again for a fresh one, nothing approved.
+    case claimAgain
+}
+
+/// What the App supplies to a connect: the progress report once its sheet is
+/// on screen, the page's signed approval for exactly the frozen decision,
+/// and the consent over the claim's link.
+struct HealthLinkHooks {
+    let presented: @MainActor () -> Void
+    let approval: @MainActor (_ displayID: String) async -> HealthPageAnswer?
+    /// Sent only if the request, its lease and the proof are all still open.
+    let consent: @MainActor (_ approval: HealthPageApproval) async -> DeviceConsentOutcome
+    /// The claim's own link and account are still the current ones.
+    let isOpen: @MainActor () -> Bool
+}
+
+/// The first of several results for a continuation; later ones are ignored.
+@MainActor
+private final class FirstResult<T> {
+    private var continuation: CheckedContinuation<T?, Never>?
+    init(_ continuation: CheckedContinuation<T?, Never>) { self.continuation = continuation }
+    func finish(_ value: T?) {
+        continuation?.resume(returning: value)
+        continuation = nil
+    }
 }
 
 /// One live setup owns its deadline and every late callback. This is not a
@@ -284,7 +386,22 @@ final class HealthSyncCoordinator: ObservableObject {
 
     func dismissNotice() { notice = nil }
 
+    /// A consent sheet is up or a connection is being made: no other decision
+    /// is put in front of the person meanwhile.
+    var consentInProgress: Bool { consent != nil || connecting != nil }
+
+    /// The sheet of a claim over the device link is on screen: reported once.
+    private var consentShown: (() -> Void)?
+
+    /// The consent host's sheet appeared for `id`.
+    func consentAppeared(id: UUID) {
+        guard consent?.id == id, let shown = consentShown else { return }
+        consentShown = nil
+        shown()
+    }
+
     func answerConsent(_ allowed: Bool, afterDismissal: Bool = false) {
+        consentShown = nil
         if allowed, let attempt = connectionAttempt { startConnectionDeadline(attempt) }
         if allowed, afterDismissal, let consent {
             approvedConsentID = consent.id
@@ -355,11 +472,15 @@ final class HealthSyncCoordinator: ObservableObject {
                 guard protectedDataAvailable() else { return }
                 startupBindingUntrusted = false
             }
+            HealthConsentJournal.clear(in: directory)
             _ = beginCleanup(unregister: true)
         case .authorizationUnavailable:
             guard !cleanupPending else { return }
-            if connecting != nil, connectionAttempt?.preservesConnection != true { _ = beginCleanup(unregister: true) }
-            else { pauseAuthority() }
+            // A consent over the device link only pauses: what is here (its
+            // credentials, queued uploads, sync state) survives.
+            if connecting != nil, connectionAttempt?.preservesConnection != true, linkConnectingID == nil {
+                _ = beginCleanup(unregister: true)
+            } else { pauseAuthority() }
         case .authenticated(let accountID, let instances):
             if startupBindingUntrusted {
                 guard protectedDataAvailable() else { return }
@@ -416,9 +537,15 @@ final class HealthSyncCoordinator: ObservableObject {
         }
     }
 
+    /// The `health.connect` over the device link that is under way (its
+    /// attempt): only its owner retires the marker.
+    private var linkConnectingID: UUID?
+
     private func pauseAuthority() {
         authorizationPaused = true
         epoch = UUID()
+        // An interrupted link consent ends its sheet; its work finds the epoch gone.
+        if linkConnectingID != nil { answerConsent(false) }
         if let attempt = connectionAttempt, attempt.preservesConnection {
             // An interrupted expansion retires only its foreground attempt.
             // Existing credentials, approval intent and durable uploads survive.
@@ -800,7 +927,10 @@ final class HealthSyncCoordinator: ObservableObject {
         retryTask = nil
     }
 
-    func logout() async { await stopLocal(unregister: true) }
+    func logout() async {
+        HealthConsentJournal.clear(in: directory)
+        await stopLocal(unregister: true)
+    }
 
     // MARK: Binding ticket (the Devices page's proof)
 
@@ -826,8 +956,8 @@ final class HealthSyncCoordinator: ObservableObject {
     /// disconnects, suspends or delays Health; sync's own requests
     /// discover a revocation.
     func bindingTicket(accountID: String, instanceID: String, origin: String) async -> String? {
-        guard foreground, !authorizationPaused, let identity = authorizedIdentity, !delisted(identity),
-              identity.accountID == accountID, identity.instanceID == instanceID, identity.origin == origin,
+        guard foreground, !authorizationPaused, let identity = authorizedIdentity, !identity.isLinkOnly,
+              !delisted(identity), identity.accountID == accountID, identity.instanceID == instanceID, identity.origin == origin,
               !bindingTicketUnsupported.contains(origin) else { return nil }
         if let notBefore = bindingTicketNotBefore, notBefore > now() { return nil }
         bindingTicketNotBefore = now().addingTimeInterval(30)
@@ -1423,8 +1553,9 @@ final class HealthSyncCoordinator: ObservableObject {
 
     private func request(_ method: String, _ path: String, _ body: [String: Any]? = nil) async throws -> [String: Any] {
         guard let identity else { throw HealthSyncError.code("not_connected") }
-        // The legacy device paths are never used once on the device link.
-        guard !isOnLink else { throw HealthSyncError.code("not_connected") }
+        // The legacy device paths are never used once on the device link, nor
+        // by a device that only ever had one.
+        guard !isOnLink, !identity.isLinkOnly else { throw HealthSyncError.code("not_connected") }
         try requireAccount()
         if let retryAfter, retryAfter > now() {
             throw HealthSyncError.http(503, "retry_later", retryAfter.timeIntervalSince(now()))
@@ -1478,7 +1609,8 @@ final class HealthSyncCoordinator: ObservableObject {
     }
 
     private func revoke(_ captured: HealthDeviceIdentity) async {
-        guard !linkAdoptedDeviceIDs.contains(captured.deviceID) else { return }
+        // A link-only device has no legacy bearer to revoke.
+        guard !captured.isLinkOnly, !linkAdoptedDeviceIDs.contains(captured.deviceID) else { return }
         _ = try? await client.request(origin: captured.origin, credential: captured.credential,
             method: "DELETE", path: "/api/mobile/device/v1/", body: nil)
     }
@@ -1493,6 +1625,7 @@ final class HealthSyncCoordinator: ObservableObject {
         let old = capturedIdentity ?? identity ?? (try? credentials.load())
         // A device a link adopted has no legacy authority left to revoke:
         // its bearer never goes to the legacy paths again.
+        if let old, old.isLinkOnly { linkAdoptedDeviceIDs.insert(old.deviceID) }
         if let old {
             let durable = store ?? (try? HealthDeviceStore(directory: directory))
             // On a link, or unknown with the channel announced: no legacy
@@ -1997,7 +2130,10 @@ final class HealthSyncCoordinator: ObservableObject {
     /// with a grant and the adoption's reconciliation done.
     private var channelAllowsWork: Bool {
         guard let state = store?.state, state.channelLink != nil else { return true }
+        // A grant with no scope approved under it (a link-only device whose
+        // consent's reply was lost) reads nothing until its next approval.
         return !channelHeld && state.channelGrant != nil && state.channelReconcilePending != true
+            && state.confirmedMetrics?.isEmpty != true
     }
 
     /// The one authority for Health's data on the device link, checked at
@@ -2030,7 +2166,7 @@ final class HealthSyncCoordinator: ObservableObject {
               let store = store ?? (try? HealthDeviceStore(directory: directory)),
               !store.state.cleanupPending, store.state.channelLink == nil,
               let saved = (try? credentials.load()) ?? nil,
-              saved.accountID == accountID, saved.instanceID == instanceID, saved.origin == origin,
+              !saved.isLinkOnly, saved.accountID == accountID, saved.instanceID == instanceID, saved.origin == origin,
               currentAccountID == accountID, store.state.committedDeviceID == saved.deviceID, bindingMatches(saved)
         else {
             return nil
@@ -2067,7 +2203,7 @@ final class HealthSyncCoordinator: ObservableObject {
     func linkAdoption(accountID: String, instanceID: String, origin: String) -> DeviceLinkAdoption {
         let saved: HealthDeviceIdentity?
         do { saved = try credentials.load() } catch { return .blocked }
-        guard let saved, saved.accountID == accountID, saved.instanceID == instanceID else { return .none }
+        guard let saved, !saved.isLinkOnly, saved.accountID == accountID, saved.instanceID == instanceID else { return .none }
         if let store = store ?? (try? HealthDeviceStore(directory: directory)), store.state.channelLink != nil {
             return .none
         }
@@ -2223,6 +2359,447 @@ final class HealthSyncCoordinator: ObservableObject {
         // queued; history waits for it.
         if store.state.channelFreshWindowOwed == true { startOwedFreshWindow(store) }
         return true
+    }
+
+    // MARK: Health requests on the device link (#4510 D7, part b)
+
+    /// The status-only receipt of a failed request.
+    static func failedReceipt(_ metrics: [String], code: String) -> [String: Any] {
+        ["outcome": "failed", "result": ["metrics": Dictionary(uniqueKeysWithValues: metrics.map { ($0, code) })],
+         "error": ["code": code]]
+    }
+
+    /// A phone error the receipt grammar knows.
+    private static func phoneCode(_ error: Error) -> String {
+        let code = safeCode(error)
+        return code == "contract_unsupported" ? "internal" : code
+    }
+
+    private static func receipt(from result: HealthPendingResult) -> [String: Any] {
+        var body: [String: Any] = ["outcome": result.outcome, "result": ["metrics": result.states]]
+        if let error = result.error { body["error"] = ["code": error] }
+        return body
+    }
+
+    /// One read of Health's device: its store and its identity. Throws when
+    /// either cannot be read, so an inconclusive read is never taken for an
+    /// absent device.
+    private func deviceSnapshot() throws -> (store: HealthDeviceStore, saved: HealthDeviceIdentity?) {
+        (try store ?? HealthDeviceStore(directory: directory), try credentials.load())
+    }
+
+    /// Health's device on this request's link in `snapshot`: the store and the
+    /// identity (this account's, this instance's, this origin's, bound to this
+    /// App's data store). nil when there is none.
+    private func linkedDevice(
+        for request: HealthLinkRequest, in snapshot: (store: HealthDeviceStore, saved: HealthDeviceIdentity?)
+    ) -> (store: HealthDeviceStore, saved: HealthDeviceIdentity)? {
+        guard !snapshot.store.state.cleanupPending, snapshot.store.state.channelLink == request.link,
+              let saved = snapshot.saved, saved.accountID == request.accountID,
+              saved.instanceID == request.instanceID, saved.origin == request.origin,
+              snapshot.store.state.committedDeviceID == saved.deviceID, bindingMatches(saved)
+        else {
+            return nil
+        }
+        return (snapshot.store, saved)
+    }
+
+    /// The request's recent window queued, sent and acknowledged, or not yet.
+    /// Re-entrant: a request this phone already worked on answers from its
+    /// record (a relaunch, the lease claimed again). Success needs the ACK of
+    /// the requested recent window for this grant, so a receipt is only ever
+    /// built from an entry whose upload is no longer queued.
+    private func finishOnLink(_ request: HealthLinkRequest, token: UUID) async -> HealthLinkOutcome {
+        guard let store, epoch == token else { return .leave }
+        do {
+            if var previous = store.state.completed[request.id] {
+                previous.claimToken = request.leaseToken
+                previous.acknowledged = false
+                try store.update { $0.completed[request.id] = previous }
+                if !previous.ready { _ = try await synchronize(requestID: request.id) }
+                try requireCurrent(token)
+                try await drainUploads()
+                if let uploadID = store.state.completed[request.id]?.uploadID { try await waitForUpload(uploadID) }
+            }
+        } catch {
+            guard epoch == token else { return .leave }
+            await handle(error, expectedEpoch: token)
+            failReservation(request, store: store, error: error)
+        }
+        guard epoch == token, let result = store.state.completed[request.id], result.ready, result.uploadID == nil
+        else {
+            return .leave
+        }
+        return .receipt(Self.receipt(from: result))
+    }
+
+    /// A request that could not even queue its window reads failed, once.
+    private func failReservation(_ request: HealthLinkRequest, store: HealthDeviceStore, error: Error) {
+        guard let result = store.state.completed[request.id], !result.ready, result.uploadID == nil else { return }
+        let code = Self.phoneCode(error)
+        try? store.update {
+            $0.completed[request.id] = HealthPendingResult(
+                id: request.id, claimToken: request.leaseToken, outcome: "failed",
+                states: Dictionary(uniqueKeysWithValues: request.metrics.map { ($0, code) }), error: code,
+                uploadID: nil, ready: true
+            )
+        }
+    }
+
+    /// The receipt reached the request loop, which keeps it until its
+    /// instance has it.
+    func receiptKept(requestID: String) {
+        try? store?.update { $0.completed[requestID]?.acknowledged = true }
+    }
+
+    private func reservation(_ request: HealthLinkRequest) -> HealthPendingResult {
+        HealthPendingResult(
+            id: request.id, claimToken: request.leaseToken, outcome: "failed",
+            states: Dictionary(uniqueKeysWithValues: request.metrics.map { ($0, "internal") }), error: "internal",
+            uploadID: nil
+        )
+    }
+
+    /// `health.refresh` on the link: a fresh recent window of the requested
+    /// metrics (within the active grant), receipted once it is acknowledged.
+    func refreshOnLink(_ request: HealthLinkRequest) async -> HealthLinkOutcome {
+        guard request.operation == .healthRefresh, connecting == nil, !cleanupPending, !startupBindingUntrusted,
+              currentAccountID == request.accountID, let store, store.state.channelLink == request.link,
+              let identity = authorizedIdentity, identity.deviceID == store.state.committedDeviceID,
+              let grant = currentGrantID, linkAuthorizes(grant: grant),
+              Set(request.metrics).isSubset(of: Set(confirmedMetrics))
+        else {
+            return .leave
+        }
+        let token = epoch
+        if store.state.completed[request.id] == nil {
+            do { try store.update { $0.completed[request.id] = reservation(request) } } catch { return .leave }
+            do { _ = try await synchronize(requestID: request.id) } catch {
+                guard epoch == token else { return .leave }
+                await handle(error, expectedEpoch: token)
+                failReservation(request, store: store, error: error)
+            }
+        }
+        return await finishOnLink(request, token: token)
+    }
+
+    /// `health.connect` on the link. In order: the sheet (its `display_id`
+    /// frozen), the system's Health authorization for the request, the
+    /// page's signed approval for exactly that frozen decision, the consent
+    /// journaled, the consent over the link, then (with its grant) the recent
+    /// window. Nothing is approved until the instance consumed the approval; a
+    /// refusal or an overtaken decision leaves no device behind that this call
+    /// made, and a device that was already there is never replaced before the
+    /// grant for the new one is in hand. A reply that is lost is recovered by
+    /// claiming the request again: no manifest ever takes up a scope.
+    func connectOnLink(_ request: HealthLinkRequest, hooks: HealthLinkHooks) async -> HealthLinkOutcome {
+        guard request.operation == .healthConnect, let displayID = request.displayID,
+              connecting == nil, connectionAttempt == nil, consent == nil, !cleanupPending, !startupBindingUntrusted,
+              let binding = websiteDataStoreIDProvider?(), let target = targetProvider?(),
+              currentAccountID == target.accountID, target.accountID == request.accountID,
+              target.instanceID == request.instanceID, target.origin == request.origin,
+              request.expiresAt > now()
+        else {
+            return .leave
+        }
+        // What is here, read once: an unreadable device decides nothing. A
+        // legacy device of this very instance that no link adopted is
+        // adoption's to settle first: no sheet, nothing replaces it here.
+        guard let early = try? deviceSnapshot() else { return .leave }
+        if let saved = early.saved, saved.accountID == request.accountID, saved.instanceID == request.instanceID,
+           early.store.state.channelLink == nil {
+            return .leave
+        }
+        // A request this phone already carried out answers from its record.
+        if let kept = linkedDevice(for: request, in: early), kept.store.state.completed[request.id] != nil,
+           kept.store.state.channelGrant != nil {
+            return await resumeOnLink(request, device: kept)
+        }
+        let attempt = UUID()
+        connecting = attempt
+        linkConnectingID = attempt
+        defer {
+            if linkConnectingID == attempt { linkConnectingID = nil }
+            if connecting == attempt { connecting = nil }
+            resumeAuthorizedConnection()
+        }
+        var token = epoch
+        func current() -> Bool {
+            epoch == token && targetProvider?() == target && currentAccountID == target.accountID
+        }
+        // The failure the person is told about, after they allowed.
+        func failed() { notice = "health.connection_failed" }
+        // 1. The sheet. The decision it shows is the one the approval is for.
+        // It withdraws itself when the request or its lease ends.
+        let sheet = HealthConsentRequest(
+            target: target, metrics: request.metrics, displayID: displayID,
+            replacesName: HealthConsentRequest.safeReplacesName(request.replacesName)
+        )
+        var withdrawn = false
+        let timer = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(max(0, request.expiresAt.timeIntervalSince(self?.now() ?? Date()))))
+            // Still waiting for the answer: the sheet is up, or allowed and not
+            // yet dismissed.
+            guard !Task.isCancelled, let self,
+                  self.consent?.id == sheet.id || self.approvedConsentID == sheet.id else { return }
+            withdrawn = true
+            self.answerConsent(false)
+        }
+        let approved = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+            consentContinuation = continuation
+            consentShown = hooks.presented
+            consent = sheet
+        }
+        timer.cancel()
+        guard current(), !withdrawn else { return .leave }
+        guard approved else {
+            return .receipt(Self.failedReceipt(request.metrics, code: "user_declined"))
+        }
+        let frozen = sheet.displayID ?? displayID
+        // 2. The system's authorization (not evidence that reads were granted),
+        // within the request's own time: a system sheet left unanswered
+        // releases this connect when the request ends, and what the system
+        // answers later is ignored.
+        var deadline: Task<Void, Never>?
+        let authorization: Result<Void, Error>? = await withCheckedContinuation { continuation in
+            let first = FirstResult(continuation)
+            Task { @MainActor [reader] in
+                // Configured and asked in one turn: no other work can
+                // reconfigure the shared reader in between.
+                reader.configure(metrics: request.metrics)
+                do {
+                    try await reader.authorize()
+                    first.finish(.success(()))
+                } catch {
+                    first.finish(.failure(error))
+                }
+            }
+            deadline = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(max(0, request.expiresAt.timeIntervalSince(self?.now() ?? Date()))))
+                first.finish(nil)
+            }
+        }
+        deadline?.cancel()
+        reader.configure(metrics: confirmedMetrics)
+        guard current(), let authorization else { return .leave }
+        if case .failure(let error) = authorization {
+            failed()
+            return .receipt(Self.failedReceipt(request.metrics, code: Self.phoneCode(error)))
+        }
+        // 3. The page's signed approval of the frozen decision.
+        guard let pageAnswer = await hooks.approval(frozen), current() else {
+            if current() { failed() }
+            return .leave
+        }
+        let page: HealthPageApproval
+        switch pageAnswer {
+        case .approval(let value):
+            page = value
+        case .sourceChanged:
+            // The decision shown was overtaken before any approval was issued:
+            // nothing was approved, and the exact request is claimed again.
+            return .claimAgain
+        }
+        guard page.expiresAt > now(), request.expiresAt > now() else {
+            failed()
+            return .leave
+        }
+        // 4. What is here, from one read of the store and one of the identity:
+        // an unreadable one decides nothing. Health's device on this link is
+        // kept. With no Health device at all, a link-only one is made now (the
+        // store first, then the identity). A different device is left alone
+        // until the grant for this one is in hand: nothing is replaced on a
+        // consent that may be refused.
+        let snapshot: (store: HealthDeviceStore, saved: HealthDeviceIdentity?)
+        do { snapshot = try deviceSnapshot() } catch { return .leave }
+        var created = false
+        var replacing = false
+        var device: (store: HealthDeviceStore, saved: HealthDeviceIdentity)?
+        if let kept = linkedDevice(for: request, in: snapshot) {
+            device = kept
+            store = kept.store
+        } else if snapshot.saved != nil || snapshot.store.state.committedDeviceID != nil {
+            replacing = true
+        } else {
+            do {
+                device = try makeLinkOnlyDevice(request, target: target, binding: binding, confirmed: [], grant: nil)
+                created = true
+            } catch {
+                failed()
+                return .leave
+            }
+        }
+        let priorGrant = device?.store.state.channelGrant
+        // The consent's reply is applied only if this approval still owns the
+        // device: the same epoch, the claim's own link and account, and the
+        // device's link and grant as they were when it was journaled.
+        func ownsConsent() -> Bool {
+            guard current(), hooks.isOpen() else { return false }
+            guard let device else { return true }
+            return store === device.store && device.store.state.channelLink == request.link
+                && device.store.state.channelGrant == priorGrant
+        }
+        // What this call made is undone when the instance refuses it; false
+        // when that could not be completed (nothing is then claimed again).
+        func undo() async -> Bool {
+            HealthConsentJournal.clear(in: directory)
+            guard created else { return true }
+            await stopLocal(unregister: false, expectedEpoch: token)
+            return !cleanupPending
+        }
+        // 5. The consent journaled, then sent over the link while the proof,
+        // the lease and the request are all still open.
+        do {
+            try HealthConsentJournal(
+                requestID: request.id, metrics: request.metrics, link: request.link, priorGrant: priorGrant
+            ).write(in: directory)
+        } catch {
+            _ = await undo()
+            failed()
+            return .leave
+        }
+        guard page.expiresAt > now() else {
+            _ = await undo()
+            failed()
+            return .leave
+        }
+        let answer = await hooks.consent(page)
+        guard ownsConsent() else { return .leave }
+        let grantID: String
+        switch answer {
+        case .granted(let grant):
+            grantID = grant
+        case .sourceChanged:
+            return await undo() ? .claimAgain : .leave
+        case .linkChanged, .refused, .notSent:
+            _ = await undo()
+            failed()
+            return .leave
+        case .unavailable:
+            // Journaled, and recovered by claiming the request again.
+            return .leave
+        }
+        // 6. Granted: the approved scope, the grant and the request's record
+        // are one write; nothing is widened from what the instance reports. A
+        // scope belongs to the grant it was approved under: another
+        // incarnation's is no base for this one beyond what the instance still
+        // confirms, nor is its queued backfill.
+        // The most of the old scope that can stand is what the instance still
+        // confirms for this phone (the claim's `confirmed_metrics`): a grant
+        // retired or re-issued meanwhile, cached locally or not, confirms none.
+        var before: [String] = []
+        if let device, device.store.state.channelGrant != nil {
+            let old = device.store.state.confirmedMetrics ?? HealthQueryWindow.legacyMetrics
+            before = old.filter { request.confirmedMetrics.contains($0) }
+        }
+        let confirmed = HealthQueryWindow.metrics.filter { before.contains($0) || request.metrics.contains($0) }
+        let added = confirmed.filter { !before.contains($0) }
+        if replacing {
+            // The device that was here goes now, locally (it has no legacy
+            // bearer to revoke on this path), and the link-only one takes its place.
+            token = beginCleanup(unregister: false)
+            connecting = attempt
+            await cleanupTask?.value
+            guard current(), hooks.isOpen(), !cleanupPending else { return .leave }
+            do {
+                device = try makeLinkOnlyDevice(
+                    request, target: target, binding: binding, confirmed: confirmed, grant: grantID
+                )
+            } catch {
+                failed()
+                return .leave
+            }
+        }
+        guard let device else { return .leave }
+        do {
+            try device.store.update {
+                $0.confirmedMetrics = confirmed
+                $0.backfillMetrics = Array(Set(($0.backfillMetrics ?? []).filter { confirmed.contains($0) } + added)).sorted()
+                $0.channelGrant = grantID
+                $0.suspended = false
+                $0.completed[request.id] = reservation(request)
+            }
+        } catch {
+            return .leave
+        }
+        HealthConsentJournal.clear(in: directory)
+        store = device.store
+        identity = device.saved
+        authorizationPaused = false
+        firstSyncHelpDeviceID = device.saved.deviceID
+        uploader.reconnect()
+        currentGrantID = grantID
+        reader.configure(metrics: confirmed)
+        // The grant first, then its manifest (history frontier), then the
+        // recent window; observers after it, so their registration wakes
+        // cannot queue ahead of it.
+        channelFrontierDue = true
+        let manifested = await onChannelManifestDue?() == true
+        channelFrontierDue = false
+        guard epoch == token else { return .leave }
+        guard manifested else {
+            // The manifest is retried by convergence; the observers do not
+            // wait for it.
+            if device.store.state.suspended != true { await registerObservers() }
+            markManifestDue()
+            requestConvergence()
+            return .leave
+        }
+        do { try await startRecentFirstSync(requestID: request.id) }
+        catch {
+            guard epoch == token else { return .leave }
+            await handle(error, expectedEpoch: token)
+            failReservation(request, store: device.store, error: error)
+        }
+        guard epoch == token else { return .leave }
+        if device.store.state.suspended != true { await registerObservers() }
+        requestConvergence()
+        return await finishOnLink(request, token: token)
+    }
+
+    /// A link-only device for this request's link: its store written first,
+    /// then its identity (so one is never left without the other's link). Both
+    /// or neither: a failure part-way removes what was written.
+    /// `grant` and `confirmed` are set when the grant is already in hand.
+    private func makeLinkOnlyDevice(
+        _ request: HealthLinkRequest, target: HealthConnectionTarget, binding: UUID,
+        confirmed: [String], grant: String?
+    ) throws -> (store: HealthDeviceStore, saved: HealthDeviceIdentity) {
+        let installation = try credentials.installationID()
+        let fresh = try HealthDeviceStore(directory: directory)
+        do {
+            try fresh.update {
+                $0 = HealthSyncState()
+                $0.confirmedMetrics = confirmed
+                $0.committedDeviceID = request.deviceID
+                $0.channelLink = request.link
+                $0.channelGrant = grant
+            }
+            let saved = HealthDeviceIdentity.linkOnly(
+                installationID: installation, accountID: target.accountID, instanceID: target.instanceID,
+                instanceName: target.name, origin: target.origin, deviceID: request.deviceID,
+                websiteDataStoreID: binding
+            )
+            try credentials.save(saved)
+            store = fresh
+            return (fresh, saved)
+        } catch {
+            try? fresh.clear()
+            throw error
+        }
+    }
+
+    /// A connect this phone already took to its grant: its recent window's
+    /// record answers, and a window not yet queued is read now.
+    private func resumeOnLink(
+        _ request: HealthLinkRequest, device: (store: HealthDeviceStore, saved: HealthDeviceIdentity)
+    ) async -> HealthLinkOutcome {
+        guard connecting == nil, currentGrantID != nil, store === device.store, identity != nil,
+              linkAuthorizes(grant: currentGrantID)
+        else {
+            return .leave
+        }
+        return await finishOnLink(request, token: epoch)
     }
 
     private static func validID(_ id: String) -> Bool {

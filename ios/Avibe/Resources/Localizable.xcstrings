@@ -372,6 +372,22 @@
         }
       }
     },
+    "health.replaces" : {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This replaces %@ as the Health source for this Avibe."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "将替换「%@」，成为这个 Avibe 的健康数据来源。"
+          }
+        }
+      }
+    },
     "health.access_summary" : {
       "extractionState" : "manual",
       "localizations": {

@@ -67,6 +67,11 @@ final class HealthDeviceClient: NSObject, HealthDeviceRequesting, URLSessionTask
             case .unavailable: throw HealthSyncError.code("link_unavailable")
             }
         }
+        // A link-only device has no legacy bearer: nothing goes to the legacy
+        // paths, whatever the link provider said.
+        if let credential, HealthDeviceIdentity.isLinkOnly(credential: credential) {
+            throw HealthSyncError.code("link_unavailable")
+        }
         var request = URLRequest(url: try Self.url(origin: origin, path: path))
         request.httpMethod = method
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -240,6 +245,7 @@ final class HealthBackgroundUploader: NSObject, HealthUploading, URLSessionDataD
     }
 
     private static func legacyRequest(_ identity: HealthDeviceIdentity) throws -> URLRequest {
+        guard !identity.isLinkOnly else { throw HealthSyncError.code("link_unavailable") }
         var request = URLRequest(url: try HealthDeviceClient.url(origin: identity.origin,
                                                                  path: "/api/mobile/device/v1/health/days"))
         request.httpMethod = "PUT"
