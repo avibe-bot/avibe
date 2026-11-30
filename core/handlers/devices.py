@@ -14,6 +14,7 @@ from core.mobile_health_contract import MobileError, metrics, object_fields, tex
 from storage import device_channel_registry as registry
 from storage.db import get_cached_sqlite_engine
 from storage.mobile_store import MobileStore, mobile_store_path
+from vibe.connection_settings import suspend_elapsed
 from vibe.account_session_revoke import pairing_epoch
 from vibe.binding_admission import reset_intent_path
 from vibe.remote_access import device_binding
@@ -60,10 +61,6 @@ def _scope_write(expected, *, callback=False):
         yield db
 
 
-class LiveOwnerUnavailable(MobileError):
-    """Only an unavailable live GET; never a registry, grant, or local fence refusal."""
-
-
 @contextmanager
 def _live_transaction(*, callback=False):
     _enabled()
@@ -71,13 +68,8 @@ def _live_transaction(*, callback=False):
     expected = _scope(config)
     with _scope_write(expected) as db:
         ticket = registry.reserve_observation(db, expected[1], expected[0])
-    started = time.monotonic()
-    try:
-        observed = live_owner(config)
-    except MobileError as exc:
-        if exc.status == 503 and (exc.details or {}).get('reason') == 'cloud_unavailable':
-            raise LiveOwnerUnavailable(exc.code, exc.status, details=exc.details) from None
-        raise
+    started = suspend_elapsed()
+    observed = live_owner(config)
     if not observed.get('owner_subject') or observed['id'] != expected[0]:
         raise MobileError('instance_not_eligible', 403)
     owner = registry.Owner(expected[1], expected[0], observed['owner_subject'], expected[2])
@@ -88,9 +80,9 @@ def _live_transaction(*, callback=False):
         # Refuse only after the observation transaction commits its revocations.
         raise MobileError('instance_eligibility_unavailable', 503)
     with _scope_write(expected, callback=callback) as db:
-        if not registry.observation_current(db, owner, ticket) or not 0 <= time.monotonic() - started < 180:
+        if not registry.observation_current(db, owner, ticket) or not 0 <= suspend_elapsed() - started < 180:
             raise MobileError('instance_eligibility_unavailable', 503)
-        yield db, owner, int(time.time())
+        yield db, owner, int(time.time()), started
 
 
 def run_with_output(write, command, *args, **kwargs):
@@ -161,7 +153,7 @@ def issue_link(viewer, instance, data):
         raise MobileError('instance_not_eligible', 403)
     with _preflight_read() as db:
         registry.issuer(db, binding, subject, sid, int(time.time()))
-    with _live_transaction() as (db, owner, now):
+    with _live_transaction() as (db, owner, now, _):
         if expected != (owner.instance, owner.binding, owner.pairing_epoch):
             raise MobileError('instance_not_eligible', 403)
         return registry.issue(db, owner, subject, sid, now, challenge=data['challenge'], rotate='mode' in data)
@@ -178,7 +170,7 @@ def redeem_link(data, prior):
         from core.handlers.device_health_transaction import live_writer
         with live_writer() as w:
             return w.adopt(data['code'], data['credential'], prior)
-    with _live_transaction() as (db, owner, now):
+    with _live_transaction() as (db, owner, now, _):
         return registry.redeem(db, owner, data['code'], data['credential'], prior, now)
 
 
@@ -196,13 +188,13 @@ def report_manifest(token, data):
     from storage import mobile_health_history
     manifest = wire.manifest(data)
     w = None
-    with _live_transaction() as (db, owner, now):
+    with _live_transaction() as (db, owner, now, started):
         row = registry.known_device(db, token, now)
         registry.require_pairing(row, owner)
         result = {'device_channel': 1, 'device_id': row['device_id'], 'link_epoch': row['epoch'],
                   'accepted_at': datetime.fromtimestamp(now, timezone.utc).isoformat()}
         if row['grant_id'] is not None:
-            with private_writer(db, owner) as w:
+            with private_writer(db, owner, started=started, token=token) as w:
                 try:
                     grant, _, _ = w.recover(token, row['grant_id'])
                 except MobileError as exc:
@@ -215,7 +207,7 @@ def report_manifest(token, data):
         db.execute(registry.links.update().where(registry.scoped(registry.links, owner, row['device_id'], link_subject=row['subject']),
             registry.links.c.epoch == row['epoch'], registry.links.c.pairing_epoch == owner.pairing_epoch,
             registry.links.c.credential_hash == row['credential_hash']).values(
-            manifest=json.dumps(manifest, separators=(',', ':')), last_seen=now))
+            manifest=json.dumps(manifest, separators=(',', ':')), **({'last_seen':now} if w is None else {})))
     if w and w.work_changed:
         changed()
     return result

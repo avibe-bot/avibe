@@ -14,7 +14,7 @@ from core.handlers.device_health_transaction import live_writer
 from core.mobile_health_contract import METRICS, MobileError
 from storage import device_request_store as queue
 from storage.db import get_cached_sqlite_engine
-from storage.mobile_store import MobileStore, owner_unavailable
+from storage.mobile_store import MobileStore
 from storage.models import agent_runs, agent_sessions
 from tests.device_channel_fixture import accept_instance_account, enable_channel
 from tests.test_device_health_cleanup import install  # noqa: F401
@@ -22,7 +22,7 @@ from tests.test_device_health_consent import phones  # noqa: F401
 from tests.test_device_health_publication import index, legacy_phone
 from tests.test_instance_device_registry import ORIGIN, client, csrf_headers, login
 from tests.test_mobile_health import upload_payload
-from vibe import ui_device_channel_routes as routes, ui_server
+from vibe import permissions, ui_device_channel_routes as routes, ui_server
 
 POLL = {'wait_seconds': 0, 'allow_create': True, 'exclude': []}
 MANIFEST = dict(contract=1, app_version='1', os_version='1', timezone='UTC', capabilities={'health': 'available'})
@@ -113,6 +113,8 @@ def test_signed_partial_consent_first_manifest_and_exact_legacy_receipt(delivery
     assert post(routes.PROGRESS_PATH, {**scope, 'phase':'waiting_for_user'}).json() == {'state':'waiting_for_user'}
     assert post(routes.RESULT_PATH, receipt).json() == {'state':'done'}
     assert post(routes.RESULT_PATH, receipt).json() == {'state':'done'}
+    out_of_scope = result(claim, {'outcome':'succeeded', 'result':{'metrics':{'sleep':'empty'}}})
+    assert post(routes.RESULT_PATH, out_of_scope).json()['code'] == 'invalid_payload'
     conflict = result(claim, {'outcome':'failed', 'error':{'code':'internal'}})
     assert post(routes.RESULT_PATH, conflict).json()['code'] == 'receipt_conflict'
     tasks = scheduled_tasks.TaskExecutionStore()
@@ -180,8 +182,8 @@ def test_mixed_poll_reselects_cancellation_after_failed_live_get(delivery, monke
     held, = schedule.claim_once(p.token, {**POLL,'request_id':item})['requests']
     fresh = devices.create_request(ctx, 'alarm.create', args('New'))['request']['id']
     def unavailable(_):
-        raise owner_unavailable('cloud_unavailable')
-    monkeypatch.setattr(devices, 'live_owner', unavailable)
+        raise permissions.PermissionsUnavailableError('fixture outage')
+    monkeypatch.setattr(permissions, '_get_current_permissions', unavailable)
     with pytest.raises(MobileError, match='instance_eligibility_unavailable'):
         schedule.claim_once(p.token, {**POLL, 'request_id':health})
     with store.transaction(read_only=True) as db:
@@ -190,13 +192,55 @@ def test_mixed_poll_reselects_cancellation_after_failed_live_get(delivery, monke
     def outage(_):
         # The GET holds no writer. New cancellation outranks the existing create.
         seen.append(devices.cancel_item(ctx, 'alarm', item)['request']['id'])
-        raise owner_unavailable('cloud_unavailable')
-    monkeypatch.setattr(devices, 'live_owner', outage)
+        raise permissions.PermissionsUnavailableError('fixture outage')
+    monkeypatch.setattr(permissions, '_get_current_permissions', outage)
     claim, = schedule.claim_once(p.token, {**POLL,'exclude':[held['lease_token']]})['requests']
     assert seen == [claim['id']] and claim['operation'] == 'alarm.cancel'
     with store.transaction(read_only=True) as db:
         req = queue.lookup(db,p.epoch,health)
         assert req['lease_token'] is None and req['state'] == 'waiting_for_device'
+
+
+@pytest.mark.parametrize('denial', [permissions.PermissionsBackendError(403, {}),
+                                    permissions.PermissionsInvalidResponseError('invalid projection')])
+def test_contrary_live_answer_never_uses_surviving_schedule_proof(delivery, monkeypatch, denial):
+    from tests.test_device_instance_pool import args
+    store, p, _ = delivery
+    devices.report_manifest(p.token, {**MANIFEST, 'capabilities':{'alarm':'authorized','health':'available'}})
+    p.enqueue()
+    ctx = schedule.Invocation(None, schedule.instance_owner_context())
+    alarm = devices.create_request(ctx, 'alarm.create', args('Waiting'))['request']['id']
+    def refused(_):
+        raise denial
+    monkeypatch.setattr(permissions, '_get_current_permissions', refused)
+    monkeypatch.setattr(permissions, '_observe_health_owner', lambda _: None)  # optional invalidation missed
+    with pytest.raises(MobileError, match='instance_eligibility_unavailable'):
+        schedule.claim_once(p.token, POLL)
+    with store.transaction(read_only=True) as db:
+        assert queue.lookup(db,p.epoch,alarm)['lease_token'] is None
+
+
+def test_only_the_owning_family_expires_work_and_a_changed_head_is_not_spent(delivery):
+    from tests.test_device_instance_pool import args
+    store, p, _ = delivery
+    devices.report_manifest(p.token, {**MANIFEST, 'capabilities':{'alarm':'authorized','health':'available'}})
+    ctx = schedule.Invocation(None, schedule.instance_owner_context())
+    old = devices.create_request(ctx, 'alarm.create', args('Earlier'))['request']['id']
+    rid = p.enqueue()
+    tail = devices.create_request(ctx, 'alarm.create', args('Later'))['request']['id']
+    with store.transaction() as db:
+        queue.update_request(db,queue.lookup(db,p.epoch,old),'deadline=?',(time.time()-1,))
+    # Enqueue and exact Health claim both leave the due alarm unchanged.
+    second = p.enqueue()
+    claim, = schedule.claim_once(p.token, {**POLL,'request_id':second})['requests']
+    with store.transaction(read_only=True) as db:
+        assert queue.lookup(db,p.epoch,old)['state'] == 'waiting_for_device'
+    options = {**POLL, 'exclude':[claim['lease_token']]}
+    assert schedule.claim_once(p.token, options) == {'requests':[]}
+    with store.transaction(read_only=True) as db:
+        assert queue.lookup(db,p.epoch,old)['state'] == 'expired'
+        assert queue.lookup(db,p.epoch,tail)['lease_token'] is None
+    assert schedule.claim_once(p.token, options)['requests'][0]['id'] == rid
 
 
 def test_parked_poll_observes_only_committed_enqueue(delivery, monkeypatch):
@@ -243,6 +287,76 @@ def test_restart_reconciles_covered_sibling_before_its_deadline(delivery, archiv
         after = queue.lookup(db,p.epoch,sibling)
         assert (after['operation'], after['state'], after['reason'], after['receipt'], after['callback_run'], after['continuation']) == (
             'health.connect', 'canceled', 'already_connected', None, before['callback_run'], 'consumed' if archived else 'sent')
+
+
+@pytest.mark.parametrize('suspended', [False, True])
+def test_granted_manifest_uses_final_proof_and_activity_sample(delivery, monkeypatch, suspended):
+    from storage import device_channel_registry as registry, mobile_health_history as history
+    from core.handlers import device_health_transaction as tx
+    store, p, native = delivery
+    _, _, gid = p.setup(['steps'])
+    wall = int(time.time()) + 1
+    clock = [wall, 100]
+    progress = history.progress
+    def stall_after_activation(*args):
+        answer = progress(*args)
+        clock[:] = [wall + 1, 280 if suspended else 101]
+        return answer
+    monkeypatch.setattr(devices,'suspend_elapsed',lambda:clock[1])
+    monkeypatch.setattr(tx,'suspend_elapsed',lambda:clock[1])
+    monkeypatch.setattr(tx,'time', SimpleNamespace(time=lambda:clock[0]))
+    monkeypatch.setattr(history,'progress',stall_after_activation)
+    reply = native.put(routes.MANIFEST_PATH, headers=bearer(p), json=MANIFEST)
+    if suspended:
+        assert reply.status_code == 503 and 'grant_id' not in reply.json()
+        with store.transaction(read_only=True) as db:
+            assert db.execute('SELECT applied FROM channel_health_proposals WHERE id=?',(gid,)).fetchone()[0] == 0
+    else:
+        assert reply.status_code == 200 and reply.json()['grant_id'] == gid
+        with get_cached_sqlite_engine().connect() as db:
+            assert registry.known_device(db,p.token,wall+2)['last_seen'] == wall+1
+
+
+def test_ungranted_connect_requires_readable_grant_revision(delivery):
+    from storage import device_channel_registry as registry
+    _, p, native = delivery
+    rid = p.enqueue()
+    claim, = schedule.claim_once(p.token, POLL)['requests']
+    progress = dict(id=rid, lease_token=claim['lease_token'], phase='waiting_for_user')
+    assert native.post(routes.PROGRESS_PATH, headers=bearer(p), json=progress).json() == {'state':'waiting_for_user'}
+    with get_cached_sqlite_engine().begin() as db:
+        db.execute(registry.links.update().where(registry.links.c.epoch == p.epoch).values(grant_revision='invalid'))
+    for path, data in [(routes.PROGRESS_PATH, progress),
+                       (routes.RESULT_PATH, result(claim, {'outcome':'failed','error':{'code':'internal'}}))]:
+        reply = native.post(path, headers=bearer(p), json=data)
+        assert (reply.status_code, reply.json()['code']) == (503, 'registry_unavailable')
+
+
+def test_failed_live_dispatch_defers_remaining_health_callbacks(delivery, monkeypatch):
+    from tests.test_device_instance_pool import args
+    store, p, _ = delivery
+    devices.report_manifest(p.token, {**MANIFEST, 'capabilities':{'alarm':'authorized','health':'available'}})
+    ctx = schedule.Invocation('origin', schedule.instance_owner_context())
+    alarm = devices.create_request(ctx, 'alarm.create', args('Due'))['request']['id']
+    first, _, gid = p.setup(['steps'])
+    rid = p.enqueue('health.refresh',['steps'],session='origin')
+    other = p.enqueue(session='origin')
+    with store.transaction() as db:
+        for req in (alarm, rid, other):
+            queue.update_request(db,queue.lookup(db,p.epoch,req),'deadline=?',(time.time()-1,))
+    calls = []
+    get = permissions._get_current_permissions
+    def offline_after_scan(config):
+        calls.append(None)
+        if len(calls) > 1:
+            raise permissions.PermissionsUnavailableError('fixture outage')
+        return get(config)
+    monkeypatch.setattr(permissions,'_get_current_permissions',offline_after_scan)
+    tasks = scheduled_tasks.TaskExecutionStore()
+    assert recovery.recover(tasks)[1] and len(calls) == 2
+    with store.transaction(read_only=True) as db:
+        assert queue.lookup(db,p.epoch,alarm)['continuation'] == 'sent'
+        assert all(queue.lookup(db,p.epoch,r)['continuation'] == 'pending' for r in (rid,other))
 
 
 def test_first_manifest_fails_closed_if_committed_proposal_cannot_be_recovered(delivery):

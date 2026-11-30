@@ -16,8 +16,8 @@ class Hint:
     id: str
     operation: str
 
-    def matches(self, w, target, req):
-        return (self.incarnation == schedule._incarnation(w.reg) and self.target == target.work_scope
+    def matches(self, registry, target, req):
+        return (self.incarnation == schedule._incarnation(registry) and self.target == target.work_scope
                 and (self.id, self.operation) == (req['id'], req['operation']))
 
 
@@ -27,6 +27,20 @@ def _eligible(db, row, req):
     return (health.stored_manifest(row).get('capabilities', {}).get('health') == 'available'
             and (req['operation'] == 'health.connect' or row['grant_id'] is not None)
             and schedule._target_can_read(db, row, req['session_id']))
+
+
+def mixed_head(db, private, row, target, now, rows, *, exact=False, reconciled=False):
+    for req in rows:
+        if req['operation'] in wire.HEALTH:
+            if not reconciled and (exact or req['deadline'] <= now):
+                return req  # needs a live decision, not a disclosure
+            if req['grant_revision'] != target.grant_revision:
+                if (reconciled or req['operation'] == 'health.refresh' or req['grant_revision'] + 1 != target.grant_revision
+                        or health.attempt(private, req)['grant_id'] is not None):
+                    continue
+        if _eligible(db, row, req):
+            return req
+    return None
 
 
 def hint(token, *, request_id=None, claim=None):
@@ -42,18 +56,8 @@ def hint(token, *, request_id=None, claim=None):
             if claim is None:
                 req = queue.find_request(private, request_id, **queue._scope(target))
             else:
-                # Do not filter by grant revision: the presenting phone may be
-                # the first observer of a committed but unmaterialized proposal.
-                def relevant(r):
-                    if r['operation'] in wire.HEALTH:
-                        if claim.get('request_id') or (r['deadline'] <= now):
-                            return True
-                        if r['grant_revision'] != target.grant_revision:
-                            if (r['operation'] == 'health.refresh' or r['grant_revision'] + 1 != target.grant_revision
-                                    or health.attempt(private, r)['grant_id'] is not None):
-                                return False  # already spent under a different grant; never head-of-line block
-                    return _eligible(db, row, r)
-                req = next((r for r in queue.candidates(private, target, **claim) if relevant(r)), None)
+                req = mixed_head(db, private, row, target, now, queue.candidates(private, target, **claim),
+                                 exact=claim.get('request_id') is not None)
                 if req is None and not claim.get('request_id'):
                     # A parked poll also wakes on excluded leased Health work's expiry.
                     req = queue.due_health(private, target, now)
@@ -67,34 +71,40 @@ def health_scan(token, options, selected, *, detached, poll, until):
         if schedule._superseded(poll, row):
             return {'requests': []}, None
         target = w.prepare_claim_target(token)
-        if queue.expire(w.private, target, w.now):
+        if queue.expire(w.private, target, w.now, health_only=True):
             w.work_changed = True
-        # Reselect from the front, including newly arrived cancellations. A
-        # different selection needs its own proof decision on another scan.
-        current = next((r for r in queue.candidates(w.private, target, **options)
-                        if (r['item_id'] is not None or r['grant_revision'] == target.grant_revision)
-                        and _eligible(w.reg, row, r)), None)
-        reply = {'requests': []}
-        if current is not None and selected.matches(w, target, current):
-            reply = queue.claim(w.private, target, w.now, **{**options, 'request_id': current['id']},
-                                allowed=lambda req: selected.matches(w, target, req))
-            if reply['requests']:
-                w.delivery_deadline = current['deadline']  # leased Health also expires
-                if current['operation'] == 'health.connect':
-                    reply['requests'][0] = w.display_connect(token, reply['requests'][0])
+        reply = queue.claim(w.private, target, w.now, **options, health_only=True,
+                            select_head=lambda rows: mixed_head(w.reg, w.private, row, target, w.now, rows, reconciled=True),
+                            allowed=lambda req: selected.matches(w.reg, target, req))
+        if reply['requests']:
+            claim, = reply['requests']
+            current = queue.require_lease(w.private, target, claim['id'], claim['lease_token'])
+            w.delivery_deadline = current['deadline']  # leased Health also expires
+            if current['operation'] == 'health.connect':
+                reply['requests'][0] = w.display_connect(token, claim)
         return schedule._scan_reply(w.reg, w.private, w.now, reply, detached, poll, until)
 
 
 def health_status_update(token, data, selected, *, progress):
     with live_writer(token=token) as w:
         row = w._native(token)
-        target = w.prepare_claim_target(token)
+        target = schedule._target(row)
         req = queue.require_lease(w.private, target, data['id'], data['lease_token'])
-        if not selected.matches(w, target, req):
+        if not selected.matches(w.reg, target, req):
             raise MobileError('instance_eligibility_unavailable', 503)
         if not progress and (req['operation'], req['item_id'], req['generation']) != (
                 data['operation'], data['item_id'], data['generation']):
             raise MobileError('receipt_mismatch', 409)
+        if not progress and req['receipt'] is not None:
+            saved = json.loads(req['receipt'])
+            approved = list(saved['result']['metrics']) if saved['outcome'] == 'succeeded' else None
+            wire.health_outcome(req, json.loads(req['args']), data['receipt'], recent_acked=True, approved=approved,
+                                settled=approved is None)
+            queue.check_settlement(req, data['receipt'])
+            return {'state': req['state']}
+        if req['state'] in queue.PENDING:
+            target = w.prepare_claim_target(token)  # publication may have advanced revision or reoffered the lease
+            req = queue.require_lease(w.private, target, data['id'], data['lease_token'])
         if req['state'] in queue.PENDING and req['deadline'] <= w.now:
             queue._end(w.private, req, 'expired', 'deadline_elapsed', w.now)
             w.work_changed = True
@@ -110,9 +120,6 @@ def health_status_update(token, data, selected, *, progress):
                 return {'state': 'waiting_for_user'}
             return {'state': req['state']}
         receipt = data['receipt']
-        if req['receipt'] is not None:
-            queue.check_settlement(req, receipt)
-            return {'state': req['state']}
         queue.check_settlement(req, receipt)
         scope = None
         if receipt.get('outcome') == 'succeeded':

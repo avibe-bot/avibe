@@ -125,6 +125,7 @@ class _HealthWriter:
     def _native(self, token):
         link = registry.known_device(self.reg,token,self.now)
         registry.require_pairing(link,self.owner)
+        sources.validate_grant_fields(link)
         return link
 
     def _same(self, src, link):

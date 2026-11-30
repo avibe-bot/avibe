@@ -599,7 +599,8 @@ def _claim_scan(token, data, *, detached, poll, until):
     if detached.is_set():
         raise MobileError('poll_detached', 409)
     from core.handlers import device_native_delivery as native
-    from core.handlers.devices import LiveOwnerUnavailable
+    from core.handlers.mobile_health import LiveOwnerUnavailable
+    fallback = False
     options = {k: data[k] for k in ('allow_create', 'exclude', 'request_id') if k in data}
     selected = native.hint(token, claim=options)
     if selected and selected.operation in wire.HEALTH:
@@ -608,14 +609,17 @@ def _claim_scan(token, data, *, detached, poll, until):
         except LiveOwnerUnavailable:
             if 'request_id' in data:
                 raise
-            # One fresh schedule-only pass. No time, grant or authority from the failed GET.
+            fallback = True  # one fresh schedule-only pass; never spend the failed GET's hint
     admission = Admission()
     with _release(token=token, attachment=detached, admission=admission) as (db, private, owner, now, row):
         if _superseded(poll, row):
             return {'requests': []}, None  # superseded; even this empty reply needs admission
-        claimed = queue.claim(private, _target(row), now, schedule_only=True, allow_create=data['allow_create'],
-                              exclude=data['exclude'], request_id=data.get('request_id'),
-                              allowed=lambda req: _deliverable(db, owner, row, req), first_lease=admission.first_lease)
+        target = _target(row)
+        claimed = queue.claim(private, target, now, schedule_only=True, **options, first_lease=admission.first_lease,
+                              select_head=None if fallback else lambda rows: native.mixed_head(
+                                  db, private, row, target, now, rows, exact='request_id' in options),
+                              allowed=lambda req: (fallback or selected is not None and selected.matches(db,target,req))
+                              and _deliverable(db, owner, row, req))
         return _scan_reply(db, private, now, claimed, detached, poll, until)
 
 

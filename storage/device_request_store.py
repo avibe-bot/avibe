@@ -491,7 +491,7 @@ def create(db, target: Target, operation: str, args: dict, session: str | None, 
            *, waiter=None, waiter_until=None, check=_direct, metadata=None):
     if operation not in {'alarm.create', 'reminder.create', 'health.connect', 'health.refresh'}:
         raise MobileError('invalid_operation')
-    expire(db, target, now, schedule_only=operation.endswith('.create'))
+    expire(db, target, now, schedule_only=operation in wire.SCHEDULE, health_only=operation in wire.HEALTH)
     old, dedup, deadline = check(lambda: _create_decision(db, target, operation, args, session, now))
     if old is not None:
         return old, False
@@ -570,7 +570,7 @@ def withdraw(db, target, rid, session, now, *, check=_direct, metadata=None):
             raise MobileError('removal_in_flight', 409)
         return row
     operation = check(read)['operation']
-    expire(db, target, now, schedule_only=not operation.startswith('health.'))
+    expire(db, target, now, schedule_only=operation in wire.SCHEDULE, health_only=operation in wire.HEALTH)
     row = check(decision)
     if row["state"] not in PENDING:
         return {"request": public(row)}
@@ -612,9 +612,16 @@ def candidates(db, target, *, allow_create, exclude, request_id=None):
         yield row
 
 
-def claim(db, target, now, *, allow_create, exclude, request_id=None, allowed, schedule_only=False, first_lease=None):
-    expire(db, target, now, schedule_only=schedule_only)
-    for row in candidates(db, target, allow_create=allow_create, exclude=exclude, request_id=request_id):
+def claim(db, target, now, *, allow_create, exclude, request_id=None, allowed, schedule_only=False, health_only=False,
+          first_lease=None, select_head=None):
+    expire(db, target, now, schedule_only=schedule_only, health_only=health_only)
+    rows = candidates(db, target, allow_create=allow_create, exclude=exclude, request_id=request_id)
+    if select_head is not None:
+        head = select_head(rows)  # one mixed selection after this family's expiry, never skip to a successor
+        rows = (head,) if head is not None else ()
+    for row in rows:
+        if (schedule_only and row['operation'] not in wire.SCHEDULE) or (health_only and row['operation'] not in wire.HEALTH):
+            continue
         if row['item_id'] is None and row['grant_revision'] != target.grant_revision:
             continue
         if not allowed(row):

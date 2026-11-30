@@ -27,7 +27,7 @@ def legacy_phone(store, phone):
 
 
 def index(store):
-    with devices._live_transaction() as (reg,owner,_):
+    with devices._live_transaction() as (reg,owner,_,_started):
         observed = store.active_device()
         identity = dict(id=owner.instance,owner='owner@test.invalid',owner_subject=owner.subject)
         mobile_health.reconcile_live_owner(store,identity,observed,True,reg,owner.binding)
@@ -231,7 +231,7 @@ def test_private_stage_is_not_publication_and_erase_fences_lost_reply(phones,mon
     assert current != orphan
     with store.transaction(read_only=True) as db:
         assert not db.execute('SELECT 1 FROM devices').fetchone()
-    with original() as (reg, owner, now):
+    with original() as (reg, owner, now, _started):
         fence = source.erase_key(owner.instance)
         reg.execute(state_meta.insert().values(key=fence,value_json='true',
                     updated_at=datetime.fromtimestamp(now,timezone.utc).isoformat()))
@@ -242,7 +242,7 @@ def test_private_stage_is_not_publication_and_erase_fences_lost_reply(phones,mon
     with store.transaction(read_only=True) as db:
         assert not db.execute('SELECT 1 FROM devices').fetchone()
     # Model C2's completed erase with the exact grant fenced before lifting its marker.
-    with original() as (reg, owner, now):
+    with original() as (reg, owner, now, _started):
         link = registry.known_device(reg,phone.token,now)
         c = registry.links.c
         reg.execute(registry.links.update().where(source._link_key(owner,link), c.grant_id == current).values(

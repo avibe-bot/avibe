@@ -15,7 +15,7 @@ from vibe.connection_settings import suspend_elapsed
 
 
 @contextmanager
-def private_writer(reg, owner, *, attachment=None, started=None, token=None):
+def private_writer(reg, owner, *, started, attachment=None, token=None):
     """Borrow an already live registry writer; never prepare proof under it."""
     sources.admit(reg, owner)
     expected = queue.marker_identity(_incarnation(reg))
@@ -36,7 +36,7 @@ def private_writer(reg, owner, *, attachment=None, started=None, token=None):
                 guard.enter_context(attachment.guard)
                 if attachment.is_set():
                     raise MobileError('poll_detached', 409)
-            if started is not None and not 0 <= suspend_elapsed() - started < 180:
+            if not 0 <= suspend_elapsed() - started < 180:
                 raise MobileError('instance_eligibility_unavailable', 503)
             admitted = time.time()
             if w.service_link is not None:
@@ -55,10 +55,9 @@ def private_writer(reg, owner, *, attachment=None, started=None, token=None):
 @contextmanager
 def live_writer(*, attachment=None, token=None, callback=False, upload=None):
     """Caller preflights credentials locally. Only a committed change may wake consumers."""
-    started = suspend_elapsed()
     try:
         transaction = _live_transaction(callback=True) if callback else _live_transaction()
-        with transaction as (reg, owner, now):
+        with transaction as (reg, owner, now, started):
             if token is not None:
                 row = registry.known_device(reg, token, now)
                 registry.require_pairing(row, owner)

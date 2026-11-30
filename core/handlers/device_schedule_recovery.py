@@ -13,7 +13,7 @@ from sqlalchemy import select
 from core import device_channel_contract as wire
 from core.handlers import device_schedule as service
 from core.handlers.device_schedule_admission import TargetVeto
-from core.handlers.devices import LiveOwnerUnavailable
+from core.handlers.mobile_health import LiveOwnerUnavailable
 from core.mobile_health_contract import MobileError
 from storage import device_channel_registry as links, device_request_store as queue
 from storage.db import get_cached_sqlite_engine
@@ -286,11 +286,16 @@ def recover(request_store):
     if due is None or due > now:
         return due, False
     caller = service.Invocation(None, instance_owner_context())
-    delivered = False
+    delivered = health_unavailable = False
     for hint in _maintain(now):
+        if hint['health'] and health_unavailable:
+            continue
         try:
             ready = _scan_link(caller, hint)
-        except (TargetVeto, LiveOwnerUnavailable):
+        except LiveOwnerUnavailable:
+            health_unavailable = True
+            continue
+        except TargetVeto:
             continue
         count = 0
         for rid in ready:
@@ -298,7 +303,10 @@ def recover(request_store):
                 if _dispatch(request_store, caller, hint, rid):
                     delivered = True
                     count += 1
-            except (TargetVeto, LiveOwnerUnavailable, _DispatchDeferred):
+            except LiveOwnerUnavailable:
+                health_unavailable = True
+                break
+            except (TargetVeto, _DispatchDeferred):
                 continue
             if count == 100:
                 break
