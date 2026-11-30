@@ -140,7 +140,7 @@ struct DeviceRequestClaim {
             let id = validRequestIdentifier(object["id"], for: operation),
             object["instance_id"] as? String == link.instanceID,
             object["device_id"] as? String == link.deviceID,
-            integer(object["link_epoch"]) == link.linkEpoch,
+            LinkEpoch.valid(object["link_epoch"]) == link.linkEpoch,
             let generation = integer(object["generation"]),
             let leaseToken = object["lease_token"] as? String,
             (1...256).contains(leaseToken.utf8.count),
@@ -183,7 +183,7 @@ struct DeviceRequestClaim {
 struct DeviceLeaseKey: Hashable {
     let accountID: String
     let instanceID: String
-    let linkEpoch: Int
+    let linkEpoch: String
     let token: String
 }
 
@@ -203,7 +203,7 @@ protocol DeviceRequestHandling: AnyObject {
 struct DeviceResultEntry: Codable, Equatable {
     let accountID: String
     let instanceID: String
-    let linkEpoch: Int
+    let linkEpoch: String
     let id: String
     let operation: String
     let itemID: String?
@@ -211,6 +211,38 @@ struct DeviceResultEntry: Codable, Equatable {
     let leaseToken: String
     /// The receipt, as JSON.
     let receipt: Data
+
+    private enum CodingKeys: String, CodingKey {
+        case accountID, instanceID, linkEpoch, id, operation, itemID, generation, leaseToken, receipt
+    }
+
+    init(
+        accountID: String, instanceID: String, linkEpoch: String, id: String, operation: String,
+        itemID: String?, generation: Int, leaseToken: String, receipt: Data
+    ) {
+        self.accountID = accountID
+        self.instanceID = instanceID
+        self.linkEpoch = linkEpoch
+        self.id = id
+        self.operation = operation
+        self.itemID = itemID
+        self.generation = generation
+        self.leaseToken = leaseToken
+        self.receipt = receipt
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        accountID = try c.decode(String.self, forKey: .accountID)
+        instanceID = try c.decode(String.self, forKey: .instanceID)
+        linkEpoch = try LinkEpoch.decode(c, .linkEpoch)
+        id = try c.decode(String.self, forKey: .id)
+        operation = try c.decode(String.self, forKey: .operation)
+        itemID = try c.decodeIfPresent(String.self, forKey: .itemID)
+        generation = try c.decode(Int.self, forKey: .generation)
+        leaseToken = try c.decode(String.self, forKey: .leaseToken)
+        receipt = try c.decode(Data.self, forKey: .receipt)
+    }
 
     var leaseKey: DeviceLeaseKey {
         DeviceLeaseKey(accountID: accountID, instanceID: instanceID, linkEpoch: linkEpoch, token: leaseToken)
@@ -1014,7 +1046,7 @@ final class DeviceRequestLoop {
               links.isCurrentForConfirmation(link),
               (response["device_channel"] as? NSNumber)?.intValue == 1,
               response["device_id"] as? String == link.deviceID,
-              DeviceRequestClaim.integer(response["link_epoch"]) == link.linkEpoch
+              LinkEpoch.valid(response["link_epoch"]) == link.linkEpoch
         else {
             // A 2xx that is not this link's answer is no success: the backoff
             // keeps growing from where it was. A superseded reply leaves the
