@@ -308,9 +308,12 @@ def parse_vibe_ui_log(
     since_epoch: float | None = None,
     since_hms: str | None = None,
     target_selected: str | None = None,
+    client_filter: str | None = None,
 ) -> dict[str, Any]:
     """Parse direct path / rendezvous lines from vibe_ui.log.
 
+    When ``client_filter`` is set (e.g. ``"desktop"``), only path reports and
+    ``rendezvous path_use`` lines attributed to that client are counted.
     Never returns raw hostnames, IPs, generation hashes, or session IDs.
     """
     path_events: list[dict[str, Any]] = []
@@ -339,6 +342,8 @@ def parse_vibe_ui_log(
             phase = m_path.group("phase")
             selected = m_path.group("selected")
             client = m_path.group("client")
+            if client_filter is not None and client != client_filter:
+                continue
             event = {
                 "kind": "path",
                 "hms": ev_hms,
@@ -383,9 +388,10 @@ def parse_vibe_ui_log(
 
         m_pu = _RENDEZVOUS_PATH_USE_RE.search(line)
         if m_pu:
+            want_client = client_filter or "desktop"
             if (
                 after_mark
-                and m_pu.group("client") == "desktop"
+                and m_pu.group("client") == want_client
                 and m_pu.group("path") == "none"
                 and int(m_pu.group("tunnel")) > 0
             ):
@@ -403,6 +409,78 @@ def parse_vibe_ui_log(
         "first_target_elapsed_sec": first_target_elapsed_sec,
         "first_target_hms": first_target_hms,
     }
+
+
+def parse_service_status(text: str) -> dict[str, Any]:
+    """Parse `vibe status` JSON payload (`running`, `state`).
+
+    `vibe status` always exits 0; callers must inspect the parsed state rather
+    than the CLI exit code.
+    """
+    try:
+        data = json.loads(text)
+    except (ValueError, TypeError):
+        return {
+            "valid": False,
+            "running": False,
+            "state": None,
+            "reachable": False,
+            "stopped": False,
+        }
+    if not isinstance(data, dict):
+        return {
+            "valid": False,
+            "running": False,
+            "state": None,
+            "reachable": False,
+            "stopped": False,
+        }
+    running = data.get("running") is True
+    raw_state = data.get("state")
+    state = raw_state.lower() if isinstance(raw_state, str) else None
+    reachable = running and state == "running"
+    stopped = (data.get("running") is False) and state != "running"
+    return {
+        "valid": isinstance(data.get("running"), bool) and state is not None,
+        "running": running,
+        "state": state,
+        "reachable": reachable,
+        "stopped": stopped,
+    }
+
+
+def match_process_pids(
+    ps_output: str,
+    exe_path: str,
+    *,
+    resolved_exe: str | None = None,
+) -> list[str]:
+    """Match PIDs from `ps -eo pid=,args=` without splitting paths on spaces.
+
+    Matches when the command string equals a target executable path or starts
+    with that path followed by whitespace (command-line arguments).
+    """
+    candidates: list[str] = []
+    for path in (exe_path, resolved_exe):
+        if path and path not in candidates:
+            candidates.append(path)
+
+    pids: list[str] = []
+    for raw_line in ps_output.splitlines():
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        parts = stripped.split(None, 1)
+        if len(parts) < 2:
+            continue
+        pid_str, args_str = parts
+        if not pid_str.isdigit():
+            continue
+        for cand in candidates:
+            if args_str == cand or args_str.startswith(cand + " ") or args_str.startswith(cand + "\t"):
+                pids.append(pid_str)
+                break
+    return pids
 
 
 def parse_direct_status(text: str) -> dict[str, Any]:
@@ -547,6 +625,7 @@ def _cmd_parse_vibe_ui_log(args: argparse.Namespace) -> int:
         since_epoch=args.since_epoch,
         since_hms=args.since_hms,
         target_selected=args.target_selected,
+        client_filter=args.client,
     )
     if args.field:
         val = result.get(args.field)
@@ -569,6 +648,30 @@ def _cmd_parse_direct_status(args: argparse.Namespace) -> int:
         print("null" if val is None else val)
     else:
         print(json.dumps(result, separators=(",", ":"), ensure_ascii=True))
+    return 0
+
+
+def _cmd_parse_service_status(args: argparse.Namespace) -> int:
+    text = sys.stdin.read() if args.path == "-" else Path(args.path).read_text(encoding="utf-8", errors="replace")
+    result = parse_service_status(text)
+    if args.field:
+        val = result.get(args.field)
+        if val is None:
+            print("null")
+        elif isinstance(val, bool):
+            print("true" if val else "false")
+        else:
+            print(val)
+    else:
+        print(json.dumps(result, separators=(",", ":"), ensure_ascii=True))
+    return 0
+
+
+def _cmd_match_pids(args: argparse.Namespace) -> int:
+    ps_output = sys.stdin.read() if args.ps_file == "-" else Path(args.ps_file).read_text(encoding="utf-8", errors="replace")
+    resolved = os.path.realpath(args.exe_path) if os.path.exists(args.exe_path) else None
+    for pid in match_process_pids(ps_output, args.exe_path, resolved_exe=resolved):
+        print(pid)
     return 0
 
 
@@ -654,6 +757,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ui.add_argument("--since-epoch", type=float, default=None)
     p_ui.add_argument("--since-hms", default=None)
     p_ui.add_argument("--target-selected", default=None)
+    p_ui.add_argument("--client", default=None)
     p_ui.add_argument("--field", default=None)
     p_ui.set_defaults(func=_cmd_parse_vibe_ui_log)
 
@@ -661,6 +765,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_ds.add_argument("path", default="-", nargs="?")
     p_ds.add_argument("--field", default=None)
     p_ds.set_defaults(func=_cmd_parse_direct_status)
+
+    p_ss = sub.add_parser("parse-service-status", help="Parse vibe status JSON payload")
+    p_ss.add_argument("path", default="-", nargs="?")
+    p_ss.add_argument("--field", default=None)
+    p_ss.set_defaults(func=_cmd_parse_service_status)
+
+    p_mp = sub.add_parser("match-pids", help="Match exact executable path in ps output")
+    p_mp.add_argument("exe_path")
+    p_mp.add_argument("--ps-file", default="-")
+    p_mp.set_defaults(func=_cmd_match_pids)
 
     p_pl = sub.add_parser("parse-plist", help="Parse Info.plist version")
     p_pl.add_argument("path")

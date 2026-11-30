@@ -123,7 +123,7 @@ tunnel_seen="false"
 tunnel_source="none"
 tunnel_sec="null"
 while true; do
-  ui_tunnel="$("${AVIBE_GATE_PYTHON}" "${GATE_PARSER}" parse-ui-log "${AVIBE_GATE_INSTANCE_UI_LOG}" --from-line "${mark_off_ui}" --since-epoch "${t0_off}" --field tunnel_fallback_seen)"
+  ui_tunnel="$("${AVIBE_GATE_PYTHON}" "${GATE_PARSER}" parse-ui-log "${AVIBE_GATE_INSTANCE_UI_LOG}" --from-line "${mark_off_ui}" --since-epoch "${t0_off}" --client desktop --field tunnel_fallback_seen)"
   if [ "${ui_tunnel}" = "true" ]; then
     tunnel_seen="true"
     tunnel_source="vibe_ui_log"
@@ -182,7 +182,7 @@ direct_seen="false"
 direct_selected="null"
 direct_sec="null"
 while true; do
-  sel="$("${AVIBE_GATE_PYTHON}" "${GATE_PARSER}" parse-ui-log "${AVIBE_GATE_INSTANCE_UI_LOG}" --from-line "${mark_on_ui}" --since-epoch "${t0_on}" --field latest_direct_selected)"
+  sel="$("${AVIBE_GATE_PYTHON}" "${GATE_PARSER}" parse-ui-log "${AVIBE_GATE_INSTANCE_UI_LOG}" --from-line "${mark_on_ui}" --since-epoch "${t0_on}" --client desktop --field latest_direct_selected)"
   if [ "${sel}" = "ipv4" ] || [ "${sel}" = "ipv6" ]; then
     direct_seen="true"
     direct_selected="${sel}"

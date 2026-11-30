@@ -154,24 +154,86 @@ class TestStderrParser(unittest.TestCase):
 class TestVibeUiLogAndDirectStatus(unittest.TestCase):
     def test_direct_toggle_log_off_and_on(self) -> None:
         text = (FIXTURES_DIR / "vibe_ui_direct_toggle.txt").read_text(encoding="utf-8")
-        off_res = gate_parse.parse_vibe_ui_log(text, since_hms="21:46:34")
+        off_res = gate_parse.parse_vibe_ui_log(text, since_hms="21:46:34", client_filter="desktop")
         self.assertTrue(off_res["tunnel_fallback_seen"])
         self.assertAlmostEqual(off_res["first_tunnel_elapsed_sec"], 0.0)
 
-        on_res = gate_parse.parse_vibe_ui_log(text, since_hms="21:46:36", target_selected="direct")
+        on_res = gate_parse.parse_vibe_ui_log(
+            text, since_hms="21:46:36", target_selected="direct", client_filter="desktop"
+        )
         self.assertEqual(on_res["latest_direct_selected"], "ipv4")
         self.assertAlmostEqual(on_res["first_direct_elapsed_sec"], 5.0)
         self.assertAlmostEqual(on_res["first_target_elapsed_sec"], 5.0)
 
+    def test_client_filter_ignores_other_clients(self) -> None:
+        log = "\n".join(
+            [
+                "2026-11-30 21:50:10,000 - vibe.direct_transport - INFO - [direct_transport.py:647] - handle - direct path connection=1 phase=close selected=ipv4 scope=local partial=False suppressed=0 client=ios",
+                "2026-11-30 21:50:15,000 - vibe.direct_transport - INFO - [direct_transport.py:647] - handle - direct path connection=2 phase=change selected=ipv4 scope=local partial=False suppressed=0 client=ios",
+                "2026-11-30 21:50:16,000 - vibe.direct_transport - INFO - [direct_transport.py:647] - handle - direct path connection=3 phase=change selected=ipv4 scope=local partial=False suppressed=0 client=unknown",
+                "2026-11-30 21:50:18,000 - vibe.direct_transport - INFO - [direct_transport.py:647] - handle - direct path connection=4 phase=change selected=relay scope=none partial=False suppressed=0 client=desktop",
+            ]
+        )
+        res = gate_parse.parse_vibe_ui_log(
+            log, since_hms="21:50:00", target_selected="ipv4", client_filter="desktop"
+        )
+        self.assertEqual(res["event_count"], 1)
+        self.assertEqual(res["latest_selected"], "relay")
+        self.assertIsNone(res["latest_direct_selected"])
+        self.assertFalse(res["tunnel_fallback_seen"])
+        self.assertIsNone(res["first_target_elapsed_sec"])
+
     def test_link_recovery_timing_after_lift(self) -> None:
         text = (FIXTURES_DIR / "vibe_ui_link_recovery.txt").read_text(encoding="utf-8")
-        res = gate_parse.parse_vibe_ui_log(text, since_hms="21:50:25", target_selected="ipv4")
+        res = gate_parse.parse_vibe_ui_log(
+            text, since_hms="21:50:25", target_selected="ipv4", client_filter="desktop"
+        )
         self.assertEqual(res["latest_selected"], "ipv4")
         self.assertAlmostEqual(res["first_target_elapsed_sec"], 3.0)
         self.assertEqual(res["first_target_hms"], "21:50:28")
 
-        no_recovery = gate_parse.parse_vibe_ui_log(text, since_hms="21:50:35", target_selected="ipv4")
+        no_recovery = gate_parse.parse_vibe_ui_log(
+            text, since_hms="21:50:35", target_selected="ipv4", client_filter="desktop"
+        )
         self.assertIsNone(no_recovery["first_target_elapsed_sec"])
+
+    def test_service_status_parser(self) -> None:
+        running = gate_parse.parse_service_status(
+            (FIXTURES_DIR / "service_status_running.json").read_text(encoding="utf-8")
+        )
+        self.assertTrue(running["valid"])
+        self.assertTrue(running["running"])
+        self.assertTrue(running["reachable"])
+        self.assertFalse(running["stopped"])
+
+        stopped = gate_parse.parse_service_status(
+            (FIXTURES_DIR / "service_status_stopped.json").read_text(encoding="utf-8")
+        )
+        self.assertTrue(stopped["valid"])
+        self.assertFalse(stopped["running"])
+        self.assertFalse(stopped["reachable"])
+        self.assertTrue(stopped["stopped"])
+
+        starting = gate_parse.parse_service_status(json.dumps({"running": True, "state": "starting"}))
+        self.assertFalse(starting["reachable"])
+        self.assertFalse(starting["stopped"])
+
+        malformed = gate_parse.parse_service_status("not json")
+        self.assertFalse(malformed["valid"])
+        self.assertFalse(malformed["reachable"])
+        self.assertFalse(malformed["stopped"])
+
+    def test_match_process_pids_preserves_spaces_in_bundle_path(self) -> None:
+        exe = "/Applications/Avibe Preview.app/Contents/MacOS/avibe-desktop"
+        ps_out = "\n".join(
+            [
+                "  101 /Applications/Avibe Preview.app/Contents/MacOS/avibe-desktop",
+                "  202 /Applications/Avibe Preview.app/Contents/MacOS/avibe-desktop --foreground",
+                "  303 /Applications/Avibe Preview.app/Contents/MacOS/avibe-desktop-helper",
+                "  404 /Applications/Avibe.app/Contents/MacOS/avibe-desktop",
+            ]
+        )
+        self.assertEqual(gate_parse.match_process_pids(ps_out, exe), ["101", "202"])
 
     def test_direct_status_parser(self) -> None:
         running = gate_parse.parse_direct_status(

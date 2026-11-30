@@ -165,31 +165,11 @@ gate_app_executable() {
 }
 
 gate_app_pids() {
-  # Prints newline-separated PIDs whose executable path matches AVIBE_GATE_APP_BUNDLE exactly.
+  # Prints newline-separated PIDs whose executable path matches AVIBE_GATE_APP_BUNDLE
+  # exactly, preserving spaces in bundle paths.
   local exe_path
   exe_path="$(gate_app_executable)"
-  "${AVIBE_GATE_PYTHON}" - "${exe_path}" <<'PY'
-import os
-import subprocess
-import sys
-
-target = os.path.realpath(sys.argv[1]) if os.path.exists(sys.argv[1]) else sys.argv[1]
-raw_target = sys.argv[1]
-proc = subprocess.run(["ps", "-eo", "pid=,args="], capture_output=True, text=True, check=False)
-if proc.returncode != 0:
-    raise SystemExit(0)
-for line in proc.stdout.splitlines():
-    stripped = line.strip()
-    if not stripped:
-        continue
-    parts = stripped.split(None, 1)
-    if len(parts) < 2:
-        continue
-    pid_str, args_str = parts
-    argv0 = args_str.split(None, 1)[0]
-    if argv0 == raw_target or (os.path.exists(argv0) and os.path.realpath(argv0) == target):
-        print(pid_str)
-PY
+  ps -eo pid=,args= 2>/dev/null | "${AVIBE_GATE_PYTHON}" "${GATE_PARSER}" match-pids "${exe_path}"
 }
 
 gate_app_primary_pid() {
@@ -348,7 +328,7 @@ gate_launch_and_capture() {
 
   local exe_path
   exe_path="$(gate_app_executable)"
-  "${AVIBE_GATE_PYTHON}" - "${GATE_LAST_LAUNCH_T0}" "${raw_err}" "${ts_err}" "${exe_path}" "${capture_sec}" <<'PY'
+  "${AVIBE_GATE_PYTHON}" - "${GATE_LAST_LAUNCH_T0}" "${raw_err}" "${ts_err}" "${exe_path}" "${capture_sec}" "${GATE_LIB_DIR}" <<'PY'
 import os
 import subprocess
 import sys
@@ -359,21 +339,19 @@ raw_path = sys.argv[2]
 ts_path = sys.argv[3]
 exe_path = sys.argv[4]
 duration = float(sys.argv[5])
-resolved_exe = os.path.realpath(exe_path) if os.path.exists(exe_path) else exe_path
+lib_dir = sys.argv[6]
+if lib_dir not in sys.path:
+    sys.path.insert(0, lib_dir)
+import gate_parse  # noqa: E402
+
+resolved_exe = os.path.realpath(exe_path) if os.path.exists(exe_path) else None
 
 
 def app_alive() -> bool:
-    proc = subprocess.run(["ps", "-eo", "args="], capture_output=True, text=True, check=False)
+    proc = subprocess.run(["ps", "-eo", "pid=,args="], capture_output=True, text=True, check=False)
     if proc.returncode != 0:
         return False
-    for line in proc.stdout.splitlines():
-        s = line.strip()
-        if not s:
-            continue
-        argv0 = s.split(None, 1)[0]
-        if argv0 == exe_path or (os.path.exists(argv0) and os.path.realpath(argv0) == resolved_exe):
-            return True
-    return False
+    return bool(gate_parse.match_process_pids(proc.stdout, exe_path, resolved_exe=resolved_exe))
 
 
 seen_bytes = 0
@@ -434,6 +412,13 @@ gate_http_code() {
   curl -s -m "${timeout_sec}" -o /dev/null -w '%{http_code}' "${url}" 2>/dev/null || printf '000'
 }
 
+gate_service_status_field() {
+  local field="$1"
+  local raw
+  raw="$(gate_vibe_cmd status 2>/dev/null || true)"
+  printf '%s\n' "${raw}" | "${AVIBE_GATE_PYTHON}" "${GATE_PARSER}" parse-service-status - --field "${field}"
+}
+
 gate_wait_instance_unreachable() {
   local timeout_sec="${1:-${AVIBE_GATE_INSTANCE_TIMEOUT_SEC}}"
   local deadline
@@ -456,7 +441,9 @@ gate_wait_instance_unreachable() {
       fi
     fi
     if [ -z "${AVIBE_GATE_REMOTE_HEALTH_URL}" ] && [ -z "${AVIBE_GATE_LOCAL_HEALTH_URL}" ]; then
-      if ! gate_vibe_cmd status >/dev/null 2>&1; then
+      local stopped
+      stopped="$(gate_service_status_field "stopped")"
+      if [ "${stopped}" = "true" ]; then
         return 0
       fi
       remote_down="false"
@@ -492,7 +479,9 @@ gate_wait_instance_reachable() {
       fi
     fi
     if [ -z "${AVIBE_GATE_REMOTE_HEALTH_URL}" ] && [ -z "${AVIBE_GATE_LOCAL_HEALTH_URL}" ]; then
-      if ! gate_vibe_cmd status >/dev/null 2>&1; then
+      local reachable
+      reachable="$(gate_service_status_field "reachable")"
+      if [ "${reachable}" != "true" ]; then
         ok="false"
       fi
     fi

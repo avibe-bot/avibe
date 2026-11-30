@@ -3,8 +3,11 @@
 # Blocks all private-network paths on the guest for AVIBE_GATE_BLOCK_DURATION_SEC
 # (default 20 s) using the runner's pfctl anchor mechanism (or custom block/lift
 # commands), lifts the block, records recovery time back to the initial selected
-# direct path (ipv4/ipv6), and checks that the Desktop app did not reload.
-# Note: composer draft preservation stays with the Agent.
+# direct path (ipv4/ipv6) for client=desktop, and verifies native Desktop process
+# and stderr stability.
+# Note: WebView document no-reload and composer draft preservation stay with the
+# Agent (view.reload() does not restart the native process or emit an
+# unconditional log line).
 set -u
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -74,7 +77,7 @@ while [ "${round}" -le "${ROUNDS}" ]; do
     if [ "${total_lines}" -gt 200 ]; then
       from_line=$((total_lines - 200))
     fi
-    sel="$("${AVIBE_GATE_PYTHON}" "${GATE_PARSER}" parse-ui-log "${AVIBE_GATE_INSTANCE_UI_LOG}" --from-line "${from_line}" --field latest_selected)"
+    sel="$("${AVIBE_GATE_PYTHON}" "${GATE_PARSER}" parse-ui-log "${AVIBE_GATE_INSTANCE_UI_LOG}" --from-line "${from_line}" --client desktop --field latest_selected)"
     if [ "${sel}" = "ipv4" ] || [ "${sel}" = "ipv6" ]; then
       initial_selected="${sel}"
       break
@@ -109,13 +112,14 @@ while [ "${round}" -le "${ROUNDS}" ]; do
 
   lift_rc=0
   gate_lift_private_paths || lift_rc=$?
-  BLOCKED=0
   lift_epoch="$(gate_now_epoch)"
 
   if [ "${lift_rc}" -ne 0 ]; then
-    gate_emit_result "link_recovery_r${round}_lift" "false" "{\"lift_rc\":${lift_rc}}" "{\"lift_rc\":0}" "failed to lift private-network block"
+    # Keep BLOCKED=1 so the EXIT trap retries lifting the private-network block.
+    gate_emit_result "link_recovery_r${round}_lift" "false" "{\"lift_rc\":${lift_rc}}" "{\"lift_rc\":0}" "failed to lift private-network block; cleanup trap will retry"
     break
   fi
+  BLOCKED=0
 
   rec_deadline="$(gate_deadline_epoch "${AVIBE_GATE_RECOVERY_TIMEOUT_SEC}")"
   recovered="false"
@@ -126,6 +130,7 @@ while [ "${round}" -le "${ROUNDS}" ]; do
       --from-line "${log_mark}" \
       --since-epoch "${lift_epoch}" \
       --target-selected "${initial_selected}" \
+      --client desktop \
       --field first_target_elapsed_sec)"
     if [ "${log_sec}" != "null" ]; then
       recovered="true"
@@ -145,16 +150,15 @@ while [ "${round}" -le "${ROUNDS}" ]; do
     "${recovered}" \
     "{\"selected\":\"${initial_selected}\",\"recovered\":${recovered},\"recovery_log_sec\":${recovery_log_sec},\"recovery_wall_sec\":${recovery_wall_sec},\"block_sec\":${AVIBE_GATE_BLOCK_DURATION_SEC}}" \
     "{\"selected\":\"${initial_selected}\",\"recovered\":true,\"max_sec\":${AVIBE_GATE_RECOVERY_TIMEOUT_SEC}}" \
-    "private-network block for ${AVIBE_GATE_BLOCK_DURATION_SEC}s then lift -> link returns to ${initial_selected}"
+    "private-network block for ${AVIBE_GATE_BLOCK_DURATION_SEC}s then lift -> client=desktop link returns to ${initial_selected}"
 
-  # Verify the Desktop app stayed on the same process without panics or reload signals.
+  # Verify native Desktop process continuity and captured stderr health.
+  # WebView document no-reload (and composer draft preservation) cannot be
+  # proved from PID/stderr alone and stays with the Agent.
   pid_after="$(gate_app_primary_pid)"
   pid_stable="false"
   if [ -n "${pid_before}" ] && [ "${pid_after}" = "${pid_before}" ]; then
     pid_stable="true"
-  elif [ -z "${pid_before}" ] && [ -z "${pid_after}" ]; then
-    # App bundle path was not running locally (e.g. remote desktop case); record clearly as false.
-    pid_stable="false"
   fi
 
   err_panics="0"
@@ -171,16 +175,16 @@ while [ "${round}" -le "${ROUNDS}" ]; do
     rm -f "${err_slice}"
   fi
 
-  no_reload_pass="false"
-  if [ "${pid_stable}" = "true" ] && [ "${err_panics}" = "0" ] && [ "${err_reloads}" = "0" ] && [ "${err_ended}" = "0" ]; then
-    no_reload_pass="true"
+  process_stable_pass="false"
+  if [ "${pid_stable}" = "true" ] && [ "${err_checked}" = "true" ] && [ "${err_panics}" = "0" ] && [ "${err_reloads}" = "0" ] && [ "${err_ended}" = "0" ]; then
+    process_stable_pass="true"
   fi
   gate_emit_result \
-    "link_recovery_r${round}_no_reload" \
-    "${no_reload_pass}" \
+    "link_recovery_r${round}_native_process_stable" \
+    "${process_stable_pass}" \
     "{\"pid_stable\":${pid_stable},\"stderr_checked\":${err_checked},\"panic_count\":${err_panics},\"reload_signals\":${err_reloads},\"session_ended\":${err_ended}}" \
-    "{\"pid_stable\":true,\"panic_count\":0,\"reload_signals\":0,\"session_ended\":0}" \
-    "Desktop process continuity and absence of reload/panic signals during link recovery (draft check stays with Agent)"
+    "{\"pid_stable\":true,\"stderr_checked\":true,\"panic_count\":0,\"reload_signals\":0,\"session_ended\":0}" \
+    "native Desktop PID continuity and captured stderr health during link recovery (WebView document no-reload and composer draft check stay with Agent)"
 
   round=$((round + 1))
 done
