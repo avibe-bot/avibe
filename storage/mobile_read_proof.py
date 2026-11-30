@@ -22,7 +22,7 @@ from config import paths
 from config.atomic_io import write_atomic
 from config.v2_config import V2Config, config_file_lock
 from core import device_channel_release
-from core.mobile_health_contract import MobileError
+from core.mobile_health_contract import ChannelRegistryUnavailable, MobileError
 from storage.mobile_store import MobileStore, mobile_store_path
 from vibe.account_session_revoke import pairing_epoch
 from vibe.binding_admission import reset_in_progress
@@ -69,7 +69,7 @@ def _optional(fn):
     def attempt(*args, **kwargs):
         try:
             return fn(*args, **kwargs)
-        except (OSError, ValueError, RecursionError, sqlite3.DatabaseError):
+        except (OSError, ValueError, RecursionError, sqlite3.DatabaseError, ChannelRegistryUnavailable):
             return None
     return attempt
 
@@ -269,11 +269,13 @@ class ReadAdmission:
         self.health = {**record, **(record['health'] or {})} if device_channel_release.SHIPS_V1 else record
 
     def check_external(self):
+        from config.v2_config import try_config_file_lock
         record = self.record
-        with config_file_lock():
+        enabled = device_channel_release.SHIPS_V1
+        with (try_config_file_lock() if enabled else config_file_lock()):
             if _scope(V2Config.load()) != record['scope'] or _slot() != record:
                 raise _Miss
-            with _registry(writer=False) as reg:
+            with _registry(writer=False, timeout=0 if enabled else 5) as reg:
                 # _retired's SELECT, not BEGIN, pins the admission snapshot.
                 if not _registry_admits(record, reg) or _slot() != record or _age(record) is None:
                     raise _Miss
@@ -349,6 +351,30 @@ class OwnerProof:
     age_seconds: float
 
 
+@dataclass(frozen=True)
+class ScheduleOwnerProof(OwnerProof):
+    witness_subject: str
+    witness_device: str
+    witness_epoch: str
+    witness_idle_until: float
+    verified: float
+    service_pid: int
+    service_generation: str
+
+    def decision_wall(self, *, wall, elapsed):
+        # Read the wall clock once after generation validation. The caller must
+        # use this very sample for bearer, target, lease and push expiry too.
+        try:
+            if _generation(self.service_pid) != self.service_generation:
+                return None
+            now = wall()
+            from storage.device_channel_registry import idle_window_start
+            return now if (idle_window_start(self.witness_idle_until) <= now < self.witness_idle_until
+                           and 0 <= elapsed() - self.verified < MAX_AGE) else None
+        except (OSError, ValueError, OverflowError, AttributeError):
+            return None
+
+
 def _validated_locked(record, scope, registry, db):
     if not _well_formed(record) or not scope or scope != record['scope'] or reset_in_progress():
         return None
@@ -379,12 +405,14 @@ def validate_schedule_proof_locked(config, registry_conn, *, health_conn=None) -
             record = _slot()
             if not scope or scope != _scope(config) or scope != record.get('scope') or not _well_formed(record):
                 return None
-            if not links.base_admits(registry_conn, record) or _slot() != record:
+            cutoff = links.witness_idle_cutoff(registry_conn, record)
+            if cutoff is None or _slot() != record:
                 return None
             age = _age(record)
-            return None if age is None else OwnerProof(scope[0], scope[2], scope[1], record['subject'], age)
-        except DBAPIError:
-            return None  # The caller owns the transaction and its rollback.
+            return None if age is None else ScheduleOwnerProof(scope[0], scope[2], scope[1], record['subject'], age,
+                record['witness_subject'], *record['witness'], cutoff, record['verified'], record['pid'], record['generation'])
+        except (DBAPIError, MobileError):
+            return None  # A failed evidence read is a proof miss; caller owns rollback.
     if health_conn is None or not health_conn.in_transaction:
         return None
     scope = _scope(V2Config.load())  # Caller may have loaded its config before acquiring the fence.

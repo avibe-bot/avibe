@@ -8,6 +8,7 @@ from dataclasses import dataclass
 import re
 from typing import Any, Iterator, Mapping
 
+from core import device_channel_release
 from core.inbox_events import (
     DEFINITIONS_UPDATED_EVENT,
     RUNS_UPDATED_EVENT,
@@ -497,6 +498,7 @@ _VIEWER_HTTP_NAMESPACES = (
 )
 _VIEWER_HTTP_MUTATION_RULES = (
     ("PUT", re.compile(r"^/api/devices/[^/]+/(?:notifications|schedule)$")),
+    ("POST", re.compile(r"^/api/devices/health/clear$")),
     ("POST", re.compile(r"^/api/devices/(?:self|sign-out-others|[^/]+/sign-out)$")),
     ("PUT", re.compile(r"^/api/notifications/preferences$")),
     ("PUT", re.compile(r"^/api/home/preferences$")),
@@ -760,6 +762,8 @@ def http_authorization_policy(
         # Owner policy alone is insufficient: the handlers additionally enforce
         # direct loopback, and prepare requires exact Origin plus shared CSRF.
         return HttpAuthorizationPolicy("owner", direct_loopback_only=True)
+    if normalized_method == 'POST' and path == '/api/devices/self/link' and device_channel_release.SHIPS_V1:
+        return HttpAuthorizationPolicy('viewer')  # Signed SID/installation checked by the handler.
     if _path_in_namespaces(path, _VIEWER_HTTP_NAMESPACES):
         return HttpAuthorizationPolicy("viewer")
     if any(

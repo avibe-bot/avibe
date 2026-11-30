@@ -6,6 +6,7 @@ published only after the *same* GET reconciles the exact Health generation.
 from __future__ import annotations
 
 from concurrent.futures import Future
+from functools import wraps
 from dataclasses import dataclass, field
 from threading import Event, Lock
 import json
@@ -14,18 +15,30 @@ import secrets
 import stat
 import time
 
-from config.v2_config import V2Config, config_file_lock
+from sqlalchemy import select
+
+from config.v2_config import V2Config, try_config_file_lock
+from storage.db import try_admitted_sqlite_writer
 from storage import mobile_read_proof as proof
-from storage.device_channel_registry import IDLE, active_link_locked
+from storage import device_channel_registry as registry
+from storage.device_channel_registry import active_link_locked, active_link_idle_cutoff_locked
 
 
-_WITNESS = '''SELECT subject,device_id,epoch FROM device_channel_links
-    WHERE binding=? AND instance_id=? AND pairing_epoch=? AND revoked_at IS NULL
-    AND credential_hash IS NOT NULL AND last_seen>? ORDER BY last_seen DESC LIMIT 1'''
+def _optional(fn):
+    # Only the proof is speculative. Acquisition, compatibility and file
+    # failures cannot abort the mandatory live Health operation.
+    @wraps(fn)
+    def attempt(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except Exception:
+            return None
+    return attempt
 
 
-def _sql(conn, stmt, args):
-    return (getattr(conn, 'exec_driver_sql', None) or conn.execute)(stmt, args)
+def _pool_scope(scope):
+    c = registry.links.c
+    return (c.binding == scope[2]) & (c.instance_id == scope[0]) & (c.pairing_epoch == scope[1])
 
 
 def _active(reg, scope, subject, device, epoch):
@@ -34,18 +47,16 @@ def _active(reg, scope, subject, device, epoch):
 
 
 def _select(reg, scope):
-    row = _sql(reg, _WITNESS, (scope[2], scope[0], scope[1], int(time.time()) - IDLE)).fetchone()
-    if row and _active(reg, scope, *row):
-        return tuple(row)
-    return None
+    rows = registry.read_links(reg, _pool_scope(scope), int(time.time()), witness=True)
+    return next(((r['subject'], r['device_id'], r['epoch']) for r in rows), None)
 
 
-@proof._optional
+@_optional
 def has_witness():
-    with config_file_lock():
+    with try_config_file_lock():
         scope = proof._scope(V2Config.load())
         if scope:
-            with proof._registry(writer=False) as reg:
+            with proof._registry(writer=False, timeout=0) as reg:
                 return bool(_select(reg, scope))
     return False
 
@@ -53,16 +64,18 @@ def has_witness():
 def _grant(reg, scope, subject, mid):
     # A separate phone may be the scheduling witness. Pin the actual producing
     # phone's management epoch AND the grant id/revision; subject alone is not consent.
-    row = _sql(reg, 'SELECT device_id,epoch,grant_id,grant_revision FROM device_channel_links '
-               'WHERE health_device_id=? AND grant_id IS NOT NULL', (mid,)).fetchone()
-    if row and _active(reg, scope, subject, row[0], row[1]):
-        return list(row)
-    return None
+    c = registry.links.c
+    rows = registry.read_links(reg, _pool_scope(scope) & (c.subject == subject) & (c.health_device_id == mid)
+                               & c.grant_id.is_not(None) & c.credential_hash.is_not(None), time.time())
+    return next(([r[k] for k in ('device_id','epoch','grant_id','grant_revision')] for r in rows
+                 if r['link_state'] == 'usable'), None)
 
 
 def well_formed(record):
-    base = {'scope', 'subject', 'pid', 'generation', 'attempt', 'verified', 'witness', 'health'}
+    base = {'scope', 'subject', 'pid', 'generation', 'attempt', 'verified', 'witness_subject', 'witness', 'health'}
     if set(record) != base:
+        return False
+    if not _text(record['witness_subject']):
         return False
     witness, health = record['witness'], record['health']
     if not (isinstance(witness, list) and len(witness) == 2 and _text(witness[0]) and proof._hex_key(witness[1], 32)):
@@ -83,8 +96,15 @@ def _text(value):
     return isinstance(value, str) and bool(value) and value == value.strip()
 
 
+def witness_idle_cutoff(reg, record):
+    instance, pairing, binding = record['scope']
+    device, epoch = record['witness']
+    return active_link_idle_cutoff_locked(reg, instance_id=instance, binding=binding,
+        pairing_epoch=pairing, owner_subject=record['witness_subject'], device_id=device, epoch=epoch, now=time.time())
+
+
 def base_admits(reg, record):
-    return _active(reg, record['scope'], record['subject'], *record['witness'])
+    return _active(reg, record['scope'], record['witness_subject'], *record['witness'])
 
 
 def health_admits(reg, record):
@@ -96,72 +116,102 @@ def health_admits(reg, record):
 
 @dataclass
 class Reservation:
-    slot: dict
-    started: float
-    candidate: dict | None
+    scope: list
+    ticket: int
+    slot: dict | None = None
+    started: float = 0
+    candidate: dict | None = None
     published: dict | None = None
 
 
-@proof._optional
+@_optional
 def reserve(config, store=None, observed=None):
-    pid = os.getpid()
-    generation = proof._generation(pid)
-    if not generation or not proof.current_process_owns_service_instance():
+    if not proof.current_process_owns_service_instance():
         return None
-    with config_file_lock():
+    with try_config_file_lock():
         scope = proof._scope(V2Config.load())
         if not scope or scope != proof._scope(config):
             return None
-        with proof._registry(timeout=0) as reg:
-            # Prefer the existing exact witness to avoid bouncing the proof
-            # between equally active phones when last_seen changes between polls.
-            old = proof._slot()
-            if proof._age(old) is not None and old['scope'] == scope and base_admits(reg, old):
-                witness = (old['subject'], *old['witness'])
-            else:
-                witness = _select(reg, scope)
-            if not witness:
+        with try_admitted_sqlite_writer() as reg:
+            c = registry.observations.c
+            subject = reg.scalar(select(c.subject).where(c.binding == scope[2], c.instance_id == scope[0],
+                                                        c.pairing_epoch == scope[1]))
+            if not _text(subject):
                 return None
-            subject, device, epoch = witness
-            record = dict(scope=scope, subject=subject, witness=[device, epoch], pid=pid, generation=generation)
-            carry = proof._age(old) is not None and all(old[k] == v for k, v in record.items())
-            candidate = None
-            if observed and store is not None and observed['owner_subject'] == subject:
-                mid = observed['id']
-                grant = _grant(reg, scope, subject, mid)
-                if grant and not proof._pending(reg, mid):
-                    with store.transaction(read_only=True, timeout=0) as db:
-                        dev = store.read_enrollment(db)
-                        if dev and (dev['id'], dev['instance_id'], dev['owner_subject']) == (mid, scope[0], subject):
-                            candidate = dict(device=mid, grant=dev['grant'], channel_grant=grant,
-                                             intent=proof._intent_generation(reg, mid), association=proof._association(reg, mid))
-            # An outage can retain only the original deadline and exact authority.
-            # A link-only reservation need never consult private state. Health
-            # readers still revalidate any carried endorsement in both databases.
-            health = old['health'] if carry and (store is None or candidate == old['health']) else None
-            record.update(attempt=secrets.token_hex(16), health=health)
-            if carry:
-                record['verified'] = old['verified']
-            parent = proof._path().parent
-            parent.mkdir(exist_ok=True, mode=0o700)
-            if not stat.S_ISDIR(parent.lstat().st_mode):
-                return None
-            proof.write_atomic(proof._path(), json.dumps(record))
-            return Reservation(record, proof.suspend_elapsed(), candidate)
+            reservation = Reservation(scope, registry.reserve_observation(reg, scope[2], scope[0]))
+        # Commit the ticket before any optional witness, grant or slot work.
+        _stage(reservation, subject, store, observed)
+        return reservation
 
 
-@proof._optional
+@_optional
+def _stage(reservation, subject, store, observed):
+    scope = reservation.scope
+    pid = os.getpid()
+    generation = proof._generation(pid)
+    if not generation:
+        return
+    with proof._registry(timeout=0) as reg:
+        # Prefer the existing exact witness to avoid bouncing the proof
+        # between equally active phones when last_seen changes between polls.
+        old = proof._slot()
+        if (proof._age(old) is not None and old['scope'] == scope and old['subject'] == subject
+                and base_admits(reg, old)):
+            witness = (old['witness_subject'], *old['witness'])
+        else:
+            witness = _select(reg, scope)
+        if not witness:
+            return None
+        account, device, epoch = witness
+        record = dict(scope=scope, subject=subject, witness_subject=account, witness=[device, epoch],
+                      pid=pid, generation=generation)
+        carry = proof._age(old) is not None and all(old[k] == v for k, v in record.items())
+        candidate = None
+        if observed and store is not None and observed['owner_subject'] == subject:
+            mid = observed['id']
+            grant = _grant(reg, scope, subject, mid)
+            if grant and not proof._pending(reg, mid):
+                with store.transaction(read_only=True, timeout=0) as db:
+                    dev = store.read_enrollment(db)
+                    if dev and (dev['id'], dev['instance_id'], dev['owner_subject']) == (mid, scope[0], subject):
+                        candidate = dict(device=mid, grant=dev['grant'], channel_grant=grant,
+                                         intent=proof._intent_generation(reg, mid), association=proof._association(reg, mid))
+        # An outage can retain only the original deadline and exact authority.
+        # A link-only reservation need never consult private state. Health
+        # readers still revalidate any carried endorsement in both databases.
+        health = old['health'] if carry and (store is None or candidate == old['health']) else None
+        record.update(attempt=secrets.token_hex(16), health=health)
+        if carry:
+            record['verified'] = old['verified']
+        parent = proof._path().parent
+        parent.mkdir(exist_ok=True, mode=0o700)
+        if not stat.S_ISDIR(parent.lstat().st_mode):
+            return None
+        proof.write_atomic(proof._path(), json.dumps(record))
+        reservation.slot, reservation.started, reservation.candidate = record, proof.suspend_elapsed(), candidate
+
+
+@_optional
 def publish_base(reservation, identity):
     if not reservation:
         return False
     prior = reservation.slot
-    if (identity['id'], identity['owner_subject']) != (prior['scope'][0], prior['subject']):
+    instance, pairing, binding = reservation.scope
+    if identity['id'] != instance or not _text(identity.get('owner_subject')):
         return False
-    with config_file_lock():
-        if proof._scope(V2Config.load()) != prior['scope']:
+    owner = registry.Owner(binding, instance, identity['owner_subject'], pairing)
+    with try_config_file_lock():
+        if proof._scope(V2Config.load()) != reservation.scope:
             return False
-        with proof._registry(timeout=0) as reg:
-            if proof._slot() != prior or not base_admits(reg, prior):
+        # The live answer is transfer evidence even when the slot was vetoed.
+        # Commit this fence before trying to publish anything based on it.
+        with try_admitted_sqlite_writer() as reg:
+            accepted = registry.observe(reg, owner, reservation.ticket, int(time.time()))
+        if not accepted or not prior or owner.subject != prior['subject']:
+            return False
+        with try_admitted_sqlite_writer() as reg:
+            if (not registry.observation_current(reg, owner, reservation.ticket) or
+                    proof._slot() != prior or not base_admits(reg, prior)):
                 return False
             # A new base never renews an old Health verification. Only the
             # reconciliation of this GET may attach the captured exact grant.
@@ -173,13 +223,13 @@ def publish_base(reservation, identity):
             return True
 
 
-@proof._optional
+@_optional
 def endorse(store, reservation):
     base = reservation.published
     if not base or not reservation.candidate:
         return
     record = {**base, 'health': reservation.candidate, 'attempt': secrets.token_hex(16)}
-    with config_file_lock():
+    with try_config_file_lock():
         if proof._scope(V2Config.load()) != record['scope']:
             return
         with proof._registry(timeout=0) as reg:
@@ -190,15 +240,15 @@ def endorse(store, reservation):
                     proof.write_atomic(proof._path(), json.dumps(record))
 
 
-@proof._optional
+@_optional
 def ready():
     record = proof._slot()
     if proof._age(record) is None:
         return False
-    with config_file_lock():
+    with try_config_file_lock():
         if proof._scope(V2Config.load()) != record['scope']:
             return False
-        with proof._registry(writer=False) as reg:
+        with proof._registry(writer=False, timeout=0) as reg:
             return base_admits(reg, record) and proof._slot() == record and proof._age(record) is not None
 
 

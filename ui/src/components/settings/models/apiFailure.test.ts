@@ -63,6 +63,29 @@ describe('apiFailure — whether the route named the failure', () => {
     });
   });
 
+  it('preserves top-level provider_response on pre-admission probe error envelopes', async () => {
+    const providerResponse = {
+      reached: false,
+      http_status: null,
+      stage: 'engine',
+      error_type: null,
+      error_message: null,
+      reply_excerpt: null,
+      local_error: 'cliproxyapi is not listening',
+      elapsed_ms: 0,
+    };
+    const failure = await failureFor(() => Response.json({
+      error: 'engine_down',
+      provider_response: providerResponse,
+    }, { status: 503 }));
+    expect(failure).toMatchObject({
+      code: 'engine_down',
+      serverNamed: true,
+      responseStatus: 503,
+      providerResponse,
+    });
+  });
+
   it('reads a body that would not parse as UNNAMED', async () => {
     // The server may well have written before this response was truncated.
     const failure = await failureFor(() => new Response('<html>502</html>', { status: 502 }));

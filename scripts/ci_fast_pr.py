@@ -89,7 +89,7 @@ def selected(scope: Scope) -> tuple[set[str], set[str]]:
     # Named inputs that the old path heuristic did not recognize in isolation.
     if 'updater-ui' in named:
         groups.add('desktop')
-    if 'vibe/personal_claims.py' in paths:
+    if 'admission' in named:
         groups.add('identity')
     if 'core/update_checker.py' in paths:
         groups.add('install')
