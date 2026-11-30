@@ -15,7 +15,14 @@ import {
   type NativeVoiceHoldTimings,
 } from './native';
 import { VOICE_LEVEL_INTERVAL_MS } from './voiceActivity';
-import type { VoiceCaptureAttempt, VoiceCaptureTrace, VoiceInputPort, VoiceNativeEnd } from './voiceCaptureTrace';
+import type {
+  VoiceCaptureAttempt,
+  VoiceCaptureTrace,
+  VoiceHoldRoute,
+  VoiceHoldWhy,
+  VoiceInputPort,
+  VoiceNativeEnd,
+} from './voiceCaptureTrace';
 import {
   VOICE_CAPTURE_STOP_TIMEOUT_MS,
   type VoicePcmCapture,
@@ -138,6 +145,37 @@ const lostTapCounts = (lost: unknown): Partial<VoiceCaptureAttempt> => {
   };
 };
 
+/** Why the App deferred a hold's microphone until recognition (`ios/Avibe/NativeHoldCapture.swift`);
+ *  any other non-empty string is `unknown`. */
+const HOLD_WHY = new Set<VoiceHoldWhy>(['other', 'bluetooth']);
+const holdWhy = (value: unknown): VoiceHoldWhy | undefined => (
+  typeof value === 'string' && value.length > 0
+    ? (HOLD_WHY.has(value as VoiceHoldWhy) ? value as VoiceHoldWhy : 'unknown')
+    : undefined
+);
+
+/** The output ports the trace names (`AVAudioSession.Port` raw values, plus `none` when no output
+ *  is active); any other non-empty string is `unknown`. */
+const HOLD_ROUTES = new Set<VoiceHoldRoute>([
+  'Speaker',
+  'Receiver',
+  'Headphones',
+  'BluetoothA2DPOutput',
+  'BluetoothHFP',
+  'BluetoothLEOutput',
+  'AirPlay',
+  'CarAudio',
+  'USBAudio',
+  'LineOut',
+  'HDMI',
+  'none',
+]);
+const holdRoute = (value: unknown): VoiceHoldRoute | undefined => (
+  typeof value === 'string' && value.length > 0
+    ? (HOLD_ROUTES.has(value as VoiceHoldRoute) ? value as VoiceHoldRoute : 'unknown')
+    : undefined
+);
+
 /** The input ports the trace names (`AVAudioSession.Port`); any other is `other`. */
 const INPUT_PORTS = new Set<VoiceInputPort>([
   'MicrophoneBuiltIn', 'MicrophoneWired', 'BluetoothHFP', 'USBAudio', 'CarAudio', 'LineIn', 'none',
@@ -153,6 +191,8 @@ const holdTimings = (timings: NativeVoiceHoldTimings | undefined): Partial<Voice
   const variant = timings.variant;
   const fields: Partial<VoiceCaptureAttempt> = {
     ...(variant === 'early' || variant === 'quiet' || variant === 'late' ? { hold: variant } : {}),
+    holdWhy: holdWhy(timings.why),
+    holdRoute: holdRoute(timings.route),
     holdRecMs: count(timings.recognisedAt),
     holdLiveMs: count(timings.liveAt),
     holdBufMs: count(timings.firstBufferAt),
