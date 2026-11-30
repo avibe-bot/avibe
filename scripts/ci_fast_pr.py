@@ -64,6 +64,16 @@ def selected(scope: Scope) -> tuple[set[str], set[str]]:
     paths = scope.verified_paths or (scope.paths if scope.routable else ())
     if not paths:
         raise ValueError('No verified PR change range; cannot select sensitive proofs')
+    groups, jobs = _standard_portfolio(paths)
+    # Only these inputs need the native snapshot step on both supported Windows runners.
+    # This is additive even when a PR also requests the standard sensitive portfolio.
+    if 'config/v2_config.py' in paths or 'tests/test_config_snapshots.py' in paths:
+        groups = groups | {'windows-config'}
+        jobs = jobs | {'windows-model-hub'}
+    return groups, jobs
+
+
+def _standard_portfolio(paths: tuple[str, ...]) -> tuple[set[str], set[str]]:
     # The allowlist controls admission only. Once admitted, evaluate the old
     # producer policy over the entire diff, not just the admitted files.
     if '.github/request-sensitive-checks.md' in paths:
@@ -106,7 +116,7 @@ def verify(gate: str, needs: dict) -> None:
     if outputs['portfolio'] not in ('true', 'false'):
         raise ValueError('Missing portfolio disposition')
     routed = json.loads(outputs['dispatch_jobs'])
-    jobs = LINUX if gate == 'fast-gate' else EXTRA
+    jobs = LINUX if gate == 'fast-gate' else EXTRA | {'windows-model-hub'}
     legacy = {'unit-tests', 'install-upgrade-regression', 'windows-install-smoke'} if gate == 'sensitive-proof' else set()
     if set(needs) != {'changes', *jobs, *legacy}:
         raise ValueError('Missing or unexpected gate dependencies')

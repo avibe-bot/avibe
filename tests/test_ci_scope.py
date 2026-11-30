@@ -461,7 +461,7 @@ IDENTITY_PRODUCERS = {'ui-browser-checks', 'windows-control-ipc'}
     'storage/device_registry.py', 'storage/device_account_signout.py', 'storage/device_activity.py',
     'storage/device_health_owner_checks.py',
     'vibe/ui_compat.py', 'vibe/declared_proxy.py', 'vibe/direct_ingress.py', 'vibe/network_position.py', 'vibe/instance_address.py',
-    'config/v2_config.py', 'storage/lock.py', 'storage/db.py', 'storage/models.py',
+    'storage/lock.py', 'storage/db.py', 'storage/models.py',
     'vibe/runtime.py', 'config/atomic_io.py', 'core/agent_core/tools/windows_files.py',
 ])
 def test_interactive_admission_path_alone_requires_both_identity_producers(path):
@@ -519,7 +519,8 @@ def test_4608_merge_paths_require_real_identity_results_without_marker(tmp_path)
     outputs = dict(line.split('=', 1) for line in output.read_text().splitlines())
     assert outputs['portfolio'] == outputs['sensitive'] == 'true'
     dispatch = json.loads(outputs['dispatch_jobs'])
-    assert {job for job, route in dispatch.items() if route == 'run'} == LINUX | IDENTITY_PRODUCERS
+    snapshot_producers = IDENTITY_PRODUCERS | {'windows-model-hub'}  # config/v2_config.py
+    assert {job for job, route in dispatch.items() if route == 'run'} == LINUX | snapshot_producers
 
     gate = workflow()['jobs']['sensitive-proof']
     assert gate['if'] == (
@@ -537,7 +538,7 @@ def test_4608_merge_paths_require_real_identity_results_without_marker(tmp_path)
                               env={**env, 'NEEDS_JSON': json.dumps(results)})
 
     assert check(needs).returncode == 0
-    for job in IDENTITY_PRODUCERS:
+    for job in snapshot_producers:
         assert job in gate['needs']
         for status in ('skipped', 'failure'):
             bad = check({**needs, job: {'result': status}})
@@ -561,7 +562,11 @@ def test_named_files_and_manual_request_select_real_proofs():
     assert selected(scope('patches/model-hub-engine-channel.json')) == ({'shared'}, LINUX | {'manifest-consistency'})
     assert selected(scope('storage/alembic/versions/new_revision.py'))[1] == LINUX | {'install-upgrade-shards'}
     assert selected(scope('ios/AvibeTests/MobileOnboardingTests.swift', 'ui/thread_bootstrap.ts'))[1] == LINUX | {'ios-shell'}
-    assert selected(scope('.github/request-sensitive-checks.md'))[1] == LINUX | EXTRA
+    marker = '.github/request-sensitive-checks.md'
+    assert selected(scope(marker))[1] == LINUX | EXTRA
+    assert selected(scope(marker, 'config/v2_config.py'))[1] == LINUX | EXTRA | {'windows-model-hub'}
+    assert selected(scope('config/v2_config.py')) == ({'identity', 'windows-config'}, LINUX | IDENTITY_PRODUCERS | {'windows-model-hub'})
+    assert selected(scope('tests/test_config_snapshots.py')) == ({'windows-config'}, LINUX | {'windows-model-hub'})
 
 
 @pytest.mark.parametrize('path', [
@@ -596,7 +601,7 @@ def test_ui_bundle_inputs_are_built_on_linux_without_the_simulator(path):
 def test_portfolio_aggregate_rejects_missing_cancelled_skipped_or_red(gate):
     from scripts.ci_fast_pr import LINUX, EXTRA, verify
 
-    jobs = LINUX if gate == 'fast-gate' else EXTRA
+    jobs = LINUX if gate == 'fast-gate' else EXTRA | {'windows-model-hub'}
     dispatch = dict.fromkeys(jobs, 'run')
     needs = {name: {'result': 'success'} for name in jobs}
     if gate == 'sensitive-proof':
