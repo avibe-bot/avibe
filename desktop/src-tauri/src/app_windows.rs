@@ -952,6 +952,10 @@ async fn launch_owned(source: &Source, request: &Request, protocol: bool) -> Sta
         }
     };
     entry.document.bind(window.as_ref());
+    // Built hidden and without focus: its page gets the keyboard now, so
+    // that typing works as soon as the window is brought forward.
+    #[cfg(target_os = "macos")]
+    crate::macos_first_responder::give_to_page(&window);
     if source.runtime.disposable {
         crate::direct::shell::app_window_created(app, &label, &source.runtime.origin, direct_route);
     }
@@ -1009,12 +1013,6 @@ async fn launch_owned(source: &Source, request: &Request, protocol: bool) -> Sta
             },
         );
     }
-    // Built hidden and without focus: its page gets the keyboard now, so
-    // that typing works as soon as the window is brought forward. After the
-    // Show title bar, which sets the window's style mask: AppKit stops giving
-    // keys to the first responder it had until one is set again.
-    #[cfg(target_os = "macos")]
-    crate::macos_first_responder::give_to_page(&window);
     let cleanup_app = app.clone();
     let cleanup_label = label.clone();
     let cleanup_entry = entry.clone();

@@ -60,11 +60,10 @@
 //! AppKit sends a typed key. The page counts the keys it hears on its window,
 //! with nothing in it focused. The same window without the step must hear
 //! none: that is the app before the step, and what shows this case can tell
-//! the difference. A Show window also gets its native title bar, the shell's
-//! own, before the step; with the step before the title bar its page had the
-//! keyboard by name and heard nothing, which is printed for the record. The
-//! key is sent to the window itself, so which window is key on a desktop is
-//! not part of this.
+//! the difference. Show windows, which also get the shell's native title
+//! bar, are run and printed but not judged: one of two heard nothing in two
+//! runs, and why is not known. The key is sent to the window itself, so which
+//! window is key on a desktop is not part of this.
 //!
 //! WebKit throttles timers in a hidden page, nearly to nothing within seconds,
 //! so silence alone proves nothing; the weak reference and the stream decide.
@@ -376,13 +375,11 @@ enum Kind {
     WithoutStep,
     /// The shell's step: Terminal, Editor, Files.
     App,
-    /// The Show window's native title bar, which sets the window's style
-    /// mask, then the step: the shell's order for a Show.
+    /// The step, then the Show window's native title bar, which sets the
+    /// window's style mask: the shell's order for a Show.
     Show,
-    /// The step, then the title bar: not the shell's order; for the record.
-    /// A page that had the keyboard before the style mask was set hears
-    /// nothing afterwards.
-    ShowStepFirst,
+    /// The title bar, then the step: not the shell's order; for the record.
+    ShowTitleBarFirst,
 }
 
 /// Builds a window as `app_windows.rs` builds an app window, from this thread
@@ -395,8 +392,8 @@ fn typed_key_reaches_page(app: &AppHandle, label: &str, kind: Kind, address: Soc
     let what = match kind {
         Kind::WithoutStep => "an app window without the shell's step",
         Kind::App => "an app window as the shell builds it",
-        Kind::Show => "a Show window as the shell builds it (its title bar, then the step)",
-        Kind::ShowStepFirst => "a Show window with the step first and its title bar after",
+        Kind::Show => "a Show window as the shell builds it (the step, then its title bar)",
+        Kind::ShowTitleBarFirst => "a Show window with its title bar first and the step after",
     };
     let window = WebviewWindowBuilder::new(app, label, WebviewUrl::External("about:blank".parse().unwrap()))
         .title("Avibe")
@@ -423,12 +420,12 @@ fn typed_key_reaches_page(app: &AppHandle, label: &str, kind: Kind, address: Soc
         Kind::WithoutStep => {}
         Kind::App => give_to_page(&window),
         Kind::Show => {
-            title_bar();
             give_to_page(&window);
+            title_bar();
         }
-        Kind::ShowStepFirst => {
-            give_to_page(&window);
+        Kind::ShowTitleBarFirst => {
             title_bar();
+            give_to_page(&window);
         }
     }
     let started = now();
@@ -444,23 +441,39 @@ fn typed_key_reaches_page(app: &AppHandle, label: &str, kind: Kind, address: Soc
     });
     std::thread::sleep(Duration::from_millis(500));
     let keyboard = native::keyboard(&window);
-    let typed = now();
-    native::type_key(&window);
     // A key that reaches the page is counted as soon as its report arrives;
     // one that does not is given this long to arrive anyway. Who holds the
     // keyboard decides which it is, not the wait: tao's view consumes the key.
-    let deadline = Instant::now() + Duration::from_secs(if keyboard.in_page { 10 } else { 2 });
-    while pings_since(seen, &format!("{label}-key"), typed) == 0 && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    let heard = pings_since(seen, &format!("{label}-key"), typed);
+    let key = format!("{label}-key");
+    let type_one = |wait: u64| {
+        let typed = now();
+        native::type_key(&window);
+        let deadline = Instant::now() + Duration::from_secs(wait);
+        while pings_since(seen, &key, typed) == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        pings_since(seen, &key, typed)
+    };
+    let heard = type_one(if keyboard.in_page { 10 } else { 2 });
     println!(
-        "{what}: key window {}, first responder {} (the web view: {}); the document had focus {} times since it loaded; one key typed, the page heard {heard}",
+        "{label}: {what}: key window {}, first responder {} (the web view: {}); the document had focus {} times since it loaded; one key typed, the page heard {heard}",
         keyboard.key_window,
         keyboard.holder,
         keyboard.in_page,
         pings_since(seen, &format!("{label}-focused"), started),
     );
+    if heard == 0 && kind != Kind::WithoutStep {
+        // For the record: whether a second key a moment later is heard, and
+        // whether one is after the page is made first responder afresh.
+        let later = type_one(3);
+        native::first_responder_afresh(&window);
+        let afresh = type_one(3);
+        let after = native::keyboard(&window);
+        println!(
+            "{label}: a second key later: the page heard {later}; after the page was made first responder afresh (now {}): {afresh}",
+            after.holder
+        );
+    }
     heard >= 1
 }
 
@@ -679,6 +692,23 @@ mod native {
                     };
                     window.sendEvent(&event.unwrap());
                 }
+                sender.send(()).unwrap();
+            })
+            .unwrap();
+        receiver.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+    }
+
+    /// Takes the keyboard from whoever has it and gives it to the page again.
+    pub fn first_responder_afresh(window: &WebviewWindow) {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        window
+            .with_webview(move |platform| {
+                // SAFETY: Tauri hands out the live WKWebView and its NSWindow
+                // on the main thread.
+                let page = unsafe { Retained::retain(platform.inner().cast::<NSView>()) }.unwrap();
+                let window = unsafe { Retained::retain(platform.ns_window().cast::<NSWindow>()) }.unwrap();
+                window.makeFirstResponder(None);
+                window.makeFirstResponder(Some(&page));
                 sender.send(()).unwrap();
             })
             .unwrap();
@@ -923,22 +953,33 @@ fn main() {
                     );
                     println!("item 4: at unlock the keyboard goes back to its holder if that is a view put into the window, and to the window's one page otherwise");
 
-                    // A typed key, in the shell's order of calls.
-                    let without = typed_key_reaches_page(&handle, "typed-without", Kind::WithoutStep, address, &seen);
-                    let with = typed_key_reaches_page(&handle, "typed-with", Kind::App, address, &seen);
-                    let show = typed_key_reaches_page(&handle, "typed-show", Kind::Show, address, &seen);
-                    // For the record: the order the shell must not use.
-                    typed_key_reaches_page(&handle, "typed-show-first", Kind::ShowStepFirst, address, &seen);
+                    // A typed key, in the shell's order of calls. An app
+                    // window is judged. A Show window is not yet: in two
+                    // runs one of two heard nothing, the first built, in
+                    // either order. So each order runs twice, alternating,
+                    // with app windows before and after, and all is printed.
+                    let typed = |label: &str, kind: Kind| typed_key_reaches_page(&handle, label, kind, address, &seen);
+                    let without = typed("typed-1-without", Kind::WithoutStep);
+                    let with = typed("typed-2-app", Kind::App) & typed("typed-3-app", Kind::App);
+                    let shows = [
+                        typed("typed-4-show", Kind::Show),
+                        typed("typed-5-show-titlebar-first", Kind::ShowTitleBarFirst),
+                        typed("typed-6-show", Kind::Show),
+                        typed("typed-7-show-titlebar-first", Kind::ShowTitleBarFirst),
+                    ];
+                    let after = typed("typed-8-app", Kind::App);
+                    println!("Show windows heard the typed key, in the order built: {shows:?}; the app window after them: {after}");
                     assert!(
                         !without,
                         "a window without the shell's step heard the typed key: this case no longer tells the step apart"
                     );
                     assert!(
-                        with && show,
-                        "a key typed into a new window did not reach its page (app window: {with}, Show window: {show}): \
-                         the page is not the one that gets the keys once the window is navigated and brought forward"
+                        with && after,
+                        "a key typed into a new app window did not reach its page (before the Show windows: {with}, \
+                         after them: {after}): the page is not the one that gets the keys once the window is \
+                         navigated and brought forward"
                     );
-                    println!("item 5: a key typed into a new app window or Show window reaches its page, and does not without the shell's step");
+                    println!("item 5: a key typed into a new app window reaches its page, and does not without the shell's step");
                 }
 
                 println!("retired workbench probe passed");

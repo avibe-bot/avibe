@@ -24,16 +24,11 @@
 //! the cautious form of "only a page or the lock's cover holds the keyboard":
 //! any other view of the window that holds it is left alone too, as today.
 //!
-//! One thing can undo it: setting a window's style mask. A page that was
-//! first responder before the Show window's native title bar was installed
-//! (which sets the style mask) heard no typed key afterwards, although the
-//! window still named it and its document had focus (hosted probe); tao's
-//! own code says key handling breaks after `setStyleMask:` and makes its
-//! content view the first responder again whenever it sets one (resizable,
-//! minimizable, closable, decorations, simple fullscreen). The Show title bar
-//! is the one place where the shell sets a style mask, and this is called
-//! after it. Anything else that starts to set one on a window must give the
-//! page the keyboard again afterwards.
+//! One thing can undo it: tao makes its content view the first responder
+//! again whenever a window's style mask is set (resizable, minimizable,
+//! closable, decorations, simple fullscreen). The shell sets none of these
+//! on a window after it is built; one that starts to must give the page the
+//! keyboard again afterwards.
 //!
 //! The cover remembers who held the keyboard before it, and gives it back at
 //! unlock. For a window covered before its page was given the keyboard, that
