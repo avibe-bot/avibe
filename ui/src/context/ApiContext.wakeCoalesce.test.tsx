@@ -30,6 +30,7 @@ import { onPageReactivated } from '../lib/pageActivity';
 import {
   WORKBENCH_EVENT_HEARTBEAT_FALLBACK_MS,
   WORKBENCH_EVENT_RETRY_INITIAL_MS,
+  WORKBENCH_EVENT_WAKE_PROOF_MS,
   workbenchEventStaleAfterMs,
 } from '../lib/workbenchEventConnection';
 import { ApiProvider, useApi } from './ApiContext';
@@ -42,11 +43,19 @@ class FakeEventSource {
 
   readyState = FakeEventSource.OPEN;
   closed = false;
+  pings = 0;
+  pingEnabled = true;
   onerror: ((event: Event) => void) | null = null;
   private readonly listeners = new Map<string, Set<(event: MessageEvent) => void>>();
 
   constructor(readonly url: string) {
     FakeEventSource.instances.push(this);
+  }
+
+  ping(): boolean {
+    if (!this.pingEnabled || this.closed || this.readyState !== FakeEventSource.OPEN) return false;
+    this.pings += 1;
+    return true;
   }
 
   addEventListener(type: string, listener: (event: MessageEvent) => void): void {
@@ -76,10 +85,11 @@ class FakeEventSource {
   }
 }
 
-const emitHandshake = (subId: number) => {
+const emitHandshake = (subId: number, options?: { ping?: boolean }) => {
   FakeEventSource.latest().emit('connected', {
     sub_id: subId,
     interval_ms: WORKBENCH_EVENT_HEARTBEAT_FALLBACK_MS,
+    ...(options?.ping ? { ping: true } : {}),
   });
 };
 
@@ -556,5 +566,201 @@ describe('ApiProvider foreground wake coalescing and in-flight GET dedup', () =>
     inboxGets[1].resolve({ sessions: [], unread_by_session: {} });
     turnGets[0].resolve({ in_flight: false });
     expect(await postReturnRead).toEqual({ sessions: [], unread_by_session: {} });
+  });
+});
+
+describe('ApiProvider kept-stream wake liveness proof', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    document.hasFocus = () => true;
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+    FakeEventSource.instances = [];
+    vi.stubGlobal('EventSource', FakeEventSource);
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => Response.json({ ok: true, sessions: [], unread_by_session: {}, requests: [] })),
+    );
+  });
+
+  afterEach(() => {
+    cleanup();
+    Reflect.deleteProperty(document, 'hasFocus');
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+    vi.clearAllMocks();
+  });
+
+  const Subscriber = ({ onConnected }: { onConnected?: () => void }) => {
+    const api = useApi();
+    useEffect(() => api.connectWorkbenchEvents({ onConnected }), [api, onConnected]);
+    return null;
+  };
+
+  it('recycles a silent kept WS stream at 3s (not before) after wake with one ping', () => {
+    const onConnected = vi.fn();
+    render(<ApiProvider><Subscriber onConnected={onConnected} /></ApiProvider>);
+    emitHandshake(1, { ping: true });
+    emitControllerLeg(true);
+    emitHeartbeat();
+    onConnected.mockClear();
+
+    const first = FakeEventSource.latest();
+    setVisibility('hidden');
+    vi.advanceTimersByTime(5_000);
+    setVisibility('visible');
+
+    // Kept on wake, probed once, and NOT recycled before 3s.
+    expect(FakeEventSource.instances).toHaveLength(1);
+    expect(first.closed).toBe(false);
+    expect(first.pings).toBe(1);
+    expect(onConnected).toHaveBeenCalledTimes(1);
+
+    vi.advanceTimersByTime(WORKBENCH_EVENT_WAKE_PROOF_MS - 1);
+    expect(FakeEventSource.instances).toHaveLength(1);
+    expect(first.closed).toBe(false);
+
+    // At 3s with no reply, the dead socket is recycled immediately.
+    vi.advanceTimersByTime(1);
+    expect(first.closed).toBe(true);
+    expect(FakeEventSource.instances).toHaveLength(2);
+    expect(FakeEventSource.latest().closed).toBe(false);
+    expect(first.pings).toBe(1);
+  });
+
+  it('keeps a healthy WS stream when a heartbeat (ping reply) arrives inside the 3s window', () => {
+    render(<ApiProvider><Subscriber /></ApiProvider>);
+    emitHandshake(1, { ping: true });
+    emitControllerLeg(true);
+    emitHeartbeat();
+
+    const first = FakeEventSource.latest();
+    setVisibility('hidden');
+    vi.advanceTimersByTime(5_000);
+    setVisibility('visible');
+    expect(first.pings).toBe(1);
+
+    vi.advanceTimersByTime(1_500);
+    emitHeartbeat();
+
+    vi.advanceTimersByTime(WORKBENCH_EVENT_WAKE_PROOF_MS + 5_000);
+    expect(FakeEventSource.instances).toHaveLength(1);
+    expect(first.closed).toBe(false);
+  });
+
+  it('keeps a healthy WS stream when any live event frame arrives inside the 3s window', () => {
+    render(<ApiProvider><Subscriber /></ApiProvider>);
+    emitHandshake(1, { ping: true });
+    emitControllerLeg(true);
+    emitHeartbeat();
+
+    const first = FakeEventSource.latest();
+    setVisibility('hidden');
+    vi.advanceTimersByTime(5_000);
+    setVisibility('visible');
+    expect(first.pings).toBe(1);
+
+    vi.advanceTimersByTime(1_000);
+    first.emit('message.new', {
+      type: 'message.new',
+      data: { id: 'm1', session_id: 'ses_1', role: 'assistant', text: 'live' },
+    });
+
+    vi.advanceTimersByTime(WORKBENCH_EVENT_WAKE_PROOF_MS + 5_000);
+    expect(FakeEventSource.instances).toHaveLength(1);
+    expect(first.closed).toBe(false);
+  });
+
+  it('sends at most one ping per wake burst and does not extend the 3s deadline', () => {
+    render(<ApiProvider><Subscriber /></ApiProvider>);
+    emitHandshake(1, { ping: true });
+    emitControllerLeg(true);
+    emitHeartbeat();
+
+    const first = FakeEventSource.latest();
+    setVisibility('hidden');
+    vi.advanceTimersByTime(5_000);
+
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+    document.dispatchEvent(new Event('visibilitychange'));
+    window.dispatchEvent(new Event('focus'));
+    window.dispatchEvent(new Event('pageshow'));
+    window.dispatchEvent(new Event('online'));
+    expect(first.pings).toBe(1);
+
+    // A later online signal while the proof is still pending must not re-ping or extend.
+    vi.advanceTimersByTime(500);
+    window.dispatchEvent(new Event('online'));
+    expect(first.pings).toBe(1);
+
+    vi.advanceTimersByTime(WORKBENCH_EVENT_WAKE_PROOF_MS - 501);
+    expect(FakeEventSource.instances).toHaveLength(1);
+    vi.advanceTimersByTime(1);
+    expect(first.closed).toBe(true);
+    expect(FakeEventSource.instances).toHaveLength(2);
+  });
+
+  it('never sends ping on an older server or SSE and falls back to one missed heartbeat + 3s grace', () => {
+    render(<ApiProvider><Subscriber /></ApiProvider>);
+    // Older server: no `ping: true` in connected frame.
+    emitHandshake(1);
+    emitControllerLeg(true);
+    emitHeartbeat();
+
+    const first = FakeEventSource.latest();
+    setVisibility('hidden');
+    vi.advanceTimersByTime(5_000);
+    setVisibility('visible');
+
+    // Never sends ping (avoids 1008 on old servers), waits 15s - 5s + 3s = 13s.
+    expect(first.pings).toBe(0);
+    const expectedFallbackMs = WORKBENCH_EVENT_HEARTBEAT_FALLBACK_MS - 5_000 + WORKBENCH_EVENT_WAKE_PROOF_MS;
+    vi.advanceTimersByTime(expectedFallbackMs - 1);
+    expect(FakeEventSource.instances).toHaveLength(1);
+    expect(first.closed).toBe(false);
+
+    vi.advanceTimersByTime(1);
+    expect(first.closed).toBe(true);
+    expect(FakeEventSource.instances).toHaveLength(2);
+  });
+
+  it('clears the wake proof on stream replacement and unmount, and ignores late replies on closed streams', () => {
+    const { unmount } = render(<ApiProvider><Subscriber /></ApiProvider>);
+    emitHandshake(1, { ping: true });
+    emitControllerLeg(true);
+    emitHeartbeat();
+
+    const first = FakeEventSource.latest();
+    setVisibility('hidden');
+    vi.advanceTimersByTime(5_000);
+    setVisibility('visible');
+    expect(first.pings).toBe(1);
+
+    // Stream drops and is replaced before the 3s proof elapses.
+    vi.advanceTimersByTime(1_000);
+    first.onerror?.(new Event('error'));
+    vi.advanceTimersByTime(WORKBENCH_EVENT_RETRY_INITIAL_MS);
+    expect(FakeEventSource.instances).toHaveLength(2);
+    const second = FakeEventSource.latest();
+    emitHandshake(2, { ping: true });
+    emitControllerLeg(true);
+
+    // Late heartbeat on the closed first stream must be ignored, and the first
+    // stream's old proof timer must NOT double-recycle the replacement stream.
+    first.emit('heartbeat', { interval_ms: WORKBENCH_EVENT_HEARTBEAT_FALLBACK_MS });
+    vi.advanceTimersByTime(WORKBENCH_EVENT_WAKE_PROOF_MS + 2_000);
+    expect(FakeEventSource.instances).toHaveLength(2);
+    expect(second.closed).toBe(false);
+
+    // Arm a wake proof on the second stream, then unmount (StrictMode cleanup)
+    // before 3s: no replacement stream may open after unmount.
+    setVisibility('hidden');
+    vi.advanceTimersByTime(5_000);
+    setVisibility('visible');
+    expect(second.pings).toBe(1);
+
+    unmount();
+    vi.advanceTimersByTime(WORKBENCH_EVENT_WAKE_PROOF_MS + 5_000);
+    expect(FakeEventSource.instances).toHaveLength(2);
+    expect(second.closed).toBe(true);
   });
 });

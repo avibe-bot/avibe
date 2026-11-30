@@ -4,12 +4,15 @@ import {
   WorkbenchEventReconnectLoop,
   WORKBENCH_EVENT_HEARTBEAT_FALLBACK_MS,
   WORKBENCH_EVENT_OPEN_TIMEOUT_MS,
+  WORKBENCH_EVENT_WAKE_PROOF_MS,
   declaredWorkbenchHeartbeatInterval,
   heartbeatCoversGap,
   isWorkbenchHeartbeatFresh,
   parseWorkbenchHeartbeatInterval,
+  pingWorkbenchEventSource,
   streamCoveredGap,
   workbenchEventStaleAfterMs,
+  workbenchEventWakeProofDelayMs,
   type WorkbenchControllerLegState,
 } from './workbenchEventConnection';
 
@@ -300,5 +303,42 @@ describe('streamCoveredGap', () => {
     // And no report is not a report of health: a leg nobody has spoken about
     // cannot vouch for an interval either.
     expect(streamCoveredGap({ ...provenBrowserLeg, controllerLeg: 'unknown' })).toBe(false);
+  });
+
+  it('bounds wake proof to ~3s when pinged and one missed heartbeat + grace on fallback', () => {
+    expect(
+      workbenchEventWakeProofDelayMs({
+        pingSent: true,
+        lastClockAt: now - 1_000,
+        intervalMs: 15_000,
+        now,
+      }),
+    ).toBe(WORKBENCH_EVENT_WAKE_PROOF_MS);
+
+    // Without ping (older server or SSE): wait until lastClockAt + interval + 3s grace.
+    expect(
+      workbenchEventWakeProofDelayMs({
+        pingSent: false,
+        lastClockAt: now - 5_000,
+        intervalMs: 15_000,
+        now,
+      }),
+    ).toBe(10_000 + WORKBENCH_EVENT_WAKE_PROOF_MS);
+
+    // Already past one missed heartbeat: still allow the 3s grace floor.
+    expect(
+      workbenchEventWakeProofDelayMs({
+        pingSent: false,
+        lastClockAt: now - 20_000,
+        intervalMs: 15_000,
+        now,
+      }),
+    ).toBe(WORKBENCH_EVENT_WAKE_PROOF_MS);
+
+    expect(pingWorkbenchEventSource(null)).toBe(false);
+    expect(pingWorkbenchEventSource({} as EventSource)).toBe(false);
+    const ping = vi.fn(() => true);
+    expect(pingWorkbenchEventSource({ ping } as unknown as EventSource)).toBe(true);
+    expect(ping).toHaveBeenCalledOnce();
   });
 });

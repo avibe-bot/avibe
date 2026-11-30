@@ -3,6 +3,8 @@ export type WorkbenchEventConnectionState = 'connected' | 'reconnecting';
 export const WORKBENCH_EVENT_RETRY_INITIAL_MS = 1_000;
 export const WORKBENCH_EVENT_RETRY_MAX_MS = 15_000;
 export const WORKBENCH_EVENT_OPEN_TIMEOUT_MS = 20_000;
+/** How long a kept stream has to answer a wake liveness ping (or grace past the next heartbeat). */
+export const WORKBENCH_EVENT_WAKE_PROOF_MS = 3_000;
 
 /**
  * Heartbeat cadence to assume when the server has not declared a usable one.
@@ -55,6 +57,40 @@ export function workbenchEventStaleAfterMs(intervalMs: number): number {
     WORKBENCH_EVENT_HEARTBEAT_STALE_FLOOR_MS,
     intervalMs * WORKBENCH_EVENT_HEARTBEAT_MISSES,
   );
+}
+
+/**
+ * How long a kept stream has after a foreground return to deliver a frame
+ * (ping reply, heartbeat, or event) before it is recycled as a zombie socket.
+ *
+ * - When a wake `"ping"` was sent over WebSocket, any silence past
+ *   `WORKBENCH_EVENT_WAKE_PROOF_MS` (~3 s) proves the socket is dead.
+ * - Otherwise (an older server that did not advertise `ping: true`, or legacy
+ *   SSE where the client cannot send frames), wait for the next scheduled
+ *   heartbeat plus `WORKBENCH_EVENT_WAKE_PROOF_MS` grace (one missed heartbeat
+ *   instead of the 3-miss 45 s watchdog), floored at `WORKBENCH_EVENT_WAKE_PROOF_MS`.
+ */
+export function workbenchEventWakeProofDelayMs({
+  pingSent,
+  lastClockAt,
+  intervalMs,
+  now,
+}: {
+  pingSent: boolean;
+  lastClockAt: number | null;
+  intervalMs: number;
+  now: number;
+}): number {
+  if (pingSent || lastClockAt === null) return WORKBENCH_EVENT_WAKE_PROOF_MS;
+  const fallbackDeadline = lastClockAt + intervalMs + WORKBENCH_EVENT_WAKE_PROOF_MS;
+  return Math.max(WORKBENCH_EVENT_WAKE_PROOF_MS, fallbackDeadline - now);
+}
+
+/** Send one wake-liveness ping if `source` supports WebSocket ping probing. */
+export function pingWorkbenchEventSource(source: EventSource | null): boolean {
+  if (!source) return false;
+  const probeable = source as unknown as { ping?: () => boolean };
+  return typeof probeable.ping === 'function' && probeable.ping();
 }
 
 /**
