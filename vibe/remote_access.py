@@ -7548,6 +7548,8 @@ def register_device_session(config, identity, claims, headers, *, fresh=False, a
     )
     if replaced == device_registry.ENDED:
         from storage.device_account_signout import AccountSignInEnded
+        from vibe.account_signout_worker import notify_committed
+        notify_committed()
         raise AccountSignInEnded('account_session_signed_out')
     if replaced:
         # Committed: close the replaced session's streams, then clear its unused Health codes.

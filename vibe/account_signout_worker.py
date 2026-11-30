@@ -132,6 +132,18 @@ _ROLE_PAGE = 32
 _roles_checked_to = ''  # None once every role present at start has been looked at
 
 
+def _role_page(conn):
+    return conn.execute(select(receipt_roles.c.receipt, receipts.c.id).select_from(
+        receipt_roles.outerjoin(receipts, receipts.c.id == receipt_roles.c.receipt))
+        .where(receipt_roles.c.receipt > _roles_checked_to)
+        .order_by(receipt_roles.c.receipt).limit(_ROLE_PAGE)).all()
+
+
+def _advance_roles(page):
+    global _roles_checked_to
+    _roles_checked_to = page[-1].receipt if len(page) == _ROLE_PAGE else None
+
+
 def _drop_roles_left_behind():
     """Remove roles whose receipt an earlier version deleted, a page of keys at a time.
 
@@ -139,19 +151,15 @@ def _drop_roles_left_behind():
     while this process does: one pass after start is enough, and then no tick
     reads the table for this again. Each step reads at most one page by key.
     """
-    global _roles_checked_to
     if _roles_checked_to is None:
         return
     with get_cached_sqlite_engine().begin() as conn:
         conn.exec_driver_sql('BEGIN IMMEDIATE')
-        page = conn.execute(select(receipt_roles.c.receipt).where(receipt_roles.c.receipt > _roles_checked_to)
-                            .order_by(receipt_roles.c.receipt).limit(_ROLE_PAGE)).scalars().all()
-        if page:
-            kept = set(conn.execute(select(receipts.c.id).where(receipts.c.id.in_(page))).scalars())
-            left = [key for key in page if key not in kept]
-            if left:
-                conn.execute(receipt_roles.delete().where(receipt_roles.c.receipt.in_(left)))
-    _roles_checked_to = page[-1] if len(page) == _ROLE_PAGE else None
+        page = _role_page(conn)
+        left = [key for key, parent in page if parent is None]
+        if left:
+            conn.execute(receipt_roles.delete().where(receipt_roles.c.receipt.in_(left)))
+    _advance_roles(page)
 
 
 def run_once(load_config):
@@ -178,18 +186,97 @@ def run_once(load_config):
     return True
 
 
-async def _poll(operation, load_config, label):
+_FALLBACK = 30
+_waiters = None
+
+
+def notify_committed():
+    """Process-local hint only. Other writers, restarts and lost hints use the durable scan."""
+    waiters = _waiters
+    if waiters is not None:
+        loop, events = waiters
+        for event in events:
+            try:
+                loop.call_soon_threadsafe(event.set)
+            except RuntimeError:  # The UI loop shut down after the commit.
+                return
+
+
+def _account_delay():
+    from vibe.binding_admission import reset_in_progress
+    from vibe.network_position import position_snapshot
+    from vibe.remote_access import device_binding
+
+    if reset_in_progress():
+        return _FALLBACK
+    now = time.time()
+    delay = _FALLBACK
+    with get_cached_sqlite_engine(read_only=True).connect() as conn:
+        if _roles_checked_to is not None:
+            page = _role_page(conn)
+            if any(parent is None for _, parent in page):
+                return 0  # Re-read under the existing reset fence before deleting.
+            _advance_roles(page)
+            if _roles_checked_to is not None:
+                delay = 0.25
+        for date in (refs.c.expires_at, receipts.c.expires_at, jobs.c.forget_at):
+            if conn.scalar(select(date).where(date <= now).limit(1)) is not None:
+                return 0
+        if not any(conn.scalar(select(table.c.epoch).limit(1)) is not None for table in (refs, jobs, pairings)):
+            return delay
+        # This stat-keyed config snapshot only schedules work. _claim and dispatch
+        # still read authoritative config, under the original fences, before acting.
+        config, _ = position_snapshot()
+        if config is None:
+            return delay
+        epoch = pairing_epoch(config) or ''
+        for key, current in ((refs.c.epoch, epoch), (jobs.c.epoch, epoch), (pairings.c.epoch, epoch),
+                             (refs.c.cookie_binding, device_binding(config))):
+            if any(conn.scalar(select(key).where(outside).limit(1)) is not None
+                   for outside in (key < current, key > current)):
+                return 0
+        if epoch and config.remote_access.vibe_cloud.runtime_credentials():
+            gate = conn.execute(select(pairings.c.blocked_until, pairings.c.refused).where(pairings.c.epoch == epoch)).first()
+            if not (gate and gate.refused):
+                due = conn.scalar(select(func.min(jobs.c.next_at)).where(jobs.c.epoch == epoch))
+                if due is not None:
+                    return min(delay, max(0, max(due, gate.blocked_until if gate else 0) - now))
+    return delay
+
+
+def _health_delay():
+    from storage.models import device_health_owner_checks as checks
+    with get_cached_sqlite_engine(read_only=True).connect() as conn:
+        due = conn.scalar(select(func.min(checks.c.next_at)))
+    return _FALLBACK if due is None else min(_FALLBACK, max(0, due - time.time()))
+
+
+async def _poll(probe, operation, load_config, event, label):
     while True:
+        # Clear BEFORE the scan: a commit racing the read must wake the next scan.
+        event.clear()
         try:
-            busy = await asyncio.to_thread(operation, load_config)
+            delay = await asyncio.to_thread(probe)
+            if delay <= 0:
+                await asyncio.to_thread(operation, load_config)
+                delay = 0.25  # Drain another page/claim without waiting for a producer.
         except Exception:
             # Neither a transport exception nor a query parameter belongs in the service log.
             logger.warning('%s worker unavailable', label)
-            busy = False
-        await asyncio.sleep(0.25 if busy else 3)
+            delay = _FALLBACK
+        try:
+            await asyncio.wait_for(event.wait(), timeout=delay)
+        except asyncio.TimeoutError:
+            pass
 
 
 async def serve(load_config):
-    from storage import device_health_owner_checks
-    await asyncio.gather(_poll(run_once, load_config, 'Device account sign-out'),
-                         _poll(device_health_owner_checks.run_once, load_config, 'Device Health owner proof'))
+    from storage import device_health_owner_checks as health
+    global _waiters
+    account_event, health_event = asyncio.Event(), asyncio.Event()
+    _waiters = asyncio.get_running_loop(), (account_event, health_event)
+    try:
+        await asyncio.gather(_poll(_account_delay, run_once, load_config, account_event, 'Device account sign-out'),
+                             _poll(_health_delay, health.run_once, load_config, health_event, 'Device Health owner proof'))
+    finally:
+        _waiters = None
