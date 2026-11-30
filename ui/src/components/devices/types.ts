@@ -24,7 +24,16 @@ export type HealthData = 'steps' | 'activity' | 'workouts' | 'sleep' | 'heart_ra
  *  the page never infers it from the group or the kind). */
 export type DeviceFunction =
   | { kind: 'notifications' | 'schedule'; on: boolean; canChange: boolean }
-  | { kind: 'health'; on: boolean; canChange: boolean; data: HealthData[]; syncedAt?: string }
+  | {
+    kind: 'health';
+    on: boolean;
+    canChange: boolean;
+    data: HealthData[];
+    syncedAt?: string;
+    /** Placeholder name until the instance contract finalizes it: the phone's Health pairing is on
+     *  an older App build and needs an App update to keep syncing. */
+    healthUpdateRequired?: boolean;
+  }
   /** The computer that runs Avibe only, and never changed from this page. */
   | { kind: 'computerUse'; status: 'ready' | 'needs_permission' | 'off' | 'unavailable' };
 export type FunctionKind = DeviceFunction['kind'];

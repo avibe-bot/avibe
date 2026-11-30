@@ -126,6 +126,22 @@ describe('devicesFromWire', () => {
       expect(devicesFromWire({ health_history: value }).healthHistory).toBeUndefined();
     }
   });
+
+  it('reads optional boolean health_update_required on a health function, ignoring omitted and non-boolean values', () => {
+    const healthFn = (extra: Record<string, unknown> = {}) => {
+      const fn = devicesFromWire({
+        mine: [row({ functions: [{ kind: 'health', on: true, can_change: true, data: ['steps'], ...extra }] })],
+      }).devices[0].functions[0];
+      expect(fn?.kind).toBe('health');
+      return fn?.kind === 'health' ? fn : undefined;
+    };
+    expect(healthFn({ health_update_required: true })?.healthUpdateRequired).toBe(true);
+    expect(healthFn({ health_update_required: false })?.healthUpdateRequired).toBe(false);
+    expect(healthFn()?.healthUpdateRequired).toBeUndefined();
+    for (const value of [undefined, null, 'true', 'false', 1, 0, {}]) {
+      expect(healthFn({ health_update_required: value })?.healthUpdateRequired).toBeUndefined();
+    }
+  });
 });
 
 describe('seven health metrics across Devices consumers', () => {

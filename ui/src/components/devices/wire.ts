@@ -42,7 +42,15 @@ function deviceFunction(raw: unknown): DeviceFunction | null {
       return typeof fn.on === 'boolean' ? { kind: fn.kind, on: fn.on, canChange } : null;
     case 'health':
       return typeof fn.on === 'boolean'
-        ? { kind: 'health', on: fn.on, canChange, data: health(fn.data), syncedAt: instant(fn.syncedAt) }
+        ? {
+          kind: 'health',
+          on: fn.on,
+          canChange,
+          data: health(fn.data),
+          syncedAt: instant(fn.syncedAt),
+          // Placeholder wire field (`health_update_required`) until the instance contract settles its name.
+          ...(typeof fn.health_update_required === 'boolean' ? { healthUpdateRequired: fn.health_update_required } : {}),
+        }
         : null;
     case 'computerUse':
       return {
