@@ -71,6 +71,8 @@ export interface WorkbenchFixtures {
   /** The desktop app shares the Show this window displays (`__AVIBE_DESKTOP_SHOW_SHARE__`); with `desktopShell`.
    *  The design browser has no Tauri command channel, so a share does not start. */
   desktopShowShare?: boolean;
+  /** Native installation is simulated; no application or host state is written. */
+  desktopShowEntry?: boolean;
   /** The page is a native Show window the desktop app opened (`__AVIBE_NATIVE_APP_WINDOW__`), which
    *  shares its Show and exports it (`__AVIBE_DESKTOP_SHOW_EXPORT__`). */
   nativeShowWindow?: boolean;
