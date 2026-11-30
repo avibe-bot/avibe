@@ -497,6 +497,7 @@ _VIEWER_HTTP_NAMESPACES = (
 )
 _VIEWER_HTTP_MUTATION_RULES = (
     ("PUT", re.compile(r"^/api/devices/[^/]+/(?:notifications|schedule)$")),
+    ("POST", re.compile(r"^/api/devices/health/clear$")),
     ("POST", re.compile(r"^/api/devices/(?:self|sign-out-others|[^/]+/sign-out)$")),
     ("PUT", re.compile(r"^/api/notifications/preferences$")),
     ("PUT", re.compile(r"^/api/home/preferences$")),

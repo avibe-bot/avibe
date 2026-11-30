@@ -7815,6 +7815,22 @@ def session_identity_is_current(payload: Mapping[str, Any], *, now: int | None =
     return expires_at > current and not _browser_session_is_revoked(payload, now=current)
 
 
+def live_authorization_is_current(payload: Mapping[str, Any], *, now: int) -> bool:
+    """Recheck a live answer under the caller's registry write fence, without a refresh or migration."""
+    from storage import remote_access_authorization_service
+
+    if not session_identity_is_current(payload, now=now):
+        return False
+    record = remote_access_authorization_service.load_reference_record(
+        reference=payload[_SESSION_AUTHORIZATION_REFERENCE_KEY], instance_id=payload['instance_id'],
+        subject=payload['sub'], now=now,
+    )
+    # A second request may have checked the same grant a second later. Compare authority, not timestamps.
+    return bool(record and record['authorization_state'] == 'current' and record['email'] == payload['email']
+                and all(record['claims'].get(key) == payload.get(key)
+                        for key in (*_SESSION_AUTHORIZATION_CLAIM_KEYS, 'vibe_instance_kind')))
+
+
 def _load_authorization_record(
     config: V2Config,
     identity: Mapping[str, Any],
@@ -8305,8 +8321,9 @@ def resolve_current_authorization(
     now: int | None = None,
     allow_refresh: bool = True,
     refresh_revoked: bool = False,
+    require_live: bool = False,
 ) -> AuthorizationResolution:
-    """Resolve current access without turning control-plane failure into logout."""
+    """Resolve instance access. require_live never admits from cache or outage grace."""
 
     revision_now = None if now is None else float(now)
     current = int(time.time()) if now is None else now
@@ -8328,6 +8345,13 @@ def resolve_current_authorization(
             "invalid_identity",
             reason="authorization_record_missing",
         )
+    if require_live:
+        if record is not None and record.get('authorization_state') == 'revoked':
+            return AuthorizationResolution('revoked', reason='access_denied')
+        if not allow_refresh or not _runtime_pairing_available(config):
+            return AuthorizationResolution('unavailable', reason='authorization_context_unavailable')
+        # No recent result, personal background refresh, or organization outage grace.
+        return _refresh_authorization_context(config, identity, record, now=current, force=True)
     if record is not None and record.get("authorization_state") == "revoked":
         claims = record.get("claims")
         record_revision = (

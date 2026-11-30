@@ -10088,7 +10088,7 @@ def _device_owner_scope(viewer):
 
 @contextmanager
 def _device_health_access(viewer, *, clearing=False):
-    """Prove a human owner before private I/O. Serialize remote use with logout and re-pair."""
+    """Prove direct human instance access before private I/O; fence logout and re-pair."""
     from config.v2_config import config_file_lock
     from core.handlers.mobile_health import context_is_owner, live_owner
     from core.mobile_health_contract import MobileError
@@ -10096,13 +10096,13 @@ def _device_health_access(viewer, *, clearing=False):
     from storage.device_functions import DeviceError, live_caller
     from storage.remote_access_authorization_service import current_instance_binding_generation
     from vibe.account_session_revoke import pairing_epoch
-    from vibe.authorization import current_invocation_authority
+    from vibe import remote_access
+    from vibe.authorization import context_from_session_payload, current_invocation_authority
     from vibe.binding_admission import reset_in_progress
-    from vibe.remote_access import device_binding
 
     context = _request_authorization_context()
     denied = DeviceError('device_access_forbidden', 403)
-    if (not viewer or not context or not context.is_instance_owner or not viewer[2]
+    if (not viewer or not context or not context.can_read_instance
             or current_invocation_authority() is not None or 'X-Avibe-Delegated-Caller' in request.headers
             or 'X-Vibe-Delegated-Change' in request.headers):
         raise denied
@@ -10118,37 +10118,58 @@ def _device_health_access(viewer, *, clearing=False):
         else:
             yield context, None, None
         return
-    if not sid or not binding or not subject or context.subject != subject or context.instance_access_source != 'owner':
+    browser = getattr(g, 'remote_session_identity', None)
+    if not browser or not sid or not binding or not subject or context.subject != subject:
         raise denied
 
     def fence(config):
         epoch = pairing_epoch(config)
-        if (not epoch or reset_in_progress() or not context.instance_id or device_binding(config) != binding
+        if (not epoch or not config.remote_access.vibe_cloud.enabled or reset_in_progress()
+                or remote_access.device_binding(config) != binding
                 or context.instance_id != config.remote_access.vibe_cloud.instance_id):
-            raise denied
+            return None
         return epoch, current_instance_binding_generation(ensure=False)
 
     engine = get_cached_sqlite_engine()
     config = _load_remote_access_config()
     before = fence(config)
+    if before is None:
+        raise denied
     with engine.connect() as conn:
         live_caller(conn, viewer, int(time.time()))
-    try:
-        identity = live_owner(config)
-    except MobileError:
-        raise denied from None
-    # Only an immutable account ID proves remote ownership for history and full erasure.
-    # Other Health commands can still accept a legacy email-only projection.
-    if not identity.get('owner_subject') or not context_is_owner(context, identity):
+    answer = remote_access.resolve_current_authorization(config, browser, require_live=True)
+    if answer.state == 'revoked':
+        raise DeviceError('remote_access_revoked', 403)
+    if answer.state == 'invalid_identity' or answer.reason == 'instance_binding_changed':
+        raise DeviceError('remote_access_authorization_changed', 403)
+    if not answer.current:
         raise denied
+    live = context_from_session_payload(answer.payload)
+    if not live.can_read_instance or live.subject != subject or live.instance_id != context.instance_id:
+        raise denied
+
+    # Only the catalog's existing detailed Health rows need a separately verified owner.
+    # An unavailable owner projection cannot veto the history bit or full erasure.
+    identity = {}
+    if (not clearing and viewer[2] and live.is_instance_owner
+            and context.instance_access_source == live.instance_access_source == 'owner'):
+        try:
+            candidate = live_owner(config)
+            if candidate.get('owner_subject') and context_is_owner(live, candidate):
+                identity = candidate
+        except MobileError:
+            pass
     # Lock order matches binding publication, session sign-out and enrollment migration:
     # config -> shared registry -> private store. No cloud lookup under either lock.
     with config_file_lock(), engine.begin() as conn:
         conn.exec_driver_sql('BEGIN IMMEDIATE')
         if fence(_load_remote_access_config()) != before:
-            raise denied
-        live_caller(conn, viewer, int(time.time()))
-        yield context, conn, identity
+            raise DeviceError('remote_access_authorization_changed', 403)
+        now = int(time.time())
+        live_caller(conn, viewer, now)
+        if not remote_access.live_authorization_is_current(answer.payload, now=now):
+            raise DeviceError('remote_access_authorization_changed', 403)
+        yield live, conn, identity
 
 
 def _device_health_identity(viewer):
@@ -10334,17 +10355,15 @@ async def device_list():
             'account': None, 'system_version': None, 'signed_in_at': None, 'last_active_at': None,
             'push_only': False, 'current_path': None, 'current': bool(viewer and not viewer[3]), 'capabilities': {'push_enabled': False}}
     host['functions'] = []
-    if viewer is None or viewer[2]:
-        host.update(await asyncio.to_thread(_host_network_fields, ui_network_access.active_listeners(_server)))
     if viewer is None:
+        host.update(await asyncio.to_thread(_host_network_fields, ui_network_access.active_listeners(_server)))
         config = _load_remote_access_config()
         if config and binding_state(config) is BindingState.UNBOUND and _is_setup_host_request(config):
             context = _request_authorization_context()
             fields = await asyncio.to_thread(_device_owner_fields) if context and context.is_instance_owner else {}
             return jsonify({'mine': [host], 'others': [], 'unattributed': [], 'bulk_action': None, 'recent_sign_outs': [], **fields})
         return jsonify({'error': 'device_access_forbidden'}), 403
-    binding, subject, owner, caller = viewer
-    groups = {'mine': [host] if owner else [], 'others': [], 'unattributed': []}
+    binding, subject, _, caller = viewer
     from storage.db import get_cached_sqlite_engine
     from vibe.direct_rendezvous import rendezvous
     from vibe.sse_broker import broker
@@ -10367,11 +10386,13 @@ async def device_list():
         ensure_sqlite_state()
         scope = (None, None) if not caller and reset_in_progress() else _device_owner_scope(viewer)
 
+        list_viewer = viewer
+
         def snapshot(conn, health_identity):
             now = int(time.time())
-            snap = device_catalog.snapshot(conn, viewer, *scope, now, paths=paths, health_identity=health_identity)
-            sign_outs = recent(conn, _device_issuer_scope(viewer) or binding, subject, owner, now)
-            return *snap, sign_outs
+            snap = device_catalog.snapshot(conn, list_viewer, *scope, now, paths=paths, health_identity=health_identity)
+            sign_outs = recent(conn, _device_issuer_scope(list_viewer) or binding, subject, list_viewer[2], now)
+            return *snap, sign_outs, list_viewer[2]
 
         def ordinary(health_identity):
             with get_cached_sqlite_engine().connect() as conn:
@@ -10380,25 +10401,33 @@ async def device_list():
 
         try:
             with _device_health_access(viewer) as (context, conn, identity):
+                # Fresh access may narrow ordinary listing privileges, never widen them.
+                list_viewer = binding, subject, viewer[2] and context.is_instance_owner, caller
                 require_health_authority(context)
                 fields = {'health_history': has_health_history()}
                 try:
                     if conn is None:
                         return *ordinary(_device_health_identity(viewer)), fields
-                    if mobile_store_path().exists():
+                    if identity and mobile_store_path().exists():
                         store = MobileStore(existing_only=True)
                         reconcile_live_owner(store, identity, store.active_device(), False, conn, binding)
                     return *snapshot(conn, identity), fields
                 except (MobileError, sqlite3.Error, OSError):
                     # A private-store problem must not take the rest of the Devices page down.
                     return *(snapshot(conn, {}) if conn is not None else ordinary({})), fields
-        except (DeviceError, MobileError, SQLAlchemyError):
-            # Catalog authorization still applies (in particular, a signed-out SID gets no list).
-            return *ordinary({}), {}
+        except DeviceError as exc:
+            if exc.code != 'device_access_forbidden':
+                raise  # An explicitly revoked account or original SID no longer has a list.
+        except (MobileError, SQLAlchemyError):
+            pass
+        return *ordinary({}), {}
     try:
-        rows, _, unlinked, history, health_fields = await asyncio.to_thread(load)
+        rows, _, unlinked, history, owner, health_fields = await asyncio.to_thread(load)
     except DeviceError as exc:
         return jsonify({'error':exc.code}),exc.status
+    if owner:
+        host.update(await asyncio.to_thread(_host_network_fields, ui_network_access.active_listeners(_server)))
+    groups = {'mine': [host] if owner else [], 'others': [], 'unattributed': []}
     for row in rows.values():
         groups[row['group']].append(row)
     if owner and _desktop_computer_use_supported():
@@ -10408,8 +10437,8 @@ async def device_list():
         if effective=='ready' and await internal_client.health_identity() is None:
             effective = 'unavailable'
         host['functions'] = [{'kind':'computerUse','fixed':True,'can_change':False,'on':status.enabled,'status':effective}]
-    fields = {**(await asyncio.to_thread(_device_owner_fields)), **health_fields} if owner else {}
-    return jsonify({**groups, **fields, 'unlinked_health':unlinked, 'recent_sign_outs':history, 'bulk_action': ('other_sessions' if caller else 'all_remote') if binding else None})
+    fields = await asyncio.to_thread(_device_owner_fields) if owner else {}
+    return jsonify({**groups, **fields, **health_fields, 'unlinked_health':unlinked, 'recent_sign_outs':history, 'bulk_action': ('other_sessions' if caller else 'all_remote') if binding else None})
 
 
 @app.post('/api/devices/health/clear', include_in_schema=False)
