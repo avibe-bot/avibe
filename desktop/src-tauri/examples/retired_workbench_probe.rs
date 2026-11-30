@@ -60,10 +60,11 @@
 //! AppKit sends a typed key. The page counts the keys it hears on its window,
 //! with nothing in it focused. The same window without the step must hear
 //! none: that is the app before the step, and what shows this case can tell
-//! the difference. Show windows, which also get the shell's native title
-//! bar, are run and printed but not judged: one of two heard nothing in two
-//! runs, and why is not known. The key is sent to the window itself, so which
-//! window is key on a desktop is not part of this.
+//! the difference. Show windows also get the shell's native title bar. The
+//! key is typed once the page says its document has focus: pushed into the
+//! window half a second after it appeared, the first key was lost in 4 of 13
+//! windows of either kind and a later one was heard. The key is sent to the
+//! window itself, so which window is key on a desktop is not part of this.
 //!
 //! WebKit throttles timers in a hidden page, nearly to nothing within seconds,
 //! so silence alone proves nothing; the weak reference and the stream decide.
@@ -239,6 +240,15 @@ fn pings_since(seen: &Shared, name: &str, since: f64) -> usize {
         .pings
         .get(name)
         .map_or(0, |pings| pings.iter().filter(|at| **at >= since).count())
+}
+
+/// When the page sent its first such ping at or after `since`.
+fn first_ping_since(seen: &Shared, name: &str, since: f64) -> Option<f64> {
+    seen.lock()
+        .unwrap()
+        .pings
+        .get(name)
+        .and_then(|pings| pings.iter().copied().filter(|at| *at >= since).reduce(f64::min))
 }
 
 fn wait_for(what: &str, timeout: Duration, mut done: impl FnMut() -> bool) {
@@ -433,13 +443,23 @@ fn typed_key_reaches_page(app: &AppHandle, label: &str, kind: Kind, address: Soc
     wait_for(&format!("{label} to load"), Duration::from_secs(20), || {
         pings_since(seen, &format!("{label}-loaded"), started) >= 1
     });
+    let shown = now();
     window.unminimize().unwrap();
     window.show().unwrap();
     window.set_focus().unwrap();
     wait_for("the window to be on screen", Duration::from_secs(10), || {
         native::keyboard(&window).on_screen
     });
-    std::thread::sleep(Duration::from_millis(500));
+    // The page is ready for keys when it says its document has focus, which
+    // it learns a moment after its window comes forward. A key pushed into
+    // the window before that was lost in 4 of 13 windows; a person's is not
+    // typed that early. A page that never gets the keyboard never says so.
+    let focused = format!("{label}-focused");
+    let patience = Instant::now() + Duration::from_secs(if kind == Kind::WithoutStep { 2 } else { 10 });
+    while first_ping_since(seen, &focused, shown).is_none() && Instant::now() < patience {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let focus = first_ping_since(seen, &focused, shown).map(|at| at - shown);
     let keyboard = native::keyboard(&window);
     // A key that reaches the page is counted as soon as its report arrives;
     // one that does not is given this long to arrive anyway. Who holds the
@@ -456,23 +476,19 @@ fn typed_key_reaches_page(app: &AppHandle, label: &str, kind: Kind, address: Soc
     };
     let heard = type_one(if keyboard.in_page { 10 } else { 2 });
     println!(
-        "{label}: {what}: key window {}, first responder {} (the web view: {}); the document had focus {} times since it loaded; one key typed, the page heard {heard}",
+        "{label}: {what}: key window {}, first responder {} (the web view: {}); its document said it had focus {}; one key typed, the page heard {heard}",
         keyboard.key_window,
         keyboard.holder,
         keyboard.in_page,
-        pings_since(seen, &format!("{label}-focused"), started),
+        focus.map_or_else(
+            || "never".to_owned(),
+            |after| format!("{after:.0} ms after the window was shown")
+        ),
     );
     if heard == 0 && kind != Kind::WithoutStep {
-        // For the record: whether a second key a moment later is heard, and
-        // whether one is after the page is made first responder afresh.
-        let later = type_one(3);
-        native::first_responder_afresh(&window);
-        let afresh = type_one(3);
-        let after = native::keyboard(&window);
-        println!(
-            "{label}: a second key later: the page heard {later}; after the page was made first responder afresh (now {}): {afresh}",
-            after.holder
-        );
+        // For the record: whether a second key a moment later is heard.
+        let later = type_one(5);
+        println!("{label}: a second key later: the page heard {later}");
     }
     heard >= 1
 }
@@ -692,23 +708,6 @@ mod native {
                     };
                     window.sendEvent(&event.unwrap());
                 }
-                sender.send(()).unwrap();
-            })
-            .unwrap();
-        receiver.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
-    }
-
-    /// Takes the keyboard from whoever has it and gives it to the page again.
-    pub fn first_responder_afresh(window: &WebviewWindow) {
-        let (sender, receiver) = std::sync::mpsc::channel();
-        window
-            .with_webview(move |platform| {
-                // SAFETY: Tauri hands out the live WKWebView and its NSWindow
-                // on the main thread.
-                let page = unsafe { Retained::retain(platform.inner().cast::<NSView>()) }.unwrap();
-                let window = unsafe { Retained::retain(platform.ns_window().cast::<NSWindow>()) }.unwrap();
-                window.makeFirstResponder(None);
-                window.makeFirstResponder(Some(&page));
                 sender.send(()).unwrap();
             })
             .unwrap();
@@ -953,14 +952,13 @@ fn main() {
                     );
                     println!("item 4: at unlock the keyboard goes back to its holder if that is a view put into the window, and to the window's one page otherwise");
 
-                    // A typed key, in the shell's order of calls. An app
-                    // window is judged. A Show window is not yet: in two
-                    // runs one of two heard nothing, the first built, in
-                    // either order. So each order runs twice, alternating,
-                    // with app windows before and after, and all is printed.
+                    // A typed key, in the shell's order of calls, once the
+                    // page says it has focus. App windows are judged. Show
+                    // windows, in both orders of step and title bar, are
+                    // printed beside them and judged in the shell's order.
                     let typed = |label: &str, kind: Kind| typed_key_reaches_page(&handle, label, kind, address, &seen);
                     let without = typed("typed-1-without", Kind::WithoutStep);
-                    let with = typed("typed-2-app", Kind::App) & typed("typed-3-app", Kind::App);
+                    let apps = [typed("typed-2-app", Kind::App), typed("typed-3-app", Kind::App)];
                     let shows = [
                         typed("typed-4-show", Kind::Show),
                         typed("typed-5-show-titlebar-first", Kind::ShowTitleBarFirst),
@@ -968,18 +966,17 @@ fn main() {
                         typed("typed-7-show-titlebar-first", Kind::ShowTitleBarFirst),
                     ];
                     let after = typed("typed-8-app", Kind::App);
-                    println!("Show windows heard the typed key, in the order built: {shows:?}; the app window after them: {after}");
+                    println!("heard the typed key, in the order built: app windows {apps:?}, Show windows {shows:?}, the app window after them {after}");
                     assert!(
                         !without,
                         "a window without the shell's step heard the typed key: this case no longer tells the step apart"
                     );
                     assert!(
-                        with && after,
-                        "a key typed into a new app window did not reach its page (before the Show windows: {with}, \
-                         after them: {after}): the page is not the one that gets the keys once the window is \
-                         navigated and brought forward"
+                        apps == [true, true] && after && shows[0] && shows[2],
+                        "a key typed into a new window, once its page said it had focus, did not reach the page \
+                         (app windows {apps:?} and {after}, Show windows {shows:?})"
                     );
-                    println!("item 5: a key typed into a new app window reaches its page, and does not without the shell's step");
+                    println!("item 5: a key typed into a new app window or Show window, once its page has focus, reaches the page, and does not without the shell's step");
                 }
 
                 println!("retired workbench probe passed");
