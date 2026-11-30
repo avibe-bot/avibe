@@ -196,39 +196,106 @@ it('re-arms automatic post-sign-in return_home without error when native refuses
   expect(screen.queryByText(en.desktopAccount.errors.request)).toBeNull();
 });
 
-it('does not retry post-sign-in return_home when stale_generation carries a signed-out state', async () => {
-  window.history.replaceState(null, '', '/account/index.html?view=account');
-  const verifying: DesktopClientState = {
-    ...state(2, 2),
-    account: { status: 'verifying', identity: null, email: 'user@example.test', gate: null, methods: [] },
-  };
-  const signedIn: DesktopClientState = {
-    ...state(3, 3),
-    account: { status: 'signed_in', identity: { id: 'user-1', email: 'user@example.test' }, email: 'user@example.test', gate: null, methods: [] },
-  };
-  const invoke = vi.fn(async (_command, { request }: { request: DesktopClientRequest }) => {
-    if (request.action.type === 'verify_otp') {
-      return { version: 1, request_id: request.request_id, ok: true, state: signedIn };
-    }
-    if (request.action.type === 'return_home') {
-      return { version: 1, request_id: request.request_id, ok: false, state: state(4, 4), error: { code: 'stale_generation' } };
-    }
-    return { version: 1, request_id: request.request_id, ok: true, state: verifying };
-  });
-  vi.stubGlobal('__AVIBE_DESKTOP_CLIENT_VERSION__', 1);
-  vi.stubGlobal('__AVIBE_DESKTOP_CLIENT_STATE__', verifying);
-  vi.stubGlobal('__TAURI_INTERNALS__', { invoke });
-  const i18n = createInstance();
-  await i18n.init({ lng: 'en', resources: { en: { translation: en } } });
-  render(<I18nextProvider i18n={i18n}><AccountApp /></I18nextProvider>);
-  fireEvent.change(document.querySelector('#mobile-login-code')!, { target: { value: '123456' } });
-  await waitFor(() => {
+it.each(['signed-out', 'different-account'] as const)(
+  'does not retry post-sign-in return_home when stale_generation carries a %s state',
+  async (outcome) => {
+    window.history.replaceState(null, '', '/account/index.html?view=account');
+    const verifying: DesktopClientState = {
+      ...state(2, 2),
+      account: { status: 'verifying', identity: null, email: 'user@example.test', gate: null, methods: [] },
+    };
+    const signedIn: DesktopClientState = {
+      ...state(3, 3),
+      account: { status: 'signed_in', identity: { id: 'user-1', email: 'user@example.test' }, email: 'user@example.test', gate: null, methods: [] },
+    };
+    const staleState: DesktopClientState = outcome === 'signed-out'
+      ? state(4, 4)
+      : {
+          ...state(4, 4),
+          account: { status: 'signed_in', identity: { id: 'user-2', email: 'other@example.test' }, email: 'other@example.test', gate: null, methods: [] },
+        };
+    const invoke = vi.fn(async (_command, { request }: { request: DesktopClientRequest }) => {
+      if (request.action.type === 'verify_otp') {
+        return { version: 1, request_id: request.request_id, ok: true, state: signedIn };
+      }
+      if (request.action.type === 'return_home') {
+        return { version: 1, request_id: request.request_id, ok: false, state: staleState, error: { code: 'stale_generation' } };
+      }
+      return { version: 1, request_id: request.request_id, ok: true, state: verifying };
+    });
+    vi.stubGlobal('__AVIBE_DESKTOP_CLIENT_VERSION__', 1);
+    vi.stubGlobal('__AVIBE_DESKTOP_CLIENT_STATE__', verifying);
+    vi.stubGlobal('__TAURI_INTERNALS__', { invoke });
+    const i18n = createInstance();
+    await i18n.init({ lng: 'en', resources: { en: { translation: en } } });
+    render(<I18nextProvider i18n={i18n}><AccountApp /></I18nextProvider>);
+    fireEvent.change(document.querySelector('#mobile-login-code')!, { target: { value: '123456' } });
+    await waitFor(() => {
+      expect(invoke.mock.calls.filter(([, { request }]) => request.action.type === 'return_home')).toHaveLength(1);
+    });
+    await act(async () => { await Promise.resolve(); });
     expect(invoke.mock.calls.filter(([, { request }]) => request.action.type === 'return_home')).toHaveLength(1);
-  });
-  await act(async () => { await Promise.resolve(); });
-  expect(invoke.mock.calls.filter(([, { request }]) => request.action.type === 'return_home')).toHaveLength(1);
-  expect(screen.queryByRole('alert')).toBeNull();
-});
+    expect(screen.queryByRole('alert')).toBeNull();
+  },
+);
+
+it.each(['act', 'leave'] as const)(
+  'cancels post-sign-in return_home re-arm when the user triggers %s while the first attempt is in flight',
+  async (interrupt) => {
+    window.history.replaceState(null, '', '/account/index.html?view=account');
+    const verifying: DesktopClientState = {
+      ...state(2, 2),
+      account: { status: 'verifying', identity: null, email: 'user@example.test', gate: null, methods: [] },
+    };
+    const signedIn = (generation: number, revision: number): DesktopClientState => ({
+      ...state(generation, revision),
+      account: { status: 'signed_in', identity: { id: 'user-1', email: 'user@example.test' }, email: 'user@example.test', gate: null, methods: [] },
+    });
+    let resolveReturnHome!: (value: unknown) => void;
+    let returnHomeRequest!: DesktopClientRequest;
+    const invoke = vi.fn(async (_command, { request }: { request: DesktopClientRequest }) => {
+      if (request.action.type === 'verify_otp') {
+        return { version: 1, request_id: request.request_id, ok: true, state: signedIn(3, 3) };
+      }
+      if (request.action.type === 'return_home') {
+        returnHomeRequest = request;
+        return new Promise((resolve) => { resolveReturnHome = resolve; });
+      }
+      if (request.action.type === 'refresh_instances' || request.action.type === 'cancel') {
+        return { version: 1, request_id: request.request_id, ok: true, state: signedIn(3, 4) };
+      }
+      return { version: 1, request_id: request.request_id, ok: true, state: verifying };
+    });
+    vi.stubGlobal('__AVIBE_DESKTOP_CLIENT_VERSION__', 1);
+    vi.stubGlobal('__AVIBE_DESKTOP_CLIENT_STATE__', verifying);
+    vi.stubGlobal('__TAURI_INTERNALS__', { invoke });
+    const i18n = createInstance();
+    await i18n.init({ lng: 'en', resources: { en: { translation: en } } });
+    render(<I18nextProvider i18n={i18n}><AccountApp /></I18nextProvider>);
+    fireEvent.change(document.querySelector('#mobile-login-code')!, { target: { value: '123456' } });
+    await waitFor(() => expect(returnHomeRequest).toBeDefined());
+    if (interrupt === 'act') {
+      fireEvent.click(screen.getByRole('button', { name: en.desktopAccount.instancesTitle }));
+      await waitFor(() => {
+        expect(invoke.mock.calls.some(([, { request }]) => request.action.type === 'refresh_instances')).toBe(true);
+      });
+    } else {
+      fireEvent.keyDown(window, { key: 'Escape' });
+      await waitFor(() => {
+        expect(invoke.mock.calls.some(([, { request }]) => request.action.type === 'cancel')).toBe(true);
+      });
+    }
+    await act(async () => {
+      resolveReturnHome({
+        version: 1, request_id: returnHomeRequest.request_id, ok: false,
+        state: signedIn(4, 5), error: { code: 'stale_generation' },
+      });
+      await Promise.resolve();
+    });
+    expect(invoke.mock.calls.filter(([, { request }]) => request.action.type === 'return_home')).toHaveLength(1);
+    expect(screen.queryByRole('alert')).toBeNull();
+  },
+);
 
 it('shows neither page nor row error when select_instance is refused as stale_generation', async () => {
   window.history.replaceState(null, '', '/account/index.html?view=instances');
@@ -269,4 +336,168 @@ it('shows neither page nor row error when select_instance is refused as stale_ge
   expect(screen.queryByText(en.desktopAccount.errors.request)).toBeNull();
   expect(screen.queryByRole('button', { name: en.common.retry })).toBeNull();
   expect(invoke.mock.calls.filter(([, { request }]) => request.action.type === 'select_instance')).toHaveLength(1);
+});
+
+it('shows neither page nor consent error when decide_consent approve is refused as stale_generation', async () => {
+  window.history.replaceState(null, '', '/account/index.html?view=instances');
+  const shared = {
+    id: 'shared-1', name: 'Shared Studio', host: 'shared.avibe.bot', url: 'https://shared.avibe.bot',
+    relationship: 'shared' as const, owner_email: 'owner@example.test', available: true,
+  };
+  const initial: DesktopClientState = {
+    ...state(2, 2),
+    account: { status: 'signed_in', identity: { id: 'user-1', email: 'user@example.test' }, email: 'user@example.test', gate: null, methods: [] },
+    catalog: { status: 'ready', instances: [shared] },
+    consent: { instance_id: shared.id, instance_name: shared.name, host: shared.host, scope: 'profile' },
+  };
+  const next: DesktopClientState = {
+    ...initial,
+    generation: 3,
+    revision: 3,
+    consent: null,
+  };
+  const invoke = vi.fn(async (_command, { request }: { request: DesktopClientRequest }) => {
+    if (request.action.type === 'decide_consent') {
+      return { version: 1, request_id: request.request_id, ok: false, state: next, error: { code: 'stale_generation' } };
+    }
+    return { version: 1, request_id: request.request_id, ok: true, state: initial };
+  });
+  vi.stubGlobal('__AVIBE_DESKTOP_CLIENT_VERSION__', 1);
+  vi.stubGlobal('__AVIBE_DESKTOP_CLIENT_STATE__', initial);
+  vi.stubGlobal('__TAURI_INTERNALS__', { invoke });
+  const i18n = createInstance();
+  await i18n.init({ lng: 'en', resources: { en: { translation: en } } });
+  render(<I18nextProvider i18n={i18n}><AccountApp /></I18nextProvider>);
+  fireEvent.click(await screen.findByRole('button', { name: en.desktopAccount.allow }));
+  await waitFor(() => expect(screen.queryByRole('button', { name: en.desktopAccount.allow })).toBeNull());
+  expect(screen.queryByRole('alert')).toBeNull();
+  expect(screen.queryByText(en.desktopAccount.errors.request)).toBeNull();
+  expect(screen.queryByRole('button', { name: en.common.retry })).toBeNull();
+  expect(invoke.mock.calls.filter(([, { request }]) => request.action.type === 'decide_consent')).toHaveLength(1);
+});
+
+it('retries sign_out once quietly on stale_generation and keeps Retry available if a second attempt is also stale', async () => {
+  window.history.replaceState(null, '', '/account/index.html?view=account');
+  const signedIn = (generation: number, revision: number): DesktopClientState => ({
+    ...state(generation, revision),
+    account: { status: 'signed_in', identity: { id: 'user-1', email: 'user@example.test' }, email: 'user@example.test', gate: null, methods: [] },
+  });
+  let attempts = 0;
+  const invoke = vi.fn(async (_command, { request }: { request: DesktopClientRequest }) => {
+    if (request.action.type === 'sign_out') {
+      attempts += 1;
+      if (attempts === 1) {
+        return { version: 1, request_id: request.request_id, ok: false, state: signedIn(3, 3), error: { code: 'stale_generation' } };
+      }
+      if (attempts === 2) {
+        return { version: 1, request_id: request.request_id, ok: false, state: signedIn(4, 4), error: { code: 'stale_generation' } };
+      }
+      return { version: 1, request_id: request.request_id, ok: true, state: state(5, 5) };
+    }
+    return { version: 1, request_id: request.request_id, ok: true, state: signedIn(2, 2) };
+  });
+  vi.stubGlobal('__AVIBE_DESKTOP_CLIENT_VERSION__', 1);
+  vi.stubGlobal('__AVIBE_DESKTOP_CLIENT_STATE__', signedIn(2, 2));
+  vi.stubGlobal('__TAURI_INTERNALS__', { invoke });
+  const i18n = createInstance();
+  await i18n.init({ lng: 'en', resources: { en: { translation: en } } });
+  render(<I18nextProvider i18n={i18n}><AccountApp /></I18nextProvider>);
+  fireEvent.click(screen.getByRole('button', { name: en.desktopClient.signOut }));
+  const retryButton = await screen.findByRole('button', { name: en.common.retry });
+  const signOutGenerations = () => invoke.mock.calls
+    .map(([, { request }]) => request as DesktopClientRequest)
+    .filter((request) => request.action.type === 'sign_out')
+    .map((request) => request.expected_generation);
+  expect(signOutGenerations()).toEqual([2, 3]);
+  expect(screen.queryByRole('alert')).toBeNull();
+  fireEvent.click(retryButton);
+  await waitFor(() => expect(signOutGenerations()).toEqual([2, 3, 4]));
+  expect(screen.queryByRole('alert')).toBeNull();
+});
+
+it('retries admitted sign_out intent once quietly when native refuses it as stale_generation', async () => {
+  window.history.replaceState(null, '', '/account/index.html?view=sign-out');
+  const signedIn = (generation: number, revision: number): DesktopClientState => ({
+    ...state(generation, revision),
+    account: { status: 'signed_in', identity: { id: 'user-1', email: 'user@example.test' }, email: 'user@example.test', gate: null, methods: [] },
+  });
+  let attempts = 0;
+  const invoke = vi.fn(async (_command, { request }: { request: DesktopClientRequest }) => {
+    if (request.action.type === 'get_state') {
+      return {
+        version: 1, request_id: request.request_id, ok: true, state: signedIn(2, 2),
+        result: { type: 'sign_out_intent', intent_id: 'stale-intent-1', generation: 2 },
+      };
+    }
+    if (request.action.type === 'sign_out') {
+      attempts += 1;
+      if (attempts === 1) {
+        return { version: 1, request_id: request.request_id, ok: false, state: signedIn(3, 3), error: { code: 'stale_generation' } };
+      }
+      return { version: 1, request_id: request.request_id, ok: true, state: state(4, 4) };
+    }
+    return { version: 1, request_id: request.request_id, ok: true, state: signedIn(2, 2) };
+  });
+  vi.stubGlobal('__AVIBE_DESKTOP_CLIENT_VERSION__', 1);
+  vi.stubGlobal('__AVIBE_DESKTOP_CLIENT_STATE__', signedIn(2, 2));
+  vi.stubGlobal('__TAURI_INTERNALS__', { invoke });
+  const i18n = createInstance();
+  await i18n.init({ lng: 'en', resources: { en: { translation: en } } });
+  render(<I18nextProvider i18n={i18n}><AccountApp /></I18nextProvider>);
+  await waitFor(() => {
+    const calls = invoke.mock.calls
+      .map(([, { request }]) => request as DesktopClientRequest)
+      .filter((request) => request.action.type === 'sign_out');
+    expect(calls.map((request) => ({
+      gen: request.expected_generation,
+      intent: request.action.type === 'sign_out' ? request.action.intent_id : undefined,
+    }))).toEqual([
+      { gen: 2, intent: 'stale-intent-1' },
+      { gen: 3, intent: undefined },
+    ]);
+  });
+  expect(screen.queryByRole('alert')).toBeNull();
+});
+
+it('explains that authenticator setup expired when finish_totp_enrollment is refused as stale_generation', async () => {
+  window.history.replaceState(null, '', '/account/index.html?view=account');
+  const enrollState = (generation: number, revision: number): DesktopClientState => ({
+    ...state(generation, revision),
+    account: { status: 'second_factor_required', identity: null, email: 'user@example.test', gate: 'enroll', methods: [] },
+  });
+  let current = enrollState(2, 2);
+  const invoke = vi.fn(async (_command, { request }: { request: DesktopClientRequest }) => {
+    if (request.action.type === 'begin_totp_enrollment') {
+      current = enrollState(current.generation, current.revision + 1);
+      return {
+        version: 1, request_id: request.request_id, ok: true, state: current,
+        result: {
+          type: 'totp_enrollment',
+          uri: 'otpauth://totp/Avibe:user@example.test?secret=JBSWY3DPEHPK3PXP',
+          qrSvg: '',
+          secret: 'JBSWY3DPEHPK3PXP',
+        },
+      };
+    }
+    if (request.action.type === 'finish_totp_enrollment') {
+      current = enrollState(3, current.revision + 1);
+      return { version: 1, request_id: request.request_id, ok: false, state: current, error: { code: 'stale_generation' } };
+    }
+    return { version: 1, request_id: request.request_id, ok: true, state: current };
+  });
+  vi.stubGlobal('__AVIBE_DESKTOP_CLIENT_VERSION__', 1);
+  vi.stubGlobal('__AVIBE_DESKTOP_CLIENT_STATE__', current);
+  vi.stubGlobal('__TAURI_INTERNALS__', { invoke });
+  const i18n = createInstance();
+  await i18n.init({ lng: 'en', resources: { en: { translation: en } } });
+  render(<I18nextProvider i18n={i18n}><AccountApp /></I18nextProvider>);
+  fireEvent.click(await screen.findByRole('button', { name: en.desktopAccount.addAuthenticator }));
+  await screen.findByText('JBSWY3DPEHPK3PXP');
+  fireEvent.change(screen.getByLabelText(en.desktopAccount.authenticatorCode), { target: { value: '123456' } });
+  fireEvent.click(screen.getByRole('button', { name: en.desktopAccount.finishFactor }));
+  expect((await screen.findByRole('alert')).textContent).toBe(en.desktopAccount.errors.enrollReset);
+  expect(screen.queryByText('JBSWY3DPEHPK3PXP')).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: en.desktopAccount.addAuthenticator }));
+  await screen.findByText('JBSWY3DPEHPK3PXP');
+  expect(screen.queryByRole('alert')).toBeNull();
 });
