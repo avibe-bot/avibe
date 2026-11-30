@@ -47,6 +47,7 @@ struct WebViewContainer: UIViewControllerRepresentable {
         SystemScheduleAdmission
     ) async -> [String: Any]?
     let deviceLinkAdmission: (WebOrigin) -> DeviceLinkAdmission?
+    let deviceLinkEnabled: Bool
     let accountFallbackVisibilityChanged: (Bool) -> Void
     let pageColorSchemeChanged: (PageColorScheme?) -> Void
     let runtimeNavigationChanged: (RuntimeNavigationEvent) -> Void
@@ -98,6 +99,7 @@ struct WebViewContainer: UIViewControllerRepresentable {
             SystemScheduleAdmission
         ) async -> [String: Any]? = { _, _ in nil },
         deviceLinkAdmission: @escaping (WebOrigin) -> DeviceLinkAdmission? = { _ in nil },
+        deviceLinkEnabled: Bool = DeviceChannelRelease.shipsV1,
         accountFallbackVisibilityChanged: @escaping (Bool) -> Void,
         pageColorSchemeChanged: @escaping (PageColorScheme?) -> Void,
         runtimeNavigationChanged: @escaping (RuntimeNavigationEvent) -> Void = { _ in },
@@ -138,6 +140,7 @@ struct WebViewContainer: UIViewControllerRepresentable {
         self.systemScheduleRequest = systemScheduleRequest
         self.systemScheduleCancel = systemScheduleCancel
         self.deviceLinkAdmission = deviceLinkAdmission
+        self.deviceLinkEnabled = deviceLinkEnabled
         self.accountFallbackVisibilityChanged =
             accountFallbackVisibilityChanged
         self.pageColorSchemeChanged = pageColorSchemeChanged
@@ -186,6 +189,7 @@ struct WebViewContainer: UIViewControllerRepresentable {
             systemScheduleRequest: systemScheduleRequest,
             systemScheduleCancel: systemScheduleCancel,
             deviceLinkAdmission: deviceLinkAdmission,
+            deviceLinkEnabled: deviceLinkEnabled,
             accountFallbackVisibilityChanged:
                 accountFallbackVisibilityChanged,
             pageColorSchemeChanged: pageColorSchemeChanged,

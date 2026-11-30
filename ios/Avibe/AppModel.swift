@@ -431,11 +431,22 @@ final class AppModel: ObservableObject {
     /// on its unread set, not a zero badge, retires notifications.
     private var reconciledRuntimeIdentity: Int?
     private weak var runtimeController: WebViewController?
+    /// Whether this App announces the device channel (`DeviceChannelRelease
+    /// .shipsV1`; tests turn it on).
+    /// Whether this App announces the device channel (#4510). It mirrors
+    /// `DeviceChannelRelease.shipsV1` so CI can run the App-level flow in its
+    /// post-flip configuration now; the bridge takes it from here (RootView).
+    /// Deleted in the switch PR, with `HealthSyncCoordinator(historyEnabled:)`
+    /// and `NativeBridge(deviceLinkEnabled:)`.
+    let deviceChannelEnabled: Bool
+    private let deviceLinkStore: DeviceLinkStoring
+    private let deviceChannelClient: DeviceChannelRequesting
+    private let deviceResultStore: DeviceResultStoring
     /// The device channel's links (#4510).
     private lazy var deviceLink = DeviceLinkCoordinator(
-        store: DeviceLinkKeychainStore(),
+        store: deviceLinkStore,
         defaults: defaults,
-        client: DeviceChannelClient(),
+        client: deviceChannelClient,
         shellVersion: NativeShellMetadata().shellVersion,
         route: { [weak self] origin in
             guard let url = URL(string: origin) else { return .unavailable }
@@ -463,12 +474,12 @@ final class AppModel: ObservableObject {
     private var deviceRequestsReady = false
     private lazy var deviceRequests = DeviceRequestLoop(
         links: deviceLink,
-        client: DeviceChannelClient(),
+        client: deviceChannelClient,
         route: { [weak self] origin in
             guard let url = URL(string: origin) else { return .unavailable }
             return self?.directPathController?.nativeRoute(forInstanceURL: url) ?? .normal
         },
-        results: DeviceResultFileStore.standard().map { $0 as DeviceResultStoring } ?? DeviceResultUnavailableStore(),
+        results: deviceResultStore,
         accountID: { [weak self] in self?.sessionCoordinator.settledAccountID },
         openInstanceID: { [weak self] in self?.openDeviceInstanceID },
         isActive: { UIApplication.shared.applicationState == .active },
@@ -808,8 +819,18 @@ final class AppModel: ObservableObject {
         healthSync: HealthSyncCoordinator? = nil,
         healthCredentials: HealthCredentialStoring = HealthCredentialStore(),
         networkPath: NetworkPathReading? = nil,
+        deviceLinkStore: DeviceLinkStoring? = nil,
+        deviceChannelClient: DeviceChannelRequesting? = nil,
+        deviceResultStore: DeviceResultStoring? = nil,
+        // Mirrors `DeviceChannelRelease.shipsV1`; deleted in the switch PR.
+        deviceChannelEnabled: Bool = DeviceChannelRelease.shipsV1,
         startsAtLaunch: Bool = true
     ) {
+        self.deviceChannelEnabled = deviceChannelEnabled
+        self.deviceLinkStore = deviceLinkStore ?? DeviceLinkKeychainStore()
+        self.deviceChannelClient = deviceChannelClient ?? DeviceChannelClient()
+        self.deviceResultStore = deviceResultStore
+            ?? DeviceResultFileStore.standard().map { $0 as DeviceResultStoring } ?? DeviceResultUnavailableStore()
         self.defaults = defaults
         self.directPathPreferences = DirectPathPreferenceStore(defaults: defaults)
         self.networkPath = networkPath ?? SystemNetworkPath()
@@ -964,6 +985,12 @@ final class AppModel: ObservableObject {
         // sent now and whenever the network returns (#4510).
         deviceLink.watchNetwork()
         deviceRequestsReady = true
+        // Off, nothing claims, whatever links an earlier build left.
+        if deviceChannelEnabled {
+            deviceRequests.register(SystemScheduleClaimHandler { [weak self] claim, reporter in
+                await self?.carryOutScheduleClaim(claim, reporter: reporter)
+            })
+        }
     }
 
     deinit {
@@ -979,6 +1006,8 @@ final class AppModel: ObservableObject {
         attemptID: Int? = nil
     ) {
         let attemptID = attemptID ?? runtimeIdentity
+        // The bridge announces the channel exactly when this App does.
+        assert(controller.deviceLinkEnabled == deviceChannelEnabled, "the bridge and the App disagree on the device channel")
         // The view makes its WebView right after the open, while the push
         // update that open started may already be running: that request
         // keeps the selection, so it does not abandon the browser.
@@ -1119,6 +1148,11 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// The name the account's list gives the instance `id`.
+    func instanceName(id: String) -> String? {
+        sessionCoordinator.currentInstances.first { $0.id == id }?.name
+    }
+
     func selectedInstanceName() -> String? {
         guard let runtime = route.runtime,
               sessionCoordinator.isSelectedRuntime(runtime) else { return nil }
@@ -1153,6 +1187,15 @@ final class AppModel: ObservableObject {
     }
 
     private func isCurrentSystemScheduleContext(_ context: SystemScheduleContext) -> Bool {
+        if let link = context.link {
+            // Claimed over the device channel: current while that link is,
+            // on the same account and management owner, whatever page shows.
+            guard deviceLink.isCurrent(link),
+                  sessionCoordinator.currentAccount?.id == context.accountID,
+                  link.accountID == context.accountID
+            else { return false }
+            return systemScheduleCoordinator.isActive(owner: context.owner)
+        }
         guard let url = URL(string: context.origin),
               let origin = WebOrigin(url: url, requiresHTTPS: false),
               case .browser(let runtime) = route,
@@ -1169,9 +1212,12 @@ final class AppModel: ObservableObject {
         return systemScheduleCoordinator.isActive(owner: context.owner)
     }
 
+    /// `presented` is called once the confirmation is on screen (a request
+    /// claimed over the device channel reports it).
     func requestSystemSchedule(
         _ request: SystemScheduleRequest,
-        admission: SystemScheduleAdmission
+        admission: SystemScheduleAdmission,
+        presented: (() -> Void)? = nil
     ) async -> [String: Any] {
         let context: SystemScheduleContext
         switch admission {
@@ -1272,9 +1318,12 @@ final class AppModel: ObservableObject {
             systemScheduleConfirmation = SystemScheduleConfirmation(
                 id: id,
                 request: request,
-                instanceName: selectedInstanceName() ?? request.instanceID,
+                instanceName: context.link == nil
+                    ? selectedInstanceName() ?? request.instanceID
+                    : instanceName(id: request.instanceID) ?? request.instanceID,
                 isSubmitting: false
             )
+            presented?()
             let delay = max(0, request.expiresAt.timeIntervalSince(now))
             pending.expiryTask = Task { @MainActor [weak self, weak pending] in
                 try? await Task.sleep(for: .seconds(delay))
@@ -1339,9 +1388,78 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// The old bridge's D1 gate, on the live runtime controller.
+    private lazy var legacyBridgeGate = LegacyBridgeGate(
+        isMarked: { [weak self] accountID, instanceID in
+            self?.deviceLink.isMarkedV1(accountID: accountID, instanceID: instanceID) ?? true
+        },
+        isVerified: { [weak self] context in
+            guard let controller = self?.runtimeController, let webView = context.webViewIdentity else { return false }
+            return controller.primaryScheduleWebViewIdentity == webView
+                && controller.verifiedDocumentEpoch == context.navigationEpoch
+        },
+        readEvidence: { [weak self] _ in await self?.runtimeController?.legacyVersionEvidence() },
+        isCurrent: { [weak self] context in self?.isCurrentSystemScheduleContext(context) == true }
+    )
+
+    /// Whether the old page-driven bridge may act for `context`'s document:
+    /// as it always was until this App announces the device channel.
+    private func pageBridgeMayAct(_ context: SystemScheduleContext) async -> Bool {
+        guard deviceChannelEnabled else { return true }
+        return await legacyBridgeGate.mayAct(context)
+    }
+
+    /// The old bridge's `systemSchedule.request`; nil refuses it.
+    func requestPageSystemSchedule(
+        _ request: SystemScheduleRequest, admission: SystemScheduleAdmission
+    ) async -> [String: Any]? {
+        if case .authorized(let context) = admission, !(await pageBridgeMayAct(context)) { return nil }
+        return await requestSystemSchedule(request, admission: admission)
+    }
+
+    /// The old bridge's `systemSchedule.cancel`; nil refuses it.
+    func cancelPageSystemSchedule(
+        _ request: SystemScheduleCancelRequest, admission: SystemScheduleAdmission
+    ) async -> [String: Any]? {
+        switch admission {
+        case .authorized(let context), .localStateWriteFailed(_, controlContext: .some(let context)):
+            guard await pageBridgeMayAct(context) else { return nil }
+        case .localStateUnavailable, .localStateWriteFailed:
+            break
+        }
+        return await cancelSystemSchedule(request, admission: admission)
+    }
+
+    /// A schedule request claimed over the device channel (#4510): the
+    /// same confirmation, ledger and receipt as the page's, bound to the
+    /// link. The ledger's management owner is the account's, not the
+    /// link's, so an item set over an earlier link of this iPhone and
+    /// account stays cancellable over a new one.
+    private func carryOutScheduleClaim(_ claim: DeviceRequestClaim, reporter: DeviceRequestReporter) async {
+        guard let owner = systemScheduleCoordinator.managementOwner(accountID: claim.link.accountID) else {
+            // The local ledger cannot be read: left to its lease.
+            return
+        }
+        let context = SystemScheduleContext(owner: owner, link: claim.link)
+        let receipt: [String: Any]?
+        if let request = SystemScheduleClaim.request(from: claim) {
+            receipt = await requestSystemSchedule(
+                request, admission: .authorized(context),
+                presented: { Task { await reporter.presented(claim) } }
+            )
+        } else if let cancel = SystemScheduleClaim.cancel(from: claim) {
+            receipt = await cancelSystemSchedule(cancel, admission: .authorized(context), deadline: claim.deadlineAt)
+        } else {
+            return
+        }
+        guard let receipt, SystemScheduleClaim.settles(receipt) else { return }
+        await reporter.settle(claim, receipt: receipt)
+    }
+
     func cancelSystemSchedule(
         _ request: SystemScheduleCancelRequest,
-        admission: SystemScheduleAdmission
+        admission: SystemScheduleAdmission,
+        deadline: Date? = nil
     ) async -> [String: Any]? {
         let context: SystemScheduleContext
         switch admission {
@@ -1364,14 +1482,21 @@ final class AppModel: ObservableObject {
                 && candidate.request.kind == request.kind
                 && candidate.context.hasSameOwner(as: context) ? candidate : nil
         }
-        // Presentation revocation is immediate; execution/commit settlement is
-        // owned by the coordinator, including each cancel request's waiter.
-        if let pending {
+        // Presentation revocation is immediate once the cancel is admitted:
+        // a page's at once, a claimed one only when the coordinator has
+        // durably admitted it in time (one decision with its deadline).
+        // Execution/commit settlement is owned by the coordinator, including
+        // each cancel request's waiter.
+        var revoked = false
+        let revoke: @MainActor () -> Void = { [weak self] in
+            guard let pending, !revoked else { return }
+            revoked = true
             pending.isInvalidated = true
             pending.expiryTask?.cancel()
             pending.expiryTask = nil
-            systemScheduleConfirmation = nil
+            self?.systemScheduleConfirmation = nil
         }
+        if deadline == nil { revoke() }
         Task { @MainActor in
             await systemScheduleCoordinator.retryPendingCleanup(
                 excludingOperationID: request.operationID, context: context)
@@ -1379,9 +1504,11 @@ final class AppModel: ObservableObject {
         let receipt = await systemScheduleCoordinator.cancel(
             request,
             context: context,
+            deadline: deadline,
+            onAdmitted: revoke,
             stillCurrent: { [weak self] in self?.isCurrentSystemScheduleContext(context) == true }
         )
-        if let pending, !pending.isSubmitting {
+        if let pending, revoked, !pending.isSubmitting {
             finishSystemSchedule(pending, receipt: receipt.replacingRequestID(pending.request.requestID))
         }
         return receipt.jsonObject
@@ -1579,8 +1706,12 @@ final class AppModel: ObservableObject {
         )
     }
 
-    private func invalidatePendingSystemSchedule() {
+    /// A page's confirmation ends with any runtime change; one for a request
+    /// claimed over the device channel is shown over the whole App and ends
+    /// only with an account change (its link's own currency covers the rest).
+    private func invalidatePendingSystemSchedule(includingClaims: Bool = false) {
         guard let pending = pendingSystemSchedule else { return }
+        guard includingClaims || pending.context.link == nil else { return }
         if pending.isSubmitting {
             pending.expiryTask?.cancel()
             pending.expiryTask = nil
@@ -3890,7 +4021,7 @@ final class AppModel: ObservableObject {
 
     private func currentDeviceLinkContext(origin: WebOrigin) -> DeviceLinkContext? {
         guard
-            DeviceChannelRelease.shipsV1,
+            deviceChannelEnabled,
             UIApplication.shared.applicationState == .active,
             case .browser(let runtime) = route,
             sessionCoordinator.isSelectedRuntime(runtime),
@@ -4250,7 +4381,8 @@ final class AppModel: ObservableObject {
     private func prepareForAccountTransition() -> [
         WebsiteDataStoreReleaseBarrier
     ] {
-        invalidatePendingSystemSchedule()
+        // An account change ends a claimed confirmation too.
+        invalidatePendingSystemSchedule(includingClaims: true)
         clearPendingPushOpened()
         // An account's pages go with it (each account's data is kept
         // separately and removed when it signs out or changes).
