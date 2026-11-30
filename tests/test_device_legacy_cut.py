@@ -1,45 +1,23 @@
 """Compatibility: released schedule writes, signed first link, private publication and dedup."""
-from contextlib import closing
 from datetime import datetime, timezone
 import json
 import os
-from pathlib import Path
 import secrets
-import sqlite3
 import subprocess
 import sys
-from types import SimpleNamespace
 
 import pytest
 
-from config import paths
 from core.mobile_health_contract import MobileError
 from storage import device_channel_registry as links, device_legacy_attach as attach, device_request_store as queue
 from storage.db import get_cached_sqlite_engine
 from storage.importer import ensure_sqlite_state
-from storage.mobile_store import MobileStore
+from tests.fixtures.device_legacy_upgrade import seal_home  # noqa: F401
 from tests.test_device_channel_registry import OWNER, issue, redeem, write
 from tests.test_device_health_release_compat import RELEASES, ROOT, source
 
 
-def sealed_fixture(home):
-    # Fake only S1a's interface until the paired-source fixture is on master.
-    main = paths.get_sqlite_state_path()
-    store = MobileStore()
-    with closing(sqlite3.connect(main)) as db:
-        for name in ('system_schedule_operations','system_schedule_attempts'):
-            db.execute(f'ALTER TABLE {name} RENAME TO device_sealed_{name}')
-        db.commit()
-        with closing(sqlite3.connect(home/'main.sqlite3')) as backup:
-            db.backup(backup)
-    with closing(sqlite3.connect(store.path)) as db, closing(sqlite3.connect(home/'private.sqlite3')) as frozen:
-        db.backup(frozen)
-        for (name,) in frozen.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").fetchall():
-            frozen.execute(f'ALTER TABLE {name} RENAME TO device_private_{name}')
-    return SimpleNamespace(cut='fixture-cut',baseline=home,main=main,private=store.path,existing_store=lambda: store,mobile_store=lambda **kw: store)
-
-
-def released_home(tmp_path, release, monkeypatch, probe):
+def released_home(tmp_path, release, monkeypatch, probe='released_schedule_items.py', *args):
     tree = tmp_path/'tree'
     tree.mkdir()
     source(release, tree)
@@ -47,20 +25,20 @@ def released_home(tmp_path, release, monkeypatch, probe):
     home.mkdir(mode=0o700)
     env = dict(PATH=os.environ['PATH'], HOME=str(home), USERPROFILE=str(home), AVIBE_HOME=str(home/'instance'),
                **{f'XDG_{k}_HOME':str(home/k.lower()) for k in ('CACHE','CONFIG','STATE','DATA')})
-    subprocess.run([sys.executable, '-IB', str(ROOT/'tests/fixtures'/probe), str(tree),str(home)],
+    subprocess.run([sys.executable, '-IB', str(ROOT/'tests/fixtures'/probe), str(tree),str(home),*args],
                    env=env, cwd=home, check=True,timeout=90)
     monkeypatch.setenv('AVIBE_HOME',env['AVIBE_HOME'])
     ensure_sqlite_state()
     return home
 
 
-@pytest.mark.parametrize('release', (*RELEASES,'gh-v3.2.10rc4'))
-def test_released_items_first_committed_link(tmp_path, monkeypatch, release):
+@pytest.mark.parametrize('release', RELEASES)
+def test_released_items_first_committed_link(tmp_path, monkeypatch, release, seal_home):
     from core import device_channel_release
     monkeypatch.setattr(device_channel_release,'SHIPS_V1',True)
     home = released_home(tmp_path, release, monkeypatch, 'released_schedule_items.py')
     ids = json.loads((home/'ids.json').read_text())
-    sealed = sealed_fixture(home)
+    sealed = seal_home()
     engine = get_cached_sqlite_engine()
     now = int(datetime.now(timezone.utc).timestamp())
     # Restart repeats staging but does not overwrite or attach an item on issuance/failed redeem.

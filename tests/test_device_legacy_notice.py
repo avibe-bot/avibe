@@ -8,10 +8,10 @@ from storage.db import get_cached_sqlite_engine
 from storage.importer import ensure_sqlite_state
 from storage.mobile_store import MobileStore
 from storage.models import agent_sessions, agent_runs, messages
-from tests.test_device_legacy_cut import sealed_fixture
+from tests.fixtures.device_legacy_upgrade import seal_home  # noqa: F401
 
 
-def test_notice_debt_is_exact_and_crash_safe(tmp_path,monkeypatch):
+def test_notice_debt_is_exact_and_crash_safe(seal_home,monkeypatch):
     from storage import mobile_store
     monkeypatch.setattr(mobile_store,'publish_mobile_schedule_changed',lambda:None)
     ensure_sqlite_state()
@@ -45,7 +45,8 @@ def test_notice_debt_is_exact_and_crash_safe(tmp_path,monkeypatch):
     with store.transaction() as db:
         db.execute("UPDATE requests SET state='claimed',ended_at=NULL WHERE id=?",(by_case['owed'],))
         assert not db.execute('SELECT 1 FROM requests WHERE id=?',(by_case['collected'],)).fetchone()
-    source = sealed_fixture(tmp_path)
+    source = seal_home()
+    store = source.mobile_store()
     assert notices.stage(source)
     with engine.begin() as reg:
         reg.execute(agent_sessions.update().where(agent_sessions.c.id=='dest-archived').values(status='archived'))

@@ -8,7 +8,12 @@ from sqlalchemy import select
 from sqlalchemy.dialects.sqlite import insert
 
 from storage import device_channel_registry as registry, device_request_store as queue
-from storage.device_legacy_cut import VerifiedSource, require, stage_items
+from typing import TYPE_CHECKING
+
+from storage.device_legacy_cut import require, stage_items
+
+if TYPE_CHECKING:
+    from storage.device_cutover import SealedSource
 from storage.models import device_activity_events as events, state_meta
 
 ROOT = 'device.legacy.schedule.v1:'
@@ -29,7 +34,7 @@ def _record(reg, key, value, now):
     require(_get(reg, key) == value)
 
 
-def prepare(source: VerifiedSource, engine, now):
+def prepare(source: SealedSource, engine, now):
     """Service startup only, before serving. Never hold the registry writer during the scan."""
     if not stage_items(source):
         return  # A truly empty private root stays empty.

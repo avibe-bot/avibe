@@ -6,7 +6,7 @@ from pathlib import Path
 import sys
 
 
-def main(tree, home):
+def main(tree, home, *, promote=True):
     assert Path.cwd() == Path.home() == home and Path(os.environ['AVIBE_HOME']) == home / 'instance'
     sys.path.insert(0, str(tree))
 
@@ -50,7 +50,7 @@ def main(tree, home):
                        systemIdentifier='os-'+key, fireAt=request['fireAt'], timeZone='UTC', authorization='authorized', error=None)
         service.record_receipt(**phone, lease_token=c['leaseToken'], receipt=receipt)
         outputs[key] = request['requestId']
-        if key == 'a':
+        if key == 'a' and promote:
             assert registry.describe_self('binding','subject',sid,dict(installation_id='first',kind='iphone_app',
                                           display_name='Shared name',schedule_alias='ledger'),stamp) == 200
         if key == 'late':
@@ -65,4 +65,4 @@ def main(tree, home):
 
 
 if __name__ == '__main__':
-    main(*(Path(s).resolve() for s in sys.argv[1:]))
+    main(*(Path(s).resolve() for s in sys.argv[1:3]), promote='--session-only' not in sys.argv[3:])

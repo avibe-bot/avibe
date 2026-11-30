@@ -1,7 +1,7 @@
 """Schedule commands and native receipts share one owner, registry and private-store fence."""
 from __future__ import annotations
 
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 import json
 import os
@@ -19,6 +19,7 @@ from core.mobile_health_contract import MobileError, integer, object_fields, tex
 from storage import device_channel_registry as links, device_request_store as queue, workbench_sessions_service as sessions
 from storage.resource_access_service import metadata_with_resource_user_context
 from storage import device_legacy_attach as legacy
+from storage.device_legacy_provider import serving_errors
 from storage import mobile_read_proof
 from storage.db import get_cached_sqlite_engine
 from storage.lock import MigrationFileLock, probe_lock_holder, remove_unheld_lock, try_shared_file_lease
@@ -144,7 +145,7 @@ def _release(*, ctx=None, token=None, existing_queue=False, registry_write=False
         transaction = run_update_event_transaction(engine)
     else:
         transaction = engine.begin()
-    with config_file_lock(), transaction as db:
+    with (serving_errors() if open_source is not None else nullcontext()), config_file_lock(), transaction as db:
         config = V2Config.load()
         instance, binding, pairing = _scope(config)
         db.exec_driver_sql('BEGIN IMMEDIATE' if registry_write or not registry_only else 'BEGIN')

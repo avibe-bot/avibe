@@ -4,12 +4,15 @@ A private candidate survives a failed main commit. If the main commit wins but i
 checkpoint is lost, the same immutable key finds the receipt instead of appending again.
 The caller may retry independently of link/command readiness. No callback producer lives here.
 """
+from __future__ import annotations
+
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
 import json
 import re
 import sqlite3
+from typing import TYPE_CHECKING
 
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
@@ -17,9 +20,13 @@ from sqlalchemy.exc import SQLAlchemyError
 from core.mobile_health_contract import MobileError
 
 from storage.device_cut_notice_text import TEXT
-from storage.device_legacy_cut import ATTEMPTS, OPS, VerifiedSource, readonly, require
+from storage.device_legacy_cut import ATTEMPTS, OPS, readonly, require
 from storage.models import agent_sessions, messages, state_meta
 from vibe.message_identity import NOTIFY_TYPE
+
+
+if TYPE_CHECKING:
+    from storage.device_cutover import SealedSource
 
 
 @dataclass(frozen=True)
@@ -76,7 +83,7 @@ def _health(source, now):
                 yield Notice(rid,'health',row['callback_session'],reason,row['callback_run'])
 
 
-def stage(source: VerifiedSource):
+def stage(source: SealedSource):
     """After item classification. Replaying reads the cut's facts, not an invented expiry clock."""
     from itertools import chain
     now = datetime.now(timezone.utc).isoformat()
@@ -158,7 +165,7 @@ def _settle(reg, frozen, n, source, now):
     return True
 
 
-def reconcile(source: VerifiedSource, engine):
+def reconcile(source: SealedSource, engine):
     """The caller only invokes this for staged debt; failure or uncertainty is retryable, not a readiness gate."""
     store = source.mobile_store()
     cursor = ''

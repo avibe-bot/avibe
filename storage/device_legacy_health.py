@@ -1,16 +1,23 @@
 """Index a proved, surviving released enrollment; never manufacture one from a reservation."""
+from __future__ import annotations
+
 from datetime import datetime
+from typing import TYPE_CHECKING
 import secrets
 import time
 
 from sqlalchemy import select
 
 from storage import device_channel_registry as links, device_health_source as sources, device_request_store as queue
-from storage.device_legacy_cut import VerifiedSource, readonly, require
+from storage.device_legacy_cut import readonly, require
 from storage.models import device_health_links as associations, remote_device_sessions as sessions, state_meta
 
 
-def index_health(source: VerifiedSource, reg, owner: links.Owner) -> bool:
+if TYPE_CHECKING:
+    from storage.device_cutover import SealedSource
+
+
+def index_health(source: SealedSource, reg, owner: links.Owner) -> bool:
     """Caller owns config/registry writer and live owner proof. An unassociated row is complete.
 
     Both frozen and current evidence matter: a later report cannot retroactively

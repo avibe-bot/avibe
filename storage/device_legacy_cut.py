@@ -12,24 +12,17 @@ from datetime import datetime
 import json
 from pathlib import Path
 import sqlite3
-from typing import Iterator, Protocol
+from typing import TYPE_CHECKING, Iterator
 
 from core.mobile_health_contract import MobileError
-from storage.mobile_store import MobileStore
 from storage.system_schedule_service import _canonical_receipt, SystemScheduleServiceError
 
 OPS = 'device_sealed_system_schedule_operations'
 ATTEMPTS = 'device_sealed_system_schedule_attempts'
 
 
-class VerifiedSource(Protocol):
-    cut: str
-    main: Path
-    private: Path | None
-    baseline: Path
-
-    def existing_store(self) -> MobileStore | None: ...
-    def mobile_store(self, *, create: bool = False) -> MobileStore: ...
+if TYPE_CHECKING:
+    from storage.device_cutover import SealedSource
 
 
 @contextmanager
@@ -140,7 +133,7 @@ _SCHEMA = '''CREATE TABLE IF NOT EXISTS channel_legacy_items (
 )'''
 
 
-def stage_items(source: VerifiedSource) -> bool:
+def stage_items(source: SealedSource) -> bool:
     """Record dispositions in the private destination, keeping sealed evidence intact.
 
     Recovery may enumerate again; a committed disposition is never overwritten.
