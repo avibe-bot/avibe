@@ -20,7 +20,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from core.mobile_health_contract import MobileError
 
 from storage import device_legacy_schedule_evidence as evidence
-from storage.device_cut_notice_text import TEXT
+from storage.device_cut_notice_text import LANGUAGES, REASONS, render
 from storage.device_legacy_cut import ATTEMPTS, OPS, readonly, require
 from storage.models import agent_sessions, messages, state_meta
 from vibe.message_identity import NOTIFY_TYPE
@@ -83,7 +83,7 @@ def _health(source, now):
             require(re.fullmatch(r'mreq_[0-9a-f]{32}',rid))
             ended = row['state'] in ('queued','claimed')
             reason = 'health_ended_at_upgrade' if ended else 'health_previously_' + row['state']
-            require(reason in TEXT)
+            require(reason in REASONS)
             with store.transaction() as private:
                 if ended:
                     private.execute("UPDATE requests SET state='expired',ended_at=?,waiter_id=NULL,waiter_until=NULL "
@@ -120,7 +120,7 @@ def _settle(reg, frozen, n, source, now):
     digest = hashlib.sha256((source.cut+':'+n.request).encode()).hexdigest()
     key, mid = 'device.legacy.notice.v1:'+digest, 'msg_'+digest
     if n.kind == 'health':
-        if source.private is None or n.reason not in TEXT or not n.reason.startswith('health_'):
+        if source.private is None or n.reason not in REASONS or not n.reason.startswith('health_'):
             return False
         with readonly(source.baseline/'private.sqlite3', immutable=True) as witness:
             old = witness.execute('SELECT callback_session,callback_run FROM device_private_requests WHERE id=?',
@@ -130,17 +130,25 @@ def _settle(reg, frozen, n, source, now):
     else:
         old = frozen.execute(f'SELECT o.session_id,o.kind FROM {ATTEMPTS} a JOIN {OPS} o USING(operation_id) WHERE a.request_id=?',
                              (n.request,)).fetchone()
-        if not old or tuple(old) != (n.session,n.kind) or n.reason not in TEXT or not n.reason.startswith('schedule_'):
+        if not old or tuple(old) != (n.session,n.kind) or n.reason not in REASONS or not n.reason.startswith('schedule_'):
             return False
-    text = TEXT[n.reason].format(kind=n.kind,id=n.request)
     old = reg.execute(select(messages).where(messages.c.id == mid)).mappings().first()
-    exact = old and (old['session_id'],old['type'],old['author'],old['source'],old['content_text']) == (
-        n.session,NOTIFY_TYPE,'system','device_update',text) and json.loads(old['content_json']) == {'text':text}
-    if old and not exact:
-        return False  # collision, never overwrite a message
     mark = reg.scalar(select(state_meta.c.value_json).where(state_meta.c.key==key))
     if mark is not None:
-        return mark == '"suppressed"' or (mark == '"appended"' and bool(exact))
+        receipt = json.loads(mark)
+        if receipt == 'suppressed':
+            return old is None
+        # No release wrote an earlier append receipt. Message and language commit
+        # together: a missing/unknown language is a contradiction, never a default.
+        if (old is None or not isinstance(receipt, dict) or set(receipt) != {'disposition', 'language'}
+                or receipt['disposition'] != 'appended' or receipt['language'] not in LANGUAGES):
+            return False
+        text = render(n.reason, n.kind, n.request, receipt['language'])
+        return ((old['session_id'], old['platform'], old['type'], old['author'], old['source'], old['content_text'])
+                == (n.session, 'web', NOTIFY_TYPE, 'system', 'device_update', text)
+                and json.loads(old['content_json']) == {'text': text})
+    if old is not None:
+        return False  # No receipt for this ID: never certify or overwrite a collision.
     suppress = False
     if n.kind == 'health':
         with source.mobile_store().transaction(read_only=True) as private:
@@ -166,11 +174,16 @@ def _settle(reg, frozen, n, source, now):
         suppress = True
     elif prior[0] != 'active' or destination.status != 'active':
         return False
-    if not suppress and not old:
+    receipt = 'suppressed'
+    if not suppress:
+        from config.v2_config import V2Config
+        language = V2Config.load().language
+        text = render(n.reason, n.kind, n.request, language)
         reg.execute(messages.insert().values(id=mid,scope_id=destination.scope_id,session_id=n.session,platform='web',
                     author='system',type=NOTIFY_TYPE,source='device_update',content_text=text,content_json=json.dumps({'text':text}),
                     metadata_json='{}',created_at=now,updated_at=now))
-    reg.execute(state_meta.insert().values(key=key,value_json=json.dumps('appended' if old or not suppress else 'suppressed'),updated_at=now))
+        receipt = {'disposition': 'appended', 'language': language}
+    reg.execute(state_meta.insert().values(key=key,value_json=json.dumps(receipt),updated_at=now))
     return True
 
 

@@ -1,14 +1,27 @@
-"""Approved non-executing cutover status templates. Only kind and request ID vary."""
+"""Catalog rendition for sealed cutover notices; the command kind is never translated."""
+from vibe.i18n import t
 
-TEXT = {
-    'schedule_create_unissued': 'An Avibe update ended request {id} before any phone received it, so it had no effect: no {kind} was set by it. If the user still wants it, create it again with `vibe device {kind} create`, after checking the time is still ahead.',
-    'schedule_create_unconfirmed': 'An Avibe update ended request {id} before the phone confirmed it, so the {kind} may or may not be set there, and `vibe device {kind} list` will not show it. Ask the user to look in Clock or Reminders. Create it again only if it is not there, or if they accept a possible duplicate.',
-    'schedule_remove_unissued_last_set': 'An Avibe update ended request {id} before any phone received it, so this removal did nothing; the {kind} was last confirmed set, which may be out of date. Run `vibe device {kind} list` and, if it is listed and the user still wants it gone, `vibe device {kind} cancel ID`. If it is not listed, it may still be in Clock or Reminders: Avibe cannot remove it there, so the user deletes it.',
-    'schedule_remove_unissued': 'An Avibe update ended request {id} before any phone received it, so this removal did nothing; Avibe has no confirmed state for the {kind}. If the user still wants it gone, look in `vibe device {kind} list` and cancel it with `vibe device {kind} cancel ID`. If it is not listed, it may still be in Clock or Reminders: Avibe cannot remove it there, so the user deletes it.',
-    'schedule_remove_unconfirmed': 'An Avibe update ended request {id} before the phone confirmed this removal, so the {kind} may still be there or may be gone. Run `vibe device {kind} list`: if it is listed and the user still wants it gone, cancel it again with `vibe device {kind} cancel ID`. If it is not listed, Avibe cannot tell; ask the user to look in Clock or Reminders and delete it there if it remains.',
-    'health_ended_at_upgrade': 'An Avibe update ended Health request {id} before it finished, so Health may or may not be connected: an approval or an upload can have landed just before. Check `vibe device health status`, then repeat the connect (`vibe device health connect`) or the refresh (`vibe device health read --refresh`) only if it is still needed.',
-    'health_previously_succeeded': 'Health request {id} had succeeded before an Avibe update; its answer was still owed to this conversation. This says nothing about the current connection or data: run `vibe device health status` for that.',
-    'health_previously_failed': 'Health request {id} had failed before an Avibe update; its answer was still owed to this conversation. That is all this says: run `vibe device health status` for where Health stands, and ask again only if it is still needed.',
-    'health_previously_expired': 'Health request {id} had expired (it was not completed in time) before an Avibe update; its answer was still owed to this conversation. That is all this says: run `vibe device health status` for where Health stands, and ask again only if it is still needed.',
-    'health_previously_canceled': 'Health request {id} had been canceled before an Avibe update; its answer was still owed to this conversation. That is all this says: run `vibe device health status` for where Health stands, and ask again only if it is still needed.',
-}
+
+REASONS = frozenset({
+    'schedule_create_unissued', 'schedule_create_unconfirmed', 'schedule_remove_unissued_last_set',
+    'schedule_remove_unissued', 'schedule_remove_unconfirmed', 'health_ended_at_upgrade',
+    'health_previously_succeeded', 'health_previously_failed', 'health_previously_expired',
+    'health_previously_canceled',
+})
+LANGUAGES = ('en', 'zh')
+
+
+def render(reason: str, kind: str, request_id: str, language: str) -> str:
+    if reason not in REASONS or language not in LANGUAGES:
+        raise ValueError('unknown cutover notice rendition')
+    key = 'mobile.cutoverNotice.' + reason
+    fields = {'id': request_id}
+    if reason.startswith('schedule_'):
+        if kind not in ('alarm', 'reminder'):
+            raise ValueError('unknown schedule kind')
+        fields['kind'] = kind
+        fields['label'] = t('mobile.cutoverNotice.labels.' + kind, language)
+    text = t(key, language, **fields)
+    if text == key:
+        raise ValueError('missing cutover notice template')
+    return text

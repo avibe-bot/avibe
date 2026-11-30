@@ -38,6 +38,13 @@ def test_released_items_first_committed_link(tmp_path, monkeypatch, release, sea
     monkeypatch.setattr(device_channel_release,'SHIPS_V1',True)
     home = released_home(tmp_path, release, monkeypatch, 'released_schedule_items.py')
     ids = json.loads((home/'ids.json').read_text())
+    # The released schedule writer populated only SQLite, not the instance's UI config.
+    from config import paths
+    from config.v2_config import V2Config
+    assert paths.get_config_path().resolve().is_relative_to(home.resolve())
+    config = V2Config.default()
+    config.language = 'en'
+    config.save()
     sealed = seal_home()
     engine = get_cached_sqlite_engine()
     now = int(datetime.now(timezone.utc).timestamp())

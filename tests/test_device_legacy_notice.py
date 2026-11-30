@@ -1,13 +1,18 @@
 """The old callback producer can die on either side of its Run commit. Never enqueue its replacement."""
+import hashlib
+import json
 from datetime import datetime, timezone
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 from sqlalchemy import select
 
+from config.v2_config import V2Config
 from storage import device_legacy_notice as notices
 from storage.db import get_cached_sqlite_engine
 from storage.importer import ensure_sqlite_state
 from storage.mobile_store import MobileStore
-from storage.models import agent_sessions, agent_runs, messages
+from storage.models import agent_sessions, agent_runs, messages, state_meta
 from tests.fixtures.device_legacy_upgrade import seal_home  # noqa: F401
 
 
@@ -99,15 +104,65 @@ def test_notice_debt_is_exact_and_crash_safe(seal_home,monkeypatch):
         reg.execute(agent_sessions.update().where(agent_sessions.c.id=='dest-archived').values(status='archived'))
         # Even a Run collected since the cut proves the committed callback.
         reg.execute(agent_runs.delete().where(agent_runs.c.session_id=='dest-committed'))
+    # An append before a failed receipt insert must roll back with it. Released
+    # predecessors never wrote cut receipts, so a language-less append isn't legacy.
+    digest = hashlib.sha256((source.cut+':'+by_case['owed']).encode()).hexdigest()
+    key = 'device.legacy.notice.v1:'+digest
+    marker = state_meta.c.key == key
+    mid = 'msg_'+digest
+    preference = Mock(return_value=SimpleNamespace(language='zh'))
+    monkeypatch.setattr(V2Config, 'load', preference)
+    with engine.begin() as reg:
+        reg.exec_driver_sql(f"CREATE TRIGGER refuse_receipt BEFORE INSERT ON state_meta WHEN NEW.key='{key}' "
+                            "BEGIN SELECT RAISE(ABORT, 'fixture: lost receipt'); END")
     notices.reconcile(source,engine)
+    with engine.begin() as reg:
+        assert reg.scalar(select(messages.c.id).where(messages.c.id == mid)) is None
+        assert reg.scalar(select(state_meta.c.value_json).where(marker)) is None
+        reg.exec_driver_sql('DROP TRIGGER refuse_receipt')
+    with store.transaction(read_only=True) as db:
+        assert db.execute('SELECT settled FROM channel_legacy_notices WHERE request=?',(by_case['owed'],)).fetchone()[0] == 0
+    preference.reset_mock()
+    notices.reconcile(source,engine)
+    with engine.connect() as reg:
+        original = reg.execute(select(messages.c.session_id,messages.c.type,messages.c.content_text,
+                                      messages.c.content_json).order_by(messages.c.session_id)).all()
+        assert [r.session_id for r in original] == ['dest-owed','dest-succeeded']
+        for row in original:
+            case = row.session_id.removeprefix('dest-')
+            assert row.type == 'notify' and by_case[case] in row.content_text and '健康' in row.content_text
+            assert '`vibe device health status`' in row.content_text and json.loads(row.content_json) == {'text':row.content_text}
+        saved = reg.scalar(select(state_meta.c.value_json).where(marker))
+        assert json.loads(saved) == {'disposition':'appended', 'language':'zh'}
+    preference.assert_called_once_with()
     with store.transaction() as db:
         assert db.execute('SELECT state FROM requests WHERE id=?',(by_case['owed'],)).fetchone()[0]=='expired'
         assert [r[0] for r in db.execute('SELECT request FROM channel_legacy_notices WHERE settled=0')] == [by_case['mismatch']]
         db.execute('UPDATE channel_legacy_notices SET settled=0')  # crash before the private checkpoint
+    preference.reset_mock()
+    preference.return_value = SimpleNamespace(language='en')
     assert notices.stage(source)
     notices.reconcile(source,engine)
+    preference.assert_not_called()
     with engine.connect() as reg:
-        actual = reg.execute(select(messages.c.session_id,messages.c.type,messages.c.content_text)).all()
-        assert sorted(actual) == sorted([('dest-'+case,'notify',notices.TEXT[reason].format(id=by_case[case]))
-            for case,reason in [('owed','health_ended_at_upgrade'),('succeeded','health_previously_succeeded')]])
+        assert original == reg.execute(select(messages.c.session_id,messages.c.type,messages.c.content_text,
+                                              messages.c.content_json).order_by(messages.c.session_id)).all()
         assert reg.execute(select(agent_runs.c.session_id)).all()==[('other',)]
+    with store.transaction() as db:
+        assert [r[0] for r in db.execute('SELECT request FROM channel_legacy_notices WHERE settled=0')] == [by_case['mismatch']]
+        db.execute('UPDATE channel_legacy_notices SET settled=0 WHERE request=?',(by_case['owed'],))
+    # Inject impossible/corrupt markers. Even English (valid but wrong for this
+    # exact committed row) cannot certify it, and no current preference repairs it.
+    for bad in ('appended', {'disposition':'appended'}, {'disposition':'appended','language':'xx'},
+                {'disposition':'appended','language':'en'}, 'suppressed'):
+        with engine.begin() as reg:
+            reg.execute(state_meta.update().where(marker).values(value_json=json.dumps(bad)))
+        notices.reconcile(source,engine)
+        with store.transaction(read_only=True) as db:
+            assert db.execute('SELECT settled FROM channel_legacy_notices WHERE request=?',(by_case['owed'],)).fetchone()[0] == 0
+    with engine.begin() as reg:
+        reg.execute(state_meta.delete().where(marker))
+    notices.reconcile(source,engine)
+    with store.transaction(read_only=True) as db:
+        assert db.execute('SELECT settled FROM channel_legacy_notices WHERE request=?',(by_case['owed'],)).fetchone()[0] == 0
+    preference.assert_not_called()

@@ -1,5 +1,12 @@
 """Product-approved bytes, including the distinction between literal ID and request id."""
-from storage.device_cut_notice_text import TEXT
+import hashlib
+import json
+from pathlib import Path
+import re
+from string import Formatter
+
+from storage.device_cut_notice_text import REASONS, render
+from vibe import i18n
 
 
 EXPECTED = {
@@ -16,8 +23,34 @@ EXPECTED = {
 }
 
 
+def catalog(language):
+    path = Path(i18n.__file__).with_name(language + '.json')
+    value = json.loads(path.read_bytes())['mobile']['cutoverNotice']
+    return {k:v for k,v in value.items() if k != 'labels'}
+
+
 def test_approved_templates():
-    assert {k: v.encode("utf-8") for k, v in TEXT.items()} == EXPECTED
-    for kind in ("alarm", "reminder"):
-        line = TEXT["schedule_remove_unissued_last_set"].format(kind=kind, id="ssr_example")
-        assert "request ssr_example" in line and f"`vibe device {kind} cancel ID`" in line
+    en = catalog('en')
+    assert {key:text.encode('utf-8') for key,text in en.items()} == EXPECTED
+    assert REASONS == EXPECTED.keys()
+    for key, text in en.items():
+        for kind in ('alarm','reminder') if key.startswith('schedule_') else ('health',):
+            assert render(key,kind,'req_example','en') == text.format(kind=kind,id='req_example')
+
+
+def test_chinese_notice_templates_and_commands():
+    zh = catalog('zh')
+    assert zh.keys() == EXPECTED.keys()
+    # Pin the independently approved UTF-8 copy, including punctuation, not its JSON layout.
+    canonical = json.dumps(zh,sort_keys=True,ensure_ascii=False,separators=(',',':')).encode('utf-8')
+    assert hashlib.sha256(canonical).hexdigest() == '38a27aadfd2ab82bbe08419d65f0b1cc6203d51d1d8384c22bbf3b83326162aa'
+    commands = re.compile(r'`([^`]+)`')
+    for key,text in zh.items():
+        schedule = key.startswith('schedule_')
+        fields = {field for _,field,_,_ in Formatter().parse(text) if field is not None}
+        assert fields == ({'kind','label','id'} if schedule else {'id'})
+        assert commands.findall(text) == commands.findall(EXPECTED[key].decode('utf-8'))
+        assert '{kind}' not in commands.sub('',text)
+        for kind,label in (('alarm','闹钟'),('reminder','提醒')) if schedule else (('health',None),):
+            values = {'kind':kind,'label':label,'id':'req_example'} if schedule else {'id':'req_example'}
+            assert render(key,kind,'req_example','zh') == text.format(**values)
