@@ -2,22 +2,12 @@
 
 from __future__ import annotations
 
-import json
-import re
+from dataclasses import replace
 
 from core.handlers.model_hub.adapter import ProbeText, RawCallOutcome, RawOutcomeKind
 from core.handlers.model_hub.events import bounded_diagnostic_detail
 
-# No partial JSON: a cut in a credential must not turn it into publishable prose.
-PROBE_BODY_LIMIT = 16 * 1024
-# Withhold the entire field when it resembles an identity, credential, header, URL,
-# serialized request, or opaque identifier. In particular never guess where a cookie ends.
-_PRIVATE = re.compile(
-    r"@|[{}]|://|\b(?:authorization|cookie|bearer|basic\s+\S+|api[-_ ]?key|access[-_ ]?token|"
-    r"refresh[-_ ]?token|session[-_ ]?id|account[-_ ]?id|user[-_ ]?id|organization[-_ ]?id)\b|"
-    r"\b(?:acct|org|user|proj|sk|rk|pk|ghp|cred|sess|token)[-_]\S+|"
-    r"[A-Za-z0-9_+/=.-]{24,}|\b\d{6,}\b", re.I,
-)
+from vibe.model_hub_runtime.probe_body import display_body, private_text
 
 
 def _object(value: object) -> dict:
@@ -52,18 +42,13 @@ def _reply(body: dict, protocol: str):
 def project_probe_text(
     payload: bytes, protocol: str, outcome: RawCallOutcome, secrets: tuple[str, ...],
 ) -> ProbeText:
-    if len(payload) > PROBE_BODY_LIMIT:
-        return ProbeText()
-    try:
-        body = _object(json.loads(payload))
-    except (ValueError, UnicodeError, RecursionError):
-        return ProbeText()
+    base, body = display_body(payload, secrets)
 
     def safe(value: object, limit: int, *, first_line: bool = False) -> str | None:
         if not secrets or not isinstance(value, str) or not value.strip():
             return None
         # Compare decoded, uncut text, including arbitrary non-prefixed credentials.
-        if any(secret and secret in value for secret in secrets) or _PRIVATE.search(value):
+        if private_text(value, secrets):
             return '[redacted]'
         if first_line:
             value = value.splitlines()[0]
@@ -71,7 +56,7 @@ def project_probe_text(
 
     if outcome.kind is RawOutcomeKind.SUCCESS:
         text = next((v for v in _reply(body, protocol) if isinstance(v, str) and v.strip()), None)
-        return ProbeText(reply_excerpt=safe(text, 120, first_line=True))
+        return replace(base, reply_excerpt=safe(text, 120, first_line=True))
     error = _object(body.get('error')) or _object(_object(body.get('response')).get('error'))
     # Even if custody is missing, a closed code proves this was a local admission
     # refusal. Never authorize display of its free text based on the code.
@@ -81,8 +66,8 @@ def project_probe_text(
             if code in (error.get('code'), error.get('type')) or error.get('message') == f'{code}: no auth available':
                 credential_error = code
                 break
-    return ProbeText(
-        credential_error=credential_error,
+    return replace(
+        base, credential_error=credential_error,
         error_type=safe(error.get('type') or error.get('status') or error.get('code'), 80),
         error_message=safe(error.get('message'), 400),
     )

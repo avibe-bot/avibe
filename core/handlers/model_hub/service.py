@@ -9884,7 +9884,7 @@ class ModelHubService:
                 # Keep the existing request-level refusal; this was not a model failure.
                 exc.data["provider_response"] = {
                     "reached": False, "http_status": None, "stage": "engine", "error_type": None,
-                    "error_message": None, "reply_excerpt": None,
+                    "error_message": None, "reply_excerpt": None, "body": None, "body_format": None, "truncated": False,
                     "local_error": exc.local_error_detail or i18n_t("modelHub.errors.engine_down", language),
                     "elapsed_ms": max(0, round((time.monotonic() - started) * 1000)),
                 }

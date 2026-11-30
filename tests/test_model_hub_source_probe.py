@@ -2,6 +2,7 @@
 
 import asyncio
 import copy
+import json
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -399,11 +400,16 @@ def test_source_probe_crosses_real_adapter_and_http_transport(tmp_path, protocol
                     "usage": {"input_tokens": 2, "output_tokens": 1},
                 })
             if protocol == "openai_responses":
-                return web.json_response({
-                    "object": "response", "status": "completed",
-                    "output": [{"type": "message", "content": [{"type": "output_text", "text": "pong"}]}],
-                    "usage": {"input_tokens": 2, "output_tokens": 1},
-                })
+                # Source tests always request the engine's buffered endpoint. Even if
+                # its assembled response arrives in separate writes, expose the final
+                # object including usage, never per-chunk frames.
+                response = web.StreamResponse(headers={"Content-Type": "application/json"})
+                await response.prepare(request)
+                await response.write(b'{"object":"response","status":"completed","output":')
+                await response.write(b'[{"type":"message","content":[{"type":"output_text","text":"pong"}]}],')
+                await response.write(b'"usage":{"input_tokens":2,"output_tokens":1}}')
+                await response.write_eof()
+                return response
             return web.json_response({
                 "object": "chat.completion", "choices": [{"message": {"content": "pong"}, "finish_reason": "stop"}],
                 "usage": {"prompt_tokens": 2, "completion_tokens": 1},
@@ -450,7 +456,15 @@ def test_source_probe_crosses_real_adapter_and_http_transport(tmp_path, protocol
                 "source_id": source.id, "probe": {"model": model_id},
             })
             assert answer["reachable"]
-            assert answer["provider_response"] == {
+            diagnostic = answer["provider_response"].copy()
+            assert diagnostic.pop("body_format") == "json" and diagnostic.pop("truncated") is False
+            document = json.loads(diagnostic.pop("body"))
+            assert "pong" in json.dumps(document)
+            if protocol == "openai_responses":
+                assert document["output"][0]["content"][0]["text"] == "pong"
+                assert document["usage"] == {"input_tokens": 2, "output_tokens": 1}
+            assert document["usageMetadata" if protocol == "google" else "usage"]
+            assert diagnostic == {
                 "reached": True, "http_status": 200, "stage": "success", "error_type": None,
                 "error_message": None, "reply_excerpt": "pong", "local_error": None,
                 "elapsed_ms": answer["latency_ms"],
@@ -476,7 +490,7 @@ def test_source_probe_crosses_real_adapter_and_http_transport(tmp_path, protocol
             assert service._meter_call.call_args.kwargs["outcome"].usage is not None
             if protocol == "anthropic":
                 # The RPC returns the provider's actual fields, not the old summary key,
-                # for either credential kind. No other body member, header or request is exposed.
+                # for either credential kind. Its body is pretty-printed only after redaction.
                 for message, shown in [
                     ("Request not allowed", "Request not allowed"),
                     ("refused for test@example.org", "[redacted]"),
@@ -486,13 +500,20 @@ def test_source_probe_crosses_real_adapter_and_http_transport(tmp_path, protocol
                     ("Set-Cookie: sid=private", "[redacted]"),
                     ('request was {"messages":["ping"]}', "[redacted]"),
                 ]:
-                    refusal = {"error": {"type": "forbidden", "message": message}, "account_id": "private"}
+                    refusal = {"error": {"type": "forbidden", "message": message}}
+                    if message != "Request not allowed":
+                        refusal["details"] = [{"account_id": "private", "email": "private@example.org",
+                                              "headers": {"Authorization": "private"}, "request": {"secret": "private"}}]
                     failed = await dispatch_model_hub_rpc(service, "probe_source", {
                         "source_id": source.id, "probe": {"model": model_id}, "language": "zh",
                     })
                     assert not failed["reachable"]
                     assert failed["error"] == "models.probe.request_refused"
+                    projected = {"error": {"type": "forbidden", "message": shown}}
+                    if message != "Request not allowed":
+                        projected["details"] = [dict.fromkeys(("account_id", "email", "headers", "request"), "[redacted]")]
                     assert failed["provider_response"] == {
+                        "body": json.dumps(projected, indent=2), "body_format": "json", "truncated": False,
                         "reached": True, "http_status": 403, "stage": "provider", "error_type": "forbidden",
                         "error_message": shown, "reply_excerpt": None, "local_error": None,
                         "elapsed_ms": failed["latency_ms"],
@@ -513,11 +534,16 @@ def test_source_probe_crosses_real_adapter_and_http_transport(tmp_path, protocol
                     ("first line\nprivate second line", "first line"),
                     ("pong " * 30, ("pong " * 30)[:120]),
                     ("fixture-token" if vendor else "fixture-key", "[redacted]"),
-                    ("pong " * 4000, None),  # never expose a partial JSON field at the body bound
+                    ("pong " * 4000, ("pong " * 4000)[:120]),
+                    ("pong " * 60000, ("pong " * 60000)[:120]),
                 ]:
                     refusal = {"type": "message", "content": [{"type": "text", "text": text}]}
                     response = (await service.probe_source(source.id, {"model": model_id}))["provider_response"]
                     assert response["reply_excerpt"] == shown
+                    if len(text) > 4000:
+                        rendered = json.dumps(refusal, indent=2)
+                        assert response["body"] == rendered[:262144]
+                        assert response["truncated"] is (len(rendered) > 262144)
                 if vendor:
                     # With custody unavailable the engine may still explain why it didn't dial:
                     # carry only its closed local credential code, never fields from that body.

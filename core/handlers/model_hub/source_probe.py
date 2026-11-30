@@ -32,6 +32,9 @@ def provider_response(outcome: RawCallOutcome, elapsed_ms: int, language: str) -
     return {
         "reached": status is not None,
         "http_status": status,
+        "body": text.body if text and status is not None else None,
+        "body_format": text.body_format if text and status is not None else None,
+        "truncated": bool(text and status is not None and text.truncated),
         "stage": stage,
         "error_type": text.error_type if text and stage == "provider" else None,
         "error_message": text.error_message if text and stage == "provider" else None,
