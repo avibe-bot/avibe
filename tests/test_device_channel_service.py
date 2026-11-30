@@ -200,6 +200,7 @@ def test_two_accounts_linking_one_installation_keep_independent_credentials(enro
     assert devices.redeem_link(rotation, token_b) == link_b
     with get_cached_sqlite_engine().begin() as db:
         db.exec_driver_sql('BEGIN IMMEDIATE')
+        now = int(time.time())  # Check activity after enrollment and rotation, not at installation time.
         assert registry.close_admission(db, token_a, now, code=admission) == []
         assert registry.known_device(db, token_a, now)['subject'] == 'a'
         assert registry.known_device(db, replacement, now)['subject'] == 'b'
