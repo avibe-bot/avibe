@@ -269,11 +269,13 @@ class ReadAdmission:
         self.health = {**record, **(record['health'] or {})} if device_channel_release.SHIPS_V1 else record
 
     def check_external(self):
+        from config.v2_config import try_config_file_lock
         record = self.record
-        with config_file_lock():
+        enabled = device_channel_release.SHIPS_V1
+        with (try_config_file_lock() if enabled else config_file_lock()):
             if _scope(V2Config.load()) != record['scope'] or _slot() != record:
                 raise _Miss
-            with _registry(writer=False) as reg:
+            with _registry(writer=False, timeout=0 if enabled else 5) as reg:
                 # _retired's SELECT, not BEGIN, pins the admission snapshot.
                 if not _registry_admits(record, reg) or _slot() != record or _age(record) is None:
                     raise _Miss
@@ -351,6 +353,7 @@ class OwnerProof:
 
 @dataclass(frozen=True)
 class ScheduleOwnerProof(OwnerProof):
+    witness_subject: str
     witness_device: str
     witness_epoch: str
     witness_idle_until: float
@@ -407,7 +410,7 @@ def validate_schedule_proof_locked(config, registry_conn, *, health_conn=None) -
                 return None
             age = _age(record)
             return None if age is None else ScheduleOwnerProof(scope[0], scope[2], scope[1], record['subject'], age,
-                *record['witness'], cutoff, record['verified'], record['pid'], record['generation'])
+                record['witness_subject'], *record['witness'], cutoff, record['verified'], record['pid'], record['generation'])
         except (DBAPIError, MobileError):
             return None  # A failed evidence read is a proof miss; caller owns rollback.
     if health_conn is None or not health_conn.in_transaction:

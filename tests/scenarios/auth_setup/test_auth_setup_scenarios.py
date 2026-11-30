@@ -2254,11 +2254,10 @@ def test_signed_account_reports_iphone_and_enrolls_then_withdraws_channel(monkey
     from core.handlers import devices
     monkeypatch.setattr(devices, '_existing_store', lambda: pytest.fail('manifest opened private Health storage'))
     live = native.put(routes.MANIFEST_PATH, base_url=origin, headers=auth, json=manifest)
-    if role == 'owner':
-        assert live.status_code == 200 and live.get_json()['link_epoch'] == redeemed.get_json()['link_epoch']
-    else:
-        # The link is live, but this enrollment slice grants no manifest or Health read-through.
-        assert live.status_code == 403 and live.get_json() == {'ok': False, 'code': 'instance_not_eligible'}
+    assert live.status_code == 200, live.text
+    recovered = live.get_json()
+    assert (recovered['device_id'], recovered['link_epoch']) == (current['id'], redeemed.get_json()['link_epoch'])
+    assert 'grant_id' not in recovered and 'history' not in recovered
     closed = native.delete(routes.LINK_PATH, base_url=origin, headers=auth)
     assert closed.status_code == 204 and not closed.content
     ended = native.put(routes.MANIFEST_PATH, base_url=origin, headers=auth, json=manifest)

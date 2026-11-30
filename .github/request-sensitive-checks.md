@@ -1,1 +1,1 @@
-Run sensitive-proof: device Health erasure and history now require live instance authorization and a session/binding recheck before private storage access.
+Run sensitive-proof: the device pool shares the released sign-in authorization predicates in vibe/remote_access.py and adds a non-waiting config lock mode.

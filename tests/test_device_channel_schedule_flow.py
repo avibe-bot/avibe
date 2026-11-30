@@ -17,6 +17,8 @@ from vibe import ui_server, ui_device_channel_routes as routes
 def flow(enrollment, monkeypatch):
     from core import inbox_events
     monkeypatch.setattr(inbox_events, 'is_controller_process', lambda: True)  # local bus only, no controller IPC
+    from tests.device_channel_fixture import accept_instance_account
+    accept_instance_account('instance', enrollment[1], 'owner')
     token, challenge = candidate()
     admission = devices.issue_link(enrollment, 'instance', {'challenge': challenge})
     devices.redeem_link({'code': admission['code'], 'credential': token}, None)
@@ -243,6 +245,20 @@ def retained_result(post):
     return payload
 
 
+def test_lost_disclosure_access_does_not_erase_or_block_held_receipt(flow):
+    from storage.models import remote_access_authorizations as auth
+    ctx, _, _, post = flow
+    req = create(ctx)
+    held = retained_result(post)
+    with get_cached_sqlite_engine().begin() as db:
+        db.execute(auth.update().where(auth.c.subject == 'person').values(authorization_state='revoked'))
+    assert post(routes.CLAIM_PATH, {'wait_seconds': 0, 'allow_create': True, 'exclude': [],
+                                    'request_id': req['id']}).json() == {'requests': []}
+    progress = {'id': req['id'], 'lease_token': held['lease_token'], 'phase': 'waiting_for_user'}
+    assert post(routes.PROGRESS_PATH, progress).json() == {'state': 'waiting_for_user'}
+    assert post(routes.RESULT_PATH, held).json() == {'state': 'done'}
+
+
 def test_result_does_not_infer_absence_from_missing_queue(flow):
     from storage.mobile_store import MobileStore
     ctx, _, _, post = flow
@@ -259,7 +275,7 @@ def test_result_does_not_infer_absence_from_missing_queue(flow):
 
 
 @pytest.mark.parametrize('fence', ['allow', 'age', 'veto', 'pairing', 'rotate', 'policy', 'archive', 'operation',
-                                    'handoff_age','handoff_manifest','handoff_archive','cancel_only'])
+                                    'handoff_age','handoff_manifest','handoff_archive','handoff_kindless','cancel_only'])
 def test_push_discloses_only_to_exact_attested_native_target(flow, monkeypatch, fence):
     from core import web_push
     from storage import device_push_registry as pushes, web_push_service
@@ -307,6 +323,11 @@ def test_push_discloses_only_to_exact_attested_native_target(flow, monkeypatch, 
         assert payload is None  # no title crosses this boundary without admission
         if fence == 'handoff_age':
             proof.age_seconds = 180
+        elif fence == 'handoff_kindless':
+            from storage.models import remote_access_authorizations as auth
+            with get_cached_sqlite_engine().begin() as db:
+                db.exec_driver_sql("UPDATE remote_access_authorizations SET claims_json=json_remove(claims_json, '$.vibe_instance_kind') WHERE subject=?", ('person',))
+                assert db.scalar(auth.select().with_only_columns(auth.c.authorization_state)) == 'current'
         elif fence in ('handoff_manifest', 'handoff_archive'):
             with get_cached_sqlite_engine().begin() as db:
                 if fence == 'handoff_manifest':

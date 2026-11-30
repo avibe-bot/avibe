@@ -134,8 +134,7 @@ stored operation, policy and ACL, again at poll wake or push handoff. The proof
 never authorizes a Health mutation or link issue, redemption or rotation.
 
 With the channel release switch off, only the existing Health enrollment can
-witness a proof. See the [pool implementation scope](device-channel.md#pool-implementation-scope)
-for when the two-subject witness below takes effect. When enabled, a schedule-only phone needs no Health consent:
+witness a proof. When the [instance pool](device-channel.md#pool-implementation-scope) is enabled, a schedule-only phone needs no Health consent:
 the service reserves one usable link of this instance, binding and pairing,
 freezes its account, device and management epoch, and rechecks that exact link
 after the live GET and at release. No witness substitution on a read. Keep separate fields for the observed Cloud owner and the exact witness account/device/management epoch. A member witness does not become the owner. Before publishing a new proof, reconcile the independently observed owner with the prior transfer fence; never carry an old-pool witness through a transfer merely because it is also a member of the new instance. Only a new refresh can choose a different witness.
@@ -149,11 +148,10 @@ or an effect already delivered to a phone.
 
 **Channel proof readers and writers.**
 
-- `reserve` selects the exact active witness under the registry writer. Only a
+- `reserve` reads the pool's last committed Cloud owner and pairing, takes an ordered observation ticket and selects the exact witness under the registry writer. Only a
   well-formed, fresh slot for the same service generation, instance scope,
   observed Cloud owner and exact witness account/device/epoch can carry its
-  original verification time. `publish_base` compares that reservation under
-  the same writer before replacing it; `endorse` compares the published base
+  original verification time. `publish_base` commits the GET's ordered observation even if a veto prevents publication. A contrary answer fences the old pool. Publication then requires that observation, slot and witness to remain current; `endorse` compares the published base
   and checks the producing grant and private enrollment. Neither can undo a
   recorded veto. Contrary observations and device invalidations re-read the
   slot under the writer; their preliminary reads cannot authorize anything.
@@ -174,7 +172,7 @@ or an effect already delivered to a phone.
   serve schedule waiters. A link-led GET lacks a pre-dispatch Health candidate:
   all waiting Health callers share one subsequent Health sweep, even if the
   first GET failed. Later schedule joiners on that sweep share its outcome.
-  A distinct caller may still use the original window if no veto was recorded.
+  A distinct caller may still use the original window only if no veto or transfer fence was recorded and the exact witness remains usable.
 
 **Hard local fences.** Match the current paired instance, epoch and binding under
 the config lock. A sealed or damaged reset, pending pairing, current rejection

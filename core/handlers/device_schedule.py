@@ -66,9 +66,7 @@ def _local_links(db, instance, binding, pairing, now):
 
 
 def _rows(db, owner, now):
-    predicate = (links.scoped(links.links, owner) & (links.links.c.pairing_epoch == owner.pairing_epoch)
-                 & links.links.c.credential_hash.is_not(None))
-    return [r for r in links.read_links(db, predicate, now) if r['link_state'] in ('usable', 'indeterminate')]
+    return _local_links(db, owner.instance, owner.binding, owner.pairing_epoch, now)
 
 
 def _usable(row, now):
@@ -145,7 +143,7 @@ def _release(*, ctx=None, token=None, existing_queue=False, registry_write=False
         row = None
         if token is not None:
             row = links.known_device(db, token, now)
-            links.require_owner(row, owner)
+            links.require_pairing(row, owner)
             admission.bearer_until = links.require_idle_cutoff(row['last_seen'], now)
         else:
             if auth.is_remote and auth.instance_id != owner.instance:
@@ -207,7 +205,7 @@ def _release(*, ctx=None, token=None, existing_queue=False, registry_write=False
 
 
 def _link_key(owner, row):
-    return (links.scoped(links.links, owner, row['device_id']) & (links.links.c.epoch == row['epoch']) &
+    return (links.scoped(links.links, owner, row['device_id'], link_subject=row['subject']) & (links.links.c.epoch == row['epoch']) &
             (links.links.c.pairing_epoch == owner.pairing_epoch))
 
 
@@ -388,7 +386,7 @@ def _after_enqueue(ctx, request):
                 or req['deadline'] <= now or present(row, req['operation'], now)
                 or not _deliverable(db, owner, row, req)):
             return {'request': queue.public(req)}
-        sub = exact_native_target(db, owner.binding, owner.subject, row['device_id'])
+        sub = exact_native_target(db, owner.binding, row['subject'], row['device_id'])
         if sub is None:
             return {'request': queue.public(req)}
         private.execute('DELETE FROM channel_pushes WHERE at<=?', (now - 3600,))
@@ -401,7 +399,7 @@ def _after_enqueue(ctx, request):
     # permission to disclose the title. Prepare again without holding any lock.
     with _release(ctx=ctx, existing_queue=True) as (db, private, owner, now, _):
         row, req = _stored_schedule(private, db, owner, now, request['id'])
-        sub = exact_native_target(db, owner.binding, owner.subject, row['device_id'])
+        sub = exact_native_target(db, owner.binding, row['subject'], row['device_id'])
         if (sub is None or (row['epoch'], row['credential_hash'], _encryption_target(sub)) != reserved_target
                 or req['state'] not in queue.PENDING or req['lease_token'] or not req['alert_reserved']
                 or req['deadline'] <= now or present(row, req['operation'], now)
@@ -429,7 +427,7 @@ def _after_enqueue(ctx, request):
         admission = Admission()
         with _release(ctx=ctx, existing_queue=True, prepared=True, admission=admission) as (db, private, owner, now, _):
             row, req = _stored_schedule(private, db, owner, now, request['id'])
-            target = exact_native_target(db, owner.binding, owner.subject, row['device_id'])
+            target = exact_native_target(db, owner.binding, row['subject'], row['device_id'])
             admission.push_deadline = req['deadline']
             if (not target or (row['epoch'], row['credential_hash'], _encryption_target(target)) != reserved_target
                     or (req['operation'], req['args'], req['session_id'], req['deadline']) != intent_facts
@@ -460,14 +458,14 @@ def _create_schedule(stack, ctx, operation, args, device, until, receipt):
         raise MobileError('invalid_operation')
     cap = operation.split('.')[0]
     with _release(ctx=ctx, selected=device, receipt=receipt) as (db, private, owner, now, _):
-        row, canonical = checked(lambda: _select_args(db, owner, now, device, cap, args))
+        row, canonical = checked(lambda: _select_args(db, owner, now, device, cap, args, ctx.authority))
         request, _ = queue.create(private, _target(row), operation, canonical, ctx.session_id, now, check=_check_for(row), metadata=metadata_with_resource_user_context(None, ctx.authority))
         public = queue.public(request)
         receipt.stage({'request':public})
         return public, _reserve_wait(stack, private, row, request, ctx, until)
 
 
-def _select_args(db, owner, now, device, capability, args):
+def _select_args(db, owner, now, device, capability, args, caller):
     eligible = []
     matched = False
     for row in _rows(db, owner, now):
@@ -485,8 +483,8 @@ def _select_args(db, owner, now, device, capability, args):
             _used(row)
     if not eligible:
         if device and not matched:
-            from core.handlers.device_discovery import refuse_unlinked
-            refuse_unlinked(db, owner.binding, owner.subject, device)
+            from core.handlers.device_discovery import onboarding_subject, refuse_unlinked
+            refuse_unlinked(db, owner.binding, onboarding_subject(caller, owner), device)
         raise MobileError('device_unavailable', 409)
     if len(eligible) != 1:
         raise MobileError('device_required', 409, details={'candidates': [
@@ -517,7 +515,7 @@ def _stored_schedule(private, db, owner, now, request_id):
 
 def _matching_link(db, owner, now, record):
     c = links.links.c
-    scope = (links.scoped(links.links, owner, record['device_id']) & (c.pairing_epoch == owner.pairing_epoch)
+    scope = (links.scoped(links.links, owner, record['device_id'], link_subject=record['subject']) & (c.pairing_epoch == owner.pairing_epoch)
              & c.credential_hash.is_not(None))
     for row in links.read_links(db, scope, now, expected_epoch=record['epoch']):
         if row['link_state'] == 'indeterminate':
@@ -528,7 +526,7 @@ def _matching_link(db, owner, now, record):
 
 
 def _stored_target(private, db, owner, now, request_id):
-    request = queue.find_request(private, request_id, instance=owner.instance, subject=owner.subject)
+    request = queue.find_request(private, request_id, instance=owner.instance)
     if request is not None and request['operation'] in wire.SCHEDULE:
         row = _matching_link(db, owner, now, request)
         if row is not None:
@@ -580,7 +578,7 @@ def _cancel_schedule(stack, ctx, capability, item_id, device, until, receipt):
 
 
 def _item_target(private, db, owner, now, device, capability, item_id):
-    item = queue.find_item(private, item_id, instance=owner.instance, subject=owner.subject, device_id=device)
+    item = queue.find_item(private, item_id, instance=owner.instance, device_id=device)
     if item is not None and item['capability'] == capability:
         row = _matching_link(db, owner, now, item)
         if row is not None:
@@ -689,16 +687,40 @@ _POLL_FALLBACK_SECONDS = 5.0
 def _deliverable(db, owner, row, request):
     if (request['operation'] not in wire.SCHEDULE or
             (request['epoch'], request['instance_id'], request['subject'], request['device_id']) !=
-            (row['epoch'], owner.instance, owner.subject, row['device_id'])):
+            (row['epoch'], owner.instance, row['subject'], row['device_id'])):
         return False
     if request['operation'].endswith('.create') and not request['lease_token']:
         manifest = json.loads(row['manifest']) if row['manifest'] else {}
         if not _on(db, row) or request['operation'].split('.')[0] not in manifest.get('capabilities', {}):
             return False
+    if not request['operation'].endswith('.create'):
+        return True  # Original-device removal carries no create title.
+    return _target_can_read(db, row, request['session_id'])
+
+
+def _target_can_read(db, row, session_id):
+    from sqlalchemy.exc import SQLAlchemyError
+    from storage.remote_access_authorization_service import instance_binding_generation, load_scoped_in_transaction
+    from vibe.remote_access import accepted_link_account_context
+
+    instance = row['instance_id']
     try:
-        _session(db, request['session_id'], AuthorizationContext(instance_role='owner', subject=owner.subject,
-                 instance_id=owner.instance, is_remote=True))
-    except MobileError:
+        ready = instance_binding_generation(instance_id=instance, instance_kind='personal', conn=db) is not None
+        record = load_scoped_in_transaction(db, instance_id=instance, subject=row['subject'],
+                                            scope_kind='instance', scope_ref=instance)
+        phone = accepted_link_account_context(V2Config.load(), record, binding_gate=ready)
+    except SQLAlchemyError:
+        raise MobileError('instance_eligibility_unavailable', 503) from None
+    except Exception:
+        # Uninterpretable local account evidence grants nothing; a later row can admit this same request.
+        return False
+    if phone is None:
+        return False
+    try:
+        _session(db, session_id, phone)
+    except MobileError as exc:
+        if exc.code != 'session_not_found':
+            raise
         return False
     return True
 
@@ -714,11 +736,11 @@ def progress(token, data):
     _lease_input(data['lease_token'])
     if data['phase'] != 'waiting_for_user':
         raise MobileError('invalid_payload')
-    with _release(token=token, existing_queue=True) as (db, private, owner, now, row):
+    with _release(token=token, existing_queue=True) as (_, private, _, now, row):
         queue.expire(private, _target(row), now, schedule_only=True)
         def progress_target():
             req = queue.require_lease(private, _target(row), data['id'], data['lease_token'])
-            if not _deliverable(db, owner, row, req):
+            if req['operation'] not in wire.SCHEDULE:
                 raise MobileError('request_not_found', 404)
             return req
         req = checked(progress_target)

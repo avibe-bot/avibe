@@ -142,13 +142,18 @@ def load_scoped(
 ) -> dict[str, Any] | None:
     engine = get_cached_sqlite_engine()
     with engine.connect() as conn:
-        row = conn.execute(
-            select(remote_access_authorizations)
-            .where(remote_access_authorizations.c.instance_id == instance_id)
-            .where(remote_access_authorizations.c.subject == subject)
-            .where(remote_access_authorizations.c.scope_kind == scope_kind)
-            .where(remote_access_authorizations.c.scope_ref == scope_ref)
-        ).one_or_none()
+        return load_scoped_in_transaction(conn, instance_id=instance_id, subject=subject,
+                                          scope_kind=scope_kind, scope_ref=scope_ref)
+
+
+def load_scoped_in_transaction(conn, *, instance_id: str, subject: str, scope_kind: str, scope_ref: str):
+    row = conn.execute(
+        select(remote_access_authorizations)
+        .where(remote_access_authorizations.c.instance_id == instance_id)
+        .where(remote_access_authorizations.c.subject == subject)
+        .where(remote_access_authorizations.c.scope_kind == scope_kind)
+        .where(remote_access_authorizations.c.scope_ref == scope_ref)
+    ).one_or_none()
     return _record_from_row(row) if row is not None else None
 
 
@@ -861,8 +866,9 @@ def instance_binding_generation(
     *,
     instance_id: str,
     instance_kind: str,
+    conn=None,
 ) -> int | None:
-    state = load_instance_binding_state()
+    state = load_instance_binding_state() if conn is None else _load_binding_state_from_connection(conn)
     if (
         state is None
         or state["state"] != INSTANCE_BINDING_STATE_READY
