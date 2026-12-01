@@ -45,6 +45,21 @@ def sealed_source(service):
     return verified()
 
 
+def test_pair_requests_maintenance_only_after_durable_transition(service, monkeypatch):
+    observed = []
+
+    def request():
+        with closing(sqlite3.connect(paths.get_sqlite_state_path().as_uri() + '?mode=ro', uri=True)) as db:
+            observed.append(cut._phase(db)['phase'])
+
+    monkeypatch.setattr(cut, 'request_backup_pass', request)
+    main_seal()
+    assert observed == []
+    first = verified()
+    assert observed == ['paired']
+    assert verified() == first and observed == ['paired']
+
+
 def test_postseal_baseline_and_channel_writer(sealed_source):
     from storage import device_request_store as queue
     from tests.test_mobile_health import pair_device, upload_payload, device_for
