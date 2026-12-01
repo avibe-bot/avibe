@@ -393,7 +393,7 @@ async def test_pre_accept_ping_is_ignored_without_sending():
         stream_event_response(
             socket,
             response,
-            ping_reply_frame='event: heartbeat\ndata: {"interval_ms":15000}\n\n',
+            allow_ping=True,
             clock=lambda: clock[0],
         )
     )

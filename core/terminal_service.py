@@ -137,11 +137,11 @@ class TerminalService:
             await _kill_tmux_session(session.session_id)
 
     async def handle_websocket(
-        self, websocket: WebSocket, raw_session_id: str, *, initial_cwd: str | None = None
+        self, websocket: WebSocket, raw_session_id: str, *, initial_cwd: str | None = None, check_access=None
     ) -> None:
         session_id = sanitize_session_id(raw_session_id)
         input_state = _TerminalInput()
-        input_task = asyncio.create_task(self._pump_input(websocket, input_state), name=f"terminal-input-{session_id}")
+        input_task = asyncio.create_task(self._pump_input(websocket, input_state, check_access), name=f"terminal-input-{session_id}")
         connection: TerminalConnection | None = None
         output_task = wait_task = None
         try:
@@ -151,11 +151,15 @@ class TerminalService:
             if input_task.done():
                 await input_task
                 return
+            if check_access:
+                await check_access()
             connection = await self.open(session_id, initial_cwd=initial_cwd, input_state=input_state)
             os.set_blocking(connection.master_fd, False)
             # A resize received across the spawn awaits a live pid for SIGWINCH.
             # Apply it before handing subsequent resizes to the input task.
             if input_state.size is not None:
+                if check_access:
+                    await check_access()
                 fcntl.ioctl(connection.master_fd, termios.TIOCSWINSZ, _winsize(*input_state.size))
                 _signal_winch(connection.process.pid)
             input_state.connection = connection
@@ -164,12 +168,17 @@ class TerminalService:
                 # A spawned tmux client can discard keys until it attaches. Bound the
                 # read itself rather than racing a child task against cancellation.
                 first_chunk = await self._read_output(connection, deadline=time.monotonic() + 1.5)
-            await websocket.send_text(json.dumps({"type": "ready", "persistent": connection.persistent}))
+            ready = json.dumps({"type": "ready", "persistent": connection.persistent})
+            if check_access:
+                await check_access()
+            await websocket.send_text(ready)
             if first_chunk:
+                if check_access:
+                    await check_access()
                 await websocket.send_bytes(first_chunk)
             input_state.ready.set()
             output_task = asyncio.create_task(
-                self._pump_output(websocket, connection), name=f"terminal-output-{session_id}"
+                self._pump_output(websocket, connection, check_access), name=f"terminal-output-{session_id}"
             )
             wait_task = asyncio.create_task(connection.process.wait(), name=f"terminal-process-{session_id}")
             while True:
@@ -188,7 +197,7 @@ class TerminalService:
                         await asyncio.gather(output_task, return_exceptions=True)
                     except WebSocketDisconnect:
                         pass
-                    await _send_exit_status(websocket, exit_code)
+                    await _send_exit_status(websocket, exit_code, check_access)
                     break
                 if input_task in done:
                     try:
@@ -524,7 +533,7 @@ class TerminalService:
                 continue
             view = view[written:]
 
-    async def _pump_input(self, websocket: WebSocket, state: _TerminalInput) -> None:
+    async def _pump_input(self, websocket: WebSocket, state: _TerminalInput, check_access=None) -> None:
         while True:
             message = await websocket.receive()
             if message["type"] == "websocket.disconnect":
@@ -532,9 +541,13 @@ class TerminalService:
             if bytes_payload := message.get("bytes"):
                 await state.ready.wait()  # Leave subsequent frames in ASGI until this one can be written.
                 assert state.connection is not None
+                if check_access:
+                    await check_access()  # After first paint, even for a key received before open().
                 await self._write_all(state.connection.master_fd, bytes_payload)
                 state.connection.touch()
             elif size := _resize_dimensions(message.get("text")):
+                if check_access:
+                    await check_access()
                 if state.connection is None:
                     state.size = size
                 else:
@@ -557,8 +570,26 @@ class TerminalService:
                 return b""
             await asyncio.sleep(0.02)
 
-    async def _pump_output(self, websocket: WebSocket, connection: TerminalConnection) -> None:
+    async def _pump_output(self, websocket: WebSocket, connection: TerminalConnection, check_access=None) -> None:
         while chunk := await self._read_output(connection):
+            if check_access:
+                # The first draw was handed off separately, before ready keys.
+                # Drain available bytes only; don't wait to fill a remote frame.
+                frame = bytearray(chunk)
+                while len(frame) < 65536:
+                    try:
+                        more = os.read(connection.master_fd, 65536 - len(frame))
+                    except BlockingIOError:
+                        break
+                    except OSError as err:
+                        if err.errno == errno.EIO:
+                            break
+                        raise
+                    if not more:
+                        break
+                    frame.extend(more)
+                chunk = bytes(frame)
+                await check_access()
             await websocket.send_bytes(chunk)
 
     async def _wait_for_process_exit(self, websocket: WebSocket, connection: TerminalConnection) -> None:
@@ -744,9 +775,12 @@ def _spawn_env() -> dict[str, str]:
     return env
 
 
-async def _send_exit_status(websocket: WebSocket, code: int | None) -> None:
+async def _send_exit_status(websocket: WebSocket, code: int | None, check_access=None) -> None:
+    frame = json.dumps({"type": "exit", "code": code})
+    if check_access:
+        await check_access()
     try:
-        await websocket.send_text(json.dumps({"type": "exit", "code": code}))
+        await websocket.send_text(frame)
     except Exception:
         pass
 

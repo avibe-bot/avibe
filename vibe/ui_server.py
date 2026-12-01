@@ -2596,6 +2596,11 @@ def enforce_remote_access_cookie():
     if http_authorization_policy(request.method, request.path).direct_loopback_only:
         if not _is_direct_loopback_connection():
             return jsonify({"ok": False, "error": "direct_loopback_required"}), 403
+    if request.method == "GET" and request.path == "/health" and _is_direct_loopback_connection():
+        from vibe.authorization import instance_owner_context
+
+        g.authorization_context = instance_owner_context()
+        return None
     config = _load_remote_access_config()
     if request.path == "/remote/claim/callback":
         # Never route a credential-bearing callback through ordinary login's `next` URL.
@@ -2670,12 +2675,17 @@ def enforce_remote_access_cookie():
         return jsonify({"ok": False, "error": "remote_access_session_secret_missing"}), 503
     cookie = request.cookies.get(remote_access.SESSION_COOKIE_NAME)
     stream_path = re.fullmatch(r"/show/([^/]+)/(?:__show/events|__events)/*", request.path)
-    if stream_path and request.method == "GET" and request.args.get("stream") == "1":
-        from vibe.show_live_authority import ShowAccessEnded, ShowFence
+    workbench_stream = request.method == "GET" and request.path == "/api/events"
+    if workbench_stream or (stream_path and request.method == "GET" and request.args.get("stream") == "1"):
+        from vibe.show_live_authority import InstanceStreamFence, ShowAccessEnded, ShowFence
 
         try:
-            fence = ShowFence.remote(stream_path[1], cookie, _effective_normalized_host())
-            g.show_stream_fence = fence
+            if workbench_stream:
+                fence = InstanceStreamFence.admit(cookie, _effective_normalized_host())
+                g.workbench_stream_fence = fence
+            else:
+                fence = ShowFence.remote(stream_path[1], cookie, _effective_normalized_host())
+                g.show_stream_fence = fence
             identity, resolution = fence.identity, fence.resolution
         except ShowAccessEnded as exc:
             identity, resolution = None, remote_access.AuthorizationResolution(exc.state)
@@ -4447,13 +4457,11 @@ async def show_runtime_hmr_websocket(websocket: WebSocket, session_id: str):
     await _serve_show_hmr(websocket, fence)
 
 
-async def _serve_show_hmr(websocket, fence, *, external_prefix=None):
-    from vibe.show_live_authority import ShowAccessEnded
+async def _monitor_instance_stream(fence):
     from vibe.sse_broker import broker, SSE_BROKER_CLOSED_EVENT
 
     sub_id, queue = broker.subscribe_authorization()
-
-    async def monitor():
+    try:
         while True:
             try:
                 kind, _ = await asyncio.wait_for(queue.get(), _AUTHORIZATION_REVISION_RECHECK_SECONDS)
@@ -4462,10 +4470,16 @@ async def _serve_show_hmr(websocket, fence, *, external_prefix=None):
             except asyncio.TimeoutError:
                 pass
             await fence.check()
+    finally:
+        broker.unsubscribe(sub_id)
+
+
+async def _serve_show_hmr(websocket, fence, *, external_prefix=None):
+    from vibe.show_live_authority import ShowAccessEnded
 
     tasks = (asyncio.create_task(_proxy_show_runtime_websocket(websocket, fence.session_id, fence=fence,
                                                                external_prefix=external_prefix)),
-             asyncio.create_task(monitor()))
+             asyncio.create_task(_monitor_instance_stream(fence)))
     code = None
     try:
         done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
@@ -4482,7 +4496,6 @@ async def _serve_show_hmr(websocket, fence, *, external_prefix=None):
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
-        broker.unsubscribe(sub_id)
     if code is not None:
         await websocket.close(code=code)
 
@@ -4520,7 +4533,7 @@ async def _event_websocket(
     websocket: WebSocket,
     handler: Callable,
     *,
-    ping_reply_frame: str | None = None,
+    allow_ping: bool = False,
 ):
     from vibe.event_websocket import stream_event_response
 
@@ -4542,7 +4555,7 @@ async def _event_websocket(
         }
         return await app.dispatch_native_request(FastAPIRequest(scope), handler, parse_json=False)
 
-    await stream_event_response(websocket, response, ping_reply_frame=ping_reply_frame)
+    await stream_event_response(websocket, response, allow_ping=allow_ping)
 
 
 @app.websocket("/api/events")
@@ -4553,7 +4566,7 @@ async def workbench_events_websocket(websocket: WebSocket):
     await _event_websocket(
         websocket,
         response,
-        ping_reply_frame=_workbench_event_heartbeat_frame(),
+        allow_ping=True,
     )
 
 
@@ -4592,35 +4605,28 @@ async def terminal_websocket(websocket: WebSocket, session_id: str):
         return
     config = _load_remote_access_config()
     local_request = _websocket_is_local_request(websocket, config)
-    remote_identity = None
-    remote_payload = None
-    remote_session_cookie = None
-    remote_request_host = None
+    from vibe.show_live_authority import InstanceStreamFence, ShowAccessEnded
+
+    fence = remote_payload = None
     if not local_request:
         from vibe import remote_access
-
-        remote_session_cookie = getattr(websocket, "cookies", {}).get(
-            remote_access.SESSION_COOKIE_NAME
-        )
-        remote_request_host = _websocket_normalized_host(websocket)
-        remote_identity, resolution = await _remote_access_websocket_authorization(
-            websocket,
-            config,
-        )
-        if resolution is None or not resolution.current:
-            await _close_websocket_for_authorization(
-                websocket,
-                resolution.state if resolution is not None else "invalid_identity",
-            )
-            return
-        remote_payload = resolution.payload
         from vibe.authorization import context_from_session_payload
 
-        if not _websocket_context_authorized(
-            context_from_session_payload(remote_payload),
-            minimum_role="editor",
-        ):
-            await websocket.close(code=1008)
+        try:
+            fence = await asyncio.to_thread(
+                InstanceStreamFence.admit, getattr(websocket, "cookies", {}).get(remote_access.SESSION_COOKIE_NAME),
+                _websocket_normalized_host(websocket),
+            )
+            remote_payload = fence.resolution.payload
+            if not _websocket_context_authorized(context_from_session_payload(remote_payload), minimum_role="editor"):
+                await websocket.close(code=1008)
+                return
+            await fence.check()
+        except ShowAccessEnded as exc:
+            await _close_websocket_for_authorization(websocket, exc.state)
+            return
+        except Exception:
+            await _close_websocket_for_authorization(websocket, "unavailable")
             return
     await websocket.accept()
     remote_addr = _websocket_client_host(websocket) or "unknown"
@@ -4646,20 +4652,11 @@ async def terminal_websocket(websocket: WebSocket, session_id: str):
                 websocket,
                 effective_session_id,
                 initial_cwd=initial_cwd,
+                **({"check_access": fence.check} if fence else {}),
             )
         )
         authorization_revision_task = (
-            asyncio.create_task(
-                _wait_for_remote_session_authorization_loss(
-                    config,
-                    remote_identity,
-                    remote_payload,
-                    session_cookie=remote_session_cookie,
-                    request_host=remote_request_host,
-                )
-            )
-            if config is not None and remote_identity is not None and remote_payload is not None
-            else None
+            asyncio.create_task(_monitor_instance_stream(fence)) if fence else None
         )
         waiters = {handler_task}
         if authorization_revision_task is not None:
@@ -4669,11 +4666,12 @@ async def terminal_websocket(websocket: WebSocket, session_id: str):
             return_when=asyncio.FIRST_COMPLETED,
         )
         if authorization_revision_task is not None and authorization_revision_task in done:
-            outcome = await authorization_revision_task
-            logger.info("terminal.authorization_%s session_ref=%s", outcome, session_ref)
-            await websocket.close(code=_authorization_websocket_close_code(outcome))
+            await authorization_revision_task
+            await websocket.close(code=1001)
         else:
             await handler_task
+    except ShowAccessEnded as exc:
+        await websocket.close(code=_authorization_websocket_close_code(exc.state))
     except TerminalServiceError as exc:
         # Transient "try again shortly" conditions (not server faults): too_many_sessions (cap
         # full) and session_opening (the id is mid-open or mid-teardown). Close with 1013 so
@@ -4830,35 +4828,6 @@ def _show_page_mutation_allowed(context: Any) -> bool:
     return context is not None and context.has_role("editor")
 
 
-async def _wait_for_remote_session_authorization_loss(
-    config: V2Config,
-    identity: Mapping[str, Any],
-    payload: Mapping[str, Any] | None = None,
-    *,
-    session_cookie: str | None,
-    request_host: str | None,
-) -> str:
-    """Return the terminal state for one accepted remote socket."""
-
-    from vibe.authorization import context_from_session_payload
-
-    if payload is None:
-        payload = identity
-    initial_context = context_from_session_payload(payload)
-    while True:
-        await asyncio.sleep(_AUTHORIZATION_REVISION_RECHECK_SECONDS)
-        resolution = await _live_remote_authorization_resolution(
-            config,
-            identity,
-            session_cookie=session_cookie,
-            request_host=request_host,
-        )
-        if resolution.state != "current" or resolution.payload is None:
-            return resolution.state
-        if context_from_session_payload(resolution.payload) != initial_context:
-            return "changed"
-
-
 def _show_runtime_hmr_origin_allowed(websocket: Any) -> bool:
     """Gate every Show HMR socket on the page's own exact origin.
 
@@ -4904,118 +4873,6 @@ def _remote_authorization_sse_frame(state: str) -> str:
         "event: remote.authorization\n"
         f"data: {json.dumps({'state': state, 'error': error}, separators=(',', ':'))}\n\n"
     )
-
-
-async def _remote_stream_authorization_state(
-    config: V2Config,
-    identity: Mapping[str, Any],
-    initial_payload: Mapping[str, Any],
-    *,
-    session_cookie: str | None,
-    request_host: str | None,
-) -> str:
-    from vibe.authorization import context_from_session_payload
-
-    resolution = await _live_remote_authorization_resolution(
-        config,
-        identity,
-        session_cookie=session_cookie,
-        request_host=request_host,
-    )
-    if not resolution.current or resolution.payload is None:
-        return resolution.state
-    if context_from_session_payload(resolution.payload) != context_from_session_payload(initial_payload):
-        return "changed"
-    return "current"
-
-
-async def _live_remote_authorization_resolution(
-    config: V2Config,
-    identity: Mapping[str, Any],
-    *,
-    session_cookie: str | None,
-    request_host: str | None,
-):
-    """Revalidate the accepted remote session before refreshing its authority."""
-
-    from vibe import remote_access
-
-    try:
-        live_config = await asyncio.to_thread(V2Config.load)
-    except Exception:
-        logger.warning("live remote authorization config reload failed", exc_info=True)
-        return remote_access.AuthorizationResolution(
-            "unavailable",
-            reason="remote_access_config_unavailable",
-        )
-
-    cloud = live_config.remote_access.vibe_cloud
-    if not cloud.enabled or not cloud.session_secret:
-        return remote_access.AuthorizationResolution(
-            "invalid_identity",
-            reason=(
-                "remote_access_disabled"
-                if not cloud.enabled
-                else "remote_access_session_secret_missing"
-            ),
-        )
-    if not request_host or not _remote_access_host_allowed(live_config, request_host):
-        return remote_access.AuthorizationResolution(
-            "invalid_identity",
-            reason="remote_access_host_mismatch",
-        )
-    live_identity = await asyncio.to_thread(
-        remote_access.parse_session_identity,
-        live_config,
-        session_cookie,
-    )
-    if live_identity is None or live_identity != dict(identity):
-        return remote_access.AuthorizationResolution(
-            "invalid_identity",
-            reason="identity_invalid",
-        )
-    return await remote_access.resolve_current_authorization_async(
-        live_config,
-        live_identity,
-    )
-
-
-async def _remote_access_websocket_authorization(
-    websocket: Any,
-    config: V2Config | None,
-) -> tuple[dict[str, Any] | None, Any]:
-    from vibe import remote_access
-
-    if config is None or _websocket_is_local_request(websocket, config):
-        return None, None
-    if not _remote_access_host_allowed(config, _websocket_normalized_host(websocket)):
-        return None, remote_access.AuthorizationResolution(
-            "invalid_identity",
-            reason="remote_access_host_mismatch",
-        )
-    cloud = config.remote_access.vibe_cloud
-    if not cloud.enabled or not cloud.session_secret:
-        return None, remote_access.AuthorizationResolution(
-            "invalid_identity",
-            reason=(
-                "remote_access_disabled"
-                if not cloud.enabled
-                else "remote_access_session_secret_missing"
-            ),
-        )
-    cookie_value = websocket.cookies.get(remote_access.SESSION_COOKIE_NAME)
-    identity = await asyncio.to_thread(
-        remote_access.parse_session_identity,
-        config,
-        cookie_value,
-    )
-    if identity is None:
-        return None, remote_access.AuthorizationResolution(
-            "invalid_identity",
-            reason="identity_invalid",
-        )
-    resolution = await remote_access.resolve_current_authorization_async(config, identity)
-    return identity, resolution
 
 
 def _remote_access_websocket_session_payload(websocket: Any, config: V2Config | None) -> dict[str, Any] | None:
@@ -17522,6 +17379,14 @@ def _workbench_event_payload_for_context(context, event_type: str, payload: str)
     )
 
 
+def _workbench_payload_for_delivery(context, event_type, payload):
+    # Per-event disclosure is independent of a socket's stable admission. Both
+    # operations can block on SQLite; keep them on one worker, in this order.
+    if not _workbench_event_visible_to_context(context, event_type, payload):
+        return None
+    return _workbench_event_payload_for_context(context, event_type, payload)
+
+
 @app.route("/api/events", methods=["GET"])
 async def workbench_events():
     """Server-Sent Events stream for the workbench."""
@@ -17544,7 +17409,8 @@ async def _workbench_events_stream(*, ping_supported: bool = False):
 
     import asyncio
 
-    from fastapi.responses import StreamingResponse
+    from vibe.event_websocket import EventStreamResponse
+    from vibe.show_live_authority import ShowAccessEnded
 
     from core.inbox_events import WORKBENCH_EVENTS_BRIDGE_STATUS_EVENT
     from vibe.authorization import can_receive_workbench_event
@@ -17555,18 +17421,12 @@ async def _workbench_events_stream(*, ping_supported: bool = False):
     authorization_context = getattr(g, "authorization_context", None)
     remote_session_identity = getattr(g, "remote_session_identity", None)
     remote_session_payload = getattr(g, "remote_session_payload", None)
-    remote_config = _load_remote_access_config() if remote_session_payload is not None else None
-    remote_session_cookie = None
-    remote_request_host = None
+    fence = getattr(g, "workbench_stream_fence", None)
     # The public name this stream was admitted under: its own Host, or the one a
     # trusted proxy forwards while it rewrites Host to a local address.
     stream_host = _effective_normalized_host()
     address_receipt = None
     if remote_session_payload is not None:
-        from vibe import remote_access
-
-        remote_session_cookie = request.cookies.get(remote_access.SESSION_COOKIE_NAME)
-        remote_request_host = _effective_normalized_host()
         browser_session_id = (remote_session_identity or {}).get("browser_session_id")
         if isinstance(browser_session_id, str) and instance_address.is_managed_name(stream_host):
             address_receipt = await asyncio.to_thread(instance_address.receipt_for_session, browser_session_id)
@@ -17579,21 +17439,36 @@ async def _workbench_events_stream(*, ping_supported: bool = False):
         destination = instance_address.retired_destination(stream_host)
         return _address_retired_frame(destination, address_receipt) if destination else None
 
-    async def authorization_state() -> str:
-        if remote_session_payload is None:
-            return "current"
-        if remote_config is None or remote_session_identity is None:
-            return "invalid_identity"
-        return await _remote_stream_authorization_state(
-            remote_config,
-            remote_session_identity,
-            remote_session_payload,
-            session_cookie=remote_session_cookie,
-            request_host=remote_request_host,
-        )
+    async def check():
+        if remote_session_payload is not None:
+            if fence is None:
+                raise ShowAccessEnded("unavailable")
+            await fence.check()
+
+    async def check_accept():
+        try:
+            await check()
+        except ShowAccessEnded as exc:
+            return _authorization_websocket_close_code(exc.state)
+        return None
+
+    ping_wakeup = object()
+    ping_pending = False
+    live_queue = None
+
+    def request_ping():
+        # Only wake this socket's writer. It formats and fences the heartbeat
+        # just like a periodic one. A full/nonempty queue needs no wakeup.
+        nonlocal ping_pending
+        if not ping_pending:
+            ping_pending = True
+            if live_queue is not None and live_queue.empty():
+                live_queue.put_nowait((ping_wakeup, None))
 
     async def generate():
+        nonlocal live_queue, ping_pending
         sub_id, queue = broker.subscribe()
+        live_queue = queue
         # Baselined here, before anything can suspend or reach the client. A
         # fresh subscription is owed everything from this instant on, so the
         # count is 0 by construction -- reading it late looked equivalent and is
@@ -17607,10 +17482,7 @@ async def _workbench_events_stream(*, ping_supported: bool = False):
             if retired is not None:
                 yield retired
                 return
-            state = await authorization_state()
-            if state != "current":
-                yield address_retired_frame() or _remote_authorization_sse_frame(state)
-                return
+            await check()
             if (stream_via == "other" and remote_session_payload and remote_session_identity
                     and remote_session_identity.get("sub") == remote_session_payload.get("sub")
                     and remote_session_identity.get("_device_binding") and remote_session_identity.get("browser_session_id")):
@@ -17619,12 +17491,11 @@ async def _workbench_events_stream(*, ping_supported: bool = False):
             # First chunk = handshake + sub_id so the client can include it in
             # subsequent debug logs / cancel calls if we ever need them.
             yield ": stream connected\n\n"
-            yield _workbench_event_connected_frame(
-                sub_id,
-                via=stream_via,
-                address_receipt=address_receipt,
-                ping=ping_supported,
+            frame = _workbench_event_connected_frame(
+                sub_id, via=stream_via, address_receipt=address_receipt, ping=ping_supported,
             )
+            await check()
+            yield frame
             payload = json.dumps(
                 {
                     "type": WORKBENCH_EVENTS_BRIDGE_STATUS_EVENT,
@@ -17633,16 +17504,14 @@ async def _workbench_events_stream(*, ping_supported: bool = False):
                 ensure_ascii=False,
                 separators=(",", ":"),
             )
-            yield f"event: {WORKBENCH_EVENTS_BRIDGE_STATUS_EVENT}\ndata: {payload}\n\n"
+            frame = f"event: {WORKBENCH_EVENTS_BRIDGE_STATUS_EVENT}\ndata: {payload}\n\n"
+            await check()
+            yield frame
             last_heartbeat_at = time.monotonic()
             while True:
                 retired = address_retired_frame()
                 if retired is not None:
                     yield retired
-                    return
-                state = await authorization_state()
-                if state != "current":
-                    yield address_retired_frame() or _remote_authorization_sse_frame(state)
                     return
                 # A subscriber that lost an event is not a subscriber any more,
                 # so end its stream and let it reconnect: the fresh subscription
@@ -17671,9 +17540,14 @@ async def _workbench_events_stream(*, ping_supported: bool = False):
                 # be filtered out of all of them, and one unconditional clock
                 # means each side has exactly one thing to stamp.
                 since_heartbeat = time.monotonic() - last_heartbeat_at
-                if since_heartbeat >= WORKBENCH_EVENT_HEARTBEAT_INTERVAL_S:
-                    yield _workbench_event_heartbeat_frame()
-                    last_heartbeat_at = time.monotonic()
+                periodic = since_heartbeat >= WORKBENCH_EVENT_HEARTBEAT_INTERVAL_S
+                if periodic or ping_pending:
+                    ping_pending = False
+                    frame = _workbench_event_heartbeat_frame()
+                    await check()
+                    yield frame
+                    if periodic:
+                        last_heartbeat_at = time.monotonic()
                     continue
                 try:
                     # Floored so an event arriving just short of the deadline
@@ -17682,6 +17556,8 @@ async def _workbench_events_stream(*, ping_supported: bool = False):
                         queue.get(),
                         timeout=max(0.25, WORKBENCH_EVENT_HEARTBEAT_INTERVAL_S - since_heartbeat),
                     )
+                    if event_type is ping_wakeup:
+                        continue
                     if event_type == SSE_BROKER_CLOSED_EVENT:
                         return
                     if event_type == instance_address.ADDRESS_RETIRED_EVENT:
@@ -17692,25 +17568,12 @@ async def _workbench_events_stream(*, ping_supported: bool = False):
                     if retired is not None:
                         yield retired
                         return
-                    state = await authorization_state()
-                    if state != "current":
-                        yield address_retired_frame() or _remote_authorization_sse_frame(state)
-                        return
                     if not can_receive_workbench_event(authorization_context, event_type):
-                        continue
-                    visible = await asyncio.to_thread(
-                        _workbench_event_visible_to_context,
-                        authorization_context,
-                        event_type,
-                        payload,
-                    )
-                    if not visible:
+                        if event_type == "authorization.session-revoked":
+                            await check()
                         continue
                     payload = await asyncio.to_thread(
-                        _workbench_event_payload_for_context,
-                        authorization_context,
-                        event_type,
-                        payload,
+                        _workbench_payload_for_delivery, authorization_context, event_type, payload,
                     )
                     if payload is None:
                         continue
@@ -17726,18 +17589,22 @@ async def _workbench_events_stream(*, ping_supported: bool = False):
                             },
                             separators=(",", ":"),
                         )
-                    yield f"event: {event_type}\ndata: {payload}\n\n"
+                    frame = f"event: {event_type}\ndata: {payload}\n\n"
+                    await check()
+                    yield frame
                 except asyncio.TimeoutError:
                     # Nothing to forward. Loop round so the heartbeat is emitted
                     # by the one branch that owns it, after a fresh auth check.
                     continue
-        except asyncio.CancelledError:
-            raise
+        except ShowAccessEnded as exc:
+            response.websocket_close_code = _authorization_websocket_close_code(exc.state)
+            yield address_retired_frame() or _remote_authorization_sse_frame(exc.state)
         finally:
+            live_queue = None
             broker.unsubscribe(sub_id)
 
-    return StreamingResponse(
-        generate(),
+    response = EventStreamResponse(
+        generate(), check_accept=check_accept, request_ping=request_ping if ping_supported else None,
         media_type="text/event-stream",
         headers={
             # Disable nginx/cloudflare body buffering on the response side
@@ -17746,6 +17613,7 @@ async def _workbench_events_stream(*, ping_supported: bool = False):
             "X-Accel-Buffering": "no",
         },
     )
+    return response
 
 
 @app.route("/api/inbox", methods=["GET"])
