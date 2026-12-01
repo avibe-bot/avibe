@@ -69,6 +69,10 @@ pub enum StartupReceiptReason {
     PartialCutWaitingForProcess,
     /// An update was interrupted half-way and process records conflict (v2).
     PartialCutRecordConflict,
+    /// Avibe could not finish its device update (first run or resumed) (v2).
+    DeviceRecoveryFailed,
+    /// Avibe could not finish its device update because its data is in use (v2).
+    DeviceRecoveryBusy,
 }
 
 impl StartupReceiptReason {
@@ -83,6 +87,8 @@ impl StartupReceiptReason {
                 | Self::PartialCutWaitingForRecovery
                 | Self::PartialCutWaitingForProcess
                 | Self::PartialCutRecordConflict
+                | Self::DeviceRecoveryFailed
+                | Self::DeviceRecoveryBusy
         )
     }
 
@@ -611,6 +617,8 @@ mod tests {
             r#"{"schema_version":1,"outcome":"failed","origin":"http://127.0.0.1:5123","reason":"partial_cut_waiting_for_recovery"}"#,
             r#"{"schema_version":1,"outcome":"failed","origin":"http://127.0.0.1:5123","reason":"partial_cut_waiting_for_process"}"#,
             r#"{"schema_version":1,"outcome":"failed","origin":"http://127.0.0.1:5123","reason":"partial_cut_record_conflict"}"#,
+            r#"{"schema_version":1,"outcome":"failed","origin":"http://127.0.0.1:5123","reason":"device_recovery_failed"}"#,
+            r#"{"schema_version":1,"outcome":"failed","origin":"http://127.0.0.1:5123","reason":"device_recovery_busy"}"#,
             r#"{"schema_version":1,"outcome":"failed","origin":"http://127.0.0.1:5123","reason":"startup_failed","pid":123}"#,
             r#"{"schema_version":1,"outcome":"failed","origin":"http://127.0.0.1:5123","reason":"startup_failed","label":"python main.py"}"#,
             r#"{"schema_version":1,"outcome":"failed","origin":"http://127.0.0.1:5123","reason":"startup_failed","path":"/tmp/state.db"}"#,
@@ -701,6 +709,41 @@ mod tests {
             let frame = format!("{START_RECEIPT_PREFIX}{payload}\n");
             let parsed = parse_frame(frame.as_bytes()).expect("sanitized v2 path frame");
             assert_eq!(parsed.path, None, "must drop invalid path: {invalid_path:?}");
+        }
+
+        // Reason-only v2 device recovery refusals accept the reason and strip any detail fields.
+        for (reason_str, expected_reason, expected_code) in [
+            (
+                "device_recovery_failed",
+                StartupReceiptReason::DeviceRecoveryFailed,
+                crate::status::BootstrapNoticeCode::DeviceRecoveryFailed,
+            ),
+            (
+                "device_recovery_busy",
+                StartupReceiptReason::DeviceRecoveryBusy,
+                crate::status::BootstrapNoticeCode::DeviceRecoveryBusy,
+            ),
+        ] {
+            let payload = serde_json::json!({
+                "schema_version": 2,
+                "outcome": "failed",
+                "origin": "http://127.0.0.1:5123",
+                "reason": reason_str,
+                "pid": 4821,
+                "label": "python main.py",
+                "path": "/Users/alex/.avibe/state/vibe.sqlite",
+            });
+            let frame = format!("{START_RECEIPT_PREFIX}{payload}\n");
+            let parsed = parse_frame(frame.as_bytes()).expect("valid v2 recovery refusal");
+            assert_eq!(parsed.reason, Some(expected_reason));
+            assert_eq!(parsed.pid, None);
+            assert_eq!(parsed.label, None);
+            assert_eq!(parsed.path, None);
+            let notice = crate::bootstrap::receipt_failure_notice_from_receipt(&parsed);
+            assert_eq!(notice.code, expected_code);
+            assert_eq!(notice.pid, None);
+            assert_eq!(notice.label, None);
+            assert_eq!(notice.path, None);
         }
     }
 

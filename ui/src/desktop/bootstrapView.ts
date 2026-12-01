@@ -36,7 +36,9 @@ export type StructuredNoticeCode =
   | 'registry_busy'
   | 'partial_cut_waiting_for_recovery'
   | 'partial_cut_waiting_for_process'
-  | 'partial_cut_record_conflict';
+  | 'partial_cut_record_conflict'
+  | 'device_recovery_failed'
+  | 'device_recovery_busy';
 
 export type NoticeCode = PlainNoticeCode | StructuredNoticeCode;
 
@@ -147,6 +149,8 @@ export const NOTICE_CODES: ReadonlySet<string> = new Set<NoticeCode>([
   'partial_cut_waiting_for_recovery',
   'partial_cut_waiting_for_process',
   'partial_cut_record_conflict',
+  'device_recovery_failed',
+  'device_recovery_busy',
 ]);
 
 const PATH_NOTICE_CODES: ReadonlySet<NoticeCode> = new Set([

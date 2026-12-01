@@ -33,6 +33,8 @@ V2_RECEIPT_REASONS: frozenset[str] = frozenset(
         "partial_cut_waiting_for_recovery",
         "partial_cut_waiting_for_process",
         "partial_cut_record_conflict",
+        "device_recovery_failed",
+        "device_recovery_busy",
     }
 )
 

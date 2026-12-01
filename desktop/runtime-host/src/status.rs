@@ -58,6 +58,8 @@ pub enum BootstrapNoticeCode {
     PartialCutWaitingForRecovery,
     PartialCutWaitingForProcess,
     PartialCutRecordConflict,
+    DeviceRecoveryFailed,
+    DeviceRecoveryBusy,
 }
 
 /// Typed, bounded arguments for one localized bootstrap notice.
@@ -325,6 +327,8 @@ mod tests {
                 BootstrapNoticeCode::PartialCutRecordConflict,
                 "partial_cut_record_conflict",
             ),
+            (BootstrapNoticeCode::DeviceRecoveryFailed, "device_recovery_failed"),
+            (BootstrapNoticeCode::DeviceRecoveryBusy, "device_recovery_busy"),
         ];
         for (code, expected) in cases {
             assert_eq!(serde_json::to_value(code).expect("code serializes"), expected);
