@@ -14,14 +14,14 @@ release gate, `scripts/ci_release_backstop.py`, before any build, signing, or
 publication path. It resolves the tag to its exact source SHA and requires
 proof about that SHA. The proof depends on the tag.
 
-### Stable and every other tag: the full master backstop
+### Default gate: the full master backstop
 
 Require a successful **full master backstop at the exact candidate SHA**.
 `lint.yml` runs that full pass after master pushes, including iOS, desktop,
 browser, installer, web-fetch and Windows checks. A running pass finishes; only
 the newest pending master pass waits. See
 [CI scope and routing](plans/ci-affected-routing.md). The PR-only iOS
-NavigationPolicyTests quarantine (#3418) does not relax this release gate:
+NavigationPolicyTests quarantine (#3418) does not relax the default gate:
 iOS must pass in the exact full master run, even while its PR check is advisory.
 
 A green PR head, another SHA's full run, or a missing/coalesced run is not
@@ -30,13 +30,13 @@ its existing master backstop. Manual full validation is available on master.
 Historical runs with no explicit full-backstop certificate are not assumed
 equivalent.
 
-This is the gate for every release tag, stable `v*` and GitHub-only
-`gh-vX.Y.ZrcN` alike, in Stage 1, Stage 2 and `Publish to PyPI` as defined on
-current `master` (older commits' Stage 1 still accepts the RC pull-request gate;
-see below). An RC is cut
-only from a SHA whose own full `lint` run on `master` (a push run, or a manual
-full run at that exact SHA) completed green. A parent's or a later SHA's green
-run does not count. If the SHA's run is red or cancelled, rerun that same run or
+This is the default for every release tag in Stage 1 and Stage 2, and always
+the requirement for stable tags and `Publish to PyPI` (older commits' Stage 1
+still accepts the RC pull-request gate; see below). Except for the one RC
+exception below, release only from a SHA whose own full `lint` run on `master`
+(a push run, or a manual full run at that exact SHA) completed green. A
+parent's or a later SHA's green run does not count. If the SHA's run is red
+or cancelled, rerun that same run or
 fix forward; if it never started (coalesced away) and `master` has moved on, a
 run dispatched now would prove a different SHA, so select another candidate
 whose own full run is green instead.
@@ -46,46 +46,63 @@ pull request is not full proof and the pipeline does not accept one for an RC.
 A tag-push run uses the workflow files at the tagged commit, so a tag on a
 commit from before this rule would still run the older, PR-gate Stage 1. The
 pre-tag check below is therefore mandatory for every tag, not a convenience
-(the one RC exception below replaces it with the operator's hand check, but
-only for tags on commits that carry this rule; an older commit's tag-push
-Stage 1 still accepts the PR gate, so it always needs the full check):
+(the one RC exception below replaces it with the corresponding manual or
+scripted check; a tag on a commit whose workflow predates the full-backstop
+rule always needs the full check):
 
 ```bash
 GH_TOKEN="$(gh auth token)" python3 scripts/ci_release_backstop.py \
   --repository avibe-bot/avibe --source-sha <sha>
 ```
 
-**The one RC exception (Product's plain override).** It is an accepted risk,
-not evidence. When exactly one full-backstop job never got a runner, an RC may
-still ship with Product's go:
+**The one RC exception (Product's plain override).** Only a GitHub-only
+`gh-vX.Y.ZrcN` tag may use it, and only with Product's go. Never use it for a
+stable tag or PyPI. There are two ways to qualify:
 
-1. Before using it, the operator confirms by hand, on the tag SHA's own full
-   run, that the named job is the only one not green and that it never started
-   (queued with no runner, or cancelled before a runner took it). The script
-   does not prove this; the operator attests it.
-2. Dispatch `Release (AI Notes)` for the RC tag with `unverified_job` (the one
-   job name), `unverified_reason` and `unverified_go` (Product's go, quoted;
-   the operator attests that the quote is hers). All three are required
-   together, each one plain line without backticks or angle brackets. A
-   stable tag or PyPI never
-   accepts them.
-3. The gate still reads the backstop and prints its full report in the run
-   summary (green included), but the attestation replaces its verdict. The run summary and the
-   RC's notes print
-   `` not verified in this RC: `<job>` — `<reason>` (go: `<quote>`) ``, every
-   field in a code span so it renders literally. In the notes it is its own
-   paragraph ahead of the generated text, followed by a hidden marker that
-   binds the line to the tag's source.
-4. Desktop Stage 2 ignores dispatch inputs for this. When the full backstop is
-   not green on an RC, it honours an exception only if this exact tag's
-   published notes carry that one line with Stage 1's marker for the same
-   source and line digest. Prose that merely quotes the format does not count.
-   The marker guards against accidental prose, not against people who can
-   edit release notes: they can also dispatch Stage 1, so they are trusted as
-   release operators.
+- **Never got a runner (attested).** The release lead checks the exact SHA's
+  full run by hand and attests that the named job is the only one not green
+  and was queued without a runner or cancelled before a runner took it. The
+  script does not prove that. Stage 1 refuses a fresh no-runner attestation
+  if it sees that the named job already completed with failure. If the job
+  later runs and fails after the attestation is published, fix forward in the
+  next RC.
+- **Finished red (proven narrow).** Only `ios-shell / simulator` is
+  allow-listed. The script checks the newest full master `lint` run for this
+  tag's exact SHA. The attempt must be complete, with the simulator job and
+  `unit-tests` and `master-full-backstop` concluded `failure` and all other
+  jobs concluded `success` or `skipped`. Each of the two aggregate jobs must
+  have failed only in its verdict step. Its failure annotations must show
+  exactly the dependency mismatches caused by `ios-shell` (plus `unit-tests`
+  in `master-full-backstop`), with no other failure beyond the runner's exit
+  code report. A missing, running or otherwise unproven attempt is refused.
+  If a partial rerun cannot supply the whole job list for one attempt, rerun
+  all jobs or choose another SHA.
 
-There is no recheck at publication. If the named job later runs and fails, that
-is fixed forward in the next RC.
+Dispatch `Release (AI Notes)` on `master` for the RC tag with all three fields:
+
+1. `unverified_job`: the exact job name in the run.
+2. `unverified_reason`: for no-runner, why the job is accepted unverified.
+   For finished red use `Failed tests: Suite/testOne, Suite/testTwo; ...`,
+   replacing the dots with why **each** named failure was unrelated to this
+   candidate. The release lead records the same names, reasons, and approver
+   in the release ledger. The gate proves the job verdict, not the operator's
+   account of the test failures.
+3. `unverified_go`: the named approver and Product's go, quoted verbatim for
+   this exception.
+
+Each field must be one plain line without backticks or angle brackets. The
+reason limit stays 300 characters. The run summary and RC notes print the
+same line (including the test names), with each field rendered literally:
+`` not verified in this RC: `<job>` — `<reason>` (go: `<quote>`) ``.
+Stage 1 puts it before the generated notes with a hidden marker binding it
+to the exact source SHA and line digest.
+
+Desktop Stage 2 ignores dispatch inputs for this. If the exact full backstop
+is green, no exception is needed; otherwise, Stage 2 honours only the line
+with a valid marker in **this tag's** Stage 1 notes. For finished red, it
+rechecks the run evidence before proceeding. The marker prevents accidental
+prose from qualifying. Release editors can also dispatch Stage 1 and are
+trusted as release operators.
 
 `ci_release_backstop.py` still has an `--rc-pull-request-gate` option, which
 reports whether an RC tag's merged pull request passed `master`'s required

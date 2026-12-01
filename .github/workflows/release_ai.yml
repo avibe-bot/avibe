@@ -22,12 +22,12 @@ on:
         type: string
         default: "200"
       unverified_job:
-        description: "RC only: the one full-backstop job that never got a runner (exact job name)"
+        description: "RC only: exact name of the one job with no runner, or ios-shell / simulator if it finished red"
         required: false
         type: string
         default: ""
       unverified_reason:
-        description: "RC only: why that job is accepted unverified"
+        description: "RC only: why the job is unverified. For finished red: Failed tests: Suite/testMethod; why each is unrelated"
         required: false
         type: string
         default: ""
@@ -841,7 +841,7 @@ jobs:
             mv release.md.tmp release.md
           fi
 
-          # The RC's one attested unverified job, as the release gate printed it, bound to
+          # The RC's one unverified job, as the release gate printed it, bound to
           # this source by a marker Stage 2 checks. Only this step writes the marker.
           # The ready marker is re-added below, so it always closes the notes.
           grep -v -e '^<!-- avibe:rc-unverified ' -e '^<!-- avibe:release-notes=ready ' release.md > release.md.tmp || true

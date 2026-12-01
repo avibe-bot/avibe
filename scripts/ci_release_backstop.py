@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Gate a release tag on proof about its exact source SHA.
 
-Every tag needs a successful full master lint backstop at that SHA. With
+Every tag needs a successful full master lint backstop at that SHA unless a
+GitHub-only RC carries Product's one unverified-job exception. With
 ``--rc-pull-request-gate``, a ``gh-vX.Y.ZrcN`` tag instead needs its SHA to be
 the merge commit of a pull request merged into master whose head passed every
 check master's ruleset requires; the full backstop is then only reported.
@@ -31,6 +32,16 @@ SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 # The canonical GitHub-only pre-release tag, as scripts/desktop_release.py reads it.
 RC_TAG_RE = re.compile(r"gh-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)rc(0|[1-9][0-9]*)")
 PASSING_CHECK_CONCLUSIONS = frozenset({"success", "skipped"})
+FAILED_TESTS_PREFIX = "Failed tests:"
+_TEST_NAME = r"[^,;\s]+/[^,;\s]+"
+FAILED_TESTS_REASON_RE = re.compile(rf"Failed tests: {_TEST_NAME}(?:, {_TEST_NAME})*; \S.*")
+RC_FINISHED_RED_JOBS = frozenset({"ios-shell / simulator"})
+# From lint.yml and ci_scope.py: these named verdict steps must have failed
+# with precisely these dependency mismatches, not just ended red themselves.
+_RC_ECHOES = {
+    "unit-tests": ("Require exactly the results declared by this CI mode", ("ios-shell",)),
+    TERMINAL_JOB: ("Certify this exact SHA only after every full-scope job succeeded", ("ios-shell", "unit-tests")),
+}
 
 
 class ReleaseBackstopError(RuntimeError):
@@ -48,12 +59,7 @@ class BackstopProof:
 
 @dataclass(frozen=True)
 class UnverifiedJob:
-    """Product's plain RC override: an accepted risk the operator attests, not evidence.
-
-    The operator has read the backstop by hand and names the one job that never
-    got a runner, a reason, and Product's go quoted. The gate does not prove the
-    narrowness; it records it in the run and in the RC's notes.
-    """
+    """Product's one RC override: a no-runner attestation or a proven sole failure."""
 
     job: str
     reason: str
@@ -73,9 +79,11 @@ NOTES_MARKER_RE = re.compile(r"^<!-- avibe:rc-unverified source=([0-9a-f]{40}) s
 class UnverifiedProof:
     source_sha: str
     unverified: UnverifiedJob
-    # The backstop's own verdict, reported and overridden: "pending", "failed" or "missing".
+    # The backstop verdict being overridden (which may also be green for an attestation).
     backstop: str
     backstop_run_id: int | None = None
+    # Set only when the narrow finished-red shape was proven.
+    failed_run_attempt: int | None = None
 
 
 @dataclass(frozen=True)
@@ -161,23 +169,35 @@ def resolve_tag_sha(api: GitHubApi, tag: str) -> str:
     raise ReleaseBackstopError(f"release tag '{tag}' does not resolve to a commit")
 
 
-def _paged(api: GitHubApi, path: str, *, query: dict[str, str]) -> list[dict[str, Any]]:
+def _paged(
+    api: GitHubApi, path: str, *, query: dict[str, str], shape: str | None = None,
+) -> list[dict[str, Any]]:
+    """The exception's proof additionally checks the jobs count or raw annotations shape."""
     items: list[dict[str, Any]] = []
     page = 1
+    total = None
+    # Full master job objects can include thousands of step records in a run.
+    page_size = 30 if shape == "jobs" else 100
     while True:
-        payload = api.get(path, query={**query, "page": page, "per_page": 100})
+        payload = api.get(path, query={**query, "page": page, "per_page": page_size})
         page_items = payload
-        if isinstance(payload, dict):
+        if shape == "jobs":
+            count = payload.get("total_count") if isinstance(payload, dict) else None
+            if type(count) is not int or count < 1 or (total is not None and count != total):
+                raise ReleaseBackstopError("GitHub returned an incomplete job list for the full master run")
+            total = count
+            page_items = payload.get("jobs")
+        elif shape is None and isinstance(payload, dict):
             page_items = next(
                 (payload[key] for key in ("jobs", "workflow_runs", "check_runs") if key in payload),
                 None,
             )
-        if not isinstance(page_items, list):
+        if not isinstance(page_items, list) or (shape is not None and not all(isinstance(x, dict) for x in page_items)):
             raise ReleaseBackstopError("GitHub returned an invalid list response")
-        for item in page_items:
-            if isinstance(item, dict):
-                items.append(item)
-        if len(page_items) < 100:
+        items.extend(item for item in page_items if isinstance(item, dict))
+        if total is not None and (len(items) > total or (len(page_items) < page_size and len(items) != total)):
+            raise ReleaseBackstopError("GitHub returned an incomplete job list for the full master run")
+        if len(page_items) < page_size or len(items) == total:
             return items
         page += 1
 
@@ -212,15 +232,29 @@ def _jobs(api: GitHubApi, run_id: int) -> list[dict[str, Any]]:
     return _paged(api, f"actions/runs/{run_id}/jobs", query={})
 
 
-def _backstop(api: GitHubApi, source_sha: str) -> tuple[BackstopProof | None, str, int | None]:
+def _backstop(
+    api: GitHubApi, source_sha: str, *, newly_attested_job: str | None = None,
+) -> tuple[BackstopProof | None, str, int | None]:
     """Return the exact-SHA proof, or the state and run that explain its absence.
 
     ``missing`` means no full pass finished at this SHA: none started, or the
     pending one was coalesced away or cancelled.
     """
 
+    candidates = _candidate_runs(api, source_sha)
+    if newly_attested_job is not None:
+        ids = [run["id"] for run in candidates if type(run.get("id")) is int and run["id"] > 0]
+        if ids and any(
+            job.get("name") == newly_attested_job and job.get("status") == "completed"
+            and job.get("conclusion") == "failure"
+            for job in _jobs(api, max(ids))
+        ):
+            raise ReleaseBackstopError(
+                f"{newly_attested_job} actually completed with failure; a no-runner attestation cannot "
+                "cover it. Use the finished-red format only for an allow-listed job."
+            )
     state: tuple[str, int | None] = ("missing", None)
-    for run in _candidate_runs(api, source_sha):
+    for run in candidates:
         run_id = run.get("id")
         if not isinstance(run_id, int) or isinstance(run_id, bool):
             continue
@@ -397,6 +431,80 @@ def prove_rc_pull_request(api: GitHubApi, *, tag: str) -> PullRequestProof:
     )
 
 
+def _require_rc_echo(api: GitHubApi, name: str, job: dict[str, Any]) -> None:
+    verdict_step, echoed = _RC_ECHOES[name]
+    steps = job.get("steps")
+    if (
+        not isinstance(steps, list)
+        or any(not isinstance(step, dict) or step.get("status") != "completed" for step in steps)
+        or [step.get("name") for step in steps if step.get("conclusion") == "failure"] != [verdict_step]
+        or any(step.get("conclusion") not in ("success", "skipped", "failure") for step in steps)
+    ):
+        raise ReleaseBackstopError(f"{name} must fail in its verdict step alone; refusing the finished-red RC exception")
+
+    # The jobs list says which step failed, not why. Read the linked Actions
+    # check's failure annotations from this repo (never follow a response URL).
+    url = job.get("check_run_url")
+    match = re.search(r"/check-runs/([0-9]+)$", url) if isinstance(url, str) else None
+    if match is None:
+        raise ReleaseBackstopError(f"{name} has no linked check run for its failure annotations")
+    annotations = _paged(api, f"check-runs/{match[1]}/annotations", query={}, shape="array")
+    expected = {f"{dependency}: 'failure'; expected success in MASTER_FULL" for dependency in echoed}
+    actual = [a.get("message") for a in annotations if a.get("annotation_level") == "failure"]
+    if (
+        any(a.get("annotation_level") not in ("notice", "warning", "failure") for a in annotations)
+        or any(not isinstance(message, str) for message in actual)
+        or sorted(actual) != sorted({"Process completed with exit code 1.", *expected})
+    ):
+        raise ReleaseBackstopError(f"{name} failure annotations do not prove it only echoed the simulator failure")
+
+
+def _prove_finished_red_rc(api: GitHubApi, source_sha: str, unverified: UnverifiedJob) -> UnverifiedProof:
+    if unverified.job not in RC_FINISHED_RED_JOBS:
+        raise ReleaseBackstopError(f"{unverified.job} is not allow-listed for a finished-red RC exception")
+    if not FAILED_TESTS_REASON_RE.fullmatch(unverified.reason):
+        raise ReleaseBackstopError("Use 'Failed tests: Suite/testMethod; why each failure is unrelated' in the reason")
+
+    candidates = _candidate_runs(api, source_sha)
+    if not candidates or any(type(run.get("id")) is not int or run["id"] < 1 for run in candidates):
+        raise ReleaseBackstopError(f"No full master lint run found for exact source SHA {source_sha} with a valid run ID")
+    # Judge the newest run only, not a conveniently older red run alongside it.
+    run = max(candidates, key=lambda run: run["id"])
+    run_id, attempt = run["id"], run.get("run_attempt")
+    if run.get("status") != "completed":
+        raise ReleaseBackstopError(f"Full master lint run {run_id} is still in progress; wait for it to finish")
+    if run.get("conclusion") != "failure" or type(attempt) is not int or attempt < 1:
+        raise ReleaseBackstopError(f"Full master lint run {run_id} must have concluded failure with a known attempt")
+
+    jobs = _paged(api, f"actions/runs/{run_id}/attempts/{attempt}/jobs", query={}, shape="jobs")
+    by_name = {}
+    ids = set()
+    for job in jobs:
+        name, job_id = job.get("name"), job.get("id")
+        if not isinstance(name, str) or not name or type(job_id) is not int or job_id < 1:
+            raise ReleaseBackstopError(f"Full master lint run {run_id} returned a job without a valid name or ID")
+        if name in by_name or job_id in ids:
+            raise ReleaseBackstopError(f"Full master lint run {run_id} returned a duplicate job: {name}")
+        if (job.get("run_id"), job.get("run_attempt"), job.get("head_sha")) != (run_id, attempt, source_sha):
+            raise ReleaseBackstopError(f"{name} does not belong to this run attempt at exact source SHA {source_sha}")
+        if job.get("status") != "completed":
+            raise ReleaseBackstopError(f"{name} is not completed in full master lint run {run_id}")
+        by_name[name] = job
+        ids.add(job_id)
+
+    for name in (unverified.job, *_RC_ECHOES):
+        if by_name.get(name, {}).get("conclusion") != "failure":
+            raise ReleaseBackstopError(f"{name} must have concluded failure in full master lint run {run_id}")
+    if by_name.get("changes", {}).get("conclusion") != "success":
+        raise ReleaseBackstopError(f"Run {run_id} has no successful full-run change classification")
+    for name, job in by_name.items():
+        if name != unverified.job and name not in _RC_ECHOES and job.get("conclusion") not in ("success", "skipped"):
+            raise ReleaseBackstopError(f"Additional non-green job in full master lint run {run_id}: {name} ({job.get('conclusion')})")
+    for name in _RC_ECHOES:
+        _require_rc_echo(api, name, by_name[name])
+    return UnverifiedProof(source_sha, unverified, "failed", run_id, failed_run_attempt=attempt)
+
+
 def prove_release(
     api: GitHubApi, *, tag: str, rc_pull_request_gate: bool = False, unverified: UnverifiedJob | None = None,
     source_sha: str | None = None,
@@ -404,12 +512,14 @@ def prove_release(
     if unverified is not None:
         if not RC_TAG_RE.fullmatch(tag):
             raise ReleaseBackstopError(f"An unverified-job exception applies only to gh-vX.Y.ZrcN tags, not {tag}")
-        source_sha = source_sha or resolve_tag_sha(api, tag)
-        proof, state, run_id = _backstop(api, source_sha)
-        # The attestation replaces the verdict, green or not; the report keeps the observed state.
-        if proof is not None:
-            state, run_id = "success", proof.run_id
-        return UnverifiedProof(source_sha=source_sha, unverified=unverified, backstop=state, backstop_run_id=run_id)
+        source = source_sha or resolve_tag_sha(api, tag)
+        if unverified.reason.startswith(FAILED_TESTS_PREFIX):
+            return _prove_finished_red_rc(api, source, unverified)
+        # Otherwise the operator attests that the job never started. Refuse a
+        # fresh attestation contradicted by the run. Stage 2 can only consume
+        # Stage 1's already published attestation (source_sha supplied).
+        _, state, run_id = _backstop(api, source, newly_attested_job=unverified.job if source_sha is None else None)
+        return UnverifiedProof(source_sha=source, unverified=unverified, backstop=state, backstop_run_id=run_id)
     if rc_pull_request_gate and RC_TAG_RE.fullmatch(tag):
         return prove_rc_pull_request(api, tag=tag)
     return prove_backstop(api, tag=tag)
@@ -482,7 +592,7 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         help="gate a gh-vX.Y.ZrcN tag on its pull request's required checks instead of the full backstop",
     )
-    # The plain override: one named job that never got a runner, on an RC tag only.
+    # Product's one RC override, attested no-runner or proven finished-red.
     parser.add_argument("--unverified-job", default=os.environ.get("RELEASE_UNVERIFIED_JOB", ""))
     parser.add_argument("--unverified-reason", default=os.environ.get("RELEASE_UNVERIFIED_REASON", ""))
     parser.add_argument("--unverified-go", default=os.environ.get("RELEASE_UNVERIFIED_GO", ""))
@@ -528,8 +638,13 @@ def main(argv: list[str] | None = None) -> int:
     outputs = [f"source_sha={proof.source_sha}"]
     if isinstance(proof, UnverifiedProof):
         line = proof.unverified.line()
-        run = f" (run {proof.backstop_run_id})" if proof.backstop_run_id else ""
-        report = f"Full master backstop at {proof.source_sha}: {proof.backstop}{run}; overridden by the operator's attestation."
+        if proof.failed_run_attempt is not None:
+            run = f" (run {proof.backstop_run_id}, attempt {proof.failed_run_attempt})"
+            verdict = "the simulator is the only failed producer; accepted for this RC with Product's go."
+        else:
+            run = f" (run {proof.backstop_run_id})" if proof.backstop_run_id else ""
+            verdict = "overridden by the operator's attestation."
+        report = f"Full master backstop at {proof.source_sha}: {proof.backstop}{run}; {verdict}"
         print(report)
         print(f"::warning::{line}")
         outputs.append(f"unverified_line={line}")

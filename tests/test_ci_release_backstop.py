@@ -672,3 +672,161 @@ def test_stage1_line_round_trips_through_stage2() -> None:
     api = NotesApi(body=f"# Notes\n{line}\n{_marker(line)}\n", **_red())
 
     assert gate.unverified_from_notes(api, RC_TAG, SOURCE_SHA) == unverified
+
+
+SIMULATOR = "ios-shell / simulator"
+FAILED_TESTS = "Failed tests: NavigationPolicyTests/testRedirect; runner stalled before an unchanged assertion"
+RED_OVERRIDES = gate.UnverifiedJob(SIMULATOR, FAILED_TESTS, "Product: ship this RC")
+UNIT_STEP = "Require exactly the results declared by this CI mode"
+MASTER_STEP = "Certify this exact SHA only after every full-scope job succeeded"
+
+
+def _simulator_jobs() -> list[dict[str, Any]]:
+    jobs = [
+        _job(name="changes"),
+        _job(name="ruff"),
+        _job(name="ios-shell / pr-shard", conclusion="skipped"),
+        _job(name=SIMULATOR, conclusion="failure"),
+        _job(name="unit-tests", conclusion="failure"),
+        _job(name="master-full-backstop", conclusion="failure"),
+    ]
+    for index, job in enumerate(jobs, start=101):
+        job.update(id=index, run_id=1, run_attempt=2, head_sha=SOURCE_SHA,
+                   check_run_url=f"https://api.github.com/repos/fixture/release/check-runs/{index}")
+    for job, step in zip(jobs[-2:], (UNIT_STEP, MASTER_STEP), strict=True):
+        job["steps"] = [
+            _job(name="Set up job"), _job(name=step, conclusion="failure"), _job(name="Complete job"),
+        ]
+    return jobs
+
+
+class SimulatorApi(NotesApi):
+    def __init__(self, *, runs=None, body=""):
+        super().__init__(runs=[_run(conclusion="failure")] if runs is None else runs, jobs={1: _simulator_jobs()}, body=body)
+        self.annotation_messages = {
+            105: ["ios-shell: 'failure'; expected success in MASTER_FULL", "Process completed with exit code 1."],
+            106: ["unit-tests: 'failure'; expected success in MASTER_FULL",
+                  "ios-shell: 'failure'; expected success in MASTER_FULL", "Process completed with exit code 1."],
+        }
+        self.total_count = len(self.jobs[1])
+
+    def get(self, path: str, *, query: dict[str, str | int] | None = None) -> Any:
+        if path.startswith("actions/runs/1/") and path.endswith("/jobs"):
+            self.calls.append((path, query))
+            assert query is not None
+            start = (int(query["page"]) - 1) * int(query["per_page"])
+            return {"total_count": self.total_count, "jobs": self.jobs[1][start:start + int(query["per_page"])]}
+        if path.startswith("check-runs/") and path.endswith("/annotations"):
+            self.calls.append((path, query))
+            return [{"annotation_level": "failure", "message": msg}
+                    for msg in self.annotation_messages[int(path.split("/")[1])]]
+        return super().get(path, query=query)
+
+
+@pytest.mark.parametrize(
+    ("case", "error"),
+    [
+        ("second-red-job", r"second-red.*failure"),
+        ("outside-allow-list", "not allow-listed"),
+        ("stable", r"only to gh-vX\.Y\.ZrcN tags"),
+        ("pypi", r"only to gh-vX\.Y\.ZrcN tags"),
+        ("in-progress", "still in progress"),
+        ("other-source", "No full master lint run found for exact source SHA"),
+        ("named-job-green", r"simulator.*must have concluded failure"),
+        ("missing-job-data", "incomplete job list"),
+        ("other-attempt", "does not belong to this run attempt"),
+        ("ambiguous-job", "duplicate job"),
+        ("setup-failed", "must fail in its verdict step alone"),
+        ("unexplained-aggregate", "failure annotations do not prove"),
+        ("extra-aggregate-failure", "failure annotations do not prove"),
+        ("running-job", r"ruff.*not completed"),
+        ("missing-tests", "Failed tests: Suite/testMethod"),
+    ],
+)
+def test_finished_red_rc_exception_refuses_other_or_unproven_failures(case: str, error: str) -> None:
+    api = SimulatorApi()
+    job, reason, tag = SIMULATOR, FAILED_TESTS, RC_TAG
+    if case == "second-red-job":
+        # An unrelated failure on page 2 is just as disqualifying as one on page 1.
+        api.jobs[1].extend(
+            {**api.jobs[1][1], "id": n, "name": f"green-{n}"} for n in range(200, 230)
+        )
+        api.jobs[1].append({**api.jobs[1][1], "id": 230, "name": "second-red", "conclusion": "failure"})
+        api.total_count = len(api.jobs[1])
+    elif case == "outside-allow-list":
+        job = "ruff"
+        api.jobs[1][1]["conclusion"] = "failure"
+    elif case == "stable":
+        tag = TAG
+    elif case == "pypi":
+        tag = "v4.2.0rc1"
+    elif case == "in-progress":
+        api.runs.append(_run(run_id=2, status="in_progress", conclusion=None))
+    elif case == "other-source":
+        api.runs[0]["head_sha"] = HEAD_SHA
+    elif case == "named-job-green":
+        api.jobs[1][3]["conclusion"] = "success"
+    elif case == "missing-job-data":
+        api.total_count += 1
+    elif case == "other-attempt":
+        api.jobs[1][1]["run_attempt"] = 1
+    elif case == "ambiguous-job":
+        api.jobs[1][1]["name"] = SIMULATOR
+    elif case == "setup-failed":
+        api.jobs[1][-1]["steps"][0]["conclusion"] = "failure"
+    elif case == "unexplained-aggregate":
+        api.annotation_messages[106].remove("unit-tests: 'failure'; expected success in MASTER_FULL")
+    elif case == "extra-aggregate-failure":
+        api.annotation_messages[106].append("desktop-shell: 'skipped'; expected success in MASTER_FULL")
+    elif case == "running-job":
+        api.jobs[1][1].update(status="in_progress", conclusion=None)
+    elif case == "missing-tests":
+        reason = "Failed tests: ; runner stall"
+
+    with pytest.raises(gate.ReleaseBackstopError, match=error):
+        gate.prove_release(api, tag=tag, unverified=gate.UnverifiedJob(job, reason, RED_OVERRIDES.go))
+
+
+@pytest.mark.parametrize("job", [SIMULATOR, "ruff"])
+@pytest.mark.parametrize("status", ["completed", "in_progress"])
+def test_attestation_cannot_relabel_a_named_finished_failure(job: str, status: str) -> None:
+    api = SimulatorApi(runs=[_run(status=status, conclusion="failure" if status == "completed" else None)])
+    api.jobs[1][3]["name"] = job  # The named job finished red, whatever its name.
+    with pytest.raises(gate.ReleaseBackstopError, match="actually completed with failure"):
+        gate.prove_release(api, tag=RC_TAG, unverified=gate.UnverifiedJob(job, "no runner", RED_OVERRIDES.go))
+
+
+def test_stage2_keeps_a_published_no_runner_attestation_after_the_job_runs(monkeypatch, tmp_path) -> None:
+    attested = gate.UnverifiedJob(SIMULATOR, "never got a runner", RED_OVERRIDES.go)
+    line = attested.line()
+    api = SimulatorApi(body=f"{line}\n{_marker(line)}\n")
+    monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "out"))
+    monkeypatch.setattr(gate, "GitHubApi", lambda *_args: api)
+    assert gate.main(["--repository", "fixture/release", "--token", "t", "--tag", RC_TAG, "--unverified-from-notes"]) == 0
+
+
+def test_simulator_only_rc_exception_proves_the_same_attempt_in_both_stages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    output, summary = tmp_path / "output", tmp_path / "summary"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+    api = SimulatorApi()
+    monkeypatch.setattr(gate, "GitHubApi", lambda *_args: api)
+    args = ["--repository", "fixture/release", "--token", "t", "--tag", RC_TAG]
+
+    assert gate.main([*args, "--unverified-job", SIMULATOR, "--unverified-reason", FAILED_TESTS,
+                      "--unverified-go", RED_OVERRIDES.go]) == 0
+
+    line = RED_OVERRIDES.line()
+    assert output.read_text() == f"source_sha={SOURCE_SHA}\nunverified_line={line}\n"
+    assert line in summary.read_text() and "run 1, attempt 2" in summary.read_text()
+    assert ("actions/runs/1/attempts/2/jobs", {"page": 1, "per_page": 30}) in api.calls
+    # Stage 2 has no exception inputs. It reads the bound line and rechecks the evidence.
+    api.body = f"# Notes\n\n{line}\n{_marker(line)}\n"
+    assert gate.main([*args, "--unverified-from-notes"]) == 0
+    api.body = f"# Notes\n\n{line}\n{_marker(line, source=HEAD_SHA)}\n"
+    assert gate.main([*args, "--unverified-from-notes"]) == 1
+    api.body = f"# Notes\n\n{line}\n{_marker(line)}\n"
+    api.jobs[1][1]["conclusion"] = "timed_out"
+    assert gate.main([*args, "--unverified-from-notes"]) == 1
