@@ -1228,7 +1228,10 @@ describe('DevicesPageView · device_channel_wait line', () => {
   ) => {
     await i18n.changeLanguage(language);
     const parsed = devicesFromWire({
-      mine: [{ id: 'host', group: 'mine', kind: 'host', display_name: 'MacBook Pro', current: true, functions: [] }],
+      mine: [
+        { id: 'host', group: 'mine', kind: 'host', display_name: 'MacBook Pro', current: true, functions: [] },
+        { id: 'iphone', group: 'mine', kind: 'iphone_app', display_name: 'iPhone 15 Pro', functions: [] },
+      ],
       device_channel_wait: { pid: 41827, label: 'python main.py', since: '2026-12-01T03:00:00Z' },
     });
 
@@ -1243,20 +1246,29 @@ describe('DevicesPageView · device_channel_wait line', () => {
       );
       const section = screen.getByRole('heading', { name: heading }).closest('section')!;
       const headingEl = within(section).getByRole('heading', { name: heading });
+      const titleRow = headingEl.parentElement!;
+      const addLabel = language === 'zh' ? '添加设备' : 'Add a device';
+      const addButton = within(section).getByRole('button', { name: addLabel });
       const textNode = within(section).getByText(expectedLine);
       expect(textNode.className).toContain('[overflow-wrap:anywhere]');
       const line = textNode.closest('p')!;
       expect(line.className).toContain('text-muted');
       expect(line.querySelector('button, a, svg, [data-badge]')).toBeNull();
-      // Full-width description sits directly under the shared title+action row (not squeezed beside the button).
-      expect(line.parentElement).toBe(headingEl.parentElement!.parentElement);
+      // Title and "Add device" share one row; wait line sits directly below at full panel width.
+      expect(titleRow.contains(addButton)).toBe(true);
+      expect(line.parentElement).toBe(titleRow.parentElement);
+      expect(line.parentElement!.className).toBe('flex flex-col gap-1 border-b border-border px-5 py-4');
       view.unmount();
     }
 
-    // Absent field: identical to master (no description paragraph in the My devices header).
+    // Absent field: header renders master's exact markup and class list (no full-width column wrapper, no <p>).
     const withoutWait = render(<DevicesPageView reach={on} devices={parsed.devices} />);
-    const header = screen.getByRole('heading', { name: heading }).parentElement!.parentElement!;
-    expect(header.querySelector('p')).toBeNull();
+    const absentHeading = screen.getByRole('heading', { name: heading });
+    const titleColumn = absentHeading.parentElement!;
+    const absentHeader = titleColumn.parentElement!;
+    expect(titleColumn.className).toBe('flex min-w-0 flex-col gap-1');
+    expect(absentHeader.className).toBe('flex justify-between items-start gap-4 border-b border-border px-5 py-4');
+    expect(absentHeader.querySelector('p')).toBeNull();
     expect(withoutWait.container.textContent).not.toContain('python main.py');
     withoutWait.unmount();
   });

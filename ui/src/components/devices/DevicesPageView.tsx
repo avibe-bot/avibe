@@ -771,7 +771,7 @@ export function DevicesPageView({
       {/* ui/design: settings/devices/device-channel-wait-zh */}
       <SettingsPanel
         title={t('devices.list.mine')}
-        descriptionFullWidth
+        descriptionFullWidth={Boolean(deviceChannelWait)}
         description={deviceChannelWait
           ? (
             <span className="[overflow-wrap:anywhere]">
