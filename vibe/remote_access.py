@@ -222,10 +222,34 @@ class AuthorizationResolution:
     policy: str | None = None
     refreshed: bool = False
     reason: str | None = None
+    refresh_pending: bool = False
+
+    def live_retry_deadline(self, *, decided_at: float) -> float | None:
+        """Revisit an unfinished refresh, never extend a positive grant."""
+        return decided_at + AUTHORIZATION_REFRESH_FAILURE_BACKOFF_SECONDS if self.refresh_pending else None
 
     @property
     def current(self) -> bool:
         return self.state == "current" and self.payload is not None
+
+    def live_deadline(self, config, identity, record, *, now):
+        """Next instant this decision may change without any storage change.
+
+        Revision freshness is sampled separately: an equal watermark can be
+        renewed without shortening or extending the signed identity lifetime.
+        """
+        deadlines = [_session_identity_deadline(config, identity)]
+        if record.get('scope_kind') is None:
+            deadlines.append(int(record['expires_at']))
+        if self.policy == 'organization' or (self.policy is None and _authorization_revision_sync_configured(config)):
+            due = session_authorization_refresh_deadline(self.payload or {})
+            if due is None:
+                raise ValueError('missing claims deadline')
+            if due > now:
+                deadlines.append(due)
+            if self.reason in {'authorization_grace', 'authorization_refresh_scheduled'}:
+                deadlines.append(_authorization_grace_end(record))
+        return min(deadlines)
 
 
 @dataclass(frozen=True)
@@ -959,11 +983,14 @@ def current_authorization_revision(
     """Return the current fresh device-synchronized authorization revision."""
 
     snapshot = _load_authorization_revision_snapshot(config)
+    return _fresh_authorization_revision(snapshot, now=time.time() if now is None else now)
+
+
+def _fresh_authorization_revision(snapshot: tuple[int, float] | None, *, now: float) -> int | None:
     if snapshot is None:
         return None
     revision, source_updated_at = snapshot
-    current = time.time() if now is None else now
-    age = current - source_updated_at
+    age = now - source_updated_at
     if age < 0 or age > AUTHORIZATION_REVISION_MAX_AGE_SECONDS:
         return None
     return revision
@@ -3328,6 +3355,9 @@ def _recovery_refusal_locked(*, manual: bool, emergency: bool, now: float) -> st
             return "route_optimization_debounce"
         return None
     next_attempt = _parse_timestamp(_RECOVERY_STATE.get("next_attempt_at"))
+    # Shared floor even after success, cooldown clearing, or a trigger change.
+    if last_attempt is not None and now < last_attempt + QUALITY_SAMPLE_SECONDS:
+        return "route_optimization_auto_wait"
     # An outage supersedes performance debt, but not the bounded outage retry.
     if emergency and _RECOVERY_STATE.get("last_trigger") != "availability":
         return None
@@ -3572,6 +3602,10 @@ def _fresh_active_comparison_snapshot(
 def _optimization_refused(current: dict[str, Any], error: str, now: float) -> dict[str, Any]:
     recovery = _recovery_payload()
     retry_at = recovery.get("next_attempt_at") if error == "route_optimization_auto_wait" else None
+    if error == "route_optimization_auto_wait":
+        last = _parse_timestamp(recovery.get("last_attempt_at"))
+        if last is not None and now < last + QUALITY_SAMPLE_SECONDS:
+            retry_at = tunnel_quality.utc_timestamp(max(last + QUALITY_SAMPLE_SECONDS, _parse_timestamp(retry_at) or 0))
     if error == "route_optimization_debounce":
         last = _parse_timestamp(recovery.get("last_attempt_at"))
         if last is not None:
@@ -3582,7 +3616,9 @@ def _optimization_refused(current: dict[str, Any], error: str, now: float) -> di
     }
 
 
-def optimize_route(config: V2Config | None = None, *, trigger: str = "manual") -> dict[str, Any]:
+def optimize_route(
+    config: V2Config | None = None, *, trigger: str = "manual", automatic_snapshot: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Reserve one evaluation; never put manual intent behind automatic debt."""
 
     global _RECOVERY_THREAD
@@ -3599,7 +3635,7 @@ def optimize_route(config: V2Config | None = None, *, trigger: str = "manual") -
                 refusal = _recovery_refusal_locked(manual=manual, emergency=True, now=now)
             if refusal in {"route_optimization_evaluating", "remote_access_busy", "route_optimization_debounce"}:
                 return _optimization_refused(current, refusal, now)
-            previous = _fresh_active_comparison_snapshot(current, trigger=trigger, now=now)
+            previous = _fresh_active_comparison_snapshot(current, trigger=trigger, now=now) if manual else automatic_snapshot
             if previous is None:
                 return _optimization_refused(current, "route_optimization_evidence_unavailable", now)
             effective_trigger = trigger
@@ -3803,7 +3839,32 @@ def _drain_tracked_connector(connector: dict[str, Any]) -> bool:
 def _public_probe_session() -> requests.Session:
     """Use the host's effective proxy and CA environment for public probes."""
 
-    return requests.Session()
+    session = requests.Session()
+    session.mount('https://', tunnel_quality.HealthProbeAdapter())
+    return session
+
+
+class _OriginControlTarget:
+    """Worker-owned last observed ingress; log rotation isn't a configuration change."""
+
+    def __init__(self):
+        self.generation = self.observed = None
+
+    def resolve(self, generation, config, public_url, cover):
+        # Runs in the origin worker; even localhost family resolution may block.
+        if generation != self.generation:
+            self.generation, self.observed = generation, None
+        expected = origin_service_for_pairing(config)
+        self.observed = _observed_cloudflared_origin_service() or self.observed
+        if self.observed and self.observed.rstrip('/') != expected:
+            raise ValueError('Active connector has a different origin')
+        return expected + '/health', urllib.parse.urlsplit(public_url).netloc, cover
+
+
+def _origin_probe_session() -> requests.Session:
+    session = requests.Session()
+    session.trust_env = False  # Never use a proxy or netrc to reach the listener.
+    return session
 
 
 def _measure_promoted_route(
@@ -3877,6 +3938,8 @@ def _run_tail_protocol_recovery(
     config: V2Config,
     binary: str,
     previous: dict[str, Any],
+    *,
+    manual: bool = False,
 ) -> tuple[str, str, dict[str, Any] | None]:
     previous_path = previous.get("request_path")
     previous_protocol = str(previous.get("protocol") or "unknown")
@@ -3968,7 +4031,10 @@ def _run_tail_protocol_recovery(
 
     candidate_protocols = [previous_protocol]
     if configured_protocol == "auto":
-        candidate_protocols.append(_tail_candidate_protocol(config, previous_protocol))
+        alternate = _tail_candidate_protocol(config, previous_protocol)
+        # Automatic admission bought one matched trial, not a second switch
+        # using the first candidate's uncontrolled public measurement.
+        candidate_protocols = [previous_protocol, alternate] if manual else [alternate]
     for candidate_protocol in candidate_protocols:
         candidate_path, candidate_connector = activate_and_measure(candidate_protocol)
         candidate_snapshot = (
@@ -4106,6 +4172,7 @@ def _run_route_optimization(
                 loaded,
                 binary,
                 previous,
+                manual=manual,
             )
             _finish_recovery(
                 trigger=recovery_trigger,
@@ -4381,6 +4448,9 @@ def _quality_monitor_loop(
     request_probe = tunnel_quality.BackgroundRequestPathProbe(
         _public_probe_session, attempts=REQUEST_PATH_PROBE_ATTEMPTS, timeout=REQUEST_PATH_PROBE_TIMEOUT_SECONDS,
     )
+    origin_probe = tunnel_quality.BackgroundOriginControl(_origin_probe_session, request_probe)
+    origin_target = _OriginControlTarget()
+    matched = tunnel_quality.MatchedRouteWindow()
     try:
         while quality_path == _quality_state_path() and quality_path.parent.exists():
             started_at = time.monotonic()
@@ -4411,22 +4481,8 @@ def _quality_monitor_loop(
                 loaded = V2Config.load()
             except Exception:
                 loaded = None
-            try:
-                connection_runtime.observe_pins(
-                    pin_window, loaded, active=active, pid_state=_cloudflared_pid_state(active_pid), sample=sample,
-                    interval_seconds=interval_seconds,
-                )
-            except _ConnectorLifecycleBusy:
-                pass
-            except Exception:
-                logger.warning("Could not evaluate tunnel pin recovery", exc_info=True)
             if sample is not None and sample.ready:
                 restart_schedule = _ConnectorRestartSchedule()
-            if _restart_exited_connector(loaded, restart_schedule, started_at):
-                # This tick's samples describe the exited connector. The next tick
-                # samples the new one and resets the request window for its pid.
-                time.sleep(max(0.1, interval_seconds - (time.monotonic() - started_at)))
-                continue
             configured_protocol = _configured_protocol(loaded) if loaded is not None else "auto"
             effective_protocol = _effective_protocol(active, sample)
             _normalize_recovery_schedule(legacy=False, now=time.time())
@@ -4440,10 +4496,37 @@ def _quality_monitor_loop(
                 and _pending_tail_rollback() is None
                 and recovery_state not in {"evaluating", "draining"}
             )
-            request_path_sample = request_probe.poll(
-                (active.get("pid"), active.get("started_at"), metrics_url, effective_protocol, public_health_url),
-                public_health_url if probe_allowed else None,
-            )
+            bind = (loaded.ui.setup_host, _effective_ui_port(loaded)) if loaded is not None else None
+            context = (active.get("pid"), active.get("started_at"), metrics_url, effective_protocol, public_health_url, bind)
+            tick = time.monotonic()
+            request_path_sample = request_probe.poll(context, public_health_url if probe_allowed else None, window_start=tick)
+            # On healthy routes one control suffices. Cover the full duration when a
+            # public window fails, slows, or the configured policy suspects the route.
+            suspect = (request_path_sample and (not all(request_path_sample.successes)
+                                               or max(request_path_sample.latency_ms, default=0) >= 250))
+            automatic = loaded is not None and loaded.remote_access.vibe_cloud.enabled and _automatic_recovery_enabled(loaded)
+            profile = _configured_optimization_profile(loaded) if automatic else 'balanced'
+            cover = bool(probe_allowed and automatic and (suspect or _QUALITY_EVALUATOR.recovery_trigger(profile=profile)))
+            def target(generation=context[:3], cfg=loaded, url=public_health_url, cover=cover):
+                return origin_target.resolve(generation, cfg, url, cover)
+            origin_sample = origin_probe.poll(context, target if probe_allowed else None, window_start=tick)
+            matched.observe(context, request_path_sample, origin_sample, now=time.monotonic())
+            try:
+                # Pin rescue times confirmed registration loss, even while another
+                # candidate owns the lane. Don't erase the timer's input on pause.
+                connection_runtime.observe_pins(
+                    pin_window, loaded, active=active, pid_state=_cloudflared_pid_state(active_pid),
+                    sample=sample, interval_seconds=interval_seconds,
+                    allow_trial=not running or tunnel_quality.fast_origin(origin_sample, time.monotonic()),
+                )
+            except _ConnectorLifecycleBusy:
+                pass
+            except Exception:
+                logger.warning("Could not evaluate tunnel pin recovery", exc_info=True)
+            if _restart_exited_connector(loaded, restart_schedule, started_at):
+                # Never evaluate the generation we just replaced.
+                time.sleep(max(0.1, interval_seconds - (time.monotonic() - started_at)))
+                continue
             # poll() returns the preceding window. Bound freshness by its start,
             # not collection time (a machine can sleep between the two ticks).
             connection_runtime.observe_public_path(loaded, active, probe_allowed, request_path_sample, previous_probe_tick)
@@ -4473,6 +4556,12 @@ def _quality_monitor_loop(
                             snapshot["recovery"] = _recovery_payload()
                         if not _persist_quality_snapshot(snapshot, expected_path=quality_path):
                             return
+                        if automatic and tunnel_quality.fast_origin(origin_sample, time.monotonic()):
+                            trigger, recovery_snapshot = _QUALITY_EVALUATOR.automatic_decision(snapshot, sample, matched, profile)
+                            if trigger:
+                                # Admission and generation check share this lifecycle lock. Don't
+                                # substitute status()'s unpaired display window at reservation.
+                                optimize_route(loaded, trigger=trigger, automatic_snapshot=recovery_snapshot)
             except _ConnectorLifecycleBusy:
                 pass
             except OSError:
@@ -4487,19 +4576,6 @@ def _quality_monitor_loop(
                 != (snapshot.get("state"), snapshot.get("grade"))
             ):
                 _report_runtime_status_async(event="tunnel_quality_changed")
-            optimization_profile = (
-                _configured_optimization_profile(loaded)
-                if loaded is not None
-                else "balanced"
-            )
-            trigger = _QUALITY_EVALUATOR.recovery_trigger(
-                snapshot,
-                profile=optimization_profile,
-            )
-            if running and not metrics_url:
-                trigger = "availability"
-            if trigger and loaded is not None and loaded.remote_access.vibe_cloud.enabled and _automatic_recovery_enabled(loaded):
-                optimize_route(trigger=trigger)
             now = time.monotonic()
             if now - last_report_at >= QUALITY_REPORT_SECONDS:
                 _report_runtime_status_async(event="tunnel_quality")
@@ -4507,6 +4583,7 @@ def _quality_monitor_loop(
             time.sleep(max(0.1, interval_seconds - (time.monotonic() - started_at)))
     finally:
         # Never join a resolver that outlives this monitor.
+        origin_probe.close()
         request_probe.close()
         with _QUALITY_MONITOR_LOCK:
             _QUALITY_MONITOR_STARTED = False
@@ -7548,6 +7625,8 @@ def register_device_session(config, identity, claims, headers, *, fresh=False, a
     )
     if replaced == device_registry.ENDED:
         from storage.device_account_signout import AccountSignInEnded
+        from vibe.account_signout_worker import notify_committed
+        notify_committed()
         raise AccountSignInEnded('account_session_signed_out')
     if replaced:
         # Committed: close the replaced session's streams, then clear its unused Health codes.
@@ -7724,6 +7803,13 @@ def _browser_session_is_revoked(payload: Mapping[str, Any], *, now: int) -> bool
         return True
 
 
+def _session_identity_deadline(config, payload):
+    expiry = int(payload['exp'])
+    if _normalized_instance_kind(config.remote_access.vibe_cloud.instance_kind) == 'organization':
+        expiry = min(expiry, int(payload['iat']) + ORGANIZATION_SESSION_TTL_SECONDS)
+    return expiry
+
+
 def parse_session_identity(
     config: V2Config,
     cookie_value: str | None,
@@ -7770,10 +7856,7 @@ def parse_session_identity(
     # A cookie keeps the exp it was issued under. Once the instance is an
     # organization, one idle past the organization limit (a Personal cookie
     # from before a reclassification) is no longer accepted.
-    if (
-        _normalized_instance_kind(cloud.instance_kind) == "organization"
-        and current - issued_at >= ORGANIZATION_SESSION_TTL_SECONDS
-    ):
+    if current >= _session_identity_deadline(config, payload):
         return None
     if "auth_time" in payload:
         auth_time = _positive_int(payload.get("auth_time"))
@@ -7996,17 +8079,17 @@ def _validated_authorization_payload(
     return payload
 
 
+def _authorization_grace_end(record: Mapping[str, Any]) -> int:
+    # The canonical decision uses integer time and includes the last second.
+    return int(record.get('last_checked_at') or record.get('created_at') or 0) + ORGANIZATION_AUTHORIZATION_OUTAGE_GRACE_SECONDS + 1
+
+
 def _authorization_within_grace(record: Mapping[str, Any], *, now: int) -> bool:
     try:
-        last_checked_at = int(
-            record.get("last_checked_at")
-            or record.get("created_at")
-            or 0
-        )
+        end = _authorization_grace_end(record)
     except (TypeError, ValueError):
         return False
-    age = now - last_checked_at
-    return 0 <= age <= ORGANIZATION_AUTHORIZATION_OUTAGE_GRACE_SECONDS
+    return end - ORGANIZATION_AUTHORIZATION_OUTAGE_GRACE_SECONDS - 1 <= now < end
 
 
 def _authorization_refresh_due(payload: Mapping[str, Any], *, now: int) -> bool:
@@ -8480,6 +8563,7 @@ def resolve_current_authorization(
             and allow_refresh
         ):
             _schedule_authorization_refresh(config, identity, record, now=current)
+            return AuthorizationResolution("current", payload=payload, policy="personal", refresh_pending=True)
         return AuthorizationResolution("current", payload=payload, policy="personal")
 
     if instance_kind == "organization":
@@ -8504,6 +8588,7 @@ def resolve_current_authorization(
                 payload=payload,
                 policy="organization",
                 reason="authorization_refresh_scheduled",
+                refresh_pending=True,
             )
         if (revision_changed or scheduled_refresh) and allow_refresh:
             refreshed = _refresh_authorization_context(config, identity, record, now=current)
@@ -8516,6 +8601,7 @@ def resolve_current_authorization(
                     payload=payload,
                     policy="organization",
                     reason="authorization_grace",
+                    refresh_pending=allow_refresh and (revision_changed or scheduled_refresh),
                 )
             return AuthorizationResolution(
                 "unavailable",

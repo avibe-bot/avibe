@@ -8,7 +8,9 @@ import re
 import shutil
 import tempfile
 import threading
+from collections import OrderedDict
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field, fields, replace
 from datetime import datetime
 from pathlib import Path
@@ -21,6 +23,7 @@ from typing import (
     List,
     Literal,
     Mapping,
+    NamedTuple,
     Optional,
     TypeVar,
     Union,
@@ -269,17 +272,37 @@ def _migrate_gemini_native_sources(payload: dict) -> dict:
     return {**payload, "model_hub": migrated_hub}
 
 
+@dataclass
+class _MenuInputs:
+    # Legacy menus derive from the shipped catalog. Track whether a parse
+    # actually needed it and whether that read succeeded before caching.
+    catalog: dict | None = None
+    complete: bool = True
+
+
+_MENU_INPUTS: ContextVar[_MenuInputs | None] = ContextVar("config_menu_inputs", default=None)
+
+
+def _bundled_menu_entries(backend: str) -> list[dict]:
+    from vibe.backend_model_catalog import backend_model_entries, load_bundled_catalog
+
+    inputs = _MENU_INPUTS.get()
+    if inputs is None:
+        return backend_model_entries(backend, load_bundled_catalog())
+    if inputs.catalog is None:
+        inputs.catalog = load_bundled_catalog()
+    entries = backend_model_entries(backend, inputs.catalog)
+    if not entries:
+        inputs.complete = False  # This required fixed menu was missing or unreadable.
+    return entries
+
+
 def model_hub_fixed_menu_ids(backend: str) -> tuple[str, ...]:
     """Return the bundled fixed-menu ids used by persisted Hub routes."""
 
     if backend not in {"claude", "codex"}:
         return ()
-    from vibe.backend_model_catalog import backend_model_entries, load_bundled_catalog
-
-    return tuple(
-        entry["id"]
-        for entry in backend_model_entries(backend, load_bundled_catalog())
-    )
+    return tuple(entry["id"] for entry in _bundled_menu_entries(backend))
 
 
 def _legacy_source_eligible_for_backend(source: object, backend: str) -> bool:
@@ -1325,8 +1348,7 @@ def _recovered_write_regions(
     return tuple((path, tuple(sorted(causes))) for path, causes in sorted(merged.items()))
 
 
-@dataclass(frozen=True)
-class _RecoveredSectionGuard:
+class _RecoveredSectionGuard(NamedTuple):
     """Write fence for a config whose sections were recovered at load (#2079).
 
     Recovery keeps strict parsing and substitutes safe defaults in memory. Those
@@ -2926,8 +2948,6 @@ def normalize_storable_backend_model_text(
 def _default_backend_models(backend: str) -> list[ModelHubBackendModelConfig]:
     if backend not in {"claude", "codex"}:
         return []
-    from vibe.backend_model_catalog import backend_model_entries, load_bundled_catalog
-
     return [
         ModelHubBackendModelConfig(
             id=entry["id"],
@@ -2935,7 +2955,7 @@ def _default_backend_models(backend: str) -> list[ModelHubBackendModelConfig]:
             display_name=entry.get("label"),
             reasoning_efforts=list(entry.get("reasoning_efforts") or ()),
         )
-        for entry in backend_model_entries(backend, load_bundled_catalog())
+        for entry in _bundled_menu_entries(backend)
     ]
 
 
@@ -4126,6 +4146,108 @@ class PlatformsConfig:
         self.enabled = normalized
 
 
+class _NetworkCloud(NamedTuple):
+    enabled: bool
+    backend_url: str
+    public_url: str
+    instance_id: str
+    instance_kind: str
+    instance_secret: str
+    session_secret: str
+    tunnel_token: str
+    client_id: str
+    credentials: tuple[str, str, str] | None
+
+    def runtime_credentials(self) -> tuple[str, str, str] | None:
+        return self.credentials
+
+
+class _NetworkRemoteAccess(NamedTuple):
+    vibe_cloud: _NetworkCloud
+
+
+class _NetworkUi(NamedTuple):
+    setup_host: str
+    setup_port: int
+    trusted_public_origins: tuple[str, ...] | str | int | float | None
+
+
+class NetworkConfigSnapshot(NamedTuple):
+    """Immutable file inputs for network-position and pairing readers, not an admission decision."""
+
+    ui: _NetworkUi
+    remote_access: _NetworkRemoteAccess
+    load_warnings: tuple[str, ...]
+    recovery_guard: _RecoveredSectionGuard | None
+
+    @property
+    def _recovery_guard(self) -> _RecoveredSectionGuard | None:
+        return self.recovery_guard
+
+    def recovered_network_input(self) -> bool:
+        if self.recovery_guard is None:
+            return bool(self.load_warnings)
+        # Recovery's regions fence entire sections or individual fields. The
+        # UI writer's broader refusal must not penalize a healthy network read
+        # when only a display preference was repaired.
+        return any(
+            region[0] == "remote_access" or
+            (region[0] == "ui" and (len(region) == 1 or region[1] in _NetworkUi._fields))
+            for region, _ in self.recovery_guard.regions
+        )
+
+    @classmethod
+    def from_config(cls, config: "V2Config") -> "NetworkConfigSnapshot":
+        cloud = config.remote_access.vibe_cloud
+        origins = config.ui.trusted_public_origins
+        # origin_entries accepts comma-separated strings and iterables (only
+        # string entries count). Preserve even an invalid non-iterable scalar:
+        # replacing it with an empty list would change admission on a bad file.
+        if isinstance(origins, (list, dict)):
+            origins = tuple(entry for entry in origins if isinstance(entry, str))
+        return cls(
+            _NetworkUi(config.ui.setup_host, config.ui.setup_port, origins),
+            _NetworkRemoteAccess(_NetworkCloud(
+                cloud.enabled, cloud.backend_url, cloud.public_url, cloud.instance_id, cloud.instance_kind,
+                cloud.instance_secret, cloud.session_secret, cloud.tunnel_token, cloud.client_id,
+                cloud.runtime_credentials(),
+            )),
+            config.load_warnings, config._recovery_guard,
+        )
+
+
+class _ConfigRevision(NamedTuple):
+    template: "V2Config"  # Private: only detached copies may escape.
+    network: NetworkConfigSnapshot
+    windows_bytes: bytes | None
+
+
+def _file_revision(info: os.stat_result, fd: int | None = None) -> tuple[int, ...]:
+    changed = info.st_ctime_ns
+    if os.name == "nt":
+        from core.agent_core.tools.windows_files import change_time_ns
+
+        assert fd is not None  # Windows checks read access on the same handle.
+        changed = change_time_ns(fd)  # Older Windows Pythons report birth time in st_ctime.
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, changed
+
+
+# A process usually serves one home. Bound retention even for tools inspecting
+# arbitrary explicit paths. Never acquire CONFIG_LOCK or a database lock here.
+_READ_LOCK = threading.Lock()
+_READ_REVISIONS: OrderedDict[tuple, _ConfigRevision] = OrderedDict()
+
+
+def _readable_without_open(path: Path) -> bool:
+    # Windows access(R_OK) does not check the DACL. Use a delete-sharing
+    # handle there, and where the OS can't check this process's effective IDs.
+    if os.name != "posix":
+        return False
+    if os.access in os.supports_effective_ids:
+        return os.access(path, os.R_OK, effective_ids=True)
+    return os.getuid() == os.geteuid() and os.getgid() == os.getegid() and os.access(path, os.R_OK)
+
+
 @dataclass
 class V2Config:
     mode: str
@@ -4220,7 +4342,88 @@ class V2Config:
         persist_migrations: bool = False,
         _migration_reload_depth: int = 0,
     ) -> "V2Config":
-        """Read/project config without implicitly upgrading the shared file.
+        """Load a detached, mutable config. Edits are private until a successful save.
+
+        Delayed writers must still use config_write_transaction to read the
+        current file under its writer lock. A cache hit is not a write fence.
+        """
+        if not persist_migrations:
+            return copy.deepcopy(cls._read_revision(config_path).template)
+        paths.ensure_data_dirs()
+        path = config_path or paths.get_config_path()
+        return cls._parse_bytes(path, read_snapshot(path), True, _migration_reload_depth)
+
+    @classmethod
+    def read_network(cls, config_path: Optional[Path] = None) -> NetworkConfigSnapshot:
+        """Read only network-position/pairing fields. Safe to share; no edit/save API."""
+        return cls._read_revision(config_path, network_only=True).network
+
+    @classmethod
+    def _read_revision(cls, config_path: Optional[Path], *, network_only: bool = False) -> _ConfigRevision:
+        from storage.migrations import guard_source_checkout_default_state_bootstrap
+
+        guard_source_checkout_default_state_bootstrap()
+        path = (config_path or paths.get_config_path()).absolute()
+
+        def cached(stamp: tuple[int, ...]) -> _ConfigRevision | None:
+            with _READ_LOCK:
+                revision = _READ_REVISIONS.get((cls, path, stamp))
+            return revision if revision and (network_only or not revision.template.load_warnings) else None
+
+        try:
+            if os.name == "posix":
+                revision = cached(_file_revision(path.stat()))
+                if revision is not None and _readable_without_open(path):
+                    return revision
+            with open_snapshot(path) as source:
+                fd = source.fileno()
+                before = _file_revision(os.fstat(fd), fd)
+                revision = cached(before)
+                if revision is not None and os.name != "nt":
+                    return revision
+                raw = source.read()
+                # On Windows even ChangeTime can match after an immediate in-place edit.
+                if revision is not None and raw == revision.windows_bytes:
+                    return revision
+                after = _file_revision(os.fstat(fd), fd)
+        except FileNotFoundError:
+            raise FileNotFoundError(f"Config not found: {path}") from None
+
+        inputs = _MenuInputs()
+        token = _MENU_INPUTS.set(inputs)
+        try:
+            config = cls._parse_bytes(path, raw, False, 0)
+        finally:
+            _MENU_INPUTS.reset(token)
+        revision = _ConfigRevision(config, NetworkConfigSnapshot.from_config(config), raw if os.name == "nt" else None)
+        guard = _active_recovery_guard(config)
+        # If only an unrelated section was recovered and evidence is secured,
+        # these network fields still come from a successful read. Mutable loads
+        # always retry recovery instead of reusing a fallback.
+        intact_network = guard and guard.backup and not revision.network.recovered_network_input()
+        if (not config.load_warnings or intact_network) and inputs.complete and before == after and before[1]:
+            # The key belongs to the descriptor, never to a later replacement.
+            key = (cls, path, before)
+            with _READ_LOCK:
+                _READ_REVISIONS[key] = revision
+                if len(_READ_REVISIONS) > 4:
+                    _READ_REVISIONS.popitem(last=False)
+        return revision
+
+    @classmethod
+    def load_if_changed(cls, path: Path, previous: bytes | None) -> tuple[bytes, Optional["V2Config"]]:
+        """Read-only config projection, skipped when the observed file bytes are unchanged."""
+        from hashlib import sha256
+        from storage.migrations import guard_source_checkout_default_state_bootstrap
+
+        guard_source_checkout_default_state_bootstrap()
+        raw = read_snapshot(path)
+        digest = sha256(raw).digest()
+        return digest, None if previous == digest else cls._parse_bytes(path, raw, False, 0)
+
+    @classmethod
+    def _parse_bytes(cls, path: Path, raw_bytes: bytes, persist_migrations: bool, _migration_reload_depth: int) -> "V2Config":
+        """Project a complete file without implicitly upgrading the shared file.
 
         A newly installed CLI can coexist with a still-running older service.
         Only the replacement service's lock-owning startup opts into migration
@@ -4238,20 +4441,7 @@ class V2Config:
         writer) for every caller that reads config inside an open SQLite write
         transaction, while a config writer waits for that SQLite writer.
         """
-        if persist_migrations:
-            paths.ensure_data_dirs()
-        else:
-            # Preserve the source-checkout fence even for valid reads: callers
-            # can act on the config, and malformed input can create a backup.
-            from storage.migrations import guard_source_checkout_default_state_bootstrap
-
-            guard_source_checkout_default_state_bootstrap()
-        path = config_path or paths.get_config_path()
-        if not path.exists():
-            raise FileNotFoundError(f"Config not found: {path}")
-        raw_bytes = b""
         try:
-            raw_bytes = read_snapshot(path)
             raw = raw_bytes.decode("utf-8")
         except UnicodeDecodeError as exc:
             backup = _backup_config_file(path, "invalid-encoding", content=raw_bytes)

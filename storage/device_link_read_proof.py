@@ -61,14 +61,39 @@ def has_witness():
     return False
 
 
-def _grant(reg, scope, subject, mid):
+def producing_link(reg, scope, subject, mid):
     # A separate phone may be the scheduling witness. Pin the actual producing
     # phone's management epoch AND the grant id/revision; subject alone is not consent.
+    from storage import device_health_source as sources
+    from storage.models import device_channel_observations
+    owner = registry.Owner(scope[2], scope[0], subject, scope[1])
+    execute = getattr(reg, 'exec_driver_sql', None) or reg.execute
+    if execute('SELECT 1 FROM state_meta WHERE key IN (?,?,?)', (sources.ERASE_ROOT, sources.WITHDRAW_ROOT, sources.erase_key(scope[0]))).fetchone():
+        return None
+    table = device_channel_observations.name
+    if not execute(f'SELECT 1 FROM {table} WHERE binding=? AND instance_id=? AND subject=? AND pairing_epoch=? AND applied>0',
+                   (owner.binding, owner.instance, owner.subject, owner.pairing_epoch)).fetchone():
+        return None
+    slot = sources.slot(reg, owner)
+    if not slot or slot['kind'] != 'grant' or slot['grant']['mobile'] != mid:
+        return None
+    g = slot['grant']
     c = registry.links.c
-    rows = registry.read_links(reg, _pool_scope(scope) & (c.subject == subject) & (c.health_device_id == mid)
-                               & c.grant_id.is_not(None) & c.credential_hash.is_not(None), time.time())
-    return next(([r[k] for k in ('device_id','epoch','grant_id','grant_revision')] for r in rows
-                 if r['link_state'] == 'usable'), None)
+    rows = registry.read_links(reg, _pool_scope(scope) & (c.subject == g['account']) & (c.device_id == g['device']),
+                               time.time(), expected_epoch=g['epoch'])
+    if not rows or rows[0]['link_state'] != 'usable':
+        return None
+    row = rows[0]
+    if (not row['credential_hash'] or (row['health_device_id'], row['grant_id'], row['grant_revision']) !=
+            (mid, g['id'], g['revision']) or not execute('SELECT 1 FROM device_health_links WHERE mobile_id=? '
+                'AND binding=? AND subject=? AND device_id=? AND cleanup_pending IS NULL AND linked_at IS NOT NULL',
+                (mid, owner.binding, g['account'], g['device'])).fetchone()):
+        return None
+    return {**row, 'published_identity': sources.data.encode(g)}
+
+
+def _grant_key(row):
+    return [row[k] for k in ('subject','device_id','epoch','grant_id','grant_revision')]
 
 
 def well_formed(record):
@@ -88,8 +113,9 @@ def well_formed(record):
     return (_text(health['device']) and proof._hex_key(health['grant'], 64)
             and (health['intent'] == 'initial' or proof._hex_key(health['intent'], 32))
             and (health['association'] is None or proof._hex_key(health['association'], 64))
-            and isinstance(channel, list) and len(channel) == 4 and _text(channel[0])
-            and proof._hex_key(channel[1], 32) and _text(channel[2]) and type(channel[3]) is int and channel[3] >= 0)
+            and isinstance(channel, list) and len(channel) == 5 and _text(channel[0]) and _text(channel[1])
+            and proof._hex_key(channel[2], 32) and proof._hex_key(channel[3], 32)
+            and type(channel[4]) is int and channel[4] > 0)
 
 
 def _text(value):
@@ -107,11 +133,12 @@ def base_admits(reg, record):
     return _active(reg, record['scope'], record['witness_subject'], *record['witness'])
 
 
-def health_admits(reg, record):
+def endorsed_producer(reg, record):
     health = record['health']
-    return (health is not None and base_admits(reg, record)
-            and health['channel_grant'] == _grant(reg, record['scope'], record['subject'], health['device'])
-            and proof._legacy_registry_admits({**record, **health}, reg))
+    if health is None or not base_admits(reg, record) or not proof._legacy_registry_admits({**record, **health}, reg):
+        return None
+    row = producing_link(reg, record['scope'], record['subject'], health['device'])
+    return row if row and health['channel_grant'] == _grant_key(row) else None
 
 
 @dataclass
@@ -169,12 +196,15 @@ def _stage(reservation, subject, store, observed):
         candidate = None
         if observed and store is not None and observed['owner_subject'] == subject:
             mid = observed['id']
-            grant = _grant(reg, scope, subject, mid)
-            if grant and not proof._pending(reg, mid):
+            producer = producing_link(reg, scope, subject, mid)
+            if producer and not proof._pending(reg, mid):
                 with store.transaction(read_only=True, timeout=0) as db:
                     dev = store.read_enrollment(db)
-                    if dev and (dev['id'], dev['instance_id'], dev['owner_subject']) == (mid, scope[0], subject):
-                        candidate = dict(device=mid, grant=dev['grant'], channel_grant=grant,
+                    if (dev and (dev['id'], dev['instance_id'], dev['owner_subject']) == (mid, scope[0], subject)
+                            and db.execute('SELECT 1 FROM channel_health_proposals p JOIN devices d ON d.id=? '
+                                           'WHERE p.id=? AND p.identity=? AND p.applied=1 AND p.metrics=d.metrics',
+                                           (mid, producer['grant_id'], producer['published_identity'])).fetchone()):
+                        candidate = dict(device=mid, grant=dev['grant'], channel_grant=_grant_key(producer),
                                          intent=proof._intent_generation(reg, mid), association=proof._association(reg, mid))
         # An outage can retain only the original deadline and exact authority.
         # A link-only reservation need never consult private state. Health
@@ -192,7 +222,7 @@ def _stage(reservation, subject, store, observed):
 
 
 @_optional
-def publish_base(reservation, identity):
+def publish_base(reservation, identity, *, already_observed=False):
     if not reservation:
         return False
     prior = reservation.slot
@@ -205,9 +235,12 @@ def publish_base(reservation, identity):
             return False
         # The live answer is transfer evidence even when the slot was vetoed.
         # Commit this fence before trying to publish anything based on it.
-        with try_admitted_sqlite_writer() as reg:
-            accepted = registry.observe(reg, owner, reservation.ticket, int(time.time()))
-        if not accepted or not prior or owner.subject != prior['subject']:
+        if not already_observed:
+            with try_admitted_sqlite_writer() as reg:
+                accepted = registry.observe(reg, owner, reservation.ticket, int(time.time()))
+            if not accepted:
+                return False
+        if not prior or owner.subject != prior['subject']:
             return False
         with try_admitted_sqlite_writer() as reg:
             if (not registry.observation_current(reg, owner, reservation.ticket) or
@@ -233,7 +266,7 @@ def endorse(store, reservation):
         if proof._scope(V2Config.load()) != record['scope']:
             return
         with proof._registry(timeout=0) as reg:
-            if proof._slot() != base or not health_admits(reg, record):
+            if proof._slot() != base or not endorsed_producer(reg, record):
                 return
             with store.transaction(read_only=True, timeout=0) as db:
                 if proof._private_admits({**record, **record['health']}, db) and proof._age(record) is not None:

@@ -48,6 +48,33 @@ def create(ctx):
     return devices.create_request(ctx,'alarm.create',{'title':'Wake up','at':(datetime.now(timezone.utc)+timedelta(hours=1)).isoformat()})['request']
 
 
+@pytest.mark.parametrize('first_state,winner', [
+    ('overdue', 'second'), ('sticky_overdue', 'first'), ('ready', 'first'),
+    ('cancel_pending', 'cancel'), ('excluded', 'second'),
+])
+def test_first_general_claim_preserves_schedule_order(flow, first_state, winner):
+    from storage.mobile_store import MobileStore
+    ctx, _, _, post = flow
+    poll = dict(wait_seconds=0, allow_create=True, exclude=[])
+    first = create(ctx)['id']
+    second = devices.create_request(ctx, 'alarm.create', {'title':'Second', 'at':(
+        datetime.now(timezone.utc)+timedelta(hours=1)).isoformat()})['request']['id']
+    ids = {'first': first, 'second': second}
+    if first_state in {'sticky_overdue','excluded','cancel_pending'}:
+        held, = post(routes.CLAIM_PATH, {**poll,'request_id':first}).json()['requests']
+        if first_state == 'excluded':
+            poll['exclude'] = [held['lease_token']]
+        if first_state == 'cancel_pending':
+            ids['cancel'] = devices.cancel_item(ctx,'alarm',first)['request']['id']
+    if first_state in {'overdue', 'sticky_overdue'}:
+        with MobileStore(existing_only=True).transaction() as db:
+            db.execute('UPDATE channel_requests SET deadline=0 WHERE id=?',(first,))
+    selected, = post(routes.CLAIM_PATH, poll).json()['requests']
+    assert selected['id'] == ids[winner]
+    if first_state == 'sticky_overdue':
+        assert selected['lease_token'] == held['lease_token']
+
+
 @pytest.mark.parametrize('witness,target', [('phone','second'), ('second','phone')])
 @pytest.mark.parametrize('boundary', ['witness','bearer','generation','bystander','candidates'])
 def test_release_uses_provider_witness_and_only_decision_targets(channel, monkeypatch, witness, target, boundary):
@@ -243,6 +270,41 @@ def retained_result(post):
         state='scheduled', systemIdentifier='fixture', fireAt=claim['args']['fire_at'], timeZone='UTC',
         authorization='authorized', error=None)
     return payload
+
+
+@pytest.mark.parametrize('claimed', [False, True], ids=['unclaimed', 'claimed'])
+def test_overdue_schedule_result_needs_committed_terminality(flow, claimed):
+    from core import scheduled_tasks
+    from core.handlers import device_schedule_recovery as recovery
+    from storage.mobile_store import MobileStore
+
+    ctx, _, _, post = flow
+    req = create(ctx)
+    held = retained_result(post) if claimed else None
+    store = MobileStore(existing_only=True)
+    def snapshot():
+        with store.transaction(read_only=True) as db:
+            return dict(db.execute('SELECT * FROM channel_requests WHERE id=?', (req['id'],)).fetchone())
+
+    with store.transaction() as db:
+        db.execute('UPDATE channel_requests SET deadline=0 WHERE id=?', (req['id'],))
+    before = snapshot()
+    wrong = {k: before[k] for k in ('id', 'operation', 'item_id', 'generation')}
+    wrong.update(lease_token='X'*43, receipt=dict(contract=1, requestId=req['id'], operationId=before['item_id'],
+                 kind='alarm', state='scheduled', systemIdentifier='fixture', fireAt=req['fire_at'], timeZone='UTC',
+                 authorization='authorized', error=None))
+    for _ in range(2):
+        response = post(routes.RESULT_PATH, wrong)
+        assert (response.status_code, response.json()) == (409, {'ok': False, 'code': 'claim_mismatch'})
+        assert snapshot() == before
+    recovery.recover(scheduled_tasks.TaskExecutionStore())
+    response = post(routes.RESULT_PATH, wrong)
+    if claimed:
+        assert (response.status_code, response.json()) == (409, {'ok': False, 'code': 'claim_mismatch'})
+        assert snapshot() == before and post(routes.RESULT_PATH, held).json() == {'state': 'done'}
+    else:
+        assert snapshot()['state'] == 'expired' and snapshot()['receipt'] is None
+        assert (response.status_code, response.json()) == (410, {'ok': False, 'code': 'request_terminal'})
 
 
 def test_lost_disclosure_access_does_not_erase_or_block_held_receipt(flow):

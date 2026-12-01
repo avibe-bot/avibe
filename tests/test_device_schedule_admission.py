@@ -190,7 +190,7 @@ def test_retirement_search_skips_disposed_history_even_on_empty_pass(flow):
             sql, = (stmt for stmt in traced if stmt.lstrip().upper().startswith('SELECT * FROM CHANNEL_REQUESTS')
                     and 'LIMIT 100' in stmt.upper())
             plan = ' '.join(r[3] for r in db.execute('EXPLAIN QUERY PLAN ' + sql))
-            assert 'SEARCH channel_requests USING INDEX chq_retiring (epoch=?)' in plan, plan
+            assert 'SEARCH channel_requests USING INDEX chq_retiring_mixed (epoch=?)' in plan, plan
             assert 'TEMP B-TREE' not in plan
             assert db.execute('SELECT count(*) FROM channel_requests WHERE ended IS NULL').fetchone()[0] == 0
             assert sum(stmt.startswith('UPDATE channel_requests SET state=') for stmt in set(traced)) == expected
@@ -229,8 +229,8 @@ def test_age_after_candidate_scan_rolls_back_first_lease(flow, monkeypatch):
         assert db.execute('SELECT lease_token FROM channel_requests').fetchone()[0] is None
 
 
-@pytest.mark.parametrize('case', ['absent', 'conflict', 'mismatch'])
-def test_result_refusal_rederived_without_tentative_expiry(flow, monkeypatch, case):
+@pytest.mark.parametrize('case', ['absent', 'conflict', 'mismatch', 'stale_terminal'])
+def test_result_refusal_rechecks_proof_before_disclosure(flow, monkeypatch, case):
     ctx, proof, _, post = flow
     request = create(ctx)
     claim, = post(routes.CLAIM_PATH, POLL).json()['requests']
@@ -238,9 +238,12 @@ def test_result_refusal_rederived_without_tentative_expiry(flow, monkeypatch, ca
     payload['receipt'] = dict(contract=1, requestId=request['id'], operationId=claim['item_id'], kind='alarm',
         state='scheduled', systemIdentifier='fixture', fireAt=claim['args']['fire_at'], timeZone='UTC',
         authorization='authorized', error=None)
-    if case == 'conflict':
+    if case in ('conflict', 'stale_terminal'):
         assert post(routes.RESULT_PATH, payload).json() == {'state':'done'}
-        payload['receipt']['systemIdentifier'] = 'different'
+        if case == 'conflict':
+            payload['receipt']['systemIdentifier'] = 'different'
+        else:
+            payload['lease_token'] = 'X'*43
     elif case == 'absent':
         payload['id'] = payload['receipt']['requestId'] = 'invisible'
     else:
@@ -257,7 +260,7 @@ def test_result_refusal_rederived_without_tentative_expiry(flow, monkeypatch, ca
         return original(private, *args)
     monkeypatch.setattr(service, '_result_evidence', observe)
     response = post(routes.RESULT_PATH, payload)
-    assert states == ['expired', 'waiting_for_device']
+    assert states == ['waiting_for_device', 'waiting_for_device']
     assert (response.status_code, response.json()) == (503, {'ok':False,'code':'instance_eligibility_unavailable'})
     with MobileStore(existing_only=True).transaction(read_only=True) as db:
         assert db.execute('SELECT state FROM channel_requests WHERE id=?', (pending['id'],)).fetchone()[0] == 'waiting_for_device'

@@ -340,6 +340,15 @@ final class AppModel: ObservableObject {
     /// Where the next open of this runtime starts: a reopen after this
     /// device's path choice changed, at the page that changed it.
     private var runtimeStartURL: (runtime: MobileRuntimeContext, identity: Int, url: URL)?
+    /// Whether this process has started its first runtime open yet (`first`
+    /// vs `other` page-load reason).
+    private var hasOpenedFirstRuntime = false
+    /// The page-load reason for the next newly created `WebViewController`.
+    private var runtimeInitialLoadReason: (
+        runtime: MobileRuntimeContext,
+        identity: Int,
+        reason: DirectPathUse.PageLoadReason
+    )?
 
     private let defaults: UserDefaults
     private let controlPlane: MobileControlPlaneConfiguration
@@ -459,11 +468,15 @@ final class AppModel: ObservableObject {
                 timeZone: TimeZone.current.identifier
             )
         },
-        adoption: { [weak self] accountID, instanceID in
-            // Health moves onto the link in its own change (#4510 D7); until
-            // then an instance it is paired with is not linked, and neither
-            // is any while its pairing cannot be read.
+        adoption: { [weak self] accountID, instanceID, origin in
             guard let self else { return .blocked }
+            // Once this App announces the channel, a link adopts Health's
+            // device there (#4510 D7).
+            if self.deviceChannelEnabled, let healthSync = self.healthSync {
+                return healthSync.linkAdoption(accountID: accountID, instanceID: instanceID, origin: origin)
+            }
+            // Before that an instance Health is paired with is not linked,
+            // and neither is any while its pairing cannot be read.
             let identity: HealthDeviceIdentity?
             do { identity = try self.healthCredentials.load() } catch { return .blocked }
             return identity?.accountID == accountID && identity?.instanceID == instanceID ? .blocked : .none
@@ -477,7 +490,11 @@ final class AppModel: ObservableObject {
         client: deviceChannelClient,
         route: { [weak self] origin in
             guard let url = URL(string: origin) else { return .unavailable }
-            return self?.directPathController?.nativeRoute(forInstanceURL: url) ?? .normal
+            let route = self?.directPathController?.nativeRoute(forInstanceURL: url) ?? .normal
+            // The native route is a foreground one: in the background the
+            // listener is closed and its port may be another process's.
+            if case .listener = route, UIApplication.shared.applicationState == .background { return .unavailable }
+            return route
         },
         results: deviceResultStore,
         accountID: { [weak self] in self?.sessionCoordinator.settledAccountID },
@@ -487,7 +504,7 @@ final class AppModel: ObservableObject {
             // A decision can be put in front of the person for this
             // instance now: it is open, in front, and nothing else asks.
             guard let self, UIApplication.shared.applicationState == .active else { return false }
-            return self.openDeviceInstanceID == instanceID && self.pendingSystemSchedule == nil
+            return self.canPresentHealthDecision(instanceID: instanceID)
         },
         manifestBody: { [weak self] in
             DeviceChannelManifest.body(
@@ -497,7 +514,7 @@ final class AppModel: ObservableObject {
                 capabilities: self.map {
                     DeviceChannelManifest.capabilities(
                         schedule: $0.systemScheduleCoordinator.capabilities(),
-                        healthAvailable: HKHealthStore.isHealthDataAvailable()
+                        healthAvailable: $0.healthSync != nil && HKHealthStore.isHealthDataAvailable()
                     )
                 } ?? [:]
             )
@@ -761,6 +778,35 @@ final class AppModel: ObservableObject {
         )
     }
 
+    /// Answers `page.reloadReason` and `page.streamReconnect` for the
+    /// runtime's pages; `nil` without a direct transport.
+    var directPageDiagnosticsProvider: DirectPageDiagnosticsProvider? {
+        guard directPathController != nil else {
+            return nil
+        }
+        return DirectPageDiagnosticsProvider(
+            pageReloadReason: { [weak self] origin, reason in
+                self?.directPathController?.recordPageReloadReason(reason, for: origin)
+            },
+            streamReconnect: { [weak self] origin, reason in
+                self?.directPathController?.recordStreamReconnect(reason, for: origin)
+            }
+        )
+    }
+
+    /// Records every full WebView load of `runtime`'s instance page in the
+    /// same per-minute `DirectPathUse` bucket; `nil` without a direct transport.
+    func directPageLoadRecorder(
+        for runtime: MobileRuntimeContext
+    ) -> ((DirectPathUse.PageLoadReason, Bool) -> Void)? {
+        guard directPathController != nil, let origin = WebOrigin(url: runtime.instance.url) else {
+            return nil
+        }
+        return { [weak self] reason, foreground in
+            self?.directPathController?.recordPageLoad(reason, foreground: foreground, for: origin)
+        }
+    }
+
     /// The path controller's 「仅直连和中继」, once it provides it.
     private var directOnlyControl: DirectOnlyControlling? {
         let controller: AnyObject? = directPathController
@@ -990,7 +1036,171 @@ final class AppModel: ObservableObject {
             deviceRequests.register(SystemScheduleClaimHandler { [weak self] claim, reporter in
                 await self?.carryOutScheduleClaim(claim, reporter: reporter)
             })
+            deviceRequests.register(HealthRequestClaimHandler(
+                health: { [weak self] in self?.healthSync },
+                canPresent: { [weak self] instanceID in self?.canPresentHealthDecision(instanceID: instanceID) ?? false },
+                isInFront: { UIApplication.shared.applicationState == .active },
+                approval: { [weak self] claim, displayID in await self?.askHealthApproval(claim, displayID: displayID) }
+            ))
+            // Health's device moves onto the link of its instance (#4510 D7):
+            // each accepted manifest there names its grant and history.
+            deviceRequests.onManifest = { [weak self] instanceID in
+                Task { await self?.deliverHealthProjection(instanceID: instanceID) }
+            }
+            healthSync?.onChannelManifestDue = { [weak self] in
+                // One manifest for Health's link (in front only): true only
+                // when this very reply was accepted and delivered to Health.
+                guard let self, let healthSync = self.healthSync, let device = healthSync.linkedDevice,
+                      let projection = await self.deviceRequests.refreshedHealth(
+                          accountID: device.accountID, instanceID: device.instanceID
+                      )
+                else {
+                    return false
+                }
+                // True only when Health recorded and applied this reply.
+                return await healthSync.channelManifest(
+                    accountID: device.accountID, instanceID: device.instanceID, origin: projection.link.origin,
+                    link: "\(projection.link.deviceID)#\(projection.link.linkEpoch)",
+                    grantID: projection.grantID, history: projection.history
+                )
+            }
+            healthSync?.onGrantRetired = { [weak self] in
+                guard let self, let device = self.healthSync?.linkedDevice else { return }
+                Task {
+                    // Sent only in front (the loop checks as it sends).
+                    _ = await self.deviceRequests.refreshedHealth(accountID: device.accountID, instanceID: device.instanceID)
+                }
+            }
+            healthSync?.linkTransport = { [weak self] origin, credential in
+                guard let self, let healthSync = self.healthSync, healthSync.isOnLink else { return .legacy }
+                guard let device = healthSync.linkedDevice, device.origin == origin, device.credential == credential,
+                      let accountID = self.sessionCoordinator.settledAccountID, accountID == device.accountID
+                else {
+                    return .unavailable
+                }
+                // Only a link its instance has confirmed (since this launch and
+                // any lapse) carries Health's data. One kept but unconfirmed is
+                // confirmed first: nothing goes until its manifest is answered.
+                guard let link = self.deviceLink.use(accountID: accountID, instanceID: device.instanceID) else {
+                    // Confirmed in the foreground only (one sweep at a time);
+                    // until then a background upload waits.
+                    if UIApplication.shared.applicationState != .background, self.healthLinkConfirmation == nil,
+                       self.deviceLink.confirmationUse(accountID: accountID, instanceID: device.instanceID) != nil {
+                        self.healthLinkConfirmation = Task { [weak self] in
+                            await self?.deviceRequests.manifestChanged()
+                            self?.healthLinkConfirmation = nil
+                        }
+                    }
+                    return .unavailable
+                }
+                // A link's credential goes only to its own address, and only
+                // the link Health accepted (a newer one waits for its own
+                // manifest), never one stopped for an update.
+                guard link.origin == origin, healthSync.adoptedLink == "\(link.deviceID)#\(link.linkEpoch)",
+                      !self.deviceRequests.isStopped(device.instanceID)
+                else {
+                    return .unavailable
+                }
+                // The public address only in the background (the contract's
+                // exception for background uploads); otherwise the instance's
+                // own route, for this exact link.
+                let foreground = UIApplication.shared.applicationState != .background
+                let accepted = "\(link.deviceID)#\(link.linkEpoch)"
+                return .link(HealthLinkTransport(
+                    bearer: link.bearer, foreground: foreground,
+                    authorizes: { [weak self] body in
+                        // Health's own authority for this body's frozen grant
+                        // (current, not retired, nothing held, owed or
+                        // suspended), on this exact link, current and not stopped.
+                        guard let self, let healthSync = self.healthSync, healthSync.isOnLink,
+                              let grant = body["grant_id"] as? String
+                        else {
+                            return false
+                        }
+                        return healthSync.linkAuthorizes(grant: grant) && healthSync.adoptedLink == accepted
+                            && self.deviceLink.isCurrent(link) && !self.deviceRequests.isStopped(link.instanceID)
+                    },
+                    send: { [weak self] body in
+                        await self?.deviceRequests.healthDays(link: link, body: body)
+                    }
+                ))
+            }
+            healthSync?.onLinkRefused = { [weak self] bearer, updateRequired in
+                // A background upload's answer about its exact credential: a
+                // typed refusal retires it, a 426 stops it, as the request loop
+                // does for its own requests.
+                guard let self, let accountID = self.sessionCoordinator.settledAccountID else { return }
+                for link in self.deviceLink.confirmationUses(accountID: accountID) where link.bearer == bearer {
+                    if updateRequired { self.deviceRequests.updateRequired(link) } else { self.deviceLink.linkRefused(link) }
+                }
+            }
         }
+    }
+
+    /// Whether a Health decision (`health.connect`) can be put in front of the
+    /// person for `instanceID` now: that instance is open and in front (its
+    /// page is the one asked for the approval), and no other decision or
+    /// Health alert is up.
+    func canPresentHealthDecision(instanceID: String) -> Bool {
+        UIApplication.shared.applicationState == .active && openDeviceInstanceID == instanceID
+            && pendingSystemSchedule == nil && healthSync?.consentInProgress != true
+            && healthSync?.notice == nil
+    }
+
+    /// How long the page has to give Health's signed approval, at most.
+    private static let healthApprovalSeconds: TimeInterval = 20
+
+    /// Health's signed approval of the decision the sheet showed
+    /// (`display_id`), from the page of the claim's instance (#4510 D7, part
+    /// b): the verified live primary document, the selected instance, the
+    /// settled account and the App in front (as the link methods), the same
+    /// document and navigation generation again when the answer is back, and a
+    /// deadline inside the request's own time. The answer is the page's: only
+    /// exactly `{approval, expires_at}` counts, and it goes nowhere but the
+    /// consent over the link.
+    private func askHealthApproval(_ claim: DeviceRequestClaim, displayID: String) async -> HealthPageAnswer? {
+        guard let url = URL(string: claim.link.origin), let origin = WebOrigin(url: url, requiresHTTPS: false),
+              let request = HealthRequestClaim.request(from: claim),
+              let context = currentDeviceLinkContext(origin: origin),
+              context.accountID == claim.link.accountID, context.instanceID == claim.link.instanceID,
+              deviceLink.isCurrent(claim.link), let controller = runtimeController
+        else {
+            return nil
+        }
+        guard let budget = HealthRequestClaim.approvalBudget(
+            now: Date(), claim: claim, limit: Self.healthApprovalSeconds
+        ) else {
+            return nil
+        }
+        // The page's time ends here, on the wall clock, whatever else ran.
+        let asked = Date()
+        let answer = await controller.askPageForHealthApproval(
+            origin: origin, navigationEpoch: context.document.navigationEpoch,
+            webViewIdentity: context.document.webViewIdentity, id: claim.id, metrics: request.metrics,
+            displayID: displayID, timeout: budget
+        )
+        guard currentDeviceLinkContext(origin: origin) == context, deviceLink.isCurrent(claim.link) else { return nil }
+        let now = Date()
+        guard now.timeIntervalSince(asked) <= budget, now < claim.deadlineAt else { return nil }
+        return HealthPageAnswer.parse(wire: answer, now: now)
+    }
+
+    /// A confirming manifest sweep Health asked for, while it runs.
+    private var healthLinkConfirmation: Task<Void, Never>?
+
+    /// The current grant and history frontier of `instanceID`'s link, to
+    /// Health, rechecked against the link current when it is delivered.
+    private func deliverHealthProjection(instanceID: String) async {
+        guard let healthSync, let accountID = sessionCoordinator.settledAccountID,
+              let projection = deviceRequests.health(accountID: accountID, instanceID: instanceID)
+        else {
+            return
+        }
+        await healthSync.channelManifest(
+            accountID: accountID, instanceID: instanceID, origin: projection.link.origin,
+            link: "\(projection.link.deviceID)#\(projection.link.linkEpoch)",
+            grantID: projection.grantID, history: projection.history
+        )
     }
 
     deinit {
@@ -1284,6 +1494,15 @@ final class AppModel: ObservableObject {
         }
         if systemScheduleCoordinator.requiresRecovery(request, context: context) {
             return await recoverSystemSchedule(request, context: context).jsonObject
+        }
+        // One decision at a time: not while a Health one is up (the channel's).
+        if deviceChannelEnabled, healthSync?.consentInProgress == true {
+            return systemScheduleReceipt(
+                request,
+                state: .failed,
+                code: "confirmation_in_progress",
+                message: "Answer the Health request already shown on this iPhone."
+            ).jsonObject
         }
         let now = systemScheduleNow()
         guard request.expiresAt > now else {
@@ -2381,7 +2600,7 @@ final class AppModel: ObservableObject {
             changed = true
         }
         if changed {
-            return openRuntime(attempt.runtime)
+            return openRuntime(attempt.runtime, loadReason: .user)
         }
         return retryRuntimeOpenAsBefore(attempt)
     }
@@ -2395,7 +2614,7 @@ final class AppModel: ObservableObject {
             holdRetryWhilePortMayBeForeign(.open, of: attempt)
             return false
         }
-        return openRuntime(attempt.runtime)
+        return openRuntime(attempt.runtime, loadReason: .user)
     }
 
     func dismissRuntimeOpenNotice() {
@@ -2451,7 +2670,7 @@ final class AppModel: ObservableObject {
             return false
         }
         runtimeLoadsLiveOnce = attempt.runtime
-        return openRuntime(attempt.runtime)
+        return openRuntime(attempt.runtime, loadReason: .user)
     }
 
     /// Retry from the offline row: the instance opens again (its cached page
@@ -2475,7 +2694,7 @@ final class AppModel: ObservableObject {
             holdRetryWhilePortMayBeForeign(.offlineCachedPage, of: attempt)
             return false
         }
-        guard openRuntime(attempt.runtime) else {
+        guard openRuntime(attempt.runtime, loadReason: .user) else {
             return false
         }
         let runtime = attempt.runtime
@@ -2878,6 +3097,21 @@ final class AppModel: ObservableObject {
                 self.runtimeStartURL = (runtime, self.runtimeIdentity, url)
             }
         }
+    }
+
+    /// The page-load reason for the newly created controller of `runtime`, once.
+    func takeRuntimeInitialLoadReason(
+        for runtime: MobileRuntimeContext
+    ) -> DirectPathUse.PageLoadReason {
+        guard
+            let pending = runtimeInitialLoadReason,
+            pending.runtime == runtime,
+            pending.identity == runtimeIdentity
+        else {
+            return .other
+        }
+        runtimeInitialLoadReason = nil
+        return pending.reason
     }
 
     /// The URL the new controller of `runtime` starts at, once.
@@ -3481,14 +3715,17 @@ final class AppModel: ObservableObject {
                self.runtimeOpenAttempt == nil,
                self.sessionConfirmation == nil
             {
-                self.openRuntime(runtime)
+                self.openRuntime(runtime, loadReason: atTheReturn ? .return : nil)
                 self.settleListedAvailability(runtime, checked: checked)
             }
         }
     }
 
     @discardableResult
-    private func openRuntime(_ runtime: MobileRuntimeContext) -> Bool {
+    private func openRuntime(
+        _ runtime: MobileRuntimeContext,
+        loadReason: DirectPathUse.PageLoadReason? = nil
+    ) -> Bool {
         // The open path asks `keepsSelectedRuntime`: a push update the open
         // itself starts (or any selection-keeping request) does not end it;
         // a reset, a sign-out, an account change, or any other operation
@@ -3535,6 +3772,14 @@ final class AppModel: ObservableObject {
             for: runtime,
             phase: directPathController == nil ? .connecting : .preparingRoute
         )
+        let resolvedLoadReason: DirectPathUse.PageLoadReason
+        if !hasOpenedFirstRuntime {
+            hasOpenedFirstRuntime = true
+            resolvedLoadReason = loadReason ?? .first
+        } else {
+            resolvedLoadReason = loadReason ?? .other
+        }
+        runtimeInitialLoadReason = (runtime, identity, resolvedLoadReason)
         guard let directPathController else {
             route = .browser(runtime)
             return true
@@ -4389,6 +4634,7 @@ final class AppModel: ObservableObject {
         runtimePageCache.removeAll()
         runtimeLoadsLiveOnce = nil
         runtimeStartURL = nil
+        runtimeInitialLoadReason = nil
         // Any account invalidation ends a route-prepare or held open; neither
         // may leave the Native loading surface behind without an attempt.
         retireRuntimeOpenForAccountTransition()

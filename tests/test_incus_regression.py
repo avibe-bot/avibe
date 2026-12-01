@@ -2022,6 +2022,10 @@ def run_fresh_up(
                 inputs[commands[-1]] = input_bytes.decode()
             if fail_on is not None and fail_on in commands[-1]:
                 raise subprocess.CalledProcessError(1, command)
+            if "systemctl show" in commands[-1]:
+                return subprocess.CompletedProcess(
+                    command, 0, stdout="LoadState=loaded\nActiveState=inactive\nSubState=dead\nMainPID=0\n"
+                )
             return subprocess.CompletedProcess(command, 0, stdout="")
 
     for key in incus_regression.required_platform_seed_envs():
@@ -2192,6 +2196,10 @@ def test_prepare_state_reseeds_when_reset_requested(monkeypatch: pytest.MonkeyPa
 
         def run(self, command, *, check=True, **kwargs):
             commands.append(command)
+            if "systemctl show" in " ".join(command):
+                return subprocess.CompletedProcess(
+                    command, 0, stdout="LoadState=loaded\nActiveState=inactive\nSubState=dead\nMainPID=0\n"
+                )
             return subprocess.CompletedProcess(command, 0)
 
     target = incus_regression.RegressionTarget(
@@ -2226,6 +2234,10 @@ def test_prepare_state_reset_all_deletes_target_home_before_copy(monkeypatch: py
 
         def run(self, command, *, check=True, **kwargs):
             commands.append(command)
+            if "systemctl show" in " ".join(command):
+                return subprocess.CompletedProcess(
+                    command, 0, stdout="LoadState=loaded\nActiveState=inactive\nSubState=dead\nMainPID=0\n"
+                )
             return subprocess.CompletedProcess(command, 0)
 
     target = incus_regression.RegressionTarget(
@@ -5586,13 +5598,22 @@ def test_normalize_runtime_config_updates_preserved_backend_paths_host_and_port(
     assert 'ui["setup_port"] = 6123' in joined
 
 
-def test_stop_service_for_update_ignores_missing_service() -> None:
+def test_stop_service_for_update_accepts_missing_service_when_confirmed_not_found() -> None:
     commands = []
 
     class RecordingRunner:
+        dry_run = False
+
         def run(self, command, *, check=True, **kwargs):
             commands.append((command, check))
-            return subprocess.CompletedProcess(command, 0)
+            joined = " ".join(command)
+            if "systemctl stop" in joined:
+                return subprocess.CompletedProcess(command, 5, stdout="", stderr="Unit avibe-regression.service not loaded.")
+            if "systemctl show" in joined:
+                return subprocess.CompletedProcess(
+                    command, 0, stdout="LoadState=not-found\nActiveState=inactive\nSubState=dead\nMainPID=0\n"
+                )
+            return subprocess.CompletedProcess(command, 0, stdout="")
 
     target = incus_regression.RegressionTarget(
         target="master",
@@ -5606,9 +5627,80 @@ def test_stop_service_for_update_ignores_missing_service() -> None:
 
     incus_regression.stop_service_for_update(RecordingRunner(), target, remote=None)
 
-    joined = " ".join(commands[0][0])
-    assert "systemctl stop avibe-regression.service || true" in joined
-    assert commands[0][1] is False
+    stop_cmd = " ".join(commands[0][0])
+    assert "systemctl stop avibe-regression.service" in stop_cmd
+    assert "|| true" not in stop_cmd
+    assert "systemctl show" in " ".join(commands[1][0])
+
+
+@pytest.mark.parametrize(
+    ("stop_rc", "show_rc", "show_stdout"),
+    [
+        (1, 0, "LoadState=loaded\nActiveState=inactive\nMainPID=0\n"),
+        (5, 0, "LoadState=loaded\nActiveState=active\nMainPID=42\n"),
+        (0, 0, "LoadState=loaded\nActiveState=deactivating\nMainPID=42\n"),
+        (0, 1, ""),
+    ],
+    ids=["stop-failed", "exit5-still-loaded", "still-deactivating", "show-failed"],
+)
+def test_stop_service_for_update_fails_closed(stop_rc: int, show_rc: int, show_stdout: str) -> None:
+    class FailingRunner:
+        dry_run = False
+
+        def run(self, command, *, check=True, **kwargs):
+            joined = " ".join(command)
+            if "systemctl stop" in joined:
+                return subprocess.CompletedProcess(command, stop_rc, stdout="", stderr="stop failed")
+            if "systemctl show" in joined:
+                return subprocess.CompletedProcess(command, show_rc, stdout=show_stdout, stderr="show failed")
+            raise AssertionError(f"unexpected command: {joined}")
+
+    target = incus_regression.RegressionTarget(
+        target="master",
+        slug="master",
+        project="avr-master",
+        instance="avibe-master",
+        host_port=15130,
+        ui_host="127.0.0.1",
+        ui_port=5123,
+    )
+
+    with pytest.raises(incus_regression.RegressionError, match=r"avibe-regression\.service.*avibe-master"):
+        incus_regression.stop_service_for_update(FailingRunner(), target, remote=None)
+
+
+@pytest.mark.parametrize("reset_mode", ["config", "all"])
+def test_reset_state_refuses_when_service_not_confirmed_stopped(reset_mode: str) -> None:
+    commands: list[str] = []
+
+    class ActiveServiceRunner:
+        dry_run = False
+
+        def run(self, command, *, check=True, **kwargs):
+            joined = " ".join(command)
+            commands.append(joined)
+            if "systemctl show" in joined:
+                return subprocess.CompletedProcess(
+                    command, 0, stdout="LoadState=loaded\nActiveState=active\nSubState=running\nMainPID=123\n"
+                )
+            raise AssertionError(f"destructive command must not run: {joined}")
+
+    target = incus_regression.RegressionTarget(
+        target="master",
+        slug="master",
+        project="avr-master",
+        instance="avibe-master",
+        host_port=15130,
+        ui_host="127.0.0.1",
+        ui_port=5123,
+    )
+
+    with pytest.raises(incus_regression.RegressionError, match=r"avibe-regression\.service.*avibe-master"):
+        incus_regression.reset_state(ActiveServiceRunner(), target, reset_mode=reset_mode, remote=None)
+
+    assert len(commands) == 1
+    assert "systemctl show" in commands[0]
+    assert not any("rm -rf" in cmd for cmd in commands)
 
 
 def test_migrate_legacy_backend_runtimes_uses_user_owned_layout() -> None:

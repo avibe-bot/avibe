@@ -2,7 +2,7 @@ import { isRetiredAddressResponse, noteRetiredAddressResponse } from './addressR
 import { clearLocalSnapshots, forgetLocalSnapshots } from './localSnapshots';
 import { forgetBootSession } from './bootSession';
 import { wipeLocalStore } from './localStore';
-import { isNativeShell } from './native';
+import { isNativeShell, reportNativePageReloadReason } from './native';
 import { isIosDevice, isStandalonePwa } from './platform';
 
 export const REMOTE_AUTH_REQUIRED_EVENT = 'avibe.remote-auth-required';
@@ -200,5 +200,6 @@ function beginRemoteAuthRecovery(): void {
 
   redirectingForRemoteAuth = true;
   const target = window.location.pathname + window.location.search;
+  reportNativePageReloadReason('login_redirect');
   window.location.assign(remoteLoginPath(target));
 }

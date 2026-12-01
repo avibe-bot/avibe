@@ -1,0 +1,14 @@
+{
+  "payload": {
+    "body": "Open Avibe on iPhone to handle this request.",
+    "device_id": "7df2a31cc48c244bc6e3914e103166ecfec5dff3f7fdc07b716a002a93564ccf",
+    "expires_at": "2026-12-01T12:00:00.000Z",
+    "instance_id": "inst_fixture_001",
+    "kind": "device.request",
+    "link_epoch": "750ac853d220ba33ac1eb72f4280cc10",
+    "operation": "alarm.cancel",
+    "request_id": "dreq_605c9971927ab492cd542f55919bc94a",
+    "tag": "device:dreq_605c9971927ab492cd542f55919bc94a",
+    "title": "Avibe"
+  }
+}

@@ -461,7 +461,7 @@ IDENTITY_PRODUCERS = {'ui-browser-checks', 'windows-control-ipc'}
     'storage/device_registry.py', 'storage/device_account_signout.py', 'storage/device_activity.py',
     'storage/device_health_owner_checks.py',
     'vibe/ui_compat.py', 'vibe/declared_proxy.py', 'vibe/direct_ingress.py', 'vibe/network_position.py', 'vibe/instance_address.py',
-    'config/v2_config.py', 'storage/lock.py', 'storage/db.py', 'storage/models.py',
+    'storage/lock.py', 'storage/db.py', 'storage/models.py',
     'vibe/runtime.py', 'config/atomic_io.py', 'core/agent_core/tools/windows_files.py',
 ])
 def test_interactive_admission_path_alone_requires_both_identity_producers(path):
@@ -477,6 +477,26 @@ def test_unrelated_paths_do_not_admit_identity_by_name(path):
     from scripts.ci_fast_pr import LINUX, selected
 
     assert selected(scope(path)) == (set(), LINUX)
+
+
+@pytest.mark.parametrize('paths', [
+    ('scripts/ci_manifest_guard.py',),
+    ('tests/test_ci_manifest_guard.py',),
+    ('scripts/desktop_gate/tests/fixtures/record_malformed.json',),
+    ('scripts/desktop_gate/tests/fixtures/record_malformed.json', 'scripts/desktop_gate/tests/test_gate_parse.py'),
+    ('scripts/desktop_gate/tests/fixtures/new_case.yaml',),
+])
+def test_manifest_guard_inputs_run_the_named_manifest_job_only(paths):
+    from scripts.ci_fast_pr import LINUX, selected
+
+    assert selected(scope(*paths)) == ({'shared'}, LINUX | {'manifest-consistency'})
+    assert 'manifest-consistency' in workflow()['jobs']['sensitive-proof']['needs']
+
+
+def test_text_fixtures_beside_desktop_gate_do_not_run_the_manifest_job():
+    from scripts.ci_fast_pr import LINUX, selected
+
+    assert selected(scope('scripts/desktop_gate/tests/fixtures/xattr_quarantine.txt')) == (set(), LINUX)
 
 
 def test_admission_unions_with_other_named_proofs():
@@ -519,7 +539,8 @@ def test_4608_merge_paths_require_real_identity_results_without_marker(tmp_path)
     outputs = dict(line.split('=', 1) for line in output.read_text().splitlines())
     assert outputs['portfolio'] == outputs['sensitive'] == 'true'
     dispatch = json.loads(outputs['dispatch_jobs'])
-    assert {job for job, route in dispatch.items() if route == 'run'} == LINUX | IDENTITY_PRODUCERS
+    snapshot_producers = IDENTITY_PRODUCERS | {'windows-model-hub'}  # config/v2_config.py
+    assert {job for job, route in dispatch.items() if route == 'run'} == LINUX | snapshot_producers
 
     gate = workflow()['jobs']['sensitive-proof']
     assert gate['if'] == (
@@ -537,7 +558,7 @@ def test_4608_merge_paths_require_real_identity_results_without_marker(tmp_path)
                               env={**env, 'NEEDS_JSON': json.dumps(results)})
 
     assert check(needs).returncode == 0
-    for job in IDENTITY_PRODUCERS:
+    for job in snapshot_producers:
         assert job in gate['needs']
         for status in ('skipped', 'failure'):
             bad = check({**needs, job: {'result': status}})
@@ -561,7 +582,119 @@ def test_named_files_and_manual_request_select_real_proofs():
     assert selected(scope('patches/model-hub-engine-channel.json')) == ({'shared'}, LINUX | {'manifest-consistency'})
     assert selected(scope('storage/alembic/versions/new_revision.py'))[1] == LINUX | {'install-upgrade-shards'}
     assert selected(scope('ios/AvibeTests/MobileOnboardingTests.swift', 'ui/thread_bootstrap.ts'))[1] == LINUX | {'ios-shell'}
-    assert selected(scope('.github/request-sensitive-checks.md'))[1] == LINUX | EXTRA
+    marker = '.github/request-sensitive-checks.md'
+    assert selected(scope(marker))[1] == LINUX | EXTRA
+    assert selected(scope(marker, 'config/v2_config.py'))[1] == LINUX | EXTRA | {'windows-model-hub'}
+    assert selected(scope('config/v2_config.py')) == ({'identity', 'windows-config'}, LINUX | IDENTITY_PRODUCERS | {'windows-model-hub'})
+    assert selected(scope('tests/test_config_snapshots.py')) == ({'windows-config'}, LINUX | {'windows-model-hub'})
+
+
+def test_sensitive_request_markers_match_legacy_and_single_level_directory_additively():
+    from scripts.ci_fast_pr import EXTRA, LINUX, PROOFS, selected
+
+    legacy = '.github/request-sensitive-checks.md'
+    scoped = '.github/sensitive-requests/pr-123.md'
+    slugged = '.github/sensitive-requests/fix-auth-race.md'
+    expected_standard = (set(PROOFS), set(LINUX | EXTRA))
+    expected_windows_config = (set(PROOFS) | {'windows-config'}, set(LINUX | EXTRA | {'windows-model-hub'}))
+
+    assert selected(scope(legacy)) == expected_standard
+    assert selected(scope(scoped)) == expected_standard
+    assert selected(scope(slugged)) == expected_standard
+    assert selected(scope('core/unrelated.py', scoped)) == expected_standard
+    assert selected(scope(legacy, scoped)) == expected_standard
+    assert selected(scope(legacy, scoped, slugged)) == expected_standard
+
+    for config_path in ('config/v2_config.py', 'tests/test_config_snapshots.py'):
+        assert selected(scope(legacy, config_path)) == expected_windows_config
+        assert selected(scope(scoped, config_path)) == expected_windows_config
+        assert selected(scope(legacy, scoped, config_path)) == expected_windows_config
+
+
+@pytest.mark.parametrize('path', [
+    '.github/sensitive-requests/sub/pr-123.md',
+    '.github/sensitive-requests/a/b/pr-123.md',
+    '.github/sensitive-requests/pr-123.txt',
+    '.github/sensitive-requests/pr-123.md.bak',
+    '.github/sensitive-requests/pr-123.MD',
+    '.github/sensitive-requests/.md',
+    '.github/sensitive-requests/..md',
+    '.github/sensitive-requests/.hidden.md',
+    '.github/sensitive-requests-extra/pr-123.md',
+    '.github/request-sensitive-checks.md.bak',
+    'docs/.github/sensitive-requests/pr-123.md',
+])
+def test_non_matching_or_nested_sensitive_request_paths_do_not_select_all_proofs(path):
+    from scripts.ci_fast_pr import LINUX, selected
+
+    assert selected(scope(path)) == (set(), LINUX)
+    assert selected(scope(path, 'tests/test_config_snapshots.py')) == (
+        {'windows-config'}, LINUX | {'windows-model-hub'},
+    )
+
+
+def test_base_sensitive_request_files_do_not_trigger_other_prs_and_parallel_files_merge_cleanly(tmp_path):
+    from scripts.ci_fast_pr import EXTRA, LINUX
+    from tests.test_ci_docs_only import commit, make_repo, synthetic_pr, write, writes
+
+    def make_base_repo(path):
+        repo = make_repo(path)
+        write(repo, '.github/request-sensitive-checks.md', 'old request\n')
+        write(repo, '.github/sensitive-requests/pr-999.md', 'another PR request\n')
+        write(repo, 'core/unrelated.py', 'x = 1\n')
+        write(repo, 'tests/test_config_snapshots.py', 'y = 1\n')
+        return repo, commit(repo)
+
+    def run_scope(repo, event, sha, name):
+        payload = tmp_path / f'{name}-event.json'
+        output = tmp_path / f'{name}-scope.out'
+        payload.write_text(json.dumps(event))
+        env = {**os.environ, 'GITHUB_EVENT_NAME': 'pull_request', 'GITHUB_REF': 'refs/pull/1/merge',
+               'GITHUB_EVENT_PATH': str(payload), 'GITHUB_SHA': sha, 'GITHUB_OUTPUT': str(output),
+               'FAST_PR_ENABLED': 'true'}
+        subprocess.run([sys.executable, str(ROOT / 'scripts/ci_scope.py')], cwd=repo, env=env, check=True)
+        outputs = dict(line.split('=', 1) for line in output.read_text().splitlines())
+        dispatch = {k for k, v in json.loads(outputs['dispatch_jobs']).items() if v == 'run'}
+        return outputs, dispatch
+
+    # Ordinary PR: untouched marker files already on base must not select sensitive proofs.
+    repo_ordinary, _ = make_base_repo(tmp_path / 'ordinary')
+    event_ordinary, sha_ordinary = synthetic_pr(repo_ordinary, writes('core/unrelated.py'))
+    out_ordinary, jobs_ordinary = run_scope(repo_ordinary, event_ordinary, sha_ordinary, 'ordinary')
+    assert out_ordinary['portfolio'] == 'true' and out_ordinary['sensitive'] == 'false'
+    assert jobs_ordinary == LINUX
+
+    # Windows-config PR: selects only its own additive windows-config proof, not all EXTRA.
+    repo_win, _ = make_base_repo(tmp_path / 'win-config')
+    event_win, sha_win = synthetic_pr(repo_win, writes('tests/test_config_snapshots.py'))
+    out_win, jobs_win = run_scope(repo_win, event_win, sha_win, 'win-config')
+    assert out_win['portfolio'] == 'true' and out_win['sensitive'] == 'true'
+    assert jobs_win == LINUX | {'windows-model-hub'}
+
+    # Per-PR request file added in this PR's diff selects the full sensitive portfolio.
+    repo_req, _ = make_base_repo(tmp_path / 'requested')
+    event_req, sha_req = synthetic_pr(
+        repo_req,
+        lambda root: (write(root, 'core/unrelated.py', 'x = 2\n'),
+                      write(root, '.github/sensitive-requests/pr-1000.md', 'need native proofs\n')),
+    )
+    out_req, jobs_req = run_scope(repo_req, event_req, sha_req, 'requested')
+    assert out_req['portfolio'] == 'true' and out_req['sensitive'] == 'true'
+    assert jobs_req == LINUX | EXTRA
+
+    # Two parallel branches adding distinct per-PR request files merge without conflict.
+    repo_merge, base = make_base_repo(tmp_path / 'merge-check')
+    subprocess.run(['git', 'checkout', '-q', '-b', 'branch-a', base], cwd=repo_merge, check=True)
+    write(repo_merge, '.github/sensitive-requests/pr-1001.md', 'branch a\n')
+    commit(repo_merge)
+    subprocess.run(['git', 'checkout', '-q', '-b', 'branch-b', base], cwd=repo_merge, check=True)
+    write(repo_merge, '.github/sensitive-requests/pr-1002.md', 'branch b\n')
+    commit(repo_merge)
+    merge_tree = subprocess.run(
+        ['git', 'merge-tree', '--write-tree', 'branch-a', 'branch-b'],
+        cwd=repo_merge, capture_output=True, text=True,
+    )
+    assert merge_tree.returncode == 0, merge_tree.stdout + merge_tree.stderr
 
 
 @pytest.mark.parametrize('path', [
@@ -596,7 +729,7 @@ def test_ui_bundle_inputs_are_built_on_linux_without_the_simulator(path):
 def test_portfolio_aggregate_rejects_missing_cancelled_skipped_or_red(gate):
     from scripts.ci_fast_pr import LINUX, EXTRA, verify
 
-    jobs = LINUX if gate == 'fast-gate' else EXTRA
+    jobs = LINUX if gate == 'fast-gate' else EXTRA | {'windows-model-hub'}
     dispatch = dict.fromkeys(jobs, 'run')
     needs = {name: {'result': 'success'} for name in jobs}
     if gate == 'sensitive-proof':

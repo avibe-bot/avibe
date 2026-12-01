@@ -201,16 +201,17 @@ def try_admitted_sqlite_writer():
         yield conn
 
 
-def dispose_cached_sqlite_engines() -> None:
-    """Dispose process-local cached SQLite engines.
-
-    Production relies on process lifetime cleanup. Tests call this around
-    isolated homes so cached connections never point at a previous test's state.
-    """
+def dispose_cached_sqlite_engines(db_path: Path | None = None) -> None:
+    """Drop idle pools before an offline restore, or all pools when resetting test state."""
     with _cached_engine_lock:
-        engines = list(_cached_engines.values())
-        _cached_engines.clear()
-        _checked_sqlite_paths.clear()
+        if db_path is None:
+            engines = list(_cached_engines.values())
+            _cached_engines.clear()
+            _checked_sqlite_paths.clear()
+        else:
+            path = _resolve_sqlite_path(db_path)
+            engines = [_cached_engines.pop(key) for key in ((path, False), (path, True)) if key in _cached_engines]
+            _checked_sqlite_paths.pop(path, None)
     for engine in engines:
         engine.dispose()
 

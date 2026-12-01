@@ -12,6 +12,7 @@ import {
   isNativeShell,
   nativeAppInfo,
   nativeHapticImpact,
+  nativePageDiagnosticsAvailable,
   nativePushStatusOutcome,
   nativePushSubscribe,
   nativePushUnsubscribeOutcome,
@@ -27,6 +28,8 @@ import {
   openNativeExternal,
   NATIVE_RECONCILE_MAX_SESSIONS,
   reconcileNativeNotifications,
+  reportNativePageReloadReason,
+  reportNativeStreamReconnect,
   setNativeAccountActionAvailable,
   setNativeBadge,
   setNativeOuterScrollLocked,
@@ -633,5 +636,59 @@ describe('iOS Show Safari capability', () => {
     expect(call).toHaveBeenCalledWith('app.openShowInSafari', { sessionId: 'ses1', url: 'https://instance.example/show/ses1/' });
     call.mockRejectedValue({ code: 'forbidden' });
     await expect(openNativeShowInSafari('ses1', 'https://evil.example/')).resolves.toBe(false);
+  });
+});
+
+describe('page diagnostics bridge helpers', () => {
+  it('reports reload reasons and stream reconnects only on phone shells advertising pageDiagnostics', async () => {
+    // Plain browser: no-op.
+    expect(nativePageDiagnosticsAvailable()).toBe(false);
+    expect(reportNativePageReloadReason('upgrade_reload')).toBe(false);
+    expect(reportNativeStreamReconnect('error')).toBe(false);
+
+    // Older phone shell without pageDiagnostics: no-op.
+    const olderCall = installBridge({ capabilities: { app: 1, direct: 3 } });
+    expect(nativePageDiagnosticsAvailable()).toBe(false);
+    expect(reportNativePageReloadReason('login_redirect')).toBe(false);
+    expect(reportNativeStreamReconnect('liveness')).toBe(false);
+    expect(olderCall).not.toHaveBeenCalled();
+
+    // Desktop shell even if it carried the capability: phone-only, so no-op.
+    const desktopCall = installBridge({ platform: 'desktop', capabilities: { direct: 3, pageDiagnostics: 1 } });
+    expect(nativePageDiagnosticsAvailable()).toBe(false);
+    expect(reportNativePageReloadReason('error_reload')).toBe(false);
+    expect(reportNativeStreamReconnect('link_ended')).toBe(false);
+    expect(desktopCall).not.toHaveBeenCalled();
+
+    // Phone shell with pageDiagnostics v1: sends only the fixed reason word.
+    const iosCall = installBridge({ capabilities: { app: 1, direct: 3, pageDiagnostics: 1 } });
+    expect(nativePageDiagnosticsAvailable()).toBe(true);
+    expect(reportNativePageReloadReason('upgrade_reload')).toBe(true);
+    expect(reportNativePageReloadReason('login_redirect')).toBe(true);
+    expect(reportNativePageReloadReason('error_reload')).toBe(true);
+    expect(reportNativeStreamReconnect('link_ended')).toBe(true);
+    expect(reportNativeStreamReconnect('error')).toBe(true);
+    expect(reportNativeStreamReconnect('liveness')).toBe(true);
+    expect(reportNativeStreamReconnect('other')).toBe(true);
+    expect(iosCall.mock.calls).toEqual([
+      ['page.reloadReason', { reason: 'upgrade_reload' }],
+      ['page.reloadReason', { reason: 'login_redirect' }],
+      ['page.reloadReason', { reason: 'error_reload' }],
+      ['page.streamReconnect', { reason: 'link_ended' }],
+      ['page.streamReconnect', { reason: 'error' }],
+      ['page.streamReconnect', { reason: 'liveness' }],
+      ['page.streamReconnect', { reason: 'other' }],
+    ]);
+
+    // A rejected bridge call never throws or surfaces an unhandled rejection.
+    installBridge({
+      capabilities: { pageDiagnostics: 1 },
+      call: vi.fn(async () => {
+        throw { code: 'failed', message: 'gone' };
+      }),
+    });
+    expect(reportNativePageReloadReason('error_reload')).toBe(true);
+    expect(reportNativeStreamReconnect('other')).toBe(true);
+    await Promise.resolve();
   });
 });

@@ -168,7 +168,7 @@ jobs:
 
   sensitive-proof:
     permissions: {contents: read, actions: read}
-    needs: [changes, model-hub-hosted-wire, ui-browser-checks, windows-control-ipc, install-upgrade-shards, windows-install-smoke-runners, desktop-shell, ios-shell, manifest-consistency, unit-tests, install-upgrade-regression, windows-install-smoke]
+    needs: [changes, model-hub-hosted-wire, ui-browser-checks, windows-control-ipc, windows-model-hub, install-upgrade-shards, windows-install-smoke-runners, desktop-shell, ios-shell, manifest-consistency, unit-tests, install-upgrade-regression, windows-install-smoke]
     if: always() && (github.event_name == 'pull_request' || github.event_name == 'merge_group') && (needs.changes.outputs.portfolio != 'true' || needs.changes.outputs.sensitive == 'true')
     runs-on: ubuntu-latest
     steps:
@@ -933,7 +933,7 @@ jobs:
           set -o pipefail
           output="$RUNNER_TEMP/migration-release-guard.log"
           python -m pytest tests/test_migration_release_guard.py tests/test_github_read_retry.py \
-            tests/test_device_health_release_compat.py \
+            tests/test_device_health_release_compat.py tests/test_device_cutover_released.py \
             tests/test_mobile_health_history.py::test_actual_4509_store_roundtrip_when_release_source_is_available -ra | tee "$output"
           # The release-history properties skip themselves when no tags are reachable so
           # the sharded unit job stays green on its shallow checkout. This job is the one

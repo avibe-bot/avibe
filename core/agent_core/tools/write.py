@@ -15,12 +15,14 @@ import stat
 from dataclasses import dataclass
 from typing import Any, Mapping, Optional
 
+from core.live_database_files import LiveDatabaseRead, require_non_database_file
 from core.agent_core.tools.args import ToolInputError, error_result, str_arg, text_result
 from core.agent_core.tools.base import ToolContext, ToolResult, ToolSpec
 from core.agent_core.tools import windows_files
 from core.agent_core.tools.paths import (
     KIND_REASON,
     NotRegularFile,
+    database_refusal,
     file_mutation_lock,
     os_reason,
     resolve_to_cwd,
@@ -72,6 +74,8 @@ class WriteTool:
                 if ctx.cancel.cancelled:
                     return error_result("Operation aborted")
                 await to_thread_joined(write_text, absolute, content)
+            except LiveDatabaseRead as exc:
+                return error_result(database_refusal(exc, 'edit', path))
             except NotReplaceable:
                 return error_result(
                     f"Cannot write {path}: its directory is not writable, so the file cannot be replaced safely."
@@ -98,6 +102,7 @@ def _prepare_target(absolute: str) -> Optional[str]:
     missing target gets its parent directories (also behind a dangling symlink); anything else
     (a directory, FIFO, socket, device, or a file this user cannot write) is left as it is.
     """
+    require_non_database_file(absolute)
     target = os.path.realpath(absolute)
     try:
         kind = target_kind(target)
@@ -175,6 +180,7 @@ def _check_publishable(path: str, target: str, expected: Optional[FileIdentity])
     current = os.path.realpath(path)
     if current != target:
         raise FileChanged()
+    require_non_database_file(current)
     try:
         st = os.stat(current)
     except FileNotFoundError:

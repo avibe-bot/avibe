@@ -306,7 +306,10 @@ def test_lifecycle_release_clears_only_a_pairing_suspension():
     assert len(woke) == 1
 
 
-def test_worker_finishes_authorized_reset_including_private_health_store(reset_host, monkeypatch):
+@pytest.mark.parametrize('channel', [False,True], ids=['released','channel'])
+def test_worker_finishes_authorized_reset_including_private_health_store(reset_host, monkeypatch, channel):
+    from core import device_channel_release
+    monkeypatch.setattr(device_channel_release,'SHIPS_V1',channel)
     from storage import mobile_store
     _, workspace, calls = reset_host
     # Prove the separate mobile database is in the fixture home before writing any values.

@@ -5986,6 +5986,14 @@
       "systemEntryUnavailableTitle": "无法添加到主屏幕或程序坞",
       "systemEntryUnavailableBody": "这里没有可在 Safari 中打开的分享链接。请联系实例所有者，在「远程访问」中连接 Avibe Cloud。",
       "openInBrowser": "在浏览器中打开",
+      "macAppBody": "从程序坞或访达打开这个 Show。",
+      "macAppInstall": "安装为 App",
+      "macAppInstalling": "正在安装…",
+      "macAppInstalled": "已安装",
+      "macAppReveal": "在访达中显示",
+      "macAppInstallFailed": "未能安装应用入口。请在 Avibe 中重新打开这个 Show 后再试。",
+      "macAppOpenFailedTitle": "无法打开这个 Show",
+      "macAppOpenFailedBody": "请确认所属实例可用且你仍有访问权限。在 Avibe 中打开这个 Show，完成登录或重新安装应用入口。",
       "openInBrowserBody": "在默认浏览器中打开此 Show Page；如果不是 Safari，请复制链接到 Safari。"
     },
     "titlePlaceholder": "会话标题",
@@ -8318,7 +8326,8 @@
       "computerUseReady": "已就绪",
       "computerUseNeedsPermission": "需要授权",
       "computerUseUnavailable": "暂时不可用",
-      "healthOff": "没有连接。要用的话，在 iPhone 的 Avibe App 里连接健康。"
+      "healthOff": "没有连接。要用的话，在 iPhone 的 Avibe App 里连接健康。",
+      "healthUpdateRequired": "请在这台 iPhone 上更新并打开一次 Avibe，才能继续同步。"
     },
     "health": {
       "steps": "步数",

@@ -23,6 +23,7 @@ from urllib.parse import unquote
 
 from core.agent_core.tools import windows_files
 from core.agent_core.tools.args import ToolInputError
+from core.live_database_files import LiveDatabaseRead, require_non_database_file
 
 T = TypeVar("T")
 
@@ -221,6 +222,21 @@ class NotRegularFile(OSError):
         self.kind = kind
 
 
+_DATABASE_REFUSALS = {
+    ('state', 'read'): "Cannot read {path}: it is part of Avibe's live database, which file tools do not open; "
+                       "read it with `vibe data query`.",
+    ('state', 'edit'): "Could not edit file: {path}. It is part of Avibe's live database, which file tools do not open.",
+    ('device', 'read'): "Cannot read {path}: it is part of Avibe's private device and Health store, which file tools "
+                        "do not open; use Avibe's device and Health commands.",
+    ('device', 'edit'): "Could not edit file: {path}. It is part of Avibe's private device and Health store, "
+                        "which file tools do not open.",
+}
+
+
+def database_refusal(error: LiveDatabaseRead, operation: Literal['read', 'edit'], path: str) -> str:
+    return _DATABASE_REFUSALS[error.store, operation].format(path=path)
+
+
 def open_regular(path: str, flags: int = os.O_RDONLY) -> int:
     """Open a model-named file once and return the descriptor, which is a regular file.
 
@@ -232,6 +248,7 @@ def open_regular(path: str, flags: int = os.O_RDONLY) -> int:
     On Windows a file is opened for reading shared for delete, as POSIX always shares it, so a job's
     wrapper can still replace the ``tail.log`` the model is told to read (``windows_files``).
     """
+    require_non_database_file(path)
     if os.name == "nt" and flags == os.O_RDONLY:
         fd = windows_files.open_for_reading(path)
     else:

@@ -1131,3 +1131,82 @@ describe('Devices health metric consumers in both languages', () => {
     expect(activity.container.textContent).not.toContain('devices.health.');
   });
 });
+
+describe('DevicesPageView · health update required line', () => {
+  it.each([
+    [
+      'zh',
+      '请在这台 iPhone 上更新并打开一次 Avibe，才能继续同步。',
+      '步数、活动、锻炼和睡眠 · 今天 00:12 同步',
+      '健康',
+      '清空健康数据',
+      '没有连接。要用的话，在 iPhone 的 Avibe App 里连接健康。',
+    ],
+    [
+      'en',
+      'Update Avibe on this iPhone and open it once to keep syncing.',
+      'Steps, activity, workouts, and sleep · synced today at 00:12',
+      'Health',
+      'Clear Health data',
+      'Not connected. To use it, connect Health in the Avibe App on the iPhone.',
+    ],
+  ] as const)('replaces the stale sync line with plain secondary copy when legacy_health_awaiting_adoption is true, and leaves omitted/false verbatim (%s)', async (
+    language, updateLine, syncedLine, healthLabel, clearLabel, offLine,
+  ) => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 10, 30, 12, 0, 0));
+    const syncedAt = new Date(2026, 10, 30, 0, 12, 0).toISOString();
+    await i18n.changeLanguage(language);
+
+    const parsePhone = (healthExtra: Record<string, unknown> = {}) => devicesFromWire({
+      mine: [{
+        id: 'phone',
+        group: 'mine',
+        kind: 'iphone_app',
+        display_name: 'iPhone 15 Pro',
+        app_version: '3.2.8',
+        functions: [
+          { kind: 'notifications', on: true, can_change: true },
+          { kind: 'health', on: true, can_change: true, data: ['steps', 'activity', 'workouts', 'sleep'], syncedAt, ...healthExtra },
+          { kind: 'schedule', on: true, can_change: true },
+        ],
+      }],
+    }).devices;
+
+    // 1. Flag true: replaces the stale sync text with plain muted text, no badge/red/button; switch and clear-link rules unchanged.
+    const flagged = render(<DevicesPageView reach={on} devices={parsePhone({ legacy_health_awaiting_adoption: true })} detail="phone" />);
+    const dialog = screen.getByRole('dialog');
+    const detailNode = within(dialog).getByText(said(updateLine));
+    expect(detailNode.textContent).toBe(updateLine);
+    expect(detailNode.className).toContain('text-muted');
+    expect(detailNode.className).not.toContain('destructive');
+    expect(detailNode.querySelector('button, a')).toBeNull();
+    expect(within(dialog).queryByText(said(syncedLine))).toBeNull();
+    expect(dialog.textContent).not.toContain('00:12');
+    expect(within(dialog).getByRole('switch', { name: healthLabel }).getAttribute('aria-checked')).toBe('true');
+    expect(within(dialog).queryByRole('button', { name: clearLabel })).toBeNull();
+    flagged.unmount();
+
+    // Clear link still follows healthHistory untouched.
+    const withHistory = render(<DevicesPageView reach={on} devices={parsePhone({ legacy_health_awaiting_adoption: true })} detail="phone" healthHistory />);
+    expect(within(screen.getByRole('dialog')).getByText(said(updateLine))).toBeTruthy();
+    expect(within(screen.getByRole('dialog')).getByRole('button', { name: clearLabel })).toBeTruthy();
+    withHistory.unmount();
+
+    // 2. Omitted, false, or non-boolean: verbatim match to today's synced line, with zero new copy (never inferred from app_version or syncedAt).
+    for (const extra of [{}, { legacy_health_awaiting_adoption: false }, { legacy_health_awaiting_adoption: 'true' }, { legacy_health_awaiting_adoption: 1 }]) {
+      const normal = render(<DevicesPageView reach={on} devices={parsePhone(extra)} detail="phone" />);
+      const d = screen.getByRole('dialog');
+      expect(within(d).getByText(said(syncedLine)).textContent).toBe(syncedLine);
+      expect(within(d).queryByText(said(updateLine))).toBeNull();
+      normal.unmount();
+    }
+
+    // 3. Disconnected Health (on: false) still shows the off copy even if the flag is set.
+    const off = render(<DevicesPageView reach={on} devices={parsePhone({ on: false, legacy_health_awaiting_adoption: true })} detail="phone" />);
+    const dOff = screen.getByRole('dialog');
+    expect(within(dOff).getByText(said(offLine)).textContent).toBe(offLine);
+    expect(within(dOff).queryByText(said(updateLine))).toBeNull();
+    off.unmount();
+  });
+});

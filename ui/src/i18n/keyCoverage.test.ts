@@ -940,6 +940,8 @@ const NON_KEY_LITERALS = [
   // A native capability key; the shell advertises it beside the method names.
   'c1.share_draft',
   'device.describe',
+  'device.linkChallenge',
+  'device.linkRedeem',
   'direct.handover',
   'direct.measure',
   'direct.preference',
@@ -954,6 +956,8 @@ const NON_KEY_LITERALS = [
   'liveActivity.setting',
   'liveActivity.setSetting',
   'notifications.reconcile',
+  'page.reloadReason',
+  'page.streamReconnect',
   'session.bootstrap',
   'session.logout',
   'session.refresh',

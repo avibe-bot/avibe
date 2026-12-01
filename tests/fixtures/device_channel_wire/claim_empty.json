@@ -1,0 +1,15 @@
+{
+  "request": {
+    "body": {
+      "allow_create": true,
+      "exclude": [],
+      "wait_seconds": 0
+    },
+    "method": "POST",
+    "path": "/api/device/v1/requests/claim"
+  },
+  "response": {
+    "requests": []
+  },
+  "status": 200
+}

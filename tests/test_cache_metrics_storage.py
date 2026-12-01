@@ -171,6 +171,8 @@ def test_receipt_only_uploads_do_not_change_report_or_legacy_clock(state_db):
             _response(conn, f'm-{i}', f'2026-10-01T00:00:0{i}Z', cache=None, usage={'input_tokens': 100}, context_seq=i+1)
     expected = summary()
     assert expected['requests'] == 2
+    legacy_route, = expected['routes']
+    assert legacy_route['temperatures']['unknown']['requests'] == legacy_route['timestamp_inferred_requests'] == 2
     with sqlite3.connect(state_db) as conn:
         for i, kind in enumerate(('subscription', 'relay_key')):
             _audit_fixture(conn, f'bot-{i}', 'bot_handle_request', {'version': 1, 'successful_wires': [
@@ -353,6 +355,16 @@ def test_partial_prefix_expectations_are_not_called_provider_misses() -> None:
         )
     )
     assert facts["classification"] == "estimated_miss"
+
+
+def test_optional_break_detail_is_allowlisted_independently_of_the_classification():
+    raw = [{"kind": "route_changed", "dimensions": ["not-a-dimension"], "reason": "private"},
+           {"kind": "tools_changed", "changes": {"added": ["bad/name"]}, "schema": "private"}]
+    facts = json.loads(observation({"version": 1, "started_at": 10, "lifetime_s": 10, "idle_s": 11,
+                                   "previous_input_tokens": 10, "causes": raw}, {"input_tokens": 10},
+                                  "anthropic", "anthropic", "m", None, None, None))
+    assert facts["causes"] == [{"kind": "route_changed"}, {"kind": "tools_changed"}]
+    assert (facts["classification"], facts["temperature"]) == ("active_break", "cold")
 
 
 def test_data_cache_parser_accepts_documented_filters():

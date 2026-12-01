@@ -1,0 +1,31 @@
+{
+  "request": {
+    "body": {
+      "app_version": "1.0.0",
+      "capabilities": {
+        "alarm": "authorized",
+        "health": "available",
+        "reminder": "authorized"
+      },
+      "contract": 1,
+      "os_version": "26.1",
+      "timezone": "UTC"
+    },
+    "method": "PUT",
+    "path": "/api/device/v1/manifest"
+  },
+  "response": {
+    "accepted_at": "2026-11-30T12:00:00+00:00",
+    "device_channel": 1,
+    "device_id": "7df2a31cc48c244bc6e3914e103166ecfec5dff3f7fdc07b716a002a93564ccf",
+    "grant_id": "3a86c1edb2979c3bcd1cd68a6f2d0f64",
+    "history": {
+      "accepted_seq": 1,
+      "complete": true,
+      "from": "2026-11-29",
+      "version": 1
+    },
+    "link_epoch": "750ac853d220ba33ac1eb72f4280cc10"
+  },
+  "status": 200
+}

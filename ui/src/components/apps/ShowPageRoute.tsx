@@ -145,6 +145,7 @@ const MobileShowPage: React.FC<{ sessionId: string }> = ({ sessionId }) => {
             />
             <ShowPageShareControl
               sessionId={sessionId}
+              showRoute={showPagePrivatePath(sessionId)}
               canManageInstance={capabilities.can_manage_instance}
               canPinToDock={capabilities.can_chat}
               onOpenChange={setShareOpen}

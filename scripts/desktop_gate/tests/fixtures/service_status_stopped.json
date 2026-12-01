@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "ok": true,
+  "kind": "service_status",
+  "state": "stopped",
+  "running": false,
+  "pid": null
+}

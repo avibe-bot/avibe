@@ -122,7 +122,7 @@ def test_delayed_contrary_observation_commits_retirement_without_replacing_owner
     def earlier_get(_):
         monkeypatch.setattr(devices, 'live_owner', lambda _: {'id': 'instance', 'owner_subject': 'person'})
         # A newer GET for the recorded owner finishes before this older observation.
-        with devices._live_transaction() as (_, current, _now):
+        with devices._live_transaction() as (_, current, _now, _started):
             assert current.subject == 'person'
         return {'id': 'instance', 'owner_subject': 'other'}
 

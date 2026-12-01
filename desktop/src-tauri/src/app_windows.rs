@@ -1,6 +1,7 @@
 //! The single native owner for standalone Apps. Page input chooses bounded
 //! launch metadata; the published Runtime chooses authority, origin and store.
 use crate::instance_client::{self, AppRuntime};
+use futures_util::{future::BoxFuture, future::Shared, FutureExt};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -92,7 +93,7 @@ fn bounded(value: &str, max: usize) -> bool {
 /// still starts with the request's title until its page names it.
 fn reused_title<'a>(target: &AppWindowTarget, request: &'a Request) -> Option<&'a str> {
     match target {
-        AppWindowTarget::ShowPage(_) => None,
+        AppWindowTarget::ShowPage(_) | AppWindowTarget::SharedShow(_) => None,
         AppWindowTarget::Builtin(_) => request.title.as_deref().filter(|title| !title.trim().is_empty()),
     }
 }
@@ -197,12 +198,14 @@ impl Params {
 pub(crate) enum AppWindowTarget {
     Builtin(&'static str),
     ShowPage(String),
+    SharedShow(String),
 }
 impl AppWindowTarget {
     fn base_label(&self) -> String {
         match self {
             Self::Builtin(id) => format!("{WINDOW_PREFIX}{id}"),
             Self::ShowPage(id) => format!("{WINDOW_PREFIX}show-{}", hex_encode(id.as_bytes())),
+            Self::SharedShow(id) => format!("{WINDOW_PREFIX}share-{}", hex_encode(id.as_bytes())),
         }
     }
 }
@@ -215,6 +218,9 @@ pub(crate) fn parse_target(app: &str, session: Option<&str>) -> Result<AppWindow
         ("library", None) => Ok(AppWindowTarget::Builtin("library")),
         ("models", None) => Ok(AppWindowTarget::Builtin("models")),
         ("showpage", Some(id)) if valid_show_session_id(id.trim()) => Ok(AppWindowTarget::ShowPage(id.trim().into())),
+        ("sharedshow", Some(id)) if valid_show_session_id(id.trim()) => {
+            Ok(AppWindowTarget::SharedShow(id.trim().into()))
+        }
         _ => Err("invalid_app_launch".into()),
     }
 }
@@ -230,6 +236,7 @@ pub(crate) fn target_url(origin: &Url, target: &AppWindowTarget) -> Url {
     match target {
         AppWindowTarget::Builtin(id) => url.set_path(&format!("/apps/{id}")),
         AppWindowTarget::ShowPage(id) => url.set_path(&format!("/apps/show/{}", id.replace(':', "%3A"))),
+        AppWindowTarget::SharedShow(id) => url.set_path(&format!("/p/{id}/")),
     }
     url.set_query(Some("standalone=1"));
     url.set_fragment(None);
@@ -315,6 +322,80 @@ impl Document {
 struct Registry {
     documents: BTreeMap<String, Arc<Document>>,
     windows: BTreeMap<String, Arc<AppWindow>>,
+    retired_work: RetiredWork<AppWindow>,
+}
+type CleanupResult = Result<(), String>;
+type CleanupCompletion = Shared<BoxFuture<'static, CleanupResult>>;
+
+/// One detached result owner per physical object. Callers only join it: dropping
+/// a waiter cannot abandon the cache while native cleanup is still running.
+#[derive(Default)]
+struct Cleanup {
+    result: tokio::sync::Mutex<Option<CleanupResult>>,
+    completion: OnceLock<CleanupCompletion>,
+}
+impl Cleanup {
+    fn succeeded(&self) -> bool {
+        self.result
+            .try_lock()
+            .is_ok_and(|result| matches!(*result, Some(Ok(()))))
+    }
+
+    fn start(
+        self: &Arc<Self>,
+        work: impl std::future::Future<Output = CleanupResult> + Send + 'static,
+        settled: impl FnOnce(&CleanupResult) + Send + 'static,
+    ) -> CleanupCompletion {
+        self.completion
+            .get_or_init(|| {
+                let cache = self.clone();
+                let task = tauri::async_runtime::spawn(async move {
+                    let mut cached = cache.result.lock().await;
+                    let result = work.await;
+                    *cached = Some(result.clone());
+                    // Publish before reclamation, so registration racing with
+                    // success cannot reinsert an already reclaimed object.
+                    drop(cached);
+                    settled(&result);
+                    result
+                });
+                async move { task.await.map_err(|error| error.to_string()).and_then(|result| result) }
+                    .boxed()
+                    .shared()
+            })
+            .clone()
+    }
+}
+
+/// Shared discovery, independent of the live label index. Snapshots retain the
+/// exact object and every waiter sees its same completion, including failures.
+struct RetiredWork<T>(Vec<(String, Arc<T>)>);
+impl<T> Default for RetiredWork<T> {
+    fn default() -> Self {
+        Self(Vec::new())
+    }
+}
+impl<T> RetiredWork<T> {
+    fn register(&mut self, label: &str, entry: &Arc<T>, retired: &AtomicBool, cleanup: &Cleanup) {
+        retired.store(true, Ordering::SeqCst);
+        if !cleanup.succeeded() && !self.0.iter().any(|(_, old)| Arc::ptr_eq(old, entry)) {
+            self.0.push((label.to_owned(), entry.clone()));
+        }
+    }
+    fn snapshot(&self) -> Vec<(String, Arc<T>)> {
+        self.0.clone()
+    }
+    fn completed(&mut self, entry: &Arc<T>) {
+        self.0.retain(|(_, old)| !Arc::ptr_eq(old, entry));
+    }
+}
+fn remove_owned<T>(index: &mut BTreeMap<String, Arc<T>>, label: &str, entry: &Arc<T>) -> bool {
+    if index.get(label).is_some_and(|current| Arc::ptr_eq(current, entry)) {
+        index.remove(label);
+        true
+    } else {
+        false
+    }
 }
 #[derive(Default)]
 struct Windows(Mutex<Registry>);
@@ -348,7 +429,7 @@ struct AppWindow {
     retired: AtomicBool,
     /// A close or quit is asking this window's page; one question at a time.
     asking: AtomicBool,
-    cleanup: tokio::sync::Mutex<Option<Result<(), String>>>,
+    cleanup: Arc<Cleanup>,
 }
 #[derive(Clone)]
 struct Source {
@@ -433,6 +514,7 @@ impl Source {
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) struct ShareSource {
     source: Source,
+    system_entry: bool,
     show: Option<String>,
     route: Option<String>,
 }
@@ -447,7 +529,13 @@ impl ShareSource {
         self.route.as_deref()
     }
     pub(crate) fn current(&self) -> bool {
-        self.source.current() && (self.show.is_some() || crate::pet::is_workbench(&self.source.view))
+        self.source.current()
+            && (self.show.is_some()
+                || if self.system_entry {
+                    instance_client::is_current_runtime(&self.source.view)
+                } else {
+                    crate::pet::is_workbench(&self.source.view)
+                })
     }
     /// The same document is still loaded, read without a round trip through
     /// the event loop, so it holds on the main thread inside a WebView call.
@@ -470,14 +558,28 @@ fn is_loopback(origin: &Url) -> bool {
     origin.scheme() == "http" && matches!(origin.host_str(), Some("127.0.0.1" | "[::1]"))
 }
 pub(crate) fn share_source(view: &Webview) -> Option<ShareSource> {
+    capture_show_source(view, false)
+}
+
+/// Installation uses the coordinator's current Runtime receipt, including a
+/// selected remote instance. Outbound sharing retains its loopback-only policy.
+pub(crate) fn entry_source(view: &Webview) -> Option<ShareSource> {
+    capture_show_source(view, true)
+}
+
+fn capture_show_source(view: &Webview, system_entry: bool) -> Option<ShareSource> {
     let source = Source::capture(view)?;
-    if !is_loopback(&source.runtime.origin) {
+    if !system_entry && !is_loopback(&source.runtime.origin) {
         return None;
     }
     let mut route = None;
     let show = match &source.child {
         None => {
-            if !crate::pet::is_workbench(view) {
+            if !(if system_entry {
+                instance_client::is_current_runtime(view)
+            } else {
+                crate::pet::is_workbench(view)
+            }) {
                 return None;
             }
             None
@@ -495,7 +597,12 @@ pub(crate) fn share_source(view: &Webview) -> Option<ShareSource> {
             Some(id.clone())
         }
     };
-    let candidate = ShareSource { source, show, route };
+    let candidate = ShareSource {
+        source,
+        system_entry,
+        show,
+        route,
+    };
     candidate.current().then_some(candidate)
 }
 
@@ -631,6 +738,19 @@ pub(crate) async fn open_legacy(view: &Webview, request: Request) -> Result<(), 
         Status::Opened | Status::Stale => Ok(()),
     }
 }
+/// System launchers must observe stale/failure, rather than treating either as
+/// a successful legacy request or navigating the Workbench as a fallback.
+pub(crate) async fn open_system_entry(
+    view: &Webview,
+    request: Request,
+    receipt: avibe_runtime_host::instance_client::coordinator::ShowReceipt,
+) -> Status {
+    let Some(source) = Source::capture(view) else {
+        return Status::Stale;
+    };
+    let _launch = LAUNCH_LOCK.lock().await;
+    launch_owned(&source, &request, false, Some(receipt)).await
+}
 pub(crate) struct ShowLaunch {
     source: Source,
     request: Request,
@@ -746,7 +866,7 @@ async fn launch_serialized(source: &Source, request: &Request, protocol: bool) -
             return *status;
         }
     }
-    let status = launch_owned(source, request, protocol).await;
+    let status = launch_owned(source, request, protocol, None).await;
     if let Some(id) = &request.request_id {
         let mut outcomes = source.document.outcomes.lock().expect("outcomes");
         if source.document.generation.load(Ordering::SeqCst) == source.generation {
@@ -755,7 +875,12 @@ async fn launch_serialized(source: &Source, request: &Request, protocol: bool) -
     }
     status
 }
-async fn launch_owned(source: &Source, request: &Request, protocol: bool) -> Status {
+async fn launch_owned(
+    source: &Source,
+    request: &Request,
+    protocol: bool,
+    show_receipt: Option<avibe_runtime_host::instance_client::coordinator::ShowReceipt>,
+) -> Status {
     let Ok(target) = request.target(protocol) else {
         return Status::Fallback;
     };
@@ -801,6 +926,9 @@ async fn launch_owned(source: &Source, request: &Request, protocol: bool) -> Sta
         // The destination stays unchanged: repeated Editor/Terminal requests
         // update their consumer without replacing the live document or buffers.
         let _ = window.eval(snapshot_script(&snapshot, true));
+        if let Some(receipt) = show_receipt {
+            return activate_show(source, &window, receipt).await;
+        }
         activate(&window);
         return if source.current() {
             Status::Opened
@@ -840,7 +968,7 @@ async fn launch_owned(source: &Source, request: &Request, protocol: bool) -> Sta
         directory: Mutex::new(directory),
         retired: AtomicBool::new(false),
         asking: AtomicBool::new(false),
-        cleanup: tokio::sync::Mutex::new(None),
+        cleanup: Arc::new(Cleanup::default()),
     });
     registry(app)
         .0
@@ -855,6 +983,11 @@ async fn launch_owned(source: &Source, request: &Request, protocol: bool) -> Sta
     let label_for_nav = label.clone();
     let doc_for_nav = doc.clone();
     let loaded_entry = entry.clone();
+    let ready = Arc::new(tokio::sync::Notify::new());
+    let ready_callback = ready.clone();
+    let expected_url = target_url(&source.runtime.origin, &target);
+    let loaded = Arc::new(AtomicBool::new(false));
+    let loaded_callback = loaded.clone();
     let mut builder =
         WebviewWindowBuilder::new(app, &label, WebviewUrl::External("about:blank".parse().expect("blank")))
             .title(
@@ -878,7 +1011,11 @@ async fn launch_owned(source: &Source, request: &Request, protocol: bool) -> Sta
             .initialization_script(PROTOCOL_SCRIPT)
             // Only a Show window learns it can share and export; `show_share` checks again.
             .initialization_script(if matches!(target, AppWindowTarget::ShowPage(_)) {
-                crate::show_share::show_window_markers()
+                format!(
+                    "{}{}",
+                    crate::show_share::show_window_markers(),
+                    crate::show_entry::marker()
+                )
             } else {
                 String::new()
             })
@@ -897,6 +1034,10 @@ async fn launch_owned(source: &Source, request: &Request, protocol: bool) -> Sta
                 {
                     let snapshot = loaded_entry.snapshot.lock().expect("snapshot").clone();
                     let _ = view.eval(snapshot_script(&snapshot, true));
+                    if event.url() == &expected_url {
+                        loaded_callback.store(true, Ordering::SeqCst);
+                        ready_callback.notify_one();
+                    }
                 }
             });
     // A Show window is named after its Show, as its page names its document.
@@ -938,11 +1079,12 @@ async fn launch_owned(source: &Source, request: &Request, protocol: bool) -> Sta
             // must complete before the caller can take Workbench fallback.
             if let Some(window) = app.get_webview_window(&label) {
                 entry.document.bind(window.as_ref());
-                return discard(app, &label, entry, Status::Fallback).await;
+                return discard(app, &label, entry, Status::Fallback, show_receipt.is_some()).await;
             }
             if app.get_window(&label).is_some() {
-                entry.retired.store(true, Ordering::SeqCst);
-                return Status::Opened;
+                // No WebView/store completion can be established from a
+                // physical handle alone. Keep that exact failure discoverable.
+                return discard(app, &label, entry, Status::Fallback, show_receipt.is_some()).await;
             }
             let reg = registry(app);
             let mut reg = reg.0.lock().expect("app windows");
@@ -1044,7 +1186,7 @@ async fn launch_owned(source: &Source, request: &Request, protocol: bool) -> Sta
         if matches!(event, tauri::WindowEvent::Destroyed) {
             // Destruction is not evidence of cookie erasure. Keep the receipt
             // and directory until the existing retirement operation completes.
-            cleanup_entry.retired.store(true, Ordering::SeqCst);
+            drop(begin_retirement(&cleanup_app, &cleanup_label, &cleanup_entry));
             crate::direct::shell::poke(&cleanup_app);
         }
     });
@@ -1075,21 +1217,44 @@ async fn launch_owned(source: &Source, request: &Request, protocol: bool) -> Sta
             &label,
             entry,
             if current { Status::Fallback } else { Status::Stale },
+            show_receipt.is_some(),
         )
         .await;
     }
     if window.navigate(target_url(&source.runtime.origin, &target)).is_err() {
-        return discard(app, &label, entry, Status::Fallback).await;
+        return discard(app, &label, entry, Status::Fallback, show_receipt.is_some()).await;
     }
     if !source.current() {
-        return discard(app, &label, entry, Status::Stale).await;
+        return discard(app, &label, entry, Status::Stale, show_receipt.is_some()).await;
+    }
+    if let Some(receipt) = show_receipt {
+        // The hidden target must finish its real document navigation before the
+        // coordinator grants the short activation effect. Network is outside it.
+        if !loaded.load(Ordering::SeqCst)
+            && tokio::time::timeout(std::time::Duration::from_secs(30), ready.notified())
+                .await
+                .is_err()
+        {
+            return discard(app, &label, entry, Status::Fallback, show_receipt.is_some()).await;
+        }
+        let status = activate_show(source, &window, receipt).await;
+        return if status == Status::Opened {
+            status
+        } else {
+            discard(app, &label, entry, status, true).await
+        };
     }
     activate(&window);
     Status::Opened
 }
-async fn discard(app: &AppHandle, label: &str, entry: Arc<AppWindow>, status: Status) -> Status {
-    entry.retired.store(true, Ordering::SeqCst);
+async fn discard(app: &AppHandle, label: &str, entry: Arc<AppWindow>, status: Status, strict: bool) -> Status {
     let removed = retire(app, label, &entry).await.is_ok();
+    if !removed && strict {
+        if let Some(client) = app.try_state::<instance_client::Client>() {
+            client.coordinator.show_retirement_failed();
+        }
+        return Status::Fallback;
+    }
     if !removed && status == Status::Fallback {
         Status::Opened
     } else {
@@ -1097,48 +1262,55 @@ async fn discard(app: &AppHandle, label: &str, entry: Arc<AppWindow>, status: St
     }
 }
 async fn retire(app: &AppHandle, label: &str, entry: &Arc<AppWindow>) -> Result<(), String> {
-    entry.retired.store(true, Ordering::SeqCst);
-    let mut cleanup = entry.cleanup.lock().await;
-    if let Some(result) = &*cleanup {
-        return result.clone();
+    begin_retirement(app, label, entry).await
+}
+
+fn begin_retirement(app: &AppHandle, label: &str, entry: &Arc<AppWindow>) -> CleanupCompletion {
+    {
+        let reg = registry(app);
+        let mut reg = reg.0.lock().expect("app windows");
+        reg.retired_work.register(label, entry, &entry.retired, &entry.cleanup);
     }
     let app_owned = app.clone();
     let label_owned = label.to_owned();
     let owned = entry.clone();
-    let result = tokio::task::spawn_blocking(move || {
-        let window = app_owned
-            .get_webview_window(&label_owned)
-            .ok_or("app_window_retirement_unobserved")?;
-        if !owned.document.owns(window.as_ref()) {
-            return Err("app_window_retirement_stale".to_owned());
-        }
-        let _ = window.hide();
-        let erased = if owned.runtime.disposable {
-            crate::instance_store::retire(window.as_ref())
-        } else {
-            crate::instance_store::destroy_completed(window.as_ref())
-        };
-        let destroyed = crate::instance_store::destroy_window_completed(&window);
-        erased.and(destroyed)
-    })
-    .await
-    .map_err(|error| error.to_string())
-    .and_then(|result| result);
-    *cleanup = Some(result.clone());
-    if result.is_ok() {
-        entry.directory.lock().expect("directory").take();
-        let reg = registry(app);
-        let mut reg = reg.0.lock().expect("app windows");
-        if reg
-            .windows
-            .get(label)
-            .is_some_and(|current| Arc::ptr_eq(current, entry))
-        {
-            reg.windows.remove(label);
-            reg.documents.remove(label);
-        }
-    }
-    result
+    let cleanup_app = app.clone();
+    let cleanup_label = label.to_owned();
+    let cleanup_entry = entry.clone();
+    entry.cleanup.start(
+        async move {
+            tokio::task::spawn_blocking(move || {
+                let window = app_owned
+                    .get_webview_window(&label_owned)
+                    .ok_or("app_window_retirement_unobserved")?;
+                if !owned.document.owns(window.as_ref()) {
+                    return Err("app_window_retirement_stale".to_owned());
+                }
+                let _ = window.hide();
+                let erased = if owned.runtime.disposable {
+                    crate::instance_store::retire(window.as_ref())
+                } else {
+                    crate::instance_store::destroy_completed(window.as_ref())
+                };
+                let destroyed = crate::instance_store::destroy_window_completed(&window);
+                erased.and(destroyed)
+            })
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|result| result)
+        },
+        move |result| {
+            if result.is_ok() {
+                cleanup_entry.directory.lock().expect("directory").take();
+                let reg = registry(&cleanup_app);
+                let mut reg = reg.0.lock().expect("app windows");
+                if remove_owned(&mut reg.windows, &cleanup_label, &cleanup_entry) {
+                    remove_owned(&mut reg.documents, &cleanup_label, &cleanup_entry.document);
+                }
+                reg.retired_work.completed(&cleanup_entry);
+            }
+        },
+    )
 }
 #[derive(Debug, Deserialize, PartialEq)]
 struct CloseConfirmation {
@@ -1278,51 +1450,126 @@ where
     true
 }
 pub(crate) fn close_all(app: &AppHandle) {
-    let entries: Vec<_> = registry(app)
-        .0
-        .lock()
-        .expect("app windows")
-        .windows
-        .iter()
-        .map(|(label, entry)| (label.clone(), entry.clone()))
-        .collect();
-    for (label, entry) in entries {
-        entry.retired.store(true, Ordering::SeqCst);
-        if let Some(window) = app.get_webview_window(&label) {
-            let _ = window.hide();
+    let entries = {
+        let reg = registry(app);
+        let mut reg = reg.0.lock().expect("app windows");
+        let entries: Vec<_> = reg
+            .windows
+            .iter()
+            .map(|(label, entry)| (label.clone(), entry.clone()))
+            .collect();
+        // Register the entire batch before releasing the discovery lock. Even
+        // a window already closing belongs to this batch's settlement.
+        for (label, entry) in &entries {
+            reg.retired_work.register(label, entry, &entry.retired, &entry.cleanup);
         }
-        let app = app.clone();
-        tauri::async_runtime::spawn(async move {
-            let _ = retire(&app, &label, &entry).await;
-        });
+        entries
+    };
+    for (label, entry) in entries {
+        if let Some(window) = app.get_webview_window(&label) {
+            if entry.document.owns(window.as_ref()) {
+                let _ = window.hide();
+            }
+        }
+        drop(begin_retirement(app, &label, &entry));
     }
+}
+/// Join exactly the resources invalidation already retired. Never enumerate and
+/// close the currently live windows to manufacture a completion signal.
+pub(crate) async fn settle_retired(app: &AppHandle) -> Result<(), String> {
+    let work = {
+        let reg = registry(app);
+        let registry = reg.0.lock().expect("app windows");
+        registry.retired_work.snapshot()
+    };
+    let mut failure = None;
+    for (label, entry) in work {
+        if let Err(error) = retire(app, &label, &entry).await {
+            failure.get_or_insert(error);
+        }
+    }
+    failure.map_or(Ok(()), Err)
 }
 /// Replacement waits for all of the parent's stores. Failed native completion
 /// stays owned and fails the replacement; no timer or automatic retry erases it.
 pub(crate) async fn close_runtime_completed(app: &AppHandle, parent: &str, physical: u64) -> Result<(), String> {
-    let entries: Vec<_> = registry(app)
-        .0
-        .lock()
-        .expect("app windows")
-        .windows
+    let entries = {
+        let reg = registry(app);
+        let mut reg = reg.0.lock().expect("app windows");
+        let live: Vec<_> = reg
+            .windows
+            .iter()
+            .filter(|(_, entry)| entry.runtime.belongs_to(parent, physical))
+            .map(|(label, entry)| (label.clone(), entry.clone()))
+            .collect();
+        for (label, entry) in &live {
+            reg.retired_work.register(label, entry, &entry.retired, &entry.cleanup);
+        }
+        reg.retired_work
+            .snapshot()
+            .into_iter()
+            .filter(|(_, entry)| entry.runtime.belongs_to(parent, physical))
+            .collect::<Vec<_>>()
+    };
+    // Start the whole batch before yielding to the first completion.
+    let completions: Vec<_> = entries
         .iter()
-        .filter(|(_, entry)| entry.runtime.belongs_to(parent, physical))
-        .map(|(label, entry)| (label.clone(), entry.clone()))
+        .map(|(label, entry)| begin_retirement(app, label, entry))
         .collect();
     let mut result = Ok(());
-    for (label, entry) in entries {
-        if let Err(error) = retire(app, &label, &entry).await {
+    for completion in completions {
+        if let Err(error) = completion.await {
             result = Err(error);
         }
     }
     result
 }
-fn activate(window: &WebviewWindow) {
+async fn activate_show(
+    source: &Source,
+    window: &WebviewWindow,
+    receipt: avibe_runtime_host::instance_client::coordinator::ShowReceipt,
+) -> Status {
+    let app = window.app_handle();
+    let Some(client) = app.try_state::<instance_client::Client>() else {
+        return Status::Stale;
+    };
+    let Some(effect) = client.coordinator.show_effect(receipt) else {
+        return Status::Stale;
+    };
+    if !source.current() {
+        return Status::Stale;
+    }
+    let window = window.clone();
+    let runtime = source.runtime.clone();
+    let handle = app.clone();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    if app
+        .run_on_main_thread(move || {
+            let status = if !effect.current() || !runtime.receipt_current(&handle) {
+                Status::Stale
+            } else if activate(&window) {
+                Status::Opened
+            } else {
+                Status::Fallback
+            };
+            let _ = tx.send(status);
+        })
+        .is_err()
+    {
+        return Status::Fallback;
+    }
+    rx.await.unwrap_or(Status::Fallback)
+}
+fn activate(window: &WebviewWindow) -> bool {
     // OS presentation refusal leaves the same owned result, so it never
     // authorizes a competing Workbench fallback.
-    if window.unminimize().and_then(|_| window.show()).is_ok() {
-        let _ = window.set_focus();
-    }
+    window
+        .unminimize()
+        .and_then(|_| window.show())
+        .and_then(|_| window.set_focus())
+        .is_ok()
+        && window.is_visible().unwrap_or(false)
+        && !window.is_minimized().unwrap_or(true)
 }
 fn default_size(target: &AppWindowTarget) -> (f64, f64) {
     match target {
@@ -1450,6 +1697,157 @@ mod tests {
             assert!(input.target(true).is_err());
         }
     }
+    #[derive(Default)]
+    struct SyntheticWindow {
+        retired: AtomicBool,
+        cleanup: Arc<Cleanup>,
+    }
+
+    fn begin_synthetic(
+        work: &Arc<Mutex<RetiredWork<SyntheticWindow>>>,
+        label: &str,
+        entry: &Arc<SyntheticWindow>,
+        result: impl std::future::Future<Output = CleanupResult> + Send + 'static,
+    ) -> CleanupCompletion {
+        work.lock()
+            .unwrap()
+            .register(label, entry, &entry.retired, &entry.cleanup);
+        let work = work.clone();
+        let entry_owned = entry.clone();
+        entry.cleanup.start(result, move |result| {
+            if result.is_ok() {
+                work.lock().unwrap().completed(&entry_owned);
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn retirement_waiters_share_success_or_failure_without_consuming_discovery() {
+        for result in [Ok(()), Err("native cleanup failed".to_owned())] {
+            let records = Arc::new(Mutex::new(RetiredWork::default()));
+            let entry = Arc::new(SyntheticWindow::default());
+            let calls = Arc::new(AtomicU64::new(0));
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+            let counted = calls.clone();
+            let outcome = result.clone();
+            let first = begin_synthetic(&records, "same-label", &entry, async move {
+                counted.fetch_add(1, Ordering::SeqCst);
+                entered_tx.send(()).unwrap();
+                release_rx.await.unwrap();
+                outcome
+            });
+            entered_rx.await.unwrap();
+            // A user close is in flight before close_all/parent settlement.
+            // Marked-retired objects still register, idempotently by identity.
+            let second = begin_synthetic(&records, "same-label", &entry, async { panic!("cleanup repeated") });
+            let first_snapshot = records.lock().unwrap().snapshot();
+            let second_snapshot = records.lock().unwrap().snapshot();
+            assert_eq!(first_snapshot.len(), 1);
+            assert_eq!(second_snapshot.len(), 1);
+            assert!(Arc::ptr_eq(&first_snapshot[0].1, &second_snapshot[0].1));
+            assert!(first.clone().now_or_never().is_none());
+            assert!(second.clone().now_or_never().is_none());
+            release_tx.send(()).unwrap();
+            assert_eq!(first.await, result);
+            assert_eq!(second.await, result);
+            // Future settlers see a failed result, even after the live label
+            // index is gone. Success has no residual discovery/debt.
+            assert_eq!(records.lock().unwrap().snapshot().len(), usize::from(result.is_err()));
+            assert_eq!(
+                begin_synthetic(&records, "same-label", &entry, async { panic!("cleanup retried") }).await,
+                result
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert_eq!(records.lock().unwrap().snapshot().len(), usize::from(result.is_err()));
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_retirement_waiter_does_not_cancel_result_publication() {
+        let records = Arc::new(Mutex::new(RetiredWork::default()));
+        let entry = Arc::new(SyntheticWindow::default());
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let first = begin_synthetic(&records, "closed", &entry, async move {
+            entered_tx.send(()).unwrap();
+            release_rx.await.unwrap();
+            Err("preserved failure".into())
+        });
+        let cancelled = tokio::spawn(first);
+        entered_rx.await.unwrap();
+        cancelled.abort();
+        assert!(cancelled.await.unwrap_err().is_cancelled());
+        let successor = begin_synthetic(&records, "closed", &entry, async { panic!("cancel restarted cleanup") });
+        assert!(successor.clone().now_or_never().is_none());
+        release_tx.send(()).unwrap();
+        assert_eq!(successor.await, Err("preserved failure".into()));
+        assert_eq!(records.lock().unwrap().snapshot().len(), 1);
+        assert_eq!(
+            entry.cleanup.result.lock().await.as_ref().unwrap(),
+            &Err("preserved failure".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn retirement_identity_survives_label_reuse_and_live_removal() {
+        let records = Arc::new(Mutex::new(RetiredWork::default()));
+        let old = Arc::new(SyntheticWindow::default());
+        let new = Arc::new(SyntheticWindow::default());
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let completion = begin_synthetic(&records, "reused", &old, async move {
+            entered_tx.send(()).unwrap();
+            release_rx.await.unwrap();
+            Ok(())
+        });
+        entered_rx.await.unwrap();
+        let mut live = BTreeMap::from([("reused".to_owned(), old.clone())]);
+        assert!(remove_owned(&mut live, "reused", &old));
+        assert_eq!(records.lock().unwrap().snapshot().len(), 1);
+        live.insert("reused".into(), new.clone());
+        let new_completion = begin_synthetic(&records, "reused", &new, async { Err("new object failure".into()) });
+        assert_eq!(new_completion.await, Err("new object failure".into()));
+        assert_eq!(records.lock().unwrap().snapshot().len(), 2);
+        release_tx.send(()).unwrap();
+        assert_eq!(completion.await, Ok(()));
+        assert!(!remove_owned(&mut live, "reused", &old));
+        assert!(Arc::ptr_eq(live.get("reused").unwrap(), &new));
+        let snapshot = records.lock().unwrap().snapshot();
+        assert_eq!(snapshot.len(), 1);
+        assert!(Arc::ptr_eq(&snapshot[0].1, &new));
+    }
+
+    #[tokio::test]
+    async fn cancellation_does_not_register_but_confirmed_close_owns_missing_window_failure() {
+        let records = Arc::new(Mutex::new(RetiredWork::default()));
+        let entry = Arc::new(SyntheticWindow::default());
+        let asking = AtomicBool::new(false);
+        settle_close(&entry.retired, &asking, async { false }, || async {
+            begin_synthetic(&records, "closed", &entry, async { panic!("cancel retired a window") })
+                .await
+                .unwrap();
+        })
+        .await;
+        assert!(records.lock().unwrap().snapshot().is_empty());
+        assert!(entry.cleanup.completion.get().is_none());
+        settle_close(&entry.retired, &asking, async { true }, || async {
+            let result = begin_synthetic(&records, "closed", &entry, async {
+                Err("app_window_retirement_unobserved".into())
+            })
+            .await;
+            assert_eq!(result, Err("app_window_retirement_unobserved".into()));
+        })
+        .await;
+        // Destroyed / physical-only absence does not fabricate a successful
+        // store cleanup, and another observer joins the original failure.
+        assert_eq!(records.lock().unwrap().snapshot().len(), 1);
+        assert_eq!(
+            begin_synthetic(&records, "closed", &entry, async { Ok(()) }).await,
+            Err("app_window_retirement_unobserved".into())
+        );
+    }
+
     #[tokio::test]
     async fn a_cancelled_close_keeps_the_window_live_and_askable() {
         let (retired, asking) = (AtomicBool::new(false), AtomicBool::new(false));
