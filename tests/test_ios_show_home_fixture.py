@@ -27,10 +27,11 @@ def test_unselected_fixture_does_not_start_anything(tmp_path, monkeypatch):
 @pytest.mark.parametrize("probe_result", ["ok", "timeout", "exception"])
 @pytest.mark.parametrize("failure,shutdown_error,delete_error,stop_error", [
     (failure, None, None, False)
-    for failure in (None, "certificate", "create", "boot", "bootstatus", "trust", "spawn", "readiness", "consumer", "interrupt")
+    for failure in (None, "certificate", "create", "boot", "bootstatus", "trust", "trust_timeout", "spawn", "readiness", "consumer", "interrupt")
 ] + [
     ("bootstatus", "timeout", None, False),
     ("bootstatus", "timeout", "timeout", False),
+    ("trust_timeout", "timeout", "timeout", False),
     ("boot", "error", "error", False),
     ("consumer", None, "error", False),
     ("consumer", "timeout", "error", True),
@@ -51,6 +52,8 @@ def test_selected_fixture_owns_lifecycle_and_cleans_every_exit(
     monkeypatch.setattr(FixtureDiagnostics, "probe", probe)
     primary = (subprocess.TimeoutExpired(["xcrun", "simctl", "bootstatus", OWNED, "-b"], 180)
                if failure == "bootstatus" else RuntimeError(f"{failure} failure"))
+    if failure == "trust_timeout":
+        primary = subprocess.TimeoutExpired(["xcrun", "simctl", "keychain", OWNED, "add-root-cert"], 120)
     if failure == "interrupt":
         primary = None  # The actual installed signal handler creates SystemExit.
 
@@ -82,6 +85,10 @@ def test_selected_fixture_owns_lifecycle_and_cleans_every_exit(
         return OWNED + "\n"
     def run(args, **kwargs):
         calls.append(args)
+        expected_timeout = 30 if args[0] == "openssl" else {
+            "boot": 60, "bootstatus": 180, "keychain": 120, "shutdown": 60, "delete": 60,
+        }[args[2]]
+        assert kwargs["timeout"] == expected_timeout
         if args[0] == "openssl":
             for flag in ("-keyout", "-out"):
                 path = Path(args[args.index(flag) + 1]); path.write_text("synthetic"); files.append(path)
@@ -94,7 +101,7 @@ def test_selected_fixture_owns_lifecycle_and_cleans_every_exit(
                 cleanup_error(kind, args)
         elif ((args[2] == "boot" and failure == "boot")
               or (args[2] == "bootstatus" and failure == "bootstatus")
-              or ("add-root-cert" in args and failure == "trust")):
+              or ("add-root-cert" in args and failure in ("trust", "trust_timeout"))):
             raise primary
     def spawn(args):
         calls.append(args)
@@ -138,6 +145,9 @@ def test_selected_fixture_owns_lifecycle_and_cleans_every_exit(
     else:
         assert not any(call[2] in ("shutdown", "delete") for call in calls if call[0] == "xcrun")
     assert not any("reset" in call for call in calls)
+    trust_calls = [call for call in calls if "add-root-cert" in call]
+    assert len(trust_calls) == (0 if failure in ("certificate", "create", "boot", "bootstatus") else 1)
+    assert all(call[3] == OWNED for call in trust_calls)
     started = failure in (None, "readiness", "consumer", "interrupt")
     assert child.closed == (started and not stop_error)
     assert signal.getsignal(signal.SIGTERM) == original

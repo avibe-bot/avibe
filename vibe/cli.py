@@ -682,7 +682,7 @@ def cmd_skill(args) -> int:
         observation_error = "internal_error"
         try:
             resolved = resolve_skills()
-            entries, next_page = catalog_page(resolved, args.page)
+            entries, next_page = catalog_page(resolved, args.page, include_manual=True)
             pagination = {
                 "page": args.page,
                 "returned": len(entries),
@@ -8510,7 +8510,11 @@ def cmd_data_retention(args):
         if bool(getattr(args, "compact", False)):
             from vibe import runtime
 
-            maintenance.enter_context(runtime.offline_maintenance())
+            try:
+                maintenance.enter_context(runtime.offline_maintenance())
+            except runtime.OfflineMaintenanceUnavailable as exc:
+                print(f"{exc} To run retention online, omit --compact. No retention was performed.", file=sys.stderr)
+                return 1
         ensure_sqlite_state()
         should_run = bool(getattr(args, "run", False)) or bool(getattr(args, "compact", False))
         engine = create_sqlite_engine(read_only=not should_run)

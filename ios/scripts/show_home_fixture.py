@@ -222,7 +222,7 @@ def show_home_env(required, env, temp):
                 diagnostics.call("bootstatus", lambda: subprocess.run(
                     ["xcrun", "simctl", "bootstatus", owned, "-b"], check=True, timeout=180))
                 diagnostics.call("trust", lambda: subprocess.run(
-                    ["xcrun", "simctl", "keychain", owned, "add-root-cert", str(cert)], check=True, timeout=30))
+                    ["xcrun", "simctl", "keychain", owned, "add-root-cert", str(cert)], check=True, timeout=120))
                 proc = subprocess.Popen(["node", "ios/scripts/show_home_fixture.mjs", "--cert", str(cert),
                                          "--key", str(key), "--report", str(ready), "--cache", str(root / "vite")])
                 deadline = time.monotonic() + 60

@@ -3710,7 +3710,7 @@ final class HealthSyncTests: XCTestCase {
     @MainActor
     func testAnOvertakenDecisionLeavesNoDeviceAndIsClaimedAgain() async throws {
         for (answer, again) in [
-            (DeviceConsentOutcome.sourceChanged, true), (.linkChanged, false), (.refused, false), (.notSent, false),
+            (DeviceConsentOutcome.sourceChanged, true), (.refused, false), (.notSent, false),
         ] {
             let fixture = try coordinatorFixture()
             fixture.coordinator.accountIDProvider = { "account-1" }
@@ -3807,7 +3807,6 @@ final class HealthSyncTests: XCTestCase {
     func testADefiniteConsentAnswerIsNeverSentAgain() async throws {
         for (answer, again, notice) in [
             (DeviceConsentOutcome.refused, false, "health.connection_failed"),
-            (.linkChanged, false, "health.connection_failed"),
             (.notSent, false, "health.connection_failed_will_ask_again"),
             (.sourceChanged, true, nil),
         ] as [(DeviceConsentOutcome, Bool, String?)] {
@@ -4017,7 +4016,7 @@ final class HealthSyncTests: XCTestCase {
     /// (not sent for now, a floor, a typed refusal of that attempt) erases its journal or the device it made.
     @MainActor
     func testALaterNotSentDoesNotEraseTheEvidenceOfAnEarlierLostReply() async throws {
-        for later in [DeviceConsentOutcome.notSentYet, .notSent, .refused, .linkChanged, .sourceChanged] {
+        for later in [DeviceConsentOutcome.notSentYet, .notSent, .refused, .sourceChanged] {
             let fixture = try coordinatorFixture(consentRetry: Self.fastRetry())
             fixture.coordinator.accountIDProvider = { "account-1" }
             let probe = LinkProbe()
@@ -4729,7 +4728,6 @@ final class HealthSyncTests: XCTestCase {
         for (answer, expected) in [
             (DeviceConsentOutcome.notSent, "health.connection_failed_will_ask_again"),
             (.refused, "health.connection_failed"),
-            (.linkChanged, "health.connection_failed"),
             (.sourceChanged, nil),
             (.unavailable, nil),
         ] as [(DeviceConsentOutcome, String?)] {

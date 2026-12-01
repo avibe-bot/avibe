@@ -435,6 +435,13 @@ struct DeviceChannelResponse {
     /// The contract's fixed error code, `{ok:false, code}`.
     var errorCode: String? { body?["code"] as? String }
 
+    /// The code of a typed refusal: the fixed envelope exactly, `ok` the JSON
+    /// boolean false and `code` a string.
+    var typedErrorCode: String? {
+        guard let ok = body?["ok"] as? NSNumber, CFGetTypeID(ok) == CFBooleanGetTypeID(), !ok.boolValue else { return nil }
+        return errorCode
+    }
+
     /// The instance's own word that this exact credential is not, and can
     /// no longer become, an active link: unknown to it (401) or revoked
     /// (403), as a typed protocol answer. A bare 401/403, `ineligible`, or a
@@ -457,6 +464,7 @@ enum DeviceChannelErrorCode {
     static let unknownCredential = "unknown_credential"
     static let revoked = "link_revoked"
     static let linkExists = "link_exists"
+    static let linkChanged = "link_changed"
 }
 
 protocol DeviceChannelRequesting {
@@ -1129,6 +1137,11 @@ final class DeviceLinkCoordinator {
             // The instance still holds a link of this iPhone whose bearer is
             // gone: the user signs it out on the instance first.
             outcome = Self.failed("link_exists")
+        case 409 where response.typedErrorCode == DeviceChannelErrorCode.linkChanged:
+            // The link was rotated or replaced between the code and this
+            // redeem: nothing was installed, and the page may start one fresh
+            // attempt.
+            outcome = Self.failed("link_changed")
         case 403, 409:
             outcome = Self.failed("ineligible")
         case 404, 413, 422, 426:

@@ -248,6 +248,8 @@ def test_export_reconstructs_production_text_with_source_for_every_block(monkeyp
             "`vibe skill load -- <name>` or reuse it if already loaded in this conversation."
         ) in production
         assert "Consider whether any available Skills" not in production
+        assert production.count("## Skills") == 1
+        assert 'disable-model-invocation="true"' in production
     else:
         assert "skills-prompt" not in ids
         assert "skills-manual-prompt" not in ids
