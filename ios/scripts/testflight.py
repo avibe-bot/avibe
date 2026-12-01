@@ -605,6 +605,32 @@ def check_health_privacy_declaration(bundle: Path) -> None:
         )
 
 
+NOTIFICATION_SERVICE_LOCALIZATIONS = ("en.lproj", "zh-Hans.lproj")
+NOTIFICATION_SERVICE_REQUIRED_STRING_KEYS = (
+    "AVIBE_PUSH_FALLBACK",
+    "DEVICE_HEALTH_CONNECT_TITLE",
+)
+
+
+def check_notification_service_strings(bundle: Path) -> None:
+    """The notification extension ships both localized string tables with its required keys."""
+    for lproj in NOTIFICATION_SERVICE_LOCALIZATIONS:
+        rel = f"{lproj}/Localizable.strings"
+        strings_path = bundle / lproj / "Localizable.strings"
+        try:
+            table = plistlib.loads(strings_path.read_bytes())
+        except (OSError, plistlib.InvalidFileException, ValueError) as exc:
+            raise TestFlightError(f"{bundle.name} has no readable {rel}") from exc
+        if not isinstance(table, dict):
+            raise TestFlightError(f"{bundle.name}'s {rel} is not a strings table")
+        for key in NOTIFICATION_SERVICE_REQUIRED_STRING_KEYS:
+            value = table.get(key)
+            if not isinstance(value, str) or not value.strip():
+                raise TestFlightError(
+                    f"{bundle.name}'s {rel} must define a non-empty {key}"
+                )
+
+
 def verify_archive(archive: Path, *, build: str) -> dict:
     app = archived_app(archive)
     extensions = archived_extensions(app)
@@ -618,6 +644,7 @@ def verify_archive(archive: Path, *, build: str) -> dict:
     for bundle in (app, *extensions.values()):
         check_privacy_manifest(bundle)
     check_health_privacy_declaration(app)
+    check_notification_service_strings(extensions[NOTIFICATION_SERVICE_BUNDLE_ID])
     bundles = [
         (
             app,
