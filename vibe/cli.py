@@ -14870,11 +14870,11 @@ def _available_alembic_revisions(alembic_versions_dir: Path) -> set[str]:
 
 
 def _current_sqlite_revision() -> str | None:
-    db_path = paths.get_sqlite_state_path().expanduser()
-    if not db_path.exists():
-        return None
+    from contextlib import closing
+
+    db_path = paths.get_sqlite_state_path().expanduser().absolute()
     try:
-        with sqlite3.connect(db_path) as conn:
+        with closing(sqlite3.connect(db_path.as_uri() + '?mode=ro', uri=True)) as conn:
             row = conn.execute("select version_num from alembic_version").fetchone()
     except sqlite3.Error:
         return None

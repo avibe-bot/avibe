@@ -30,6 +30,27 @@ def test_bare_candidate_stops_at_exact_released_parent(tmp_path, requested):
         assert list(conn.iterdump()) == before
 
 
+def test_cli_stamp_inspection_opens_existing_registry_read_only(tmp_path, monkeypatch):
+    from config import paths
+    from vibe import cli
+
+    path = tmp_path / 'stamp #1%.sqlite'
+    monkeypatch.setattr(paths, 'get_sqlite_state_path', lambda: path)
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute('CREATE TABLE alembic_version(version_num TEXT)')
+        db.execute("INSERT INTO alembic_version VALUES ('example')")
+    real_connect = sqlite3.connect
+    def checked(*args, **kwargs):
+        db = real_connect(*args, **kwargs)
+        with pytest.raises(sqlite3.OperationalError, match='readonly'):
+            db.execute('CREATE TABLE forbidden(x)')
+        return db
+    monkeypatch.setattr(cli.sqlite3, 'connect', checked)
+    assert cli._current_sqlite_revision() == 'example'
+    path.unlink()
+    assert cli._current_sqlite_revision() is None and not path.exists()
+
+
 def test_invalid_parent_upgrade_rolls_back_before_parent_stamp(tmp_path):
     db = tmp_path / 'vibe.sqlite'
     graph = ScriptDirectory.from_config(migrations.alembic_config(db))
