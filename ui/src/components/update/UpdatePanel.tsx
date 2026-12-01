@@ -112,6 +112,17 @@ function useStatusCopy(status: UpdatePanelStatus | null, subject: UpdateSubject,
       return { tone: 'info', spin: true, title: t(host ? 'update.status.restartingHost' : 'update.status.restarting') };
     case 'restart-blocked':
       return { tone: 'warning', title: t('update.status.restartBlocked') };
+    case 'cutover-hold': {
+      const restartComputer = status.reason === 'record_conflict' || status.reason === 'partial_cut_record_conflict';
+      return {
+        tone: 'warning',
+        title: restartComputer
+          ? t('update.status.cutoverHoldRestartComputer')
+          : status.label && status.pid
+            ? t('update.status.cutoverHoldNamed', { label: status.label, pid: status.pid })
+            : t('update.status.cutoverHold'),
+      };
+    }
     case 'verifying':
       return { tone: 'info', spin: true, title: t('update.status.verifying') };
     case 'updated':
@@ -201,7 +212,7 @@ function CheckedAt({ model }: { model: UpdatePanelModel }) {
 function StatusNote({ status, copy }: { status: UpdatePanelStatus | null; copy: Copy | null }) {
   return (
     <>
-      {copy && <div role={status?.kind === 'check-failed' || status?.kind === 'update-failed' || status?.kind === 'restart-blocked' ? 'alert' : 'status'} className={cn('flex items-start gap-2 rounded-md border px-3 py-2 text-sm', TONE_CLASS[copy.tone])}>
+      {copy && <div role={status?.kind === 'check-failed' || status?.kind === 'update-failed' || status?.kind === 'restart-blocked' || status?.kind === 'cutover-hold' ? 'alert' : 'status'} className={cn('flex items-start gap-2 rounded-md border px-3 py-2 text-sm', TONE_CLASS[copy.tone])}>
         {copy.spin ? <RefreshCw size={16} className="mt-0.5 shrink-0 animate-spin" />
           : copy.offer ? <ArrowUpCircle size={16} className="mt-0.5 shrink-0" />
           : copy.tone === 'success' ? <Check size={16} className="mt-0.5 shrink-0" />

@@ -449,6 +449,14 @@ class UpdateChecker:
             latest = version_info["latest"]
             current = version_info["current"]
             logger.info(f"Update available: {current} -> {latest}")
+            from vibe.device_update_hold import update_hold_async
+
+            if await update_hold_async() is not None:
+                logger.info(
+                    "Deferring update notification and auto-update for %s while device cutover is pending",
+                    latest,
+                )
+                return
             notify = self.config.notify_admins and self.state.notified_version != latest
             if not (notify or self.config.auto_update):
                 return
@@ -1182,6 +1190,15 @@ class UpdateChecker:
                 text=self._t("update.alreadyInProgress"),
             )
             return
+        from vibe.device_update_hold import format_panel_hold_message, update_hold_async
+
+        if (hold := await update_hold_async()) is not None:
+            await im_client.edit_message(
+                context,
+                message_id,
+                text=format_panel_hold_message(hold, self._lang()),
+            )
+            return
 
         if not target_version:
             version_info = await self._get_version_info_async()
@@ -1207,6 +1224,13 @@ class UpdateChecker:
             platform=platform,
         )
         if not result.get("ok"):
+            if result.get("code") == "update_held_by_cutover" and isinstance(result.get("update_hold"), dict):
+                await im_client.edit_message(
+                    context,
+                    message_id,
+                    text=format_panel_hold_message(result["update_hold"], self._lang()),
+                )
+                return
             # A button for a release that is already installed, or one that cannot be looked up.
             failure = {"no_update": "update.alreadyUpToDate", "update_check_failed": "update.checkFailed"}
             await im_client.edit_message(
@@ -1554,6 +1578,26 @@ async def handle_update_button_click(controller: "Controller", payload: Dict[str
             logger.error(f"Failed to update message: {e}")
         return
 
+    from vibe.device_update_hold import format_panel_hold_message, update_hold_async
+
+    if (hold := await update_hold_async()) is not None:
+        hold_text = format_panel_hold_message(hold, lang)
+        try:
+            await im_client.web_client.chat_update(
+                channel=channel_id,
+                ts=message_id,
+                text=hold_text,
+                blocks=[
+                    {
+                        "type": "section",
+                        "text": {"type": "mrkdwn", "text": hold_text},
+                    }
+                ],
+            )
+        except Exception as e:
+            logger.error(f"Failed to update message: {e}")
+        return
+
     # Update message immediately to acknowledge the click
     try:
         await im_client.web_client.chat_update(
@@ -1604,6 +1648,22 @@ async def _do_update_from_button(controller: "Controller", channel_id: str, mess
                 platform="slack",
             )
             if not result.get("ok"):
+                if result.get("code") == "update_held_by_cutover" and isinstance(result.get("update_hold"), dict):
+                    from vibe.device_update_hold import format_panel_hold_message
+
+                    hold_text = format_panel_hold_message(result["update_hold"], lang)
+                    await im_client.web_client.chat_update(
+                        channel=channel_id,
+                        ts=message_id,
+                        text=hold_text,
+                        blocks=[
+                            {
+                                "type": "section",
+                                "text": {"type": "mrkdwn", "text": hold_text},
+                            }
+                        ],
+                    )
+                    return
                 # Update failed, show error
                 await im_client.web_client.chat_update(
                     channel=channel_id,

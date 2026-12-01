@@ -1,0 +1,120 @@
+"""Single seam for declining later Avibe installs while a device cutover waits.
+
+On an ordinary build (`core.device_channel_release.SHIPS_V1` is False),
+`update_hold()` performs one constant read and returns None.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Mapping
+from typing import Any
+
+RECORD_CONFLICT_REASONS = frozenset({"record_conflict", "partial_cut_record_conflict"})
+
+
+def _readable_label(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    label = value.strip()
+    if not label or label == "command unreadable" or label.endswith(" command unreadable"):
+        return None
+    return label
+
+
+def update_hold() -> dict[str, Any] | None:
+    """Return the active cutover update hold for this home, or None."""
+    from core import device_channel_release
+
+    if not device_channel_release.SHIPS_V1:
+        return None
+
+    from vibe import device_cutover_handoff, runtime
+
+    status = device_cutover_handoff.local_status()
+    if status is None:
+        return None
+    if device_cutover_handoff.cut_state() == "paired":
+        return None
+
+    reason = str(status["reason"])
+    hold: dict[str, Any] = {"reason": reason}
+    blocker = status.get("last_observed_blocker")
+    if reason not in RECORD_CONFLICT_REASONS and isinstance(blocker, Mapping):
+        pid = blocker.get("pid")
+        label = _readable_label(blocker.get("label"))
+        start = blocker.get("start")
+        if (
+            type(pid) is int
+            and pid > 0
+            and label is not None
+            and isinstance(start, str)
+            and start
+            and runtime.process_start_token(pid) == start
+        ):
+            hold["pid"] = pid
+            hold["label"] = label
+    return hold
+
+
+async def update_hold_async() -> dict[str, Any] | None:
+    """Async wrapper for event-loop callers; single constant read when off."""
+    from core import device_channel_release
+
+    if not device_channel_release.SHIPS_V1:
+        return None
+    return await asyncio.to_thread(update_hold)
+
+
+def hold_upgrade_result(hold: Mapping[str, Any], running_version: str | None) -> dict[str, Any]:
+    """Typed upgrade_result payload for an install declined by a waiting cutover."""
+    reason = str(hold["reason"])
+    result: dict[str, Any] = {
+        "state": "update_held_by_cutover",
+        "installed_version": None,
+        "running_version": running_version,
+        "reason": reason,
+    }
+    pid = hold.get("pid")
+    label = _readable_label(hold.get("label"))
+    if reason not in RECORD_CONFLICT_REASONS and type(pid) is int and pid > 0 and label is not None:
+        result["pid"] = pid
+        result["label"] = label
+    return result
+
+
+def format_cli_hold_message(hold: Mapping[str, Any]) -> str:
+    """One-sentence CLI explanation for `vibe upgrade` (English, CLI convention)."""
+    reason = str(hold.get("reason") or "")
+    if reason in RECORD_CONFLICT_REASONS:
+        return (
+            "Avibe did not install the update and changed nothing: it is still finishing "
+            "an earlier update; restart this computer, then run `vibe upgrade` again."
+        )
+    pid = hold.get("pid")
+    label = _readable_label(hold.get("label"))
+    if type(pid) is int and pid > 0 and label is not None:
+        return (
+            "Avibe did not install the update and changed nothing: it is still finishing "
+            f"an earlier update and waiting for {label} (PID {pid}) to exit; quit that program "
+            "if you do not need it, or restart this computer, then run `vibe upgrade` again."
+        )
+    return (
+        "Avibe did not install the update and changed nothing: it is still finishing "
+        "an earlier update; run `vibe restart`, and if this stays, restart this computer, "
+        "then run `vibe upgrade` again."
+    )
+
+
+def format_panel_hold_message(hold: Mapping[str, Any], language: str = "en") -> str:
+    """One-sentence localized explanation for IM 'Update Now' replies and API messages."""
+    from vibe.i18n import t as i18n_t
+
+    reason = str(hold.get("reason") or "")
+    if reason in RECORD_CONFLICT_REASONS:
+        return i18n_t("update.cutoverHoldRestartComputer", language)
+    pid = hold.get("pid")
+    label = _readable_label(hold.get("label"))
+    if type(pid) is int and pid > 0 and label is not None:
+        return i18n_t("update.cutoverHoldNamed", language, label=label, pid=pid)
+    return i18n_t("update.cutoverHold", language)

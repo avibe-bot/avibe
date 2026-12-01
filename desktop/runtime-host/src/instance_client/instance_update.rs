@@ -481,6 +481,28 @@ fn install(v: &Value) -> Result<Value, ClientError> {
         "started_at": field(v, "started_at", date)?,
     }))
 }
+fn update_hold(v: &Value) -> Result<Value, ClientError> {
+    if v.is_null() {
+        return Ok(Value::Null);
+    }
+    let object = v.as_object().ok_or_else(invalid)?;
+    let reason = object
+        .get("reason")
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty() && value.len() <= 128)
+        .ok_or_else(invalid)?;
+    let mut out = Map::new();
+    out.insert("reason".into(), json!(reason));
+    if let (Some(pid), Some(label)) = (
+        object.get("pid").and_then(Value::as_u64).filter(|&pid| pid > 0 && pid <= u32::MAX as u64),
+        object.get("label").and_then(Value::as_str).filter(|value| !value.trim().is_empty() && value.len() <= 128),
+    ) {
+        out.insert("pid".into(), json!(pid));
+        out.insert("label".into(), json!(label));
+    }
+    Ok(Value::Object(out))
+}
+
 /// Only the kind: a revision or a dirty tree is the instance's business.
 fn build(v: &Value) -> Result<Value, ClientError> {
     Ok(json!({"kind": field(v, "kind", |v| one(v, &["package", "source"]))?}))
@@ -525,6 +547,7 @@ pub fn snapshot(v: &Value) -> Result<Value, ClientError> {
             "remote_request" => remote_request(value)?,
             "control_request" => control_request(value)?,
             "install" => install(value)?,
+            "update_hold" => update_hold(value)?,
             "build" => build(value)?,
             _ => continue,
         };

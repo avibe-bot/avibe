@@ -193,3 +193,43 @@ it('shows approved restart-blocked copy with a single Restart button in en and z
   expect(screen.getByText(en.update.failure.install.title)).toBeTruthy();
   expect(screen.getByRole('button', { name: en.update.action.retry })).toBeTruthy();
 });
+
+it('renders cutover-hold in en and zh for named process, unnamed, and record_conflict with no Update button', async () => {
+  const update = vi.fn();
+  const restart = vi.fn();
+  const named = { reason: 'waiting_for_previous_service', pid: 4242, label: 'python main.py' };
+
+  render(<I18nextProvider i18n={i18n}>
+    <UpdatePanel model={instance({ update_hold: named })} actions={{ update: { run: update }, restart: { run: restart } }} />
+  </I18nextProvider>);
+  expect(screen.getByRole('alert').textContent).toContain('python main.py (PID 4242)');
+  expect(screen.queryByRole('button', { name: en.update.action.update })).toBeNull();
+  expect(screen.queryByRole('button', { name: en.common.restart })).toBeNull();
+  cleanup();
+
+  render(<I18nextProvider i18n={i18n}>
+    <UpdatePanel model={instance({ update_hold: { reason: 'coverage_unknown' } })} actions={{ update: { run: update } }} />
+  </I18nextProvider>);
+  expect(screen.getByRole('alert').textContent).toContain('restart Avibe, and if this stays, restart the computer running it');
+  expect(screen.queryByRole('button', { name: en.update.action.update })).toBeNull();
+  cleanup();
+
+  render(<I18nextProvider i18n={i18n}>
+    <UpdatePanel model={instance({ update_hold: { reason: 'record_conflict' } })} actions={{ update: { run: update } }} />
+  </I18nextProvider>);
+  expect(screen.getByRole('alert').textContent).toContain('restart the computer running Avibe, then update again');
+  expect(screen.queryByRole('button', { name: en.update.action.update })).toBeNull();
+  cleanup();
+
+  await i18n.changeLanguage('zh');
+  try {
+    render(<I18nextProvider i18n={i18n}>
+      <UpdatePanel model={instance({ update_hold: named })} actions={{ update: { run: update } }} />
+    </I18nextProvider>);
+    expect(screen.getByRole('alert').textContent).toContain('python main.py（进程 4242）');
+    expect(screen.queryByRole('button', { name: zh.update.action.update })).toBeNull();
+  } finally {
+    await i18n.changeLanguage('en');
+    cleanup();
+  }
+});

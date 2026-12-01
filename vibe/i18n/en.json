@@ -655,7 +655,10 @@
     "availableDiscord": "🚀 **Avibe Update Available**\n\nUpdate from {current} → {latestLink}",
     "availableMarkdown": "🚀 Avibe Update Available\n\nUpdate from {current} → {latestLink}",
     "availableText": "🚀 Avibe Update Available\n\nUpdate from {current} → {latestLink}",
-    "actionUpdateNow": "Update Now"
+    "actionUpdateNow": "Update Now",
+    "cutoverHoldNamed": "The update was not installed because Avibe is still finishing an earlier one, which is waiting for {label} (PID {pid}) to exit; on the computer running Avibe, quit that program if you do not need it, or restart that computer, then choose Update Now again.",
+    "cutoverHold": "The update was not installed because Avibe is still finishing an earlier one; restart Avibe, and if this stays, restart the computer running it, then choose Update Now again.",
+    "cutoverHoldRestartComputer": "The update was not installed because Avibe is still finishing an earlier one; restart the computer running Avibe, then choose Update Now again."
   },
   "discord": {
     "settingsSubtitle": "Adjust message visibility, mention behavior, and language.",
