@@ -23,6 +23,7 @@ PENDING = ("waiting_for_device", "waiting_for_user")
 LEASE_SECONDS = 60
 _WORK_SCOPE = 'epoch=? AND device_id=? AND instance_id=? AND subject=?'
 _WORK_KEY = 'id=? AND ' + _WORK_SCOPE
+_ENSURE_ORDER = "CASE state WHEN 'set' THEN 0 WHEN 'pending' THEN 1 ELSE 2 END,id"
 _RETIRING = "(ended IS NULL OR continuation IN ('pending','claimed'))"
 _RETIRE_BATCH = 'SELECT * FROM channel_requests WHERE epoch=? AND ' + _RETIRING + ' LIMIT 100'
 SCHEMA = """
@@ -101,7 +102,8 @@ def install(store: MobileStore) -> str:
             db.execute('DROP INDEX IF EXISTS chi_origin')
         db.execute("CREATE UNIQUE INDEX IF NOT EXISTS chi_origin ON channel_items(origin_intent) "
                    "WHERE legacy_identifier IS NULL AND origin_intent IS NOT NULL AND state IN ('pending','set','unknown','canceling')")
-        db.execute("CREATE INDEX IF NOT EXISTS chi_ensure ON channel_items(origin_intent) WHERE state!='absent'")
+        db.execute(f"CREATE INDEX IF NOT EXISTS chi_ensure_ranked ON channel_items(origin_intent,{_ENSURE_ORDER}) "
+                   "WHERE state!='absent'")
         db.execute('CREATE INDEX IF NOT EXISTS chq_collect ON channel_requests(collect_at,id) WHERE collect_at IS NOT NULL')
         install_mixed_queue_objects(db)
         db.execute('INSERT OR IGNORE INTO channel_identity VALUES (1,?)', (secrets.token_hex(16),))
@@ -495,7 +497,7 @@ def _create_decision(db, target, operation, args, session, now):
     dedup = request_dedup(target, operation, args, session)
     if managed:
         match = next(_rows(db, "SELECT * FROM channel_items WHERE origin_intent=? AND state!='absent' "
-                           "ORDER BY CASE state WHEN 'set' THEN 0 WHEN 'pending' THEN 1 ELSE 2 END,id LIMIT 1", (dedup,)), None)
+                           f"ORDER BY {_ENSURE_ORDER} LIMIT 1", (dedup,)), None)
         if match:
             _need(all(match[k] == v for k, v in _target_fields(target).items()) and match['origin_session'] == session and
                   match['capability'] == operation.partition('.')[0] and json.loads(match['args']) == args)
