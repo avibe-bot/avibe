@@ -10013,6 +10013,57 @@ def _device_health_access(viewer, *, clearing=False):
         yield live, conn, identity
 
 
+@contextmanager
+def _paired_device_catalog(viewer, *, write=False, require_health=False):
+    """Bind the signed viewer, account and verified storage to this one catalog operation."""
+    import sqlite3
+    from config.v2_config import config_file_lock
+    from contextlib import nullcontext
+    from sqlalchemy.exc import SQLAlchemyError
+    from core.mobile_health_contract import MobileError
+    from core.handlers.mobile_health import live_owner
+    from storage.device_channel_registry import settings_writer
+    from storage.device_cutover import CutoverNotReady, open_paired_source
+    from storage.device_functions import DeviceError
+    from core.handlers.devices import _preflight_read
+    try:
+        with _device_health_access(viewer) as (context, reg, identity):
+            allowed = bool(viewer[2] and context.is_instance_owner)
+            scoped_viewer = viewer[0],viewer[1],allowed,viewer[3]
+            if reg is None:
+                from core.handlers.devices import _scope
+                from vibe.binding_admission import reset_in_progress
+                config = _load_remote_access_config()
+                expected = _scope(config)
+                if allowed:
+                    try:
+                        identity = live_owner(config)
+                    except MobileError:
+                        if require_health:
+                            raise
+                        identity = {}
+                    if identity and identity['id'] != expected[0]:
+                        raise DeviceError('device_access_forbidden',403)
+            if require_health and not (allowed and identity and identity.get('owner_subject')):
+                raise DeviceError('device_access_forbidden',403)
+            transaction = nullcontext(reg) if reg is not None else settings_writer() if write else _preflight_read()
+            with (config_file_lock() if reg is None else nullcontext()), transaction as conn:
+                if reg is None and (reset_in_progress() or _scope(_load_remote_access_config()) != expected
+                                    or _device_viewer() != viewer):
+                    raise DeviceError('device_access_forbidden',403)
+                instance = expected[0] if reg is None else context.instance_id
+                owner_email = ((identity or {}).get('owner') if reg is None else context.email) if allowed else None
+                scope = instance, (owner_email or '').casefold() or None
+                health = identity if allowed and identity and identity.get('owner_subject') else {}
+                yield conn, scoped_viewer, health, open_paired_source(conn), scope
+    except SQLAlchemyError:
+        raise DeviceError('device_access_forbidden',403) from None
+    except (OSError, sqlite3.Error, CutoverNotReady):
+        raise DeviceError('private_storage_unavailable',503) from None
+    except MobileError as exc:
+        raise DeviceError(exc.code, exc.status) from None
+
+
 def _device_health_identity(viewer):
     """Verify Health separately from the unchanged general device permissions."""
     from core.handlers.mobile_health import current_identity, context_is_owner
@@ -10321,6 +10372,7 @@ async def device_health_clear(starlette_request: FastAPIRequest):
         from core.mobile_health_authority import admitted_health_command
         from core.mobile_health_contract import MobileError
         from storage.device_functions import DeviceError
+        from storage.device_cutover_admission import CutoverNotReady
         from storage.mobile_store import MobileStore, existing_mobile_store_path, publish_mobile_schedule_changed
 
         viewer = _device_viewer()
@@ -10330,13 +10382,16 @@ async def device_health_clear(starlette_request: FastAPIRequest):
                 from storage import device_health_retirement as retire
                 from storage.device_channel_registry import settings_writer
                 from core.handlers.device_health_transaction import changed
+                from storage.device_cutover import open_paired_source
+                def begin(reg):
+                    return retire.begin_erase(reg,caller='devices',source=retire.paired(reg,open_paired_source))
                 with _device_health_access(viewer, clearing=True) as (context, reg, _), admitted_health_command(context):
                     if reg is None:
                         with settings_writer() as reg:
-                            intent = retire.begin_erase(reg,caller='devices')
+                            intent = begin(reg)
                     else:
-                        intent = retire.begin_erase(reg,caller='devices')
-                retire.finish_erase(intent)
+                        intent = begin(reg)
+                retire.finish_erase(intent,open_source=open_paired_source)
                 changed()
                 return {'ok':True, 'purged':True}
             with _device_health_access(viewer, clearing=True) as (context, _, _), admitted_health_command(context):
@@ -10355,7 +10410,7 @@ async def device_health_clear(starlette_request: FastAPIRequest):
         except SQLAlchemyError:
             # An unreadable registry cannot prove the original SID / binding is still current.
             return jsonify({'error': 'device_access_forbidden'}), 403
-        except (OSError, sqlite3.Error):
+        except (OSError, sqlite3.Error, CutoverNotReady):
             return jsonify({'error': 'private_storage_unavailable'}), 503
         response = jsonify(result)
         response.headers['Cache-Control'] = 'no-store'
@@ -10370,28 +10425,54 @@ async def device_health_clear(starlette_request: FastAPIRequest):
 @app.route('/api/devices/<device_id>/health/revoke', methods=['POST'])
 @app.route('/api/devices/unlinked-health/<device_id>/revoke', methods=['POST'])
 def device_function(device_id):
+    import sqlite3
     from storage import device_catalog
     from storage.db import get_cached_sqlite_engine
     from storage.device_functions import DeviceError
     viewer = _device_viewer()
     if not viewer or not viewer[0]:
         return jsonify({'error':'device_access_forbidden'}),403
-    scope = _device_owner_scope(viewer)
-    health_identity = _device_health_identity(viewer)
+    if not device_channel_release.SHIPS_V1:
+        scope = _device_owner_scope(viewer)
+        health_identity = _device_health_identity(viewer)
+    else:
+        health_identity = {}
     if request.method=='PUT' and (not isinstance(request.json,dict) or set(request.json)!={'on'} or type(request.json['on']) is not bool):
         return jsonify({'error':'invalid_device_function'}),400
     kind = 'unlinkedHealth' if request.path.startswith('/api/devices/unlinked-health/') else request.path.split('/')[4]
     try:
         channel_writer = request.method != 'GET' and device_channel_release.SHIPS_V1
-        from contextlib import nullcontext
-        from config.v2_config import config_file_lock
-        channel_health = channel_writer and kind in ('health','unlinkedHealth')
+        if device_channel_release.SHIPS_V1 and kind in ('health','unlinkedHealth'):
+            from storage import device_health_retirement as retire
+            from storage.device_cutover import CutoverNotReady, open_paired_source
+            from core.mobile_health_contract import MobileError
+            from core.handlers.device_health_transaction import changed
+            with _paired_device_catalog(viewer, write=channel_writer, require_health=True) as (conn, viewer, identity, source, scope):
+                now = int(time.time())
+                if not channel_writer:
+                    rows,_,_ = device_catalog.snapshot(conn,viewer,*scope,now,health_identity=identity,paired_store=source.existing_store())
+                    feature = next((f for f in rows.get(device_id,{}).get('functions',[]) if f['kind']=='health'),None)
+                    if feature is None:
+                        raise DeviceError('device_not_found',404)
+                    return jsonify({'function':feature})
+                result = device_catalog.change(conn,viewer,*scope,device_id,kind,False,now,health_identity=identity,source=source)
+                obligation = retire.pending_withdrawal(conn)
+            try:
+                retire.finish_withdrawal(obligation,open_source=open_paired_source)
+            except (OSError, sqlite3.Error, CutoverNotReady):
+                raise DeviceError('private_storage_unavailable',503) from None
+            except MobileError as exc:
+                raise DeviceError(exc.code,exc.status) from None
+            finally:
+                changed()
+            return jsonify(result)
         if channel_writer:
+            scope = _device_owner_scope(viewer)
             from storage.device_channel_registry import settings_writer
             transaction = settings_writer()
         else:
             transaction = get_cached_sqlite_engine().begin()
-        with (config_file_lock() if channel_health else nullcontext()), transaction as conn:
+        with transaction as conn:
             now = int(time.time())
             if not channel_writer:
                 conn.exec_driver_sql('BEGIN' if request.method=='GET' else 'BEGIN IMMEDIATE')
@@ -10403,18 +10484,6 @@ def device_function(device_id):
                 result = {'function':feature}
             else:
                 result = device_catalog.change(conn,viewer,*scope,device_id,kind,request.json['on'] if request.method=='PUT' else False,now,health_identity=health_identity)
-                if channel_health:
-                    from storage import device_health_retirement as retire
-                    obligation = retire.pending_withdrawal(conn)
-        if channel_health:
-            from core.handlers.device_health_transaction import changed
-            from core.mobile_health_contract import MobileError
-            try:
-                retire.finish_withdrawal(obligation)
-            except MobileError as exc:
-                raise DeviceError(exc.code, exc.status) from None
-            finally:
-                changed()
         return jsonify(result)
     except DeviceError as exc:
         return jsonify({'error':exc.code}),exc.status
@@ -10433,12 +10502,19 @@ def device_activity_list(device_id=None):
         limit = int(request.args.get('limit','25'))
     except ValueError:
         return jsonify({'error':'invalid_activity_limit'}),400
-    health_identity = _device_health_identity(viewer)
+    if not device_channel_release.SHIPS_V1:
+        health_identity = _device_health_identity(viewer)
     try:
-        with get_cached_sqlite_engine().connect() as conn:
-            conn.exec_driver_sql('BEGIN')
-            result = device_activity_feed.list_page(conn,viewer,_request_authorization_context(),*_device_owner_scope(viewer),
-                limit=limit,raw_cursor=request.args.get('cursor'),device=device_id or request.args.get('device_id'),health_only=device_id is not None,health_identity=health_identity)
+        options = dict(limit=limit,raw_cursor=request.args.get('cursor'),device=device_id or request.args.get('device_id'),health_only=device_id is not None)
+        if device_channel_release.SHIPS_V1:
+            with _paired_device_catalog(viewer,require_health=device_id is not None) as (conn, viewer, identity, source, scope):
+                result = device_activity_feed.list_page(conn,viewer,_request_authorization_context(),*scope,
+                                                        health_identity=identity,source=source,**options)
+        else:
+            with get_cached_sqlite_engine().connect() as conn:
+                conn.exec_driver_sql('BEGIN')
+                result = device_activity_feed.list_page(conn,viewer,_request_authorization_context(),*_device_owner_scope(viewer),
+                                                        health_identity=health_identity,**options)
         response = jsonify(result)
         response.headers['Cache-Control']='no-store'
         return response
@@ -10513,8 +10589,12 @@ def device_sign_out(device_id=None):
         context = _request_authorization_context()
         delegate = bool(binding and owner and (not caller or context.instance_access_source == 'owner'))
         retired_channel_devices = set() if device_channel_release.SHIPS_V1 else None
+        selection = {}
+        if retired_channel_devices is not None:
+            from storage.device_cutover import open_paired_source
+            selection['open_source'] = open_paired_source
         ids, count, results, deferred = device_registry.sign_out(binding, subject, owner=owner, caller=caller, device_id=device_id,
-                                      retired_channel_devices=retired_channel_devices,
+                                      retired_channel_devices=retired_channel_devices, **selection,
                                       now=int(time.time()), lifetime=remote_access.SESSION_ABSOLUTE_TTL_SECONDS,
                                       delegate=delegate, host_epoch=host_epoch, receipt_scope=issuer_scope,
                                       # Only the real owner's action (or this computer): never a

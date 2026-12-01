@@ -37,7 +37,10 @@ def main(tree: Path, home: Path, phase: str):
     mobile = '/api/mobile/device/v1/'
     native = ui_server.app.test_client()
     identity_path = home / 'phone.json'
-    if phase == 'pair':
+    if phase in {'pair', 'pair-local', 'pair-ended', 'pair-signed-null'}:
+        if phase in {'pair-local', 'pair-signed-null'}:
+            del projection['access']['owner']['user_id']
+            owner['owner_subject'] = None
         assert not mobile_store.mobile_store_path().exists()
         config = _config()
         config.remote_access.vibe_cloud.instance_secret = 'synthetic-test-only'
@@ -46,10 +49,15 @@ def main(tree: Path, home: Path, phase: str):
         signed = client(login(config, 'owner', 'owner', installation='test-iphone'))
         store = mobile_store.MobileStore()
         req, _ = store.create_request('health.connect', owner)
-        code = signed.post('/api/mobile/pairings', base_url=ORIGIN, json={'request_id': req['id']},
-                           headers=csrf_headers(signed, ORIGIN))
-        assert code.status_code == 200, code.status_code
-        pair = native.post(mobile + 'pair', json={'pairing_code': code.get_json()['pairing_code'],
+        if phase == 'pair-local':
+            from storage import device_health_registry
+            code = device_health_registry.issue_pairing(store, req['id'], owner, None)['pairing_code']
+        else:
+            response = signed.post('/api/mobile/pairings', base_url=ORIGIN, json={'request_id': req['id']},
+                                   headers=csrf_headers(signed, ORIGIN))
+            assert response.status_code == 200, response.status_code
+            code = response.get_json()['pairing_code']
+        pair = native.post(mobile + 'pair', json={'pairing_code': code,
                            'device_name': 'Test iPhone', 'platform': 'ios', 'app_version': '1',
                            'metrics': ['steps'], 'installation_id': 'test-iphone'})
         assert pair.status_code == 200, pair.status_code
@@ -64,6 +72,14 @@ def main(tree: Path, home: Path, phase: str):
         accepted = native.put(mobile + 'health/days', json=payload, headers=headers)
         assert accepted.status_code == 200 and accepted.get_json()['accepted_seq'] == 20
         phone.update(request=req['id'], history=history, now=datetime.now(timezone.utc).isoformat())
+        if phase == 'pair-ended':
+            from sqlalchemy import select
+            from storage.db import get_cached_sqlite_engine
+            from storage.models import device_health_links
+            from tests.test_instance_device_registry import sign_out
+            with get_cached_sqlite_engine().connect() as reg:
+                device = reg.scalar(select(device_health_links.c.device_id).where(device_health_links.c.mobile_id == phone['device_id']))
+            assert sign_out(signed, device + '/sign-out').status_code == 200
         identity_path.write_text(json.dumps(phone))
         return
 

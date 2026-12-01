@@ -125,6 +125,26 @@ def exercise(home, role, guard=None):
                 assert days[-1][2] == ack['received_at']
                 assert not db.execute("SELECT 1 FROM device_private_accesses WHERE caller='spill'").fetchone()
         return
+    if role == 'v1-off-read':
+        from core import device_channel_release
+        assert not device_channel_release.SHIPS_V1
+        # Both copies receive the same released receipt instant; no calendar,
+        # audit or freshness difference can be explained by elapsed test time.
+        store = mobile_store.MobileStore(existing_only=True)
+        with store.transaction(read_only=True) as db:
+            mobile_store._now = lambda stamp=db.execute('SELECT last_seen FROM devices').fetchone()[0]: stamp
+            before = db.execute("SELECT count(*) FROM accesses WHERE operation='health.read'").fetchone()[0]
+        status = store.status()
+        calendar = store.calendar_today().isoformat()
+        result = store.read(['steps'],'2026-11-18','2026-11-18',caller='compatibility-test')
+        assert status['connected'] and result['metrics']['steps']['items'][0]['value'] == {'count':987654321}
+        with store.transaction(read_only=True) as db:
+            audit = list(map(tuple,db.execute("SELECT at,caller,metrics,from_day,to_day,device_id,grouping FROM accesses "
+                                               "WHERE operation='health.read' ORDER BY id")))
+        assert len(audit) == before+1
+        (home/'observed.json').write_text(json.dumps([status,calendar,result,audit]))
+        return
+
     if role in ('v1-producer', 'v1-upgrade'):
         from tests.test_mobile_health import device_for, pair_device, upload_payload
         if role == 'v1-producer':
