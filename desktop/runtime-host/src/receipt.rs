@@ -624,7 +624,10 @@ mod tests {
         assert_eq!(parsed.pid, Some(4821));
         assert_eq!(parsed.label.as_deref(), Some("python main.py"));
         let notice = crate::bootstrap::receipt_failure_notice_from_receipt(&parsed);
-        assert_eq!(notice.code, crate::status::BootstrapNoticeCode::PartialCutWaitingForProcess);
+        assert_eq!(
+            notice.code,
+            crate::status::BootstrapNoticeCode::PartialCutWaitingForProcess
+        );
         assert_eq!(notice.pid, Some(4821));
         assert_eq!(notice.label.as_deref(), Some("python main.py"));
 
@@ -672,7 +675,12 @@ mod tests {
         }
 
         let long_path = format!("/{}", "a".repeat(MAX_RECEIPT_PATH_BYTES + 1));
-        for invalid_path in ["relative/state.db", "/tmp/bad\npath", "/tmp/bad\0path", long_path.as_str()] {
+        for invalid_path in [
+            "relative/state.db",
+            "/tmp/bad\npath",
+            "/tmp/bad\0path",
+            long_path.as_str(),
+        ] {
             let payload = serde_json::json!({
                 "schema_version": 2,
                 "outcome": "failed",
@@ -720,7 +728,13 @@ mod tests {
         assert!(matches!(seen, Some(ReceiptEvent::Receipt(_))));
         let log_contents = std::fs::read_to_string(&log_path).expect("bootstrap log written");
         assert!(log_contents.contains("runtime.start.receipt"));
-        assert!(!log_contents.contains("secret-account"), "path must never be logged: {log_contents}");
-        assert!(!log_contents.contains("state.db"), "path must never be logged: {log_contents}");
+        assert!(
+            !log_contents.contains("secret-account"),
+            "path must never be logged: {log_contents}"
+        );
+        assert!(
+            !log_contents.contains("state.db"),
+            "path must never be logged: {log_contents}"
+        );
     }
 }

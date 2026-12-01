@@ -20,7 +20,7 @@ const STATUS_EVENT = 'bootstrap-status'
 
 const root = document.documentElement
 const card = bindBootstrapCard(document, root)
-const { hintEl, retryEl, helpEl } = card
+const { messageEl, hintEl, retryEl, helpEl } = card
 const locale = selectLocale(navigator.languages)
 const catalog = __DESKTOP_BOOTSTRAP_CATALOGS__[locale]
 
@@ -101,6 +101,16 @@ retryEl.addEventListener('click', () => {
 helpEl.addEventListener('click', () => {
   void invoke('open_install_docs').catch((error: unknown) => {
     console.error('installation docs could not be opened', error)
+  })
+})
+
+messageEl.addEventListener('click', (event) => {
+  if (!(event.target instanceof Element) || !event.target.closest('a.desktop-bootstrap__mail')) {
+    return
+  }
+  event.preventDefault()
+  void invoke('open_support_mail').catch((error: unknown) => {
+    console.error('support mail could not be opened', error)
   })
 })
 

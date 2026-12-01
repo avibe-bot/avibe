@@ -55,6 +55,7 @@ fn main() {
         "bootstrap_status",
         "bootstrap_retry",
         "open_install_docs",
+        "open_support_mail",
         "open_app_window",
         "computer_use_enable",
         "computer_use_disable",

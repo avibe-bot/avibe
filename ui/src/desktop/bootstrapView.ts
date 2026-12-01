@@ -153,14 +153,9 @@ function isValidPathValue(path: unknown): path is string {
 }
 
 function interpolateSegment(segment: string, values: Record<string, string>): string {
-  let rendered = segment;
-  for (const [key, value] of Object.entries(values)) {
-    const token = `{{${key}}}`;
-    if (rendered.includes(token)) {
-      rendered = rendered.replaceAll(token, value);
-    }
-  }
-  return rendered;
+  return segment.replace(/\{\{([a-zA-Z0-9_]+)\}\}/g, (match, key: string) =>
+    Object.prototype.hasOwnProperty.call(values, key) ? (values[key] ?? match) : match,
+  );
 }
 
 function renderTemplateParts(

@@ -751,12 +751,7 @@ impl RuntimeHost {
                 if receipt.outcome == StartupReceiptOutcome::Failed {
                     let status = publish(
                         sink,
-                        BootstrapStatus::failed(
-                            &origin,
-                            attempt,
-                            receipt_failure_notice_from_receipt(&receipt),
-                            true,
-                        ),
+                        BootstrapStatus::failed(&origin, attempt, receipt_failure_notice_from_receipt(&receipt), true),
                     );
                     // Keep the live helper's retry slot, but do not display the
                     // same terminal failure again when its exit is reaped.
@@ -1149,11 +1144,7 @@ pub(crate) fn receipt_failure_notice_from_receipt(receipt: &crate::receipt::Star
     match &receipt.reason {
         Some(StartupReceiptReason::PartialCutWaitingForProcess) => match (receipt.pid, receipt.label.as_deref()) {
             (Some(pid), Some(label)) if pid > 0 && crate::receipt::is_valid_blocker_label(label) => {
-                BootstrapNotice::with_process(
-                    BootstrapNoticeCode::PartialCutWaitingForProcess,
-                    pid,
-                    label.to_owned(),
-                )
+                BootstrapNotice::with_process(BootstrapNoticeCode::PartialCutWaitingForProcess, pid, label.to_owned())
             }
             _ => BootstrapNotice::new(BootstrapNoticeCode::PartialCutWaitingForRecovery),
         },

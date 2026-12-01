@@ -26,6 +26,11 @@ def test_support_email_matches_ui_source_of_truth():
     assert match is not None, "SUPPORT_EMAIL declaration not found in ui/src/lib/support.ts"
     assert device_start_messages.SUPPORT_EMAIL == match.group(1)
 
+    desktop_lib_rs = (REPO_ROOT / "desktop" / "src-tauri" / "src" / "lib.rs").read_text(encoding="utf-8")
+    rust_match = re.search(r'const SUPPORT_MAIL_URL:\s*&str\s*=\s*"mailto:([^"]+)"', desktop_lib_rs)
+    assert rust_match is not None, "SUPPORT_MAIL_URL declaration not found in desktop/src-tauri/src/lib.rs"
+    assert rust_match.group(1) == match.group(1)
+
 
 def test_allowed_blocker_labels_match_handoff_vocabulary_excluding_unreadable():
     expected = {
@@ -436,3 +441,95 @@ def test_restart_supervisor_maps_cut_state_exceptions_and_logs_technical_cause(m
     log_text = (tmp_path / "job-cut-err.log").read_text(encoding="utf-8")
     assert "device storage startup check failed: dangling symlink" in log_text
     assert not (tmp_path / "device-handoff.json").exists()
+
+
+def test_not_avibe_slot_only_applies_to_eligible_process_waits_and_never_from_master_adapter(monkeypatch):
+    flag = device_start_messages.NOT_AVIBE_ELIGIBLE_FIELD
+    eligible = {
+        "reason": "coverage_unknown_process",
+        "pid": 4821,
+        "label": "python main.py",
+        flag: True,
+    }
+    status_msg = device_start_messages.format_start_result_message(eligible)
+    assert status_msg == (
+        "Device features are waiting for another program to end before the update can finish: "
+        "python main.py (PID 4821); if it is your own program and has to keep running, "
+        "run `vibe device not-avibe 4821` in a terminal on this computer."
+    )
+    assert ".;" not in status_msg
+
+    agent_extra = (
+        "If the user says it is their own program and it must keep running, "
+        "tell them to run `vibe device not-avibe 4821` themselves in a terminal on that computer; "
+        "you cannot run it for them."
+    )
+    assert device_start_messages.format_agent_not_avibe_sentence(eligible) == agent_extra
+    assert device_start_messages.format_start_result_message(eligible, surface="agent") == (
+        "Device features are waiting for another program to end before the update can finish: "
+        f"python main.py (PID 4821). {agent_extra}"
+    )
+    assert (
+        device_start_messages.append_agent_not_avibe_sentence("Waiting for python main.py (PID 4821).", eligible)
+        == f"Waiting for python main.py (PID 4821). {agent_extra}"
+    )
+
+    # Also works on waiting_for_previous_service / waiting_for_previous_ui when flagged.
+    prev_wait = {
+        "reason": "waiting_for_previous_service",
+        "pid": 777,
+        "label": "python main.py",
+        flag: True,
+    }
+    prev_msg = device_start_messages.format_start_result_message(prev_wait)
+    assert prev_msg is not None
+    assert prev_msg.endswith(
+        "once that has happened; if it is your own program and has to keep running, "
+        "run `vibe device not-avibe 777` in a terminal on this computer."
+    )
+
+    # Non-True values, unreadable label, missing PID, refusals, and non-process waits never emit the clause.
+    for ineligible in [
+        {"reason": "coverage_unknown_process", "pid": 4821, "label": "python main.py"},
+        {"reason": "coverage_unknown_process", "pid": 4821, "label": "python main.py", flag: False},
+        {"reason": "coverage_unknown_process", "pid": 4821, "label": "python main.py", flag: 1},
+        {"reason": "coverage_unknown_process", "pid": 4821, "label": "python main.py", flag: "true"},
+        {"reason": "coverage_unknown_process", "pid": 4821, "label": "python command unreadable", flag: True},
+        {"reason": "coverage_unknown_process", "label": "python main.py", flag: True},
+        {"reason": "partial_cut_waiting_for_process", "pid": 4821, "label": "python main.py", flag: True},
+        {"reason": "record_conflict", "pid": 4821, "label": "python main.py", flag: True},
+        {"reason": "coverage_unknown", flag: True},
+    ]:
+        rendered = device_start_messages.format_start_result_message(ineligible)
+        assert rendered is not None
+        assert "not-avibe" not in rendered, f"unexpected not-avibe clause for {ineligible}: {rendered}"
+        assert device_start_messages.format_agent_not_avibe_sentence(ineligible) is None
+        assert device_start_messages.append_agent_not_avibe_sentence("Base.", ineligible) == "Base."
+
+    # Refusal projection never carries or renders the wait-only clause.
+    refusal = device_start_messages._start_refusal_from_result(
+        {"reason": "partial_cut_waiting_for_process", "pid": 4821, "label": "python main.py", flag: True}
+    )
+    assert refusal is not None
+    assert "not-avibe" not in refusal.message
+
+    # On master (no embedded start_result), the adapter never sets the boolean.
+    monkeypatch.setattr(runtime, "process_start_token", lambda pid: "tok-4821" if pid == 4821 else None)
+    master_projected = device_start_messages.project_handoff_status(
+        {
+            "reason": "coverage_unknown",
+            flag: True,
+            "last_observed_blocker": {
+                "pid": 4821,
+                "start": "tok-4821",
+                "label": "python main.py",
+                "reason": "coverage_unknown",
+            },
+        }
+    )
+    assert master_projected == {"reason": "coverage_unknown_process", "pid": 4821, "label": "python main.py"}
+    assert flag not in master_projected
+
+    # Once #4700 provides embedded start_result with the flag, format_handoff_message passes it through.
+    handoff_with_start_result = {"reason": "coverage_unknown", "start_result": eligible}
+    assert device_start_messages.format_handoff_message(handoff_with_start_result) == status_msg

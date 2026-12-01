@@ -24,8 +24,15 @@ from typing import Literal
 from config import paths
 from core import device_channel_release
 
-# Must stay aligned with ui/src/lib/support.ts (checked in tests/test_device_start_messages.py).
+# Must stay aligned with ui/src/lib/support.ts and desktop/src-tauri/src/lib.rs
+# (checked in tests/test_device_start_messages.py).
 SUPPORT_EMAIL = "support@avibe.bot"
+
+# Boolean key on the switch PR's projected start_result indicating that
+# `vibe device not-avibe <pid>` would accept the named process. On master the
+# adapter never sets it; update this one constant if the switch PR chooses a
+# different key name.
+NOT_AVIBE_ELIGIBLE_FIELD = "can_declare_not_avibe"
 
 MAX_RECEIPT_PATH_BYTES = 1024
 
@@ -171,6 +178,15 @@ _B7_RECORD_CONFLICT = (
 _B8_REGISTRY_UNINITIALIZED = (
     "Avibe is getting its database ready and will restart once by itself; device features "
     "start by themselves when that is done."
+)
+_STATUS_NOT_AVIBE_SUFFIX = (
+    "; if it is your own program and has to keep running, "
+    "run `vibe device not-avibe {pid}` in a terminal on this computer."
+)
+_AGENT_NOT_AVIBE_SENTENCE = (
+    "If the user says it is their own program and it must keep running, "
+    "tell them to run `vibe device not-avibe {pid}` themselves in a terminal on that computer; "
+    "you cannot run it for them."
 )
 
 
@@ -376,6 +392,8 @@ def _normalize_start_result(raw: Mapping[str, object]) -> dict[str, object] | No
         if pid is not None and label is not None:
             result["pid"] = pid
             result["label"] = label
+            if reason in WAIT_REASONS and raw.get(NOT_AVIBE_ELIGIBLE_FIELD) is True:
+                result[NOT_AVIBE_ELIGIBLE_FIELD] = True
     # For both record-conflict reasons (record_conflict, partial_cut_record_conflict)
     # and all fieldless reasons, PID/label are intentionally never exposed.
     return result
@@ -424,8 +442,12 @@ def project_handoff_status(handoff: Mapping[str, object]) -> dict[str, object] |
     return _normalize_start_result(projected)
 
 
-def format_start_result_message(start_result: Mapping[str, object] | None) -> str | None:
-    """Format one English CLI/status sentence for a normalized start result."""
+def format_start_result_message(
+    start_result: Mapping[str, object] | None,
+    *,
+    surface: Literal["status", "agent"] = "status",
+) -> str | None:
+    """Format one English CLI/status (or Agent-facing waiting) message for a normalized start result."""
     if not isinstance(start_result, Mapping):
         return None
     normalized = _normalize_start_result(start_result)
@@ -442,9 +464,44 @@ def format_start_result_message(start_result: Mapping[str, object] | None) -> st
             return spec.fallback.format(support=SUPPORT_EMAIL)
         values[field_name] = normalized[field_name]
     try:
-        return spec.template.format(**values)
+        rendered = spec.template.format(**values)
     except (KeyError, ValueError):
         return spec.fallback.format(support=SUPPORT_EMAIL)
+    if (
+        spec.kind == "wait"
+        and normalized.get(NOT_AVIBE_ELIGIBLE_FIELD) is True
+        and "pid" in values
+    ):
+        pid = values["pid"]
+        if surface == "agent":
+            return f"{rendered} {_AGENT_NOT_AVIBE_SENTENCE.format(pid=pid)}"
+        base = rendered[:-1] if rendered.endswith(".") else rendered
+        return f"{base}{_STATUS_NOT_AVIBE_SUFFIX.format(pid=pid)}"
+    return rendered
+
+
+def format_agent_not_avibe_sentence(start_result: Mapping[str, object] | None) -> str | None:
+    """Return the Agent-facing `vibe device not-avibe` guidance sentence ONLY when
+    ``start_result`` is an eligible process-naming wait with a valid ``(pid, label)``.
+    """
+    if not isinstance(start_result, Mapping):
+        return None
+    normalized = _normalize_start_result(start_result)
+    if normalized is None or normalized.get(NOT_AVIBE_ELIGIBLE_FIELD) is not True:
+        return None
+    pid = normalized.get("pid")
+    if type(pid) is not int or pid <= 0:
+        return None
+    return _AGENT_NOT_AVIBE_SENTENCE.format(pid=pid)
+
+
+def append_agent_not_avibe_sentence(base_message: str, start_result: Mapping[str, object] | None) -> str:
+    """Append the Agent-facing `vibe device not-avibe` sentence when eligible."""
+    extra = format_agent_not_avibe_sentence(start_result)
+    if extra is None:
+        return base_message
+    trimmed = base_message.rstrip()
+    return f"{trimmed} {extra}" if trimmed else extra
 
 
 def format_handoff_message(handoff: Mapping[str, object] | None) -> str | None:

@@ -3151,8 +3151,7 @@ mod tests {
         // never resolves or launches a pre-existing older CLI.
         let older_tree = install_root.join("2.9.0-old").join("0000000000000000");
         std::fs::create_dir_all(&older_tree).expect("older runtime tree");
-        std::fs::write(older_tree.join(".avibe-runtime.json"), b"{\"archive_sha256\":\"0\"}")
-            .expect("older marker");
+        std::fs::write(older_tree.join(".avibe-runtime.json"), b"{\"archive_sha256\":\"0\"}").expect("older marker");
 
         let bundled = BundledVibeLauncher::new(bundle_dir, install_root, backend_root, BootstrapLog::disabled());
         let resolved = bundled.resolve().expect("pinned bundled runtime resolves");
@@ -3169,9 +3168,7 @@ mod tests {
             "bundled start arguments must negotiate receipt version 2: {bundled_args:?}"
         );
         assert!(
-            !START_ARGS
-                .iter()
-                .any(|arg| arg.starts_with("--desktop-receipt")),
+            !START_ARGS.iter().any(|arg| arg.starts_with("--desktop-receipt")),
             "installed/attached launcher must never pass --desktop-receipt* flags: {START_ARGS:?}"
         );
 
