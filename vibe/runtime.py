@@ -192,6 +192,25 @@ def _rounded_seconds(seconds: float) -> float:
     return round(max(0.0, seconds), 3)
 
 
+MAINTENANCE_LOCK_HELD = "maintenance_lock_held"
+
+
+def offline_maintenance_holds_service_lock() -> bool:
+    """A settled raw lock, without a service's live record (restore/compaction)."""
+    try:
+        with get_service_lock_path().open("r+", encoding="utf-8") as lock_file:
+            if _take_service_lock(lock_file):
+                _unlock_file(lock_file)
+                return False
+            # Older services can have a pid but no verifiable start token. A
+            # live recorded pid is not positive evidence of offline maintenance.
+            pid = _lock_file_pid(lock_file)
+            return not pid or not pid_alive(pid)
+    except OSError:
+        # No lock file, or a probe that itself failed: not a maintenance signal.
+        return False
+
+
 class ServiceAlreadyRunningError(RuntimeError):
     def __init__(self, *, lock_path: Path, holder_pid: int | None = None):
         self.lock_path = lock_path

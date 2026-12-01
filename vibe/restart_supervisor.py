@@ -43,6 +43,7 @@ from vibe.upgrade import (
     get_restart_environment,
     get_restart_invocation_command,
     get_safe_cwd,
+    install_restart_result,
     record_install_restart_locked,
     is_desktop_managed_runtime,
 )
@@ -271,6 +272,8 @@ def _fail(payload: dict, error: str, log, return_code: int, *, started_at: float
         durations = dict(payload.get("stage_durations") or {})
         durations["restart_total_seconds"] = _rounded_seconds(time.monotonic() - started_at)
         payload["stage_durations"] = durations
+    if outcome := payload.get("upgrade_result"):
+        outcome["state"] = "installed_restart_blocked"
     payload.update(ok=False, state=RestartState.FAILED.value, error=error)
     _write_status(payload)
     log.write(f"{_now_iso()} {error}\n")
@@ -462,6 +465,15 @@ def _run_restart_job(
             "created_at": _now_iso(),
             "stage_durations": stage_durations,
         }
+        if trigger == "upgrade":
+            from vibe import __version__
+
+            # The supervisor runs from the newly selected launcher. A released
+            # scheduler may not have recorded which release it was replacing.
+            outcome = install_restart_result(job_id)
+            if outcome is not None:
+                outcome["installed_version"] = __version__
+                payload["upgrade_result"] = outcome
         _write_status(payload)
         restart_started_at = time.monotonic()
         write(f"restart job scheduled trigger={trigger!r} delay_seconds={delay_seconds!r} old_pid={old_pid!r}")
@@ -527,6 +539,9 @@ def _run_restart_job(
             return fail("service lock did not release after stopping runtime", 2, started_at=restart_started_at)
         mark_duration("wait_service_lock_release_seconds", wait_lock_release_started_at)
 
+        if outcome := payload.get("upgrade_result"):
+            # The old runtime has stopped; no successor is confirmed yet.
+            outcome["running_version"] = None
         write("starting service")
         start_runtime_started_at = time.monotonic()
         service_start = runtime.ProcessStartInfo()
@@ -604,6 +619,8 @@ def _run_restart_job(
 
         mark_duration("restart_total_seconds", restart_started_at)
         payload.pop("detail", None)
+        if outcome := payload.get("upgrade_result"):
+            outcome.update(state="installed_and_running", running_version=outcome["installed_version"])
         payload.update(ok=True, state=RestartState.SUCCEEDED.value, new_pid=new_pid, error=None)
         _write_status(payload)
         write(f"restart job succeeded new_pid={new_pid}")
@@ -897,6 +914,8 @@ def _schedule_restart_locked(
     }
     if trigger == "upgrade":
         record_install_restart_locked(job_id=job_id)
+        if outcome := install_restart_result(job_id):
+            payload["upgrade_result"] = outcome
     _write_status(payload)
     try:
         with log_path.open("a", encoding="utf-8") as log:
@@ -919,6 +938,8 @@ def _schedule_restart_locked(
         # (bad cached vibe path, missing executable, permission/log-open error) no
         # child will ever overwrite it, leaving a permanently pending restart in
         # `vibe status`. Mark it failed before propagating.
+        if outcome := payload.get("upgrade_result"):
+            outcome["state"] = "installed_restart_blocked"
         payload.update(
             ok=False,
             state=RestartState.FAILED.value,

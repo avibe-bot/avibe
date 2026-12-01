@@ -330,11 +330,16 @@ def test_failed_maintenance_releases_both_locks_and_closes_database(state, child
     assert _rows(state) == 40
 
 
-def test_guard_preserves_service_identity_and_refuses_concurrent_maintenance(children):
+def test_guard_preserves_service_identity_and_refuses_concurrent_maintenance(children, monkeypatch, capsys):
     paths.get_runtime_dir().mkdir(parents=True, exist_ok=True)
     paths.get_runtime_pid_path().write_text("0")
     runtime.get_service_lock_path().write_text('{"phase":"old"}')
     with runtime.offline_maintenance():
+        monkeypatch.setattr(runtime, "_SERVICE_LOCK_SETTLE_SECONDS", 0.02)
+        for command in (cli.cmd_start, cli.cmd_restart):
+            assert command() == 1
+            captured = capsys.readouterr()
+            assert (captured.out + captured.err).splitlines() == ["maintenance_lock_held"]
         assert not runtime.service_instance_lock_attached_to_process()
         _probe(children, [False, False])
         other = children("""
