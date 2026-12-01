@@ -3041,6 +3041,14 @@ fn handle_menu(app: &AppHandle, id: &str) {
     }
 }
 
+#[cfg(all(feature = "show-window-probe", not(debug_assertions)))]
+compile_error!("show-window-probe must never ship in release builds");
+
+#[cfg(all(target_os = "macos", feature = "show-window-probe"))]
+pub fn run_show_window_probe() {
+    app_windows::run_probe();
+}
+
 fn desktop_context() -> tauri::Context<tauri::Wry> {
     tauri::generate_context!()
 }
