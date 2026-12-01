@@ -30,7 +30,7 @@ export function FailureResetConversation({
 }) {
   const { t } = useTranslation();
   const { capabilities } = useInstanceAuthorization();
-  const [showReset, setShowReset] = React.useState(false);
+  const [matchedTurnId, setMatchedTurnId] = React.useState<string | null>(null);
 
   const rawTurnId = message.metadata?.turn_id;
   const turnId =
@@ -45,18 +45,14 @@ export function FailureResetConversation({
       : '';
 
   React.useEffect(() => {
-    if (!turnId) {
-      setShowReset(false);
-      return;
-    }
+    if (!turnId) return;
     let active = true;
     let retry: ReturnType<typeof setTimeout> | undefined;
-    setShowReset(false);
 
     const load = async (attempt: number) => {
       try {
         const record = await readRecord(turnId);
-        if (active) setShowReset(isSafetyRefusalProvenance(record));
+        if (active) setMatchedTurnId(isSafetyRefusalProvenance(record) ? turnId : null);
       } catch (error) {
         if (active && error instanceof ApiCallError && error.code === 'turn_not_found' && attempt < RECORD_RETRIES) {
           retry = setTimeout(() => { void load(attempt + 1); }, RECORD_RETRY_MS * 2 ** attempt);
@@ -71,7 +67,7 @@ export function FailureResetConversation({
     };
   }, [turnId]);
 
-  if (!showReset) return null;
+  if (!turnId || matchedTurnId !== turnId) return null;
 
   return (
     <Button

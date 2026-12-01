@@ -3777,14 +3777,9 @@ export const ChatPage: React.FC = () => {
     : botConversation ? session?.title?.trim() || t('bots.mainDefaultName') : null;
   const [resetDialogSessionId, setResetDialogSessionId] = useState<string | null>(null);
   const [resetBusy, setResetBusy] = useState(false);
-  const [resetError, setResetError] = useState<string | null>(null);
+  const [resetError, setResetError] = useState<{ sessionId: string; message: string } | null>(null);
   const [unsupportedResetSessionIds, setUnsupportedResetSessionIds] = useState<Set<string>>(() => new Set());
   const resetBusyRef = useRef(false);
-
-  useEffect(() => {
-    setResetDialogSessionId(null);
-    setResetError(null);
-  }, [sessionId]);
 
   const canResetConversation = Boolean(
     session
@@ -3793,6 +3788,7 @@ export const ChatPage: React.FC = () => {
     && isBotResetSupported(session, agents, unsupportedResetSessionIds),
   );
   const resetDialogOpen = Boolean(session && conversationBot && writable && resetDialogSessionId === session.id);
+  const activeResetError = resetError && session && resetError.sessionId === session.id ? resetError.message : null;
 
   const openResetDialog = useCallback(() => {
     if (!session) return;
@@ -3851,7 +3847,7 @@ export const ChatPage: React.FC = () => {
           return next;
         });
       }
-      setResetError(t(resetConversationErrorKey(result.reason)));
+      setResetError({ sessionId: targetSessionId, message: t(resetConversationErrorKey(result.reason)) });
     } finally {
       resetBusyRef.current = false;
       setResetBusy(false);
@@ -4215,7 +4211,7 @@ export const ChatPage: React.FC = () => {
           botName={conversationBotName}
           busy={resetBusy}
           confirmDisabled={session ? unsupportedResetSessionIds.has(session.id) : false}
-          error={resetError}
+          error={activeResetError}
           onConfirm={handleConfirmReset}
         />
       )}
@@ -7256,15 +7252,12 @@ export const MessageRow = memo(function MessageRow({
         className={rowClass('my-2 items-center gap-3')}
       >
         <span className="h-px flex-1 bg-border" aria-hidden="true" />
-        <span className="inline-flex shrink-0 items-center gap-1.5 text-[11px] text-muted">
+        <span className="inline-flex shrink-0 items-center gap-2 text-[11px] text-muted">
           <span>{t('bots.conversation.resetDivider')}</span>
           {resetTime && (
-            <>
-              <span aria-hidden="true">·</span>
-              <time dateTime={message.created_at} className="font-mono text-[10px]">
-                {resetTime}
-              </time>
-            </>
+            <time dateTime={message.created_at} className="font-mono text-[10px]">
+              {resetTime}
+            </time>
           )}
         </span>
         <span className="h-px flex-1 bg-border" aria-hidden="true" />
