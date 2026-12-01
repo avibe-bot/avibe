@@ -76,6 +76,54 @@ def test_service_issues_on_real_exclusion_through_alembic_commit_and_pair(monkey
             runtime.release_service_instance_lock()
 
 
+@pytest.mark.parametrize('live_main', ['paired', 'missing'])
+def test_pre_cut_rollback_point_cannot_overwrite_a_physically_paired_home(tmp_path, monkeypatch, live_main):
+    """Offline restore barrier on physical seals; not proof of the release cut."""
+    import json
+    from storage import backups
+    from storage.db import dispose_cached_sqlite_engines
+
+    main = paths.get_sqlite_state_path()
+    ensure_sqlite_state()
+    MobileStore()
+    monkeypatch.setattr(handoff.processes.psutil, 'pids', lambda: [os.getpid()])
+    with cut_graph(tmp_path) as revision:
+        try:
+            with handoff.storage_start():
+                migrations.run_migrations(main, revision=revision)
+            with closing(sqlite3.connect(main)) as db:
+                db.execute('BEGIN')
+                assert cut.read_compatibility_epoch(db) == 4
+                source = cut.open_paired_source(db)
+                assert source.private is not None
+                assert (source.baseline / 'private.sqlite3').is_file()
+        finally:
+            runtime.release_service_instance_lock()
+        dispose_cached_sqlite_engines(main)
+        [manifest] = [p for p in (main.parent / 'backups').glob('*/manifest.json')
+                      if json.loads(p.read_text()).get('to_revisions') == [revision]]
+        point = manifest.parent
+        image = point / 'vibe.sqlite'
+        with closing(sqlite3.connect(image)) as db:
+            assert cut.read_compatibility_epoch(db) == 3
+        backup_bytes = image.read_bytes()
+        baseline_manifest = (source.baseline / 'manifest').read_bytes()
+        if live_main == 'missing':
+            main.rename(main.with_suffix('.retained'))
+        with pytest.raises(migrations.IncompatibleDatabaseRevisionError, match='already been updated'):
+            backups.restore_sqlite_backup(point, main)
+        assert image.read_bytes() == backup_bytes
+        assert (source.baseline / 'manifest').read_bytes() == baseline_manifest
+        assert json.loads(manifest.read_text())['expiry_lifecycle']['phase'] == 'restoring'
+        assert not (point / backups.REPLACED_DATABASE_NAME).exists()
+        if live_main == 'missing':
+            assert not os.path.lexists(main)
+        else:
+            with closing(sqlite3.connect(main)) as db:
+                db.execute('BEGIN')
+                assert cut.open_paired_source(db) == source
+
+
 @pytest.mark.parametrize('loss', ['absent', 'substituted'])
 def test_completed_cut_restarts_without_using_unavailable_private_store(tmp_path, monkeypatch, loss):
     """Inherited handoff graph only: exercise ordinary preparation, not release admission."""
