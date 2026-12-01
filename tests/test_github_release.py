@@ -232,12 +232,71 @@ def test_update_notes_never_changes_publication_flags(
         notes_file=notes_file,
     )
 
+    assert notes_file.read_bytes() == (
+        b"<!-- avibe:update-notification=none -->\n<!-- vibe-remote:update-notification=none -->\n\nrelease notes"
+    )
     edit = next(call for call in calls if call[:2] == ["release", "edit"])
     assert "--draft=false" not in edit
     assert "--latest" not in edit
     assert "--latest=false" not in edit
     assert "--prerelease" not in edit
     assert "--prerelease=false" not in edit
+
+
+@pytest.mark.parametrize("case", ["complete", "missing-intel", "missing-core", "none", "unflagged", "lightweight",
+                                  "draft", "prerelease", "rc", "moved", "quoted-silent"])
+def test_announce_only_complete_opted_in_published_stable(monkeypatch, tmp_path, case):
+    tag = "gh-v3.0.14rc1" if case == "rc" else TAG
+    suffix = f"\n# Changes 发布\r\n\r\nDetails  \r\n<!-- avibe:release-notes=ready source={SOURCE_SHA} run=42 -->\n"
+    if case == "quoted-silent":
+        suffix += "\n`<!-- avibe:update-notification=none -->`\n"
+    silent = "<!-- avibe:update-notification=none -->\r\n<!-- vibe-remote:update-notification=none -->\r\n" + suffix
+    names = {"avibe_os-3.0.14-py3-none-any.whl", "avibe_os-3.0.14.tar.gz", "dependency-constraints.txt",
+             "show-runtime-manifest.json"}
+    for platform in ["linux", "darwin", "win32"]:
+        for arch in ["x64", "arm64"]:
+            names.add(f"vibe-show-runtime-node-{platform}-{arch}.tgz")
+    for target in ["aarch64-apple-darwin", "x86_64-apple-darwin", "x86_64-pc-windows-msvc"]:
+        exts = [".exe"] if "windows" in target else [".dmg", ".app.tar.gz"]
+        names.update(f"Avibe_3.0.14_{target}{ext}" for ext in [*exts, ".SIGNATURE", ".SHA256SUMS", ".SOURCE.json", ".runtime-manifest.json"])
+        names.update([f"desktop-update-{target}.json", f"desktop-update-{target}.json.sig"])
+    assert len(names) == 33
+    if case in {"missing-intel", "missing-core"}:
+        names.remove("Avibe_3.0.14_x86_64-apple-darwin.SOURCE.json" if case == "missing-intel" else "dependency-constraints.txt")
+        names.add("unrelated")  # The same count is not proof of completeness.
+    release = {**json.loads(_release_payload(draft=case == "draft", prerelease=case == "prerelease", body=silent)),
+               "tag_name": tag, "id": 123, "assets": [{"name": n, "size": 1, "state": "uploaded"} for n in names]}
+    message = "<!-- avibe:announce-after-desktop -->" if case != "unflagged" else ""
+    if case == "none":
+        message += "\nvibe-remote:update-notification = none"
+    patches = []
+
+    def gh(args, **kwargs):
+        if args == ["api", f"repos/{REPO}/releases/tags/{tag}"]:
+            result = release
+        elif args == ["api", f"repos/{REPO}/git/ref/tags/{tag}"]:
+            result = {"object": {"type": "commit" if case == "lightweight" else "tag", "sha": "a1"}}
+        elif args == ["api", f"repos/{REPO}/git/tags/a1"]:
+            result = {"message": message, "object": {"sha": "b" * 40 if case == "moved" else SOURCE_SHA}}
+        else:
+            assert args[:-1] == ["api", "--method", "PATCH", f"repos/{REPO}/releases/123", "--input"]
+            assert json.loads(Path(args[-1]).read_bytes()) == {"body": suffix}
+            patches.append(args)
+            release["body"] = suffix
+            result = release
+        return _completed(args, stdout=json.dumps(result))
+
+    monkeypatch.setattr(github_release, "_run_gh", gh)
+    args = ["announce", "--repo", REPO, "--tag", tag, "--source-sha", SOURCE_SHA]
+    rejected = {"missing-intel", "missing-core", "draft", "prerelease", "rc", "moved", "quoted-silent"}
+    assert github_release.main(args) == int(case in rejected)
+    if case == "complete":
+        assert github_release.main(args) == 0  # Stage 2 replay.
+        notes = tmp_path / "release.md"
+        notes.write_text(silent)
+        github_release.update_notes(repo=REPO, tag=tag, title=tag, notes_file=notes)  # Stage 1 replay.
+    assert len(patches) == int(case == "complete")
+    assert release["body"] == (suffix if case == "complete" else silent)
 
 
 def test_wait_for_notes_requires_exact_source_success_and_ready_body(

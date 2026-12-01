@@ -307,7 +307,6 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
-      actions: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -343,8 +342,31 @@ jobs:
             --repo "$GITHUB_REPOSITORY" \
             ${args[@]+"${args[@]}"}
 
-      # Stage 1 dispatches this workflow with GITHUB_TOKEN. Do not rely on a
-      # downstream workflow_run event to reconcile the newly attached assets.
+      # A dispatch can rebuild an older tag. Use this workflow's announcement
+      # policy even when the tagged desktop builder predates it.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        if: startsWith(inputs.tag, 'v')
+        with:
+          ref: ${{ github.sha }}
+          path: announcement
+          sparse-checkout: scripts
+          persist-credentials: false
+
+      - name: Announce opted-in stable after desktop readback
+        if: startsWith(inputs.tag, 'v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          SOURCE_SHA: ${{ needs.resolve-desktop-release.outputs.source_sha }}
+        run: python announcement/scripts/github_release.py announce --repo "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG" --source-sha "$SOURCE_SHA"
+
+  # Dispatch needs Actions write, not the release writer's Contents permission.
+  dispatch-mirror:
+    needs: stage-desktop
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
       - name: Dispatch release mirror
         env:
           GH_TOKEN: ${{ github.token }}
@@ -354,4 +376,4 @@ jobs:
           gh workflow run release-mirror.yml \
             --repo "$GITHUB_REPOSITORY" \
             --ref master \
-            -f dry_run=false
+            -f dry_run=false || echo '::warning::Mirror dispatch failed; the hourly mirror will retry. Check the public index.'

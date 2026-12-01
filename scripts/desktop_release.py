@@ -545,16 +545,25 @@ def record(*, version: str, target: str, tag: str, source_sha: str,
     )
 
 
-def verify(directory: Path, tag: str, source_sha: str, *, updater_enabled: bool = False) -> list[Path]:
+def expected_asset_names(tag: str, *, updater_enabled: bool) -> set[str]:
     version = desktop_version_from_tag(tag)
-    if SHA.fullmatch(source_sha) is None:
-        raise ValueError("Invalid source SHA")
     targets = release_targets(tag)
     expected = {name for target in targets for name in asset_names(version, target)}
     if updater_enabled:
         updater = run_path(str(Path(__file__).with_name("desktop_updater.py")))
         for target in targets:
             expected.update(updater["names"](version, target))
+    return expected
+
+
+def verify(directory: Path, tag: str, source_sha: str, *, updater_enabled: bool = False) -> list[Path]:
+    version = desktop_version_from_tag(tag)
+    if SHA.fullmatch(source_sha) is None:
+        raise ValueError("Invalid source SHA")
+    targets = release_targets(tag)
+    expected = expected_asset_names(tag, updater_enabled=updater_enabled)
+    if updater_enabled:
+        updater = run_path(str(Path(__file__).with_name("desktop_updater.py")))
         public = os.environ.get("AVIBE_DESKTOP_UPDATER_PUBLIC_KEY", "")
         if not public.strip():
             raise ValueError("Missing updater verification public key")

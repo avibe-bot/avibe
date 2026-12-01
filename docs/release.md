@@ -104,10 +104,11 @@ remain mandatory.
 ## Tags and notifications
 
 - Tags advance the latest version number, for example `v1.0.1` to `v1.0.2`.
-- For an official `v*` release, the annotated tag is the only release-state
-  input. Put `<!-- avibe:update-notification=none -->` in the tag annotation
-  for a silent release: no notification announces it and nothing installs it
-  automatically.
+- A stable `vX.Y.Z` publishes **silent**. To announce it after all three
+  Desktop targets are ready, put `<!-- avibe:announce-after-desktop -->` on
+  its own line in the annotated tag. An unflagged or lightweight tag stays
+  silent. `<!-- avibe:update-notification=none -->` always wins, even if both
+  appear. A silent release is not offered or installed automatically.
 - A GitHub-only RC (`gh-vX.Y.ZrcN`) is **silent by default**. It announces
   itself only when its annotated tag carries the explicit flag
   `<!-- avibe:update-notification=default -->` on a line by itself; the release
@@ -115,8 +116,8 @@ remain mandatory.
   every RC it cuts for testers. Without the flag (including a lightweight tag),
   the RC still builds and publishes, but its notes get the silent marker, so no
   automatic updater offers it. A silent marker in the annotation wins over the
-  flag. Stable `v*` tags are unchanged. A tag pushed on a commit from before
-  this rule runs that commit's older workflow and announces by default; put
+  flag. Tags pushed on older commits run those commits' notification rules;
+  put
   `<!-- avibe:update-notification=none -->` in its annotation when it must be
   silent.
 - On the Runtime, the periodic check neither notifies about nor automatically
@@ -157,7 +158,12 @@ Session reports it complete only after all of these hold:
   guest) included.
 - Core and PyPI (Stage 1) and the complete signed desktop set (Stage 2, about
   40 minutes later) publish from that tag; a failed Stage 2 is rerun or fixed
-  at once, never left for later.
+  at once, never left for later. Failure or cancellation before the announcement
+  leaves the stable silent. After reading back the signed Desktop bytes and
+  checking the complete asset list (currently 33), Stage 2 removes only the
+  two leading silent marker lines from an opted-in release. A Stage 2 replay
+  does not edit already-announced notes; Stage 1 never rewrites published
+  stable notes, so rerunning it cannot re-silence the release.
 - The mirror index lists the release with all its assets, and the `latest/`
   installer links point at it.
 - **The iPhone App ships in the same step.** The iOS coordinator moves the
@@ -403,9 +409,11 @@ that guard: the mirror holds the pinned release, verified against the manifest.
 `Release (AI Notes)` via `workflow_run`. `Desktop Release (Stage 2)` explicitly
 dispatches the mirror on `master` with `dry_run=false` after successfully
 attaching its verified assets; this does not depend on a downstream event from
-the token-dispatched desktop workflow. A rejected dispatch fails Stage 2
-visibly; recover by dispatching `release-mirror.yml` on `master` with
-`dry_run=false`, without rebuilding the signed installers. Dispatch acceptance
+the token-dispatched desktop workflow. If dispatch fails, Stage 2 logs a
+warning: the notes edit has already committed the announcement, and is not
+rolled back. The hourly mirror (minute 41) reconciles missed dispatches, or
+run `gh workflow run release-mirror.yml --ref master -f dry_run=false` to
+reconcile sooner without rebuilding installers. Dispatch acceptance
 is not mirror completion: require the mirror run to succeed and verify the
 published download URLs. Either stage can reconcile the same release without
 overwriting immutable bytes. It also keeps
