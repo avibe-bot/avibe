@@ -91,7 +91,7 @@ def exact_epoch3_graph(tmp_path, monkeypatch):
             for table in expected_tables
         }
 
-    def historical_schema_problem(conn):
+    def historical_schema_problem(conn, *, script=None):
         tables = {
             row[0]
             for row in conn.execute(

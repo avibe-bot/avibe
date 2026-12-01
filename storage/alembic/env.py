@@ -152,7 +152,7 @@ def run_migrations_online() -> None:
                                 and context.get_revision_argument() == boundary.down_revision)
             if installed_graph and (heads == set(script.get_heads()) or at_parent_target):
                 require_supported_compatibility_epoch(epoch)
-                problem = _compatible_schema_problem(raw)
+                problem = _compatible_schema_problem(raw, script=script)
                 if problem:
                     raise RuntimeError(problem)
 

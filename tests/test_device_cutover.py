@@ -99,6 +99,25 @@ def test_completed_main_does_not_read_or_recreate_unavailable_private(sealed_sou
     assert sidecar.read_bytes() == b'foreign sidecar, not for recovery'
 
 
+def test_later_epoch_keeps_sealed_table_names_without_granting_a_reader(sealed_source):
+    from storage import compatibility, migrations
+    from storage.device_migration_target import cut_epoch, device_boundary
+
+    path = sealed_source.main
+    graph = migrations._script_directory(migrations.alembic_config(path))
+    first = cut_epoch(device_boundary(graph))
+    with closing(sqlite3.connect(path)) as db:
+        db.execute('BEGIN')
+        assert compatibility.read_compatibility_epoch(db) == first
+        later = first + 1
+        db.execute('UPDATE state_meta SET value_json=? WHERE key=?', (str(later), compatibility.COMPATIBILITY_EPOCH_KEY))
+        assert migrations._compatible_schema_problem(db, script=graph) is None
+        assert migrations._head_schema_ready(db, migrations._table_names(db))
+        with pytest.raises(compatibility.CompatibilityEpochError, match='unsupported compatibility_epoch'):
+            compatibility.require_supported_compatibility_epoch(later)
+        db.rollback()
+
+
 def test_empty_pair_main_read_failure_is_not_private_loss(service):
     main_seal()
     source = verified()

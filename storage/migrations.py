@@ -663,7 +663,7 @@ def preflight_database(
                 ):
                     raise RevisionError("Stored revisions are not in the installed migration graph")
                 require_supported_compatibility_epoch(epoch)
-                problem = _compatible_schema_problem(conn)
+                problem = _compatible_schema_problem(conn, script=script)
                 if problem:
                     raise CompatibilityEpochError(problem)
                 return MigrationPreflight(
@@ -691,7 +691,7 @@ def preflight_database(
                     boundary is not None and current_revisions == target_revisions == {boundary.down_revision}
                 ):
                     require_supported_compatibility_epoch(epoch)
-                    problem = _compatible_schema_problem(conn)
+                    problem = _compatible_schema_problem(conn, script=script)
                     if problem:
                         raise CompatibilityEpochError(problem)
             elif BRIDGE_REVISION in installed_revisions:
@@ -720,7 +720,7 @@ def preflight_database(
                 # Importer repair is independent of 0089 and already runs
                 # without a new snapshot on the released 0088 startup path.
                 # Completion permits skipping that work, never controls S2.
-                clone_first_backup = _compatible_schema_problem(conn) is None
+                clone_first_backup = _compatible_schema_problem(conn, script=script) is None
                 imports_complete = completed_sqlite_imports(conn)
             if epoch == 3 and current_revisions == target_revisions == {"20261114_0089"}:
                 from storage.importer import completed_sqlite_imports
@@ -759,14 +759,29 @@ def preflight_database(
     )
 
 
-def _compatible_schema_problem(conn: sqlite3.Connection) -> str | None:
+def _uses_sealed_schedule_schema(conn: sqlite3.Connection, script: ScriptDirectory | None = None) -> bool:
+    """Select table names only. Reader admission and migration authority are separate."""
+    from storage.device_migration_target import cut_epoch, device_boundary
+
+    epoch = read_compatibility_epoch(conn)
+    if epoch is None:
+        return False
+    if script is None:
+        # Normal readiness uses the installed graph, not a URL for a second DB.
+        location = alembic_dir()
+        script = _installed_script_directory(str(location), (location / 'versions').stat().st_mtime_ns)
+    boundary = device_boundary(script)
+    return boundary is not None and epoch >= cut_epoch(boundary)
+
+
+def _compatible_schema_problem(conn: sqlite3.Connection, *, script: ScriptDirectory | None = None) -> str | None:
     """Bounded schema inspection, never a repair or a full-database scan."""
     from storage.models import metadata
 
     from storage.device_cutover import MAIN_TABLES, PREFIX
 
     tables = _table_names(conn)
-    cut = read_compatibility_epoch(conn) == 4
+    cut = _uses_sealed_schedule_schema(conn, script)
     for table in metadata.tables.values():
         name = table.name
         if cut and name in MAIN_TABLES:
@@ -1051,7 +1066,7 @@ def _column_names(conn: sqlite3.Connection, table: str) -> set[str]:
 def _head_schema_ready(conn: sqlite3.Connection, tables: set[str]) -> bool:
     from storage.device_cutover import MAIN_TABLES, PREFIX
     expected = HEAD_TABLES
-    if read_compatibility_epoch(conn) == 4:
+    if _uses_sealed_schedule_schema(conn):
         if any(name in tables for name in MAIN_TABLES):
             return False
         expected = (expected - set(MAIN_TABLES)) | {PREFIX + name for name in MAIN_TABLES}
