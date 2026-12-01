@@ -29,6 +29,21 @@ EXTRA = {"opaque": ["future", {"value": 7}]}
 TABLES = ("scope_settings", "agent_sessions", "runtime_records", "run_definitions", "messages", "agent_events", "state_meta")
 
 
+class CompactFactMismatch(Exception):
+    """Only explicit comparisons of completed product calls raise this verdict."""
+
+
+def _expect_fact(matches: bool, fact: str) -> None:
+    if not matches:
+        raise CompactFactMismatch(fact)
+
+
+# The entire negative-verdict vocabulary on the probe wire. Candidate stages
+# cannot issue a negative verdict; exceptions from product/harness code are fatal.
+READER_FACTS = {"epoch3-read": {"cache", "catalog", "vault"}, "epoch3-exercise": {"cache", "catalog", "vault"},
+                "projection-read": {"projection"}}
+
+
 def _probe(action: str, home: Path) -> dict:
     """Run common real store APIs under whichever binary owns this interpreter."""
     import storage
@@ -67,13 +82,20 @@ def _probe(action: str, home: Path) -> dict:
                 migrations.run_migrations(db, revision=revision.revision)
                 return {**identity, "revision": revision.revision}
         raise RuntimeError("No epoch-3 writer fixture on the candidate graph")
-    if action.startswith("projection-"):
-        return {**identity, **_projection_probe(action, home)}
-    if action.startswith("epoch3-"):
-        # Only harness code is loaded from this path; product imports still
-        # belong to the isolated interpreter (no checkout sys.path injection).
-        probe = runpy.run_path(str(Path(__file__).with_name("sqlite_epoch3_probe.py")))
-        return {**identity, **probe["run"](action, home)}
+    if action.startswith(("projection-", "epoch3-")):
+        try:
+            if action.startswith("projection-"):
+                _projection_probe(action, home)
+            else:
+                # Only harness code is loaded from this path; product imports still
+                # belong to the isolated interpreter (no checkout sys.path injection).
+                probe = runpy.run_path(str(Path(__file__).with_name("sqlite_epoch3_probe.py")))
+                probe["run"](action, home, expect=_expect_fact)
+        except CompactFactMismatch as exc:
+            if str(exc) not in READER_FACTS.get(action, ()):
+                raise
+            return {**identity, "stage": action, "verdict": str(exc)}
+        return {**identity, "stage": action, "verdict": "passed"}
 
     from config.v2_settings import ChannelSettings, SettingsState
     from storage import agent_events_service, messages_service
@@ -212,7 +234,7 @@ def _projection_facts(steps, groups, details, sql, canonical) -> dict:
     }))
 
 
-def _projection_probe(action: str, home: Path) -> dict:
+def _projection_probe(action: str, home: Path) -> None:
     """Actual candidate writes, then actual released Activity/SQL readers.
 
     No source import is added by this helper: its reader runs in the wheel's -I
@@ -279,17 +301,17 @@ def _projection_probe(action: str, home: Path) -> dict:
         fixture = json.loads(fixture_path.read_text())
         with engine.connect() as conn:
             # The preexisting non-Vibey compatibility trace survives unchanged.
-            assert conn.execute(select(agent_events.c.content_text).where(
+            _expect_fact(conn.execute(select(agent_events.c.content_text).where(
                 agent_events.c.session_id == session, agent_events.c.event_type == "tool_call",
-            ).order_by(agent_events.c.id)).scalars().all() == ["legacy tool trace"]
+            ).order_by(agent_events.c.id)).scalars().all() == ["legacy tool trace"], "projection")
             steps = tool_activity_service.response_steps(conn, session_id=session, response_ids=fixture["responses"])
             steps.sort(key=lambda row: (row["order_micros"], row["order_index"], row["id"]))
-            assert len(steps) == 2 and [row["status"] for row in steps] == ["completed", "failed"]
+            _expect_fact([row["status"] for row in steps] == ["completed", "failed"], "projection")
             groups = agent_activity_service.list_turn_groups(conn, session_id=session)
             details = [agent_activity_service.get_turn_group(conn, session_id=session, group_id=group["id"])
                        for group in groups["groups"]]
-            assert {row["id"] for group in details for row in group["rows"] if row["kind"] == "tool_call"}.issuperset(
-                row["id"] for row in steps)
+            tool_rows = {row["id"] for group in details for row in group["rows"] if row["kind"] == "tool_call"}
+            _expect_fact(tool_rows.issuperset(row["id"] for row in steps), "projection")
             canonical = [tuple(row) for row in conn.execute(select(messages.c.id, messages.c.content_json, messages.c.context_seq)
                                                           .where(messages.c.id.in_(fixture["responses"])).order_by(messages.c.id))]
         query = run_read_only_query(
@@ -300,8 +322,7 @@ def _projection_probe(action: str, home: Path) -> dict:
         if action == "projection-seed":
             fixture_path.write_text(json.dumps({**fixture, "snapshot": snapshot}))
         else:
-            assert snapshot == fixture["snapshot"], "released reader lost or changed projected tool presentation"
-        return {"projection_contract": "passed", "projected_steps": len(steps), "physical_vibey_traces": 0}
+            _expect_fact(snapshot == fixture["snapshot"], "projection")
     finally:
         engine.dispose()
 
@@ -404,31 +425,49 @@ def _require_position(db: Path, revision: str, epoch: int) -> None:
         raise RuntimeError(f"Expected fixture at {revision} epoch {epoch}; found {stamps}, {marker}")
 
 
-def _verify_compact_writers(python: Path, home: Path) -> int | None:
-    """Prove writer bytes on their actual schema, not on a relabelled head DB."""
+def _verify_compact_writers(python: Path, home: Path, reader: dict) -> int | None:
+    """No subprocess/fixture exception is a completed reader verdict."""
     db = home / "state" / "vibe.sqlite"
     candidate = Path(sys.executable)
-    try:
-        revision = run_probe(candidate, "epoch3-prepare", home, current=True)["revision"]
-        _require_position(db, revision, 3)
-        for action, current in (("epoch3-seed", True), ("epoch3-read", False), ("epoch3-exercise", False),
-                                ("epoch3-return", True), ("projection-seed", True), ("projection-read", False)):
-            read_only = action in ("epoch3-read", "projection-read")
-            before = (_logical_db(db), _artifacts(home)) if read_only else None
-            print(json.dumps(run_probe(candidate if current else python, action, home, current=current)), flush=True)
-            _require_position(db, revision, 3)
-            if read_only and before != (_logical_db(db), _artifacts(home)):
-                raise RuntimeError(f"{action} mutated epoch-3 state")
-        # Keep the existing projection compatible-open control as well as the
-        # exact deferred-cut revision above. No further writer uses this DB.
-        with closing(sqlite3.connect(db)) as conn, conn:
-            conn.execute("UPDATE alembic_version SET version_num=?", (FUTURE_REVISION,))
-        before = _logical_db(db), _artifacts(home)
-        run_probe(python, "projection-read", home)
-        if before != (_logical_db(db), _artifacts(home)):
-            raise RuntimeError("released projection reader mutated compatible future state")
-    except (RuntimeError, sqlite3.Error) as exc:
-        print(json.dumps({"compact_writer_contract": "failed", "reason": str(exc)}), flush=True)
+    prepared = run_probe(candidate, "epoch3-prepare", home, current=True)
+    revision = prepared["revision"]
+    if set(prepared) != {"storage", "version", "revision"} or not isinstance(revision, str) or not revision:
+        raise RuntimeError(f"Unexpected epoch3-prepare result: {prepared}")
+    candidate_identity = {key: prepared[key] for key in ("storage", "version")}
+    reader_identity = {key: reader[key] for key in candidate_identity}
+    _require_position(db, revision, 3)
+
+    def passed(action: str, *, current: bool, stamp: str = revision) -> bool:
+        read_only = action in ("epoch3-read", "projection-read")
+        before = (_logical_db(db), _artifacts(home)) if read_only else None
+        result = run_probe(candidate if current else python, action, home, current=current)
+        expected = {**(candidate_identity if current else reader_identity), "stage": action}
+        verdict = result.get("verdict")
+        if result != {**expected, "verdict": verdict} or not (
+            verdict == "passed" or (not current and verdict in READER_FACTS[action])
+        ):
+            raise RuntimeError(f"Unexpected {action} probe result: {result}")
+        _require_position(db, stamp, 3)
+        if read_only and before != (_logical_db(db), _artifacts(home)):
+            verdict = "read-only state changed"
+        if verdict == "passed":
+            return True
+        warning = (f"Released SQLite reader failed {action} ({verdict}); withholding both the migration "
+                   "and compact-writer capabilities. Snapshots and verbose writes remain enabled.")
+        print(f"WARNING: {warning}", file=sys.stderr, flush=True)
+        if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
+            with Path(summary).open("a", encoding="utf-8") as stream:
+                print(f"- **Warning:** {warning}", file=stream)
+        return False
+
+    for action, current in (("epoch3-seed", True), ("epoch3-read", False), ("epoch3-exercise", False),
+                            ("epoch3-return", True), ("projection-seed", True), ("projection-read", False)):
+        if not passed(action, current=current):
+            return None
+    # Keep the projection compatible-open control. No further writer uses this DB.
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute("UPDATE alembic_version SET version_num=?", (FUTURE_REVISION,))
+    if not passed("projection-read", current=False, stamp=FUTURE_REVISION):
         return None
     print(json.dumps({"compact_writer_contract": "passed", "revision": revision, "verified_epoch": 3}), flush=True)
     return 3
@@ -447,12 +486,11 @@ def verify_predecessor(python: Path, home: Path, *, expected_version: str, requi
         return BuildCapabilities(None, None)
     compact_epoch = None
     if 3 in identity["supported_epochs"]:
-        compact_epoch = _verify_compact_writers(python, home / "compact")
-    if predecessor_epoch == 3 and compact_epoch is None:
-        # A populated epoch-3 home can already contain compact history. Disabling
-        # future compact writes cannot establish a safe no-copy rollback to a
-        # reader that failed on those rows. Do not broaden the old snapshot gate.
-        predecessor_epoch = None
+        compact_epoch = _verify_compact_writers(python, home / "compact", identity)
+        if compact_epoch is None:
+            # Even a later same-epoch RC can have inherited compact history.
+            # Disabling future compact writes does not make rollback safe.
+            predecessor_epoch = None
     proofs = BuildCapabilities(predecessor_epoch, compact_epoch)
     print(json.dumps({"verified_capabilities": proofs._asdict()}), flush=True)
     return proofs
@@ -570,15 +608,16 @@ def main(argv: list[str] | None = None) -> int:
             raise RuntimeError("Published predecessor changed during verification; rerun against the actual predecessor")
     if args.require_refusal:
         return 0
+    from storage.compatibility import VERIFIED_COMPACT_WRITER_EPOCH, VERIFIED_PREDECESSOR_EPOCH
+
+    # Publishing reruns the tests, not the decision to drop a reviewed source
+    # claim. A deliberate fallback must first be reflected in source and CI.
+    if VERIFIED_PREDECESSOR_EPOCH is not None and VERIFIED_PREDECESSOR_EPOCH != proofs.predecessor_epoch:
+        raise RuntimeError("This source enables no-copy without a passing published-predecessor contract")
+    if VERIFIED_COMPACT_WRITER_EPOCH is not None and VERIFIED_COMPACT_WRITER_EPOCH != proofs.compact_writer_epoch:
+        raise RuntimeError("This source enables compact writes without a passing epoch-3 writer contract")
     if args.activate:
         activate_build(proofs)
-    else:
-        from storage.compatibility import VERIFIED_COMPACT_WRITER_EPOCH, VERIFIED_PREDECESSOR_EPOCH
-
-        if VERIFIED_PREDECESSOR_EPOCH is not None and VERIFIED_PREDECESSOR_EPOCH != proofs.predecessor_epoch:
-            raise RuntimeError("This source enables no-copy without a passing published-predecessor contract")
-        if VERIFIED_COMPACT_WRITER_EPOCH is not None and VERIFIED_COMPACT_WRITER_EPOCH != proofs.compact_writer_epoch:
-            raise RuntimeError("This source enables compact writes without a passing epoch-3 writer contract")
     return 0
 
 

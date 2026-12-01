@@ -253,22 +253,27 @@ literals in `storage.compatibility` before building the wheel and sdist:
   The populated fixture must reach the candidate's declared graph head and
   epoch. If the predecessor refuses that epoch without mutation, the result is
   `None`, **not** a rollback claim. An unexpected admission or failed applicable
-  migration contract stops verification. At head epoch 3, a failed compact
-  round trip also withholds the migration proof: a populated home can already
-  contain those rows, even if all subsequent writes are verbose. Skipping a
-  snapshot still requires a proven additive same-epoch path and complete import
-  receipts.
+  migration contract stops verification. A failed compact fact also withholds
+  the migration proof, even if a later RC admits the head: an upgraded home
+  can still contain compact rows from epoch 3. Skipping a snapshot still
+  requires a proven additive same-epoch path and complete import receipts.
 - `VERIFIED_COMPACT_WRITER_EPOCH = 3` means the released binary can read,
   write and clean up after candidate compact writers on an **epoch-3 database**.
   A separate fixture runs real migrations up to the last epoch-3 revision,
   even when the graph head is newer. The probe checks that it stays there
-  through the cache, Vault, Skill and tool-projection round trip. An unsupported
-  predecessor or failed compact round trip leaves this literal `None`: the
-  three writers stay inline and tool traces are retained. Epoch 4 is not
-  authorized by this proof. The historical epoch-2 tool-projection gate is
-  unchanged.
+  through the cache, Vault, Skill and tool-projection round trip. If the wheel
+  does not support epoch 3, this literal stays `None`. If a released probe
+  completes but its observed read, write or cleanup facts disagree, the harness
+  warns in the log and GitHub job summary and withholds both proofs. A probe
+  crash, candidate failure, unexpected result or fixture error instead **stops
+  the build**: an incomplete run is not a reader verdict. Without the compact
+  proof, the writers stay inline and retain traces. This proof grants nothing
+  on epoch 4; a verified epoch-3 build preserves epoch-2 tool projection.
 
-CI rejects an enabled source literal without its own proof. There is no runtime
+CI and the publisher reject an enabled source literal without its own proof.
+`--activate` may fill an unclaimed capability but cannot silently downgrade a
+reviewed source claim. An intentional downgrade first clears it in source.
+There is no runtime
 network check, config switch, per-DB lineage or separate attestation registry.
 The [coordinated writer plan](../plans/epoch3-writer-activation.md) records the
 actual 3.2.6 wheel and the [representation contract](../plans/vibey-tool-activity-projection.md#released-reader-proof)

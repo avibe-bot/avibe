@@ -20,6 +20,12 @@ from tests.migration_helpers import latest_migration_revision
 pytestmark = pytest.mark.no_sqlite_template
 
 
+@pytest.fixture(autouse=True)
+def isolate_ci_summary(monkeypatch):
+    # A deliberately incompatible test wheel must never warn in a real job summary.
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+
+
 def _release(tag, at, **kwargs):
     return {"tag_name": tag, "published_at": at, "draft": False, **kwargs}
 
@@ -109,25 +115,32 @@ def test_wrong_previous_binary_is_rejected_before_any_store_write(tmp_path, monk
     assert not (tmp_path / "state").exists()
 
 
-@pytest.mark.parametrize("loss", [None, "replacement", "json", "projection", "cache", "vault", "catalog"])
+@pytest.mark.parametrize("loss", [None, "replacement", "json", "projection", "cache", "vault", "catalog", "missing-catalog", "bad-output"])
 def test_source_fixture_exercises_probe_and_detects_reader_write_loss(tmp_path, monkeypatch, capsys, loss):
     real_probe = contract.run_probe
+    summary = tmp_path / "job-summary.md"
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
 
     def source_fixture(python, action, home, *, current=False):
-        if not current and action == "epoch3-read" and loss in {"cache", "vault", "catalog"}:
+        result = real_probe(Path(sys.executable), action, home, current=True)
+        if action == "epoch3-read" and loss == "bad-output":
+            # Even a clean subprocess exit is not a defined reader verdict.
+            return {**result, "verdict": "unknown", "version": "source-fixture"}
+        if current and action == "epoch3-seed" and loss in {"cache", "vault", "catalog", "missing-catalog"}:
             with sqlite3.connect(home / "state/vibe.sqlite") as conn:
                 if loss == "cache":
                     conn.execute("DELETE FROM session_cache_state")
                 elif loss == "vault":
                     conn.execute("DELETE FROM vault_audit_access_snapshots")
-                else:
+                elif loss == "missing-catalog":
                     conn.execute("DELETE FROM skill_catalogs")
-        if not current and action == "projection-read" and loss == "projection":
+                else:
+                    conn.execute("UPDATE agent_events SET content_json='{}' WHERE event_type='skill.catalog_result'")
+        if current and action == "projection-seed" and loss == "projection":
             with sqlite3.connect(home / "state/vibe.sqlite") as conn:
                 conn.execute("UPDATE messages SET metadata_json=json_set(metadata_json, '$.tool_projection.version', 99) "
                              "WHERE json_extract(metadata_json, '$.tool_projection.version')=1")
-        result = real_probe(Path(sys.executable), action, home, current=True)
-        if action == "identity":
+        if not current:
             # Name this explicitly as a source fixture, never a published result.
             result["version"] = "source-fixture"
         if not current and action == "exercise" and loss in {"replacement", "json"}:
@@ -152,12 +165,20 @@ def test_source_fixture_exercises_probe_and_detects_reader_write_loss(tmp_path, 
     if loss in {"replacement", "json"}:
         with pytest.raises((AssertionError, RuntimeError), match="lost new values|verify probe failed"):
             contract.verify_predecessor(fixture_python, tmp_path, expected_version="source-fixture")
+    elif loss in {"missing-catalog", "bad-output"}:
+        # A product exception (even one caused by corrupted fixture data) or
+        # malformed result must stop verification. Neither is a reader verdict.
+        with pytest.raises(RuntimeError, match="CatalogReferenceError|Unexpected epoch3-read probe result"):
+            contract.verify_predecessor(fixture_python, tmp_path, expected_version="source-fixture")
+        assert not summary.exists()
     else:
         proofs = contract.verify_predecessor(fixture_python, tmp_path, expected_version="source-fixture")
         assert proofs == ((3, 3) if loss is None else (None, None))
         if loss is not None:
             failed_action = "projection-read" if loss == "projection" else "epoch3-read"
-            assert f"Isolated {failed_action} probe failed" in capsys.readouterr().out
+            reason = f"Released SQLite reader failed {failed_action} ({loss}); withholding both"
+            assert f"WARNING: {reason}" in capsys.readouterr().err
+            assert reason in summary.read_text()
 
 
 def test_source_fixture_proves_trace_only_reader_refusal_is_not_a_capability_pass(tmp_path, monkeypatch):
@@ -177,10 +198,10 @@ def test_source_fixture_proves_trace_only_reader_refusal_is_not_a_capability_pas
     assert contract.verify_predecessor(contract.ROOT / "bin/python", tmp_path, expected_version="source-fixture") == (None, None)
 
 
-@pytest.mark.parametrize("case", ["passing-reader", "cache-loss", "deferred-head"])
+@pytest.mark.parametrize("case", ["passing-reader", "cache-loss", "deferred-head", "admitted-head-pass", "admitted-head-cache-loss"])
 def test_newer_graph_distinguishes_head_refusal_from_epoch3_writer_proof(tmp_path, monkeypatch, case):
-    # An actual breaking migration in a test-only candidate graph. The source
-    # predecessor subprocess has neither that revision nor epoch-4 admission.
+    # An actual breaking migration in a test-only candidate graph.
+    # Only the prospective later RC predecessor cases admit epoch 4.
     from storage import compatibility, importer, migrations
 
     parent = latest_migration_revision()
@@ -196,17 +217,20 @@ def test_newer_graph_distinguishes_head_refusal_from_epoch3_writer_proof(tmp_pat
     monkeypatch.setattr(migrations, "alembic_dir", lambda: graph)
     monkeypatch.setattr(compatibility, "SUPPORTED_COMPATIBILITY_EPOCHS", frozenset({1, 2, 3, 4}))
 
+    admitted_head = case.startswith("admitted-head-")
+
     def source_fixture(python, action, home, *, current=False):
-        if current:
+        if current or admitted_head:
             with monkeypatch.context() as env:
                 for key, value in contract._probe_env(home).items():
                     env.setenv(key, value)
-                return contract._probe(action, home)
-        if action == "epoch3-read" and case == "cache-loss":
+                result = contract._probe(action, home)
+        else:
+            result = real_probe(Path(sys.executable), action, home, current=True)
+        if current and action == "epoch3-seed" and case.endswith("cache-loss"):
             with sqlite3.connect(home / "state/vibe.sqlite") as conn:
                 conn.execute("DELETE FROM session_cache_state")
-        result = real_probe(Path(sys.executable), action, home, current=True)
-        if action == "identity":
+        if not current:
             result.update(version="source-fixture")
         return result
 
@@ -219,6 +243,7 @@ def test_newer_graph_distinguishes_head_refusal_from_epoch3_writer_proof(tmp_pat
         with pytest.raises(RuntimeError, match="Expected fixture at 20991130_9001 epoch 4"):
             contract.verify_predecessor(contract.ROOT / "bin/python", home, expected_version="source-fixture")
         return
-    expected = (None, 3) if case == "passing-reader" else (None, None)
+    expected = {"passing-reader": (None, 3), "admitted-head-pass": (4, 3)}.get(case, (None, None))
     assert contract.verify_predecessor(contract.ROOT / "bin/python", home, expected_version="source-fixture") == expected
-    contract._require_position(home / "state/vibe.sqlite", "20991130_9001", 4)
+    if not admitted_head:
+        contract._require_position(home / "state/vibe.sqlite", "20991130_9001", 4)

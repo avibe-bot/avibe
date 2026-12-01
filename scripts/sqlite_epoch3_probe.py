@@ -13,7 +13,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 
-def run(action: str, home: Path) -> dict:
+def run(action: str, home: Path, *, expect) -> None:
     from sqlalchemy import select
 
     from core import skill_observability as observations
@@ -108,28 +108,29 @@ def run(action: str, home: Path) -> dict:
         session, record = fixture["session"], fixture["record"]
         now = datetime.fromisoformat(fixture["now"])
         if action in ("epoch3-seed", "epoch3-read", "epoch3-exercise"):
-            assert asyncio.run(restored(session)) == [record], "released cache reader lost normalized prefix state"
+            expect(asyncio.run(restored(session)) == [record], "cache")
             with engine.connect() as conn:
-                assert raw_events(conn, [fixture["observation"]["id"], fixture["second"]["id"]]) == fixture["events"]
+                expect(raw_events(conn, [fixture["observation"]["id"], fixture["second"]["id"]]) == fixture["events"], "catalog")
                 events = agent_events_service.list_session_events(conn, session_id=session)
-                assert len([e for e in events if e["event_type"] == "skill.catalog_result"
-                            and e["content"] == fixture["observation"]["content"]]) == 2
-                assert sorted(row["id"] for row in vault.list_audit(conn, user_context=member) if row["event"] == "proxied") == fixture["visible"]
+                expect(len([e for e in events if e["event_type"] == "skill.catalog_result"
+                            and e["content"] == fixture["observation"]["content"]]) == 2, "catalog")
+                visible = sorted(row["id"] for row in vault.list_audit(conn, user_context=member) if row["event"] == "proxied")
+                expect(visible == fixture["visible"], "vault")
         if action == "epoch3-exercise":
             # Execute the old binary's real inline writer and duplicate receipt.
             with engine.begin() as conn:
-                assert skills.record(conn, fixture["observation"], enabled=lambda: True, now=now) == "duplicate"
-                assert raw_events(conn, [fixture["observation"]["id"], fixture["second"]["id"]]) == fixture["events"]
+                expect(skills.record(conn, fixture["observation"], enabled=lambda: True, now=now) == "duplicate", "catalog")
+                expect(raw_events(conn, [fixture["observation"]["id"], fixture["second"]["id"]]) == fixture["events"], "catalog")
                 inline = deepcopy(fixture["observation"])
                 inline["id"] += "-old-writer"
-                assert skills.record(conn, inline, enabled=lambda: True, now=now) == "accepted"
+                expect(skills.record(conn, inline, enabled=lambda: True, now=now) == "accepted", "catalog")
                 # Old clear must trigger GC without a new table or Python helper.
                 skills.clear(conn, now=now)
-                assert conn.execute(select(skill_catalogs)).first() is None
+                expect(conn.execute(select(skill_catalogs)).first() is None, "catalog")
                 vault.audit(conn, "proxied", secret_name="EPOCH3_CONTRACT", access_snapshot=fixture["public"])
             newer = {**record, "started_at": 120}
             asyncio.run(store.append_response(session, message, final=True, cache=newer))
-            assert asyncio.run(restored(session)) == [newer]
+            expect(asyncio.run(restored(session)) == [newer], "cache")
         if action == "epoch3-return":
             newer = {**record, "started_at": 120}
             assert asyncio.run(restored(session)) == [newer], "returning reader ignored newer bridge inline state"
@@ -146,7 +147,6 @@ def run(action: str, home: Path) -> dict:
                 with engine.begin() as conn:
                     vault.audit(conn, "proxied", secret_name="EPOCH3_CONTRACT", access_snapshot=fixture["public"])
                     assert conn.execute(select(state_meta.c.value_json).where(state_meta.c.key == "vault_audit_snapshot_high_water")).scalar_one() == high
-        return {"epoch3_contract": "passed", "stage": action}
     finally:
         sessions.close()
         engine.dispose()
