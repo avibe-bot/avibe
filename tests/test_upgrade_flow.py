@@ -1225,6 +1225,10 @@ def test_do_upgrade_keeps_active_launcher_when_staged_install_fails(monkeypatch,
     result = api.do_upgrade(auto_restart=False)
 
     assert result["ok"] is False
+    assert result["upgrade_result"] == {
+        "state": "install_failed", "installed_version": None, "running_version": vibe.__version__,
+    }
+    assert not result["restarting"] and result["output"]
     assert launcher.resolve() == old.resolve()
 
 
@@ -1725,6 +1729,9 @@ def test_do_upgrade_reports_restart_scheduling_failure_as_partial_success(monkey
 
     assert result["ok"] is True
     assert result["restarting"] is False
+    assert result["upgrade_result"] == {
+        "state": "installed_restart_blocked", "installed_version": "99.0", "running_version": vibe.__version__,
+    }
     assert result["message"] == "Upgrade successful, but restart scheduling failed. Please restart vibe."
     assert "Restart scheduling failed" in result["output"]
     assert "bad launcher" in result["output"]
@@ -1990,9 +1997,10 @@ def test_cmd_upgrade_reports_restart_scheduling_failure_as_partial_success(monke
 
     assert cli.cmd_upgrade() == 2
     output = capsys.readouterr().out
-    assert "Upgrade installed, but restart scheduling failed." in output
-    assert "Restart error: bad launcher" in output
-    assert "Run `vibe restart` to use the new version." in output
+    assert json.loads(output.splitlines()[-1]) == {
+        "state": "installed_restart_blocked", "installed_version": "2.2.0", "running_version": cli.__version__,
+    }
+    assert "Upgrade successful!" not in output
     assert "Upgrade failed" not in output
     assert prepared == []
 
@@ -2043,7 +2051,7 @@ def test_cmd_upgrade_preserves_restart_failure_when_advisory_output_fails(
                 self.parts: list[str] = []
 
             def write(self, text):
-                if "Restart error:" in text:
+                if "installed_restart_blocked" in text:
                     raise BrokenPipeError("closed pipe")
                 self.parts.append(text)
                 return len(text)
@@ -2057,7 +2065,7 @@ def test_cmd_upgrade_preserves_restart_failure_when_advisory_output_fails(
 
     assert cli.cmd_upgrade() == 2
     if sink == "cp1252":
-        assert r"\u6743\u9650" in stream.getvalue()
+        assert "installed_restart_blocked" in stream.getvalue()
 
 
 def test_cmd_upgrade_keeps_runtime_stopped_when_it_was_not_running(monkeypatch):

@@ -19,9 +19,9 @@ READY = START + timedelta(seconds=20)
 EXPIRES = READY + timedelta(hours=72)
 
 
-def _database(tmp_path: Path) -> Path:
-    target = tmp_path / "donn\u00e9es" / "vibe.sqlite"
-    target.parent.mkdir()
+def _database(tmp_path: Path, *, directory: str = "donn\u00e9es") -> Path:
+    target = tmp_path / directory / "vibe.sqlite"
+    target.parent.mkdir(exist_ok=True)
     with sqlite3.connect(target) as connection:
         connection.execute("create table alembic_version (version_num text primary key)")
         connection.execute("insert into alembic_version values ('old')")
@@ -288,8 +288,8 @@ def test_symlink_backup_root_is_not_traversed(tmp_path):
     assert (actual_root / backup.name).exists()
 
 
-def test_restore_revokes_all_prior_expiry_and_preserves_displaced_writes(tmp_path):
-    db_path = _database(tmp_path)
+def test_restore_revokes_all_prior_expiry_and_preserves_displaced_writes(restore_state_dir):
+    db_path = _database(restore_state_dir, directory=".")
     old = _attempt(db_path)
     latest = _attempt(db_path, now=START + timedelta(days=1))
     with sqlite3.connect(db_path) as connection:
@@ -308,8 +308,8 @@ def test_restore_revokes_all_prior_expiry_and_preserves_displaced_writes(tmp_pat
     )
 
 
-def test_failed_restore_does_not_keep_an_old_expiry_clock(monkeypatch, tmp_path):
-    db_path = _database(tmp_path)
+def test_failed_restore_does_not_keep_an_old_expiry_clock(monkeypatch, restore_state_dir):
+    db_path = _database(restore_state_dir, directory=".")
     backup = _attempt(db_path)
 
     def fail_swap(*args, **kwargs):
@@ -360,10 +360,10 @@ def test_lifecycle_completion_checks_target_without_full_scan(tmp_path, monkeypa
 
 
 @pytest.mark.parametrize("corrupt", [False, True])
-def test_restore_records_fresh_verification_without_reauthorizing_expiry(tmp_path, monkeypatch, corrupt):
+def test_restore_records_fresh_verification_without_reauthorizing_expiry(restore_state_dir, monkeypatch, corrupt):
     # A prior pass is not permanent restore permission. Recheck the actual staged
     # copy, persist this result, and retain all evidence on either outcome.
-    db_path = _database(tmp_path)
+    db_path = _database(restore_state_dir, directory=".")
     backup = _attempt(db_path)
     backups.restore_sqlite_backup(backup, db_path)
     assert _manifest(backup)["verification"]["status"] == "passed"
@@ -391,10 +391,10 @@ def test_restore_records_fresh_verification_without_reauthorizing_expiry(tmp_pat
 
 
 @pytest.mark.parametrize("corrupt", [False, True])
-def test_restore_receipt_failure_prevents_swap(tmp_path, monkeypatch, corrupt):
+def test_restore_receipt_failure_prevents_swap(restore_state_dir, monkeypatch, corrupt):
     # Publishing a pass is part of promotion: an I/O failure must leave both
     # generations intact, not swap and then report an ambiguous failure.
-    db_path = _database(tmp_path)
+    db_path = _database(restore_state_dir, directory=".")
     backup = _attempt(db_path)
     before = db_path.read_bytes()
     if corrupt:

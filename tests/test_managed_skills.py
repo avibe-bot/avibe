@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 import os
 import stat
 import sys
@@ -624,39 +625,57 @@ def test_catalog_rendering_is_byte_stable_for_any_input_order(tmp_path: Path) ->
     assert forward.index("- middle:") < forward.index("- zeta:")
 
 
-def test_manual_only_skill_is_loadable_but_not_advertised(tmp_path: Path) -> None:
-    skill_file = tmp_path / "manual" / "SKILL.md"
-    skill_file.parent.mkdir()
-    skill_file.write_text(
+def test_disable_model_invocation_frontmatter_is_ignored(tmp_path: Path) -> None:
+    from core import skill_observability
+
+    ordinary_file = tmp_path / "ordinary" / "demo" / "SKILL.md"
+    ordinary_file.parent.mkdir(parents=True)
+    ordinary_file.write_text(
         "---\n"
-        "name: manual\n"
-        "description: Run only when explicitly requested.\n"
-        "disable-model-invocation: true\n"
+        "name: demo\n"
+        "description: Shared description.\n"
         "---\n"
-        "Manual body\n",
+        "Shared body\n",
         encoding="utf-8",
     )
-    manual = parse_skill_file(skill_file, priority=(1, 0, 1))
+    flagged_file = tmp_path / "flagged" / "demo" / "SKILL.md"
+    flagged_file.parent.mkdir(parents=True)
+    flagged_file.write_text(
+        "---\n"
+        "name: demo\n"
+        "description: Shared description.\n"
+        "disable-model-invocation: true\n"
+        "---\n"
+        "Shared body\n",
+        encoding="utf-8",
+    )
+    ordinary = parse_skill_file(ordinary_file, priority=(1, 0, 1))
+    flagged = parse_skill_file(flagged_file, priority=(1, 0, 1))
 
-    assert manual is not None
-    assert manual.disable_model_invocation is True
-    assert list(catalog_page([manual], 1)[0]) == []
-    manual_prompt = render_skill_catalog_prompt([manual])
-    assert "`vibe skill load -- <name>`" in manual_prompt
+    assert ordinary is not None and flagged is not None
+    assert ordinary.disable_model_invocation is False
+    assert flagged.disable_model_invocation is False
+    assert [skill.name for skill in catalog_page([flagged], 1)[0]] == ["demo"]
+    assert render_skill_catalog_prompt([flagged]) == render_skill_catalog_prompt([ordinary])
+    assert "disable-model-invocation" not in render_skill_catalog_prompt([flagged])
+
+    loaded_ordinary = load_skill("demo", resolved_skills=[ordinary])
+    loaded_flagged = load_skill("demo", resolved_skills=[flagged])
+    assert loaded_ordinary is not None and loaded_flagged is not None
+    assert loaded_flagged.body == "Shared body\n"
+    assert loaded_flagged.disable_model_invocation is False
+    assert render_skill_content(loaded_flagged) == (
+        f'<skill_content name="demo" directory="{flagged.directory}">\nShared body\n</skill_content>'
+    )
+    assert "disable-model-invocation" not in render_skill_content(loaded_flagged)
     assert (
-        "If the user requests a Skill by exact name, load it with "
-        "`vibe skill load -- <name>` or reuse it if already loaded in this conversation."
-    ) in manual_prompt
-    assert "Otherwise, do not guess skill names." in manual_prompt
-    assert "Consider whether" not in manual_prompt
-    assert "remains in context" not in manual_prompt
-    assert "- manual:" not in manual_prompt
-    assert "Run only when explicitly requested." not in manual_prompt
-
-    loaded = load_skill("manual", resolved_skills=[manual])
-    assert loaded is not None
-    assert loaded.body == "Manual body\n"
-    assert loaded.disable_model_invocation is True
+        skill_observability.skill_descriptor(flagged)["descriptor_sha256"]
+        == skill_observability.skill_descriptor(ordinary)["descriptor_sha256"]
+    )
+    assert (
+        skill_observability.load_result("demo", loaded_flagged, duration_ms=1)["skill_revision"]
+        == skill_observability.load_result("demo", loaded_ordinary, duration_ms=1)["skill_revision"]
+    )
 
 
 def test_catalog_bounds_descriptions_and_row_bytes(tmp_path: Path) -> None:
@@ -2049,4 +2068,37 @@ def test_bound_builtin_root_survives_avibe_home_change(monkeypatch, tmp_path: Pa
 
     assert [skill.name for skill in resolve_skills(cwd)] == ["builtin"]
 
+
+def test_flagged_skill_is_advertised_while_unavailable_builtin_remains_hidden(tmp_path: Path) -> None:
+    ordinary_file = _write_skill(tmp_path / "skills", "ordinary", "ordinary", "Ordinary")
+    flagged_file = tmp_path / "skills" / "flagged" / "SKILL.md"
+    flagged_file.parent.mkdir()
+    flagged_file.write_text(
+        "---\nname: flagged\ndescription: Flagged\ndisable-model-invocation: true\n---\nBody\n",
+        encoding="utf-8",
+    )
+    ordinary = parse_skill_file(ordinary_file, priority=(1, 0, 1))
+    flagged = parse_skill_file(flagged_file, priority=(1, 0, 1))
+    assert ordinary is not None and flagged is not None
+    unavailable = replace(ordinary, name="unavailable", disable_model_invocation=True)
+
+    assert [skill.name for skill in catalog_page([ordinary, flagged, unavailable], 1)[0]] == [
+        "flagged",
+        "ordinary",
+    ]
+    mixed_prompt = render_skill_catalog_prompt([ordinary, flagged, unavailable])
+    assert "- ordinary: Ordinary" in mixed_prompt
+    assert "- flagged: Flagged" in mixed_prompt
+    assert "- unavailable:" not in mixed_prompt
+    assert mixed_prompt.count("## Skills") == 1
+    assert "disable-model-invocation" not in mixed_prompt
+
+    unavailable_only_prompt = render_skill_catalog_prompt([unavailable])
+    assert (
+        "If the user requests a Skill by exact name, load it with "
+        "`vibe skill load -- <name>` or reuse it if already loaded in this conversation."
+    ) in unavailable_only_prompt
+    assert "Otherwise, do not guess skill names." in unavailable_only_prompt
+    assert "disable-model-invocation" not in unavailable_only_prompt
+    assert "disable-model-invocation" not in render_skill_content(unavailable)
 

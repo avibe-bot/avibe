@@ -8,6 +8,42 @@ final class ShowShareTests: XCTestCase {
     // These tests protect the native owner boundary: real authenticated WebKit
     // reads, current visible pixels, and one operation's system handoff/lease.
     // The old parser/files-only tests could not detect a broken capture path.
+    func testHomeScreenRejectsCredentialsAndNonShowAddresses() {
+        let valid = "https://cloud.example/show/ses_visible/"
+        XCTAssertNotNil(ShowHomeScreenRequest.parse(["sessionId": "ses_visible", "url": valid]))
+        for url in ["http://cloud.example/show/ses_visible/", "https://user:secret@cloud.example/show/ses_visible/",
+                    valid + "?token=secret", valid + "#secret", "https://cloud.example/", "https://cloud.example/show/a%2Fb/",
+                    "https://cloud.example/show/../", "file:///show/ses_visible/"] {
+            XCTAssertNil(ShowHomeScreenRequest.parse(["sessionId": "ses_visible", "url": url]), url)
+        }
+        XCTAssertNil(ShowHomeScreenRequest.parse(["sessionId": "ses_visible", "url": valid, "origin": "https://evil.example"]))
+    }
+
+    func testHomeScreenBridgeRereadsAccessAndServerAddressInIsolatedWorld() async throws {
+        let fixture = try await ShareFixture.make()
+        defer { fixture.close() }
+        let ownerURL = "https://cloud.example/show/ses_visible/"
+        fixture.state.update { $0.publicURL = ownerURL }
+        _ = try await fixture.webView.evaluateJavaScript("void (window.fetch = async () => { throw new Error('untrusted page fetch'); })")
+        let allowed = try await fixture.homeScreen(ownerURL)
+        XCTAssertEqual(allowed["opened"] as? Bool, true)
+        XCTAssertEqual(fixture.presenter.safariURLs, [URL(string: ownerURL)!])
+        let wrongOrigin = try await fixture.homeScreen("https://evil.example/show/ses_visible/")
+        XCTAssertEqual(wrongOrigin["error"] as? String, "forbidden")
+        let wrongShow = try await fixture.homeScreen("https://cloud.example/show/another/")
+        XCTAssertEqual(wrongShow["error"] as? String, "forbidden")
+        fixture.state.update { $0.visibility = "limited"; $0.publicURL = "https://cloud.example/p/original-public/" }
+        let recipient = try await fixture.homeScreen("https://cloud.example/p/original-public/")
+        XCTAssertEqual(recipient["opened"] as? Bool, true)
+        let recipientOwnerURL = try await fixture.homeScreen(ownerURL)
+        XCTAssertEqual(recipientOwnerURL["error"] as? String, "forbidden")
+        fixture.state.update { $0.canUse = false }
+        let revoked = try await fixture.homeScreen("https://cloud.example/p/original-public/")
+        XCTAssertEqual(revoked["error"] as? String, "forbidden")
+        XCTAssertEqual(fixture.presenter.safariURLs.count, 2)
+        XCTAssertEqual(fixture.state.rejectedWrites, 0)
+    }
+
     func testC1OnlyAcceptsTypedPageReferencesAndUUIDv4Operations() throws {
         let params: [String: Any] = [
             "operationId": UUID().uuidString, "kind": "pdf", "sessionId": "ses_中文",
@@ -404,6 +440,7 @@ private final class ShareReplies {
 
 @MainActor
 private final class SharePresenter {
+    var safariURLs: [URL] = []
     var activities: [UIActivityViewController] = []
     var accepts = true
     func present(_ activity: UIActivityViewController, from webView: WKWebView) -> Bool {
@@ -516,7 +553,8 @@ private final class ShareFixture {
         }
         let configuration = NativeBridgeConfiguration.make(
             instanceOrigin: origin, websiteDataStore: .nonPersistent(),
-            setOuterScrollLocked: { _, _ in true }, showShare: coordinator
+            setOuterScrollLocked: { _, _ in true },
+            openShowInSafari: { _, url in presenter.safariURLs.append(url); return true }, showShare: coordinator
         )
         webView = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 700), configuration: configuration)
         webView.scrollView.contentInsetAdjustmentBehavior = .never
@@ -559,6 +597,14 @@ private final class ShareFixture {
             server.stop()
             throw error
         }
+    }
+
+    func homeScreen(_ url: String) async throws -> [String: Any] {
+        let raw = try await webView.callAsyncJavaScript("""
+            try { return await window.avibeNative.call('app.openShowInSafari', {sessionId:'ses_visible',url}); }
+            catch (error) { return {error:error.code}; }
+            """, arguments: ["url": url], in: nil, contentWorld: .page)
+        return try XCTUnwrap(raw as? [String: Any])
     }
 
     func request(_ kind: ShowShareRequest.Kind) -> ShowShareRequest {

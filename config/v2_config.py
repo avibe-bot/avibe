@@ -4411,6 +4411,17 @@ class V2Config:
         return revision
 
     @classmethod
+    def load_if_changed(cls, path: Path, previous: bytes | None) -> tuple[bytes, Optional["V2Config"]]:
+        """Read-only config projection, skipped when the observed file bytes are unchanged."""
+        from hashlib import sha256
+        from storage.migrations import guard_source_checkout_default_state_bootstrap
+
+        guard_source_checkout_default_state_bootstrap()
+        raw = read_snapshot(path)
+        digest = sha256(raw).digest()
+        return digest, None if previous == digest else cls._parse_bytes(path, raw, False, 0)
+
+    @classmethod
     def _parse_bytes(cls, path: Path, raw_bytes: bytes, persist_migrations: bool, _migration_reload_depth: int) -> "V2Config":
         """Project a complete file without implicitly upgrading the shared file.
 

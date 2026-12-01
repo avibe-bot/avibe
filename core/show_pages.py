@@ -21,6 +21,7 @@ from sqlalchemy.exc import IntegrityError
 from config import paths
 from config.v2_config import V2Config, config_file_lock
 from core.avibe_cloud import avibe_cloud_connect_guidance, base_public_url
+from core.live_database_files import require_non_database_file
 from core.show_router import default_show_router
 from core.show_runtime_failures import (
     ShowRuntimeFailureClass,
@@ -1972,11 +1973,15 @@ def resolve_show_page_icon(session_id: str) -> tuple[Path, str] | None:
     # _resolve_icon_candidate, so whitelist/size/traversal-realpath guards apply to it too.
     if link:
         mapped = _public_mapped_icon_relative(link)
-        link_candidates = (link, mapped) if mapped else (link,)
-        relatives = (*link_candidates, *_CONVENTIONAL_ICON_RELATIVES)
-    else:
-        relatives = _CONVENTIONAL_ICON_RELATIVES
-    for relative in relatives:
+        for relative in ((link, mapped) if mapped else (link,)):
+            resolved = _resolve_icon_candidate(page_dir, relative)
+            if resolved is not None:
+                try:
+                    require_non_database_file(resolved[0])  # Author-selected path, used for both hashing and serving.
+                except OSError:
+                    return None
+                return resolved
+    for relative in _CONVENTIONAL_ICON_RELATIVES:
         resolved = _resolve_icon_candidate(page_dir, relative)
         if resolved is not None:
             return resolved
