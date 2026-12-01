@@ -46,12 +46,18 @@ class RegistryPathError(RuntimeError):
 
 
 def inspect_registry_path(path: Path, *, require_link_target: bool) -> Path:
-    """Preserve evidence of an interrupted registry before resolving aliases."""
+    return _inspect_registry(path, require_link_target=require_link_target)[0]
+
+
+def _inspect_registry(path: Path, *, require_link_target: bool) -> tuple[Path, os.stat_result | None]:
+    """Keep the positive stat from this selection, before resolving aliases."""
     path = path.expanduser()
     missing = False
     try:
-        empty = path.stat().st_size == 0
+        info = path.stat()
+        empty = info.st_size == 0
     except FileNotFoundError:
+        info = None
         missing = empty = True
         # Released OFF startup follows a clean link to create its target.
         if require_link_target and any(
@@ -73,7 +79,7 @@ def inspect_registry_path(path: Path, *, require_link_target: bool) -> Path:
                 "Stop all Avibe processes and preserve the state directory. Recover the matching database and its "
                 "files together, or set the directory aside and select a new empty home for an intentional reset."
             )
-    return resolved
+    return resolved, info
 
 
 def resolve_sqlite_path(db_path: Path | None = None) -> Path:
@@ -91,6 +97,57 @@ def resolve_sqlite_path(db_path: Path | None = None) -> Path:
 def sqlite_url(db_path: Path | None = None) -> str:
     path = resolve_sqlite_path(db_path)
     return URL.create("sqlite", database=str(path)).render_as_string(hide_password=False)
+
+
+class RegistryBinding:
+    """One selection, including the first observed identity. Never reselect on checkout."""
+
+    def __init__(self, original: Path):
+        self.original = original.expanduser().absolute()
+        self.path, info = self._inspect()
+        self.identity = (info.st_dev, info.st_ino) if info is not None else None
+
+    def _inspect(self):
+        from storage.migrations import IncompatibleDatabaseRevisionError
+
+        try:
+            return _inspect_registry(self.original, require_link_target=True)
+        except RegistryPathError as exc:
+            raise IncompatibleDatabaseRevisionError(str(exc)) from exc
+
+    def check(self):
+        from storage.migrations import IncompatibleDatabaseRevisionError
+
+        path, info = self._inspect()
+        identity = (info.st_dev, info.st_ino) if info is not None else None
+        if path != self.path or identity != self.identity:
+            raise IncompatibleDatabaseRevisionError('Registry path or identity changed since selection')
+        return info
+
+    def open_writer(self, connect, *, allow_create=False, **kwargs):
+        from storage.lock import MigrationFileLock, migration_lock_path_for
+        from storage.migrations import IncompatibleDatabaseRevisionError
+
+        if self.identity is None:
+            if not allow_create:
+                raise IncompatibleDatabaseRevisionError('Registry was not present at selection')
+            with MigrationFileLock(migration_lock_path_for(self.path), timeout_seconds=None):
+                self.check()
+                if self.identity is None:
+                    fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                    try:
+                        info = os.fstat(fd)
+                        self.identity = (info.st_dev, info.st_ino)
+                    finally:
+                        os.close(fd)
+        self.check()
+        return connect(self.path.as_uri() + '?mode=rw', **{**kwargs, 'uri': True})
+
+
+def bind_registry_engine(engine, binding, *, allow_create):
+    @event.listens_for(engine, 'do_connect')
+    def open_bound(dialect, _record, args, kwargs):
+        return binding.open_writer(dialect.connect, allow_create=allow_create, **kwargs)
 
 
 def guard_physical_registry_open(engine, original_path: Path, path: Path, *, established: bool) -> None:
@@ -119,13 +176,24 @@ def guard_physical_registry_open(engine, original_path: Path, path: Path, *, est
 
 def create_sqlite_engine(db_path: Path | None = None, *, read_only: bool = False) -> Engine:
     """Open normal state, or existing state without creation or journal changes."""
-    path = resolve_sqlite_path(db_path)
-    if path.exists() and path.stat().st_size:
+    from core import device_channel_release
+
+    original = db_path or paths.get_sqlite_state_path()
+    binding = RegistryBinding(original) if device_channel_release.SHIPS_V1 and not read_only else None
+    path = binding.path if binding is not None else resolve_sqlite_path(original)
+    if binding is not None:
+        observed = binding.check()
+    else:
+        try:
+            observed = path.stat()
+        except FileNotFoundError:
+            observed = None
+    if observed is not None and observed.st_size:
         # Explicit-path stores also use this factory, sometimes without the
         # importer. Reject incompatible epochs before even changing WAL mode.
         from storage.migrations import preflight_database, preflight_for_write
 
-        identity = (path.stat().st_dev, path.stat().st_ino)
+        identity = (observed.st_dev, observed.st_ino)
         with _cached_engine_lock:
             checked = _checked_sqlite_paths.get(path)
         if checked != identity:
@@ -167,13 +235,8 @@ def create_sqlite_engine(db_path: Path | None = None, *, read_only: bool = False
         connect_args={"factory": loop_writers.CensusConnection},
     )
 
-    from core import device_channel_release
-
-    if device_channel_release.SHIPS_V1 and not read_only:
-        # The normal SQLite URL permits creation. Engine construction is lazy,
-        # and disposal or invalidation can reconnect long after the preflight.
-        # Never let DBAPI create a missing main while opening existing sidecars.
-        guard_physical_registry_open(engine, db_path or paths.get_sqlite_state_path(), path, established=path.exists())
+    if binding is not None:
+        bind_registry_engine(engine, binding, allow_create=True)
 
     @event.listens_for(engine, "connect")
     def _set_sqlite_pragmas(dbapi_connection, _connection_record) -> None:

@@ -153,6 +153,37 @@ def test_unattributable_registry_sidecar_is_preserved(tmp_path, monkeypatch, emp
         assert db.stat().st_size == 0
 
 
+@pytest.mark.parametrize('replacement', [False, True], ids=['removed', 'replaced'])
+def test_factory_remembers_identity_from_before_preflight(tmp_path, monkeypatch, replacement):
+    from core import device_channel_release
+    from storage.db import create_sqlite_engine
+
+    path = tmp_path / 'vibe.sqlite'
+    migrations.run_migrations(path)
+    # Disappearance without any sidecar is the distinct late-selection case.
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute('PRAGMA journal_mode=DELETE').fetchone() == ('delete',)
+    monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
+    preflight = migrations.preflight_for_write
+    def change_after_preflight(selected, **kwargs):
+        decision = preflight(selected, **kwargs)
+        path.rename(path.with_suffix('.retained'))
+        if replacement:
+            path.write_bytes(b'not the registry selected before preflight')
+        return decision
+    monkeypatch.setattr(migrations, 'preflight_for_write', change_after_preflight)
+    engine = create_sqlite_engine(path)
+    try:
+        with pytest.raises(migrations.IncompatibleDatabaseRevisionError, match='changed since selection'), engine.connect():
+            pytest.fail('a factory admitted a different registry than it preflighted')
+        if replacement:
+            assert path.read_bytes() == b'not the registry selected before preflight'
+        else:
+            assert not path.exists()
+    finally:
+        engine.dispose()
+
+
 @pytest.mark.parametrize('reconnect', [False, True])
 def test_physical_writer_refuses_orphan_before_sqlite_open(tmp_path, monkeypatch, reconnect):
     import subprocess
