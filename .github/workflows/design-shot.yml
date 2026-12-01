@@ -1,0 +1,105 @@
+name: Design frame screenshots
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Git ref (branch, tag, or commit SHA) to render"
+        required: false
+        default: ""
+        type: string
+      prefix:
+        description: "Design frame id prefix (e.g. update/panel/restart-blocked)"
+        required: true
+        type: string
+      langs:
+        description: "Comma-separated locales to render (zh, en, or zh,en)"
+        required: false
+        default: "zh,en"
+        type: string
+      theme:
+        description: "Theme to render (light, dark, or both)"
+        required: false
+        default: "light"
+        type: choice
+        options:
+          - light
+          - dark
+          - both
+
+permissions:
+  contents: read
+
+jobs:
+  design-shot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    container:
+      image: mcr.microsoft.com/playwright:v1.64.1-noble
+      options: --init --ipc=host
+    defaults:
+      run:
+        shell: bash
+        working-directory: ui
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
+        with:
+          node-version: "22.23.4"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - run: npm ci
+      - name: Render design frames
+        env:
+          SHOT_PREFIX: ${{ inputs.prefix }}
+          SHOT_LANGS: ${{ inputs.langs }}
+          SHOT_THEME: ${{ inputs.theme }}
+        run: |
+          set -euo pipefail
+          prefix="${SHOT_PREFIX#"${SHOT_PREFIX%%[![:space:]]*}"}"
+          prefix="${prefix%"${prefix##*[![:space:]]}"}"
+          if [[ -z "$prefix" || "$prefix" == -* ]]; then
+            echo "Invalid frame prefix: '$SHOT_PREFIX'" >&2
+            exit 1
+          fi
+
+          rm -rf design/.shots
+          IFS=',' read -r -a raw_langs <<< "$SHOT_LANGS"
+          rendered_any=0
+          for raw_lang in "${raw_langs[@]}"; do
+            lang="${raw_lang#"${raw_lang%%[![:space:]]*}"}"
+            lang="${lang%"${lang##*[![:space:]]}"}"
+            [[ -z "$lang" ]] && continue
+            if [[ "$lang" != "zh" && "$lang" != "en" ]]; then
+              echo "Unsupported locale '$lang' (expected zh or en)" >&2
+              exit 1
+            fi
+            out_dir="design/.shots/$lang"
+            args=(--lang "$lang" --out "$out_dir")
+            if [[ "$SHOT_THEME" == "light" || "$SHOT_THEME" == "dark" ]]; then
+              args+=(--theme "$SHOT_THEME")
+            fi
+            npm run design:shot -- "${args[@]}" "$prefix"
+            png_count="$(find "$out_dir" -type f -name '*.png' 2>/dev/null | wc -l | tr -d ' ')"
+            if [[ "$png_count" -eq 0 ]]; then
+              echo "Prefix '$prefix' matched no design frames for locale '$lang'" >&2
+              exit 1
+            fi
+            rendered_any=1
+          done
+
+          if [[ "$rendered_any" -eq 0 ]]; then
+            echo "No valid locales specified in '$SHOT_LANGS'" >&2
+            exit 1
+          fi
+      - name: Upload design frame screenshots
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: design-shots-${{ github.run_id }}
+          path: ui/design/.shots
+          if-no-files-found: error
+          retention-days: 7
+          include-hidden-files: true
