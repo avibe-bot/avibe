@@ -1,0 +1,17 @@
+Test Suite 'Selected tests' started at 2026-12-01 00:36:44.000.
+Test Suite 'AvibeTests.xctest' started at 2026-12-01 00:36:44.001.
+Test Suite 'DirectPathAppTests' started at 2026-12-01 00:54:23.000.
+Test Case '-[AvibeTests.DirectPathAppTests testTenConsecutiveSwitchesOpenWithNotificationsOnWithATransport]' started.
+2026-12-01 00:54:35.134062+0000 Avibe[4651:21706] [auth-transport] auth document load started, budget 120000 ms
+2026-12-01 00:54:38.109078+0000 Avibe[4651:21706] [Process] 0x11912d7c0 - [PID=33263] WebProcessProxy::didBecomeUnresponsive:
+2026-12-01 00:55:04.008709+0000 Avibe[4651:21706] [Process] WebContent process (0x11912dd80) took 28.877616 seconds to launch
+2026-12-01 00:55:38.137112+0000 Avibe[4651:21706] [Process] 0x11912d200 - [PID=33416] WebProcessProxy::didBecomeUnresponsive:
+2026-12-01 00:56:35.159160+0000 Avibe[4651:21706] [auth-transport] auth document readiness deadline fired
+2026-12-01 00:56:35.159844+0000 Avibe[4651:21706] [auth-transport] auth document failed: Avibe.MobileAccountError/1 after 120025 ms
+/Users/runner/work/avibe/avibe/ios/AvibeTests/DirectPathAppTests.swift:5542: error: -[AvibeTests.DirectPathAppTests testTenConsecutiveSwitchesOpenWithNotificationsOnWithATransport] : XCTAssertEqual failed: ("onboarding(Avibe.MobileOnboardingStartScreen.instances)") is not equal to ("browser(Avibe.MobileRuntimeContext(account: Avibe.MobileAccount(id: "account-1", email: "max@example.com"), instance: Avibe.MobileInstance(id: "instance-1", name: "One", host: "instance-one.example", url: https://instance-one.example, relationship: "owner", ownerEmail: Optional("max@example.com"), available: true), generation: 0, websiteDataStoreIdentifier: B3D28465-CCEF-4DF8-B044-C63AE67F6835))") - switch 3: the WebView registered while the provider update was in flight
+<unknown>:0: error: -[AvibeTests.DirectPathAppTests testTenConsecutiveSwitchesOpenWithNotificationsOnWithATransport] : failed: caught error: "MobileAccountError(code: "busy", message: "Another account operation is already running.", retryAfterSeconds: nil)"
+Test Case '-[AvibeTests.DirectPathAppTests testTenConsecutiveSwitchesOpenWithNotificationsOnWithATransport]' failed (143.434 seconds).
+Test Suite 'DirectPathAppTests' failed at 2026-12-01 00:56:47.000.
+Test Suite 'AvibeTests.xctest' failed at 2026-12-01 01:09:23.017.
+Test Suite 'Selected tests' failed at 2026-12-01 01:09:23.018.
+** TEST EXECUTE FAILED **
