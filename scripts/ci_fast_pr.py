@@ -136,7 +136,7 @@ def _standard_portfolio(paths: tuple[str, ...]) -> tuple[set[str], set[str]]:
         groups.add('desktop')
     if 'admission' in named:
         groups.add('identity')
-    if 'core/update_checker.py' in paths:
+    if 'upgrade-runtime' in named:
         groups.add('install')
     return groups, set(LINUX).union(*(PROOFS[g] for g in groups))
 
