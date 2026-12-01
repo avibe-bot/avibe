@@ -341,6 +341,23 @@ def test_session_lookup_on_historical_precut_db_preserves_metadata_bootstrap(tmp
         assert conn.execute('SELECT version_num FROM alembic_version').fetchall() == [(migrations.INITIAL_REVISION,)]
 
 
+def test_owner_proof_reservation_refuses_orphan_before_dbapi(tmp_path, monkeypatch):
+    from config import paths
+    from core import device_channel_release
+    from core.mobile_health_contract import ChannelRegistryUnavailable
+    from storage import mobile_read_proof
+
+    db = tmp_path / 'registry.sqlite'
+    journal = tmp_path / 'registry.sqlite-journal'
+    journal.write_bytes(b'keep recovery evidence')
+    monkeypatch.setattr(paths, 'get_sqlite_state_path', lambda: db)
+    monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
+    monkeypatch.setattr(sqlite3, 'connect', lambda *_a, **_kw: pytest.fail('opened an unbound proof writer'))
+    with pytest.raises(ChannelRegistryUnavailable), mobile_read_proof._registry(timeout=0):
+        pytest.fail('granted a reservation without a registry')
+    assert not db.exists() and journal.read_bytes() == b'keep recovery evidence'
+
+
 @pytest.mark.parametrize('entry', ['lookup', 'reconnect', 'optional-writer'])
 def test_cached_writers_keep_selected_alias(tmp_path, monkeypatch, entry):
     from config import paths

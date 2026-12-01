@@ -34,6 +34,7 @@ from storage.compatibility import (
     BRIDGE_REVISION, VERIFIED_PREDECESSOR_EPOCH, CompatibilityEpochError, epoch3_parent_proven,
     read_compatibility_epoch, require_supported_compatibility_epoch,
 )
+from storage.registry_binding import IncompatibleDatabaseRevisionError
 from storage.db import RegistryBinding, create_sqlite_engine, resolve_sqlite_path, sqlite_url
 from storage.migration_policy import classify_migration, declared_migration_epoch
 from storage.lock import MigrationFileLock, migration_lock_path_for
@@ -72,10 +73,6 @@ INITIAL_TABLES = {
 
 class UnsafeDefaultStateMigrationError(RuntimeError):
     """Raised when source-checkout code would migrate the user's default state."""
-
-
-class IncompatibleDatabaseRevisionError(RuntimeError):
-    """The stored revisions or reader/writer epoch are incompatible."""
 
 
 class DatabaseDiskFullError(RuntimeError):

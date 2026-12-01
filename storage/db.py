@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import logging
-import os
 import sqlite3
 import time
 from contextlib import contextmanager
@@ -15,6 +14,7 @@ from sqlalchemy.exc import DBAPIError, OperationalError
 
 from config import paths
 from storage import loop_writers
+from storage.registry_binding import IncompatibleDatabaseRevisionError, RegistryBinding, RegistryPathError, inspect_registry_path
 
 logger = logging.getLogger(__name__)
 
@@ -36,55 +36,8 @@ def escape_sql_like(value: str) -> str:
     return str(value).replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
-class RegistryPathError(RuntimeError):
-    """Typed diagnostic, never permission to remove or repair a file."""
-
-    def __init__(self, reason: str, path: Path, detail: str):
-        super().__init__(detail)
-        self.reason = reason
-        self.path = path
-
-
-def inspect_registry_path(path: Path, *, require_link_target: bool) -> Path:
-    return _inspect_registry(path, require_link_target=require_link_target)[0]
-
-
-def _inspect_registry(path: Path, *, require_link_target: bool) -> tuple[Path, os.stat_result | None]:
-    """Keep the positive stat from this selection, before resolving aliases."""
-    path = path.expanduser()
-    missing = False
-    try:
-        info = path.stat()
-        empty = info.st_size == 0
-    except FileNotFoundError:
-        info = None
-        missing = empty = True
-        # Released OFF startup follows a clean link to create its target.
-        if require_link_target and any(
-            part.is_symlink() and not part.exists() for part in (path, *path.parents)
-        ):
-            raise RegistryPathError('registry_link_target_missing', path, 'Registry link target is missing') from None
-    resolved = path.resolve()
-    if empty and require_link_target:
-        # A crash in the first transaction can leave the original empty main
-        # and its rollback journal. SQLite owns recovery of that pair. With no
-        # main, no journal can be attributed; WAL/SHM also do not identify an
-        # empty main as their original database. Do not open or unlink them.
-        suffixes = ("-wal", "-shm", "-journal") if missing else ("-wal", "-shm")
-        recovery = sorted({p.name + s for p in (path, resolved) for s in suffixes if os.path.lexists(str(p) + s)})
-        if recovery:
-            raise RegistryPathError(
-                'registry_recovery_files_present', path,
-                f"Cannot initialize {path.name}: SQLite recovery files present ({', '.join(recovery)}). "
-                "Stop all Avibe processes and preserve the state directory. Recover the matching database and its "
-                "files together, or set the directory aside and select a new empty home for an intentional reset."
-            )
-    return resolved, info
-
-
 def resolve_sqlite_path(db_path: Path | None = None) -> Path:
     from core import device_channel_release
-    from storage.migrations import IncompatibleDatabaseRevisionError
 
     try:
         return inspect_registry_path(db_path or paths.get_sqlite_state_path(),
@@ -97,51 +50,6 @@ def resolve_sqlite_path(db_path: Path | None = None) -> Path:
 def sqlite_url(db_path: Path | None = None) -> str:
     path = resolve_sqlite_path(db_path)
     return URL.create("sqlite", database=str(path)).render_as_string(hide_password=False)
-
-
-class RegistryBinding:
-    """One selection, including the first observed identity. Never reselect on checkout."""
-
-    def __init__(self, original: Path):
-        self.original = original.expanduser().absolute()
-        self.path, info = self._inspect()
-        self.identity = (info.st_dev, info.st_ino) if info is not None else None
-
-    def _inspect(self):
-        from storage.migrations import IncompatibleDatabaseRevisionError
-
-        try:
-            return _inspect_registry(self.original, require_link_target=True)
-        except RegistryPathError as exc:
-            raise IncompatibleDatabaseRevisionError(str(exc)) from exc
-
-    def check(self):
-        from storage.migrations import IncompatibleDatabaseRevisionError
-
-        path, info = self._inspect()
-        identity = (info.st_dev, info.st_ino) if info is not None else None
-        if path != self.path or identity != self.identity:
-            raise IncompatibleDatabaseRevisionError('Registry path or identity changed since selection')
-        return info
-
-    def open_writer(self, connect, *, allow_create=False, **kwargs):
-        from storage.lock import MigrationFileLock, migration_lock_path_for
-        from storage.migrations import IncompatibleDatabaseRevisionError
-
-        if self.identity is None:
-            if not allow_create:
-                raise IncompatibleDatabaseRevisionError('Registry was not present at selection')
-            with MigrationFileLock(migration_lock_path_for(self.path), timeout_seconds=None):
-                self.check()
-                if self.identity is None:
-                    fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-                    try:
-                        info = os.fstat(fd)
-                        self.identity = (info.st_dev, info.st_ino)
-                    finally:
-                        os.close(fd)
-        self.check()
-        return connect(self.path.as_uri() + '?mode=rw', **{**kwargs, 'uri': True})
 
 
 def bind_registry_engine(engine, binding, *, allow_create):
