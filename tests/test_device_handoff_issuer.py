@@ -64,8 +64,12 @@ def test_service_issues_on_real_exclusion_through_alembic_commit_and_pair(monkey
         monkeypatch.setattr(handoff.processes, 'discover', unexpected)
         monkeypatch.setattr(cut, 'verify_sealed_source', unexpected)
         monkeypatch.setattr(cut, '_private_input', unexpected)
+        handoff._status('registry_phase_unknown')
+        assert handoff.local_status()['start_result'] == {'reason': 'registry_phase_unknown'}
         try:
-            with handoff.storage_start():
+            with handoff.storage_start() as outcome:
+                assert isinstance(outcome, handoff.Paired)
+                assert handoff.local_status() is None
                 with pytest.raises(handoff.DeviceNotReady):
                     handoff.current_guard()
         finally:

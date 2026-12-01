@@ -266,11 +266,18 @@ def _unguarded(phase, reason, generation=None, blocker=None):
             with closing(sqlite3.connect(path.absolute().as_uri() + '?mode=ro', uri=True)) as db:
                 db.execute('BEGIN')
                 available = completed_start_private_available(db)
-        except (OSError, sqlite3.DatabaseError, admission.CutoverNotReady):
+        except (OSError, sqlite3.DatabaseError, admission.CutoverNotReady) as exc:
+            if _sqlite_contention(exc):
+                _status('registry_busy')
+                raise
             _status('registry_phase_unknown')
             return RegistryUnknown()
         if not available:
             _status('private_store_unavailable')  # Diagnostic, not proof of loss or authorization to replace.
+        else:
+            # This service owns startup and has proved the pair. A refusal from
+            # a previous launch must not be rendered as the current outcome.
+            _status_path().unlink(missing_ok=True)
         return Paired()
     if phase == 'predecessor':
         # Negative cut evidence alone doesn't make a foreign/corrupt stamp a
