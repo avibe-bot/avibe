@@ -303,6 +303,15 @@ def _dispatch(store, caller, hint, rid, **selection):
     return True
 
 
+def recover_paired(request_store):
+    """Service entry: resolve the paired store again in each operation's registry transaction."""
+    from functools import partial
+    from storage.device_cutover import open_paired_source
+
+    return recover(request_store, open_source=open_paired_source,
+                   release_schedule=partial(service._release, open_source=open_paired_source))
+
+
 def recover(request_store, *, open_source=None, release_schedule=None):
     storage = {'open_source':open_source} if open_source is not None else {}
     selection = {**storage,'release_schedule':release_schedule} if storage else {}

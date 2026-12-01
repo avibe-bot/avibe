@@ -5261,10 +5261,10 @@ class ScheduledTaskService:
             logger.warning("mobile maintenance code=schedule_reconcile_failed", exc_info=True)
 
     async def _reconcile_device_channel(self) -> None:
-        from core.handlers.device_schedule_recovery import recover
+        from core.handlers.device_schedule_recovery import recover_paired
 
         try:
-            due, delivered = await self._run_runtime_sync(recover, self.request_store)
+            due, delivered = await self._run_runtime_sync(recover_paired, self.request_store)
         except Exception:
             # Do not break legacy Health reconciliation on a channel store/proof outage.
             logger.warning('device channel recovery unavailable')

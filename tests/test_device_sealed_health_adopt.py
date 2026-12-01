@@ -208,7 +208,7 @@ def test_signed_first_link_carries_actual_tagged_receipt(tmp_path,monkeypatch,va
                 assert retire.cleanup_due(reg)
             with store.transaction(read_only=True) as db:
                 assert db.execute('SELECT revoked_at FROM devices WHERE id=?',(mid,)).fetchone()[0] is None
-            recovery.recover(None,open_source=cut.open_paired_source)
+            recovery.recover_paired(None)
             with engine.connect() as reg:
                 assert not retire.cleanup_due(reg)
         with store.transaction(read_only=True) as db:
