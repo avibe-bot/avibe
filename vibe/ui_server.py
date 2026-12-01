@@ -1,5 +1,6 @@
 import base64
 import asyncio
+import errno
 import functools
 import gzip
 import hashlib
@@ -22655,26 +22656,31 @@ _CLOUDFLARED_PROXY_KEEPALIVE_TIMEOUT_SECONDS = 90
 _UI_KEEPALIVE_TIMEOUT_SECONDS = 120
 
 
-def _bind_ui_socket(host: str, port: int) -> socket.socket:
+def _bind_ui_socket(host: str, port: int, *, exclusive: bool = False) -> socket.socket:
     family = socket.AF_INET6 if host and ":" in host else socket.AF_INET
     sock = socket.socket(family)
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     try:
+        if exclusive and sys.platform == "win32":
+            # Winsock SO_REUSEADDR can take over another process's listener.
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        else:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.bind((host, port))
+        sock.set_inheritable(True)
+        return sock
     except OSError:
         sock.close()
         raise
-    sock.set_inheritable(True)
-    return sock
 
 
-def _bind_ui_sockets(host: str, port: int) -> list[socket.socket]:
+def _bind_ui_sockets(host: str, port: int, *, exclusive: bool = False) -> list[socket.socket]:
     from vibe.desktop_runtime import ui_listener_hosts
 
+    bind = functools.partial(_bind_ui_socket, exclusive=True) if exclusive else _bind_ui_socket
     sockets: list[socket.socket] = []
     try:
         for listener_host in ui_listener_hosts(host):
-            sockets.append(_bind_ui_socket(listener_host, port))
+            sockets.append(bind(listener_host, port))
     except OSError:
         for sock in sockets:
             sock.close()
@@ -22690,6 +22696,8 @@ def run_ui_server(host: str, port: int) -> None:
     import uvicorn
     from vibe import runtime
 
+    bind_result_value = os.environ.pop(runtime._UI_BIND_RESULT_ENV, None)
+    bind_result = Path(bind_result_value) if bind_result_value else None
     # Direct/container entry and reload must pass the same admission boundary
     # as start_ui, before config reconciliation or any serving/background work.
     runtime.register_ui_start()
@@ -22750,7 +22758,14 @@ def run_ui_server(host: str, port: int) -> None:
                     workers=1,
                     timeout_keep_alive=_UI_KEEPALIVE_TIMEOUT_SECONDS,
                 )
-                bound_sockets = _bind_ui_sockets(host, port)
+                bound_sockets = _bind_ui_sockets(host, port, exclusive=bind_result is not None)
+                if bind_result is not None:
+                    # On some platforms bind alone doesn't exclude another
+                    # socket with SO_REUSEADDR. Claim every listener first.
+                    for bound_socket in bound_sockets:
+                        bound_socket.listen(uvicorn_config.backlog)
+                    bind_result.write_text("listening", encoding="ascii")
+                    bind_result = None
                 _server = _create_ui_server(uvicorn_config)
                 # Reconcile remote_access in the background so cloudflared download/
                 # connector start does not block /health and the rest of the UI
@@ -22774,13 +22789,20 @@ def run_ui_server(host: str, port: int) -> None:
             except OSError as e:
                 for bound_socket in bound_sockets:
                     bound_socket.close()
-                if e.errno == 48 and attempt < 9:  # Address already in use (macOS)
-                    print(f"Port {port} in use, retrying in 1s... (attempt {attempt + 1})")
-                    time.sleep(1)
-                elif e.errno == 98 and attempt < 9:  # Address already in use (Linux)
+                address_in_use = e.errno in (48, 98)  # Existing macOS/Linux bind retries.
+                if bind_result is not None:
+                    address_in_use |= e.errno == errno.EADDRINUSE
+                    if sys.platform == "win32":
+                        # An exclusive wildcard socket can make a specific
+                        # bind fail with WSAEACCES rather than WSAEADDRINUSE.
+                        winerror = getattr(e, "winerror", None) or e.errno
+                        address_in_use |= winerror in (10013, 10048)
+                if address_in_use and attempt < 9:
                     print(f"Port {port} in use, retrying in 1s... (attempt {attempt + 1})")
                     time.sleep(1)
                 else:
+                    if address_in_use and bind_result is not None:
+                        bind_result.write_text("in_use", encoding="ascii")
                     raise
     finally:
         shutdown_service_logging()
