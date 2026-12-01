@@ -977,22 +977,31 @@ def _settled_result(conn: Connection, session_id: str, tool_call_id: str) -> Opt
 def _queue_reset_steers(conn: Connection, session_id: str, turn_id: str, *, after: int) -> bool:
     """Carry human steers not yet handled by the Turn the reset cut.
 
-    A committed reply or a tool call means a request has already acted for an
-    input. Never automatically restart those tool effects. The original Message
-    remains above the divider. A hidden input lets the ordinary queue own the
-    replay without moving a canonical row or showing a second bubble.
+    A committed reply or a usable response with tool calls means the request
+    may already have acted on the input. Never automatically restart those effects.
+    The original Message remains above the divider. A hidden input lets the
+    ordinary queue own the replay without moving a canonical row or showing a second bubble.
     """
     turn = delivery_store.get_turn(conn, turn_id)
     if (turn is None or turn["session_id"] != session_id or turn["state"] != "terminal"
             or delivery_store.turn_has_unresolved_steer(conn, turn_id)):
         return False
+    # An interrupted stream can record tool blocks without admitting them. If
+    # execution did start (e.g. a valid sibling in malformed-call recovery),
+    # retain the conservative no-replay boundary using its recorded start.
+    from core.tool_activity import PROJECTION_KEY
+
     handled_seq = conn.execute(
         text(
             "SELECT max(context_seq) FROM messages INDEXED BY ix_messages_turn_id "
             f"WHERE session_id = :session_id AND ({MESSAGE_TURN_ID_SQL}) = :turn_id "
-            "AND context_seq > :after AND (type = 'result' OR (type IN :response_types AND EXISTS ("
+            "AND context_seq > :after AND type IN :response_types AND (("
+            "json_extract(content_json, '$.model.message.stop_reason') NOT IN ('error', 'aborted') "
+            "AND (type = 'result' OR EXISTS ("
             "SELECT 1 FROM json_each(json_extract(content_json, '$.model.message.content')) AS block "
-            "WHERE json_extract(block.value, '$.type') IN ('tool_call', 'hosted_tool'))))"
+            "WHERE json_extract(block.value, '$.type') IN ('tool_call', 'hosted_tool')))) OR EXISTS ("
+            f"SELECT 1 FROM json_each(json_extract(metadata_json, '$.{PROJECTION_KEY}.calls')) AS call "
+            "WHERE json_extract(call.value, '$.started_at') IS NOT NULL))"
         ).bindparams(bindparam("response_types", expanding=True)),
         {"session_id": session_id, "turn_id": turn_id, "after": after, "response_types": RESPONSE_TYPES},
     ).scalar() or after

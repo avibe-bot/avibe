@@ -602,6 +602,7 @@ class DeliveryRequest:
     delivery_id: str | None = None
     expected_delivery_id: str | None = None
     expected_turn_id: str | None = None
+    conversation_reset: bool = False
     # Run-level cancellation stops the live Turn whenever this Run's input may
     # have reached it; an input still outside the Turn is canceled alone.
     # Checked under the P0 writer lock.
@@ -749,6 +750,8 @@ class SessionTurnManager:
         self.in_flight: dict[str, Turn] = {}
         self._pending_terminals: dict[str, _PendingDurableTerminal] = {}
         self._resetting_conversations: set[str] = set()
+        # A busy cut can be retried after its own Stop has finished.
+        self._reset_stopped_turns: dict[str, str] = {}
         self._draining_backends: set[str] = set()
         self._deferred_restart_sessions: dict[str, set[str]] = {}
         self._queue_recovery_locks: dict[str, asyncio.Lock] = {}
@@ -4152,6 +4155,7 @@ class SessionTurnManager:
         interrupted = await self._interrupt_durable_turn(
             request.session_id,
             interrupt_target_id,
+            conversation_reset=request.conversation_reset,
         )
         return DeliveryResult(
             delivery_id,
@@ -4228,6 +4232,8 @@ class SessionTurnManager:
         self,
         session_id: str,
         logical_turn_id: str | None,
+        *,
+        conversation_reset: bool = False,
     ) -> dict[str, Any]:
         turn = self.in_flight.get(session_id)
         runtime_turn = turn
@@ -4328,6 +4334,10 @@ class SessionTurnManager:
             stop_error = True
         if not stopped and runtime_turn is not None:
             runtime_turn.cancel_settled_by = None
+        if stopped and conversation_reset and logical_turn_id:
+            # Only the P0 control-slot winner reaches the backend. An existing
+            # Stop, a natural completion, or stale-owner cleanup cannot grant replay.
+            self._reset_stopped_turns[session_id] = logical_turn_id
         terminal_proven = False
         with self._sqlite_engine().begin() as conn:
             reserve_write_lock(conn)
@@ -9623,6 +9633,7 @@ class SessionTurnManager:
         *,
         agent_run_id: str | None = None,
         suppress_callback: bool = False,
+        reset_turn_id: str | None = None,
     ) -> dict:
         """Cancel a Session Turn, or one exact Run.
 
@@ -9652,6 +9663,8 @@ class SessionTurnManager:
             return await self._cancel_legacy_turn(session_id, turn)
         with self._sqlite_engine().connect() as conn:
             owner = delivery_store.active_turn(conn, session_id)
+        if reset_turn_id is not None and (owner is None or owner["id"] != reset_turn_id):
+            return {"ok": False, "code": "not_in_flight", "session_id": session_id}
         if owner is None and not agent_run_id:
             return {
                 "ok": False,
@@ -9738,6 +9751,7 @@ class SessionTurnManager:
             priority="p0",
             content=None,
             expected_turn_id=(str(owner["id"]) if owner is not None else None),
+            conversation_reset=reset_turn_id is not None,
             cancel_agent_run_id=normalized_agent_run_id,
             suppress_agent_run_callback=suppress_callback,
         )
@@ -9813,9 +9827,9 @@ class SessionTurnManager:
             with self._sqlite_engine().connect() as conn:
                 return delivery_store.active_turn(conn, session_id)
 
-        def last_turn_id() -> str | None:
-            # Reset can first return busy after already stopping the Turn, or race
-            # its natural end. The next attempt still owns its unanswered tail.
+        def most_recent_turn_id() -> str | None:
+            # This only validates a known reset-owned Stop; never use recency to
+            # infer who stopped a Turn. A later Turn invalidates a pending retry.
             with self._sqlite_engine().connect() as conn:
                 return conn.execute(select(session_turns.c.id).where(
                     session_turns.c.session_id == session_id,
@@ -9846,8 +9860,8 @@ class SessionTurnManager:
             # Let Stop finish recording its durable interrupt receipt; only the
             # subsequent join is interruptible by the reset deadline.
             deadline = asyncio.get_running_loop().time() + 20
-            if owner is not None or (turn is not None and not turn.task.done()):
-                stopped = await self.cancel(session_id)
+            if predecessor is not None and (owner is not None or (turn is not None and not turn.task.done())):
+                stopped = await self.cancel(session_id, reset_turn_id=predecessor)
                 if not stopped.get("ok") and stopped.get("code") != "not_in_flight":
                     return failure("session_reset_stop_failed")
             try:
@@ -9858,10 +9872,14 @@ class SessionTurnManager:
                         return failure("session_reset_stop_failed")
             except TimeoutError:
                 return failure("session_reset_stop_failed")
-            stopped_turn_id = predecessor or await self._run_off_loop(last_turn_id)
+            stopped_turn_id = self._reset_stopped_turns.get(session_id)
+            if stopped_turn_id is not None and stopped_turn_id != await self._run_off_loop(most_recent_turn_id):
+                self._reset_stopped_turns.pop(session_id, None)
+                stopped_turn_id = None
             result = await adapter.reset_conversation(session_id, notice=notice, stopped_turn_id=stopped_turn_id)
             if not result.get("ok"):
                 return failure(result["code"])
+            self._reset_stopped_turns.pop(session_id, None)
             from core.inbox_events import bus
 
             message = result["message"]
