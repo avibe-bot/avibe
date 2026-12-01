@@ -6,6 +6,7 @@ import time
 from pathlib import Path
 
 from core.agent_core.tools import jobs as jobs_module
+from core.agent_core.tools.base import CallInstance
 from core.agent_core.tools.jobs import LocalJobHost
 
 
@@ -94,3 +95,33 @@ def test_prune_advances_a_bounded_worklist_across_a_restart(tmp_path, monkeypatc
     assert removed == backlog
     assert {name for name in os.listdir(root) if (root / name).is_dir()} == {running, young, unsettled, watched}
     assert len(counts) == 1  # Reads after discovery (including the restarted pass) used only the worklist.
+
+
+def test_recovery_looks_at_recent_jobs_first_but_can_still_find_old_jobs(tmp_path, monkeypatch):
+    host = LocalJobHost(str(tmp_path))
+    now = time.time()
+    calls = {}
+    for index, age in enumerate((8 * 86400, 60)):
+        name = _job(tmp_path, f"job_{index}", now - age)
+        call = CallInstance("ses_test", f"msg_{index}", index, "reused_tool_id")
+        calls[name] = call
+        path = tmp_path / name
+        (path / "meta.json").write_text(json.dumps(vars(call)), encoding="utf-8")
+        os.utime(path, (now - age, now - age))
+    monkeypatch.setattr(jobs_module, "_RECENT_JOB_LOOKUP", 1)
+    original_meta = host.meta
+    looked_up = []
+
+    def meta(name):
+        looked_up.append(name)
+        return original_meta(name)
+
+    monkeypatch.setattr(host, "meta", meta)
+    for call, result, names in (
+        (calls["job_1"], "job_1", ["job_1"]),
+        (calls["job_0"], "job_0", ["job_1", "job_0"]),
+        (CallInstance("ses_test", "msg_missing", 2, "reused_tool_id"), None, ["job_1", "job_0"]),
+    ):
+        looked_up.clear()
+        assert host.find_job(call) == result
+        assert looked_up == names

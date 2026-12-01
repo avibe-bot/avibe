@@ -1673,13 +1673,17 @@ class VibeyAgent(BaseAgent):
             # point is settled (C-10 fork.md section 2), so every open call is this Session's own.
             found = {}
             for owner, call in open_calls:
+                # The local file tools never launch a job. Looking one up for them would force
+                # the exhaustive miss path, and failure still returns their interrupted result.
+                if call.name in {"read", "write", "edit"}:
+                    continue
                 instance = CallInstance(owner.session_id, owner.row_id, owner.context_seq, call.id)
                 job_id = suite.find_job(instance)
                 if job_id is not None:
                     found[instance] = job_id
             return found
 
-        # Each job lookup lists the jobs directory: one pass, off the event loop.
+        # Job lookups can scan the directory on a recovery miss. Keep them off the controller loop.
         job_ids = await asyncio.to_thread(evidence)
         # A tool result is the Agent's that made the call: its owning response's author, not
         # the Turn writing it now (or none, at startup) or the Session's current selection.

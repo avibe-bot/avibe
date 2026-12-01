@@ -61,7 +61,8 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from itertools import islice
+from heapq import nlargest
+from itertools import chain, islice
 from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable, Mapping, Optional
 
@@ -126,6 +127,7 @@ _WRAPPER = FrozenScript(
 #: 0.5 s drain, and margin) before stopping the job itself.
 _WRAPPER_DECIDES_S = 1.0
 _JOB_ID = re.compile(r"^job_[a-z0-9]+$")
+_RECENT_JOB_LOOKUP = 2048
 # tail.log starts with this line (written by the wrapper), so a reader of the file sees where it begins.
 _TAIL_HEADER = re.compile(rb"\[output from byte (\d+)\]\n")
 _GO = "go"
@@ -309,7 +311,12 @@ class LocalJobHost:
 
         Matched on the whole instance, never the call id alone: a provider may reuse an id in a later response.
         """
-        for name in self._job_ids():
+        recent = self._recent_job_ids()
+        tried = set(recent)
+        # Most restart-open calls belong to recent jobs. Directory mtime is cheap to read and
+        # changes on the atomic pid/exit writes, but a long-running job can have an old mtime.
+        # Neither mtime nor a transcript wall clock proves absence, so keep the exhaustive fallback.
+        for name in chain(recent, self._older_job_ids(tried)):
             try:
                 meta = self.meta(name)
             except (KeyError, ValueError, OSError):
@@ -317,6 +324,26 @@ class LocalJobHost:
             if call_instance(meta) == call:
                 return name
         return None
+
+    def _recent_job_ids(self) -> list[str]:
+        def by_mtime(entries):
+            for entry in entries:
+                if _JOB_ID.fullmatch(entry.name):
+                    try:
+                        yield entry.stat(follow_symlinks=False).st_mtime_ns, entry.name
+                    except OSError:
+                        pass  # Any readable metadata is still discoverable on the exhaustive path.
+
+        try:
+            with os.scandir(self._jobs_dir) as entries:
+                return [name for _, name in nlargest(_RECENT_JOB_LOOKUP, by_mtime(entries))]
+        except FileNotFoundError:
+            return []
+
+    def _older_job_ids(self, tried: set[str]):
+        # The second listing is only for a miss in the recent window, which avoids holding the
+        # full set of names in memory on a hit. Do not read any metadata twice.
+        yield from (name for name in self._job_ids() if name not in tried)
 
     def _job_ids(self) -> list[str]:
         try:
