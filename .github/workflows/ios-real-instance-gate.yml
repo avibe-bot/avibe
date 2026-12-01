@@ -40,7 +40,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ios-real-instance-gate-${{ github.run_id }}
+  group: ios-real-instance-gate
   cancel-in-progress: false
 
 env:
@@ -51,7 +51,7 @@ jobs:
   gate:
     runs-on: xcode-27
     environment: ios-real-pairing
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - name: Record job start time
         run: |
@@ -251,6 +251,7 @@ jobs:
           xcrun simctl install "$SIMULATOR_ID" "$PRODUCTS/AvibeHealthSeedHelper.app"
 
       - name: Run RealInstanceGateUITests
+        timeout-minutes: 35
         env:
           TEST_RUNNER_GATE_EMAIL: ${{ secrets.AVIBE_CI_PAIRING_EMAIL }}
           TEST_RUNNER_GATE_PASSWORD: ${{ secrets.AVIBE_CI_PAIRING_PASSWORD }}
@@ -299,7 +300,7 @@ jobs:
           echo "GATE_SECONDS=$((gate_end - gate_start))" >> "$GITHUB_ENV"
 
           if [ -d "$xcresult" ]; then
-            xcrun xcresulttool export attachments \
+            /usr/bin/xcrun xcresulttool export attachments \
               --path "$xcresult" \
               --output-path "$raw_attach" >/dev/null 2>&1 || true
           fi
@@ -354,15 +355,13 @@ jobs:
               if sanitized and not sanitized.endswith("\n"):
                   sys.stdout.write("\n")
 
-          # Copy ONLY explicit, non-failure, post-sign-in native-sheet/summary
-          # attachments; never retain automatic XCTest failure screenshots,
-          # sign-in/instance-list screens, or the `.xcresult` database.
+          # Copy ONLY explicit, non-failure, native-sheet/helper/summary
+          # attachments; omit runtime-page screenshots, sign-in/instance-list
+          # screens, automatic XCTest failure screenshots, and `.xcresult`.
           allowed_prefixes = (
               "01-health-seed",
-              "04-alarm",
               "05-health-consent",
               "06-health-sheet",
-              "07-gate",
               "real-instance-gate-summary",
           )
           manifest_path = raw_attach_dir / "manifest.json"
@@ -420,4 +419,4 @@ jobs:
             ${{ runner.temp }}/gate-timing.txt
             ${{ runner.temp }}/gate-source-sha.txt
           if-no-files-found: ignore
-          retention-days: 14
+          retention-days: 3

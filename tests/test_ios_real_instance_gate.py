@@ -39,13 +39,17 @@ def test_workflow_is_dispatch_only_master_environment_and_sha_pinned():
     assert inputs["instance_url"]["required"] is True
 
     assert wf.get("permissions") == {"contents": "read"}
+    assert wf.get("concurrency") == {
+        "group": "ios-real-instance-gate",
+        "cancel-in-progress": False,
+    }
 
     jobs = wf["jobs"]
     assert list(jobs) == ["gate"]
     job = jobs["gate"]
     assert job["runs-on"] == "xcode-27"
     assert job["environment"] == "ios-real-pairing"
-    assert job["timeout-minutes"] <= 45
+    assert job["timeout-minutes"] == 60
 
     sha_pin = re.compile(r"^[^@\s]+@[0-9a-f]{40}$")
     for step in job["steps"]:
@@ -69,6 +73,7 @@ def test_secrets_are_scoped_only_to_single_test_without_building_step():
     assert len(secret_steps) == 1, f"Expected exactly 1 secret step, found {len(secret_steps)}"
     step = secret_steps[0]
     assert step["name"] == "Run RealInstanceGateUITests"
+    assert step.get("timeout-minutes") == 35
 
     step_env = step.get("env", {})
     assert step_env.get("TEST_RUNNER_GATE_EMAIL") == "${{ secrets.AVIBE_CI_PAIRING_EMAIL }}"
@@ -78,6 +83,9 @@ def test_secrets_are_scoped_only_to_single_test_without_building_step():
     assert "secrets." not in run_script
     assert "set -x" not in run_script
     assert "set -o xtrace" not in run_script
+    assert "/usr/bin/xcodebuild" in run_script
+    assert "/usr/bin/xcrun xcresulttool export attachments" in run_script
+    assert not re.search(r"(?m)^\s*xcrun\b", run_script)
     assert "test-without-building" in run_script
     assert "build-for-testing" not in run_script
     assert "ios/scripts/" not in run_script
@@ -85,6 +93,8 @@ def test_secrets_are_scoped_only_to_single_test_without_building_step():
     assert "trap cleanup EXIT INT TERM" in run_script
     assert "rm -rf" in run_script and "$xcresult" in run_script
     assert "isAssociatedWithFailure" in run_script
+    assert '"04-alarm"' not in run_script
+    assert '"07-gate"' not in run_script
 
 
 def test_checkout_verifies_master_ancestor_and_no_shell_input_interpolation():
@@ -134,6 +144,7 @@ def test_checkout_verifies_master_ancestor_and_no_shell_input_interpolation():
     upload_paths = steps[upload_idx]["with"]["path"]
     assert ".xcresult" not in upload_paths
     assert "raw-gate" not in upload_paths
+    assert steps[upload_idx]["with"]["retention-days"] == 3
 
 
 def test_committed_ships_v1_remains_false_and_no_email_literals_committed():
@@ -158,6 +169,14 @@ def test_gate_swift_test_enforces_secure_password_entry_and_clipboard_isolation(
     assert "system-schedule-confirm" in text
     assert 'buttons["health.allow"]' in text
     assert "All Recorded Data and Future Data" in text
+
+    # Only pre-sign-in helper shots and full-screen native Health sheets may be
+    # captured; never sign-in, instance-list, alarm backdrop, or bare runtime pages.
+    shot_names = re.findall(r'attachScreenshot\(named:\s*"([^"]+)"\)', text)
+    assert shot_names
+    allowed_shot_prefixes = ("01-health-seed", "05-health-consent", "06-health-sheet", r"\(labelPrefix)")
+    for name in shot_names:
+        assert name.startswith(allowed_shot_prefixes), f"Disallowed screenshot name: {name!r}"
 
 
 def test_pbxproj_and_scheme_isolate_seed_helper_and_gate_uitests():

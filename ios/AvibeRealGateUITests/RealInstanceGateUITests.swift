@@ -558,7 +558,6 @@ final class RealInstanceGateUITests: XCTestCase {
                     Thread.sleep(forTimeInterval: 0.5)
                     continue
                 } else {
-                    attachScreenshot(named: "05-health-consent-error-alert")
                     XCTFail("Stage 5 (health-connect): Avibe displayed Health error alert: \(healthAlertMessage)")
                     return [
                         "ok": false,
@@ -598,7 +597,6 @@ final class RealInstanceGateUITests: XCTestCase {
             if let settleDeadline = healthUploadSettleDeadline, Date() >= settleDeadline {
                 healthLegDone = true
                 healthUploadSettleDeadline = nil
-                attachScreenshot(named: "07-gate-complete")
             }
 
             if alarmLegDone && healthLegDone {
@@ -656,7 +654,6 @@ final class RealInstanceGateUITests: XCTestCase {
     ) -> [String: Any] {
         let start = Date()
         Thread.sleep(forTimeInterval: 0.4)
-        attachScreenshot(named: "04-alarm-confirmation-\(index)")
 
         let confirmButton = app.buttons["system-schedule-confirm"].firstMatch
         guard confirmButton.waitForExistence(timeout: 10) && confirmButton.isHittable else {
@@ -683,7 +680,6 @@ final class RealInstanceGateUITests: XCTestCase {
             Thread.sleep(forTimeInterval: 0.3)
         }
 
-        attachScreenshot(named: "04-alarm-post-confirm-\(index)")
         guard dismissed else {
             XCTFail("Stage 4 (alarm-leg): 'system-schedule-confirmation' did not dismiss within 30s after tapping '\(confirmLabel)'")
             return ["ok": false, "index": index, "confirmLabel": confirmLabel, "elapsedSeconds": roundElapsed(since: start)]
@@ -741,7 +737,6 @@ final class RealInstanceGateUITests: XCTestCase {
                     "elapsedSeconds": roundElapsed(since: start),
                 ]
             }
-            attachScreenshot(named: "06-health-sheet-missing-\(index)")
             XCTFail("Stage 5 (health-connect): iOS HealthPrivacyService sheet did not appear within 20s after tapping 'health.allow'")
             return ["ok": false, "index": index, "elapsedSeconds": roundElapsed(since: start)]
         }
@@ -769,7 +764,6 @@ final class RealInstanceGateUITests: XCTestCase {
             timeout: driveTimeout
         )
 
-        attachScreenshot(named: "06-health-sheet-dismissed-\(index)")
         guard (driveReport["completed"] as? Bool) == true else {
             XCTFail("Stage 5 (health-connect): iOS 27 Health permission sheet did not complete and dismiss within \(Int(driveTimeout))s")
             return [
