@@ -62,14 +62,13 @@ shape: 1-64 lowercase ASCII letters, digits, or hyphens, with no leading,
 trailing, or consecutive hyphen. Descriptions are normalized to one line for
 Catalog display.
 
-The existing optional `disable-model-invocation: true` field remains
-meaningful. The winning Skill is resolved before this policy is applied: a
-manual-only winner is omitted from automatic prompt Catalogs but remains
-available through an explicit exact-name load. `vibe skill list` includes
-manual-only winners in its paginated output using the same rows as ordinary
-Skills. Availability-gated built-ins that are disabled remain omitted from
-both prompt and CLI Catalogs. All other optional backend metadata is ignored
-by the portable v1 execution path.
+Avibe ignores upstream `disable-model-invocation` frontmatter entirely, along
+with all other optional backend metadata: a Skill with
+`disable-model-invocation: true` is treated identically to an ordinary Skill in
+automatic prompt Catalogs, `vibe skill list`, and `vibe skill load`, with no
+marker shown to the Agent. Availability-gated built-ins (`requires:`) whose
+requirements are unmet remain omitted from both prompt and CLI Catalogs while
+staying loadable by exact name.
 
 Invalid or unreadable candidates are omitted independently. Discovery and load
 use bounded input and output so one compatibility directory or file cannot
@@ -188,7 +187,6 @@ When model-invocable Skills exist, Avibe injects this shape:
 Skills provide specialized instructions and workflows for specific tasks.
 Consider whether any available Skills would help in the current situation. Load those you choose with `vibe skill load -- <name>`; reuse any already loaded in this conversation.
 If the user requests a Skill by exact name, use that Skill.
-Follow a Skill marked `disable-model-invocation="true"` only if the user explicitly requests it.
 For non-explicit requests, only load Skill names listed here or returned by `vibe skill list`; do not guess names.
 Use `vibe skill list --page 2` only when more discovery is useful; ordinary tasks do not require scanning every page.
 
@@ -204,14 +202,13 @@ when another page exists. If more entries exist, append:
 More skills are available. Run `vibe skill list --page 2` to view more.
 ```
 
-When only manual-only Skills resolve, Avibe reveals no names or descriptions
-and retains the exact-name guidance and manual invocation rule:
+When only unadvertised Skills resolve, Avibe reveals no names or descriptions
+and retains only exact-name guidance:
 
 ```md
 ## Skills
 
 If the user requests a Skill by exact name, load it with `vibe skill load -- <name>` or reuse it if already loaded in this conversation.
-Follow a Skill marked `disable-model-invocation="true"` only if the user explicitly requests it.
 Otherwise, do not guess skill names.
 ```
 

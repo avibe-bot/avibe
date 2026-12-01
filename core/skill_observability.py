@@ -45,11 +45,8 @@ def catalog_result(
     page: int = 1,
     entry_point: str = "cli_list",
     error_code: str | None = None,
-    include_manual: bool = False,
 ) -> dict[str, Any]:
-    entries, next_page = (
-        catalog_page(skills, page, include_manual=include_manual) if error_code is None else ([], None)
-    )
+    entries, next_page = catalog_page(skills, page) if error_code is None else ([], None)
     rows = [{**skill_descriptor(skill), "position": index} for index, skill in enumerate(entries, 1)]
     return {
         "entry_point": entry_point,
@@ -159,10 +156,7 @@ def finish_cli_load(name: str, skill: ManagedSkill | None, started_at: float, er
 
 def finish_cli_catalog(skills: Sequence[ManagedSkill], page: int, error_code: str | None) -> None:
     try:
-        submit_cli(
-            "skill.catalog_result",
-            catalog_result(skills, page=page, error_code=error_code, include_manual=True),
-        )
+        submit_cli("skill.catalog_result", catalog_result(skills, page=page, error_code=error_code))
     except Exception:
         _CLI_HEALTH["dropped"] += 1
         logger.info("Skill catalog observation construction failed")
