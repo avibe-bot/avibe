@@ -714,10 +714,12 @@ def _drained_registry():
     guard_source_checkout_default_state_migration(main)
     phase = _startup_phase()
     if phase == 'registry_recovery':
-        preflight_for_write(main)
+        with _terminal_storage_check('registry_phase_unknown'):
+            preflight_for_write(main)
         phase = _startup_phase()
     if phase == 'initial':
-        _publish_initial_registry(main)
+        with _terminal_storage_check('registry_phase_unknown'):
+            _publish_initial_registry(main)
         phase = _startup_phase()
     return phase
 

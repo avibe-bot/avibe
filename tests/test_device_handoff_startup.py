@@ -263,6 +263,55 @@ def test_locked_read_retries_only_within_one_budget(monkeypatch):
     assert budgets[0] == 5 and all(a > b for a, b in zip(budgets, budgets[1:]))
 
 
+@pytest.mark.parametrize('phase', ['hot-journal', 'initial'])
+def test_drained_registry_refusal_survives_child_exit(tmp_path, monkeypatch, phase):
+    import time
+    from tests.test_migration_space import _crashed_database, protected_bytes
+
+    monkeypatch.setenv('AVIBE_HOME', str(tmp_path / 'instance'))
+    path = _crashed_database(tmp_path, wal=False) if phase == 'hot-journal' else paths.get_sqlite_state_path()
+    path.parent.mkdir(exist_ok=True, parents=True)
+    before = protected_bytes(path)
+    code = '''
+import os, sys
+from pathlib import Path
+from config import paths
+from storage import migration_space, migrations
+from types import SimpleNamespace
+from vibe import device_cutover_handoff as h, runtime
+phase, path = sys.argv[1], Path(sys.argv[2])
+paths.get_sqlite_state_path = lambda: path
+h.processes.psutil.pids = lambda: [os.getpid()]
+from core import device_channel_release
+device_channel_release.SHIPS_V1 = True  # inherited handoff contract, not switched-release evidence
+if phase == 'hot-journal':
+    assert h.cut_state() == 'registry_recovery'
+    migration_space.shutil.disk_usage = lambda _: SimpleNamespace(free=1)
+    expected = migration_space.InsufficientMigrationSpaceError
+else:
+    assert h.cut_state() == 'initial'
+    expected = PermissionError
+    def refuse_stage(staged, **kwargs):
+        assert staged.parent.parent == path.parent and staged.parent.name.startswith('.handoff-')
+        raise PermissionError('cannot write staged registry')
+    migrations.run_migrations = refuse_stage
+try:
+    with h.storage_start():
+        raise AssertionError('failed registry operation admitted service startup')
+except expected:
+    pass
+finally:
+    runtime.release_service_instance_lock()
+'''
+    since = time.time()
+    with subprocess.Popen([sys.executable, '-c', code, phase, str(path)], cwd=Path(__file__).resolve().parents[1]) as child:
+        birth = runtime.process_start_token(child.pid)
+        assert birth is not None and child.wait(timeout=30) == 0
+    assert handoff.refused_start_result(pid=child.pid, writer_start=birth, since=since) == {'reason': 'registry_phase_unknown'}
+    assert protected_bytes(path) == before
+    assert not list(path.parent.glob('.handoff-*'))
+
+
 def test_hot_registry_with_incomplete_coverage_is_not_pre_cut_or_partial(tmp_path, monkeypatch):
     import main
     from tests.test_migration_space import _crashed_database, protected_bytes
