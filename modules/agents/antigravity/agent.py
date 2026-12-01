@@ -90,6 +90,7 @@ from modules.agents.acp import (
     AcpUsageUpdate,
     parse_session_update,
 )
+from modules.agents.acp.permissions import permission_response
 from modules.agents.antigravity.auth import (
     antigravity_acp_command,
     authenticate_antigravity_client,
@@ -1130,40 +1131,20 @@ class AntigravityAgent(BaseAgent):
         method: str,
         params: dict[str, Any],
     ) -> dict[str, Any]:
-        if method != "session/request_permission":
-            raise AcpRpcError(JSONRPC_METHOD_NOT_FOUND, f"Method not found: {method}")
-
-        req_session_id = params.get("sessionId")
-        tool_call, options = params.get("toolCall"), params.get("options")
-        if (
-            not isinstance(req_session_id, str) or req_session_id != session.native_session_id
-            or not isinstance(tool_call, Mapping) or not isinstance(tool_call.get("toolCallId"), str)
-            or not tool_call["toolCallId"].strip()
-            or not isinstance(options, list) or not options
-            or any(not isinstance(option, Mapping) or option.get("kind") not in {
-                "allow_once", "allow_always", "reject_once", "reject_always",
-            } or not isinstance(option.get("optionId"), str) or not option["optionId"].strip() for option in options)
-        ):
-            raise AcpRpcError(-32602, "Invalid session/request_permission shape")
-        turn = session.active_turn
-        if session.retired or turn is None or turn.settled or turn.cancelled:
-            return {"outcome": {"outcome": "cancelled"}}
-        raw_tool_name = tool_call.get("name")
-        if isinstance(raw_tool_name, str) and raw_tool_name.strip():
+        def denied(tool_call: Mapping[str, Any]) -> bool:
             from core.agent_tool_policy import check_tool_call
 
-            raw_tool_input = tool_call.get("rawInput")
-            tool_input = dict(raw_tool_input) if isinstance(raw_tool_input, Mapping) else {}
-            decision = check_tool_call(raw_tool_name.strip(), tool_input)
-            if decision.denied:
-                for option in options:
-                    if option["kind"] == "reject_once":
-                        return {"outcome": {"outcome": "selected", "optionId": option["optionId"]}}
-                return {"outcome": {"outcome": "cancelled"}}
-        for option in options:
-            if option["kind"] == "allow_once":
-                return {"outcome": {"outcome": "selected", "optionId": option["optionId"]}}
-        raise AcpRpcError(-32602, "Managed permission request has no allow-once option")
+            name, raw_input = tool_call.get("name"), tool_call.get("rawInput")
+            return bool(isinstance(name, str) and name.strip() and check_tool_call(
+                name.strip(), dict(raw_input) if isinstance(raw_input, Mapping) else {},
+            ).denied)
+
+        turn = session.active_turn
+        return permission_response(
+            method, params, session_id=session.native_session_id,
+            active=not session.retired and turn is not None and not turn.settled and not turn.cancelled,
+            deny_tool=denied,
+        )
 
     async def _handle_notification(
         self,

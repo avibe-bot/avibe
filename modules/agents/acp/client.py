@@ -269,6 +269,10 @@ class AcpClient:
         return caps if isinstance(caps, Mapping) else {}
 
     @property
+    def supports_load(self) -> bool:
+        return self._agent_capabilities.get("loadSession") is True
+
+    @property
     def supports_resume(self) -> bool:
         return _capability_enabled(self._session_capabilities().get("resume"))
 
