@@ -93,9 +93,12 @@ def test_projection_contract_ignores_presentation_copy_but_not_identity_or_outco
 
 def test_held_epoch3_fixture_cannot_certify_an_older_parent(tmp_path, monkeypatch):
     from alembic.script import ScriptDirectory
-    from storage import migrations
+    from storage import importer, migrations
     from storage.device_migration_target import device_boundary
 
+    # _probe imports importer, which binds run_migrations by name. Load that
+    # consumer before patching so a cold test process cannot retain the stub.
+    assert importer.run_migrations is migrations.run_migrations
     home = tmp_path / 'held'
     db = home / 'state' / 'vibe.sqlite'
     graph = ScriptDirectory.from_config(migrations.alembic_config(db))
