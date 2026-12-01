@@ -8,6 +8,18 @@ fn main() {
             Ok("x86_64") => "x86_64",
             _ => panic!("unsupported macOS architecture"),
         };
+        if std::env::var_os("CARGO_FEATURE_SHOW_WINDOW_PROBE").is_some() {
+            let observer = "examples/support/show_window_observation.m";
+            let object = output.with_file_name("show-window-observation.o");
+            println!("cargo:rerun-if-changed={observer}");
+            assert!(std::process::Command::new("xcrun")
+                .args(["clang", "-arch", arch, "-fobjc-arc", "-fblocks", "-c", observer, "-o"])
+                .arg(&object)
+                .status()
+                .expect("build native observer")
+                .success());
+            println!("cargo:rustc-link-arg-examples={}", object.display());
+        }
         let status = std::process::Command::new("xcrun")
             .args([
                 "swiftc",
@@ -27,6 +39,11 @@ fn main() {
     if std::env::var_os("CARGO_FEATURE_APP_LOCK_E2E").is_some() && std::env::var("PROFILE").as_deref() == Ok("release")
     {
         panic!("app-lock-e2e authentication substitutes must never ship in release builds");
+    }
+    if std::env::var_os("CARGO_FEATURE_SHOW_WINDOW_PROBE").is_some()
+        && std::env::var("PROFILE").as_deref() == Ok("release")
+    {
+        panic!("show-window-probe must never ship in release builds");
     }
     println!("cargo:rerun-if-env-changed=AVIBE_DESKTOP_UPDATER_PUBLIC_KEY");
     // Application commands are ungated by default in Tauri v2: any page loaded in

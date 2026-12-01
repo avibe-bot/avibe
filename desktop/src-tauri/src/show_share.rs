@@ -44,6 +44,10 @@ fn supported_on(version: (u64, u64)) -> bool {
 
 /// Whether this Mac runs every API the share calls.
 pub(crate) fn supported() -> bool {
+    #[cfg(all(target_os = "macos", feature = "show-window-probe"))]
+    if std::env::var("AVIBE_SHOW_STYLE").as_deref() == Ok("remote-plain") {
+        return false;
+    }
     #[cfg(target_os = "macos")]
     {
         supported_on(crate::macos_show_share::os_version())

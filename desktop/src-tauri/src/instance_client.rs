@@ -4809,3 +4809,13 @@ mod tests {
         ));
     }
 }
+
+#[cfg(all(target_os = "macos", feature = "show-window-probe"))]
+pub(crate) fn probe_remote_origin(app: &AppHandle, url: Url) {
+    let client = app.state::<Client>();
+    client.view.presentation.lock().unwrap().remote = Some(url.clone());
+    let mut views = client.view.views.lock().unwrap();
+    let role = views.runtime.as_mut().unwrap();
+    role.disposable = true;
+    role.destination = url;
+}

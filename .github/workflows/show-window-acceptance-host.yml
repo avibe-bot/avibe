@@ -2,18 +2,60 @@ name: Show window acceptance host
 on:
   push:
     branches: [acceptance/4683-released-tao]
-permissions: {}
+permissions:
+  contents: read
 jobs:
   native:
     runs-on: macos-26
-    timeout-minutes: 3
+    timeout-minutes: 35
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
       - name: Check native host before any build
         run: |
-          set -eu
+          set -euo pipefail
           sw_vers
-          df -k "$RUNNER_TEMP"
-          free_kib=$(df -k "$RUNNER_TEMP" | awk 'NR==2 {print $4}')
+          df -k "$GITHUB_WORKSPACE"
+          free_kib=$(df -k "$GITHUB_WORKSPACE" | awk 'NR==2 {print $4}')
           test "$free_kib" -ge 20971520 || { echo 'STOP: less than 20 GiB available before build'; exit 1; }
           stat -f 'Console account: %Su' /dev/console
-          test "$(stat -f '%Su' /dev/console)" = "$(id -un)"
+          test "$(stat -f '%Su' /dev/console)" = runner
+          test "$(id -un)" = runner
+          xcodebuild -version
+      - name: Build native acceptance example against the merged lockfile
+        working-directory: desktop
+        run: |
+          set -euo pipefail
+          test "$(git hash-object Cargo.lock)" = 5712440f0015cc1ee74d4c389352ae549fed0a52
+          mkdir -p dist
+          echo '<!doctype html><title>Fixture bootstrap</title>' > dist/index.html
+          cargo build --locked -p avibe-desktop --example show_window_probe --features show-window-probe
+      - name: Open 27 windows in three independent processes
+        working-directory: desktop
+        run: |
+          set -euo pipefail
+          for style in local remote-plain remote-controls; do
+            python3 src-tauri/tests/run_cookie_probe.py target/debug/examples/show_window_probe --log "$RUNNER_TEMP/$style.log" --set AVIBE_GUI_RUNNER=isolated --set "AVIBE_SHOW_STYLE=$style"
+          done
+          python3 - <<'PY'
+          import json, os, pathlib
+          pids, cookies = set(), set()
+          for style in ('local', 'remote-plain', 'remote-controls'):
+              rows = [json.loads(line) for line in pathlib.Path(os.environ['RUNNER_TEMP'], f'{style}.log').read_text().splitlines() if line.startswith('{')]
+              assert [r['launch'] for r in rows] == list(range(1,10))
+              assert len({r['pid'] for r in rows}) == 1
+              pids.add(rows[0]['pid'])
+              for r in rows:
+                  assert r['style'] == style and r['nativeDrawsCompleted'] and r['hiddenThenVisibleAndKey'] and r['mainHeartbeats'] >= 2
+                  assert r['nativeButtons'] == (0 if style == 'remote-plain' else 4)
+                  if style != 'local':
+                      assert r['cookieVerified'] and r['expectedCookie'] in [p.strip() for p in r['firstRequestCookie'].split(';')]
+                      cookies.add(r['expectedCookie'])
+          assert len(pids) == 3 and len(cookies) == 18
+          print('27/27 launches, three independent processes, 18/18 remote first requests carried the expected cookie.')
+          PY
