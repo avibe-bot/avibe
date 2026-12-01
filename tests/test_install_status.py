@@ -3,6 +3,7 @@
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -41,7 +42,7 @@ def version_install():
 
 
 @pytest.mark.parametrize("installer", ["web", "automatic", "cli"])
-def test_other_client_sees_install_until_its_restart_finishes(standalone, monkeypatch, installer):
+def test_other_client_sees_install_until_its_restart_finishes(standalone, monkeypatch, installer, capsys):
     # The CLI can attempt an upgrade even if the metadata lookup failed.
     target = None if installer == "cli" else "2.0"
     monkeypatch.setattr(cli, "get_latest_version", lambda: {"latest": target, "error": "offline"})
@@ -130,8 +131,14 @@ def test_other_client_sees_install_until_its_restart_finishes(standalone, monkey
         assert version_install() is None
         monkeypatch.setattr(cli, "__version__", "2.0")
         assert cli.cmd_upgrade() == 2
-        monkeypatch.setattr(cli, "_render_status", lambda: "{}")
-        assert cli.cmd_status() == 2
+        capsys.readouterr()
+        for state in ("running", "starting", "stopped"):
+            snapshot = {"state": state, "running": state == "running"}
+            monkeypatch.setattr(cli, "_render_status", lambda: json.dumps(snapshot))
+            assert cli.cmd_status() == 0
+            status = json.loads(capsys.readouterr().out)
+            assert status == {"kind": "service_status", "schema_version": 1, "ok": True,
+                              **snapshot, "upgrade_result": expected}
         paths.get_runtime_ui_pid_path().unlink()
         assert not upgrade.blocked_upgrade_for_cli("2.0")
         monkeypatch.setattr("vibe.__version__", "2.0")

@@ -16501,8 +16501,7 @@ def cmd_status():
 
     status = json.loads(_render_status())
     if blocked := blocked_upgrade_for_cli(__version__):
-        _print_cli_payload("service_status", **status, upgrade_result=blocked)
-        return 2
+        status["upgrade_result"] = blocked
     _print_cli_payload("service_status", **status)
     return 0
 
