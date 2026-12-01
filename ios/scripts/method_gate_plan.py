@@ -49,14 +49,20 @@ class Policy:
             tenths[method] = int(seconds.replace('.', ''))
         for method, kind, owner in rows(directory / 'test-owners.tsv', 'method disposition owner'):
             check_method(method)
-            if method in owners or kind not in {'external', 'fixture', 'retired'} or not owner:
+            if method in owners or kind not in {'external', 'fixture', 'retired', 'retained-nightly'} or not owner:
                 raise ValueError(f'Invalid or duplicate owner: {method}')
             if kind == 'retired':
                 if method == owner or categories.get(method) != 'NIGHTLY' or categories.get(owner) != 'NIGHTLY':
                     raise ValueError(f'Retired row needs its separately reviewed successor: {method}')
+            elif kind == 'retained-nightly':
+                if categories.get(method) != 'DELETE':
+                    raise ValueError(f'Retention needs its historical deletion proposal: {method}')
+                categories[method] = 'NIGHTLY'
             elif method in categories:
                 raise ValueError(f'Owner overrides a reviewed classification: {method}')
             owners[method] = (kind, owner)
+        if 'DELETE' in categories.values():
+            raise ValueError('Historical deletion proposal lacks its reviewed disposition')
         if not all(any(c == 'GATING' and m.startswith(t + '/') for m, c in categories.items()) for t in TARGETS):
             raise ValueError('Missing gate policy for a target')
         return cls(categories, tenths, owners)
@@ -74,9 +80,7 @@ class Policy:
                   for kind in ('retired', 'external', 'fixture')}
         if groups['retired'] & enabled:
             raise ValueError(f'Retired name reappeared: {sorted(groups["retired"] & enabled)}')
-        deletions = {m for m, c in self.categories.items() if c == 'DELETE'}
-        absent = (self.categories.keys() | self.owners.keys()) - enabled
-        unexpected = absent - deletions - groups['retired']
+        unexpected = (self.categories.keys() | self.owners.keys()) - enabled - groups['retired']
         if unexpected:
             raise ValueError(f'Reviewed methods missing from compiled targets: {sorted(unexpected)}')
         unknown = enabled - self.categories.keys() - self.owners.keys()
@@ -84,7 +88,7 @@ class Policy:
         if scope == 'nightly':
             if event not in {'schedule', 'workflow_dispatch'}:
                 raise ValueError('Nightly selection is not a push/PR gate')
-            selected = enabled - groups['external']  # Includes still-compiled deletion candidates and opt-in fixtures.
+            selected = enabled - groups['external']  # Includes retained App assembly checks and opt-in fixtures.
         if event == 'pull_request':
             required = set(pr_required) | native.CONTRACTS
             if required - enabled:
@@ -103,5 +107,5 @@ class Policy:
         if not all(shards):
             raise ValueError('Empty XCTest shard')
         return {'shards': shards, 'estimated_tenths': loads, 'unreviewed_gating': sorted(unknown),
-                'absent_delete': sorted(absent & deletions), 'retired': sorted(groups['retired']),
+                'retired': sorted(groups['retired']),
                 'external': sorted(groups['external'])}

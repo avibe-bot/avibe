@@ -42,7 +42,7 @@ def current_catalog(policy):
 def test_pr_unions_reviewed_contract_and_touched_methods_without_exempting_future_siblings():
     p = Policy.load()
     compiled = current_catalog(p)
-    assert Counter(p.categories.values()) == {'GATING': 634, 'NIGHTLY': 1024, 'DELETE': 3}
+    assert Counter(p.categories.values()) == {'GATING': 634, 'NIGHTLY': 1027}
     owners = {k: {m for m, (kind, _) in p.owners.items() if kind == k} for k in ('fixture', 'external', 'retired')}
     new = next(iter(owners['external'])).rsplit('/', 1)[0] + '/testAdded'
     compiled[new.split('/')[0]].append(new)
@@ -56,14 +56,26 @@ def test_pr_unions_reviewed_contract_and_touched_methods_without_exempting_futur
     assert max(assignment['estimated_tenths']) - min(assignment['estimated_tenths']) <= 2
     master = p.select(compiled, [], 'push', 'gate')
     assert Counter(sum(master['shards'], [])) == Counter(reviewed | {new})
-    # Delete candidates may disappear in the separate tests PR. They are not passes.
-    deletes = {m for m, c in p.categories.items() if c == 'DELETE'}
-    catalogs = {t: sorted(set(ms) - deletes) for t, ms in compiled.items()}
-    night = p.select(catalogs, [], 'workflow_dispatch', 'nightly')
+    night = p.select(compiled, [], 'workflow_dispatch', 'nightly')
     assert len(night['shards']) == 4
-    assert set(night['absent_delete']) == deletes
-    assert Counter(sum(night['shards'], [])) == Counter(set(sum(catalogs.values(), [])) - owners['external'])
+    assert Counter(sum(night['shards'], [])) == Counter(set(sum(compiled.values(), [])) - owners['external'])
     assert set(night['retired']) == owners['retired']
+
+
+def test_three_app_assembly_checks_must_compile_and_run_when_touched():
+    p = Policy.load()
+    retained = {f'{t}/{s}/{m}' for t, s, m, category, _, _ in rows(DATA / 'reviewed-tests.tsv',
+                   'target class method category median_s why') if category == 'DELETE'}
+    assert len(retained) == 3
+    compiled = current_catalog(p)
+    touched = p.select(compiled, retained, 'pull_request', 'gate')
+    assert retained <= set(sum(touched['shards'], []))
+    for method in retained:
+        assert p.categories[method] == 'NIGHTLY'
+        missing = {t: [m for m in methods if m != method] for t, methods in compiled.items()}
+        with pytest.raises(ValueError, match='missing from compiled targets') as error:
+            p.select(missing, [], 'push', 'gate')
+        assert method in str(error.value)
 
 
 @pytest.mark.parametrize('drift', ['missing_gate', 'missing_successor', 'reappeared', 'duplicate', 'wrong_target'])
