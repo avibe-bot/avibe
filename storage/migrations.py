@@ -34,7 +34,7 @@ from storage.compatibility import (
     BRIDGE_REVISION, VERIFIED_PREDECESSOR_EPOCH, CompatibilityEpochError, epoch3_parent_proven,
     read_compatibility_epoch, require_supported_compatibility_epoch,
 )
-from storage.db import create_sqlite_engine, resolve_sqlite_path, sqlite_url
+from storage.db import RegistryBinding, create_sqlite_engine, resolve_sqlite_path, sqlite_url
 from storage.migration_policy import classify_migration, declared_migration_epoch
 from storage.lock import MigrationFileLock, migration_lock_path_for
 
@@ -376,7 +376,7 @@ def set_literal_main_option(cfg: Config, name: str, value: str) -> None:
     cfg.set_main_option(name, value.replace("%", "%%"))
 
 
-def alembic_config(db_path: Path | None = None) -> Config:
+def alembic_config(db_path: Path | None = None, *, binding: RegistryBinding | None = None) -> Config:
     cfg = Config()
     set_literal_main_option(cfg, "script_location", str(alembic_dir()))
     original = db_path or paths.get_sqlite_state_path()
@@ -384,9 +384,10 @@ def alembic_config(db_path: Path | None = None) -> Config:
 
     if device_channel_release.SHIPS_V1:
         from sqlalchemy.engine import URL
-        from storage.db import RegistryBinding
-
-        binding = RegistryBinding(original)
+        binding = binding or RegistryBinding(original)
+        if original.expanduser().absolute() not in (binding.original, binding.path):
+            raise IncompatibleDatabaseRevisionError('Migration configuration selects another registry')
+        binding.check()
         url = URL.create('sqlite', database=str(binding.path)).render_as_string(hide_password=False)
         cfg.attributes['device_registry_open'] = (url, binding)
     else:
@@ -483,7 +484,12 @@ def run_migrations(
     Waiting is logged with the holder's pid so the wait stays diagnosable.
     """
 
-    target_db = resolve_sqlite_path(db_path)
+    from core import device_channel_release
+
+    original = db_path or paths.get_sqlite_state_path()
+    cfg = alembic_config(original) if device_channel_release.SHIPS_V1 else None
+    binding = _migration_binding(original, cfg)
+    target_db = binding.path if binding is not None else resolve_sqlite_path(original)
     guard_source_checkout_default_state_migration(target_db)
     with MigrationFileLock(migration_lock_path_for(target_db), timeout_seconds=None):
         with _MIGRATION_LOCK:
@@ -491,6 +497,7 @@ def run_migrations(
                 target_db,
                 revision=revision,
                 prune_backups_after_upgrade=prune_backups_after_upgrade,
+                **({'cfg': cfg} if cfg is not None else {}),
             )
 
 
@@ -499,8 +506,9 @@ def _run_migrations_locked(
     *,
     revision: str,
     prune_backups_after_upgrade: bool,
+    cfg: Config | None = None,
 ) -> MigrationPreflight:
-    cfg = alembic_config(target_db)
+    cfg = cfg or alembic_config(target_db)
     from storage.migration_space import InsufficientMigrationSpaceError
 
     decision = preflight_for_write(target_db, cfg=cfg, revision=revision)
@@ -530,8 +538,8 @@ def _run_migrations_locked(
             backup_attempt = begin_sqlite_backup_migration(target_db, backup_path)
             logger.info("Pre-migration SQLite rollback point at %s", backup_path)
     if decision.compatibility_epoch is None:
-        _reset_unreleased_initial_schema_drift(target_db)
-        _repair_unreleased_head_schema_drift(target_db)
+        _reset_unreleased_initial_schema_drift(target_db, cfg=cfg)
+        _repair_unreleased_head_schema_drift(target_db, cfg=cfg)
         _stamp_existing_initial_schema(target_db, cfg)
     rollback_witness = _epoch3_transaction_state(target_db) if decision.clone_first_backup else None
     try:
@@ -582,6 +590,10 @@ def _needs_hot_journal_recovery(exc: sqlite3.OperationalError, db_path: Path) ->
 
 def preflight_for_write(db_path: Path, *, cfg: Config | None = None, revision: str = "head") -> MigrationPreflight:
     """RO admission first; recovery is a separately admitted mutation phase."""
+    cfg = cfg or alembic_config(db_path)
+    binding = _migration_binding(db_path, cfg)
+    if binding is not None:
+        db_path = binding.path
     try:
         decision = preflight_database(db_path, cfg=cfg, revision=revision, read_only=True)
     except sqlite3.OperationalError as exc:
@@ -626,13 +638,29 @@ def require_upgrade_space(db_path: Path, decision: MigrationPreflight):
     return plan
 
 
-def _open_existing_for_write(path: Path) -> sqlite3.Connection:
-    """Reopen an observed database, not a replacement if the observed file vanished."""
+def _migration_binding(path: Path, cfg: Config | None) -> RegistryBinding | None:
     from core import device_channel_release
 
     if not device_channel_release.SHIPS_V1:
-        return sqlite3.connect(path)
-    return sqlite3.connect(resolve_sqlite_path(path).as_uri() + '?mode=rw', uri=True)
+        return None
+    selected = cfg.attributes.get('device_registry_open') if cfg is not None else None
+    if selected is None:
+        binding = RegistryBinding(path)
+        if cfg is not None:
+            url = sqlite_url(binding.path)
+            if cfg.get_main_option('sqlalchemy.url') != url:
+                raise IncompatibleDatabaseRevisionError('Unsupported migration registry URL')
+            cfg.attributes['device_registry_open'] = (url, binding)
+    else:
+        _, binding = selected
+    if path.expanduser().absolute() not in (binding.original, binding.path):
+        raise IncompatibleDatabaseRevisionError('Migration operation selects another registry')
+    binding.check()
+    return binding
+
+
+def _open_existing_for_write(path: Path, binding: RegistryBinding | None) -> sqlite3.Connection:
+    return binding.open_writer(sqlite3.connect) if binding is not None else sqlite3.connect(path)
 
 
 def preflight_database(
@@ -646,8 +674,9 @@ def preflight_database(
     """
     from storage.device_migration_target import device_boundary, target
 
-    db_path = resolve_sqlite_path(db_path)
     cfg = cfg or alembic_config(db_path)
+    binding = _migration_binding(db_path, cfg)
+    db_path = binding.path if binding is not None else resolve_sqlite_path(db_path)
     script = _script_directory(cfg)
     if not db_path.exists() or db_path.stat().st_size == 0:
         return MigrationPreflight(effective_revision=target(script, revision, db_path))
@@ -662,7 +691,7 @@ def preflight_database(
         # An ordinary connection preserves SQLite's hot-journal recovery. BEGIN
         # makes marker, stamp and schema observations one committed snapshot.
         connection = (sqlite3.connect(db_path.as_uri() + '?mode=ro', uri=True)
-                      if read_only else _open_existing_for_write(db_path))
+                      if read_only else _open_existing_for_write(db_path, binding))
         with closing(connection) as conn:
             conn.execute("BEGIN")
             tables = _table_names(conn)
@@ -867,10 +896,13 @@ def ensure_background_indexes(db_path: Path | None = None) -> None:
     rebuilt on ordinary opens.
     """
 
-    target_db = resolve_sqlite_path(db_path)
+    original = db_path or paths.get_sqlite_state_path()
+    cfg = alembic_config(original)
+    binding = _migration_binding(original, cfg)
+    target_db = binding.path if binding is not None else resolve_sqlite_path(original)
     if not target_db.exists():
         return
-    if preflight_database(target_db, read_only=True).compatibility_epoch is not None:
+    if preflight_database(target_db, cfg=cfg, read_only=True).compatibility_epoch is not None:
         # Epoch schemas are migration-owned, never repaired by old helpers.
         return
     with closing(sqlite3.connect(f"{target_db.as_uri()}?mode=ro", uri=True)) as conn:
@@ -878,9 +910,9 @@ def ensure_background_indexes(db_path: Path | None = None) -> None:
         if not {"run_definitions", "agent_runs"}.issubset(tables) or _agent_runs_managed_indexes_ready(conn):
             return
     with MigrationFileLock(migration_lock_path_for(target_db), timeout_seconds=None):
-        if preflight_database(target_db, read_only=True).compatibility_epoch is not None:
+        if preflight_database(target_db, cfg=cfg, read_only=True).compatibility_epoch is not None:
             return
-        with _open_existing_for_write(target_db) as conn:
+        with _open_existing_for_write(target_db, binding) as conn:
             conn.execute("BEGIN IMMEDIATE")
             if not _agent_runs_managed_indexes_ready(conn):
                 _ensure_agent_runs_managed_indexes(conn)
@@ -935,12 +967,13 @@ def _env_flag_enabled(name: str) -> bool:
     return value.strip().lower() in {"1", "true", "yes", "on"}
 
 
-def _reset_unreleased_initial_schema_drift(db_path: Path) -> None:
-    path = db_path.expanduser().resolve()
+def _reset_unreleased_initial_schema_drift(db_path: Path, *, cfg: Config | None = None) -> None:
+    binding = _migration_binding(db_path, cfg)
+    path = binding.path if binding is not None else db_path.expanduser().resolve()
     if not path.exists():
         return
 
-    with _open_existing_for_write(path) as conn:
+    with _open_existing_for_write(path, binding) as conn:
         tables = _table_names(conn)
         if INITIAL_TABLES.issubset(tables):
             return
@@ -959,12 +992,13 @@ def _reset_unreleased_initial_schema_drift(db_path: Path) -> None:
         conn.commit()
 
 
-def _repair_unreleased_head_schema_drift(db_path: Path) -> None:
-    path = db_path.expanduser().resolve()
+def _repair_unreleased_head_schema_drift(db_path: Path, *, cfg: Config | None = None) -> None:
+    binding = _migration_binding(db_path, cfg)
+    path = binding.path if binding is not None else db_path.expanduser().resolve()
     if not path.exists():
         return
 
-    with _open_existing_for_write(path) as conn:
+    with _open_existing_for_write(path, binding) as conn:
         tables = _table_names(conn)
         _rename_legacy_background_tables(conn, tables)
         tables = _table_names(conn)
@@ -986,11 +1020,12 @@ def _repair_unreleased_head_schema_drift(db_path: Path) -> None:
 
 
 def _stamp_existing_initial_schema(db_path: Path, cfg: Config) -> None:
-    path = db_path.expanduser().resolve()
+    binding = _migration_binding(db_path, cfg)
+    path = binding.path if binding is not None else db_path.expanduser().resolve()
     if not path.exists():
         return
 
-    with _open_existing_for_write(path) as conn:
+    with _open_existing_for_write(path, binding) as conn:
         tables = _table_names(conn)
         _rename_legacy_background_tables(conn, tables)
         tables = _table_names(conn)

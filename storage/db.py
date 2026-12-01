@@ -172,14 +172,18 @@ def _create_sqlite_engine(db_path, *, read_only, binding=None) -> Engine:
     if observed is not None and observed.st_size:
         # Explicit-path stores also use this factory, sometimes without the
         # importer. Reject incompatible epochs before even changing WAL mode.
-        from storage.migrations import preflight_database, preflight_for_write
+        from storage.migrations import alembic_config, preflight_database, preflight_for_write
 
         identity = (observed.st_dev, observed.st_ino)
         with _cached_engine_lock:
             checked = _checked_sqlite_paths.get(path)
         if checked != identity:
             try:
-                decision = preflight_database(path, read_only=True) if read_only else preflight_for_write(path)
+                if binding is not None:
+                    cfg = alembic_config(original, binding=binding)
+                    decision = preflight_for_write(path, cfg=cfg)
+                else:
+                    decision = preflight_database(path, read_only=True) if read_only else preflight_for_write(path)
             except sqlite3.Error as exc:
                 # Factory callers already handle SQLAlchemy's DBAPI error
                 # hierarchy. Preserve it when the earlier raw-SQLite admission

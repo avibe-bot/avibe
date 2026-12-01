@@ -32,8 +32,8 @@ def cut_graph(root: Path, *, declares_device_boundary: bool = True):
         "def upgrade():\n    seal_schedule(op.get_bind(), guard=current_guard())\n"
         "def downgrade():\n    raise RuntimeError('forward only')\n", encoding='utf-8',
     )
-    def fixture_config(db_path=None):
-        cfg = ordinary_config(db_path)
+    def fixture_config(db_path=None, **kwargs):
+        cfg = ordinary_config(db_path, **kwargs)
         if db_path is not None:
             # Like historical graph tests: the fixture is not this release's
             # installed HEAD. Keep its per-step epoch/stamp/commit validation.

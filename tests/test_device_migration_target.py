@@ -221,6 +221,34 @@ def test_physical_writer_refuses_orphan_before_sqlite_open(tmp_path, monkeypatch
 
 
 @pytest.mark.parametrize('entry', ['preflight', 'reset', 'repair', 'stamp'])
+def test_raw_migration_open_keeps_config_selection(tmp_path, monkeypatch, entry):
+    from core import device_channel_release
+
+    path = tmp_path / 'registry.sqlite'
+    other = tmp_path / 'unrelated.sqlite'
+    for candidate in (path, other):
+        with closing(sqlite3.connect(candidate)) as conn:
+            conn.execute('CREATE TABLE keep(x)')
+    alias = tmp_path / 'selected.sqlite'
+    alias.symlink_to(path)
+    monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
+    cfg = migrations.alembic_config(alias)
+    before = [candidate.read_bytes() for candidate in (path, other)]
+    alias.unlink()
+    alias.symlink_to(other)
+    operations = {
+        'preflight': migrations.preflight_database,
+        'reset': migrations._reset_unreleased_initial_schema_drift,
+        'repair': migrations._repair_unreleased_head_schema_drift,
+        'stamp': migrations._stamp_existing_initial_schema,
+    }
+    monkeypatch.setattr(sqlite3, 'connect', lambda *a, **kw: pytest.fail('opened SQLite after redirection'))
+    with pytest.raises(migrations.IncompatibleDatabaseRevisionError, match='changed since selection'):
+        operations[entry](path, cfg=cfg)
+    assert [candidate.read_bytes() for candidate in (path, other)] == before
+
+
+@pytest.mark.parametrize('entry', ['preflight', 'reset', 'repair', 'stamp'])
 def test_migration_reopen_does_not_create_a_vanished_registry(tmp_path, monkeypatch, entry):
     from core import device_channel_release
 
