@@ -97,41 +97,18 @@ def test_unattributable_registry_sidecar_is_preserved(tmp_path, empty_main, suff
         assert db.stat().st_size == 0
 
 
-def test_session_open_and_lookup_do_not_attempt_to_install_schedule_tables(tmp_path):
-    """An actual stamped pre-schedule DB exercises the DDL boundary without simulating a cut."""
-    from sqlalchemy import event
-    from sqlalchemy.engine import Engine
-
-    from storage.device_cutover import MAIN_TABLES
+def test_session_lookup_on_historical_precut_db_preserves_metadata_bootstrap(tmp_path):
     from storage.sessions_service import RESERVATION_ABSENT, SQLiteSessionsService
 
     db = tmp_path / 'vibe.sqlite'
-    migrations.run_migrations(db, revision='20261114_0089')
-    attempts = []
-    observed = []
-
-    def observe(connection, _record):
-        def authorize(action, name, *_):
-            if action == sqlite3.SQLITE_CREATE_TABLE and name in MAIN_TABLES:
-                attempts.append(name)  # Survives caught exceptions and rollbacks.
-            return sqlite3.SQLITE_OK
-        connection.set_authorizer(authorize)
-        observed.append(True)
-
-    def check_absent():
-        with closing(sqlite3.connect(db)) as conn:
-            assert set(MAIN_TABLES).isdisjoint(row[0] for row in conn.execute('SELECT name FROM sqlite_schema'))
-
-    check_absent()
-    event.listen(Engine, 'connect', observe)
-    try:
-        with closing(SQLiteSessionsService(db)) as sessions:
-            check_absent()
-            assert sessions.classify_reserved_agent_session('absent') == RESERVATION_ABSENT
-            check_absent()
-    finally:
-        event.remove(Engine, 'connect', observe)
-    assert observed and not attempts
+    migrations.run_migrations(db, revision=migrations.INITIAL_REVISION)
+    with closing(sqlite3.connect(db)) as conn:
+        assert not conn.execute("SELECT 1 FROM sqlite_schema WHERE name='run_definitions'").fetchone()
+    with closing(SQLiteSessionsService(db)) as sessions:
+        assert sessions.classify_reserved_agent_session('absent') == RESERVATION_ABSENT
+    with closing(sqlite3.connect(db)) as conn:
+        assert conn.execute("SELECT 1 FROM sqlite_schema WHERE name='run_definitions'").fetchone()
+        assert conn.execute('SELECT version_num FROM alembic_version').fetchall() == [(migrations.INITIAL_REVISION,)]
 
 
 @pytest.mark.parametrize('read_only', [False, True])

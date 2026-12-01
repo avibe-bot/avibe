@@ -327,16 +327,15 @@ class SQLiteSessionsService:
     def __init__(self, db_path: Path):
         self.db_path = db_path
         self.engine = create_sqlite_engine(db_path)
-        # Alembic owns stamped registries. In particular the sealed schedule
-        # tables are intentionally absent under their released names. The
-        # snapshot/DDL decision must share a physical transaction: a cached
-        # engine preflight does not establish which schema this caller opened.
+        # Preserve explicit-path Session bootstrap on admitted pre-cut schemas.
+        # A sealed schedule's old names must never be recreated; bind the cut
+        # check and any metadata work to the same physical SQLite transaction.
+        from storage.device_migration_target import check_connection_cut
+
         with self.engine.begin() as conn:
             with loop_writers.track_autocommit_write(conn):
                 conn.exec_driver_sql('BEGIN')
-                if not conn.exec_driver_sql(
-                    "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='alembic_version'"
-                ).first():
+                if not check_connection_cut(conn.connection.driver_connection, db_path):
                     metadata.create_all(conn)
         try:
             self._probe = SqliteInvalidationProbe(self.engine)

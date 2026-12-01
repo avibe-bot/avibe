@@ -111,8 +111,25 @@ def test_completed_cut_restarts_without_using_unavailable_private_store(tmp_path
                 with service._shipping_preparation() as prepare:
                     assert handoff.local_status()['start_result'] == {'reason': 'private_store_unavailable'}
                     prepare(SimpleNamespace(platform='avibe'))
-                with closing(SQLiteSessionsService(main)) as sessions:
-                    sessions.classify_reserved_agent_session('missing')
+                from sqlalchemy import event
+                from sqlalchemy.engine import Engine
+                from storage.sessions_service import RESERVATION_ABSENT
+
+                attempts, observed = [], []
+                def observe(connection, _record):
+                    def authorize(action, table, *_):
+                        if action == sqlite3.SQLITE_CREATE_TABLE and table in cut.MAIN_TABLES:
+                            attempts.append(table)  # survives rollback and catches attempted DDL
+                        return sqlite3.SQLITE_OK
+                    connection.set_authorizer(authorize)
+                    observed.append(True)
+                event.listen(Engine, 'connect', observe)
+                try:
+                    with closing(SQLiteSessionsService(main)) as sessions:
+                        assert sessions.classify_reserved_agent_session('missing') == RESERVATION_ABSENT
+                finally:
+                    event.remove(Engine, 'connect', observe)
+                assert observed and not attempts
                 with closing(sqlite3.connect(main)) as db:
                     db.execute('BEGIN')
                     assert cut.require_completed_main(db) is None

@@ -32,7 +32,7 @@ def live_guard(url):
     return alembic_guard(url)
 
 
-def check_connection_cut(db, path):
+def check_connection_cut(db, path) -> bool:
     """Recheck the device boundary on this physical handle, not the factory's inode memo.
 
     The caller owns the transaction. This is not migration or capacity admission:
@@ -47,7 +47,7 @@ def check_connection_cut(db, path):
     graph = _script_directory(alembic_config(path))
     cut = device_boundary(graph)
     if cut is None:
-        return
+        return False
     names = ('alembic_version', 'state_meta', *MAIN_TABLES, *(PREFIX + t for t in MAIN_TABLES))
     params = ','.join('?' for _ in names)
     tables = {row[0] for row in db.execute(f'SELECT name FROM sqlite_schema WHERE name IN ({params})', names)}
@@ -56,6 +56,7 @@ def check_connection_cut(db, path):
     try:
         epoch = read_compatibility_epoch(db) if 'state_meta' in tables else None
         target(graph, 'head', path, db=db, epoch=epoch, tables=tables, stamps=stamps)
+        return epoch is not None and epoch >= 4
     except CompatibilityEpochError as exc:
         raise IncompatibleDatabaseRevisionError(str(exc)) from exc
 
