@@ -348,6 +348,23 @@ def test_completed_cut_restarts_without_using_unavailable_private_store(tmp_path
         # positively missing is a distinct state. Re-open the actual service
         # preparation path with cold caches; do not recreate any private file.
         private.parent.rename(private.parent.with_name('retained-mobile'))
+        # This handover regression uses one synthetic graph. Exercise the real
+        # retention opener and completed-main verifier, not #4727's fixture
+        # verifier. The release cut still needs its independent walk.
+        from storage import backups
+        from tests.test_state_backups import _completed_sqlite_backup
+
+        root = main.parent / 'backups'
+        if root.exists():
+            root.rename(tmp_path / 'earlier-fixture-backups')
+        root.mkdir()
+        point = _completed_sqlite_backup(root, 1)  # ordinary count retention keeps the sole copy
+        with monkeypatch.context() as pruner:
+            pruner.setattr(cut, '_legacy_path', forbidden)
+            pruner.setattr(cut, '_baseline_contents', forbidden)
+            assert backups.prune_sqlite_startup_backups(main) == 'ok'
+        assert not (point / 'vibe.sqlite').exists()
+        assert not os.path.lexists(private.parent)
         dispose_cached_sqlite_engines()
         reset_ensured_sqlite_state()
         try:
