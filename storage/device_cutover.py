@@ -484,18 +484,24 @@ def _registry_transaction(registry):
 
 def _completed_main(db):
     """Only the final receipt on the supported, sealed, physical registry counts."""
-    from storage.device_migration_target import device_boundary, _descendants
-    from storage.migrations import alembic_config, _script_directory
+    from storage.compatibility import require_supported_compatibility_epoch
+    from storage.device_migration_target import cut_epoch, device_boundary, _descendants
+    from storage.migrations import alembic_config, _script_directory, declared_compatibility_epoch
 
     main = paths.get_sqlite_state_path()
     _require(Path(db.execute('PRAGMA database_list').fetchone()[2]).samefile(main))
     record = _phase(db)
-    _require(record['phase'] == 'paired' and read_compatibility_epoch(db) == 4
-             and _check_file(main) == record['main_file'])
+    _require(record['phase'] == 'paired' and _check_file(main) == record['main_file'])
     graph = _script_directory(alembic_config(main))
     boundary = device_boundary(graph)
     stamps = db.execute('SELECT version_num FROM alembic_version LIMIT 2').fetchall()
     _require(boundary is not None and len(stamps) == 1 and stamps[0][0] in _descendants(graph, boundary))
+    epoch = read_compatibility_epoch(db)
+    require_supported_compatibility_epoch(epoch)
+    first = cut_epoch(boundary)
+    stamp = stamps[0][0]
+    expected = first if stamp == boundary.revision else declared_compatibility_epoch(graph, {stamp})
+    _require(epoch >= first and epoch == expected)
     _main_names(db)
     for name in MAIN_TABLES:
         _require(db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?", (PREFIX + name,)).fetchone())
