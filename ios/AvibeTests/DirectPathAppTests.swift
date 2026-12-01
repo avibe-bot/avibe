@@ -653,7 +653,7 @@ final class DirectPathAppTests: XCTestCase {
             switch request.path {
             case .manifest:
                 return DeviceChannelResponse(status: 200, body: [
-                    "device_channel": 1, "device_id": "dev_1", "link_epoch": epoch,
+                    "device_channel": 1, "device_id": "dev_1", "link_epoch": testEpoch(epoch),
                     "accepted_at": "2026-11-29T10:00:00Z",
                 ], retryAfter: nil)
             case .claim:
@@ -704,7 +704,7 @@ final class DirectPathAppTests: XCTestCase {
         DeviceLinkRecord(
             accountID: "account-1", instanceID: "instance-1", origin: "https://instance-one.example",
             installationID: "installation",
-            current: DeviceLinkCredential(bearer: bearer, deviceID: "dev_1", linkEpoch: epoch, shellVersion: "2.0 (100)"),
+            current: DeviceLinkCredential(bearer: bearer, deviceID: "dev_1", linkEpoch: testEpoch(epoch), shellVersion: "2.0 (100)"),
             candidate: nil
         )
     }
@@ -721,7 +721,7 @@ final class DirectPathAppTests: XCTestCase {
         }
         return [
             "id": id, "operation": operation, "item_id": item, "instance_id": "instance-1",
-            "device_id": "dev_1", "link_epoch": epoch, "session_id": "session-1",
+            "device_id": "dev_1", "link_epoch": testEpoch(epoch), "session_id": "session-1",
             "generation": 1, "lease_token": "lease-\(id)",
             "deadline_at": formatter.string(from: now.addingTimeInterval(deadline)),
             // The lease ends long before the deadline: that alone ends nothing.
@@ -6646,6 +6646,145 @@ final class DirectPathAppTests: XCTestCase {
             contentWorld: .page
         )
         XCTAssertEqual(plainResult as? String, #"{"preference":1,"measure":null,"code":"unsupported"}"#)
+    }
+
+    /// `pageDiagnostics` v1 accepts only the closed sets of reload reasons and
+    /// stream-reconnect reasons from this instance's main frame, and is absent
+    /// and unsupported without a provider.
+    @MainActor
+    func testThePageDiagnosticsBridgeValidatesReasonsAndRejectsUnknownWords() async throws {
+        var reloads: [DirectPathUse.PageReloadReason] = []
+        var reconnects: [DirectPathUse.StreamReconnectReason] = []
+        let webView = WKWebView(
+            frame: .zero,
+            configuration: NativeBridgeConfiguration.make(
+                instanceOrigin: instance,
+                websiteDataStore: .nonPersistent(),
+                setOuterScrollLocked: { _, _ in false },
+                directPageDiagnostics: DirectPageDiagnosticsProvider(
+                    pageReloadReason: { _, reason in reloads.append(reason) },
+                    streamReconnect: { _, reason in reconnects.append(reason) }
+                )
+            )
+        )
+        let loader = PageLoader()
+        webView.navigationDelegate = loader
+        try await loader.loadHTML("<!doctype html>", baseURL: instance.url, in: webView)
+        let result = try await webView.callAsyncJavaScript(
+            """
+            const outcome = async (method, params) => {
+              try {
+                const answer = await window.avibeNative.call(method, params);
+                return answer && answer.ok === true ? "ok" : "bad";
+              } catch (error) {
+                return error.code;
+              }
+            };
+            return JSON.stringify({
+              cap: window.avibeNative.capabilities.pageDiagnostics ?? null,
+              upgrade: await outcome("page.reloadReason", {reason: "upgrade_reload"}),
+              login: await outcome("page.reloadReason", {reason: "login_redirect"}),
+              errorReload: await outcome("page.reloadReason", {reason: "error_reload"}),
+              badReload: await outcome("page.reloadReason", {reason: "unknown"}),
+              extraReload: await outcome("page.reloadReason", {reason: "upgrade_reload", url: "https://x"}),
+              linkEnded: await outcome("page.streamReconnect", {reason: "link_ended"}),
+              streamErr: await outcome("page.streamReconnect", {reason: "error"}),
+              liveness: await outcome("page.streamReconnect", {reason: "liveness"}),
+              streamOther: await outcome("page.streamReconnect", {reason: "other"}),
+              badStream: await outcome("page.streamReconnect", {reason: "bogus"})
+            });
+            """,
+            arguments: [:],
+            in: nil,
+            contentWorld: .page
+        )
+        XCTAssertEqual(
+            result as? String,
+            #"{"cap":1,"upgrade":"ok","login":"ok","errorReload":"ok","badReload":"invalid_argument","extraReload":"invalid_argument","linkEnded":"ok","streamErr":"ok","liveness":"ok","streamOther":"ok","badStream":"invalid_argument"}"#
+        )
+        XCTAssertEqual(reloads, [.upgradeReload, .loginRedirect, .errorReload])
+        XCTAssertEqual(reconnects, [.linkEnded, .error, .liveness, .other])
+
+        let bare = WKWebView(
+            frame: .zero,
+            configuration: NativeBridgeConfiguration.make(
+                instanceOrigin: instance,
+                websiteDataStore: .nonPersistent(),
+                setOuterScrollLocked: { _, _ in false }
+            )
+        )
+        let bareLoader = PageLoader()
+        bare.navigationDelegate = bareLoader
+        try await bareLoader.loadHTML("<!doctype html>", baseURL: instance.url, in: bare)
+        let bareResult = try await bare.callAsyncJavaScript(
+            """
+            const code = async (method, params) => {
+              try { await window.avibeNative.call(method, params); return "ok"; }
+              catch (error) { return error.code; }
+            };
+            return JSON.stringify({
+              cap: window.avibeNative.capabilities.pageDiagnostics ?? null,
+              reload: await code("page.reloadReason", {reason: "upgrade_reload"}),
+              stream: await code("page.streamReconnect", {reason: "error"})
+            });
+            """,
+            arguments: [:],
+            in: nil,
+            contentWorld: .page
+        )
+        XCTAssertEqual(
+            bareResult as? String,
+            #"{"cap":null,"reload":"unsupported","stream":"unsupported"}"#
+        )
+    }
+
+    /// Every full load of the instance's page in the primary WebView is
+    /// reported once with its closed-set reason and foreground state.
+    @MainActor
+    func testWebViewControllerReportsInstancePageLoadsByReasonAndForegroundState() async throws {
+        var inForeground = true
+        var recorded: [(DirectPathUse.PageLoadReason, Bool)] = []
+        let controller = WebViewController(
+            instanceOrigin: instance,
+            websiteDataStore: .nonPersistent(),
+            initialLoadReason: { .first },
+            isForeground: { inForeground },
+            onInstancePageLoad: { reason, fg in recorded.append((reason, fg)) },
+            didStartLoading: {},
+            didFinishLoading: {},
+            didFailLoading: {}
+        )
+        defer { _ = controller.invalidateForAccountTransition() }
+
+        controller.loadViewIfNeeded()
+        try await eventually { recorded.count >= 1 }
+        XCTAssertEqual(recorded.first?.0, .first)
+        XCTAssertEqual(recorded.first?.1, true)
+
+        let webView = try XCTUnwrap(controller.livePrimaryWebView)
+        inForeground = false
+        let afterFirst = recorded.count
+        controller.webViewWebContentProcessDidTerminate(webView)
+        try await eventually { recorded.count > afterFirst }
+        XCTAssertEqual(recorded.last?.0, .processEnded)
+        XCTAssertEqual(recorded.last?.1, false)
+
+        // An untagged load of the instance page (e.g. a page-initiated load)
+        // is reported as `other`; then `reloadInstancePage()` is `cut_while_loading`.
+        inForeground = true
+        let beforeOther = recorded.count
+        webView.loadHTMLString("<!doctype html>", baseURL: instance.url)
+        try await eventually {
+            recorded.count > beforeOther && controller.instancePageURL != nil
+        }
+        XCTAssertEqual(recorded[beforeOther].0, .other)
+        XCTAssertEqual(recorded[beforeOther].1, true)
+
+        let beforeCut = recorded.count
+        controller.reloadInstancePage()
+        try await eventually { recorded.count > beforeCut }
+        XCTAssertEqual(recorded.last?.0, .cutWhileLoading)
+        XCTAssertEqual(recorded.last?.1, true)
     }
 
     /// The stored choices: per account and instance; a mode this build

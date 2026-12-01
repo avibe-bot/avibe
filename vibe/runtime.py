@@ -27,7 +27,7 @@ from typing import Callable, NamedTuple
 import psutil
 
 from config import paths
-from config.atomic_io import write_atomic
+from config.atomic_io import replace_snapshot, write_atomic
 from config.v2_config import V2Config
 from core.process_isolation import fingerprint_process_marker, isolated_subprocess_kwargs, processes_carrying_marker
 from vibe.log_sink import RUNTIME_LOG_MAX_BYTES, RUNTIME_LOG_RETAIN_BYTES
@@ -488,7 +488,7 @@ def _open_service_instance_lock():
         lock_file.close()
         raise ServiceAlreadyRunningError(lock_path=lock_path, holder_pid=holder_pid)
     _write_service_instance_lock_record(lock_file, SERVICE_PHASE_STARTING)
-    paths.get_runtime_pid_path().write_text(str(os.getpid()), encoding="utf-8")
+    _write_runtime_pid(paths.get_runtime_pid_path(), os.getpid())
     return lock_file
 
 
@@ -880,7 +880,7 @@ def _pid_alive_windows(pid: int) -> bool:
         return False
 
 
-def _terminate_process_windows(pid: int, timeout: float = 5) -> bool:
+def _terminate_process_windows(pid: int, timeout: float = 5, *, process: psutil.Process | None = None) -> bool:
     if pid <= 0:
         return False
 
@@ -902,6 +902,10 @@ def _terminate_process_windows(pid: int, timeout: float = 5) -> bool:
             return not _pid_alive_windows(pid)
 
         try:
+            # Once opened, this handle cannot retarget a successor. Check the
+            # selected generation *after* opening it, before terminating it.
+            if process is not None and not process.is_running():
+                return True
             if not kernel32.TerminateProcess(handle, 1):
                 return False
 
@@ -1363,14 +1367,26 @@ def _pid_reservation_is_fresh(pid_path: Path, pid: int, *, max_age: float = SERV
     return time.time() - latest_signal <= max_age
 
 
-def stop_pid(pid: int, timeout: float = 5, *, shutdown_reason: str = "stop_pid") -> bool:
+def stop_pid(
+    pid: int, timeout: float = 5, *, shutdown_reason: str = "stop_pid", process: psutil.Process | None = None,
+) -> bool:
     if not isinstance(pid, int) or pid <= 0:
         return False
     if not pid_alive(pid):
         return False
 
     if os.name == "nt":
+        if process is not None:
+            return _terminate_process_windows(pid, timeout=timeout, process=process)
         return _terminate_process_windows(pid, timeout=timeout)
+
+    # psutil's send_signal checks the Process object's original birth time
+    # before each signal, including escalation after the grace period.
+    def send_signal(sig):
+        if process is not None:
+            process.send_signal(sig)
+        else:
+            os.kill(pid, sig)
 
     write_shutdown_intent(pid, signum=signal.SIGTERM, reason=shutdown_reason)
     try:
@@ -1379,10 +1395,12 @@ def stop_pid(pid: int, timeout: float = 5, *, shutdown_reason: str = "stop_pid")
             pid,
             get_process_command(pid),
         )
-        os.kill(pid, signal.SIGTERM)
+        send_signal(signal.SIGTERM)
+    except psutil.NoSuchProcess:
+        return True
     except ProcessLookupError:
         return False
-    except PermissionError:
+    except (PermissionError, psutil.AccessDenied):
         return False
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -1391,10 +1409,10 @@ def stop_pid(pid: int, timeout: float = 5, *, shutdown_reason: str = "stop_pid")
         time.sleep(0.2)
     try:
         logger.warning("Sending managed SIGKILL to pid=%s command=%s", pid, get_process_command(pid))
-        os.kill(pid, signal.SIGKILL)
-    except ProcessLookupError:
+        send_signal(signal.SIGKILL)
+    except (ProcessLookupError, psutil.NoSuchProcess):
         return True
-    except OSError:
+    except (OSError, psutil.AccessDenied):
         return False
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -1614,7 +1632,10 @@ def spawn_background(
 
     def hand_over(process: subprocess.Popen) -> None:
         # A reader never sees a half-written record: a full stop acts on it.
-        write_atomic(Path(pid_path), str(process.pid))
+        if Path(pid_path) == paths.get_runtime_ui_pid_path():
+            _write_runtime_pid(Path(pid_path), process.pid)
+        else:
+            write_atomic(Path(pid_path), str(process.pid))
         if start_info is not None:
             start_info.capture(process.pid, reused=False)
 
@@ -1657,9 +1678,7 @@ def spawn_service_background(args, stdout_name: str, stderr_name: str, env: dict
 
 
 def _record_service_pid_reservation(pid: int) -> None:
-    pid_path = paths.get_runtime_pid_path()
-    pid_path.parent.mkdir(parents=True, exist_ok=True)
-    pid_path.write_text(str(pid), encoding="utf-8")
+    _write_runtime_pid(paths.get_runtime_pid_path(), pid)
 
 
 def _reap_service_start_process(pid: int) -> None:
@@ -1691,6 +1710,134 @@ def _forget_pid_record(pid_path: Path, pid: int) -> None:
 
     if _read_pid_file(pid_path) == pid:
         pid_path.unlink(missing_ok=True)
+
+
+def _pid_stamp(stat: os.stat_result) -> list[int]:
+    return [stat.st_ino, stat.st_mtime_ns]
+
+
+def _pid_record_lock(path: Path):
+    from storage.lock import MigrationFileLock
+
+    return MigrationFileLock(path.with_suffix(".pid.lock"))
+
+
+def _write_runtime_pid(path: Path, pid: int) -> None:
+    # Keep the released decimal PID file. Prepare its successor under the
+    # writer lock, then publish the identity *before* the numeric-file rename.
+    # The companion covers both sides of that rename if the writer dies.
+    token = process_start_token(pid)
+    with _pid_record_lock(path):
+        previous = _RuntimePidRecord._read_locked(path)
+        staged = path.with_suffix(".pid.next")
+        write_atomic(staged, str(pid))
+        try:
+            identities = [{"pid": pid, "stamp": _pid_stamp(staged.stat()), "start_token": token}]
+            if previous and previous.start_token is not None:
+                identities.append({"pid": previous.pid, "stamp": previous.stamp, "start_token": previous.start_token})
+            write_json(path.with_suffix(".pid.json"), identities)
+            replace_snapshot(staged, path)
+        finally:
+            staged.unlink(missing_ok=True)
+
+
+@dataclass
+class _RuntimePidRecord:
+    pid: int
+    path: Path
+    stamp: list[int]
+    start_token: str | None
+
+    @classmethod
+    def read(cls, path: Path) -> "_RuntimePidRecord | None":
+        # No record is a valid snapshot; avoid creating a directory just to
+        # establish absence. Otherwise take the same gate as both writers.
+        if not path.exists():
+            return None
+        with _pid_record_lock(path):
+            return cls._read_locked(path)
+
+    @classmethod
+    def _read_locked(cls, path: Path) -> "_RuntimePidRecord | None":
+        try:
+            with path.open(encoding="utf-8") as stream:
+                pid = int(stream.read().strip())
+                stamp = _pid_stamp(os.fstat(stream.fileno()))
+        except (OSError, ValueError):
+            return None
+        if pid <= 0:
+            return None
+        try:
+            identities = json.loads(path.with_suffix(".pid.json").read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            identities = []  # Released numeric-only record.
+        except (OSError, ValueError) as exc:
+            raise RuntimeError(f"Cannot verify process identity for {path}") from exc
+        if not isinstance(identities, list) or not all(isinstance(item, dict) for item in identities):
+            raise RuntimeError(f"Invalid process identity for {path}")
+        for identity in identities:
+            if identity.get("pid") == pid and identity.get("stamp") == stamp:
+                return cls(pid, path, stamp, identity["start_token"])
+        return cls(pid, path, stamp, None)
+
+    def forget(self) -> None:
+        with _pid_record_lock(self.path):
+            try:
+                if _pid_stamp(self.path.stat()) == self.stamp:
+                    self.path.unlink(missing_ok=True)
+            except FileNotFoundError:
+                pass
+
+
+def _runtime_stop_target(pid: int, role: str, record: _RuntimePidRecord | None) -> psutil.Process:
+    # Capture the live generation *before* inspecting its token or command.
+    process = psutil.Process(pid)
+    if record and record.start_token is not None:
+        token = process_start_token(pid)
+        if token is None:
+            raise psutil.AccessDenied(pid)
+        matches = token == record.start_token
+    else:
+        argv = process.cmdline()
+        if not argv:
+            raise psutil.AccessDenied(pid)
+        if role == "ui":
+            matches = (
+                Path(argv[0]).stem.lower().startswith("python") and len(argv) >= 3 and argv[1] == "-c"
+                and (
+                    _is_ui_server_argv(argv)
+                    or argv[2].lstrip().startswith("from vibe.ui_server import run_ui_server\n")
+                )
+            )
+        else:
+            cwd = process.cwd()
+            if len(argv) == 3 and Path(argv[0]).stem.lower().startswith("python") and argv[1] == "-m":
+                matches = argv[2] == "vibe.service_main" or (
+                    argv[2] == "main" and _path_is_service_entry(Path(cwd) / "main.py", None)
+                )
+            else:
+                command = subprocess.list2cmdline(argv) if os.name == "nt" else shlex.join(argv)
+                matches = _command_looks_like_service_entry(command, cwd=cwd)
+    if not matches or not process.is_running():
+        raise psutil.NoSuchProcess(pid)
+    return process
+
+
+def _stop_runtime_pid(
+    pid: int, role: str, record: _RuntimePidRecord | None, *, timeout: float = 5,
+    shutdown_reason: str = "stop_pid", runtime_ids: frozenset[str] = frozenset(),
+) -> bool:
+    try:
+        process = _runtime_stop_target(pid, role, record)
+        refuse_foreign_desktop_process(pid, role, runtime_ids)
+        stopped = stop_pid(pid, timeout=timeout, process=process, shutdown_reason=shutdown_reason)
+    except psutil.NoSuchProcess:
+        stopped = True  # The intended execution is already gone.
+    except (psutil.Error, OSError):
+        stopped = False  # Unverifiable is not stale: keep the record for retry.
+    if stopped and record:
+        record.forget()
+    return stopped
 
 
 def _read_pid_file(pid_path: Path) -> int | None:
@@ -1792,27 +1939,11 @@ def wait_for_service_pid(pid: int, timeout: float = SERVICE_LOCK_READY_TIMEOUT_S
 
 
 def stop_process(pid_path, timeout=5, *, runtime_ids: frozenset[str] = frozenset(), part: str = "process"):
-    if not pid_path.exists():
+    record = _RuntimePidRecord.read(pid_path)
+    if record is None:
         return False
-    try:
-        pid = int(pid_path.read_text(encoding="utf-8").strip())
-    except (OSError, ValueError):
-        pid_path.unlink(missing_ok=True)
-        return False
-    if not pid_alive(pid):
-        pid_path.unlink(missing_ok=True)
-        return False
-    refuse_foreign_desktop_process(pid, part, runtime_ids)
-    stopped = stop_pid(pid, timeout=timeout)
-    if stopped:
-        pid_path.unlink(missing_ok=True)
-    else:
-        logger.error(
-            "Failed to stop pid=%s from %s; preserving pid file so future starts do not orphan it",
-            pid,
-            pid_path,
-        )
-    return stopped
+    role = part if part != "process" else ("ui" if pid_path == paths.get_runtime_ui_pid_path() else "service")
+    return _stop_runtime_pid(record.pid, role, record, timeout=timeout, runtime_ids=runtime_ids)
 
 
 def write_status(state, detail=None, service_pid=None, ui_pid=None):
@@ -2856,15 +2987,14 @@ def register_ui_start() -> None:
             raise RuntimeError(
                 f"Avibe Web UI is already running or starting (pid={recorded_pid}); refusing duplicate startup"
             )
-        write_atomic(pid_path, str(current_pid))
+        _write_runtime_pid(pid_path, current_pid)
 
 
 class OfflineMaintenanceUnavailable(RuntimeError):
     def __init__(self, reason: str):
         super().__init__(
-            f"Offline compaction refused: {reason}. --compact requires both the Avibe service and Web UI "
-            "to be stopped. Run 'vibe stop' explicitly from a separate terminal, then retry; "
-            "omit --compact to run retention online. No retention was performed."
+            f"Offline maintenance refused: {reason}. The Avibe service and Web UI must be stopped. "
+            "Run 'vibe stop' from a separate terminal, then retry."
         )
 
 
@@ -3010,10 +3140,15 @@ def start_ui(
     port = normalize_desktop_port(port)
     pid_path = paths.get_runtime_ui_pid_path()
     if pid_path.exists():
-        try:
-            existing_pid = int(pid_path.read_text(encoding="utf-8").strip())
-        except Exception:
-            existing_pid = 0
+        record = _RuntimePidRecord.read(pid_path)
+        existing_pid = record.pid if record else None
+        if record and record.start_token is not None and pid_alive(existing_pid):
+            live_token = process_start_token(existing_pid)
+            if live_token is None:
+                logger.warning("Cannot verify recorded UI pid=%s; not starting a replacement", existing_pid)
+                return None
+            if live_token != record.start_token:
+                existing_pid = None
         if existing_pid and pid_alive(existing_pid):
             is_ui_server = _claim_recorded_ui(existing_pid)
             if is_ui_server and ui_server_compatible(host, port):
@@ -3026,7 +3161,7 @@ def start_ui(
                     existing_pid,
                     ", ".join(_ui_health_urls(host, port)),
                 )
-                if not stop_pid(existing_pid):
+                if not _stop_runtime_pid(existing_pid, "ui", record):
                     # The stale process still owns the configured listener, so a
                     # replacement would only die on bind while that process kept
                     # serving. Preserve the pid record naming the process that has
@@ -3042,7 +3177,8 @@ def start_ui(
                     "Ignoring stale UI pid file pid=%s because it does not match the Vibe UI server",
                     existing_pid,
                 )
-        pid_path.unlink(missing_ok=True)
+        if record:
+            record.forget()
 
     spawn_kwargs = {}
     # `start_info` is captured inside the spawn, not after it returns: in between,
@@ -3081,6 +3217,7 @@ def stop_service(
 
     with _SERVICE_LOCK:
         pid_path = paths.get_runtime_pid_path()
+        record = _RuntimePidRecord.read(pid_path)
         owner_pid = resolve_service_owner_pid()
         target_pids: list[int] = []
         if owner_pid is not None:
@@ -3088,21 +3225,26 @@ def stop_service(
         target_pids.extend(extra_service_process_pids(owner_pid=owner_pid))
         target_pids = sorted(set(target_pids))
         if not target_pids:
-            recorded_pid = _read_pid_file(pid_path)
-            if recorded_pid and not pid_alive(recorded_pid):
-                pid_path.unlink(missing_ok=True)
+            if record:
+                try:
+                    _runtime_stop_target(record.pid, "service", record)
+                except psutil.NoSuchProcess:
+                    record.forget()
+                except (psutil.Error, OSError):
+                    pass
             return False
         for pid in target_pids:
             refuse_foreign_desktop_process(pid, "service", runtime_ids)
 
         stopped_all = True
         for pid in target_pids:
-            if shutdown_reason == "stop_service":
-                stopped = stop_pid(pid, timeout=5)
-            else:
-                stopped = stop_pid(pid, timeout=5, shutdown_reason=shutdown_reason)
+            stopped = _stop_runtime_pid(
+                pid, "service", record if record and record.pid == pid else None,
+                shutdown_reason="stop_pid" if shutdown_reason == "stop_service" else shutdown_reason,
+                runtime_ids=runtime_ids,
+            )
             if stopped:
-                _clear_service_pid_reservation(pid)
+                _reap_service_start_process(pid)
                 continue
             stopped_all = False
             logger.error(

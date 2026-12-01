@@ -595,6 +595,42 @@ Additional rules:
   worker slot until it exits, preventing worker accumulation; late or
   connector/protocol/hostname-stale evidence is discarded. The persistent probe
   session, health target and candidate evaluation policy are unchanged.
+- Automatic optimization of a live connector requires an independent `/health`
+  control at the configured origin (same loopback address family and effective
+  UI port as pairing; no proxies, redirects or netrc; public Host and HTTPS
+  scheme forwarded to the same application middleware). A known ingress-origin
+  mismatch invalidates the control. Each public window has a 10.5-second
+  monotonic budget. On a suspected degradation, the independent control worker
+  samples through its end (200 ms between checks, 11.25 s total including
+  resolution). A missed, stale, mismatched, failed, or slow (any
+  attempt ≥250 ms) control clears recovery evidence, not public quality
+  reporting. Both public outage and tail-latency decisions use only the
+  origin-fast windows. On the public leg, admission measures only the time from
+  a witnessed completed HTTPS GET write to response headers (or a timeout waiting
+  for those headers). DNS, proxy/TLS setup, missing attempts and unwitnessed
+  response phases are diagnostic only. The last two batches must still be bad
+  after discounting the worst origin time and the longest unsampled interval.
+  Missing metrics alone do not prove that a connector needs replacing; confirmed
+  registration loss can be retried with a fast origin if a public resolver stalls.
+  `QualityEvaluator.automatic_decision` owns the admission evidence:
+
+  | Live replacement trigger | Required evidence (in addition to a fresh fast origin) |
+  | --- | --- |
+  | Availability | Explicit `/ready` registration count, or sustained matched transport failures. A missing gauge, HTTP rejection, TLS/proxy error or old count is not an outage. |
+  | Errors / loss | Connector packet loss across connections. The aggregate request-error counter remains diagnostic; it can include earlier origin failures. |
+  | Latency | Connector RTT policy, or sustained matched public tail regression after accounting for origin delay. |
+  | Automatic trial / alternate | One candidate from that admission; promotion must pass candidate comparison and readiness. Restore an unverified route rather than initiating a second optimization. |
+
+  Pin rescue separately times continuous confirmed registration loss, even while
+  the candidate lane is occupied; trial of a live connector also needs a fresh
+  fast origin. Journal recovery and a pending rollback finish an already-owned
+  change. User settings/manual trials are explicit intent, not inferences from
+  HTTP health. Dead-process supervision is independent of all HTTP evidence.
+- After any evaluation finishes, even an emergency or a cleared cooldown
+  waits at least one sample interval before another automatic evaluation.
+  A matched automatic tail decision admits one trial (alternate transport in
+  auto mode), plus restoration if needed; manual optimization keeps its full
+  trial sequence. A dead, explicitly requested connector needs no HTTP evidence.
 - Recovery start/completion logs identify manual versus automatic intent,
   trigger, result and cooldown deadline. Startup reconciliation uses `unknown`
   intent rather than guessing from a persisted trigger. Probe logs include

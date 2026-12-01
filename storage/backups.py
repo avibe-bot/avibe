@@ -1330,11 +1330,21 @@ def _restore_refusal(backup_dir: Path, error: Exception, *, retry_same: bool = F
 
 
 def restore_sqlite_backup(backup_dir: Path, db_path: Path) -> Path | None:
+    from config import paths
+    from vibe import runtime
+
     target = db_path.expanduser().resolve()
-    target.parent.mkdir(parents=True, exist_ok=True)
-    with MigrationFileLock(migration_lock_path_for(target), timeout_seconds=None):
-        _invalidate_backup_expiry_for_restore(target)
-        return _restore_sqlite_backup_locked(backup_dir, target)
+    # The runtime's locks and process discovery belong to the selected home.
+    # Resolving the entire expected path here would silently follow a linked
+    # state directory or database into a different home and lock the wrong one.
+    home = paths.get_vibe_remote_dir().resolve()
+    if target != home / "state" / "vibe.sqlite":
+        raise ValueError("Restore requires the selected Avibe home's state/vibe.sqlite. Set AVIBE_HOME to the target home.")
+    with runtime.offline_maintenance():
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with MigrationFileLock(migration_lock_path_for(target), timeout_seconds=None):
+            _invalidate_backup_expiry_for_restore(target)
+            return _restore_sqlite_backup_locked(backup_dir, target)
 
 
 def _restore_sqlite_backup_locked(backup_dir: Path, db_path: Path) -> Path | None:
@@ -1414,6 +1424,11 @@ def _restore_sqlite_backup_locked(backup_dir: Path, db_path: Path) -> Path | Non
         for stale in staged_paths:
             stale.unlink(missing_ok=True)
         raise
+    # Restore requires stopped writers. Release this process's idle reader and
+    # writer handles BEFORE moving the old generation and its WAL sidecars.
+    from storage.db import dispose_cached_sqlite_engines
+
+    dispose_cached_sqlite_engines(target)
     replaced = _swap_live_database(target, staged, into=source_db.parent)
     # Only the live directory, because the swap already synced the rollback point
     # it displaced into -- it has to, in the middle of its own sequence rather

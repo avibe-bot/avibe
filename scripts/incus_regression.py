@@ -1901,8 +1901,97 @@ def sync_source(
         ])
 
 
+def _parse_systemctl_properties(stdout: str | None) -> dict[str, str]:
+    properties: dict[str, str] = {}
+    for line in (stdout or "").splitlines():
+        if "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        if key:
+            properties[key] = value.strip()
+    return properties
+
+
+def require_service_stopped(
+    runner: Runner,
+    target: RegressionTarget,
+    *,
+    remote: str | None,
+    action: str,
+    require_not_found: bool = False,
+) -> None:
+    """Confirm the container's regression service is inactive before mutating state."""
+    result = runner.run(
+        root_exec(
+            target,
+            f"systemctl show --no-pager -p LoadState -p ActiveState -p SubState -p MainPID {SERVICE_NAME}",
+            remote=remote,
+        ),
+        check=False,
+        capture=True,
+    )
+    if getattr(runner, "dry_run", False):
+        return
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()
+        suffix = f" ({detail})" if detail else ""
+        raise RegressionError(
+            f"Refusing to {action}: could not confirm {SERVICE_NAME} is stopped in instance "
+            f"{target.instance} (systemctl show exited {result.returncode}{suffix}). "
+            f"Stop {SERVICE_NAME} in {target.instance} first, then retry."
+        )
+    props = _parse_systemctl_properties(result.stdout)
+    load_state = props.get("LoadState", "")
+    active_state = props.get("ActiveState", "")
+    main_pid = props.get("MainPID", "")
+    pid_stopped = main_pid in {"", "0"}
+    if require_not_found:
+        stopped = load_state == "not-found" and active_state == "inactive" and pid_stopped
+    else:
+        stopped = active_state in {"inactive", "failed"} and pid_stopped
+    if not stopped:
+        observed = (
+            f"LoadState={load_state or '<missing>'}, "
+            f"ActiveState={active_state or '<missing>'}, "
+            f"MainPID={main_pid or '<missing>'}"
+        )
+        raise RegressionError(
+            f"Refusing to {action}: {SERVICE_NAME} in instance {target.instance} is not confirmed "
+            f"stopped ({observed}). Stop {SERVICE_NAME} in {target.instance} first, then retry."
+        )
+
+
 def stop_service_for_update(runner: Runner, target: RegressionTarget, *, remote: str | None) -> None:
-    runner.run(root_exec(target, f"systemctl stop {SERVICE_NAME} || true", remote=remote), check=False)
+    result = runner.run(
+        root_exec(target, f"systemctl stop {SERVICE_NAME}", remote=remote),
+        check=False,
+        capture=True,
+    )
+    if getattr(runner, "dry_run", False):
+        require_service_stopped(runner, target, remote=remote, action=f"update {target.instance}")
+        return
+    if result.returncode == 0:
+        require_service_stopped(runner, target, remote=remote, action=f"update {target.instance}")
+        return
+    if result.returncode == 5:
+        # systemd exits 5 when the unit is not loaded yet (e.g. a fresh instance
+        # before the unit file is installed). Still verify LoadState=not-found
+        # and ActiveState=inactive so other exit-5 errors fail closed.
+        require_service_stopped(
+            runner,
+            target,
+            remote=remote,
+            action=f"update {target.instance}",
+            require_not_found=True,
+        )
+        return
+    detail = (result.stderr or result.stdout or "").strip()
+    suffix = f" ({detail})" if detail else ""
+    raise RegressionError(
+        f"Refusing to continue updating {target.instance}: failed to stop {SERVICE_NAME} "
+        f"(exit {result.returncode}{suffix}). Stop {SERVICE_NAME} in {target.instance} first, then retry."
+    )
 
 
 def restart_service_after_failed_update(runner: Runner, target: RegressionTarget, *, remote: str | None) -> None:
@@ -2436,6 +2525,14 @@ def guard_paired_master_reset(
 
 
 def reset_state(runner: Runner, target: RegressionTarget, *, reset_mode: str, remote: str | None) -> None:
+    if reset_mode not in {"config", "all"}:
+        return
+    require_service_stopped(
+        runner,
+        target,
+        remote=remote,
+        action=f"reset regression state ({reset_mode}) in {target.instance}",
+    )
     if reset_mode == "config":
         runner.run(
             root_exec(

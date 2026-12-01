@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import ANY, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -351,10 +351,10 @@ class RuntimeServiceLockTests(unittest.TestCase):
 
             with patch("vibe.runtime.paths.get_runtime_pid_path", return_value=pid_path):
                 with patch("vibe.runtime.pid_alive", return_value=True):
-                    with patch("vibe.runtime.stop_pid", return_value=True) as stop_pid:
+                    with patch("vibe.runtime._runtime_stop_target"), patch("vibe.runtime.stop_pid", return_value=True) as stop_pid:
                         self.assertTrue(runtime.stop_service())
 
-            stop_pid.assert_called_once_with(_SPAWNED_PID, timeout=5)
+            stop_pid.assert_called_once_with(_SPAWNED_PID, timeout=5, process=ANY, shutdown_reason="stop_pid")
             self.assertFalse(pid_path.exists())
 
     def test_stop_service_targets_lock_holder_when_pidfile_is_missing(self):
@@ -364,10 +364,10 @@ class RuntimeServiceLockTests(unittest.TestCase):
             with patch("vibe.runtime.paths.get_runtime_pid_path", return_value=pid_path):
                 with patch("vibe.runtime.service_instance_lock_available", return_value=(False, _RECORDED_PID)):
                     with patch("vibe.runtime.pid_alive", return_value=True):
-                        with patch("vibe.runtime.stop_pid", return_value=True) as stop_pid:
+                        with patch("vibe.runtime._runtime_stop_target"), patch("vibe.runtime.stop_pid", return_value=True) as stop_pid:
                             self.assertTrue(runtime.stop_service())
 
-            stop_pid.assert_called_once_with(_RECORDED_PID, timeout=5)
+            stop_pid.assert_called_once_with(_RECORDED_PID, timeout=5, process=ANY, shutdown_reason="stop_pid")
 
     def test_stop_service_prefers_lock_holder_over_live_pidfile_reservation(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -378,10 +378,10 @@ class RuntimeServiceLockTests(unittest.TestCase):
                 with patch("vibe.runtime.pid_alive", return_value=True):
                     with patch("vibe.runtime.service_pid_recorded", return_value=False):
                         with patch("vibe.runtime.service_instance_lock_available", return_value=(False, 22222)):
-                            with patch("vibe.runtime.stop_pid", return_value=True) as stop_pid:
+                            with patch("vibe.runtime._runtime_stop_target"), patch("vibe.runtime.stop_pid", return_value=True) as stop_pid:
                                 self.assertTrue(runtime.stop_service())
 
-            stop_pid.assert_called_once_with(22222, timeout=5)
+            stop_pid.assert_called_once_with(22222, timeout=5, process=ANY, shutdown_reason="stop_pid")
             self.assertEqual(pid_path.read_text(encoding="utf-8"), "11111")
 
     def test_stop_service_stops_extra_lockless_service_processes(self):
@@ -392,7 +392,7 @@ class RuntimeServiceLockTests(unittest.TestCase):
             with patch("vibe.runtime.paths.get_runtime_pid_path", return_value=pid_path):
                 with patch("vibe.runtime.resolve_service_owner_pid", return_value=11111):
                     with patch("vibe.runtime.extra_service_process_pids", return_value=[22222]):
-                        with patch("vibe.runtime.stop_pid", return_value=True) as stop_pid:
+                        with patch("vibe.runtime._runtime_stop_target"), patch("vibe.runtime.stop_pid", return_value=True) as stop_pid:
                             self.assertTrue(runtime.stop_service())
 
             self.assertEqual([call.args[0] for call in stop_pid.call_args_list], [11111, 22222])
@@ -403,13 +403,13 @@ class RuntimeServiceLockTests(unittest.TestCase):
             pid_path = Path(tmpdir) / "service.pid"
             pid_path.write_text("11111", encoding="utf-8")
 
-            def fake_stop(pid, timeout=5):
+            def fake_stop(pid, **kwargs):
                 return pid == 11111
 
             with patch("vibe.runtime.paths.get_runtime_pid_path", return_value=pid_path):
                 with patch("vibe.runtime.resolve_service_owner_pid", return_value=11111):
                     with patch("vibe.runtime.extra_service_process_pids", return_value=[22222]):
-                        with patch("vibe.runtime.stop_pid", side_effect=fake_stop) as stop_pid:
+                        with patch("vibe.runtime._runtime_stop_target"), patch("vibe.runtime.stop_pid", side_effect=fake_stop) as stop_pid:
                             self.assertFalse(runtime.stop_service())
 
             self.assertEqual([call.args[0] for call in stop_pid.call_args_list], [11111, 22222])
@@ -582,7 +582,7 @@ class RuntimeServiceLockTests(unittest.TestCase):
                             with patch("vibe.runtime.get_process_command", return_value=command):
                                 with patch(
                                     "vibe.runtime.psutil.Process",
-                                    return_value=SimpleNamespace(cwd=lambda: str(repo_root)),
+                                    return_value=SimpleNamespace(cwd=lambda: str(repo_root), cmdline=lambda: runtime.shlex.split(command)),
                                 ):
                                     with patch("vibe.runtime.stop_pid") as stop_pid:
                                         self.assertFalse(runtime.stop_service())

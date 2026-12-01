@@ -126,6 +126,24 @@ export class WorkbenchEventSource extends EventTarget {
     }
   }
 
+  /** Send one wake-liveness ping over an open WebSocket subscription (never SSE). */
+  ping(): boolean {
+    if (
+      this.controller.signal.aborted
+      || this.readyState !== this.OPEN
+      || !(this.transport instanceof WebSocket)
+      || this.transport.readyState !== (WebSocket.OPEN ?? 1)
+    ) {
+      return false;
+    }
+    try {
+      this.transport.send('ping');
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   close(): void {
     this.controller.abort();
     this.transport?.close();

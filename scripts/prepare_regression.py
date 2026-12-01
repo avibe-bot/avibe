@@ -8,6 +8,7 @@ three agent backends configured, plus per-channel routing in settings.json.
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack, contextmanager
 import json
 import os
 import runpy
@@ -411,22 +412,65 @@ def _rewrite_sqlite_stale_container_paths(db_path: Path) -> None:
         conn.commit()
 
 
+@contextmanager
+def _require_offline_avibe_home(avibe_home: Path, *, action: str):
+    """Hold runtime.offline_maintenance() for avibe_home or fail closed."""
+    repo_root = str(Path(__file__).resolve().parents[1])
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+    try:
+        from vibe import runtime
+    except Exception as exc:
+        raise SystemExit(
+            f"Refusing to {action}: could not verify whether an Avibe service or Web UI "
+            f"is running against {avibe_home} ({exc}). Stop any Avibe service and Web UI "
+            f"using {avibe_home} first, then retry."
+        ) from exc
+
+    previous = os.environ.get("AVIBE_HOME")
+    os.environ["AVIBE_HOME"] = str(avibe_home)
+    try:
+        with ExitStack() as stack:
+            try:
+                stack.enter_context(runtime.offline_maintenance())
+            except Exception as exc:
+                raise SystemExit(
+                    f"Refusing to {action}: could not confirm the Avibe service and Web UI "
+                    f"are stopped for {avibe_home} ({exc}). Stop the Avibe service and Web UI "
+                    f"using {avibe_home} first, then retry."
+                ) from exc
+            yield
+    finally:
+        if previous is None:
+            os.environ.pop("AVIBE_HOME", None)
+        else:
+            os.environ["AVIBE_HOME"] = previous
+
+
 def _ensure_shared_home(output_root: Path, reset_mode: str = "none") -> Path:
     if reset_mode == "all":
         home_root = _home_root(output_root)
-        for relative in (
-            ".claude",
-            ".claude.json",
-            ".codex",
-            ".config/opencode",
-            ".local/share/opencode",
-        ):
-            target = home_root / relative
-            if target.exists() or target.is_symlink():
-                if target.is_dir() and not target.is_symlink():
-                    shutil.rmtree(target)
-                else:
-                    target.unlink()
+        targets = [
+            home_root / relative
+            for relative in (
+                ".claude",
+                ".claude.json",
+                ".codex",
+                ".config/opencode",
+                ".local/share/opencode",
+            )
+            if (home_root / relative).exists() or (home_root / relative).is_symlink()
+        ]
+        if targets:
+            with _require_offline_avibe_home(
+                _active_vibe_dir(output_root),
+                action=f"reset shared agent home under {home_root} (reset_mode={reset_mode})",
+            ):
+                for target in targets:
+                    if target.is_dir() and not target.is_symlink():
+                        shutil.rmtree(target)
+                    else:
+                        target.unlink()
 
     shared_root = _agent_home(output_root)
     for subdir in (
@@ -449,12 +493,14 @@ def _ensure_vibe_dir(vibe_dir: Path, reset_mode: str = "none") -> None:
     _validate_reset_mode(reset_mode)
 
     if reset_mode == "all" and vibe_dir.exists():
-        shutil.rmtree(vibe_dir)
+        with _require_offline_avibe_home(vibe_dir, action=f"reset {vibe_dir} (reset_mode={reset_mode})"):
+            shutil.rmtree(vibe_dir)
     elif reset_mode == "config" and vibe_dir.exists():
-        for subdir in ("config", "state", "runtime"):
-            target = vibe_dir / subdir
-            if target.exists():
-                shutil.rmtree(target)
+        targets = [vibe_dir / subdir for subdir in ("config", "state", "runtime") if (vibe_dir / subdir).exists()]
+        if targets:
+            with _require_offline_avibe_home(vibe_dir, action=f"reset {vibe_dir} (reset_mode={reset_mode})"):
+                for target in targets:
+                    shutil.rmtree(target)
 
     for subdir in ("config", "state", "logs", "runtime", "attachments", "workdir"):
         (vibe_dir / subdir).mkdir(parents=True, exist_ok=True)
@@ -696,14 +742,18 @@ def _normalize_existing_state(vibe_dir: Path) -> None:
 def prepare(output_root: Path, reset_mode: str = "none") -> None:
     _validate_reset_mode(reset_mode)
     home_root = _home_root(output_root)
+    vibe_dir = _active_vibe_dir(output_root)
     if reset_mode == "all" and (home_root.exists() or home_root.is_symlink()):
-        if home_root.is_dir() and not home_root.is_symlink():
-            shutil.rmtree(home_root)
+        if home_root.is_dir():
+            with _require_offline_avibe_home(vibe_dir, action=f"reset {home_root} (reset_mode={reset_mode})"):
+                if home_root.is_symlink():
+                    home_root.unlink()
+                else:
+                    shutil.rmtree(home_root)
         else:
             home_root.unlink()
     home_root.mkdir(parents=True, exist_ok=True)
 
-    vibe_dir = _active_vibe_dir(output_root)
     config_path = vibe_dir / "config" / "config.json"
     settings_path = vibe_dir / "state" / "settings.json"
     sessions_path = vibe_dir / "state" / "sessions.json"
@@ -720,10 +770,10 @@ def prepare(output_root: Path, reset_mode: str = "none") -> None:
         for pdef in PLATFORM_DEFS.values():
             _require_envs(pdef["required_envs"])
 
+    _ensure_vibe_dir(vibe_dir, reset_mode=reset_mode)
+
     if needs_shared_agent_configs:
         _write_shared_agent_configs(output_root, reset_mode=reset_mode)
-
-    _ensure_vibe_dir(vibe_dir, reset_mode=reset_mode)
 
     if needs_config:
         _write_json(config_path, _build_config_payload())

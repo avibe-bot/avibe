@@ -12,7 +12,7 @@ final class SystemScheduleTests: XCTestCase {
     private func claimedContext(owner: SystemScheduleManagementOwner) -> SystemScheduleContext {
         SystemScheduleContext(owner: owner, link: DeviceLinkUse(
             accountID: "account-1", instanceID: "instance-1", origin: "https://instance-one.example",
-            bearer: "bearer", deviceID: "dev_1", linkEpoch: 3, generation: 0
+            bearer: "bearer", deviceID: "dev_1", linkEpoch: testEpoch(3), generation: 0
         ))
     }
 
