@@ -756,8 +756,9 @@ jobs:
 
   announce-stable:
     needs: [resolve-desktop-release, stage-desktop]
-    # Older tags' resolvers do not emit this output. Never reinterpret their notes.
-    if: needs.resolve-desktop-release.outputs.deferred_announcement == 'true'
+    # One signing branch is intentionally skipped. Only a successful desktop
+    # attachment/readback may lift the silent marker; old tags never opt in.
+    if: ${{ !cancelled() && needs.stage-desktop.result == 'success' && needs.resolve-desktop-release.outputs.deferred_announcement == 'true' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write

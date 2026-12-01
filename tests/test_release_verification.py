@@ -477,6 +477,9 @@ def _evaluate_release_ai_if(
     inner_signing: bool = False,
     bundle_result: str = "skipped",
     finalize_result: str = "skipped",
+    stage_result: str = "success",
+    deferred_announcement: str = "",
+    ancestors_succeeded: bool = True,
     backstop_result: str = "success",
     cancelled: bool = False,
 ) -> bool:
@@ -486,7 +489,12 @@ def _evaluate_release_ai_if(
     if "inputs.tag" in expression:
         input_tag = tag
     expression = expression.strip().removeprefix("${{").removesuffix("}}").strip()
+    # GitHub adds success() to a job condition with no status function.
+    if not ancestors_succeeded and not re.search(r"\b(?:success|failure|always|cancelled)\s*\(", expression):
+        return False
     replacements = {
+        "needs.stage-desktop.result": "stage_result",
+        "needs.resolve-desktop-release.outputs.deferred_announcement": "deferred_announcement",
         "needs.release-backstop.result": "backstop_result",
         "needs.build-assets.result": "build_result",
         "needs.desktop-packages.result": "desktop_result",
@@ -518,6 +526,8 @@ def _evaluate_release_ai_if(
         "inner_signing": "true" if inner_signing else "false",
         "bundle_result": bundle_result,
         "finalize_result": finalize_result,
+        "stage_result": stage_result,
+        "deferred_announcement": deferred_announcement,
         "input_tag": input_tag,
         "ref": ref,
         "cancelled": lambda: cancelled,
@@ -980,8 +990,7 @@ def test_desktop_attachment_dispatches_live_mirror_last(tmp_path, dispatch_exit)
     announce = _job("desktop-release.yml", "announce-stable")
     assert "github_release.py announce" in announce["steps"][-1]["run"]
     assert announce["needs"] == ["resolve-desktop-release", "stage-desktop"]
-    # No status override: a failed attach or byte readback skips the entire announcement job.
-    assert announce["if"] == "needs.resolve-desktop-release.outputs.deferred_announcement == 'true'"
+    # The dedicated graph test exercises the announcement with skipped ancestors.
     assert not attach.get("continue-on-error", False)
     for failed in [{"desktop_result": "failure"}, {"certum_result": "failure"}, {"cancelled": True}]:
         assert not _evaluate_release_ai_if(job["if"], tag="v3.2.11", **failed)
@@ -1033,6 +1042,60 @@ def test_desktop_stage_requires_complete_signed_build(tag, desktop_enabled):
         certum_result="success",
         updater_result="skipped",
     ) is desktop_enabled
+
+
+@pytest.mark.parametrize(("inner", "finalize", "readback", "deferred", "cancelled", "expected_stage", "expected_announce"), [
+    (True, "success", "success", "true", False, True, True),
+    (False, "skipped", "success", "true", False, True, True),
+    (True, "failure", "success", "true", False, False, False),
+    (True, "skipped", "success", "true", False, False, False),
+    (True, "cancelled", "success", "true", False, False, False),
+    (True, "success", "failure", "true", False, True, False),
+    (True, "success", "cancelled", "true", False, True, False),
+    (True, "success", "success", "true", True, False, False),
+    (True, "success", "success", "", False, True, False),
+])
+def test_stable_announcement_follows_readback_across_skipped_signing_branch(
+    inner, finalize, readback, deferred, cancelled, expected_stage, expected_announce,
+):
+    jobs = yaml.safe_load((ROOT / ".github/workflows/desktop-release.yml").read_text())["jobs"]
+    stage, announce = jobs["stage-desktop"], jobs["announce-stable"]
+    assert {"certum-windows-sign", "windows-updater-finalize", "finalize-inner-windows"} <= set(stage["needs"])
+    assert set(announce["needs"]) == {"resolve-desktop-release", "stage-desktop"}
+    tag = "v3.2.11" if inner else "v3.2.10"
+    stage_runs = _evaluate_release_ai_if(
+        stage["if"], tag=tag, inner_signing=inner, updater_enabled=True, finalize_result=finalize,
+        certum_result="skipped" if inner else "success", updater_result="skipped" if inner else "success",
+        cancelled=cancelled, ancestors_succeeded=False,
+    )
+    assert stage_runs is expected_stage
+    assert _evaluate_release_ai_if(
+        announce["if"], tag=tag, stage_result=readback if stage_runs else "skipped",
+        deferred_announcement=deferred, cancelled=cancelled, ancestors_succeeded=False,
+    ) is expected_announce
+
+
+@pytest.mark.parametrize("substituted", [False, True])
+def test_outer_signer_admits_only_installer_verified_by_nsis_readback(tmp_path, substituted):
+    pwsh = shutil.which("pwsh")
+    if not pwsh:
+        pytest.skip("PowerShell required for the outer signer handoff")
+    job = _job("desktop-release.yml", "sign-outer")
+    step = _step(job, "Resolve unsigned installer path")
+    assert step["env"]["EXPECTED_HASH"] == "${{ needs.bundle-windows.outputs.installer_sha256 }}"
+    assert job["steps"].index(step) < job["steps"].index(_step(job, "Sign installer with Certum SimplySign"))
+    installer = tmp_path / "windows-input/fixture-setup.exe"
+    installer.parent.mkdir()
+    approved = b"installer checked by readback"
+    installer.write_bytes(approved + (b"changed" if substituted else b""))
+    output = tmp_path / "env"
+    output.touch()
+    result = subprocess.run([pwsh, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", step["run"]],
+                            env={"PATH": os.environ["PATH"], "HOME": str(tmp_path), "POWERSHELL_TELEMETRY_OPTOUT": "1",
+                                 "GITHUB_ENV": str(output), "EXPECTED_HASH": hashlib.sha256(approved).hexdigest()},
+                            cwd=tmp_path, capture_output=True, text=True, timeout=30)
+    assert (result.returncode != 0) is substituted, result.stderr
+    assert output.read_text().splitlines() == ([] if substituted else [f"CERTUM_INSTALLER={installer}"])
 
 
 def test_release_condition_rejects_failed_backstop():
