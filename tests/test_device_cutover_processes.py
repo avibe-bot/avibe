@@ -405,10 +405,101 @@ def test_path_order_at_birth_clock_boundary(tmp_path, age, older):
         else:
             with pytest.raises(inventory.CoverageUnknown):
                 check(born)
-    proc.create_time = lambda: home.stat().st_ctime + age
+    info = home.stat()
+    created = inventory._home_creation_time(home, info)
+    proc.create_time = lambda: (info.st_ctime if created is None else created) + age
     assert inventory._same_home(proc, root.stat()) is (False if older else None)
     if os.name == 'posix':
         assert inventory._stable_missing(root, ('runtime.py',), root.stat().st_ctime + age) is older
+
+
+@pytest.mark.parametrize('created,changed,old', [(None, 90, True), (None, 99, False), (96, 90, False),
+                                                   (97, 90, False), (95, 101, True)])
+def test_home_directory_age_prefers_reported_creation_time(monkeypatch, created, changed, old):
+    monkeypatch.setattr(inventory, '_home_creation_time', lambda *_: created)
+    assert inventory._home_predates_birth(None, SimpleNamespace(st_ctime=changed), 100) is old
+
+
+@pytest.mark.parametrize('shape', ['legacy-is-ours', 'modern-after-birth', 'relative', 'dangling-legacy'])
+def test_modern_home_precedence_does_not_guess_past_uncertainty(tmp_path, monkeypatch, shape):
+    root = tmp_path.resolve()
+    modern, legacy = (root/n for n in (paths.AVIBE_HOME_DIRNAME, paths.LEGACY_HOME_DIRNAME))
+    modern.mkdir()
+    if shape == 'legacy-is-ours':
+        legacy.mkdir()
+    if shape == 'dangling-legacy':
+        legacy.symlink_to(root/'never-present', target_is_directory=True)
+    monkeypatch.chdir(root)
+    env = {'HOME': str(root), 'USERPROFILE': str(root)}
+    if shape == 'relative':
+        env['AVIBE_HOME'] = modern.name
+    proc = SimpleNamespace(pid=os.getpid(), environ=lambda: env, cwd=lambda: str(root), create_time=fixture_birth)
+    monkeypatch.setattr(inventory, '_home_predates_birth', lambda *args: shape != 'modern-after-birth')
+    result = inventory._same_home(proc, legacy.stat() if shape == 'legacy-is-ours' else root.stat())
+    assert result is (True if shape == 'legacy-is-ours' else None)
+
+
+@pytest.mark.parametrize('defaults', [(False, True), (True, True), (False, False)], ids=['explicit-default', 'defaults', 'explicit'])
+@pytest.mark.parametrize('legacy_alias', [False, True], ids=['no-legacy', 'legacy-alias'])
+def test_two_live_homes_after_directory_churn(tmp_path, monkeypatch, defaults, legacy_alias):
+    """Observe test-owned contemporaries in BOTH directions; no live installation or global scan."""
+    root = tmp_path.resolve()
+    tree = root/'install'
+    package = prior_install(tree)
+    (package/'__init__.py').touch()
+    wait = 'import sys; print("ready", flush=True); sys.stdin.readline()'
+    service = tree/'main.py'
+    service.write_text(wait)
+    (package/'ui_server.py').write_text('def run_ui_server(*args):\n    ' + wait + '\n')
+    homes = [root/name/paths.AVIBE_HOME_DIRNAME for name in ('left', 'right')]
+    for home in homes:
+        home.mkdir(parents=True)
+        if legacy_alias:
+            (home.parent/paths.LEGACY_HOME_DIRNAME).symlink_to(home, target_is_directory=True)
+    settle_launch_files()
+    with ExitStack() as stack:
+        processes = []
+        roles = ['service', 'ui']
+        for index, (default, home) in enumerate(zip(defaults, homes, strict=True)):
+            env = {k: os.environ[k] for k in ('PATH', 'SYSTEMROOT', 'TMPDIR') if k in os.environ}
+            env.update(HOME=str(home.parent), USERPROFILE=str(home.parent), PYTHONDONTWRITEBYTECODE='1')
+            if not default:
+                env['AVIBE_HOME'] = str(home.parent/paths.LEGACY_HOME_DIRNAME if legacy_alias else home)
+            argv = [sys.executable, str(service)] if index == 0 else runtime.ui_server_argv(sys.executable, '127.0.0.1', 1)
+            child = stack.enter_context(subprocess.Popen(argv, cwd=tree, env=env, stdin=subprocess.PIPE,
+                                                        stdout=subprocess.PIPE, text=True))
+            stack.callback(child.stdin.close)
+            assert child.stdout.readline().strip() == 'ready'
+            processes.append(psutil.Process(child.pid))
+        user = os.path.normcase(psutil.Process().username())
+        for index, (process, home) in enumerate(zip(processes, homes, strict=True)):
+            marker = home/'ordinary-entry'
+            marker.touch(); marker.unlink()
+            info = home.stat()
+            created = inventory._home_creation_time(home, info)
+            if os.name == 'posix':
+                assert not inventory._predates_birth(info, process.create_time())  # churn erased ctime evidence
+            observed = inventory._observe(process.pid, set(), info, user)
+            assert (observed.pid, observed.role) == (process.pid, roles[index])
+            other = homes[1-index]
+            monkeypatch.setenv('AVIBE_HOME', str(other))
+            reports_birth = created is not None
+            if reports_birth or inventory._predates_birth(info, process.create_time()):
+                assert inventory._observe(process.pid, set(), other.stat(), user) is None
+                classification = 'another_home_excluded'
+                path = paths.get_runtime_pid_path() if index == 0 else paths.get_runtime_ui_pid_path()
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(str(process.pid))
+                with pytest.raises(inventory.CoverageUnknown) as conflict:
+                    inventory._observe(process.pid, inventory.recorded_pids(), other.stat(), user)
+                assert conflict.value.blocker.reason == 'record_conflict'
+            else:
+                with pytest.raises(inventory.CoverageUnknown) as unplaced:
+                    inventory._observe(process.pid, set(), other.stat(), user)
+                assert unplaced.value.blocker.reason == 'home_unplaced'
+                classification = 'unknown'
+            print(f'home probe: platform={sys.platform} birthtime_reported={reports_birth} '
+                  f'role={roles[index]} default={defaults[index]} legacy_alias={legacy_alias} classification={classification}')
 
 
 @pytest.mark.parametrize('shape', ['relative', 'changed', 'unlink-runtime', 'wheel-link', 'recorded',

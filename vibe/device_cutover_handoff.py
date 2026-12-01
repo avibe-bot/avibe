@@ -357,8 +357,28 @@ def _stop_refusal(records: dict[str, int | None], generations: set[processes.Gen
     return None
 
 
+class _StopPublication(runtime._RuntimePidRecord):
+    """Classify just this numeric publication, under the ordinary PID writer lock."""
+    @classmethod
+    def _from_identities(cls, pid, path, stamp, identities):
+        if path.with_suffix('.pid.json').is_symlink():
+            raise ValueError('Unverified PID companion')
+        matched = False
+        for item in identities:
+            saved = item.get('stamp')
+            if (type(item.get('pid')) is not int or item['pid'] <= 0 or not isinstance(saved, list)
+                    or len(saved) != 2 or not all(type(n) is int for n in saved) or 'start_token' not in item
+                    or (item['start_token'] is not None and not processes.valid_birth(item['start_token']))):
+                raise ValueError('Malformed PID companion')
+            if item['pid'] == pid and saved == stamp:
+                if matched or item['start_token'] is None:
+                    raise ValueError('Ambiguous or unreadable published birth')
+                matched = True
+        return super()._from_identities(pid, path, stamp, identities)
+
+
 def _publications():
-    return {role: runtime._RuntimePidRecord.read(path) for role, path in (
+    return {role: _StopPublication.read(path) for role, path in (
         ('service', paths.get_runtime_pid_path()), ('ui', paths.get_runtime_ui_pid_path()))}
 
 
@@ -396,14 +416,9 @@ class _StopSelection:
         elif role == 'service':
             ok = _held_service_publication(proc.pid, start)
         else:
-            # A publisher which couldn't read the birth is not the released
-            # numeric-only writer. Ambiguous/partially upgraded state can wait.
-            try:
-                record.path.with_suffix('.pid.json').lstat()
-            except FileNotFoundError:
-                ok = processes.owns_released_ui_endpoint(proc, argv)
-            else:
-                ok = False
+            # A released republication can leave a newer launcher's companion
+            # behind. Only an identity bound to this PID and stamp counts.
+            ok = processes.owns_released_ui_endpoint(proc, argv)
         if ok:
             self.witnessed[proc.pid] = (role, start)
         return ok

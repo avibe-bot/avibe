@@ -349,7 +349,7 @@ def test_service_only_restart_promotes_only_when_owed_and_never_races_ui(monkeyp
                           *(['ui-start', 'ready-check'] if ready else [])]
 
 
-@pytest.mark.parametrize('mode', ['rewritten', 'fresh', 'missing', 'companion'])
+@pytest.mark.parametrize('mode', ['rewritten', 'fresh', 'missing', 'companion', 'released-republication'])
 def test_ordinary_supervisor_retires_only_published_generations(tmp_path, monkeypatch, mode):
     """The incumbent writers publish themselves. Stop real inert children; never start a runtime."""
     from contextlib import ExitStack
@@ -378,23 +378,37 @@ def test_ordinary_supervisor_retires_only_published_generations(tmp_path, monkey
                              'print("held", flush=True)\nsys.stdin.readline()\n')
     ui_entry = pkg/'ui_server.py'
     ui_entry.write_text('from vibe import runtime\nimport socket,sys\n'
-                        'def run_ui_server(host, port):\n    runtime.register_ui_start()\n'
+                        'def run_ui_server(host, port):\n'
+                        + ('    assert sys.stdin.readline() == "published\\n"\n' if mode == 'released-republication' else '')
+                        + '    runtime.register_ui_start()\n'
                         '    with socket.socket() as s:\n        s.bind((host,port))\n        s.listen()\n'
                         '        print("listening",flush=True)\n        sys.stdin.readline()\n')
     with socket.socket() as reservation:
         reservation.bind(('127.0.0.1', 0))
         port = reservation.getsockname()[1]
     with ExitStack() as stack:
-        def spawn(argv, expected, cwd=tree):
+        def spawn(argv, expected, cwd=tree, before_ready=None):
             child = stack.enter_context(subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.PIPE,
                                                         stdout=subprocess.PIPE, text=True))
             stack.callback(child.stdin.close)
+            if before_ready:
+                before_ready(child)
             assert child.stdout.readline().strip() == expected
             return child
         survivor = (spawn([sys.executable, '-c', 'from vibe.ui_server import run_ui_server; run_ui_server()'],
                           'retiring', survivor_tree) if mode == 'rewritten' else None)
         service = spawn([sys.executable, str(service_entry)], 'held')
-        ui = spawn(runtime.ui_server_argv(sys.executable, '127.0.0.1', port), 'listening')
+        parent_record = None
+        def newer_launcher(child):
+            nonlocal parent_record
+            path = paths.get_runtime_ui_pid_path()
+            runtime._write_runtime_pid(path, child.pid)
+            parent_record = runtime._RuntimePidRecord.read(path)
+            assert parent_record.start_token == runtime.process_start_token(child.pid)
+            child.stdin.write('published\n')
+            child.stdin.flush()
+        ui = spawn(runtime.ui_server_argv(sys.executable, '127.0.0.1', port), 'listening',
+                   before_ready=newer_launcher if mode == 'released-republication' else None)
         if mode == 'fresh':
             # A supervisor need not be the page server's parent. No elevated
             # helper, health request or global socket inventory can stand in.
@@ -404,7 +418,20 @@ def test_ordinary_supervisor_retires_only_published_generations(tmp_path, monkey
                            cwd=repo, env={**env, 'PYTHONPATH': str(repo)}, check=True, timeout=10)
         roles = handoff._publications()
         assert (roles['service'].pid, roles['ui'].pid) == (service.pid, ui.pid)
-        assert all(r.start_token is None and not r.path.with_suffix('.pid.json').exists() for r in roles.values())
+        assert all(r.start_token is None for r in roles.values())
+        endpoint_checks = []
+        if parent_record:
+            current = roles['ui']
+            assert current.pid == parent_record.pid and current.stamp != parent_record.stamp
+            assert json.loads(current.path.with_suffix('.pid.json').read_text()) == [
+                {'pid': ui.pid, 'stamp': parent_record.stamp, 'start_token': parent_record.start_token}]
+            owns = handoff.processes.owns_released_ui_endpoint
+            def check_endpoint(proc, argv):
+                endpoint_checks.append(proc.pid)
+                return owns(proc, argv)
+            monkeypatch.setattr(handoff.processes, 'owns_released_ui_endpoint', check_endpoint)
+        else:
+            assert all(not r.path.with_suffix('.pid.json').exists() for r in roles.values())
         births = {r.pid: runtime.process_start_token(r.pid) for r in roles.values()}
         assert handoff.previous_service() == {handoff.processes.Generation(service.pid, births[service.pid], 'service')}
         if mode == 'rewritten':
@@ -438,6 +465,8 @@ def test_ordinary_supervisor_retires_only_published_generations(tmp_path, monkey
         class Restarted(BaseException): pass
         def candidate(**_):
             assert set(births) == stopped and all(c.wait(timeout=2) is not None for c in (service, ui))
+            if parent_record:
+                assert endpoint_checks.count(ui.pid) >= 2
             if survivor:
                 # This same, unrecorded generation was present in stop selection.
                 assert survivor.poll() is None
@@ -526,6 +555,36 @@ def test_stop_refuses_unwitnessed_or_conflicting_publication(tmp_path, monkeypat
         if kind != 'other-unknown':
             assert refused.value.blocker.reason == 'record_conflict'
         assert handoff.psutil.Process(pid).is_running() and service.poll() is None
+
+
+@pytest.mark.parametrize('shape', ['bound-null', 'malformed-stale', 'duplicate', 'bound-null-at-recheck'])
+def test_stop_never_downgrades_unverifiable_companions(monkeypatch, shape):
+    path = paths.get_runtime_ui_pid_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pid = os.getpid()  # Read this test process's birth; this test never calls any stop primitive.
+    path.write_text(str(pid))
+    birth = runtime.process_start_token(pid)
+    stamp = runtime._RuntimePidRecord.read(path).stamp
+    item = {'pid': pid, 'stamp': stamp, 'start_token': birth}
+    invalid = {'bound-null': [{**item, 'start_token': None}],
+               'malformed-stale': [{'pid': pid, 'stamp': 'not a file stamp'}],
+               'duplicate': [item, {**item, 'start_token': '1.234'}],
+               'bound-null-at-recheck': [{**item, 'start_token': None}]}[shape]
+    companion = path.with_suffix('.pid.json')
+    if shape != 'bound-null-at-recheck':
+        companion.write_text(json.dumps(invalid))
+    selected = []
+    def census(**_):
+        assert shape == 'bound-null-at-recheck'
+        selected.append(pid)
+        # Keep the numeric publication unchanged: only the bound evidence changes.
+        companion.write_text(json.dumps(invalid))
+        return {handoff.processes.Generation(pid, birth, 'ui')}
+    monkeypatch.setattr(handoff.processes, 'discover', census)
+    monkeypatch.setattr(handoff.processes, 'owns_released_ui_endpoint', lambda *_: pytest.fail('not numeric-only'))
+    with pytest.raises(handoff.processes.CoverageUnknown):
+        handoff.stopped_generations()
+    assert selected == ([pid] if shape == 'bound-null-at-recheck' else [])
 
 
 @pytest.mark.parametrize('state', ['free', 'io-error', 'wrong-holder', 'wrong-birth', 'contended'])

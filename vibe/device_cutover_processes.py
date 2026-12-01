@@ -179,6 +179,40 @@ def _observed_path(path: Path, born: float) -> Path:
     return resolved
 
 
+def _home_creation_time(directory: Path, info: os.stat_result) -> float | None:
+    """Creation time of this physical directory only, never evidence of path/link stability."""
+    if sys.platform == 'darwin':
+        return getattr(info, 'st_birthtime', None)
+    if not sys.platform.startswith('linux'):
+        return None
+    import ctypes
+    import struct
+
+    statx = getattr(ctypes.CDLL(None), 'statx', None)
+    if statx is None:
+        return None
+    # linux/stat.h: the 256-byte UAPI has stx_mask at 0, stx_btime at 0x50.
+    # AT_EMPTY_PATH queries the pinned directory, not a second path resolution.
+    fd = os.open(directory, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        if not os.path.samestat(os.fstat(fd), info):
+            raise CoverageUnknown
+        result = ctypes.create_string_buffer(256)
+        if statx(fd, b'', 0x1000, 0x800, ctypes.byref(result)) or not struct.unpack_from('=I', result)[0] & 0x800:
+            return None
+        sec, ns = struct.unpack_from('=qI', result, 0x50)
+        return sec + ns / 1e9 if ns < 1_000_000_000 else None
+    finally:
+        os.close(fd)
+
+
+def _home_predates_birth(directory, info, born):
+    created = _home_creation_time(directory, info)
+    if created is None:
+        return _predates_birth(info, born)
+    return math.isfinite(born) and 0 < created < born - _PATH_BIRTH_MARGIN
+
+
 def _same_home(proc: psutil.Process, home: os.stat_result) -> bool | None:
     env = _read(proc.environ)
     if not env:
@@ -198,12 +232,23 @@ def _same_home(proc: psutil.Process, home: os.stat_result) -> bool | None:
     else:
         return None
     all_resolved = True
+    modern_predates = False
     born = proc.create_time()
-    for name in candidates:
+    for index, name in enumerate(candidates):
         try:
-            resolved = _observed_path(_target_path(proc, name), born)
+            target = _target_path(proc, name)
+            resolved = _observed_path(target, born)
             info = resolved.stat()
         except FileNotFoundError:
+            # The released default prefers .avibe. A genuinely absent fallback
+            # is irrelevant if the modern directory predates this launch. A
+            # dangling link or an unverified parent is not an absent leaf.
+            if index == 1 and modern_predates:
+                parent = _observed_path(_target_path(proc, name).parent, born)
+                try:
+                    (parent / Path(name).name).lstat()
+                except FileNotFoundError:
+                    continue
             all_resolved = False
             continue
         except _READ_ERRORS:
@@ -212,8 +257,10 @@ def _same_home(proc: psutil.Process, home: os.stat_result) -> bool | None:
             return None
         if os.path.samestat(info, home):
             return True
-        if not _predates_birth(info, born):
+        if not _home_predates_birth(resolved, info, born):
             all_resolved = False  # A new directory cannot disprove a former binding.
+        elif not value and index == 0:
+            modern_predates = True
         # A long-lived process may have selected the legacy directory before
         # the modern default was created. Consider both physical identities.
     # A long-lived process can chdir after expanding a relative AVIBE_HOME.

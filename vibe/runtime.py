@@ -1775,6 +1775,10 @@ class _RuntimePidRecord:
             raise RuntimeError(f"Cannot verify process identity for {path}") from exc
         if not isinstance(identities, list) or not all(isinstance(item, dict) for item in identities):
             raise RuntimeError(f"Invalid process identity for {path}")
+        return cls._from_identities(pid, path, stamp, identities)
+
+    @classmethod
+    def _from_identities(cls, pid, path, stamp, identities):
         for identity in identities:
             if identity.get("pid") == pid and identity.get("stamp") == stamp:
                 return cls(pid, path, stamp, identity["start_token"])
