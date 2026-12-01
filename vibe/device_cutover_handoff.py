@@ -30,7 +30,6 @@ from vibe import device_cutover_processes as processes
 from vibe import runtime
 from vibe.device_start_result import REFUSALS, REGISTRY_REFUSALS as _REGISTRY_REFUSALS, STORAGE_REFUSALS, start_result
 
-_CUT_EPOCH = 4
 _RESTART_TRIGGER = 'device-storage-handoff'
 # Leave ordinary controller startup its own budget. A deadline abandons this
 # attempt; it is never evidence that a generation exited.
@@ -88,7 +87,7 @@ class PreCutDeferred:
                     return
                 raise InvalidCutoverState('Compatible open did not verify a pre-cut registry')
             targets = {rev.revision for rev in graph.get_revisions(decision.effective_revision)}
-            if declared_compatibility_epoch(graph, targets) >= (cut_epoch(cut) if cut is not None else _CUT_EPOCH):
+            if cut is None or declared_compatibility_epoch(graph, targets) >= cut_epoch(cut):
                 raise InvalidCutoverState('Deferred device start requires the pre-cut migration fence')
 
 
@@ -222,9 +221,16 @@ def _read_cut_state(*, timeout) -> str:
         # The metadata table itself is absent in some pre-protocol registries.
         has_meta = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='state_meta'").fetchone()
         from storage.device_cutover import PHASE_KEY
+        from storage.device_migration_target import cut_epoch, device_boundary
+        from storage.migrations import _script_directory, alembic_config
 
+        graph = _script_directory(alembic_config(path))
+        boundary = device_boundary(graph)
+        if boundary is None:
+            raise InvalidCutoverState('Cannot identify the device storage cut in the installed graph')
+        first = cut_epoch(boundary)
         row = (db.execute('SELECT 1 FROM state_meta WHERE key=?', (PHASE_KEY,)).fetchone() if has_meta else None)
-        if row is None and (epoch is None or epoch < _CUT_EPOCH):
+        if row is None and (epoch is None or epoch < first):
             # Missing receipt alone is not evidence of pre-cut state if sealed
             # tables survived. Never restore, stamp or repair a partial cut here.
             from storage.device_cutover import MAIN_TABLES, PREFIX
@@ -236,7 +242,7 @@ def _read_cut_state(*, timeout) -> str:
             ).fetchone() or not db.execute('SELECT 1 FROM alembic_version WHERE length(version_num)>0 LIMIT 1').fetchone()):
                 return 'uninitialized'  # Existing file, including zero bytes. Ordinary repair owns it.
             return 'predecessor'
-        if epoch != _CUT_EPOCH or row is None:
+        if epoch is None or epoch < first or row is None:
             raise InvalidCutoverState('Device storage cut receipt does not match the registry epoch')
         from storage import device_cutover as cut
 
@@ -250,24 +256,23 @@ def _read_cut_state(*, timeout) -> str:
         if phase == 'paired':
             cut.require_completed_main(db)  # A completed cut does not depend on today's Health store.
         else:
-            _require_cut_revision(db, path, cut)
+            if epoch != first:
+                raise InvalidCutoverState('Incomplete cut has advanced past its breaking epoch')
+            _require_cut_revision(db, graph, boundary, first, cut)
         return phase
 
 
-def _require_cut_revision(db, path, cut):
+def _require_cut_revision(db, graph, boundary, first, cut):
     """A partial cut is the exact breaking stamp and its sealed main shape, not 'at head'."""
-    from alembic.script import ScriptDirectory
-    from storage.migration_policy import classify_migration_source, declared_migration_epoch
-    from storage.migrations import alembic_config, declared_compatibility_epoch
+    from storage.migration_policy import classify_migration_source
+    from storage.migrations import declared_compatibility_epoch
 
     stamps = db.execute('SELECT version_num FROM alembic_version LIMIT 2').fetchall()
-    graph = ScriptDirectory.from_config(alembic_config(path))
-    revision = next((r for r in graph.walk_revisions() if stamps == [(r.revision,)]), None)
-    if revision is None or not isinstance(revision.down_revision, str):
+    if stamps != [(boundary.revision,)]:
         raise InvalidCutoverState('Unknown partial-cut revision')
-    source = Path(revision.path).read_text(encoding='utf-8')
-    if (classify_migration_source(source).declared != 'breaking' or declared_migration_epoch(source) != _CUT_EPOCH
-            or declared_compatibility_epoch(graph, {revision.down_revision}) != _CUT_EPOCH - 1):
+    source = Path(boundary.path).read_text(encoding='utf-8')
+    if (classify_migration_source(source).declared != 'breaking'
+            or declared_compatibility_epoch(graph, {boundary.down_revision}) != first - 1):
         raise InvalidCutoverState('Partial cut does not carry the supported breaking revision')
     cut._main_names(db)
     for name in cut.MAIN_TABLES:
