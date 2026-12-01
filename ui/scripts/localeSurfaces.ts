@@ -44,32 +44,62 @@ const MAIN = 'src/main.tsx';
 const FIRST = 'first';
 
 /**
- * Each surface, by the lazy pages that draw it. A page loads together with its
- * surface's copy: `withCopy('<surface>', () => import('<page>'))` in one of
- * PAGE_LOADERS (src/i18n/surfaceCopy.ts), which each build checks, so nothing
- * from a page draws before its copy is here.
+ * Each surface, by the lazy pages or dialogs that draw it. Each loads together
+ * with its surface's copy: `withCopy('<surface>', () => import('<page>'))` in
+ * one of PAGE_LOADERS (src/i18n/surfaceCopy.ts), which each build checks, so
+ * nothing from a surface draws before its copy is here.
  */
 export const SURFACES: Record<string, string[]> = {
   settings: [
     'src/components/settings/settingsRoutePages.ts',
     'src/components/settings/models/SettingsModelsPage.tsx',
+    'src/components/settings/models/AddModelsDialog.tsx',
   ],
   agents: ['src/components/workbench/AgentsPage.tsx'],
   skills: ['src/components/workbench/SkillsPage.tsx'],
   harness: ['src/components/workbench/HarnessPage.tsx'],
+  vaults: [
+    'src/components/workbench/VaultsPage.tsx',
+    'src/components/ui/vault-secret-dialog.tsx',
+    'src/components/ui/vault-approval-dialog.tsx',
+  ],
   setup: ['src/components/Wizard.tsx', 'src/components/onboarding/SetupRemoteAccess.tsx'],
+  pet: ['src/pet/PetPage.tsx'],
 };
-const PAGE_LOADERS = ['src/routePages.ts', 'src/App.tsx', 'src/apps/ModelHubApp.tsx'];
+/**
+ * Shared copy chunks loaded by a fixed group of lazy surfaces (never the first
+ * screen). Every member surface loads this part alongside its own copy.
+ */
+export const SHARED_SURFACES: Record<string, readonly string[]> = {
+  settingsSetup: ['settings', 'setup'],
+};
+/**
+ * Catalog top-level roots belonging solely to standalone non-Web-UI entries
+ * (mobile onboarding, desktop bootstrap, sign-in), which bundle the full
+ * synchronous catalog (`src/i18n/index.ts`). Kept out of the Web UI's `first`
+ * chunk; the build fails if any Web UI module ever references one.
+ */
+const OTHER_APPS_SURFACE = 'otherApps';
+const OTHER_APP_ROOTS = ['mobileApp', 'desktopBootstrap', 'signIn'];
+
+const PAGE_LOADERS = [
+  'src/routePages.ts',
+  'src/App.tsx',
+  'src/apps/ModelHubApp.tsx',
+  'src/lib/useAddModelDialog.tsx',
+  'src/components/ui/vault-secret-dialog-lazy.ts',
+  'src/components/ui/vault-approval-dialog-lazy.ts',
+];
 /**
  * The catalog's top-level keys whose copy may move off the first screen: the
  * routed pages'. Never `models`: the server chooses those keys
  * (src/components/settings/models/serverCopy.ts), and no module names them.
  */
 const SURFACE_ROOTS = [
-  'settings', 'onboarding', 'agents', 'harness', 'mcpHub', 'bots', 'skills', 'channelList',
-  'larkConfig', 'telegramConfig', 'discordConfig', 'slackConfig', 'wechatConfig', 'permissions',
-  'userList', 'logs', 'bindCode', 'globalPrompts', 'projectSettings', 'agentsMd', 'agentDetection',
-  'remoteAccess',
+  'settings', 'devices', 'vaults', 'onboarding', 'agents', 'harness', 'mcpHub', 'bots', 'skills',
+  'channelList', 'larkConfig', 'telegramConfig', 'discordConfig', 'slackConfig', 'wechatConfig',
+  'permissions', 'userList', 'logs', 'bindCode', 'globalPrompts', 'projectSettings', 'agentsMd',
+  'agentDetection', 'remoteAccess', 'pet', 'domainField', 'wechat', 'doctor',
 ];
 
 type ModuleGraph = { getModuleInfo: (id: string) => { importedIds: readonly string[]; dynamicallyImportedIds: readonly string[] } | null };
@@ -186,20 +216,34 @@ function namesIn(code: string): Set<string> {
 
 /**
  * The subtrees each surface supports: copy whose every name comes only from
- * modules that run with that one surface. Copy the first screen can reach, or
- * that more than one surface draws, or that no module names (a key assembled at
- * run time) stays with the first screen.
+ * modules that run with that one surface, or with one declared shared group of
+ * lazy surfaces (`SHARED_SURFACES`). Non-Web-UI roots (`OTHER_APP_ROOTS`) move
+ * to `otherApps` only when no Web UI module names them. Copy the first screen
+ * can reach, or that unrelated surfaces share, or that no module names (a key
+ * assembled at run time) stays with the first screen.
  */
 export function deriveList(copy: Copy, nameOwners: Map<string, Set<string>>): SurfaceList {
-  const list: SurfaceList = Object.fromEntries(Object.keys(SURFACES).map((surface) => [surface, []]));
+  const list: SurfaceList = Object.fromEntries([
+    ...Object.keys(SURFACES),
+    ...Object.keys(SHARED_SURFACES),
+    OTHER_APPS_SURFACE,
+  ].map((surface) => [surface, []]));
   const ownersOf = (path: string) => {
     const owners = new Set<string>();
     for (const [name, set] of nameOwners) if (reaches(name, path)) set.forEach((owner) => owners.add(owner));
     return owners;
   };
+  const sharedTarget = (owners: Set<string>): string | undefined => {
+    if (owners.size < 2 || owners.has(FIRST)) return undefined;
+    return Object.entries(SHARED_SURFACES).find(([, members]) => [...owners].every((o) => members.includes(o)))?.[0];
+  };
   const walk = (node: Copy, prefix: string) => {
     for (const [key, value] of Object.entries(node)) {
       const path = prefix ? `${prefix}.${key}` : key;
+      if (!prefix && OTHER_APP_ROOTS.includes(key)) {
+        if (ownersOf(path).size === 0) list[OTHER_APPS_SURFACE].push(path);
+        continue;
+      }
       if (!prefix && !SURFACE_ROOTS.includes(key)) continue;
       const owners = ownersOf(path);
       if (owners.size === 1 && !owners.has(FIRST)) {
@@ -208,22 +252,39 @@ export function deriveList(copy: Copy, nameOwners: Map<string, Set<string>>): Su
       }
       // Split a subtree only where its keys are plain names: a flat dotted key
       // ("vendor.hint") would make a dotted path ambiguous, and a subtree the
-      // code takes whole (`returnObjects`) must stay in one surface.
-      if (owners.size === 0 || !isObject(value) || nameOwners.has(path) || Object.keys(value).some((child) => child.includes('.'))) continue;
-      walk(value, path);
+      // code takes whole (`returnObjects` or a key prefix) must stay in one surface.
+      const splittable = isObject(value) && !nameOwners.has(path) && !Object.keys(value).some((child) => child.includes('.'));
+      if (owners.size === 0) continue;
+      if (splittable) {
+        walk(value, path);
+        continue;
+      }
+      const shared = sharedTarget(owners);
+      if (shared) list[shared].push(path);
     }
   };
   walk(copy, '');
   return list;
 }
 
-/** The parts a page loader may load: every surface with copy of its own. */
+/** The parts a page loader may load: every surface with copy of its own, plus shared parts per surface. */
 const loadersModule = (list: SurfaceList) => {
   const surfaces = Object.keys(list).filter((surface) => list[surface].length);
+  const active = new Set(surfaces);
+  const surfaceParts: Record<string, string[]> = {};
+  for (const surface of Object.keys(SURFACES)) {
+    const parts = [
+      ...(active.has(surface) ? [surface] : []),
+      ...Object.entries(SHARED_SURFACES)
+        .filter(([shared, members]) => active.has(shared) && members.includes(surface))
+        .map(([shared]) => shared),
+    ];
+    if (parts.length) surfaceParts[surface] = parts;
+  }
   const parts = [FIRST, ...surfaces];
   // Keyed by i18next namespace: the first screen's copy is `translation`.
   const language = (code: string) => `${code}: {${parts.map((part) => `${part === FIRST ? 'translation' : part}: () => import('virtual:avibe-copy/${code}/${part}')`).join(', ')}}`;
-  return `export const SURFACES = ${JSON.stringify(surfaces)};\nexport default {${language('en')}, ${language('zh')}};`;
+  return `export const SURFACES = ${JSON.stringify(surfaces)};\nexport const SURFACE_PARTS = ${JSON.stringify(surfaceParts)};\nexport default {${language('en')}, ${language('zh')}};`;
 };
 
 /** `withCopy('<surface>', () => import('<page>'))`: how a loader loads a page. */
@@ -338,11 +399,19 @@ function copyParts(): Plugin {
       const listed = Object.entries(readList()).flatMap(([surface, paths]) => paths.map((path) => [surface, path] as const));
       const catalog = mergeCopy(readCopy('en'), readCopy('zh'));
       const conflicts: string[] = listed.filter(([, path]) => !has(catalog, path)).map(([surface, path]) => `${path} (${surface}) is in no catalog`);
+      const allowedOwners = (surface: string): readonly string[] => {
+        if (surface === OTHER_APPS_SURFACE) return [];
+        return SHARED_SURFACES[surface] ?? [surface];
+      };
       for (const [id, set] of names) {
         const moduleOwner = owners.get(id);
         if (!moduleOwner) continue;
         for (const name of set) {
-          const hit = listed.find(([surface, path]) => reaches(name, path) && !(moduleOwner.size === 1 && moduleOwner.has(surface)));
+          const hit = listed.find(([surface, path]) => {
+            if (!reaches(name, path)) return false;
+            const allowed = allowedOwners(surface);
+            return moduleOwner.size === 0 || ![...moduleOwner].every((o) => allowed.includes(o));
+          });
           if (hit) conflicts.push(`${name} (${id.slice(UI.length + 1)}, runs with ${[...moduleOwner].join(', ')}) is ${hit[0]} copy (${hit[1]})`);
         }
       }

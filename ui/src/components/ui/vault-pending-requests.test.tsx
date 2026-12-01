@@ -5,12 +5,14 @@
 // section keeps the dialog until the user closes it. The Inbox drops a request as soon as a read no
 // longer lists it, which is how the dialog would otherwise vanish mid-step.
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, expect, it, vi } from 'vitest';
 import { MemoryRouter } from 'react-router-dom';
 
 import type { VaultRequest } from '@/context/ApiContext';
 
+import { LazyVaultApprovalDialog } from './vault-approval-dialog-lazy';
 import { VaultPendingRequests } from './vault-pending-requests';
+import { LazyVaultSecretDialog } from './vault-secret-dialog-lazy';
 
 vi.mock('@/context/ApiContext', async (original) => ({ ...await original<typeof import('@/context/ApiContext')>(), useApi: () => ({}) }));
 vi.mock('@/context/ToastContext', () => ({ useToast: () => ({ showToast: vi.fn() }) }));
@@ -22,6 +24,9 @@ vi.mock('./vault-secret-dialog', () => ({
   VaultSecretDialog: ({ request }: { request: VaultRequest }) => <div role="dialog">{`provide:${request.id}`}</div>,
 }));
 
+beforeAll(async () => {
+  await Promise.all([LazyVaultApprovalDialog.preload(), LazyVaultSecretDialog.preload()]);
+});
 afterEach(cleanup);
 
 const request = (id: string, type: string) =>

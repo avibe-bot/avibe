@@ -189,7 +189,7 @@ export const SettingsBackendsPage: React.FC = () => {
                 iconClassName={meta.iconCls}
                 title={meta.label}
                 badges={meta.builtin && <Badge variant="secondary">{t('settings.backends.builtinBadge')}</Badge>}
-                detail={t(meta.descriptionKey)}
+                detail={t(meta.descriptionKey || `settings.backends.${meta.id}Description`)}
                 actions={
                   <>
                     {supplyBlocks.has(meta.id) ? (

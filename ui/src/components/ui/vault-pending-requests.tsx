@@ -13,11 +13,12 @@ import { vaultApprovalNeedsPasskey } from '@/lib/vaultRequestPlacement';
 
 import { Badge } from './badge';
 import { Button } from './button';
+import { LazyDialog } from './lazy-dialog';
 import type { ApprovalOutcome } from './vault-approval-card';
-import { VaultApprovalDialog } from './vault-approval-dialog';
+import { LazyVaultApprovalDialog } from './vault-approval-dialog-lazy';
 import { vaultRequestSessionDisplay } from './vault-request-session';
 import { VaultRequestSessionLink } from './vault-request-session-link';
-import { VaultSecretDialog } from './vault-secret-dialog';
+import { LazyVaultSecretDialog } from './vault-secret-dialog-lazy';
 
 /** A compact pending-request row: who is asking, for what, with a Review action. */
 const RequestRow: React.FC<{ request: VaultRequest; onReview: (request: VaultRequest) => void }> = ({ request: r, onReview }) => {
@@ -123,6 +124,15 @@ const PendingRequestsBody: React.FC<PendingRequestsProps & { open: OpenDialogs }
   const { showToast } = useToast();
   const { reviewing, setReviewing, provisioning, setProvisioning, provisionStartsProtected, setProvisionStartsProtected } = open;
 
+  useEffect(() => {
+    if (requests.some((r) => vaultRequestReviewType(r) === 'provision') || focusRequestId) {
+      void LazyVaultSecretDialog.preload().catch(() => undefined);
+    }
+    if (requests.some((r) => vaultRequestReviewType(r) !== 'provision') || focusRequestId) {
+      void LazyVaultApprovalDialog.preload().catch(() => undefined);
+    }
+  }, [requests, focusRequestId]);
+
   const openRequest = useCallback((request: VaultRequest, startProtected = false) => {
     if (vaultRequestReviewType(request) === 'provision') {
       setProvisioning(request);
@@ -204,26 +214,32 @@ const PendingRequestsBody: React.FC<PendingRequestsProps & { open: OpenDialogs }
       {requests.map((r) => (
         <RequestRow key={r.id} request={r} onReview={(request) => openRequest(request)} />
       ))}
-      <VaultApprovalDialog request={reviewing} onResolved={handleOutcome} onClose={() => setReviewing(null)} />
+      {reviewing != null ? (
+        <LazyDialog onFailed={() => setReviewing(null)}>
+          <LazyVaultApprovalDialog request={reviewing} onResolved={handleOutcome} onClose={() => setReviewing(null)} />
+        </LazyDialog>
+      ) : null}
       {provisioning != null ? (
-        <VaultSecretDialog
-          open
-          onOpenChange={(o) => {
-            if (!o) setProvisioning(null);
-          }}
-          request={provisioning}
-          startProtected={provisionStartsProtected}
-          onCancel={() => setProvisioning(null)}
-          cancelLabel={t('vaults.approval.close')}
-          onDeny={() => denyProvisionRequest(provisioning)}
-          onCreated={(name, reason) => {
-            setProvisioning(null);
-            if (reason !== 'already_exists') {
-              showToast(t('vaults.created', { name }), 'success');
-            }
-            onSettled(provisioning.id);
-          }}
-        />
+        <LazyDialog onFailed={() => setProvisioning(null)}>
+          <LazyVaultSecretDialog
+            open
+            onOpenChange={(o) => {
+              if (!o) setProvisioning(null);
+            }}
+            request={provisioning}
+            startProtected={provisionStartsProtected}
+            onCancel={() => setProvisioning(null)}
+            cancelLabel={t('vaults.approval.close')}
+            onDeny={() => denyProvisionRequest(provisioning)}
+            onCreated={(name, reason) => {
+              setProvisioning(null);
+              if (reason !== 'already_exists') {
+                showToast(t('vaults.created', { name }), 'success');
+              }
+              onSettled(provisioning.id);
+            }}
+          />
+        </LazyDialog>
       ) : null}
     </div>
   );

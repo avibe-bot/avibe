@@ -7,7 +7,8 @@ import type { VaultRequest } from '@/context/ApiContext';
 import { openVaultsInBrowser, useVaultPasskeyHandoff } from '@/lib/vaultBrowserHandoff';
 import { isVaultApprovalRequest, vaultApprovalNeedsPasskey } from '@/lib/vaultRequestPlacement';
 import { buttonVariants } from './button-variants';
-import { VaultApprovalDialog } from './vault-approval-dialog';
+import { LazyDialog } from './lazy-dialog';
+import { LazyVaultApprovalDialog } from './vault-approval-dialog-lazy';
 import { VaultRequestCard } from './vault-request-card';
 
 /**
@@ -102,6 +103,10 @@ export const VaultApprovalFloat: React.FC<{ offscreen: VaultRequest[]; pending: 
     if (reviewing && !pending.some((approval) => approval.id === reviewing.id)) setReviewing(null);
   }, [pending, reviewing]);
 
+  useEffect(() => {
+    if (offscreen.length > 0) void LazyVaultApprovalDialog.preload().catch(() => undefined);
+  }, [offscreen.length]);
+
   const oldestOffscreen = offscreen.length > 0 ? offscreen[offscreen.length - 1] : null;
   const handoff = useVaultPasskeyHandoff();
   const reviewInBrowser = oldestOffscreen != null && handoff !== null && vaultApprovalNeedsPasskey(oldestOffscreen);
@@ -127,14 +132,18 @@ export const VaultApprovalFloat: React.FC<{ offscreen: VaultRequest[]; pending: 
           </button>
         </div>
       ) : null}
-      <VaultApprovalDialog
-        request={reviewing}
-        onResolved={() => {
-          setReviewing(null);
-          onResolved();
-        }}
-        onClose={() => setReviewing(null)}
-      />
+      {reviewing ? (
+        <LazyDialog onFailed={() => setReviewing(null)}>
+          <LazyVaultApprovalDialog
+            request={reviewing}
+            onResolved={() => {
+              setReviewing(null);
+              onResolved();
+            }}
+            onClose={() => setReviewing(null)}
+          />
+        </LazyDialog>
+      ) : null}
     </>
   );
 };

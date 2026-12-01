@@ -10,7 +10,8 @@ import { vaultRequestNeedsFullRead } from '@/lib/vaultFullRequest';
 import { partitionTags } from '@/lib/vaultTags';
 import { Badge } from './badge';
 import { Button } from './button';
-import { VaultApprovalDialog } from './vault-approval-dialog';
+import { LazyDialog } from './lazy-dialog';
+import { LazyVaultApprovalDialog } from './vault-approval-dialog-lazy';
 import { LazyVaultSecretDialog } from './vault-secret-dialog-lazy';
 
 type RequestType = 'access' | 'sign' | 'provision' | 'delete';
@@ -107,7 +108,10 @@ export const VaultRequestCard: React.FC<{ request: VaultRequest; onResolved: () 
   const provisionDialog = useContext(VaultProvisionDialogContext);
   const externallyOwnedProvision = type === 'provision' && provisionDialog !== null;
   // Fetch the dialog's code once the card is up, so opening it is not a wait.
-  useEffect(() => { if (type === 'provision') void LazyVaultSecretDialog.preload(); }, [type]);
+  useEffect(() => {
+    if (type === 'provision') void LazyVaultSecretDialog.preload().catch(() => undefined);
+    else void LazyVaultApprovalDialog.preload().catch(() => undefined);
+  }, [type]);
   const card = (request.card ?? {}) as {
     kind?: string;
     protection?: string;
@@ -192,15 +196,17 @@ export const VaultRequestCard: React.FC<{ request: VaultRequest; onResolved: () 
             />
           </Suspense>
         ) : null
-      ) : type !== 'provision' ? (
-        <VaultApprovalDialog
-          request={open ? request : null}
-          onResolved={() => {
-            setOpen(false);
-            onResolved();
-          }}
-          onClose={() => setOpen(false)}
-        />
+      ) : type !== 'provision' && open ? (
+        <LazyDialog onFailed={() => setOpen(false)}>
+          <LazyVaultApprovalDialog
+            request={request}
+            onResolved={() => {
+              setOpen(false);
+              onResolved();
+            }}
+            onClose={() => setOpen(false)}
+          />
+        </LazyDialog>
       ) : null}
     </>
   );

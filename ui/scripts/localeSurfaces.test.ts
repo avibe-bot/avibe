@@ -55,21 +55,40 @@ describe('the copy each surface holds', () => {
   const copy = {
     agents: { title: 'A', list: { shared: 'B', unnamed: 'C' }, count_one: 'D', count_other: 'E' },
     harness: { title: 'F' },
+    devices: { shared: 'H', settingsOnly: 'I' },
+    mobileApp: { welcome: 'J' },
+    desktopBootstrap: { title: 'K' },
     chat: { title: 'G' },
   };
 
-  it('moves only copy every name of which runs with one surface', () => {
+  it('moves only copy every name of which runs with one surface, a declared shared group, or no Web UI module for other-app roots', () => {
     const list = deriveList(copy, new Map([
       ['agents.title', new Set(['agents'])],
       ['agents.list.shared', new Set(['agents', 'harness'])],
       ['agents.count', new Set(['agents'])],
       ['harness.title', new Set(['first'])],
+      ['devices.shared', new Set(['settings', 'setup'])],
+      ['devices.settingsOnly', new Set(['settings'])],
+      ['desktopBootstrap.title', new Set(['first'])],
       ['chat.title', new Set(['agents'])],
     ]));
 
     // `agents.list.unnamed` stays: no module names it, so code may build it at run time.
+    // `agents.list.shared` stays: `agents` and `harness` have no shared surface.
+    // `devices.shared` moves to `settingsSetup`: both `settings` and `setup` load it.
+    // `mobileApp` moves to `otherApps` (zero Web UI refs); `desktopBootstrap` stays because `first` named it.
     // `chat` is not a routed page's copy.
-    expect(list).toEqual({ settings: [], agents: ['agents.title', 'agents.count_one', 'agents.count_other'], skills: [], harness: [], setup: [] });
+    expect(list).toEqual({
+      settings: ['devices.settingsOnly'],
+      agents: ['agents.title', 'agents.count_one', 'agents.count_other'],
+      skills: [],
+      harness: [],
+      vaults: [],
+      setup: [],
+      pet: [],
+      settingsSetup: ['devices.shared'],
+      otherApps: ['mobileApp'],
+    });
   });
 
   it('keeps a subtree some module takes whole in one piece', () => {

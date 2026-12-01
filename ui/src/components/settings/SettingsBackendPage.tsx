@@ -19,6 +19,7 @@ import './models/modelHubSurface.css';
 export function SettingsBackendPage({ backend }: { backend: AgentBackendId }) {
   const { t } = useTranslation();
   const meta = getBackendUiMeta(backend);
+  const description = t(meta.descriptionKey || `settings.backends.${backend}Description`);
   const runtime = useBackendRuntime({ backend });
   const modelHubEnabled = useModelHubCapability();
   const { getConfig } = useApi();
@@ -40,7 +41,7 @@ export function SettingsBackendPage({ backend }: { backend: AgentBackendId }) {
     <SettingsPageShell
       activeTab="backends"
       title={meta.label}
-      subtitle={t(meta.descriptionKey)}
+      subtitle={description}
       breadcrumb={
         <Link to="/settings/backends" className="inline-flex items-center gap-1.5 hover:text-foreground">
           <ArrowLeft className="size-3" />
@@ -53,7 +54,7 @@ export function SettingsBackendPage({ backend }: { backend: AgentBackendId }) {
           <BackendRuntimeCard
             backend={backend}
             label={meta.label}
-            description={t(meta.descriptionKey)}
+            description={description}
             Icon={meta.Icon}
             iconTileClassName={meta.tileCls}
             iconClassName={meta.iconCls}
