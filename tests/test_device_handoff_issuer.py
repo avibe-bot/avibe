@@ -174,6 +174,36 @@ with cut_graph(graph):
         assert birth is not None and child.wait(timeout=40) == 0
     result = handoff.refused_start_result(pid=child.pid, writer_start=birth, since=started)
     assert result == (None if fault == 'configuration' else {'reason': 'device_recovery_failed'})
+    # Formatter integration only: the subprocess wrote the real receipt and
+    # has exited. Neither lookup may rediscover its identity after the fact.
+    import inspect
+    import json
+    from core import device_channel_release
+    from vibe import device_start_messages as messages
+
+    for reader in (messages.refused_start_result, handoff.refused_start_result):
+        parameters = inspect.signature(reader).parameters
+        assert tuple(parameters) == ('pid', 'writer_start', 'since')
+        assert all(p.kind == inspect.Parameter.KEYWORD_ONLY for p in parameters.values())
+    monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
+    launch = dict(pid=child.pid, writer_start=birth, since=started)
+    formatted = messages.refused_start_result(**launch)
+    if result is None:
+        assert formatted is None
+    else:
+        assert formatted is not None and formatted.reason == result['reason']
+        assert formatted.message == messages.format_start_result_message(result)
+        assert formatted.pid is None and formatted.label is None and formatted.path is None
+        assert messages.refused_start_result(**{**launch, 'writer_start': '1' if birth != '1' else '2'}) is None
+        receipt = handoff._status_path()
+        entry = json.loads(receipt.read_bytes())
+        assert entry['recorded_at'] >= started
+        entry['recorded_at'] = started - 1
+        receipt.write_text(json.dumps(entry))
+        assert messages.refused_start_result(**launch) is None
+        del entry['recorded_at']
+        receipt.write_text(json.dumps(entry))
+        assert messages.refused_start_result(**launch) is None
     with closing(sqlite3.connect(registry)) as db:
         assert db.execute('SELECT version_num FROM alembic_version').fetchone() == parent
         assert not db.execute('SELECT 1 FROM state_meta WHERE key=?', (cut.PHASE_KEY,)).fetchone()
