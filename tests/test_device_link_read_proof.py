@@ -314,13 +314,22 @@ def test_schedule_requires_physical_transaction_and_absorbs_lookup_failure(chann
         with db.begin():
             assert db.in_transaction() and proof.validate_schedule_proof_locked(cfg, db) is None
             db.exec_driver_sql('BEGIN')
+            # This fault belongs to one physical connection, never the pool.
+            # Detach so close discards it; 3.10 cannot clear an authorizer with None.
             raw = db.connection.driver_connection
-            raw.set_authorizer(lambda op, tbl, *_: sqlite3.SQLITE_DENY if op == sqlite3.SQLITE_READ and
-                               tbl == 'device_channel_links' else sqlite3.SQLITE_OK)
+            denied = []
+
+            def deny_link_read(op, table, *_):
+                if op == sqlite3.SQLITE_READ and table == 'device_channel_links':
+                    denied.append(table)
+                    return sqlite3.SQLITE_DENY
+                return sqlite3.SQLITE_OK
+            raw.set_authorizer(deny_link_read)
             try:
                 assert proof.validate_schedule_proof_locked(cfg, db) is None and raw.in_transaction
+                assert denied
             finally:
-                raw.set_authorizer(None)
+                db.detach()
 
 
 @pytest.fixture
