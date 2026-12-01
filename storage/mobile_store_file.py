@@ -122,6 +122,10 @@ def _prepare_lock_directory(lock_path: Path, *, existing_only: bool) -> os.stat_
         raise MobileError('private_storage_unavailable', 503) from None
 
 
+class UnsupportedPublication(OSError):
+    """The required no-replace operation is unavailable, not a space deficit."""
+
+
 def rename_exclusive(staged: Path, path: Path) -> None:
     """Publish without replacement or a two-link interval, even on process death."""
     import ctypes
@@ -132,9 +136,11 @@ def rename_exclusive(staged: Path, path: Path) -> None:
     elif sys.platform.startswith('linux') and hasattr(libc, 'renameat2'):
         result = libc.renameat2(-1, src, -1, dst, 1)  # absolute names; RENAME_NOREPLACE
     else:
-        raise OSError('Exclusive publication unavailable')
+        raise UnsupportedPublication('Exclusive publication unavailable')
     if result != 0:
         err = ctypes.get_errno()
+        if err in (errno.EOPNOTSUPP, errno.ENOTSUP, errno.ENOSYS, errno.EINVAL):
+            raise UnsupportedPublication(err, os.strerror(err))
         raise OSError(err, os.strerror(err))
 
 
@@ -181,7 +187,7 @@ def require_directory_publication(parent: Path) -> None:
             if exc.errno not in (errno.EEXIST, errno.ENOTEMPTY) or not os.path.samestat(existing, dst.stat()):
                 raise
         else:
-            raise OSError('Directory publication does not preserve existing destinations')
+            raise UnsupportedPublication('Directory publication does not preserve existing destinations')
 
 
 def _create(path: Path) -> None:
