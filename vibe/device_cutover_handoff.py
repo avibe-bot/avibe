@@ -328,20 +328,39 @@ def local_status() -> dict | None:
     return _read_local_status()
 
 
-def refused_start_result(*, pid: int, since: float) -> dict | None:
-    """Read the named child's refusal after exit; never return waits or an earlier attempt."""
-    if type(pid) is not int or not 0 < pid <= 2**31-1 or type(since) not in (float, int) or not 0 <= since <= wall_time():
+def refused_start_result(*, pid: int, writer_start: str, since: float) -> dict | None:
+    """Require both launcher-observed identity fields and this invocation's time window."""
+    if (type(pid) is not int or not 0 < pid <= 2**31-1 or not processes.valid_birth(writer_start)
+            or type(since) not in (float, int) or not 0 <= since <= wall_time()):
         return None
-    status = _read_local_status(child_pid=pid, since=since)
+    status = _read_local_status(child_pid=pid, child_start=writer_start, since=since)
     if status is not None and status['start_result']['reason'] in REFUSALS:
         return status['start_result']
     return None
 
 
-def _read_local_status(*, child_pid=None, since=None):
+def _read_local_status(*, child_pid=None, child_start=None, since=None):
+    from core.private_fs import is_private
+
     try:
-        with _status_path().open('rb') as stream:
-            data = stream.read(4097)
+        path = _status_path()
+        before = path.lstat()
+        if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+            return None
+        # Do not block on a substituted pipe or follow a substituted link. A
+        # platform without safe open flags cannot supply this optional receipt.
+        if not hasattr(os, 'O_NOFOLLOW') or not hasattr(os, 'O_NONBLOCK'):
+            return None
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not os.path.samestat(before, info)
+                    or info.st_uid != os.geteuid() or not is_private(path, info.st_mode, fd=fd)
+                    or info.st_size > 4096):
+                return None
+            data = os.read(fd, 4097)
+        finally:
+            os.close(fd)
         if len(data) > 4096:
             return None
         entry = json.loads(data)
@@ -360,7 +379,7 @@ def _read_local_status(*, child_pid=None, since=None):
         return None
     if child_pid is not None:
         stamp = entry.get('recorded_at')
-        if (pid != child_pid or type(stamp) not in (float, int) or not since <= stamp <= wall_time()
+        if (pid != child_pid or start != child_start or type(stamp) not in (float, int) or not since <= stamp <= wall_time()
                 or not math.isfinite(stamp)):
             return None
     refusals = _REGISTRY_REFUSALS | {'coverage_unknown', 'partial_cut_waiting_for_recovery'}

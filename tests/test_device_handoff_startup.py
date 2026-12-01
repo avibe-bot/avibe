@@ -197,12 +197,15 @@ finally:
 '''
     started = time.time()
     with subprocess.Popen([sys.executable, '-c', code], cwd=Path(__file__).resolve().parents[1]) as child:
+        birth = runtime.process_start_token(child.pid)
+        assert birth is not None
         assert child.wait(timeout=20) == 23
     expected = {'reason': 'registry_link_target_missing', 'path': str(path)}
     assert handoff.local_status()['start_result'] == expected
-    assert handoff.refused_start_result(pid=child.pid, since=started) == expected
-    assert handoff.refused_start_result(pid=os.getpid(), since=started) is None
-    assert handoff.refused_start_result(pid=child.pid, since=time.time()) is None
+    assert handoff.refused_start_result(pid=child.pid, writer_start=birth, since=started) == expected
+    assert handoff.refused_start_result(pid=child.pid, writer_start='1234.5', since=started) is None
+    assert handoff.refused_start_result(pid=os.getpid(), writer_start=birth, since=started) is None
+    assert handoff.refused_start_result(pid=child.pid, writer_start=birth, since=time.time()) is None
 
 
 def test_locked_read_retries_only_within_one_budget(monkeypatch):
