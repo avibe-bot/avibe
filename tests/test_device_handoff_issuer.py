@@ -66,10 +66,18 @@ def test_service_issues_on_real_exclusion_through_alembic_commit_and_pair(monkey
         monkeypatch.setattr(cut, '_private_input', unexpected)
         handoff._status('registry_phase_unknown')
         assert handoff.local_status()['start_result'] == {'reason': 'registry_phase_unknown'}
+        if fresh:
+            # An unexpected directory is not a receipt and is not ours to remove.
+            entry = handoff._status_path()
+            entry.unlink()
+            entry.mkdir()
+            (entry / 'keep').write_bytes(b'unrelated')
         try:
             with handoff.storage_start() as outcome:
                 assert isinstance(outcome, handoff.Paired)
                 assert handoff.local_status() is None
+                if fresh:
+                    assert (entry / 'keep').read_bytes() == b'unrelated'
                 with pytest.raises(handoff.DeviceNotReady):
                     handoff.current_guard()
         finally:

@@ -316,7 +316,13 @@ def _unguarded(phase, reason, generation=None, blocker=None):
         else:
             # This service owns startup and has proved the pair. A refusal from
             # a previous launch must not be rendered as the current outcome.
-            _status_path().unlink(missing_ok=True)
+            try:
+                entry = _status_path()
+                info = entry.lstat()
+                if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                    entry.unlink()
+            except OSError:
+                pass  # An optional diagnostic is never a startup prerequisite.
         return Paired()
     if phase == 'predecessor':
         # Negative cut evidence alone doesn't make a foreign/corrupt stamp a
@@ -361,6 +367,15 @@ def _status_path() -> Path:
 
 
 def _status(reason: str, generation: processes.Generation | None = None, *, blocker: processes.Blocker | None = None) -> None:
+    # Status is diagnostic on every path, including contention. Neither token
+    # resolution nor a failed write may replace the outcome being reported.
+    try:
+        _publish_status(reason, generation, blocker=blocker)
+    except Exception:
+        pass
+
+
+def _publish_status(reason, generation, *, blocker):
     payload = {'reason': reason, 'code': DeviceNotReady.code, 'recorded_at': wall_time(),
                'writer_pid': os.getpid(), 'writer_start': runtime.process_start_token(os.getpid())}
     if generation is not None:

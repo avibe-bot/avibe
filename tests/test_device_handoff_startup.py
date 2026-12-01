@@ -175,8 +175,8 @@ def test_exclusive_registry_holder_is_contention_not_a_phase(tmp_path, monkeypat
         pending.result(timeout=5)
 
 
-@pytest.mark.parametrize('phase', ['predecessor', 'paired'])
-def test_unguarded_registry_reread_reports_contention_after_exit(tmp_path, monkeypatch, phase):
+@pytest.mark.parametrize('phase,bad_receipt', [('predecessor', False), ('paired', False), ('paired', True), ('predecessor', True)])
+def test_unguarded_registry_reread_reports_contention_after_exit(tmp_path, monkeypatch, phase, bad_receipt):
     """At the second read the previously observed phase does not establish availability."""
     import time
 
@@ -201,6 +201,8 @@ try:
 finally:
     runtime.release_service_instance_lock()
 '''
+    if bad_receipt:
+        handoff._status_path().mkdir(parents=True)
     with closing(sqlite3.connect(path)) as holder:
         holder.execute('CREATE TABLE marker(x)')
         holder.execute('BEGIN EXCLUSIVE')
@@ -208,7 +210,10 @@ finally:
         with subprocess.Popen([sys.executable, '-c', code, phase], cwd=Path(__file__).resolve().parents[1]) as child:
             birth = runtime.process_start_token(child.pid)
             assert birth is not None and child.wait(timeout=30) == 0
-        assert handoff.refused_start_result(pid=child.pid, writer_start=birth, since=started) == {'reason': 'registry_busy'}
+        expected = None if bad_receipt else {'reason': 'registry_busy'}
+        assert handoff.refused_start_result(pid=child.pid, writer_start=birth, since=started) == expected
+        if bad_receipt:
+            assert handoff._status_path().is_dir()
         assert not (path.parent / 'mobile').exists()
 
 
