@@ -1245,4 +1245,46 @@ describe('AgentRoutePicker Vibey new-model hint', () => {
     expect(document.querySelector('[data-new-models]')).toBeNull();
     expect(updateHomePreferences).not.toHaveBeenCalled();
   });
+
+  it('uses saved backend_display_name without uppercasing and skips model fetch when offers_models is false', async () => {
+    const customAgent = {
+      id: 'agt_acp_kimi',
+      name: 'acp_kimi',
+      display_name: 'acp_kimi',
+      description: null,
+      backend: 'acp_kimi',
+      backend_display_name: 'Kimi',
+      backend_capabilities: { can_resume: false, offers_models: false },
+      model: null,
+      reasoning_effort: null,
+      enabled: true,
+      archived: false,
+      archived_at: null,
+      source: 'builtin',
+      updated_at: '2026-12-01T00:00:00Z',
+    };
+    const user = userEvent.setup();
+    render(
+      <MemoryRouter>
+        <AgentRoutePicker
+          presentation="compact"
+          value={{ agent_name: 'acp_kimi', agent_backend: 'acp_kimi', model: null, reasoning_effort: null }}
+          agents={[customAgent]}
+          onChange={vi.fn()}
+        />
+      </MemoryRouter>,
+    );
+
+    await user.click(screen.getByRole('button', { name: /Kimi/ }));
+    expect(await screen.findByText('settings.backends.addAssistant.capModelFallback')).toBeTruthy();
+    expect(screen.getByText('settings.backends.addAssistant.capResumeFallback')).toBeTruthy();
+
+    // Open Agent list page: section heading uses saved name ("Kimi") without uppercase class.
+    await user.click(screen.getByRole('button', { name: /chat\.picker\.agent/ }));
+    const headings = screen.getAllByText('Kimi');
+    const sectionHeading = headings.find((el) => el.tagName === 'DIV');
+    expect(sectionHeading).toBeTruthy();
+    expect(sectionHeading?.className).not.toContain('uppercase');
+    expect(screen.queryByText('acp_kimi')).toBeNull();
+  });
 });

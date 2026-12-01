@@ -19,6 +19,11 @@ const mocks = vi.hoisted(() => ({
     getBackendRuntime: vi.fn(),
     installAgent: vi.fn(),
     restartBackend: vi.fn(),
+    listCustomAssistants: vi.fn(),
+    trialCustomAssistant: vi.fn(),
+    createCustomAssistant: vi.fn(),
+    updateCustomAssistant: vi.fn(),
+    removeCustomAssistant: vi.fn(),
   },
   showToast: vi.fn(),
 }));
@@ -38,6 +43,7 @@ beforeEach(async () => {
   await i18n.changeLanguage('en');
   mocks.api.getConfig.mockResolvedValue({ agents: {} });
   mocks.api.detectCli.mockImplementation(async (binary: string) => ({ found: true, status: 'ok' as const, path: binary }));
+  mocks.api.listCustomAssistants.mockResolvedValue({ ok: true, assistants: [] });
 });
 
 afterEach(() => {
@@ -67,7 +73,7 @@ describe('built-in backend settings', () => {
     const vibey = await rowOf('Vibey');
     const rows = [...document.querySelectorAll('.rounded-xl')];
     expect(rows.map((row) => row.querySelector('span.font-semibold')?.textContent)).toEqual([
-      'Vibey', 'Claude Code', 'Codex', 'OpenCode', 'Antigravity',
+      'Vibey', 'Claude Code', 'Codex', 'OpenCode', 'Antigravity', 'Add another assistant',
     ]);
     expect(within(vibey).getByText('Built-in')).toBeTruthy();
     expect(within(vibey).queryByRole('switch')).toBeNull();
@@ -177,5 +183,34 @@ describe('backend attention', () => {
     fireEvent.click(within(vibey).getByRole('link', { name: 'Configure' }));
     expect(await screen.findByText('Model Hub is disabled on this instance, so Vibey has no model to run on.')).toBeTruthy();
     expect(screen.queryByRole('link', { name: 'Open Models page' })).toBeNull();
+  });
+
+  it('gates the custom-assistant entry row on backend endpoint support and labels custom rows honestly', async () => {
+    mocks.api.listCustomAssistants.mockResolvedValueOnce({ ok: false, assistants: [] });
+    renderBackends();
+
+    await rowOf('Vibey');
+    expect(screen.queryByRole('button', { name: 'Add' })).toBeNull();
+
+    cleanup();
+    mocks.api.listCustomAssistants.mockResolvedValueOnce({
+      ok: true,
+      assistants: [
+        {
+          id: 'acp_gemini_cli',
+          name: 'Gemini CLI',
+          command: 'gemini --acp',
+          enabled: true,
+          capabilities: { can_resume: true, offers_models: true },
+        },
+      ],
+    });
+    renderBackends();
+
+    const gemini = await rowOf('Gemini CLI');
+    expect(within(gemini).getByText('Enabled')).toBeTruthy();
+    expect(within(gemini).queryByText('Ready')).toBeNull();
+    expect(within(gemini).getByRole('switch', { name: 'Enable Gemini CLI' })).toBeTruthy();
+    expect(await screen.findByRole('button', { name: 'Add' })).toBeTruthy();
   });
 });
