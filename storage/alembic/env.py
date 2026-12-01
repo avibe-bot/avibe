@@ -47,6 +47,23 @@ def run_migrations_online() -> None:
         poolclass=pool.NullPool,
         **({'creator': guard.connect_registry} if guard is not None else {}),
     )
+    if device_channel_release.SHIPS_V1 and guard is None:
+        from pathlib import Path
+        from storage.db import guard_physical_registry_open, resolve_sqlite_path
+        from storage.migrations import IncompatibleDatabaseRevisionError
+
+        binding = config.attributes.get('device_registry_open')
+        if binding is not None:
+            expected_url, original, path, established = binding
+            if config.get_main_option('sqlalchemy.url') != expected_url:
+                raise IncompatibleDatabaseRevisionError('Registry URL changed after migration configuration')
+            guard_physical_registry_open(connectable, original, path, established=established)
+        elif (connectable.url.get_backend_name() == 'sqlite' and connectable.url.database
+              and connectable.url.database != ':memory:' and not connectable.url.query):
+            # Plain file configuration supplied by bare Alembic, not by the service.
+            original = Path(connectable.url.database)
+            path = resolve_sqlite_path(original)
+            guard_physical_registry_open(connectable, original, path, established=path.exists())
     if guard is not None:
         # The revision returns before Alembic stamps and commits. Revalidate
         # the same driver at the outer commit, not on a later pooled checkout.

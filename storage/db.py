@@ -93,6 +93,30 @@ def sqlite_url(db_path: Path | None = None) -> str:
     return URL.create("sqlite", database=str(path)).render_as_string(hide_password=False)
 
 
+def guard_physical_registry_open(engine, original_path: Path, path: Path, *, established: bool) -> None:
+    """Bind lazy DBAPI opens to the selected path, including every reconnect."""
+    from storage.lock import MigrationFileLock, migration_lock_path_for
+    from storage.migrations import IncompatibleDatabaseRevisionError
+
+    @event.listens_for(engine, 'do_connect')
+    def open_existing(dialect, _record, args, kwargs):
+        nonlocal established
+        if resolve_sqlite_path(original_path) != path:
+            raise IncompatibleDatabaseRevisionError('Registry path changed before open')
+        if not established:
+            with MigrationFileLock(migration_lock_path_for(path), timeout_seconds=None):
+                if resolve_sqlite_path(original_path) != path:
+                    raise IncompatibleDatabaseRevisionError('Registry path changed before creation')
+                try:
+                    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                except FileExistsError:
+                    pass  # Another owner established the registry under the same exclusion.
+                else:
+                    os.close(fd)
+                established = True
+        return dialect.connect(path.as_uri() + '?mode=rw', **{**kwargs, 'uri': True})
+
+
 def create_sqlite_engine(db_path: Path | None = None, *, read_only: bool = False) -> Engine:
     """Open normal state, or existing state without creation or journal changes."""
     path = resolve_sqlite_path(db_path)
@@ -149,29 +173,7 @@ def create_sqlite_engine(db_path: Path | None = None, *, read_only: bool = False
         # The normal SQLite URL permits creation. Engine construction is lazy,
         # and disposal or invalidation can reconnect long after the preflight.
         # Never let DBAPI create a missing main while opening existing sidecars.
-        original_path = db_path or paths.get_sqlite_state_path()
-        established = path.exists()
-
-        @event.listens_for(engine, 'do_connect')
-        def open_existing(dialect, _record, args, kwargs):
-            from storage.lock import MigrationFileLock, migration_lock_path_for
-            from storage.migrations import IncompatibleDatabaseRevisionError
-
-            nonlocal established
-            if resolve_sqlite_path(original_path) != path:
-                raise IncompatibleDatabaseRevisionError('Registry path changed before open')
-            if not established:
-                with MigrationFileLock(migration_lock_path_for(path), timeout_seconds=None):
-                    if resolve_sqlite_path(original_path) != path:
-                        raise IncompatibleDatabaseRevisionError('Registry path changed before creation')
-                    try:
-                        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-                    except FileExistsError:
-                        pass  # Another owner established the registry under the same exclusion.
-                    else:
-                        os.close(fd)
-                    established = True
-            return dialect.connect(path.as_uri() + '?mode=rw', **{**kwargs, 'uri': True})
+        guard_physical_registry_open(engine, db_path or paths.get_sqlite_state_path(), path, established=path.exists())
 
     @event.listens_for(engine, "connect")
     def _set_sqlite_pragmas(dbapi_connection, _connection_record) -> None:

@@ -181,6 +181,38 @@ def test_migration_reopen_does_not_create_a_vanished_registry(tmp_path, monkeypa
     assert len(opened) == 1 and retained.is_file() and not path.exists()
 
 
+@pytest.mark.parametrize('change', ['removed', 'orphan', 'redirected'])
+def test_alembic_config_does_not_recreate_or_redirect_registry(tmp_path, monkeypatch, change):
+    from alembic import command
+    from core import device_channel_release
+    from sqlalchemy.exc import OperationalError
+
+    monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)  # physical file admission only
+    path = tmp_path / 'registry.sqlite'
+    path.touch()
+    alias = tmp_path / 'alias.sqlite'
+    alias.symlink_to(path)
+    cfg = migrations.alembic_config(alias if change == 'redirected' else path)
+    retained = tmp_path / 'retained.sqlite'
+    if change == 'redirected':
+        retained.touch()
+        alias.unlink()
+        alias.symlink_to(retained)
+    else:
+        path.rename(retained)
+    journal = path.with_name(path.name + '-journal')
+    if change == 'orphan':
+        journal.write_bytes(b'preserve the recovery file')
+    error = OperationalError if change == 'removed' else migrations.IncompatibleDatabaseRevisionError
+    with pytest.raises(error):
+        command.upgrade(cfg, migrations.INITIAL_REVISION)
+    assert path.exists() == (change == 'redirected') and retained.read_bytes() == b''
+    if change == 'redirected':
+        assert path.read_bytes() == b''
+    if change == 'orphan':
+        assert journal.read_bytes() == b'preserve the recovery file'
+
+
 def test_session_lookup_on_historical_precut_db_preserves_metadata_bootstrap(tmp_path):
     from storage.sessions_service import RESERVATION_ABSENT, SQLiteSessionsService
 

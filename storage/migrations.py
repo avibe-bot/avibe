@@ -379,7 +379,16 @@ def set_literal_main_option(cfg: Config, name: str, value: str) -> None:
 def alembic_config(db_path: Path | None = None) -> Config:
     cfg = Config()
     set_literal_main_option(cfg, "script_location", str(alembic_dir()))
-    set_literal_main_option(cfg, "sqlalchemy.url", sqlite_url(db_path or paths.get_sqlite_state_path()))
+    original = db_path or paths.get_sqlite_state_path()
+    url = sqlite_url(original)
+    set_literal_main_option(cfg, "sqlalchemy.url", url)
+    from core import device_channel_release
+
+    if device_channel_release.SHIPS_V1:
+        from sqlalchemy.engine import make_url
+
+        path = Path(make_url(url).database)  # Bind the already-selected URL; do not resolve an alias twice.
+        cfg.attributes['device_registry_open'] = (url, original, path, path.exists())
     return cfg
 
 
