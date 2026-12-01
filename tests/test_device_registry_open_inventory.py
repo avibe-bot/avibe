@@ -23,6 +23,8 @@ SITES = {
     ('storage/migrations.py', '_open_existing_for_write', 'sqlite', 'path'),
     ('storage/backups.py', '_try_clone_sqlite_snapshot', 'bound', 'sqlite3.connect'),
     ('storage/backups.py', '_try_clone_sqlite_snapshot', 'sqlite', "f'{source_path.as_uri()}?mode=rw'"),
+    # Retention checks the live main with an existing-only writer; query_only is set after open.
+    ('storage/backups.py', '_startup_sqlite_limit', 'bound', 'sqlite3.connect'),
     ('storage/mobile_read_proof.py', '_registry', 'bound', 'sqlite3.connect'),
     ('storage/mobile_read_proof.py', '_registry', 'sqlite', "path.as_uri() + ('?mode=rw' if writer else '?mode=ro')"),
     # Private store and owned backup/initialization destinations, NOT the live main.
