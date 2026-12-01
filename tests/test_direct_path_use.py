@@ -46,15 +46,15 @@ def test_requests_are_counted_per_session_and_minute_and_logged_once_the_minute_
     clock.now += 60
     counts.note(member, direct=True, owner=False)
     assert _lines(caplog) == [
-        "direct path_use ingress session=1 role=owner minutes_ago=1 direct=1 other=3",
-        "direct path_use ingress session=2 role=member minutes_ago=1 direct=0 other=1",
+        "direct path_use ingress session=1 role=owner client=web minutes_ago=1 direct=1 other=3",
+        "direct path_use ingress session=2 role=member client=web minutes_ago=1 direct=0 other=1",
     ]
     # With no later request, a flush logs it; a session keeps its number, and
     # a minute is logged once.
     caplog.clear()
     clock.now += 60 * 4
     counts.flush()
-    assert _lines(caplog) == ["direct path_use ingress session=2 role=member minutes_ago=4 direct=1 other=0"]
+    assert _lines(caplog) == ["direct path_use ingress session=2 role=member client=web minutes_ago=4 direct=1 other=0"]
     caplog.clear()
     counts.flush()
     clock.now += 600
@@ -64,7 +64,7 @@ def test_requests_are_counted_per_session_and_minute_and_logged_once_the_minute_
     counts.note(owner, direct=True, owner=True)
     clock.now += 60
     counts.flush()
-    assert _lines(caplog) == ["direct path_use ingress session=1 role=owner minutes_ago=1 direct=1 other=0"]
+    assert _lines(caplog) == ["direct path_use ingress session=1 role=owner client=web minutes_ago=1 direct=1 other=0"]
     assert not any(word in line for line in caplog.messages for word in ("sub-", "browser-"))
 
 
@@ -140,8 +140,8 @@ def test_many_sessions_in_one_minute_share_one_line_past_the_bound(caplog):
     counts.flush()
     lines = _lines(caplog)
     assert len(lines) == bound + 1
-    assert lines[0] == "direct path_use ingress session=0 role=several minutes_ago=1 direct=2 other=1"
-    assert lines[1] == "direct path_use ingress session=1 role=owner minutes_ago=1 direct=2 other=0"
+    assert lines[0] == "direct path_use ingress session=0 role=several client=several minutes_ago=1 direct=2 other=1"
+    assert lines[1] == "direct path_use ingress session=1 role=owner client=web minutes_ago=1 direct=2 other=0"
     # The map of numbers is bounded too: the oldest session is forgotten and numbered anew.
     for index in range(direct_path_use._MAX_SESSIONS + 1):
         counts.note(("other", index), direct=False, owner=False)
@@ -197,11 +197,11 @@ def test_page_fields_follow_only_accepted_api_requests_in_the_same_session_minut
     clock.now += 60
     counts.flush()
     assert _lines(caplog) == [
-        "direct path_use ingress session=1 role=owner minutes_ago=1 direct=0 other=5"
+        "direct path_use ingress session=1 role=owner client=web minutes_ago=1 direct=0 other=5"
         " page_last=asked page_seen=asked,quiet_request hold_count=2 hold_max_ms=1000",
-        "direct path_use ingress session=2 role=member minutes_ago=1 direct=0 other=1"
+        "direct path_use ingress session=2 role=member client=web minutes_ago=1 direct=0 other=1"
         " page_last=idle page_seen=idle hold_count=1 hold_max_ms=0",
-        "direct path_use ingress session=1 role=owner minutes_ago=1 direct=0 other=1"
+        "direct path_use ingress session=1 role=owner client=web minutes_ago=1 direct=0 other=1"
         " page_last=on_path page_seen=on_path hold_count=0",
     ]
 
@@ -237,8 +237,8 @@ def test_a_signed_in_remote_request_is_counted_by_the_path_it_arrived_on(instanc
     clock.now += 60
     counts.flush()
     assert _lines(caplog) == [
-        "direct path_use ingress session=1 role=owner minutes_ago=1 direct=1 other=2",
-        "direct path_use ingress session=2 role=member minutes_ago=1 direct=0 other=1",
+        "direct path_use ingress session=1 role=owner client=web minutes_ago=1 direct=1 other=2",
+        "direct path_use ingress session=2 role=member client=web minutes_ago=1 direct=0 other=1",
     ]
 
 
@@ -362,7 +362,7 @@ def test_a_later_request_of_the_session_logs_the_minutes_that_are_over(instance,
     assert _post(client, _body()).status_code == 200
     clock.now += 120
     assert _post(client, _body()).status_code == 200
-    assert _lines(caplog) == ["direct path_use ingress session=1 role=member minutes_ago=2 direct=0 other=1"]
+    assert _lines(caplog) == ["direct path_use ingress session=1 role=member client=web minutes_ago=2 direct=0 other=1"]
 
 
 def test_the_pages_session_check_is_counted_though_it_passes_no_gate(instance, counted, caplog, monkeypatch):  # noqa: F811
@@ -383,7 +383,43 @@ def test_the_pages_session_check_is_counted_though_it_passes_no_gate(instance, c
     assert session(app.test_client()) == (200, False)
     clock.now += 60
     counts.flush()
-    assert _lines(caplog) == ["direct path_use ingress session=1 role=owner minutes_ago=1 direct=1 other=1"]
+    assert _lines(caplog) == ["direct path_use ingress session=1 role=owner client=web minutes_ago=1 direct=1 other=1"]
+
+
+def test_ingress_sessions_are_labelled_ios_desktop_or_web(instance, counted, caplog, monkeypatch):  # noqa: F811
+    from storage import device_registry
+
+    config, _rendezvous = instance
+    clock, counts = counted
+    caplog.set_level("INFO", logger="vibe.direct_path_use")
+    ios_client = _signed_in(config, role="owner", subject="sub-ios")
+    desktop_ua_client = _signed_in(config, role="owner", subject="sub-desktop-ua")
+    desktop_reg_client = _signed_in(config, role="owner", subject="sub-desktop-reg")
+    web_client = _signed_in(config, role="member", subject="sub-web")
+
+    def session(client, ua):
+        return client.get("/api/session", base_url=ORIGIN, environ_base=REMOTE_PEER, headers={"User-Agent": ua})
+
+    # Registered desktop session whose Tauri WebView carries a plain Safari UA.
+    orig_session_kind = device_registry.session_kind
+    monkeypatch.setattr(
+        device_registry,
+        "session_kind",
+        lambda binding, subject, sid: "desktop_app" if subject == "sub-desktop-reg" else orig_session_kind(binding, subject, sid),
+    )
+
+    assert session(ios_client, "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 AvibeiOS/3.2.9").status_code == 200
+    assert session(desktop_ua_client, "AvibeDesktop/3.2.9-rc.3").status_code == 200
+    assert session(desktop_reg_client, "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15").status_code == 200
+    assert session(web_client, "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Safari/605.1.15").status_code == 200
+    clock.now += 60
+    counts.flush()
+    assert _lines(caplog) == [
+        "direct path_use ingress session=1 role=owner client=ios minutes_ago=1 direct=0 other=1",
+        "direct path_use ingress session=2 role=owner client=desktop minutes_ago=1 direct=0 other=1",
+        "direct path_use ingress session=3 role=owner client=desktop minutes_ago=1 direct=0 other=1",
+        "direct path_use ingress session=4 role=member client=web minutes_ago=1 direct=0 other=1",
+    ]
 
 
 def test_the_minute_is_read_under_the_lock_so_a_drained_minute_is_never_counted_again(caplog):
@@ -407,6 +443,6 @@ def test_the_minute_is_read_under_the_lock_so_a_drained_minute_is_never_counted_
     counts.flush()
     assert read_unlocked == []
     assert _lines(caplog) == [
-        "direct path_use ingress session=1 role=owner minutes_ago=1 direct=0 other=1",
-        "direct path_use ingress session=1 role=owner minutes_ago=1 direct=1 other=0",
+        "direct path_use ingress session=1 role=owner client=web minutes_ago=1 direct=0 other=1",
+        "direct path_use ingress session=1 role=owner client=web minutes_ago=1 direct=1 other=0",
     ]

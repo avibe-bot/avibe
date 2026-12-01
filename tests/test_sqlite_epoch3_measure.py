@@ -327,3 +327,36 @@ def test_s2_notice_worker_uses_the_converted_database_layout(tmp_path, monkeypat
 
     monkeypatch.setattr(notice_probe, "probe", composed_probe)
     assert s2.worker("notice", home, quota_bytes=0)["ok"]
+
+
+@pytest.mark.parametrize("layout", ["symlink", "direct"])
+def test_s2_retire_database_refuses_when_runtime_not_confirmed_offline(tmp_path, layout):
+    from scripts import sqlite_epoch3_s2_measure as s2
+
+    home = tmp_path / "trial"
+    if layout == "symlink":
+        (home / "avibe" / "state").mkdir(parents=True)
+        (home / "avibe" / "runtime").mkdir(parents=True)
+        (home / "state").symlink_to(home / "avibe" / "state", target_is_directory=True)
+        pid_file = home / "avibe" / "runtime" / "vibe-ui.pid"
+    else:
+        (home / "state").mkdir(parents=True)
+        (home / "runtime").mkdir(parents=True)
+        pid_file = home / "runtime" / "vibe-ui.pid"
+
+    files = [home / "state" / name for name in ("vibe.sqlite", "vibe.sqlite-wal", "vibe.sqlite-shm", "vibe.sqlite-journal")]
+    for path in files:
+        path.write_bytes(b"db-bytes")
+
+    # Unreadable UI pidfile forces runtime.offline_maintenance() to fail closed.
+    pid_file.write_text("not-a-pid", encoding="utf-8")
+
+    with pytest.raises(RuntimeError, match=r"Stop the Avibe service and Web UI"):
+        s2._retire_database(home)
+
+    assert all(path.exists() for path in files)
+
+    # Removing the live-UI blocker allows a normal retirement to unlink all four files.
+    pid_file.unlink()
+    s2._retire_database(home)
+    assert all(not path.exists() for path in files)

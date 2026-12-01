@@ -11,6 +11,7 @@ import { VersionChip } from './VersionChip';
 import { cn } from '@/lib/utils';
 import { setConfigField } from '@/lib/configMutations';
 import { scheduleUpgradeReload } from '../lib/upgradeReload';
+import { reportNativePageReloadReason } from '../lib/native';
 import {
   DESKTOP_OPEN_UPDATES_EVENT,
   desktopUpdateShellActions,
@@ -546,7 +547,10 @@ export const VersionBadge: React.FC<{
         setUpgradeResult(result);
         if (result.ok && result.restarting) {
           setRestarting(true);
-          scheduleUpgradeReload(() => window.location.reload());
+          scheduleUpgradeReload(() => {
+            reportNativePageReloadReason('upgrade_reload');
+            window.location.reload();
+          });
         } else if (result.ok) {
           void checkVersion(true);
         }

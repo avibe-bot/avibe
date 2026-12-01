@@ -108,12 +108,36 @@ enum HealthLinkOutcome {
 struct HealthLinkHooks {
     let presented: @MainActor () -> Void
     let approval: @MainActor (_ displayID: String) async -> HealthPageAnswer?
-    /// Sent only if the request and the proof are both still open.
+    /// Sent only if the request and the proof are both still open; the same
+    /// approval may be sent again (the instance answers it identically).
     let consent: @MainActor (_ approval: HealthPageApproval) async -> DeviceConsentOutcome
     /// The claim's own link and account are still the current ones.
     let isOpen: @MainActor () -> Bool
     /// The instance's current retry floor, if one currently delays claims.
     var retryFloor: @MainActor () -> Date? = { nil }
+    /// The App is in front: the consent is a foreground act, and so is its route.
+    var isInFront: @MainActor () -> Bool = { true }
+}
+
+/// How a consent that was not applied yet (or whose reply was lost) is sent
+/// again by itself while its proof is still good. Fixed and short: the same
+/// approval, the same body, a bounded number of times.
+struct HealthConsentRetry {
+    /// Waits before the second, third, ... attempt; the last one repeats.
+    var waits: [Duration] = [.seconds(1), .seconds(2), .seconds(4), .seconds(5)]
+    /// Attempts in all, the first included.
+    var maxAttempts = 8
+    /// No attempt is begun this close to the proof's end.
+    var proofMargin: TimeInterval = 3
+    /// The longest, from the approval's arrival on this phone, that any
+    /// attempt may be begun or waited for (the proof's own 120 s): counted on
+    /// a clock that keeps running while the phone sleeps, whatever the page
+    /// or the request claim.
+    var budget: Duration = .seconds(120)
+
+    func wait(afterAttempt attempt: Int) -> Duration {
+        waits.isEmpty ? .zero : waits[min(attempt - 1, waits.count - 1)]
+    }
 }
 
 /// The first of several results for a continuation; later ones are ignored.
@@ -175,6 +199,10 @@ final class HealthSyncCoordinator: ObservableObject {
     // repeat a dismissed offer; no new persisted health or permission state.
     private var firstSyncHelpDeviceID: String?
     private let connectionTimeout: Duration
+    private let consentRetry: HealthConsentRetry
+    /// Counts the times the App entered the background: a consent that waits
+    /// is not sent again after one, even if the App is back in front.
+    private var backgroundings = 0
     private static let logger = Logger(subsystem: "bot.avibe.ios", category: "health-connection")
     private var connecting: UUID?
     private var cleanupTask: Task<Void, Never>?
@@ -369,6 +397,7 @@ final class HealthSyncCoordinator: ObservableObject {
          uploader: HealthUploading = HealthBackgroundUploader(),
          directory: URL = URL.applicationSupportDirectory.appendingPathComponent("HealthSync", isDirectory: true),
           connectionTimeout: Duration = .seconds(90),
+         consentRetry: HealthConsentRetry = HealthConsentRetry(),
          historyEnabled: Bool = DeviceChannelRelease.shipsV1,
          now: @escaping () -> Date = Date.init) {
         self.historyEnabled = historyEnabled
@@ -379,6 +408,7 @@ final class HealthSyncCoordinator: ObservableObject {
         self.directory = directory
         self.now = now
         self.connectionTimeout = connectionTimeout
+        self.consentRetry = consentRetry
         uploader.onComplete = { [weak self] id, result in
             self?.uploadCompleted(id: id, result: result)
         }
@@ -921,6 +951,7 @@ final class HealthSyncCoordinator: ObservableObject {
     /// Lifecycle only. Internal stops cancel work without rewriting `foreground`.
     func setBackground() {
         foreground = false
+        backgroundings += 1
         stopForegroundWork()
     }
 
@@ -2629,6 +2660,7 @@ final class HealthSyncCoordinator: ObservableObject {
             // nothing was approved, and the exact request is claimed again.
             return .claimAgain
         }
+        let approvedAt = ContinuousClock.now
         let moment = now()
         guard page.expiresAt > moment, request.expiresAt > moment else {
             failed(willAskAgain: true, at: moment)
@@ -2677,6 +2709,21 @@ final class HealthSyncCoordinator: ObservableObject {
             await stopLocal(unregister: false, expectedEpoch: token)
             return !cleanupPending
         }
+        // A send, the first included, is begun only with time left (before
+        // the proof's end less the margin, the request's deadline and the
+        // phone's own budget from the approval), the App in front and not
+        // gone to the background since, and this task not cancelled.
+        let backgroundedBefore = backgroundings
+        func timeLeft() -> Duration {
+            let moment = now()
+            let proof = Duration.seconds(page.expiresAt.timeIntervalSince(moment) - consentRetry.proofMargin)
+            let deadline = Duration.seconds(request.expiresAt.timeIntervalSince(moment))
+            let native = approvedAt.advanced(by: consentRetry.budget - .seconds(consentRetry.proofMargin)) - ContinuousClock.now
+            return min(proof, deadline, native)
+        }
+        func mayConsent() -> Bool {
+            !Task.isCancelled && hooks.isInFront() && backgroundings == backgroundedBefore && timeLeft() > .zero
+        }
         // 5. The consent journaled, then sent over the link while the proof,
         // the lease and the request are all still open.
         do {
@@ -2688,24 +2735,52 @@ final class HealthSyncCoordinator: ObservableObject {
             failed(willAskAgain: true)
             return .leave
         }
-        guard page.expiresAt > now() else {
-            _ = await undo()
-            failed(willAskAgain: true)
-            return .leave
+        // The same approval and body are sent again, by itself, only while
+        // nothing definite has been answered and everything that allowed a
+        // send still holds, checked right before each one and after each wait;
+        // whatever stops it falls back to the handling of the last answer.
+        var attempts = 0
+        var ambiguous = false
+        var answer = DeviceConsentOutcome.notSent
+        while true {
+            guard ownsConsent() else { return .leave }
+            guard mayConsent() else {
+                if attempts == 0 {
+                    _ = await undo()
+                    failed(willAskAgain: true)
+                    return .leave
+                }
+                break
+            }
+            attempts += 1
+            answer = await hooks.consent(page)
+            // A send that got no answer may have been applied, whatever comes after.
+            if answer == .unavailable { ambiguous = true }
+            guard ownsConsent() else { return .leave }
+            guard answer == .unavailable || answer == .notSentYet, attempts < consentRetry.maxAttempts else { break }
+            var pause = consentRetry.wait(afterAttempt: attempts)
+            if let floor = hooks.retryFloor() {
+                pause = max(pause, .seconds(max(0, floor.timeIntervalSince(now()))))
+            }
+            // Ends rather than waits past what is left.
+            guard pause < timeLeft() else { break }
+            try? await Task.sleep(for: pause)
         }
-        let answer = await hooks.consent(page)
-        guard ownsConsent() else { return .leave }
+        // An earlier send with no answer may have been applied, and a later
+        // refusal only describes its own attempt: the journal and the device
+        // stay for the re-claim, whatever else comes back.
+        if ambiguous, case .granted = answer {} else if ambiguous { return .leave }
         let grantID: String
         switch answer {
         case .granted(let grant):
             grantID = grant
         case .sourceChanged:
             return await undo() ? .claimAgain : .leave
-        case .notSent:
+        case .notSent, .notSentYet:
             _ = await undo()
             failed(willAskAgain: true)
             return .leave
-        case .linkChanged, .refused:
+        case .refused:
             _ = await undo()
             failed(willAskAgain: false)
             return .leave

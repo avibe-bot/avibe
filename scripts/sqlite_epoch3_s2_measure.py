@@ -10,7 +10,7 @@ or instance operations, network access, production paths or implicit retries.
 from __future__ import annotations
 
 import argparse
-from contextlib import closing
+from contextlib import ExitStack, closing, contextmanager
 import errno
 import json
 import os
@@ -222,11 +222,68 @@ def _prefill(root: Path, free_bytes: int, quota_bytes: int) -> Path:
     return path
 
 
+def _candidate_avibe_homes(home: Path) -> tuple[Path, ...]:
+    candidates: list[Path] = []
+    state_dir = home / "state"
+    if state_dir.is_symlink():
+        candidates.append(state_dir.resolve().parent)
+    avibe_dir = home / "avibe"
+    if avibe_dir.exists() or not candidates:
+        candidates.append(avibe_dir)
+    if not state_dir.is_symlink():
+        candidates.append(home)
+    seen: set[Path] = set()
+    unique: list[Path] = []
+    for path in candidates:
+        resolved = path.resolve()
+        if resolved not in seen:
+            seen.add(resolved)
+            unique.append(resolved)
+    return tuple(unique)
+
+
+@contextmanager
+def _require_offline_avibe_homes(home: Path, *, action: str):
+    """Hold runtime.offline_maintenance() for every Avibe home tied to ``home``."""
+    repo_root = str(ROOT)
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+    try:
+        from vibe import runtime
+    except Exception as exc:
+        raise RuntimeError(
+            f"Refusing to {action}: could not verify whether an Avibe service or Web UI "
+            f"is running against {home} ({exc}). Stop any Avibe service and Web UI "
+            f"using {home} first, then retry."
+        ) from exc
+
+    previous = os.environ.get("AVIBE_HOME")
+    try:
+        with ExitStack() as stack:
+            for avibe_home in _candidate_avibe_homes(home):
+                os.environ["AVIBE_HOME"] = str(avibe_home)
+                try:
+                    stack.enter_context(runtime.offline_maintenance())
+                except Exception as exc:
+                    raise RuntimeError(
+                        f"Refusing to {action}: could not confirm the Avibe service and Web UI "
+                        f"are stopped for {avibe_home} ({exc}). Stop the Avibe service and Web UI "
+                        f"using {avibe_home} first, then retry."
+                    ) from exc
+            yield
+    finally:
+        if previous is None:
+            os.environ.pop("AVIBE_HOME", None)
+        else:
+            os.environ["AVIBE_HOME"] = previous
+
+
 def _retire_database(home: Path) -> None:
     # Only exact, manifest-owned trial names are passed here; backups and all
     # durable evidence remain. A worker must have exited before this call.
-    for name in ("vibe.sqlite", "vibe.sqlite-wal", "vibe.sqlite-shm", "vibe.sqlite-journal"):
-        (home / "state" / name).unlink(missing_ok=True)
+    with _require_offline_avibe_homes(home, action=f"retire database under {home}"):
+        for name in ("vibe.sqlite", "vibe.sqlite-wal", "vibe.sqlite-shm", "vibe.sqlite-journal"):
+            (home / "state" / name).unlink(missing_ok=True)
 
 
 def _copy_predecessor(root: Path, name: str, receipt: dict) -> Path:

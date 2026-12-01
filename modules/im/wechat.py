@@ -29,6 +29,7 @@ from .base import (
 )
 from config.atomic_io import write_atomic
 from config.paths import get_state_dir
+from core.live_database_files import DatabaseReadDenied
 from vibe.i18n import t as i18n_t
 from vibe.proxy import resolve_proxy
 from modules.im import wechat_api as _wechat_api_mod
@@ -302,6 +303,8 @@ class _WeChatCDN:
                 file_path=file_path,
                 media_type=media_type,
             )
+        except DatabaseReadDenied:
+            raise
         except Exception as exc:
             logger.error("CDN upload error: %s", exc)
             return None
@@ -323,6 +326,8 @@ class _WeChatCDN:
                 to_user_id=to_user_id,
                 file_path=file_path,
             )
+        except DatabaseReadDenied:
+            raise
         except Exception as exc:
             logger.error("CDN image upload error: %s", exc)
             return None

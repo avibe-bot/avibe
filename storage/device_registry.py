@@ -715,6 +715,8 @@ def sign_out(binding, subject, *, owner, caller, device_id, now, lifetime, host_
             conn.execute(ext.delete().where(ext.c.session_id.in_(selected_ids)))
             conn.execute(sessions.delete().where(stmt.whereclause))
         prune(conn, now)
+    from vibe.account_signout_worker import notify_committed
+    notify_committed()
     if retired_channel_devices is not None:
         retired_channel_devices.update(row['device_id'] for row in retired)
     selection = {'open_source': open_source} if open_source is not None else {}

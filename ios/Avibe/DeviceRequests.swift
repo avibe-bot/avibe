@@ -359,15 +359,16 @@ enum DeviceConsentOutcome: Equatable {
     /// `409 source_changed`: the source the shown decision named is no
     /// longer current. The decision and approval are dropped.
     case sourceChanged
-    /// `409 link_changed`: a link admission changed; not the same as above.
-    case linkChanged
     /// Another definite refusal (the request is over or invisible, the
     /// approval unusable): nothing was consumed for this attempt.
     case refused
-    /// Definitely not applied: nothing was sent (a floor, no route, the link
-    /// or account not current), or the instance answered with a link-level
-    /// refusal or a retry floor (401/403/426/429/503) that consumed nothing.
+    /// Definitely not applied, and not to be sent again: nothing was sent
+    /// (the link or account not current, the proof or request ended), or the
+    /// instance refused the link (401/403/426).
     case notSent
+    /// Not applied for now, and may be sent again: nothing was sent under a
+    /// retry floor or without a route, or the instance answered 429/503.
+    case notSentYet
     /// Sent, and no answer to act on (a lost reply, a reply that is not a
     /// grant, a link or account that changed meanwhile): the instance may or
     /// may not have consumed the approval.
@@ -406,9 +407,18 @@ final class DeviceRequestLoop {
     /// upload's ACK): the receipt is kept and sent again later, without
     /// holding back the instance.
     static let pendingStates: Set<String> = ["waiting_for_device", "waiting_for_user"]
-    /// The result endpoint's definitive refusals: the request is invisible
-    /// to this link, or a different receipt already settled it.
-    static let resultRefusals: [Int: String] = [404: "request_not_found", 409: "receipt_conflict"]
+    /// The result endpoint's definitive refusals, by status: the request is
+    /// invisible to this link, a different receipt already settled it, or it
+    /// is already over with no receipt kept (410). None can ever be
+    /// accepted. (A typed `409 claim_mismatch` is not here: it proves only
+    /// that the lease the receipt was made under is not the request's now,
+    /// not that the request is settled; see `sendResult`.)
+    static let resultRefusals: [Int: Set<String>] = [
+        404: ["request_not_found"], 409: ["receipt_conflict"], 410: ["request_terminal"],
+    ]
+    /// Progress refusals that say only that the request is not (or no longer)
+    /// this lease's to report on: nothing is wrong with the link.
+    static let progressRefusals: Set<Int> = [404, 409, 410]
 
     private let links: DeviceLinkCoordinator
     private let client: DeviceChannelRequesting
@@ -670,17 +680,19 @@ final class DeviceRequestLoop {
         // no retry floor, a route, and the proof, the lease and the request
         // still open. Whatever fails here, nothing was sent.
         guard claim.operation == .healthConnect, isOpen(claim), notAfter > now() else { return .notSent }
-        if let wait = notBefore[link.instanceID]?.until, wait > now() { return .notSent }
+        if let wait = notBefore[link.instanceID]?.until, wait > now() { return .notSentYet }
         guard route(link.origin) != .unavailable else {
             backOff(link)
-            return .notSent
+            return .notSentYet
         }
         let sent = await exchangeDetailed(
             link, method: "POST", path: .consent,
             body: ["id": claim.id, "lease_token": claim.leaseToken, "metrics": metrics, "approval": approval],
             timeout: min(Self.shortTimeout, notAfter.timeIntervalSince(now()))
         )
-        guard let response = sent.response else { return sent.sent ? .unavailable : .notSent }
+        guard let response = sent.response else {
+            return sent.sent ? .unavailable : (sent.transient ? .notSentYet : .notSent)
+        }
         // An answer about a link or account that is no longer this claim's is
         // not applied to anything.
         guard isOpen(claim) else { return .unavailable }
@@ -695,9 +707,11 @@ final class DeviceRequestLoop {
         let typed = (response.body?["ok"] as? NSNumber).map { CFGetTypeID($0) == CFBooleanGetTypeID() && !$0.boolValue } == true
         switch response.status {
         case 409 where typed && response.errorCode == "source_changed": return .sourceChanged
-        case 409 where typed && response.errorCode == "link_changed": return .linkChanged
         case 404, 409, 410, 413, 422: return typed ? .refused : .unavailable
-        case 401, 403, 426, 429, 503:
+        case 429, 503:
+            handleFailure(link, response)
+            return .notSentYet
+        case 401, 403, 426:
             handleFailure(link, response)
             return .notSent
         default:
@@ -876,11 +890,18 @@ final class DeviceRequestLoop {
 
     fileprivate func sendProgress(_ claim: DeviceRequestClaim) async {
         guard links.isCurrent(claim.link) else { return }
-        _ = await send(
+        guard let response = await exchange(
             claim.link, method: "POST", path: .progress,
             body: ["id": claim.id, "lease_token": claim.leaseToken, "phase": "waiting_for_user"],
             timeout: Self.shortTimeout
-        )
+        ) else {
+            return
+        }
+        if (200..<300).contains(response.status) { return }
+        // A typed refusal of this request leaves the link alone; the request
+        // is left to its claim.
+        if response.typedErrorCode != nil, Self.progressRefusals.contains(response.status) { return }
+        handleFailure(claim.link, response)
     }
 
     fileprivate func settle(_ claim: DeviceRequestClaim, receipt: [String: Any]) async -> Bool {
@@ -896,6 +917,9 @@ final class DeviceRequestLoop {
         )
         do {
             var entries = try results.load()
+            // A receipt of the same lease is replaced; a receipt of another lease of
+            // the request stays: which lease is newer is never this App's guess,
+            // and each ends on its own definitive answer (see `sendResult`).
             entries.removeAll { $0.leaseKey == entry.leaseKey && $0.id == entry.id }
             entries.append(entry)
             try results.save(entries)
@@ -983,14 +1007,20 @@ final class DeviceRequestLoop {
 
     /// `.settled` when the instance settled it (a terminal `{state}`) or
     /// refused it for good in the protocol's own words (typed 404
-    /// invisible, 409 conflict); `.pending` when it accepted it and is still
-    /// at work; `.kept` for anything else.
+    /// invisible, 409 conflict, 410 over); `.pending` when it accepted it and
+    /// is still at work or answered a lease mismatch (kept, on its own floor);
+    /// `.kept` for anything else.
     private func sendResult(_ link: DeviceLinkUse, body: [String: Any]) async -> ResultAnswer {
         guard let response = await exchange(link, method: "POST", path: .result, body: body, timeout: Self.shortTimeout)
         else {
             return .kept
         }
         if (200..<300).contains(response.status) {
+            // Only the instance's `200` is its answer to a receipt.
+            guard response.status == 200 else {
+                backOff(link)
+                return .kept
+            }
             let state = response.body?["state"] as? String
             if let state, Self.resultStates.contains(state) { return .settled }
             if let state, Self.pendingStates.contains(state) { return .pending }
@@ -998,7 +1028,14 @@ final class DeviceRequestLoop {
             return .kept
         }
         let typed = (response.body?["ok"] as? NSNumber).map { CFGetTypeID($0) == CFBooleanGetTypeID() && !$0.boolValue } == true
-        if typed, let code = Self.resultRefusals[response.status], response.errorCode == code { return .settled }
+        if typed, let code = response.errorCode, Self.resultRefusals[response.status]?.contains(code) == true { return .settled }
+        // A lease mismatch (a typed 409 claim_mismatch): it settles nothing. The
+        // receipt is kept as it is (never re-keyed, the effect never repeated)
+        // on its own per-receipt floor, with no hold on the link. Another
+        // lease's receipt of the request changes nothing: a mismatch says the
+        // lease is not current, not that the other one is, so each receipt
+        // ends only on its own definitive answer.
+        if typed, response.status == 409, response.errorCode == "claim_mismatch" { return .pending }
         handleFailure(link, response)
         return .kept
     }
@@ -1131,13 +1168,14 @@ final class DeviceRequestLoop {
     private func exchangeDetailed(
         _ link: DeviceLinkUse, method: String, path: DeviceChannelPath, body: [String: Any]?,
         timeout: TimeInterval, confirming: Bool = false
-    ) async -> (response: DeviceChannelResponse?, sent: Bool) {
-        guard confirming ? links.isCurrentForConfirmation(link) : links.isCurrent(link) else { return (nil, false) }
-        if let wait = notBefore[link.instanceID]?.until, wait > now() { return (nil, false) }
+    ) async -> (response: DeviceChannelResponse?, sent: Bool, transient: Bool) {
+        guard confirming ? links.isCurrentForConfirmation(link) : links.isCurrent(link) else { return (nil, false, false) }
+        // Not sent for now (a floor, no route): it may be sent again later.
+        if let wait = notBefore[link.instanceID]?.until, wait > now() { return (nil, false, true) }
         let route = route(link.origin)
         guard route != .unavailable else {
             backOff(link)
-            return (nil, false)
+            return (nil, false, true)
         }
         let floor = notBefore[link.instanceID]?.version
         do {
@@ -1149,10 +1187,10 @@ final class DeviceRequestLoop {
                 failures[link.instanceID] = nil
                 notBefore[link.instanceID] = nil
             }
-            return (response, true)
+            return (response, true, false)
         } catch {
             if !Task.isCancelled { backOff(link) }
-            return (nil, true)
+            return (nil, true, false)
         }
     }
 

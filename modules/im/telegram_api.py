@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 from typing import Any, Optional
@@ -9,6 +10,7 @@ from typing import Any, Optional
 import aiohttp
 from aiohttp_socks import ProxyConnector
 
+from core.live_database_files import read_non_database_bytes
 from .download_target import open_download_target
 
 
@@ -211,5 +213,5 @@ async def send_multipart_file(
         else:
             form.add_field(key, str(value))
     path = Path(file_path)
-    form.add_field(field_name, path.read_bytes(), filename=path.name)
+    form.add_field(field_name, await asyncio.to_thread(read_non_database_bytes, path), filename=path.name)
     return await call_api(bot_token, method, form=form, proxy_url=proxy_url)

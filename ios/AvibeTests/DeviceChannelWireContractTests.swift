@@ -141,12 +141,12 @@ final class DeviceChannelWireContractTests: XCTestCase {
         "claim_health_connect", "claim_health_connect_replaces", "claim_health_refresh", "claim_empty",
         "progress", "result_schedule", "result_schedule_canceled_late", "result_health", "consent",
         "error_401_unknown_credential", "error_403_link_revoked", "error_404_request_not_found",
-        "error_409_receipt_conflict", "error_409_source_changed", "error_409_link_exists",
+        "error_409_receipt_conflict", "error_409_source_changed", "error_409_link_exists", "error_409_link_changed",
+        "error_409_claim_mismatch", "error_410_request_terminal_result", "error_410_request_terminal_stale_lease",
         "error_503_instance_eligibility_unavailable",
     ]
 
-    /// Files this test does not parse, each with why. No covering test in
-    /// this PR for any of them.
+    /// Files this test does not parse, each with why.
     private static let deferred: [String: String] = [
         "health_days_ack": "an entry point exists in HealthSyncTests (uploader.onComplete) but is not wired to the fixtures here; not covered in this PR",
         "health_days_history_ack": "same as health_days_ack (history stream); not covered in this PR",
@@ -154,10 +154,6 @@ final class DeviceChannelWireContractTests: XCTestCase {
         "push_alarm_create": "push parser is added by #4628",
         "push_alarm_cancel": "push parser is added by #4628",
         "push_health_connect": "push parser is added by #4628",
-        "error_409_link_changed": "redeem answers it as 'ineligible' until the wire-refusals PR gives it its own reason; tested there",
-        "error_409_claim_mismatch": "a result's lease mismatch is retained by the wire-refusals PR; tested there",
-        "error_410_request_terminal_stale_lease": "a stale lease on a terminal request: settled by the wire-refusals PR; tested there",
-        "error_410_request_terminal_result": "a terminal 410 on a result settles in the wire-refusals PR; tested there",
     ]
 
     func testEveryFixtureHasAnExpectation() throws {
@@ -197,6 +193,12 @@ final class DeviceChannelWireContractTests: XCTestCase {
         XCTAssertEqual(exists.path, try Self.wire("redeem").path)
         XCTAssertEqual(exists.status, 409)
         XCTAssertEqual(exists.channelResponse.errorCode, DeviceChannelErrorCode.linkExists)
+        // The link rotated between the code and the redeem: its own word, read
+        // through the real redeem by `DeviceLinkTests.testALinkChangedBetweenCodeAndRedeemIsNamed`.
+        let changed = try Self.wire("error_409_link_changed")
+        XCTAssertEqual(changed.path, exists.path)
+        XCTAssertEqual(changed.status, 409)
+        XCTAssertEqual(changed.channelResponse.errorCode, DeviceChannelErrorCode.linkChanged)
     }
 
     func testAnUngrantedManifestReplyConfirmsTheLinkWithNoGrant() async throws {
@@ -438,11 +440,44 @@ final class DeviceChannelWireContractTests: XCTestCase {
     }
 
     func testTheTypedRefusalsOfAResultSettleIt() async throws {
-        for name in ["error_404_request_not_found", "error_409_receipt_conflict"] {
-            let wire = try await settled(name, claim: "claim_alarm_create")
+        for (name, claimName) in [
+            ("error_404_request_not_found", "claim_alarm_create"), ("error_409_receipt_conflict", "claim_alarm_create"),
+            // Over, with no receipt kept: for a lease that is current and for one that is stale.
+            ("error_410_request_terminal_result", "claim_health_refresh"),
+            ("error_410_request_terminal_stale_lease", "claim_alarm_create"),
+        ] {
+            let wire = try await settled(name, claim: claimName)
             XCTAssertEqual(wire.path, try Self.wire("result_schedule").path, name)
             XCTAssertTrue(try results.load().isEmpty, name)
+            XCTAssertEqual(loop.failureCount(of: instance), 0, name)
+            XCTAssertEqual(loop.pendingResultRetries, 0, name)
         }
+    }
+
+    /// A lease mismatch is not settlement: the receipt is kept as it was made
+    /// (same lease, same body), without a hold on the link, on its own floor,
+    /// and the instance's later final word settles it.
+    func testALeaseMismatchOfAResultKeepsTheReceiptOnItsOwnFloor() async throws {
+        let wire = try await settled("error_409_claim_mismatch", claim: "claim_alarm_create")
+        let kept = try results.load()
+        XCTAssertEqual(kept.map(\.leaseToken), [wire.requestBody["lease_token"] as? String])
+        XCTAssertEqual(kept.map(\.id), [wire.requestBody["id"] as? String])
+        XCTAssertEqual(loop.failureCount(of: instance), 0, "no link-wide backoff")
+        XCTAssertEqual(loop.pendingResultRetries, 1, "its own floor")
+        // Within the floor it is not sent again.
+        let sent = channel.requests.filter { $0.path == .result }.count
+        for _ in 0..<3 { await loop.flushResults() }
+        XCTAssertEqual(channel.requests.filter { $0.path == .result }.count, sent)
+        // After it, it goes out as it was, and the recorded accepted reply settles it.
+        clock = clock.addingTimeInterval(120)
+        let accepted = try Self.wire("result_schedule")
+        channel.respond = { _ in accepted.channelResponse }
+        await loop.flushResults()
+        let resent = try XCTUnwrap(channel.requests.last { $0.path == .result })
+        XCTAssertTrue(NSDictionary(dictionary: resent.body ?? [:]).isEqual(to: wire.requestBody), "sent again as recorded")
+        XCTAssertTrue(try results.load().isEmpty)
+        XCTAssertEqual(loop.pendingResultRetries, 0)
+        XCTAssertEqual(loop.failureCount(of: instance), 0)
     }
 
     func testTheConsentReplyGrantsAndItsTypedRefusalIsTold() async throws {

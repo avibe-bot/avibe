@@ -1,4 +1,4 @@
-"""Descriptor-free admission for reads alongside this instance's SQLite connections."""
+"""Descriptor-free admission for file tools alongside this instance's SQLite connections."""
 from __future__ import annotations
 
 import errno
@@ -12,7 +12,11 @@ from config import paths
 Store = Literal['state', 'device']
 
 
-class LiveDatabaseRead(PermissionError):
+class DatabaseReadDenied(PermissionError):
+    """A selected path is protected or its protected identity cannot be established."""
+
+
+class LiveDatabaseRead(DatabaseReadDenied):
     def __init__(self, store: Store, path: Path):
         super().__init__(errno.EACCES, os.strerror(errno.EACCES), os.fspath(path))
         self.store = store
@@ -83,16 +87,27 @@ def require_non_database_file(path: str | Path, *, dir_fd: int | None = None) ->
     """Refuse before open: even closing an unread descriptor can cancel SQLite locks.
 
     This protects stable identities, while the checked name resolves to the same object
-    through open. It is not isolation from concurrent namespace changes. Never cache
+    through the open or mutation. It is not isolation from concurrent namespace changes. Never cache
     side-file identities: SQLite creates and retires them during normal operation.
-    For a dir_fd-relative copy the caller passes the single entry name it will open.
+    With dir_fd, pass the single entry name the caller will operate on.
     """
     selected = Path(path)
-    target = _stat(selected, dir_fd)
+    try:
+        target = _stat(selected, dir_fd)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise  # Link-only metadata retains its cyclic-symlink semantics.
+        raise DatabaseReadDenied(errno.EACCES, os.strerror(errno.EACCES), os.fspath(path)) from exc
     try:
         store = _protected_store(selected, target, dir_fd)
     except (OSError, RuntimeError) as exc:
         # A failed lookup isn't evidence that the protected inode doesn't exist.
-        raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), os.fspath(path)) from exc
+        raise DatabaseReadDenied(errno.EACCES, os.strerror(errno.EACCES), os.fspath(path)) from exc
     if store is not None:
         raise LiveDatabaseRead(store, selected)
+
+
+def read_non_database_bytes(path: str | Path) -> bytes:
+    selected = Path(path)
+    require_non_database_file(selected)
+    return selected.read_bytes()

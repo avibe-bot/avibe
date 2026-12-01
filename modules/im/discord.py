@@ -1,4 +1,5 @@
 import asyncio
+from core.live_database_files import require_non_database_file
 from modules.agents.catalog import NATIVE_CLI_BACKENDS, display_name_for_backend
 import io
 import json
@@ -824,16 +825,20 @@ class DiscordBot(BaseIMClient):
     ) -> str:
         """Upload a local file to the Discord conversation."""
 
-        async def _impl() -> str:
-            target = await self._resolve_target(context)
-            if target is None:
-                raise RuntimeError("Discord channel not found")
+        def open_attachment():
+            require_non_database_file(file_path)
+            return discord.File(file_path, filename=os.path.basename(file_path))
 
-            # Keep original extension for proper Discord preview handling.
-            filename = os.path.basename(file_path)
-            file_obj = discord.File(file_path, filename=filename)
-            message = await target.send(file=file_obj)
-            return str(message.id)
+        async def _impl() -> str:
+            file_obj = await asyncio.to_thread(open_attachment)
+            try:
+                target = await self._resolve_target(context)
+                if target is None:
+                    raise RuntimeError("Discord channel not found")
+                message = await target.send(file=file_obj)
+                return str(message.id)
+            finally:
+                file_obj.close()
 
         return await self._run_on_client_loop(_impl())
 
