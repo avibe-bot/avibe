@@ -8,6 +8,7 @@ import { Link } from 'react-router-dom';
 import { Check, Copy } from 'lucide-react';
 
 import { Badge } from '@/components/ui/badge';
+import { inlineMentionChipClassName } from '@/components/ui/badge-variants';
 import { ChatImage, LinkedImageContent, LinkedImageProvider } from '@/components/ui/chat-image';
 import { FileCard } from '@/components/ui/file-card';
 import { SecretRequestCard } from '@/components/ui/secret-request-card';
@@ -635,7 +636,7 @@ export const Markdown: React.FC<{
           return (
             <Badge
               variant={mention.kind === '@' ? 'success' : 'info'}
-              className="max-w-[min(16rem,100%)] py-[2px] align-[-0.18em] font-medium leading-none"
+              className={inlineMentionChipClassName}
             >
               <span className="min-w-0 truncate">{children}</span>
             </Badge>

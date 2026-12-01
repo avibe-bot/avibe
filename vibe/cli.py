@@ -8560,7 +8560,11 @@ def cmd_data_retention(args):
         if bool(getattr(args, "compact", False)):
             from vibe import runtime
 
-            maintenance.enter_context(runtime.offline_maintenance())
+            try:
+                maintenance.enter_context(runtime.offline_maintenance())
+            except runtime.OfflineMaintenanceUnavailable as exc:
+                print(f"{exc} To run retention online, omit --compact. No retention was performed.", file=sys.stderr)
+                return 1
         ensure_sqlite_state()
         should_run = bool(getattr(args, "run", False)) or bool(getattr(args, "compact", False))
         engine = create_sqlite_engine(read_only=not should_run)
@@ -14599,7 +14603,10 @@ def _doctor(*, deep: bool = False, language: str = "en"):
             label = display_name_for_backend(backend)
             if backend_config.enabled:
                 cli_path = backend_config.cli_path
-                detection = api.detect_cli(cli_path or backend, backend)
+                detection = api.detect_cli(
+                    cli_path or (api.default_cli_for_backend(backend) or backend),
+                    backend,
+                )
                 found_path = detection.get("path")
                 if detection.get("status") == "ok":
                     _add_doctor_item(
@@ -15052,7 +15059,7 @@ def _local_cli_installation_items(*, language: str = "en") -> list[dict]:
         # A successful package-manager exit only proves that its metadata was
         # written.  RECORD is the wheel-level evidence that every installed
         # file is still present and unchanged; this is what catches an
-        # interrupted dependency copy such as a half-written lark-oapi tree.
+        # interrupted dependency copy such as a half-written package tree.
         if any(site_packages.glob("*.dist-info")):
             integrity = verify_site_packages(site_packages)
             if integrity.ok:
@@ -15978,6 +15985,9 @@ def cmd_start(
     # A service failure recorded from here on belongs to this start.
     invoked_at = time.time()
     _guard_cli_default_state_migration()
+    if runtime.offline_maintenance_holds_service_lock():
+        print(runtime.MAINTENANCE_LOCK_HELD, file=sys.stderr)
+        return 1
     paths.ensure_data_dirs()
     config = _ensure_config()
     receipt_origin = None
@@ -16232,6 +16242,10 @@ def cmd_start(
         if isinstance(exc, runtime.DesktopRuntimeClaimRefused):
             _print_provenance_refusal("claim", exc)
             return 3
+        if isinstance(exc, runtime.ServiceAlreadyRunningError):
+            print(runtime.MAINTENANCE_LOCK_HELD if runtime.offline_maintenance_holds_service_lock() else str(exc),
+                  file=sys.stderr)
+            return 1
         raise
     if service_ready and not desktop_receipt:
         from vibe.install_generations import collect_install_generations
@@ -16533,7 +16547,12 @@ def cmd_stop(*, expect_runtime_id: str | None = None):
 
 
 def cmd_status():
-    _print_cli_payload("service_status", **json.loads(_render_status()))
+    from vibe.upgrade import blocked_upgrade_for_cli
+
+    status = json.loads(_render_status())
+    if blocked := blocked_upgrade_for_cli(__version__):
+        status["upgrade_result"] = blocked
+    _print_cli_payload("service_status", **status)
     return 0
 
 
@@ -18474,6 +18493,7 @@ def cmd_upgrade():
         activate_upgrade_candidate,
         activation_block_reason,
         atomic_upgrade_lock,
+        blocked_upgrade_for_cli,
         build_upgrade_plan,
         defer_upgrade_activation,
         discard_atomic_uv_install_generation,
@@ -18482,10 +18502,12 @@ def cmd_upgrade():
         get_safe_cwd,
         is_desktop_managed_runtime,
         launcher_is_current_process,
+        record_install_blocked_locked,
         record_install_locked,
         restart_is_pending,
         should_skip_show_runtime_prepare,
         upgrade_download_help,
+        upgrade_result,
         verify_upgrade_candidate,
     )
 
@@ -18493,6 +18515,9 @@ def cmd_upgrade():
     if is_desktop_managed_runtime():
         print("This Runtime is managed by the Avibe desktop app. Update the app to update Avibe.")
         return 0
+    if blocked := blocked_upgrade_for_cli(__version__):
+        _emit_upgrade_advisory(json.dumps(blocked))
+        return 2
     print("Checking for updates...")
 
     info = get_latest_version()
@@ -18605,10 +18630,12 @@ def cmd_upgrade():
                     )
                 except Exception as exc:
                     restart_error = exc
+                    record_install_blocked_locked()
         if result.returncode == 0:
             if not deferred_activation and restart is None and restart_error is None:
                 _prepare_show_runtime_after_install(current_vibe_path)
-            print("\033[32mUpgrade successful!\033[0m")
+            if restart_error is None:
+                print("\033[32mUpgrade successful!\033[0m")
             if activation_postcommit_error:
                 _emit_upgrade_advisory(
                     f"Upgrade activated the new version, but post-activation cleanup reported: "
@@ -18628,11 +18655,7 @@ def cmd_upgrade():
                     print("Restart will be scheduled by the activation helper.")
                 return 0
             if restart_error is not None:
-                _emit_upgrade_advisory(
-                    "\033[33mUpgrade installed, but restart scheduling failed.\033[0m\n"
-                    f"Restart error: {restart_error}\n"
-                    "Run `vibe restart` to use the new version."
-                )
+                _emit_upgrade_advisory(json.dumps(upgrade_result("installed_restart_blocked", info.get("latest"), __version__)))
                 return 2
             if restart is not None:
                 print("Restart scheduled to use the new version.")
@@ -18651,11 +18674,7 @@ def cmd_upgrade():
         if plan.activation is not None and not activation_committed:
             discard_atomic_uv_install_generation(plan.activation.candidate_launcher)
         if restart_error is not None:
-            _emit_upgrade_advisory(
-                "\033[33mUpgrade installed, but restart scheduling failed.\033[0m\n"
-                f"Restart error: {restart_error}\n"
-                "Run `vibe restart` to use the new version."
-            )
+            _emit_upgrade_advisory(json.dumps(upgrade_result("installed_restart_blocked", info.get("latest"), __version__)))
             return 2
         if activation_committed:
             _emit_upgrade_advisory(
@@ -19397,8 +19416,12 @@ def _generation_downgrade_blocks(command: str | None, *, allow_downgrade: bool =
 
 def _cmd_restart_with_delay(delay_seconds: float) -> int:
     # Checked again by the restart job, which acts on whatever runs by then.
+    from vibe import runtime
     from vibe.restart_supervisor import schedule_restart
 
+    if runtime.offline_maintenance_holds_service_lock():
+        print(runtime.MAINTENANCE_LOCK_HELD, file=sys.stderr)
+        return 1
     if _desktop_provenance_refused("restart"):
         return 3
     if delay_seconds > 0:
@@ -22308,6 +22331,12 @@ def main():
         except Exception:
             status = 1  # even missing handles or an authority-resolution error has no diagnostic body
         sys.exit(status)
+    if argv[:1] == ["mobile"]:
+        # The whole namespace concerns Health. A refused account gets the same
+        # answer even for malformed leaf arguments; admitted callers keep argparse.
+        from vibe.cli_mobile import dispatch_health_cli
+
+        sys.exit(dispatch_health_cli(argv))
     cache_running_vibe_path()
     if not (argv and argv[0] in (*_INTERNAL_ACTIVATION_COMMANDS, "mcp", "mcp-add", "mcp-discover")):
         parser = build_parser()

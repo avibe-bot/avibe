@@ -12,6 +12,13 @@ from storage.mobile_store import MobileStore, mobile_store_path, publish_mobile_
 logger = logging.getLogger(__name__)
 
 
+class LiveOwnerUnavailable(MobileError):
+    """Typed permissions-backend outage. Same public refusal as released Health."""
+
+    def __init__(self):
+        super().__init__('instance_eligibility_unavailable', 503, details={'reason': 'cloud_unavailable'})
+
+
 def live_owner(config=None):
     """Fetch owner authority without opening private Health storage."""
     from config.v2_config import V2Config
@@ -25,8 +32,16 @@ def live_owner(config=None):
         if reset_in_progress() or cloud.runtime_credentials() is None:
             raise owner_unavailable("cloud_unavailable")
         result = permissions.get_current_permissions(config)
+    except permissions.PermissionsUnavailableError:
+        raise LiveOwnerUnavailable() from None
+    except permissions.PermissionsBackendError as exc:
+        if permissions.is_backend_unavailable_status(exc.status):
+            raise LiveOwnerUnavailable() from None
+        raise owner_unavailable('cloud_unavailable') from None
     except (permissions.PermissionsError, FileNotFoundError, OSError, ValueError):
         raise owner_unavailable("cloud_unavailable") from None
+    if result.source == 'cache':  # permissions returns cached data only for an unavailable backend
+        raise LiveOwnerUnavailable()
     if result.source != "live":
         raise owner_unavailable("cloud_unavailable")
     instance = result.projection["instance"]
@@ -46,6 +61,15 @@ def live_owner(config=None):
 
 
 def current_identity(store: MobileStore, *, retire=True, service_sweep=False) -> dict:
+    return _checked_identity(store, retire=retire, service_sweep=service_sweep)[0]
+
+
+def refresh_health_owner(store: MobileStore) -> bool:
+    """Return this sweep's publication outcome, never infer it from an older slot."""
+    return _checked_identity(store, retire=True, service_sweep=True)[1]
+
+
+def _checked_identity(store, *, retire, service_sweep):
     """Only live owner proof can migrate or retire an enrollment."""
     from config.v2_config import V2Config, config_file_lock
     from vibe.account_session_revoke import pairing_epoch
@@ -62,6 +86,31 @@ def current_identity(store: MobileStore, *, retire=True, service_sweep=False) ->
     if service_sweep:
         from storage import mobile_read_proof
         reservation = mobile_read_proof.reserve(store, config, observed)
+    from core import device_channel_release
+    channel = device_channel_release.SHIPS_V1
+    if channel:
+        from core.handlers import devices
+        from storage import device_channel_registry as registry, device_health_retirement as retirement
+        from sqlalchemy import select
+        from vibe.connection_settings import suspend_elapsed
+        binding = device_binding(config)
+        instance = config.remote_access.vibe_cloud.instance_id
+        obs = registry.observations.c
+        observed_key = select(obs.applied).where(obs.binding == binding, obs.instance_id == instance)
+        if reservation:
+            ticket = reservation.ticket
+        else:
+            # Participate in an existing observation sequence even when there
+            # is no optional witness. An untouched legacy root stays unindexed.
+            with config_file_lock(), devices._preflight_read() as reg:
+                participates = reg.scalar(observed_key) is not None
+            if participates:
+                with retirement.writer() as reg:
+                    ticket = registry.reserve_observation(reg,binding,instance)
+            else:
+                ticket = None
+        started = suspend_elapsed()
+    published = False
     identity = live_owner(config)
     # External I/O never owns local locks. Preserve both epoch and enrollment fences.
     with config_file_lock():
@@ -69,34 +118,53 @@ def current_identity(store: MobileStore, *, retire=True, service_sweep=False) ->
         if (reset_in_progress() or current.remote_access.vibe_cloud.runtime_credentials() is None
                 or pairing_epoch(current) != pairing_epoch(config) or device_binding(current) != device_binding(config)):
             raise owner_unavailable("cloud_unavailable")
-        kwargs = dict(instance=identity["id"], owner=identity["owner"], owner_subject=identity["owner_subject"],
-                      expected_device=observed["id"] if observed else None, retire=retire)
-        if identity["owner_subject"] is not None:
+        if channel and ticket is not None:
+            if not identity['owner_subject']:
+                raise owner_unavailable('cloud_unavailable')
+            owner = registry.Owner(binding, instance, identity['owner_subject'], pairing_epoch(current))
+            with retirement.writer() as reg:
+                accepted = registry.observe(reg, owner, ticket, int(time.time()))
+            if not accepted or not 0 <= suspend_elapsed()-started < 180:
+                raise owner_unavailable('cloud_unavailable')
+            if reservation:
+                from storage.device_link_read_proof import publish_base
+                published = bool(publish_base(reservation,identity,already_observed=True))
+        if identity['owner_subject'] is not None or channel:
             from storage.db import get_cached_sqlite_engine
             from storage.importer import ensure_sqlite_state
-            from storage.models import device_health_links
-            from sqlalchemy import select
             ensure_sqlite_state()
             with get_cached_sqlite_engine().begin() as conn:
                 conn.exec_driver_sql("BEGIN IMMEDIATE")
-                def proof_for(column, value):
-                    # The private transaction asks only for exact live migration candidates.
-                    return conn.execute(select(device_health_links).where(
-                        device_health_links.c.binding == device_binding(current),
-                        device_health_links.c[column] == value)).mappings().first()
-                try:
-                    store.retire_other_identities(**kwargs, proof_for=proof_for)
-                except MobileError as error:
-                    if (error.details or {}).get('reason') == 'legacy_owner_unproven':
-                        from storage.mobile_read_proof import invalidate_device_locked
-                        if observed:
-                            invalidate_device_locked(observed['id'])
-                    raise
+                if channel and (retirement.pending(conn) is not None or not 0 <= suspend_elapsed()-started < 180
+                        or (ticket is None and conn.scalar(observed_key) is not None)
+                        or (ticket is not None and not registry.observation_current(conn,owner,ticket))):
+                    raise owner_unavailable('cloud_unavailable')
+                reconcile_live_owner(store, identity, observed, retire, conn, device_binding(current))
         else:
-            store.retire_other_identities(**kwargs)
+            reconcile_live_owner(store, identity, observed, retire, None, None)
         if reservation:
             mobile_read_proof.publish(store, reservation, identity)
-    return identity
+    return identity, published
+
+
+def reconcile_live_owner(store, identity, observed, retire, conn, binding):
+    """Apply an already verified identity under the caller's config and registry fences."""
+    from sqlalchemy import select
+    from storage.models import device_health_links
+
+    def proof_for(column, value):
+        return conn.execute(select(device_health_links).where(
+            device_health_links.c.binding == binding, device_health_links.c[column] == value)).mappings().first()
+
+    try:
+        store.retire_other_identities(instance=identity['id'], owner=identity['owner'], owner_subject=identity['owner_subject'],
+                                     expected_device=observed['id'] if observed else None, retire=retire,
+                                     proof_for=proof_for if identity['owner_subject'] is not None else None)
+    except MobileError as exc:
+        if observed and (exc.details or {}).get('reason') == 'legacy_owner_unproven':
+            from storage.mobile_read_proof import invalidate_device_locked
+            invalidate_device_locked(observed['id'])
+        raise
 
 
 def context_is_owner(context, identity):

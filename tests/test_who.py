@@ -587,8 +587,8 @@ def test_hard_delete_reclaims_own_line_but_archive_retains_it(db):
 @pytest.mark.no_sqlite_template
 def test_who_migration_preserves_previous_writer_and_downgrades(tmp_path):
     path = tmp_path / "state.sqlite"
-    old = "20261129_0102"
-    head = "20261130_0103"
+    old = "20261130_0104"
+    head = "20261201_0105"
     migrations.run_migrations(path, revision=old)
     migrations.run_migrations(path, revision=head)
     with sqlite3.connect(path) as db:
@@ -598,6 +598,11 @@ def test_who_migration_preserves_previous_writer_and_downgrades(tmp_path):
         )
         assert not db.execute("SELECT * FROM session_who_lines").fetchall()
         db.execute("INSERT INTO session_who_lines VALUES('old','Checking','now')")
+    # Replay the DDL over the populated schema, as after a previous writer.
+    command.stamp(migrations.alembic_config(path), old)
+    migrations.run_migrations(path, revision=head)
+    with sqlite3.connect(path) as db:
+        assert db.execute("SELECT * FROM session_who_lines").fetchall() == [("old", "Checking", "now")]
     command.downgrade(migrations.alembic_config(path), old)
     with sqlite3.connect(path) as db:
         assert db.execute("SELECT id FROM agent_sessions").fetchone() == ("old",)

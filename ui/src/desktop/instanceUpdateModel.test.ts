@@ -164,6 +164,52 @@ describe('a desktop-managed instance', () => {
     expect(ended.model?.status).toMatchObject({ kind: 'update-failed', retry: true });
     expect(ended).toMatchObject({ target: '3.2.7', canUpdate: true, busy: false });
   });
+
+  it.each([true, false])('shows a host-started install as busy through restart outage and reconciles on recovery (can_manage=%s)', (can_manage) => {
+    // Starts idle with a stale failed remote receipt and a stale failed shell install request.
+    const staleFailed = { ...takesAll, remote_request: receipt('failed') };
+    const idle = instanceSection(state({ can_manage, snapshot: staleFailed }), NOW);
+    expect(idle.busy).toBe(false);
+    expect(idle.canUpdate).toBe(can_manage);
+
+    // Host starts updating locally: live `install` beats the old offer, failed receipt, and failed shell request.
+    const installingSnap = { ...staleFailed, install: { phase: 'installing' as const, target: '3.2.7', started_at: AT } };
+    const installing = instanceSection(state({
+      can_manage,
+      snapshot: installingSnap,
+      request: sent('failed', false),
+    }), NOW);
+    expect(installing.model?.status).toEqual({ kind: 'installing' });
+    expect(installing).toMatchObject({ canUpdate: false, canCheck: false, canSet: { prereleases: false, autoUpdate: false }, busy: true });
+
+    // Host drops offline while last snapshot said `installing` or `restarting`: shows restarting within 120 s.
+    const outageInstalling = instanceSection(state({ can_manage, status: 'unreachable', snapshot: installingSnap }), NOW);
+    expect(outageInstalling.model?.status).toEqual({ kind: 'restarting' });
+    expect(outageInstalling).toMatchObject({ canUpdate: false, canCheck: false, canSet: { prereleases: false, autoUpdate: false }, busy: true });
+
+    const restartingSnap = { ...staleFailed, install: { phase: 'restarting' as const, target: '3.2.7', started_at: AT } };
+    const outage = instanceSection(state({ can_manage, status: 'unreachable', snapshot: restartingSnap }), NOW);
+    expect(outage.model?.status).toEqual({ kind: 'restarting' });
+    expect(outage).toMatchObject({ canUpdate: false, canCheck: false, canSet: { prereleases: false, autoUpdate: false }, busy: true });
+
+    // Past the 120 s reconnect cap (agreeing with the bottom-row chip), shows timeout with busy false so
+    // the header check can refresh, while keeping mutating controls disabled while unreachable.
+    const timedOut = instanceSection(state({ can_manage, status: 'unreachable', snapshot: restartingSnap }), Date.parse(AT) + 125_000);
+    expect(timedOut.model?.status).toEqual({ kind: 'update-failed', reason: 'timeout' });
+    expect(timedOut).toMatchObject({ busy: false, canUpdate: false, canCheck: false, canSet: { prereleases: false, autoUpdate: false } });
+
+    // Past the 30 min window, an unanswered host becomes a lost connection.
+    expect(instanceSection(state({ can_manage, status: 'unreachable', snapshot: restartingSnap }), Date.parse(AT) + 31 * 60_000))
+      .toMatchObject({ model: null, busy: false, canUpdate: false, canCheck: false });
+
+    // On recovery at the new version, the section is free and shows current.
+    const recovered = instanceSection(state({
+      can_manage,
+      snapshot: { ...takesAll, current: '3.2.7', desktop_version: '3.2.7', latest: '3.2.7', has_update: false, phase: 'current', install: null },
+    }), NOW);
+    expect(recovered.model?.status).toEqual({ kind: 'current' });
+    expect(recovered).toMatchObject({ busy: false, canUpdate: false, canCheck: can_manage });
+  });
 });
 
 // The section offers an action exactly when the shell would take it, on the shell's own word (`following`).
@@ -179,6 +225,8 @@ describe('every combination of what the shell can report', () => {
     { current: '3.2.8rc4', latest: '3.2.8rc5', has_update: true, error: null },
     { current: '3.2.8rc2', latest: '3.2.8rc5', has_update: true, error: null },
     host,
+    { ...host, install: { phase: 'installing', target: '3.2.8rc4', started_at: AT } },
+    { ...host, install: { phase: 'restarting', target: '3.2.8rc4', started_at: AT }, remote_request: receipt('failed') },
     ...(['checking', 'awaiting_host', 'downloading', 'restarting', 'completed', 'failed', 'declined', 'expired'] as const)
       .map((phase) => ({ ...host, remote_request: receipt(phase) })),
     { ...host, current: '3.2.8rc4', desktop_version: '3.2.8rc4', has_update: false, phase: 'current' as const, remote_request: receipt('completed') },
@@ -196,7 +244,7 @@ describe('every combination of what the shell can report', () => {
   ];
   const cases = snapshots.flatMap((snapshot) => requests.flatMap((request) =>
     (['ready', 'unreachable'] as const).flatMap((status) => [true, false].flatMap((can_manage) =>
-      [1, 31].map((minutes) => ({ snapshot, request, status, can_manage, minutes }))))));
+      [1, 3, 31].map((minutes) => ({ snapshot, request, status, can_manage, minutes }))))));
   const running = (snapshot: Snapshot) => Boolean(snapshot.install)
     || Boolean(snapshot.remote_request && !['completed', 'failed', 'declined', 'expired'].includes(snapshot.remote_request.phase))
     || (snapshot.remote_request?.phase === 'completed' && snapshot.current !== snapshot.remote_request.target);

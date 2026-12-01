@@ -855,7 +855,11 @@ Product packages do not use this resolver: they verify, install, and directly
 launch their embedded Runtime. That Runtime receives
 `AVIBE_DESKTOP_MANAGED_RUNTIME=1`, so package checks and in-place `uv`/`pip`
 upgrades are disabled; updates are delivered by replacing the signed desktop
-application while user data remains untouched.
+application while user data remains untouched. For a host-started install the
+managed Runtime's `/api/version` reports `install` from download to relaunch.
+A second update request during that install gets `409 update_in_progress`;
+it does not queue another installer. Requests actually started through the
+Runtime still use their own `remote_request` receipts.
 
 The packaged Runtime also receives immutable Node/npm paths and a separate
 app-private backend root. Backend installation invokes npm as

@@ -137,6 +137,7 @@ export type DesktopClientView = typeof DESKTOP_CLIENT_VIEWS[number];
 export const DESKTOP_CLAIM_VIEW = 'claim';
 declare global {
   interface Window {
+    __AVIBE_ACCOUNT_PRESENTATION_READY__?: () => void;
     readonly __AVIBE_DESKTOP_CLIENT_VERSION__?: number;
     readonly __AVIBE_DESKTOP_CLIENT_STATE__?: DesktopClientProjection | DesktopClientState;
   }
@@ -177,6 +178,12 @@ export function presentDesktopClient(view: DesktopClientView | 'updates', presen
   window.location.assign(query ? `avibe://desktop/${view}?${query}`
     : view === 'updates' ? 'avibe://updates' : `avibe://desktop/${view}`);
   return true;
+}
+
+/** Only the native Account document installs this callback. It reports listener
+ * installation, never an account action, generation, or navigation approval. */
+export function accountPresentationReady(): void {
+  if (hasDesktopClient()) window.__AVIBE_ACCOUNT_PRESENTATION_READY__?.();
 }
 
 /** Normalize absent metadata from older shells without inferring identity or ownership. */

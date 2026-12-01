@@ -5,12 +5,13 @@ import {
   type VersionInfo,
   type UpgradeResult,
 } from '../context/ApiContext';
-import { AlertCircle, GitCommitHorizontal } from 'lucide-react';
+import { AlertCircle, GitCommitHorizontal, RefreshCw } from 'lucide-react';
 import { mobileHeaderPopoverClassName } from './ui/badge-variants';
 import { VersionChip } from './VersionChip';
 import { cn } from '@/lib/utils';
 import { setConfigField } from '@/lib/configMutations';
 import { scheduleUpgradeReload } from '../lib/upgradeReload';
+import { reportNativePageReloadReason } from '../lib/native';
 import {
   DESKTOP_OPEN_UPDATES_EVENT,
   desktopUpdateShellActions,
@@ -26,9 +27,15 @@ import { useInstanceAuthorization } from '../context/InstanceAuthorizationContex
 import type { PanelModels, UpdatePanelActions } from './update/UpdatePanel';
 import { lazyPage } from '../lib/lazyPage';
 import type { UpdatePanelModel } from './update/updatePanelModel';
-import { keepCheckedOffer, normalizeVersion, remoteRequestSettled } from './update/versions';
+import { installRunning, keepCheckedOffer, normalizeVersion, remoteRequestSettled } from './update/versions';
 import { useAcceptedInstall } from './update/useAcceptedInstall';
-import { useFollowInstall, useReadOnReturn } from './update/useFollowInstall';
+import {
+  REFRESH_MIN_INTERVAL_MS,
+  useCoalescedVersionRead,
+  useFollowInstall,
+  useManagedIdlePoll,
+  useReadOnReturn,
+} from './update/useFollowInstall';
 import { useDesktopClientProjection, usePresentDesktopClient } from '../desktop/useDesktopClient';
 import { InstanceVersionChip } from '../desktop/InstanceVersionChip';
 
@@ -174,15 +181,29 @@ export const VersionBadge: React.FC<{
     }
   };
 
+  const lastReadAtRef = React.useRef(0);
+  const resetOutageRef = React.useRef(() => {});
   // A check or setting change asked of a desktop-managed host: its receipt arrives in the version snapshot.
   const [controlRequestId, setControlRequestId] = React.useState<string | null>(null);
   // A settled install receipt ends any wait for the host, however the snapshot was read.
-  const reconcileInstall = (info: VersionInfo) => {
+  const reconcileInstall = React.useCallback((info: VersionInfo) => {
     if (remoteRequestSettled(info.remote_request, info.current)) {
       setRemoteUpdateTimedOut(false);
       setRemoteDisconnected(false);
     }
-  };
+  }, []);
+  const applyVersionRead = React.useCallback((info: VersionInfo) => {
+    lastReadAtRef.current = Date.now();
+    resetOutageRef.current();
+    setVersionInfo(info);
+    setVersionLoadFailed(false);
+    reconcileInstall(info);
+    if (info.install) {
+      setRemoteRequestError(null);
+      setRemoteUpdateTimedOut(false);
+      setRemoteDisconnected(false);
+    }
+  }, [reconcileInstall]);
   const failControl = (
     action: 'check' | 'prereleases' | 'auto_update',
     enabled: boolean | undefined,
@@ -219,10 +240,11 @@ export const VersionBadge: React.FC<{
       const result = await api.requestUpdateControl(action, enabled);
       if (!result.ok) {
         failControl(action, enabled, result.error, restore);
+        if (result.error === 'update_in_progress') void checkVersion(true);
         return;
       }
       if (result.snapshot) {
-        setVersionInfo(result.snapshot);
+        applyVersionRead(result.snapshot);
         return;
       }
       if (result.request_id) {
@@ -249,8 +271,7 @@ export const VersionBadge: React.FC<{
       try {
         const fresh = await api.getVersion({ cache: false, background: true });
         if (stopped) return;
-        setVersionInfo(fresh);
-        reconcileInstall(fresh);
+        applyVersionRead(fresh);
         const receipt = fresh.control_request;
         if (receipt?.request_id !== followedControlId || receipt.phase !== 'checking') {
           setControlRequestId(null);
@@ -409,10 +430,8 @@ export const VersionBadge: React.FC<{
         : undefined;
       if (checked) setCheckedOffer(checked);
       const info = checked ?? await api.getVersion(rereadVersion || nativeStateAvailable ? { cache: false } : undefined);
-      setVersionInfo(info);
-      setVersionLoadFailed(false);
+      applyVersionRead(info);
       setCheckedAt(new Date().toISOString());
-      reconcileInstall(info);
     } catch (e) {
       console.error('Failed to check version:', e);
       setVersionLoadFailed(true);
@@ -528,7 +547,10 @@ export const VersionBadge: React.FC<{
         setUpgradeResult(result);
         if (result.ok && result.restarting) {
           setRestarting(true);
-          scheduleUpgradeReload(() => window.location.reload());
+          scheduleUpgradeReload(() => {
+            reportNativePageReloadReason('upgrade_reload');
+            window.location.reload();
+          });
         } else if (result.ok) {
           void checkVersion(true);
         }
@@ -570,10 +592,12 @@ export const VersionBadge: React.FC<{
     }
   };
 
+  const isRemoteInDesktopClient = client?.connection.committed.kind === 'remote';
   const isDesktopManaged = inDesktopShell || versionInfo?.managed_by === 'desktop';
   const standaloneManager = Boolean(versionInfo) && !isDesktopManaged && capabilities.can_manage_instance;
-  const remoteDesktopWeb = isDesktopManaged && !inDesktopShell && desktopUpdaterStatus === 'unavailable';
+  const remoteDesktopWeb = isDesktopManaged && !inDesktopShell && !isRemoteInDesktopClient && desktopUpdaterStatus === 'unavailable';
   const canRequestRemoteUpdate = remoteDesktopWeb && capabilities.can_manage_instance;
+  const hostInstall = versionInfo?.install ?? null;
   const remoteRequest = versionInfo?.remote_request ?? null;
   const remoteRequestActive = Boolean(remoteRequest && !TERMINAL_REMOTE_PHASES.includes(remoteRequest.phase));
   const remoteCompleted = remoteRequest?.phase === 'completed' && remoteRequestSettled(remoteRequest, versionInfo?.current ?? '');
@@ -585,7 +609,7 @@ export const VersionBadge: React.FC<{
   const refreshBlockedByRemoteRequest = nativeUpdateStateAvailable
     ? Boolean(desktopUpdateState?.remoteRequest
       && !TERMINAL_REMOTE_PHASES.includes(desktopUpdateState.remoteRequest.phase))
-    : remoteRequestActive && !remoteUpdateTimedOut;
+    : !hostInstall && remoteRequestActive && !remoteUpdateTimedOut;
   // A desktop-managed Runtime relays the desktop app's own conclusion. The
   // shell also exposes its in-memory state so a fresh native check lights the
   // badge before the Runtime's status file has been reread.
@@ -641,18 +665,54 @@ export const VersionBadge: React.FC<{
     }
   };
 
-  // A standalone Runtime's install this page did not start (another page, the CLI, the automatic update):
-  // shown as running, and followed to its end.
-  const { running: followingInstall, receive: receiveVersion } = useFollowInstall(versionInfo, setVersionInfo, !isDesktopManaged && !upgrading && !restarting);
-  // An install may have started since this page last read the version: it reads again, quietly, when its
-  // window comes back to the front.
-  const standalone = Boolean(versionInfo) && !isDesktopManaged;
-  useReadOnReturn(standalone && !upgrading && !restarting, React.useCallback(() => {
-    void api.getVersion({ cache: false, background: true }).then(receiveVersion).catch(() => undefined);
-  }, [api, receiveVersion]));
-
   const requestSettled = remoteRequestSettled(remoteRequest, versionInfo?.current ?? '');
-  const remoteRequestId = remoteDesktopWeb && !requestSettled ? remoteRequest?.request_id : undefined;
+  const remoteRequestId = remoteDesktopWeb && !hostInstall && !requestSettled ? remoteRequest?.request_id : undefined;
+  const trackingRemoteRequest = Boolean(remoteRequestId) && !remoteUpdateTimedOut;
+  const standalone = Boolean(versionInfo) && !isDesktopManaged;
+  const managedObserver = Boolean(versionInfo) && remoteDesktopWeb && !upgrading && !restarting;
+
+  // An install this page did not start (standalone CLI/web/auto-update, or a desktop-managed host's
+  // own local/auto install): shown as running and followed to its end, without duplicating remote-receipt polling.
+  const followEnabled = (standalone && !upgrading && !restarting)
+    || (managedObserver && !remoteRequestId && Boolean(hostInstall));
+  const {
+    running: followingInstall,
+    timedOut: followTimedOut,
+    disconnected: followDisconnected,
+    receive: receiveVersion,
+    resetOutage,
+  } = useFollowInstall(versionInfo, applyVersionRead, followEnabled);
+  React.useEffect(() => {
+    resetOutageRef.current = resetOutage;
+  }, [resetOutage]);
+  const readCoalescedVersion = useCoalescedVersionRead();
+  const readBackgroundVersion = React.useCallback(() => (
+    readCoalescedVersion().then((fresh) => {
+      lastReadAtRef.current = Date.now();
+      receiveVersion(fresh);
+    }).catch(() => undefined)
+  ), [readCoalescedVersion, receiveVersion]);
+  // An install may have started since this page last read the version: read again quietly on focus/return.
+  useReadOnReturn(
+    (standalone || managedObserver) && !upgrading && !restarting && !trackingRemoteRequest && !followedControlId && !checking,
+    readBackgroundVersion,
+  );
+  // Opening the popover on a desktop-managed host rereads `/api/version` (never POST check) unless fresh.
+  const prevPopupOpenRef = React.useRef(false);
+  React.useEffect(() => {
+    const opened = isPopupOpen && !prevPopupOpenRef.current;
+    prevPopupOpenRef.current = isPopupOpen;
+    if (!opened || !managedObserver || checking || remoteRequesting || trackingRemoteRequest || followedControlId) return;
+    if (document.visibilityState !== 'visible' || Date.now() - lastReadAtRef.current < REFRESH_MIN_INTERVAL_MS) return;
+    void readBackgroundVersion();
+  }, [isPopupOpen, managedObserver, checking, remoteRequesting, trackingRemoteRequest, followedControlId, readBackgroundVersion]);
+  // Modest foreground poll for a desktop-managed host: discovers host installs without a click and keeps
+  // a recovery read going after a follow timeout while the page stays in front.
+  useManagedIdlePoll(
+    managedObserver && !followingInstall && !trackingRemoteRequest && !remoteRequesting && !followedControlId && !checking,
+    readBackgroundVersion,
+  );
+
   React.useEffect(() => {
     if (!remoteRequestId) return;
     let stopped = false;
@@ -683,6 +743,12 @@ export const VersionBadge: React.FC<{
       try {
         const fresh = await api.getVersion({ cache: false, background: true, signal: controller.signal });
         if (stopped) return;
+        lastReadAtRef.current = Date.now();
+        if (fresh.install) {
+          applyVersionRead(fresh);
+          stop();
+          return;
+        }
         const receipt = fresh.remote_request;
         // A missing/replaced receipt cannot prove this request completed.
         if (receipt?.request_id === remoteRequestId) {
@@ -717,7 +783,7 @@ export const VersionBadge: React.FC<{
     };
     void poll();
     return stop;
-  }, [api, remoteRequestId]);
+  }, [api, applyVersionRead, remoteRequestId]);
 
   // One panel for every owner (ui/design: update/panel): the desktop app's own
   // updater, a desktop-managed host as its Runtime relays it, or a standalone Runtime.
@@ -741,7 +807,8 @@ export const VersionBadge: React.FC<{
           requesting: remoteRequesting,
           error: remoteRequestError,
           timedOut: remoteUpdateTimedOut,
-          disconnected: remoteDisconnected,
+          disconnected: remoteDisconnected || (Boolean(hostInstall) && followDisconnected),
+          installTimedOut: followTimedOut,
         }, inDesktopShell ? 'this-desktop' : 'host-desktop')
         : modelFromRuntime(versionInfo!, {
           checking,
@@ -766,13 +833,15 @@ export const VersionBadge: React.FC<{
     setUpgradeResult(null);
     setRemoteRequestError(null);
     nativeInstall.reset();
+    resetOutage();
     void checkVersion(true);
   };
   const manager = capabilities.can_manage_instance;
+  const hostInstallActive = Boolean(hostInstall) && !followTimedOut;
   const settingsBusy = savingPrereleases || savingAutoUpdate || checking || upgrading || restarting
-    || followingInstall || Boolean(followedControlId);
+    || followingInstall || hostInstallActive || Boolean(followedControlId);
   const panelActions: UpdatePanelActions = { close: () => setIsPopupOpen(false), settingsBusy };
-  const checkDisabled = checking || restarting || followingInstall || refreshBlockedByRemoteRequest || Boolean(followedControlId);
+  const checkDisabled = checking || restarting || followingInstall || hostInstallActive || refreshBlockedByRemoteRequest || Boolean(followedControlId);
   if (nativeModel) {
     // The desktop app's own updater, over its IPC.
     const actions = desktopUpdateState.hostActions;
@@ -791,7 +860,7 @@ export const VersionBadge: React.FC<{
     const actions = versionInfo?.host_actions ?? [];
     // Only a host that takes a check gets the button, except before its first result, when reading again is the check,
     // and after an install lost track of the host, when reading again is how it is found.
-    if ((manager && actions.includes('check')) || !legacyHost || remoteUpdateTimedOut || remoteDisconnected) {
+    if ((manager && actions.includes('check')) || !legacyHost || remoteUpdateTimedOut || remoteDisconnected || followTimedOut) {
       panelActions.check = {
         run: () => (manager && actions.includes('check') ? void sendControl('check') : refresh()),
         disabled: checkDisabled,
@@ -802,7 +871,7 @@ export const VersionBadge: React.FC<{
     if (canRequestRemoteUpdate) {
       panelActions.update = {
         run: () => void handleUpgrade(),
-        disabled: remoteRequesting || Boolean(remoteRequest && !requestSettled) || remoteUpdateTimedOut,
+        disabled: remoteRequesting || Boolean(remoteRequest && !requestSettled) || remoteUpdateTimedOut || followingInstall || hostInstallActive || followTimedOut,
       };
     }
   } else {
@@ -816,12 +885,16 @@ export const VersionBadge: React.FC<{
   }
 
   // On another computer's instance the shell owns the panel; this page keeps no popover and no updater IPC.
-  if (client?.connection.committed.kind === 'remote') {
+  if (isRemoteInDesktopClient) {
     // At desktop width the bottom row carries that chip; a badge kept mounted but hidden there (the Settings
     // header's) would only read the version a second time.
     if (isDesktop) return null;
     return <ShownInstanceVersion name={client.connection.committed.name} appUpdate={client.desktop.update.phase === 'available'} size={size} />;
   }
+
+  const badgeUpdating = nativeModel
+    ? ['downloading', 'installing', 'installed'].includes(desktopUpdateState.phase)
+    : upgrading || restarting || followingInstall || hostInstallActive || remoteRequesting || (!hostInstall && remoteRequestActive && !remoteUpdateTimedOut);
 
   return (
     <Popover open={isPopupOpen} onOpenChange={setIsPopupOpen}>
@@ -834,12 +907,13 @@ export const VersionBadge: React.FC<{
             // Fetch the panel's chunk as the pointer or focus arrives, before the click opens it.
             onPointerEnter={() => void UpdatePanel.preload()}
             onFocus={() => void UpdatePanel.preload()}
-            attention={hasUpdate || hasVersionSkew}
-            updateDot={hasUpdate}
+            attention={(hasUpdate && !badgeUpdating) || hasVersionSkew}
+            updateDot={hasUpdate && !badgeUpdating}
             title={badgeTitle}
             aria-controls={popupId}
           >
-            {hasVersionSkew && <AlertCircle size={12} aria-hidden="true" />}
+            {badgeUpdating && <RefreshCw size={12} aria-hidden="true" className="animate-spin" />}
+            {hasVersionSkew && !badgeUpdating && <AlertCircle size={12} aria-hidden="true" />}
             {isSourceBuild ? <GitCommitHorizontal size={12} /> : t('dashboard.versionPrefix')}
             {displayVersion}
           </VersionChip>
@@ -886,7 +960,8 @@ export const VersionBadge: React.FC<{
                     {t('dashboard.desktopRemoteUpdateLocalRequest', { target: localRemoteRequest.target })}
                   </p>
                 )}
-                {remoteDesktopWeb && !capabilities.can_manage_instance && versionInfo?.has_update === true && (
+                {remoteDesktopWeb && !capabilities.can_manage_instance && versionInfo?.has_update === true
+                  && !installRunning(versionInfo) && !completedTargetStillReportedAvailable && (
                   <p className="text-xs text-muted">{t('dashboard.desktopManagedUpdateMemberHint')}</p>
                 )}
                 {upgradeResult?.ok && upgradeResult.activation_notice && (

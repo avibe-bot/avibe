@@ -85,7 +85,7 @@ function ShareButton({ sessionId }: { sessionId: string }) {
   return (
     <div ref={cell} className="relative grid size-7 place-items-center">
       <div className="pointer-events-none absolute inset-0 grid place-items-center">
-        <ShowPageShareControl compact anchorOnly sessionId={sessionId} canManageInstance canPinToDock />
+        <ShowPageShareControl compact anchorOnly sessionId={sessionId} showRoute={`/show/${encodeURIComponent(sessionId)}/`} canManageInstance canPinToDock />
       </div>
       <button
         type="button"

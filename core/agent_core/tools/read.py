@@ -28,9 +28,11 @@ from core.agent_core.tools.args import (
     text_result,
 )
 from core.agent_core.tools.base import MAX_BYTES, MAX_LINES, ToolContext, ToolResult, ToolSpec
+from core.live_database_files import LiveDatabaseRead, require_non_database_file
 from core.agent_core.tools.paths import (
     KIND_REASON,
     NotRegularFile,
+    database_refusal,
     open_regular,
     os_reason,
     resolve_read_path,
@@ -103,6 +105,8 @@ class ReadTool:
             return error_result("Operation aborted")
         except NotRegularFile as exc:
             return error_result(f"Cannot read {path}: {KIND_REASON[exc.kind]}.")
+        except LiveDatabaseRead as exc:
+            return error_result(database_refusal(exc, 'read', path))
         except OSError as exc:
             return error_result(f"Cannot read {path}: {os_reason(exc)}.")
         except ToolInputError as exc:
@@ -139,10 +143,13 @@ def _refusal(absolute: str) -> Optional[str]:
     try:
         kind = target_kind(absolute)
     except OSError as exc:
+        if isinstance(exc, FileNotFoundError):
+            require_non_database_file(absolute)  # A currently absent side-file name is reserved.
         return os_reason(exc)
     if kind != "regular":
         return KIND_REASON[kind]
     if not os.access(absolute, os.R_OK):
+        require_non_database_file(absolute)
         return "permission denied"
     return None
 
@@ -226,6 +233,8 @@ def read_image(path: str, cwd: str) -> tuple[str, bytes]:
             image = _load_image(handle, head, mime_type) if mime_type is not None else None
     except NotRegularFile as exc:
         raise ImageUnreadable(KIND_REASON[exc.kind]) from None
+    except LiveDatabaseRead as exc:
+        raise ImageUnreadable(database_refusal(exc, 'read', path)) from None
     except OSError as exc:
         raise ImageUnreadable(os_reason(exc)) from None
     except ToolInputError as exc:

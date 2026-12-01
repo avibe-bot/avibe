@@ -779,6 +779,10 @@ fn build_window(app: &AppHandle, origin: &LoopbackOrigin) -> Option<WebviewWindo
     let builder = builder.accept_first_mouse(true);
     match builder.build() {
         Ok(window) => {
+            // Built without focus: its page gets the keyboard now, so that
+            // typing works as soon as a summon brings the window forward.
+            #[cfg(target_os = "macos")]
+            crate::macos_first_responder::give_to_page(&window);
             // Off macOS the builder's points use a scale this code does not
             // choose, so the window is put on the saved physical spot.
             if !cfg!(target_os = "macos") {

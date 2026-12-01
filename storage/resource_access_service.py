@@ -447,7 +447,7 @@ def _configured_show_page_instance() -> tuple[str, str] | None | object:
     try:
         from config.v2_config import V2Config
 
-        cloud = V2Config.load().remote_access.vibe_cloud
+        cloud = V2Config.read_network().remote_access.vibe_cloud
         credentials = cloud.runtime_credentials()
         if credentials is None:
             return None
@@ -480,7 +480,7 @@ def _configured_resource_state() -> ConfiguredResourceState:
     try:
         from config.v2_config import V2Config
 
-        loaded = V2Config.load(persist_migrations=False)
+        loaded = V2Config.read_network()
         # Only pairing/vibe_cloud recovery makes this reader UNAVAILABLE.
         # Unrelated-section warnings (e.g. Model Hub) must not block an
         # intact Vibe Cloud pairing or seal snapshots against it.

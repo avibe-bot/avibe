@@ -34,6 +34,7 @@ mod native_frame;
 mod notifications;
 mod pet;
 mod pet_native;
+mod show_entry;
 mod show_share;
 mod show_window_title;
 mod update_install;
@@ -53,6 +54,8 @@ mod computer_use;
 mod computer_use_process;
 #[cfg(target_os = "macos")]
 mod macos_deep_link;
+#[cfg(target_os = "macos")]
+pub mod macos_first_responder;
 #[cfg(target_os = "macos")]
 mod macos_new_context;
 #[cfg(target_os = "macos")]
@@ -2064,6 +2067,7 @@ fn build_main_window(
         .initialization_script(pet::DESKTOP_PET_SETTINGS_MARKER)
         .initialization_script(DESKTOP_NOTIFICATIONS_MARKER)
         .initialization_script(show_share::marker())
+        .initialization_script(show_entry::marker())
         .initialization_script(app_lock::MARKER)
         .initialization_script(app_lock::VOICE_MARKER)
         .initialization_script(window_return::DESKTOP_FOCUS_MARKER)
@@ -2156,6 +2160,7 @@ fn build_main_child(
             .initialization_script(pet::DESKTOP_PET_SETTINGS_MARKER)
             .initialization_script(DESKTOP_NOTIFICATIONS_MARKER)
             .initialization_script(show_share::marker())
+            .initialization_script(show_entry::marker())
             .initialization_script(app_lock::MARKER)
             .initialization_script(app_lock::VOICE_MARKER)
             .initialization_script(window_return::DESKTOP_FOCUS_MARKER)
@@ -2471,13 +2476,19 @@ fn startup_arguments(mut arguments: Vec<String>, resume: bool) -> Vec<String> {
 
 fn receive_startup_arguments(app: &AppHandle, arguments: Vec<String>) {
     let pending = arguments.clone();
-    let has_link = arguments
-        .iter()
-        .any(|a| a == updater::OPEN_URL || avibe_runtime_host::deep_link::parse_deep_link(a).is_some());
+    let has_link = arguments.iter().any(|a| {
+        a == updater::OPEN_URL
+            || avibe_runtime_host::deep_link::parse_deep_link(a).is_some()
+            || avibe_runtime_host::show_entry::parse_link(a).is_some()
+    });
     if !has_link || !app_lock::queue_if_locked(app, move |app| receive_native_deep_link(app, pending)) {
         if arguments.iter().any(|a| a == updater::OPEN_URL) {
             request_desktop_updates(app);
         }
+        let arguments = arguments
+            .into_iter()
+            .filter(|a| !show_entry::receive(app, a))
+            .collect::<Vec<_>>();
         if let Ok(mut links) = app.state::<Mutex<DeepLinks>>().lock() {
             links.receive(arguments.into_iter().filter(|a| a != updater::OPEN_URL));
         }
@@ -2488,7 +2499,9 @@ fn receive_native_deep_link(app: &AppHandle, arguments: impl IntoIterator<Item =
     let arguments: Vec<String> = arguments.into_iter().map(|a| a.as_ref().to_owned()).collect();
     let deferred = arguments.clone();
     let kind = if arguments.iter().any(|argument| {
-        argument == updater::OPEN_URL || avibe_runtime_host::deep_link::parse_deep_link(argument).is_some()
+        argument == updater::OPEN_URL
+            || avibe_runtime_host::deep_link::parse_deep_link(argument).is_some()
+            || avibe_runtime_host::show_entry::parse_link(argument).is_some()
     }) {
         app_lock::EntryKind::Navigation
     } else {
@@ -2508,9 +2521,14 @@ fn receive_native_deep_link(app: &AppHandle, arguments: impl IntoIterator<Item =
     let mut workbench_arguments = Vec::new();
     for argument in arguments {
         let argument: &str = argument.as_ref();
-        if argument == updater::OPEN_URL {
+        if show_entry::receive(app, argument) {
+            continue;
+        } else if argument == updater::OPEN_URL {
             updates_requested = true;
         } else {
+            if avibe_runtime_host::deep_link::parse_deep_link(argument).is_some() {
+                show_entry::clear(app);
+            }
             workbench_arguments.push(argument.to_owned());
         }
     }
@@ -2541,6 +2559,7 @@ fn apply_pending_deep_link_on_main(app: &AppHandle) {
     if app_lock::is_locked(app) {
         return;
     }
+    show_entry::wake(app);
     if !app.try_state::<Mutex<DeepLinks>>().is_some_and(|links| {
         links
             .lock()
@@ -3026,6 +3045,7 @@ fn desktop_context() -> tauri::Context<tauri::Wry> {
 pub fn run() {
     let builder = tauri::Builder::default()
         .manage(Mutex::new(DeepLinks::default()))
+        .manage(show_entry::Entries::default())
         .manage(PendingDesktopUpdateOpen::default())
         // Registered first, as the plugin documents: a second launch is handed to
         // the running shell instead of starting a competing Runtime.
@@ -3229,7 +3249,9 @@ pub fn run() {
             pet::pet_unbind,
             pet::pet_open,
             window_return::focus_main_window,
-            show_share::desktop_show_share
+            show_share::desktop_show_share,
+            show_entry::desktop_show_install,
+            show_entry::desktop_show_status
         ])
         .setup(|app| {
             #[cfg(feature = "bundled-runtime")]

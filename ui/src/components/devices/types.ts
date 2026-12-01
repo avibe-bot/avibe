@@ -24,7 +24,18 @@ export type HealthData = 'steps' | 'activity' | 'workouts' | 'sleep' | 'heart_ra
  *  the page never infers it from the group or the kind). */
 export type DeviceFunction =
   | { kind: 'notifications' | 'schedule'; on: boolean; canChange: boolean }
-  | { kind: 'health'; on: boolean; canChange: boolean; data: HealthData[]; syncedAt?: string }
+  | {
+    kind: 'health';
+    on: boolean;
+    canChange: boolean;
+    data: HealthData[];
+    syncedAt?: string;
+    /** Set only when `GET /api/devices` marks this phone's active Health enrollment with
+     *  `legacy_health_awaiting_adoption: true` (released App Health pairing awaiting adoption after
+     *  device-channel cutover). Display-only; never inferred from app version, sync time, or
+     *  unlinked Health rows. */
+    awaitingAdoption?: boolean;
+  }
   /** The computer that runs Avibe only, and never changed from this page. */
   | { kind: 'computerUse'; status: 'ready' | 'needs_permission' | 'off' | 'unavailable' };
 export type FunctionKind = DeviceFunction['kind'];
@@ -128,8 +139,9 @@ export type Reach =
 
 export type AddKind = 'iphone' | 'android' | 'computer';
 /** `health-off`: turn the open device's Health off.
+ *  `health-clear`: disconnect Health on every phone and delete all Health history on this Avibe.
  *  `remove-all-remote`: at the computer itself, every remote device. */
-export type DevicesConfirm = 'health-off' | 'turn-off' | 'remove-others' | 'remove-all-remote' | 'this-computer-only' | { unlinkedHealth: string };
+export type DevicesConfirm = 'health-off' | 'health-clear' | 'turn-off' | 'remove-others' | 'remove-all-remote' | 'this-computer-only' | { unlinkedHealth: string };
 
 /** Addresses an operator's own reverse proxy serves, whose visitors this Avibe lets in without
  *  signing in (`unauthenticated_proxy_access` of `/api/devices`, the Owner only). `range`: the

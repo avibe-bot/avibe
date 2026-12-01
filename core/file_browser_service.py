@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO, Callable
 
+from core.live_database_files import is_link_resolution_loop, require_non_database_file
 from core.media_types import is_inline_safe_type
 from core.mobile_storage_boundary import MobileStorageBoundary, is_mobile_private_path
 
@@ -177,6 +178,18 @@ def _expanded_absolute_path(raw: str) -> Path:
 def _require_browser_path(path: Path, *, recursive: bool = False) -> None:
     if is_mobile_private_path(path, include_ancestors=recursive):
         raise FileBrowserError("permission_denied", "Permission denied", 403)
+
+
+def _require_non_database_entry(path: str | Path, *, dir_fd: int | None = None) -> None:
+    try:
+        require_non_database_file(path, dir_fd=dir_fd)
+    except PermissionError as exc:
+        raise FileBrowserError("permission_denied", "Permission denied", 403) from exc
+    except OSError as exc:
+        if is_link_resolution_loop(exc):
+            # A cyclic symlink has no file to open; metadata describes the link itself.
+            return
+        raise FileBrowserError("fs_error", str(exc), 400) from exc
 
 
 def _require_browser_identity(info: os.stat_result, boundary: MobileStorageBoundary | None) -> None:
@@ -663,9 +676,12 @@ def list_directory(raw_path: str, *, show_hidden: bool = False) -> dict[str, Any
 
 
 def metadata(raw_path: str) -> dict[str, Any]:
+    _require_non_database_entry(_expanded_absolute_path(raw_path))
     path = _resolve_existing_entry_path(raw_path)
     stat_result = _stat_existing(path, follow_symlinks=False)
     kind = _kind_from_mode(stat_result.st_mode)
+    if kind == "file":
+        _require_non_database_entry(path)  # Admit the entry actually passed to the sniff, after resolving its parent.
     size = stat_result.st_size if stat.S_ISREG(stat_result.st_mode) else None
     mime = _guess_mime(path) if kind == "file" else None
     # Content sniff so the editor can open extensionless / unknown-type text files instead of forcing
@@ -684,7 +700,9 @@ def metadata(raw_path: str) -> dict[str, Any]:
 
 
 def file_content(raw_path: str, *, download: bool = False, range_header: str | None = None) -> FileContent:
+    _require_non_database_entry(_expanded_absolute_path(raw_path))
     path = _require_regular_file(raw_path)
+    _require_non_database_entry(path)  # Non-strict canonicalization can select a file the original spelling did not name.
     boundary = MobileStorageBoundary()
     stat_result = _stat_existing(path)
     if stat_result.st_size > MAX_FILE_BYTES:
@@ -786,6 +804,7 @@ def write_file(
     # symlink-followed) so writing matches the no-follow semantics of
     # list/meta/delete and never silently clobbers a symlink's target.
     target = _resolve_entry_path(raw_path)
+    _require_non_database_entry(target)
     parent = target.parent
     if not parent.is_dir():
         raise FileBrowserError("not_dir", "Parent is not a directory", 400)
@@ -813,6 +832,7 @@ def write_file(
             # replace, so it can never overwrite a file another writer/move/external process slipped
             # in. O_EXCL fails outright if the path already exists.
             if create_only:
+                _require_non_database_entry(target)
                 try:
                     excl_fd = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
                 except FileExistsError as exc:
@@ -861,6 +881,7 @@ def write_file(
                             raise ConflictError("conflict", "File changed on disk")
                         _advance_mtime_token(Path(temp_name), expected_mtime)
                         os.fsync(handle.fileno())
+                _require_non_database_entry(target)
                 os.replace(temp_name, target)
                 temp_name = ""
                 _fsync_dir(parent)
@@ -887,6 +908,7 @@ def make_directory(raw_path: str) -> dict[str, Any]:
     # is a (possibly dangling) symlink reports "exists" instead of creating the
     # symlink's target — matching the no-follow semantics of the other mutations.
     target = _resolve_entry_path(raw_path)
+    _require_non_database_entry(target)
     parent = target.parent
     if not parent.is_dir():
         raise FileBrowserError("not_dir", "Parent is not a directory", 400)
@@ -1027,6 +1049,7 @@ def _publish_upload_temp_at(
 ) -> None:
     temp_ref = _upload_entry_ref(dir_fd, directory, temp_name)
     target_ref = _upload_entry_ref(dir_fd, directory, target_name)
+    _require_non_database_entry(target_ref, dir_fd=dir_fd)
     if overwrite:
         os.replace(temp_ref, target_ref, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
         return
@@ -1083,6 +1106,7 @@ def upload_file(
     directory = _resolve_upload_directory(raw_dir)
     target_name = _validate_new_name(name if name is not None and name.strip() else (filename or ""))
     target = directory / target_name
+    _require_non_database_entry(target)
     dir_fd = _open_stable_upload_directory(directory)
     try:
         _validate_upload_target_at(dir_fd, directory, target_name, overwrite=overwrite)
@@ -1156,6 +1180,8 @@ def rename_path(raw_path: str, new_name: str) -> dict[str, Any]:
     source = _resolve_existing_entry_path(raw_path)
     name = _validate_new_name(new_name)
     target = source.with_name(name)
+    _require_non_database_entry(source)
+    _require_non_database_entry(target)
     _require_browser_path(source, recursive=source.is_dir())
     _require_browser_path(target, recursive=target.is_dir())
     same_entry = _same_entry_no_follow(source, target)
@@ -1187,6 +1213,8 @@ def move_path(raw_src: str, raw_dst: str, *, overwrite: bool = False) -> dict[st
     target = _resolve_entry_path(raw_dst)
     _require_browser_path(source, recursive=source.is_dir())
     _require_browser_path(target, recursive=target.is_dir())
+    _require_non_database_entry(source)
+    _require_non_database_entry(target)
     if source == target:
         # Moving onto itself is a no-op; never unlink-then-move (it would delete it). Kept
         # before the subtree guard below so an exact self-move stays idempotent rather than
@@ -1264,6 +1292,7 @@ def copy_path(raw_src: str, raw_dst: str, *, overwrite: bool = False) -> dict[st
     target = _resolve_entry_path(raw_dst)
     _require_browser_path(source, recursive=source.is_dir())
     _require_browser_path(target, recursive=target.is_dir())
+    _require_non_database_entry(target)
     _validate_new_name(_raw_final_component(raw_dst))
     source_stat = _stat_existing(source, follow_symlinks=False)
     source_is_dir = stat.S_ISDIR(source_stat.st_mode)
@@ -1536,6 +1565,7 @@ def _open_copy_file(
     path: str | Path, expected: os.stat_result, *, dir_fd: int | None = None,
     boundary: MobileStorageBoundary | None = None,
 ) -> int:
+    _require_non_database_entry(path, dir_fd=dir_fd)
     flags = os.O_RDONLY
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
@@ -1815,6 +1845,7 @@ def _stage_copy_symlink(target: Path, link_target: str) -> Path:
 
 
 def _publish_staged_copy(stage: Path, target: Path, *, source_is_dir: bool, overwrite: bool) -> None:
+    _require_non_database_entry(target)
     if not overwrite:
         _os_rename_noreplace(stage, target)
         return
@@ -2415,6 +2446,7 @@ def delete_path(raw_path: str, *, recursive: bool = False) -> dict[str, Any]:
         # delete here would try to wipe everything the process can reach.
         raise FileBrowserError("invalid_path", "Refusing to delete a filesystem root", 400)
     _require_browser_path(target, recursive=target.is_dir())
+    _require_non_database_entry(target)
     target_stat = _stat_existing(target, follow_symlinks=False)
 
     def _delete() -> dict[str, Any]:
@@ -2450,6 +2482,9 @@ def undo_delete_path(token: str) -> dict[str, Any]:
                 _fsync_dir(root)
             raise
         try:
+            dest = entry.original_path.name if parent_fd is not None else entry.original_path
+            _require_non_database_entry(dest, dir_fd=parent_fd)
+            _require_non_database_entry(entry.entry_path)
             if _delete_undo_target_exists(parent_fd, entry.original_path):
                 raise ConflictError("exists", "Original path already exists")
 
@@ -2603,6 +2638,7 @@ def _read_file_text(path: Path, *, lossy: bool) -> tuple[str | None, float | Non
         before = path.stat()
         if not stat.S_ISREG(before.st_mode) or before.st_size > SEARCH_MAX_FILE_BYTES:
             return None, None
+        require_non_database_file(path)
         with open(path, "rb") as handle:
             st = os.fstat(handle.fileno())
             if boundary.is_private_stat(st) or not stat.S_ISREG(st.st_mode) or st.st_size > SEARCH_MAX_FILE_BYTES:
@@ -3025,6 +3061,7 @@ def undo_replace(token: str) -> dict[str, Any]:
         # between the hash check and the write would be silently clobbered by the restore.
         try:
             before_mtime = _mtime_seconds(target.stat())
+            require_non_database_file(target)
             current = target.read_bytes()
         except FileNotFoundError:
             skipped.append({"path": path, "reason": "missing"})

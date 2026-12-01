@@ -1,0 +1,22 @@
+{
+  "request": {
+    "body": {
+      "app_version": "1.0.0",
+      "capabilities": {
+        "alarm": "authorized",
+        "health": "available",
+        "reminder": "authorized"
+      },
+      "contract": 1,
+      "os_version": "26.1",
+      "timezone": "UTC"
+    },
+    "method": "PUT",
+    "path": "/api/device/v1/manifest"
+  },
+  "response": {
+    "code": "link_revoked",
+    "ok": false
+  },
+  "status": 403
+}

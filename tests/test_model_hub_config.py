@@ -1527,7 +1527,8 @@ def test_model_hub_config_round_trip_and_serializer_completeness(monkeypatch, tm
     disk_payload = json.loads(Path(tmp_path, "config", "config.json").read_text(encoding="utf-8"))
     api_payload = api.config_to_payload(loaded)
     expected_root = {field.name for field in fields(ModelHubConfig)}
-    source_fields = {field.name for field in fields(ModelHubSourceConfig)}
+    # The pass proof belongs to the private document-root index, not the released Source row.
+    source_fields = {field.name for field in fields(ModelHubSourceConfig)} - {"manual_test_identity"}
     source_state_fields = {field.name for field in fields(ModelHubSourceStateConfig)}
     source_usage_fields = {field.name for field in fields(ModelHubSourceUsageConfig)}
     source_model_fields = {field.name for field in fields(ModelHubModelConfig)}

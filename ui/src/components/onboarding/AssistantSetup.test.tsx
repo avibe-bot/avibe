@@ -122,6 +122,23 @@ describe('assistant installation presentation', () => {
     expect(row('Claude Code').queryByRole('button', { name: en.onboarding.setup.subscriptionConnected })).toBeNull();
     expect(row('Claude Code').getByText(en.onboarding.setup.externalConnectedHint)).toBeTruthy();
   });
+  it('renders verified Antigravity Agent Platform with its own truthful copy, distinct from Claude external auth', async () => {
+    const saved = data();
+    for (const agent of Object.values(saved.agents)) agent.status = 'ok';
+    saved.agents.antigravity = { enabled: true, cli_path: 'agy', status: 'ok' };
+    mock.api.getConfig.mockResolvedValue(saved);
+    mock.api.getBackendConnection.mockImplementation(async (backend) => ({
+      ok: true, backend, installed: true, enabled: true, supply_mode: 'direct',
+      auth: backend === 'claude' ? 'external' : backend === 'antigravity' ? 'agent_platform' : 'api_key',
+      application: 'applied', ready: true, entry_eligible: true,
+    }));
+    render(wrap(<AgentDetection data={saved} onNext={vi.fn()} />));
+    await row('Antigravity').findByRole('button', { name: en.onboarding.setup.agent_platformConnected });
+    expect(row('Antigravity').getByText(en.onboarding.setup.agent_platformConnectedHint)).toBeTruthy();
+    expect(row('Antigravity').queryByText(/Claude Code/)).toBeNull();
+    await row('Claude Code').findByRole('button', { name: en.onboarding.setup.externalConnected });
+    expect(row('Claude Code').getByText(en.onboarding.setup.externalConnectedHint)).toBeTruthy();
+  });
   it('enables a Hub assistant after a successful install', async () => {
     const saved = data();
     saved.agents.codex.enabled = false;

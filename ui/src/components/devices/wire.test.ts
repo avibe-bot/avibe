@@ -116,6 +116,31 @@ describe('devicesFromWire', () => {
     const snapshot = devicesFromWire({ unlinked_health: [{ pairing_id: 'p1', device_name: 'iPhone 13', data: ['sleep'], last_seen_at: '2026-11-01T00:00:00Z' }, { device_name: 'no id' }] });
     expect(snapshot.unlinkedHealth).toEqual([{ id: 'p1', device: 'iPhone 13', data: ['sleep'], lastSeenAt: '2026-11-01T00:00:00.000Z' }]);
   });
+
+  it('preserves boolean and null health_history, and leaves omitted or invalid values undefined', () => {
+    expect(devicesFromWire({ health_history: true }).healthHistory).toBe(true);
+    expect(devicesFromWire({ health_history: false }).healthHistory).toBe(false);
+    expect(devicesFromWire({ health_history: null }).healthHistory).toBeNull();
+    expect(devicesFromWire({}).healthHistory).toBeUndefined();
+    for (const value of [undefined, 'true', 1, 0]) {
+      expect(devicesFromWire({ health_history: value }).healthHistory).toBeUndefined();
+    }
+  });
+
+  it('reads legacy_health_awaiting_adoption on a health function only when strictly true, ignoring omitted, false, and non-boolean values', () => {
+    const healthFn = (extra: Record<string, unknown> = {}) => {
+      const fn = devicesFromWire({
+        mine: [row({ functions: [{ kind: 'health', on: true, can_change: true, data: ['steps'], ...extra }] })],
+      }).devices[0].functions[0];
+      expect(fn?.kind).toBe('health');
+      return fn?.kind === 'health' ? fn : undefined;
+    };
+    expect(healthFn({ legacy_health_awaiting_adoption: true })?.awaitingAdoption).toBe(true);
+    expect(healthFn()?.awaitingAdoption).toBeUndefined();
+    for (const value of [false, undefined, null, 'true', 'false', 1, 0, {}]) {
+      expect(healthFn({ legacy_health_awaiting_adoption: value })?.awaitingAdoption).toBeUndefined();
+    }
+  });
 });
 
 describe('seven health metrics across Devices consumers', () => {

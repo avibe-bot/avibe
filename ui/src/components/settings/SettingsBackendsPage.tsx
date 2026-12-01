@@ -13,7 +13,7 @@ import { modelsApi } from './models/modelsApi';
 import { agentsWithoutModel } from './models/supply';
 import { useApi, type CliStatus, type BackendRuntimeInfo } from '@/context/ApiContext';
 import { useToast } from '@/context/ToastContext';
-import { AGENT_BACKENDS, DEFAULT_AGENT_STATE, getBackendUiMeta } from '@/lib/agentBackends';
+import { AGENT_BACKENDS, DEFAULT_AGENT_STATE, defaultCliForBackend, getBackendUiMeta } from '@/lib/agentBackends';
 import { configChanges } from '@/lib/configMutations';
 import { errorMessage } from '@/lib/errorMessage';
 
@@ -101,7 +101,7 @@ export const SettingsBackendsPage: React.FC = () => {
       const results = await Promise.all(
         Object.entries(agents).filter(([name]) => getBackendUiMeta(name).capabilities.supports_cli).map(async ([name, agent]) => {
           try {
-            const result = await api.detectCli(agent.cli_path || name, name);
+            const result = await api.detectCli(agent.cli_path || defaultCliForBackend(name), name);
             return [name, result] as const;
           } catch {
             return [name, null] as const;
@@ -151,7 +151,7 @@ export const SettingsBackendsPage: React.FC = () => {
 
   const refreshDetectionFor = async (name: string, cli_path?: string) => {
     try {
-      const result = await api.detectCli(cli_path || name, name);
+      const result = await api.detectCli(cli_path || defaultCliForBackend(name), name);
       setAgents((prev) => ({
         ...prev,
         [name]: {
@@ -212,7 +212,7 @@ export const SettingsBackendsPage: React.FC = () => {
                       onChanged={async (info) => {
                         const observed = info?.observation;
                         if (observed) {
-                          setAgents((prev) => observed.cli_path === (prev[meta.id].cli_path || meta.id)
+                          setAgents((prev) => observed.cli_path === (prev[meta.id].cli_path || defaultCliForBackend(meta.id))
                             ? { ...prev, [meta.id]: { ...prev[meta.id], cli_path: observed.resolved_path || prev[meta.id].cli_path,
                               status: observed.status || 'unknown', detectedRuntime: observed } } : prev);
                           return;

@@ -261,6 +261,8 @@ describe('TerminalView when the native shell closes connections on a lost path',
     act(() => typed.current?.('lost in the gap'));
 
     act(() => second.open());
+    // Still before the replacement's 'ready' frame: also dropped, never buffered.
+    act(() => typed.current?.('lost before ready'));
     act(() => second.frame({ type: 'ready', persistent: true }));
     expect(first.sent).toEqual(['before']);
     expect(second.sent).toEqual([]);

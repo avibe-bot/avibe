@@ -477,6 +477,7 @@ agent_runs = Table(
     Column("completed_at", String, nullable=True),
     Column("updated_at", String, nullable=False),
     Column("metadata_json", Text, nullable=False),
+    Index("ix_agent_runs_created_id", "created_at", "id"),
     Index("ix_agent_runs_definition_created", "definition_id", "created_at"),
     Index("ix_agent_runs_definition_status", "definition_id", "status"),
     Index("ix_agent_runs_status_created", "status", "created_at"),
@@ -1474,6 +1475,7 @@ device_channel_links = Table(
     Column("grant_revision", Integer, nullable=False), Column("grant_id", String, unique=True),
     Column("poll_id", String), Column("poll_until", Integer),
     Index("ix_dcl_idle", "revoked_at", "last_seen"),
+    Index("ix_dcl_proof_witness", "binding", "instance_id", "pairing_epoch", "revoked_at", "last_seen"),
 )
 
 device_channel_digests = Table(

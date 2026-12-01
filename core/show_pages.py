@@ -21,12 +21,13 @@ from sqlalchemy.exc import IntegrityError
 from config import paths
 from config.v2_config import V2Config, config_file_lock
 from core.avibe_cloud import avibe_cloud_connect_guidance, base_public_url
+from core.live_database_files import require_non_database_file
 from core.show_router import default_show_router
 from core.show_runtime_failures import (
     ShowRuntimeFailureClass,
     ShowRuntimeRecoveryAction,
 )
-from storage.db import create_sqlite_engine
+from storage.db import get_cached_sqlite_engine, create_sqlite_engine
 from storage.importer import ensure_sqlite_state, resolve_primary_platform_from_config
 from storage.models import agent_sessions, show_page_access_entries, show_pages
 from storage.pagination import PageRequest, PageResult, page_sequence
@@ -770,12 +771,13 @@ class ShowPageStore:
                 from storage.migrations import run_migrations
 
                 run_migrations(self.db_path)
-        self.engine = (
-            create_sqlite_engine(self.db_path, read_only=True) if read_only else create_sqlite_engine(self.db_path)
-        )
+        self._owns_engine = db_path is not None
+        factory = create_sqlite_engine if self._owns_engine else get_cached_sqlite_engine
+        self.engine = factory(self.db_path, read_only=read_only)
 
     def close(self) -> None:
-        self.engine.dispose()
+        if self._owns_engine:
+            self.engine.dispose()
 
     def get(self, session_id: str) -> ShowPage | None:
         session_id = validate_session_id(session_id)
@@ -1971,11 +1973,15 @@ def resolve_show_page_icon(session_id: str) -> tuple[Path, str] | None:
     # _resolve_icon_candidate, so whitelist/size/traversal-realpath guards apply to it too.
     if link:
         mapped = _public_mapped_icon_relative(link)
-        link_candidates = (link, mapped) if mapped else (link,)
-        relatives = (*link_candidates, *_CONVENTIONAL_ICON_RELATIVES)
-    else:
-        relatives = _CONVENTIONAL_ICON_RELATIVES
-    for relative in relatives:
+        for relative in ((link, mapped) if mapped else (link,)):
+            resolved = _resolve_icon_candidate(page_dir, relative)
+            if resolved is not None:
+                try:
+                    require_non_database_file(resolved[0])  # Author-selected path, used for both hashing and serving.
+                except OSError:
+                    return None
+                return resolved
+    for relative in _CONVENTIONAL_ICON_RELATIVES:
         resolved = _resolve_icon_candidate(page_dir, relative)
         if resolved is not None:
             return resolved

@@ -575,6 +575,7 @@ export type ResolutionReason =
   | 'manual'
   // Non-self-healing causes mirror the source-state detail vocabulary.
   | 'credential_expired'
+  | 'request_refused'
   | 'credential_revoked'
   | 'balance_exhausted'
   | 'account_banned'
@@ -730,7 +731,8 @@ export type TurnProvenance = {
 export type ProbeErrorKey =
   | SourceDetailKey
   | 'models.source.backoff.connection_failed'
-  | 'models.probe.native_cli_unavailable';
+  | 'models.probe.native_cli_unavailable'
+  | 'models.probe.request_refused';
 
 /** POST /api/models/agents/<backend>/probe — hub mode only, same reason as the
  *  chain route: there is no `src_*` identity to report in direct mode. */
@@ -1436,6 +1438,32 @@ export type ApiKeySourceObservation = {
   protocol?: ModelProtocol;
 };
 
+export type SourceProbeStage = 'success' | 'credential' | 'network' | 'timeout' | 'provider' | 'parse' | 'engine';
+
+export type SourceProbeBodyFormat = 'json' | 'text';
+
+export type SourceProbeProviderResponse = {
+  /** Whether an upstream model HTTP response was observed (not the legacy `reachable` pass flag). */
+  reached: boolean;
+  /** Observed upstream HTTP status, or null when no provider response was observed. */
+  http_status: number | null;
+  stage: SourceProbeStage;
+  /** Bounded, sanitized provider error type, or null. */
+  error_type: string | null;
+  /** Bounded, sanitized provider error message, or null. */
+  error_message: string | null;
+  /** Bounded first line of visible reply on success, or null. */
+  reply_excerpt: string | null;
+  /** Safe low-level diagnostic when no provider result is available, or null. */
+  local_error: string | null;
+  elapsed_ms: number;
+  /** Redacted, backend-pretty-printed response body (capped at 256 KiB), or null when not reached / absent. */
+  body?: string | null;
+  body_format?: SourceProbeBodyFormat | null;
+  /** True only if the backend's 256 KiB runaway safety cap was hit. */
+  truncated?: boolean;
+};
+
 export type SourceProbeResult = {
   source_id: string;
   model_id: string;
@@ -1443,6 +1471,8 @@ export type SourceProbeResult = {
   reachable: boolean;
   latency_ms: number;
   error: string | null;
+  /** Additive provider-response block; absent on older servers. */
+  provider_response?: SourceProbeProviderResponse | null;
 };
 
 /** POST /api/models/sources — the UI always uses save-first configuration. */

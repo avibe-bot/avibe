@@ -69,7 +69,7 @@ stop the controller loop.
 | Discord | ✅ | discord.py `client.close()` |
 | Telegram | ✅ | polling loop breaks on event |
 | WeChat | ✅ | poll-task cancel + stop event |
-| **Feishu/Lark** | ✅ | lark-oapi exposes no public stop, so `FeishuBot.stop()` uses the SDK client's private async `_disconnect()`, then stops the SDK module event loop to release its infinite `_select()` sleep and joins the nested `feishu-ws` thread |
+| **Feishu/Lark** | ✅ | `FeishuBot.stop()` stops the adapter's own long connection (`modules/im/feishu_ws.py`), which cancels its one task, closes the socket and joins the `feishu-ws` thread |
 
 ## Decisions (locked — full scope, "一次到位")
 
@@ -96,9 +96,9 @@ stop the controller loop.
   before its thread starts so early inbound isn't dropped.
 - Settings-manager file lifecycle for a newly added platform: lazy-load on
   first access (existing pattern).
-- Feishu stop relies on lark-oapi private internals because the SDK has no
-  public close API. Keep the test coverage around `_disconnect()` + loop stop so
-  SDK upgrades fail loudly if those internals change.
+- Feishu stop used to rely on lark-oapi private internals; since the adapter
+  has its own long connection (`docs/plans/feishu-own-client.md`) it stops
+  through that client's public `stop()`.
 - If the internal reconcile socket is unavailable after saving platform config,
   `/api/config` schedules the existing service-only restart fallback instead of
   leaving the persisted config unapplied.

@@ -207,9 +207,9 @@ final class DirectPathUseTests: XCTestCase {
             .done(closed: 1, kept: 2), refusedBy: .sole, took: .milliseconds(2_400), scope: scope, path: .punched
         )
         clock.now += 7
-        // Refused for a voice take, at once.
+        // Refused for a window the page opened, at once.
         use.handoverAnswered(
-            .skipped(.otherDocuments), refusedBy: .voice, took: .microseconds(300), scope: scope, path: .lan
+            .skipped(.otherDocuments), refusedBy: .child, took: .microseconds(300), scope: scope, path: .lan
         )
         // Refused because the path was not usable: no document is named,
         // whatever the caller passed.
@@ -219,7 +219,7 @@ final class DirectPathUseTests: XCTestCase {
         let report = use.pendingHandovers(for: scope)
         XCTAssertEqual(report.json, [
             #"{"age_s":12,"ms":2400,"refused":"none","other":"none","closed":1,"kept":2,"path":"punched"}"#,
-            #"{"age_s":3,"ms":0,"refused":"other_documents","other":"voice","closed":0,"kept":0,"path":"lan"}"#,
+            #"{"age_s":3,"ms":0,"refused":"other_documents","other":"child","closed":0,"kept":0,"path":"lan"}"#,
             #"{"age_s":3,"ms":0,"refused":"not_usable","other":"none","closed":0,"kept":0,"path":"none"}"#,
         ])
         for entry in report.json {
@@ -250,14 +250,14 @@ final class DirectPathUseTests: XCTestCase {
     func testARefusalForAnotherDocumentAlwaysNamesOne() throws {
         let clock = DirectPathUseTestClock()
         let use = DirectPathUse(seconds: { clock.now }, app: nil)
-        let kinds: [DirectOtherDocument] = [.sole, .voice, .child, .runtime, .unloaded, .unknown]
+        let kinds: [DirectOtherDocument] = [.sole, .child, .runtime, .unloaded, .unknown]
         for kind in kinds {
             use.handoverAnswered(.skipped(.otherDocuments), refusedBy: kind, took: .zero, scope: scope, path: .relay)
         }
         let sent = try use.pendingHandovers(for: scope).json.map {
             try XCTUnwrap((JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any])?["other"] as? String)
         }
-        XCTAssertEqual(sent, ["unknown", "voice", "child", "runtime", "unloaded", "unknown"])
+        XCTAssertEqual(sent, ["unknown", "child", "runtime", "unloaded", "unknown"])
     }
 
     func testHandoversStayWithTheirOwnInstanceAndAreBounded() throws {
@@ -445,5 +445,73 @@ final class DirectPathUseTests: XCTestCase {
         XCTAssertEqual(busy["direct_ms"] as? Int, 15)
         XCTAssertEqual(DirectPathUse.median([]), 0)
         XCTAssertEqual(DirectPathUse.median([9, 1, 5, 7]), 5)
+    }
+
+    func testPageLoadsReloadReasonsAndStreamReconnectsAreCountedPerMinuteAndOmittedWhenZero() throws {
+        let clock = DirectPathUseTestClock()
+        let use = DirectPathUse(seconds: { clock.now }, app: "57.1")
+        let other = DirectPathUse.Scope(store: scope.store, host: "instance-two.example")
+
+        // A quiet minute with only a connection carries none of the new keys.
+        use.connection(Connection(carrier: .direct, plan: .raced, readyMs: 12), scope: scope, path: .lan)
+        clock.now += 60
+        let quiet = try object(XCTUnwrap(use.pending(for: scope).first))
+        XCTAssertNil(quiet["page_loads"])
+        XCTAssertNil(quiet["stream_reconnects"])
+        use.answered(use.pending(for: scope))
+
+        // A minute with page loads (fg and bg), page-initiated reload reasons,
+        // and live-stream reconnects records every reason in its own bounded key.
+        use.pageLoad(.first, foreground: true, scope: scope, path: .lan)
+        use.pageLoad(.processEnded, foreground: false, scope: scope, path: .lan)
+        use.pageLoad(.cutWhileLoading, foreground: true, scope: scope, path: .lan)
+        use.pageLoad(.staleReplacement, foreground: true, scope: scope, path: .lan)
+        use.pageLoad(.return, foreground: true, scope: scope, path: .lan)
+        use.pageLoad(.user, foreground: true, scope: scope, path: .lan)
+        use.pageLoad(.other, foreground: false, scope: scope, path: .lan)
+        use.pageReload(.upgradeReload, scope: scope, path: .lan)
+        use.pageReload(.loginRedirect, scope: scope, path: .lan)
+        use.pageReload(.errorReload, scope: scope, path: .lan)
+        use.streamReconnect(.linkEnded, scope: scope, path: .lan)
+        use.streamReconnect(.error, scope: scope, path: .lan)
+        use.streamReconnect(.liveness, scope: scope, path: .lan)
+        use.streamReconnect(.other, scope: scope, path: .lan)
+        use.pageLoad(.first, foreground: true, scope: other, path: .none)
+
+        // Still running: nothing pending yet.
+        XCTAssertEqual(use.pending(for: scope), [])
+
+        clock.now += 60
+        let report = try XCTUnwrap(use.pending(for: scope).first)
+        let decoded = try object(report)
+        XCTAssertEqual(decoded["page_loads"] as? Int, 7)
+        XCTAssertEqual(decoded["load_fg"] as? Int, 5)
+        XCTAssertEqual(decoded["load_bg"] as? Int, 2)
+        XCTAssertEqual(decoded["load_first_fg"] as? Int, 1)
+        XCTAssertNil(decoded["load_first_bg"])
+        XCTAssertEqual(decoded["load_process_ended_bg"] as? Int, 1)
+        XCTAssertNil(decoded["load_process_ended_fg"])
+        XCTAssertEqual(decoded["load_cut_while_loading_fg"] as? Int, 1)
+        XCTAssertEqual(decoded["load_stale_replacement_fg"] as? Int, 1)
+        XCTAssertEqual(decoded["load_return_fg"] as? Int, 1)
+        XCTAssertEqual(decoded["load_user_fg"] as? Int, 1)
+        XCTAssertEqual(decoded["load_other_bg"] as? Int, 1)
+        XCTAssertEqual(decoded["page_upgrade_reload"] as? Int, 1)
+        XCTAssertEqual(decoded["page_login_redirect"] as? Int, 1)
+        XCTAssertEqual(decoded["page_error_reload"] as? Int, 1)
+        XCTAssertEqual(decoded["stream_reconnects"] as? Int, 4)
+        XCTAssertEqual(decoded["stream_link_ended"] as? Int, 1)
+        XCTAssertEqual(decoded["stream_error"] as? Int, 1)
+        XCTAssertEqual(decoded["stream_liveness"] as? Int, 1)
+        XCTAssertEqual(decoded["stream_other"] as? Int, 1)
+
+        // Scope isolation and account change clear.
+        let theirs = try object(XCTUnwrap(use.pending(for: other).first))
+        XCTAssertEqual(theirs["page_loads"] as? Int, 1)
+        XCTAssertEqual(theirs["load_first_fg"] as? Int, 1)
+        XCTAssertNil(theirs["stream_reconnects"])
+        use.removeAll()
+        XCTAssertEqual(use.pending(for: scope), [])
+        XCTAssertEqual(use.pending(for: other), [])
     }
 }

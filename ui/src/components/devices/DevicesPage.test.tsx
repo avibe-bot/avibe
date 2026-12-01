@@ -433,6 +433,132 @@ describe('DevicesPage · devices', () => {
     await waitFor(() => expect(revokeUnlinked).toHaveBeenCalledWith('pairing-9'));
   });
 
+  it('clears all Health data from a device detail after one plain confirmation and shows the off state plus toast', async () => {
+    toasts.show.mockClear();
+    const iphoneOff: Device = { ...iphone, functions: [{ kind: 'notifications', on: true, canChange: true }] };
+    let cleared = false;
+    vi.spyOn(devicesApi, 'devices').mockImplementation(async () => (
+      cleared ? snapshot([macbook, iphoneOff], { healthHistory: false }) : snapshot([macbook, iphone], { healthHistory: true })
+    ));
+    const clear = vi.spyOn(devicesApi, 'clearHealth').mockImplementation(async () => { cleared = true; });
+    mount();
+
+    fireEvent.click(await screen.findByText('iPhone'));
+    fireEvent.click(await screen.findByRole('button', { name: '清空健康数据' }));
+    expect(clear).not.toHaveBeenCalled();
+    expect(screen.getByText(said('这台 Avibe 上的健康数据会全部删除，所有手机也会断开健康连接。删除后不能恢复。'))).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: '清空' }));
+    await waitFor(() => expect(clear).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(toasts.show).toHaveBeenCalledExactlyOnceWith('已清空健康数据', 'success'));
+    // Back on the device detail: Health shows off with no history and no Clear action.
+    await waitFor(() => expect(screen.queryByRole('button', { name: '清空健康数据' })).toBeNull());
+    expect(screen.getByText(said('没有连接。要用的话，在 iPhone 的 Avibe App 里连接健康。'))).toBeTruthy();
+  });
+
+  it('offers Clear Health data on the page when history exists with no phone linked, and removes it once cleared', async () => {
+    toasts.show.mockClear();
+    const iphoneOff: Device = { ...iphone, functions: [{ kind: 'notifications', on: true, canChange: true }] };
+    let cleared = false;
+    vi.spyOn(devicesApi, 'devices').mockImplementation(async () => (
+      snapshot([macbook, iphoneOff], { healthHistory: !cleared })
+    ));
+    const clear = vi.spyOn(devicesApi, 'clearHealth').mockImplementation(async () => { cleared = true; });
+    mount();
+
+    fireEvent.click(await screen.findByRole('button', { name: '清空健康数据' }));
+    fireEvent.click(await screen.findByRole('button', { name: '清空' }));
+    await waitFor(() => expect(clear).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(toasts.show).toHaveBeenCalledExactlyOnceWith('已清空健康数据', 'success'));
+    await waitFor(() => expect(screen.queryByRole('button', { name: '清空健康数据' })).toBeNull());
+  });
+
+  it.each(['member', 'guest'] as const)('offers Clear Health data to a signed-in %s when healthHistory is reported, and clears after confirmation', async (who) => {
+    toasts.show.mockClear();
+    let cleared = false;
+    vi.spyOn(devicesApi, 'devices').mockImplementation(async () => (
+      snapshot([{ ...chrome, self: true }], { healthHistory: !cleared })
+    ));
+    const clear = vi.spyOn(devicesApi, 'clearHealth').mockImplementation(async () => { cleared = true; });
+    mount('/settings/remote-access', who);
+
+    fireEvent.click(await screen.findByRole('button', { name: '清空健康数据' }));
+    expect(clear).not.toHaveBeenCalled();
+    expect(screen.getByText(said('这台 Avibe 上的健康数据会全部删除，所有手机也会断开健康连接。删除后不能恢复。'))).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: '清空' }));
+    await waitFor(() => expect(clear).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(toasts.show).toHaveBeenCalledExactlyOnceWith('已清空健康数据', 'success'));
+    await waitFor(() => expect(screen.queryByRole('button', { name: '清空健康数据' })).toBeNull());
+  });
+
+  it('offers Clear Health data to a member in device detail and UnlinkedHealthPanel when healthHistory is reported (including null)', async () => {
+    toasts.show.mockClear();
+    const clear = vi.spyOn(devicesApi, 'clearHealth').mockResolvedValue();
+
+    // 1. Device detail with an active changeable Health function when health_history is null (read failed, clear still allowed).
+    vi.spyOn(devicesApi, 'devices').mockResolvedValue(snapshot([iphone], { healthHistory: null }));
+    const detailView = mount('/settings/remote-access', 'member');
+    fireEvent.click(await screen.findByText('iPhone'));
+    fireEvent.click(await screen.findByRole('button', { name: '清空健康数据' }));
+    fireEvent.click(screen.getByRole('button', { name: '清空' }));
+    await waitFor(() => expect(clear).toHaveBeenCalledTimes(1));
+    detailView.unmount();
+
+    // 2. UnlinkedHealthPanel footer when health_history is null.
+    vi.spyOn(devicesApi, 'devices').mockResolvedValue(
+      snapshot([chrome], { healthHistory: null, unlinkedHealth: [{ id: 'pairing-9', device: 'iPhone 13', data: ['sleep'] }] }),
+    );
+    const unlinkedView = mount('/settings/remote-access', 'member');
+    fireEvent.click(await screen.findByRole('button', { name: '清空健康数据' }));
+    fireEvent.click(screen.getByRole('button', { name: '清空' }));
+    await waitFor(() => expect(clear).toHaveBeenCalledTimes(2));
+    unlinkedView.unmount();
+
+    // 3. Standalone no-phone card stays hidden when health_history is null (unknown history).
+    vi.spyOn(devicesApi, 'devices').mockResolvedValue(snapshot([chrome], { healthHistory: null }));
+    mount('/settings/remote-access', 'member');
+    await screen.findByText('Chrome');
+    expect(screen.queryByRole('button', { name: '清空健康数据' })).toBeNull();
+  });
+
+  it('hides Clear Health data in device detail and UnlinkedHealthPanel when health_history is omitted', async () => {
+    vi.spyOn(devicesApi, 'devices').mockResolvedValue(
+      snapshot([macbook, iphone], { unlinkedHealth: [{ id: 'pairing-9', device: 'iPhone 13', data: ['sleep'] }] }),
+    );
+    mount();
+
+    await screen.findByText('iPhone 13');
+    // UnlinkedHealthPanel renders its disconnect row, but no Clear Health footer without health_history.
+    expect(screen.getByRole('button', { name: '断开' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: '清空健康数据' })).toBeNull();
+
+    // Device detail with active Health also omits Clear Health when health_history is omitted.
+    fireEvent.click(screen.getByText('iPhone'));
+    expect(await screen.findByRole('switch', { name: '健康' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: '清空健康数据' })).toBeNull();
+  });
+
+  it('cannot be cancelled or closed by Escape once a destructive confirmation is in flight', async () => {
+    const iphoneOff: Device = { ...iphone, functions: [{ kind: 'notifications', on: true, canChange: true }] };
+    vi.spyOn(devicesApi, 'devices').mockResolvedValue(snapshot([macbook, iphoneOff], { healthHistory: true }));
+    let finishClear: (() => void) | undefined;
+    vi.spyOn(devicesApi, 'clearHealth').mockImplementation(() => new Promise<void>((resolve) => { finishClear = resolve; }));
+    mount();
+
+    fireEvent.click(await screen.findByRole('button', { name: '清空健康数据' }));
+    fireEvent.click(await screen.findByRole('button', { name: '清空' }));
+
+    const dialog = screen.getByRole('dialog');
+    await waitFor(() => expect((screen.getByRole('button', { name: '取消' }) as HTMLButtonElement).disabled).toBe(true));
+    expect((screen.getByRole('button', { name: '清空' }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.keyDown(dialog, { key: 'Escape' });
+    expect(screen.getByRole('dialog')).toBeTruthy();
+
+    await act(async () => { finishClear?.(); });
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+  });
+
   it('says an answer that never arrived as unknown and reads again, never as a failure', async () => {
     vi.spyOn(devicesApi, 'devices').mockResolvedValue(snapshot([macbook, chrome]));
     vi.spyOn(devicesApi, 'signOut').mockRejectedValue(new LostAnswer());
@@ -1003,5 +1129,84 @@ describe('Devices health metric consumers in both languages', () => {
     const activity = render(<DevicesPageView reach={on} devices={[]} activity={[entry]} />);
     expect(activity.container.textContent?.toLowerCase()).toContain(labels[2]);
     expect(activity.container.textContent).not.toContain('devices.health.');
+  });
+});
+
+describe('DevicesPageView · health update required line', () => {
+  it.each([
+    [
+      'zh',
+      '请在这台 iPhone 上更新并打开一次 Avibe，才能继续同步。',
+      '步数、活动、锻炼和睡眠 · 今天 00:12 同步',
+      '健康',
+      '清空健康数据',
+      '没有连接。要用的话，在 iPhone 的 Avibe App 里连接健康。',
+    ],
+    [
+      'en',
+      'Update Avibe on this iPhone and open it once to keep syncing.',
+      'Steps, activity, workouts, and sleep · synced today at 00:12',
+      'Health',
+      'Clear Health data',
+      'Not connected. To use it, connect Health in the Avibe App on the iPhone.',
+    ],
+  ] as const)('replaces the stale sync line with plain secondary copy when legacy_health_awaiting_adoption is true, and leaves omitted/false verbatim (%s)', async (
+    language, updateLine, syncedLine, healthLabel, clearLabel, offLine,
+  ) => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 10, 30, 12, 0, 0));
+    const syncedAt = new Date(2026, 10, 30, 0, 12, 0).toISOString();
+    await i18n.changeLanguage(language);
+
+    const parsePhone = (healthExtra: Record<string, unknown> = {}) => devicesFromWire({
+      mine: [{
+        id: 'phone',
+        group: 'mine',
+        kind: 'iphone_app',
+        display_name: 'iPhone 15 Pro',
+        app_version: '3.2.8',
+        functions: [
+          { kind: 'notifications', on: true, can_change: true },
+          { kind: 'health', on: true, can_change: true, data: ['steps', 'activity', 'workouts', 'sleep'], syncedAt, ...healthExtra },
+          { kind: 'schedule', on: true, can_change: true },
+        ],
+      }],
+    }).devices;
+
+    // 1. Flag true: replaces the stale sync text with plain muted text, no badge/red/button; switch and clear-link rules unchanged.
+    const flagged = render(<DevicesPageView reach={on} devices={parsePhone({ legacy_health_awaiting_adoption: true })} detail="phone" />);
+    const dialog = screen.getByRole('dialog');
+    const detailNode = within(dialog).getByText(said(updateLine));
+    expect(detailNode.textContent).toBe(updateLine);
+    expect(detailNode.className).toContain('text-muted');
+    expect(detailNode.className).not.toContain('destructive');
+    expect(detailNode.querySelector('button, a')).toBeNull();
+    expect(within(dialog).queryByText(said(syncedLine))).toBeNull();
+    expect(dialog.textContent).not.toContain('00:12');
+    expect(within(dialog).getByRole('switch', { name: healthLabel }).getAttribute('aria-checked')).toBe('true');
+    expect(within(dialog).queryByRole('button', { name: clearLabel })).toBeNull();
+    flagged.unmount();
+
+    // Clear link still follows healthHistory untouched.
+    const withHistory = render(<DevicesPageView reach={on} devices={parsePhone({ legacy_health_awaiting_adoption: true })} detail="phone" healthHistory />);
+    expect(within(screen.getByRole('dialog')).getByText(said(updateLine))).toBeTruthy();
+    expect(within(screen.getByRole('dialog')).getByRole('button', { name: clearLabel })).toBeTruthy();
+    withHistory.unmount();
+
+    // 2. Omitted, false, or non-boolean: verbatim match to today's synced line, with zero new copy (never inferred from app_version or syncedAt).
+    for (const extra of [{}, { legacy_health_awaiting_adoption: false }, { legacy_health_awaiting_adoption: 'true' }, { legacy_health_awaiting_adoption: 1 }]) {
+      const normal = render(<DevicesPageView reach={on} devices={parsePhone(extra)} detail="phone" />);
+      const d = screen.getByRole('dialog');
+      expect(within(d).getByText(said(syncedLine)).textContent).toBe(syncedLine);
+      expect(within(d).queryByText(said(updateLine))).toBeNull();
+      normal.unmount();
+    }
+
+    // 3. Disconnected Health (on: false) still shows the off copy even if the flag is set.
+    const off = render(<DevicesPageView reach={on} devices={parsePhone({ on: false, legacy_health_awaiting_adoption: true })} detail="phone" />);
+    const dOff = screen.getByRole('dialog');
+    expect(within(dOff).getByText(said(offLine)).textContent).toBe(offLine);
+    expect(within(dOff).queryByText(said(updateLine))).toBeNull();
+    off.unmount();
   });
 });

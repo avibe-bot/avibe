@@ -189,6 +189,40 @@ describe('Antigravity settings, auth flows, and onboarding', () => {
     expect(screen.getByText(B.testConnectionInferenceOk)).toBeTruthy();
   });
 
+  it('adopts live models returned by BackendTestPanel testBackendAuth and allows immediate retry without reload', async () => {
+    mock.api.antigravityModels.mockResolvedValue({ ok: true, models: ['gemini-4-neon'] });
+    mock.api.testBackendAuth
+      .mockResolvedValueOnce({
+        ok: false,
+        error: 'model_unsupported',
+        authenticated: true,
+        catalog_available: true,
+        inference_verified: false,
+        models: ['gemini-4.5-preview'],
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        duration_ms: 150,
+        excerpt: 'Hello from preview',
+        authenticated: true,
+        catalog_available: true,
+        inference_verified: true,
+        models: ['gemini-4.5-preview'],
+      });
+    render(wrap(<BackendTestPanel backend="antigravity" />));
+    const select = (await screen.findByLabelText(B.testConnectionModelLabel)) as HTMLSelectElement;
+    await waitFor(() => expect(select.value).toBe('gemini-4-neon'));
+
+    fireEvent.click(screen.getByRole('button', { name: B.testConnectionRun }));
+    await waitFor(() => expect(mock.api.testBackendAuth).toHaveBeenCalledWith('antigravity', { model: 'gemini-4-neon' }));
+    await waitFor(() => expect(select.value).toBe('gemini-4.5-preview'));
+    expect(screen.getAllByRole('option').map((o) => o.textContent)).toEqual(['gemini-4.5-preview']);
+
+    fireEvent.click(screen.getByRole('button', { name: B.testConnectionRun }));
+    await waitFor(() => expect(mock.api.testBackendAuth).toHaveBeenLastCalledWith('antigravity', { model: 'gemini-4.5-preview' }));
+    expect(await screen.findByText('Hello from preview')).toBeTruthy();
+  });
+
   it('shows no sign-in notice in the onboarding dialog and no a default Enterprise terminal block', async () => {
     renderDialog('oauth');
     expect(await screen.findByText(C.antigravityDialogIntro)).toBeTruthy();
@@ -202,7 +236,7 @@ describe('Antigravity settings, auth flows, and onboarding', () => {
     ['local ADC file', { adc_present: true, credentials_present: true }],
     ['metadata-server / attached SA ADC', { adc_present: false, credentials_present: false }],
   ])('completes BackendConnectionDialog when Agent Platform save confirms authenticated %s', async (_label, patch) => {
-    mock.api.getBackendConnection.mockResolvedValue(connection({ auth: 'external', ready: true }));
+    mock.api.getBackendConnection.mockResolvedValue(connection({ auth: 'agent_platform', ready: true }));
     mockAuth(
       { auth_mode: 'agent-platform', authenticated: true, gcp_project: 'ready-proj', gcp_location: 'global', error: null, ...patch },
       { adc_present: patch.adc_present },

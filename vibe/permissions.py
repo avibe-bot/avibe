@@ -1302,7 +1302,7 @@ def _clean_show_page_identifier(value: Any, *, limit: int = 200) -> str | None:
 
 def _configured_show_page_instance() -> tuple[str, str] | None | object:
     try:
-        cloud = V2Config.load().remote_access.vibe_cloud
+        cloud = V2Config.read_network().remote_access.vibe_cloud
         credentials = cloud.runtime_credentials()
         if credentials is None:
             return None

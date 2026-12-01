@@ -48,14 +48,75 @@ enum DeviceLinkEncoding {
     }
 }
 
+/// The instance's link epoch: an opaque string (32 lowercase hex today).
+/// Compared for equality only, never parsed, ordered, truncated or shown.
+enum LinkEpoch {
+    /// A nonempty string of at most 128 characters of `[0-9a-zA-Z_-]`, and
+    /// nothing else (not the wider grammar of the other opaque identifiers).
+    static func isValid(_ text: String) -> Bool {
+        (1...128).contains(text.utf8.count) && text.utf8.allSatisfy { byte in
+            (byte >= 0x30 && byte <= 0x39) || (byte >= 0x41 && byte <= 0x5A)
+                || (byte >= 0x61 && byte <= 0x7A) || byte == 0x2D || byte == 0x5F
+        }
+    }
+
+    /// A reply's `link_epoch`: a valid string. A number, null or an object is
+    /// refused.
+    static func valid(_ value: Any?) -> String? {
+        guard let text = value as? String, isValid(text) else { return nil }
+        return text
+    }
+
+    /// A stored epoch. A record an older build wrote holds an integer; it
+    /// reads as its decimal string, so the record still loads. Anything else
+    /// that is no valid epoch makes the whole stored item unreadable: by the
+    /// coordinator's rule for any corrupt item it is dropped and the next
+    /// open links anew. It is never taken for a different link's epoch, and
+    /// receipts waiting for it stay queued.
+    static func decode<Key: CodingKey>(_ container: KeyedDecodingContainer<Key>, _ key: Key) throws -> String {
+        if let text = try? container.decode(String.self, forKey: key) {
+            guard isValid(text) else {
+                throw DecodingError.dataCorruptedError(forKey: key, in: container, debugDescription: "link epoch")
+            }
+            return text
+        }
+        let number = try container.decode(Int.self, forKey: key)
+        guard number >= 0 else {
+            throw DecodingError.dataCorruptedError(forKey: key, in: container, debugDescription: "link epoch")
+        }
+        return String(number)
+    }
+
+    static func decodeIfPresent<Key: CodingKey>(_ container: KeyedDecodingContainer<Key>, _ key: Key) throws -> String? {
+        try container.contains(key) && !container.decodeNil(forKey: key) ? decode(container, key) : nil
+    }
+}
+
 /// A link this iPhone holds with one instance.
 struct DeviceLinkCredential: Codable, Equatable {
     let bearer: String
     let deviceID: String
-    let linkEpoch: Int
+    let linkEpoch: String
     /// The App version that made it. The first open after an update links
     /// again, with this bearer, and the instance rotates it.
     let shellVersion: String
+
+    private enum CodingKeys: String, CodingKey { case bearer, deviceID, linkEpoch, shellVersion }
+
+    init(bearer: String, deviceID: String, linkEpoch: String, shellVersion: String) {
+        self.bearer = bearer
+        self.deviceID = deviceID
+        self.linkEpoch = linkEpoch
+        self.shellVersion = shellVersion
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        bearer = try c.decode(String.self, forKey: .bearer)
+        deviceID = try c.decode(String.self, forKey: .deviceID)
+        linkEpoch = try LinkEpoch.decode(c, .linkEpoch)
+        shellVersion = try c.decode(String.self, forKey: .shellVersion)
+    }
 }
 
 /// A bearer offered to the instance (its challenge went to the page) and
@@ -72,6 +133,27 @@ struct DeviceLinkCandidate: Codable, Equatable {
     /// it was sent: the only thing that closes that admission if the
     /// redeem's outcome is never learned (`DELETE /link {code}`).
     var code: String?
+    /// For a rotation: the device and management epoch of the link it
+    /// replaces. Its outcome must keep both (#4517 L9).
+    var rotates: DeviceLinkIdentity? = nil
+}
+
+struct DeviceLinkIdentity: Codable, Equatable {
+    let deviceID: String
+    let linkEpoch: String
+
+    private enum CodingKeys: String, CodingKey { case deviceID, linkEpoch }
+
+    init(deviceID: String, linkEpoch: String) {
+        self.deviceID = deviceID
+        self.linkEpoch = linkEpoch
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        deviceID = try c.decode(String.self, forKey: .deviceID)
+        linkEpoch = try LinkEpoch.decode(c, .linkEpoch)
+    }
 }
 
 struct DeviceLinkRecord: Codable, Equatable {
@@ -93,25 +175,96 @@ struct DeviceLinkRevoke: Codable, Equatable {
     let origin: String
     let installationID: String
     /// The ended link's epoch; nil for a candidate the instance may hold.
-    let linkEpoch: Int?
+    let linkEpoch: String?
     let bearer: String
     /// For a candidate: the code of the redeem that carried it. Its
     /// withdrawal closes that exact admission as well, so it can no longer
     /// install the bearer, whichever reaches the instance first.
     let code: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case accountID, instanceID, origin, installationID, linkEpoch, bearer, code
+    }
+
+    init(
+        accountID: String, instanceID: String, origin: String, installationID: String,
+        linkEpoch: String?, bearer: String, code: String?
+    ) {
+        self.accountID = accountID
+        self.instanceID = instanceID
+        self.origin = origin
+        self.installationID = installationID
+        self.linkEpoch = linkEpoch
+        self.bearer = bearer
+        self.code = code
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        accountID = try c.decode(String.self, forKey: .accountID)
+        instanceID = try c.decode(String.self, forKey: .instanceID)
+        origin = try c.decode(String.self, forKey: .origin)
+        installationID = try c.decode(String.self, forKey: .installationID)
+        linkEpoch = try LinkEpoch.decodeIfPresent(c, .linkEpoch)
+        bearer = try c.decode(String.self, forKey: .bearer)
+        code = try c.decodeIfPresent(String.self, forKey: .code)
+    }
+}
+
+/// Evidence that one link's epoch is over (retired here, or refused by its
+/// instance): receipts made over it can never be delivered.
+struct DeviceLinkEnded: Codable, Hashable {
+    let accountID: String
+    let instanceID: String
+    let linkEpoch: String
+
+    private enum CodingKeys: String, CodingKey { case accountID, instanceID, linkEpoch }
+
+    init(accountID: String, instanceID: String, linkEpoch: String) {
+        self.accountID = accountID
+        self.instanceID = instanceID
+        self.linkEpoch = linkEpoch
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        accountID = try c.decode(String.self, forKey: .accountID)
+        instanceID = try c.decode(String.self, forKey: .instanceID)
+        linkEpoch = try LinkEpoch.decode(c, .linkEpoch)
+    }
 }
 
 struct DeviceLinkState: Codable, Equatable {
     var links: [DeviceLinkRecord] = []
     var revokes: [DeviceLinkRevoke] = []
+    /// Kept after the withdrawal itself is done, until no receipt or
+    /// running request of that epoch is left (`pruneEnded`).
+    var ended: [DeviceLinkEnded]? = nil
 
-    var isEmpty: Bool { links.isEmpty && revokes.isEmpty }
+    var isEmpty: Bool { links.isEmpty && revokes.isEmpty && (ended ?? []).isEmpty }
+
+    mutating func noteEnded(accountID: String, instanceID: String, epoch: String) {
+        let entry = DeviceLinkEnded(accountID: accountID, instanceID: instanceID, linkEpoch: epoch)
+        var list = ended ?? []
+        guard !list.contains(entry) else { return }
+        list.append(entry)
+        ended = list
+    }
+
+    func hasEnded(accountID: String, instanceID: String, epoch: String) -> Bool {
+        (ended ?? []).contains(DeviceLinkEnded(accountID: accountID, instanceID: instanceID, linkEpoch: epoch))
+    }
 
     /// Ends `record`: its bearers (the current one, and a candidate the
     /// instance may hold) wait for their withdrawal.
     mutating func retire(_ record: DeviceLinkRecord) {
         links.removeAll { $0.accountID == record.accountID && $0.instanceID == record.instanceID }
-        var ended: [(bearer: String, epoch: Int?, code: String?)] =
+        // The epoch that ends: the current link's, or with none left, the
+        // one a sent rotation candidate was journaled to keep.
+        if let epoch = record.current?.linkEpoch ?? record.candidate.flatMap({ $0.sent ? $0.rotates?.linkEpoch : nil }) {
+            noteEnded(accountID: record.accountID, instanceID: record.instanceID, epoch: epoch)
+        }
+        var ended: [(bearer: String, epoch: String?, code: String?)] =
             record.current.map { [($0.bearer, $0.linkEpoch, nil)] } ?? []
         // A candidate a redeem carried may be live, or become live while
         // that redeem is still on its way: it is withdrawn as well, with the
@@ -259,6 +412,19 @@ enum DeviceChannelPath: String {
     case redeem = "/api/device/v1/redeem"
     case manifest = "/api/device/v1/manifest"
     case link = "/api/device/v1/link"
+    case claim = "/api/device/v1/requests/claim"
+    case progress = "/api/device/v1/requests/progress"
+    case result = "/api/device/v1/requests/result"
+    /// Health's signed approval, consumed by the instance (#4510 D7, part b).
+    case consent = "/api/device/v1/requests/consent"
+    /// Health's days, recent or history, under its grant (#4510 D7).
+    case healthDays = "/api/device/v1/health/days"
+
+    /// The largest body this App sends there: Health's upload body is the
+    /// Health client's, the rest are small.
+    var maxRequestBytes: Int {
+        self == .healthDays ? 256 * 1024 : DeviceChannelClient.maxBodyBytes
+    }
 }
 
 struct DeviceChannelResponse {
@@ -268,6 +434,13 @@ struct DeviceChannelResponse {
 
     /// The contract's fixed error code, `{ok:false, code}`.
     var errorCode: String? { body?["code"] as? String }
+
+    /// The code of a typed refusal: the fixed envelope exactly, `ok` the JSON
+    /// boolean false and `code` a string.
+    var typedErrorCode: String? {
+        guard let ok = body?["ok"] as? NSNumber, CFGetTypeID(ok) == CFBooleanGetTypeID(), !ok.boolValue else { return nil }
+        return errorCode
+    }
 
     /// The instance's own word that this exact credential is not, and can
     /// no longer become, an active link: unknown to it (401) or revoked
@@ -291,6 +464,7 @@ enum DeviceChannelErrorCode {
     static let unknownCredential = "unknown_credential"
     static let revoked = "link_revoked"
     static let linkExists = "link_exists"
+    static let linkChanged = "link_changed"
 }
 
 protocol DeviceChannelRequesting {
@@ -346,6 +520,12 @@ final class DeviceChannelClient: NSObject, DeviceChannelRequesting, URLSessionTa
         return configuration
     }
 
+    /// The request body's bytes, the same for the same content: a request
+    /// sent again (a consent after a lost reply) is identical on the wire.
+    static func encode(_ body: [String: Any]) throws -> Data {
+        try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
+    }
+
     func send(
         origin: String, route: DeviceChannelRoute, bearer: String?, method: String,
         path: DeviceChannelPath, body: [String: Any]?, timeout: TimeInterval
@@ -360,8 +540,8 @@ final class DeviceChannelClient: NSObject, DeviceChannelRequesting, URLSessionTa
             request.setValue("Bearer " + bearer, forHTTPHeaderField: "Authorization")
         }
         if let body {
-            let data = try JSONSerialization.data(withJSONObject: body)
-            guard data.count <= Self.maxBodyBytes else { throw URLError(.dataLengthExceedsMaximum) }
+            let data = try Self.encode(body)
+            guard data.count <= path.maxRequestBytes else { throw URLError(.dataLengthExceedsMaximum) }
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.httpBody = data
         }
@@ -440,6 +620,26 @@ struct DeviceLinkContext: Equatable {
     let document: DeviceLinkDocument
 }
 
+/// One link's credential, taken for native requests (`DeviceLinkCoordinator.use`).
+/// What an instance confirmed of a link: its exact credential, device and
+/// epoch.
+struct DeviceLinkConfirmation: Equatable {
+    let bearer: String
+    let deviceID: String
+    let linkEpoch: String
+}
+
+struct DeviceLinkUse: Equatable {
+    let accountID: String
+    let instanceID: String
+    let origin: String
+    let bearer: String
+    let deviceID: String
+    let linkEpoch: String
+    /// The coordinator's erase generation when it was taken.
+    let generation: Int
+}
+
 enum DeviceLinkOutcome {
     case answer([String: Any])
     case forbidden
@@ -473,7 +673,9 @@ final class DeviceLinkCoordinator {
     private let shellVersion: String
     private let route: @MainActor (String) -> DeviceChannelRoute
     private let manifestBody: @MainActor () -> [String: Any]
-    private let adoption: @MainActor (_ accountID: String, _ instanceID: String) -> DeviceLinkAdoption
+    /// What a new link takes over, for exactly this account, instance and
+    /// the origin the link is made at.
+    private let adoption: @MainActor (_ accountID: String, _ instanceID: String, _ origin: String) -> DeviceLinkAdoption
     private let random: (Int) -> String?
     private let now: () -> Date
     /// Whether the App is in front: withdrawals go out only then, when the
@@ -492,9 +694,27 @@ final class DeviceLinkCoordinator {
     /// pending, no answer yet since launch): no link is used, and none is
     /// dropped, until avibe.bot confirms the account.
     private(set) var suspended = true
-    /// Bindings whose link its instance confirmed since this launch and the
-    /// last lapse; any other is asked before it is reported or rotated.
-    private var confirmed: Set<String> = []
+    /// avibe.bot's last confirmed answer: the account and the instances it
+    /// lists. Kept even when the Keychain could not be read to act on it.
+    private var membership: (accountID: String, instances: Set<String>)?
+    /// The exact credential, device and epoch each binding's instance
+    /// confirmed since this launch and the last lapse; any other is asked
+    /// before it is reported, rotated or used.
+    private var confirmed: [String: DeviceLinkConfirmation] = [:]
+    /// avibe.bot's confirmed lists not yet applied to the links (each
+    /// `[accountID] + instanceIDs`), kept across a locked Keychain and
+    /// relaunches. The next read of the links retires every link any of them
+    /// excludes: a later list does not undo an earlier one's removal.
+    private let listsKey = "deviceLink.unappliedLists"
+    private var unappliedLists: [[String]] {
+        get { (defaults.array(forKey: listsKey) as? [[String]]) ?? [] }
+        set { newValue.isEmpty ? defaults.removeObject(forKey: listsKey) : defaults.set(newValue, forKey: listsKey) }
+    }
+
+    /// Whether any unapplied list excludes the binding.
+    private func excludedByUnappliedLists(accountID: String, instanceID: String) -> Bool {
+        unappliedLists.contains { list in list.first != accountID || !list.dropFirst().contains(instanceID) }
+    }
     private let pendingEraseKey = "deviceLink.erasePending"
     private let defaults: UserDefaults
 
@@ -505,7 +725,7 @@ final class DeviceLinkCoordinator {
         shellVersion: String,
         route: @escaping @MainActor (String) -> DeviceChannelRoute,
         manifestBody: @escaping @MainActor () -> [String: Any],
-        adoption: @escaping @MainActor (String, String) -> DeviceLinkAdoption,
+        adoption: @escaping @MainActor (String, String, String) -> DeviceLinkAdoption,
         random: @escaping (Int) -> String? = DeviceLinkEncoding.random(bytes:),
         now: @escaping () -> Date = Date.init,
         isActive: @escaping @MainActor () -> Bool = { true }
@@ -560,6 +780,13 @@ final class DeviceLinkCoordinator {
                 state.links.forEach { state.retire($0) }
                 try store.save(state)
                 defaults.removeObject(forKey: pendingEraseKey)
+            }
+            let lists = unappliedLists
+            if !lists.isEmpty {
+                state.links.filter { excludedByUnappliedLists(accountID: $0.accountID, instanceID: $0.instanceID) }
+                    .forEach { state.retire($0) }
+                try store.save(state)
+                unappliedLists = []
             }
             return .state(state)
         } catch DeviceLinkStoreError.locked {
@@ -627,7 +854,7 @@ final class DeviceLinkCoordinator {
             }
             state = after
         }
-        if adoption(context.accountID, context.instanceID) == .blocked {
+        if adoption(context.accountID, context.instanceID, context.origin) == .blocked {
             return Self.unavailable("local_state_unavailable")
         }
         var record = state.links.first {
@@ -654,14 +881,14 @@ final class DeviceLinkCoordinator {
             // the journal stays for the next authorized recovery.
             guard generation == eraseGeneration, isCurrent() else { return .forbidden }
             switch verified {
-            case .linked(let deviceID, let epoch):
+            case .linked(let deviceID, let epoch)
+                where candidate.rotates.map({ $0.deviceID == deviceID && $0.linkEpoch == epoch }) ?? true:
                 next.current = DeviceLinkCredential(
                     bearer: candidate.bearer, deviceID: deviceID, linkEpoch: epoch,
                     shellVersion: shellVersion
                 )
                 next.candidate = nil
                 marks.insert(accountID: context.accountID, instanceID: context.instanceID)
-                confirmed.insert(binding)
             case .rejected:
                 // Not installed so far. Its admission is closed with its
                 // exact code before anything replaces it, so the redeem can
@@ -673,27 +900,60 @@ final class DeviceLinkCoordinator {
                     return isCurrent() ? Self.unavailable("unavailable") : .forbidden
                 }
                 next.candidate = nil
-            case .unknown:
+                // The last possible credential of a rotated epoch is gone:
+                // that epoch is over, recorded with the candidate's removal.
+                if next.current == nil, let rotated = candidate.rotates {
+                    guard update({ state in
+                        state.links.removeAll { $0.accountID == context.accountID && $0.instanceID == context.instanceID }
+                        state.links.append(next)
+                        state.noteEnded(accountID: context.accountID, instanceID: context.instanceID, epoch: rotated.linkEpoch)
+                    }) else {
+                        return Self.unavailable("local_state_unavailable")
+                    }
+                }
+            case .linked, .unknown:
+                // Not known, or not the identity the rotation keeps: the
+                // recovery state stays as it is.
                 return isCurrent() ? Self.unavailable("unavailable") : .forbidden
             }
             guard write(next, replacing: context) else {
                 return Self.unavailable("local_state_unavailable")
             }
+            // Confirmed only once durably the current credential.
+            if let current = next.current, current.bearer == candidate.bearer {
+                confirmed[binding] = DeviceLinkConfirmation(
+                    bearer: current.bearer, deviceID: current.deviceID, linkEpoch: current.linkEpoch
+                )
+            }
         }
 
-        if let current = next.current, !confirmed.contains(binding) {
+        if let current = next.current,
+           confirmed[binding] != DeviceLinkConfirmation(
+               bearer: current.bearer, deviceID: current.deviceID, linkEpoch: current.linkEpoch
+           ) {
             // A link kept from before this launch or a lapse: its instance
             // confirms it before it is reported or rotated.
             let verified = await verify(current.bearer, origin: context.origin)
             guard generation == eraseGeneration, isCurrent() else { return .forbidden }
             switch verified {
+            case .linked(let deviceID, let epoch) where deviceID == current.deviceID && epoch == current.linkEpoch:
+                confirmed[binding] = DeviceLinkConfirmation(
+                    bearer: current.bearer, deviceID: current.deviceID, linkEpoch: current.linkEpoch
+                )
             case .linked:
-                confirmed.insert(binding)
+                // Another device or epoch than the one kept: not this link's
+                // confirmation.
+                return Self.unavailable("unavailable")
             case .rejected(retired: true):
                 // Unknown to its instance or revoked there: nothing of it is
-                // left; a new link follows.
+                // left; a new link follows. Its epoch is recorded as over in
+                // the same write.
                 next.current = nil
-                guard write(next, replacing: context) else {
+                guard update({ state in
+                    state.links.removeAll { $0.accountID == context.accountID && $0.instanceID == context.instanceID }
+                    state.links.append(next)
+                    state.noteEnded(accountID: context.accountID, instanceID: context.instanceID, epoch: current.linkEpoch)
+                }) else {
                     return Self.unavailable("local_state_unavailable")
                 }
             case .rejected(retired: false), .unknown:
@@ -710,7 +970,10 @@ final class DeviceLinkCoordinator {
         guard let bearer = random(32), let attempt = random(16) else {
             return Self.unavailable("local_state_unavailable")
         }
-        next.candidate = DeviceLinkCandidate(bearer: bearer, attempt: attempt, sent: false, issuedAt: now())
+        next.candidate = DeviceLinkCandidate(
+            bearer: bearer, attempt: attempt, sent: false, issuedAt: now(),
+            rotates: next.current.map { DeviceLinkIdentity(deviceID: $0.deviceID, linkEpoch: $0.linkEpoch) }
+        )
         guard write(next, replacing: context) else {
             return Self.unavailable("local_state_unavailable")
         }
@@ -728,7 +991,7 @@ final class DeviceLinkCoordinator {
     }
 
     private enum Verified {
-        case linked(deviceID: String, epoch: Int)
+        case linked(deviceID: String, epoch: String)
         /// Refused (401/403); `retired` when the instance said in its own
         /// typed words that the credential is unknown or revoked.
         case rejected(retired: Bool)
@@ -769,16 +1032,14 @@ final class DeviceLinkCoordinator {
         return response?.closesAdmission ?? false
     }
 
-    private static func linkFields(_ body: [String: Any]) -> (deviceID: String, epoch: Int)? {
+    private static func linkFields(_ body: [String: Any]) -> (deviceID: String, epoch: String)? {
         guard let deviceID = body["device_id"] as? String,
               !deviceID.isEmpty, deviceID.utf8.count <= 128,
-              let epoch = body["link_epoch"] as? NSNumber,
-              CFGetTypeID(epoch) == CFNumberGetTypeID(),
-              epoch.doubleValue == epoch.doubleValue.rounded(), epoch.intValue >= 0
+              let epoch = LinkEpoch.valid(body["link_epoch"])
         else {
             return nil
         }
-        return (deviceID, epoch.intValue)
+        return (deviceID, epoch)
     }
 
     // MARK: device.linkRedeem
@@ -815,7 +1076,7 @@ final class DeviceLinkCoordinator {
         if let current = record.current {
             authorization = current.bearer
         } else {
-            switch adoption(context.accountID, context.instanceID) {
+            switch adoption(context.accountID, context.instanceID, context.origin) {
             case .none: authorization = nil
             case .bearer(let bearer): authorization = bearer
             case .blocked: return Self.failed("unavailable")
@@ -849,7 +1110,8 @@ final class DeviceLinkCoordinator {
             guard let body = response.body,
                   (body["device_channel"] as? NSNumber)?.intValue == 1,
                   body["instance_id"] as? String == context.instanceID,
-                  let linked = Self.linkFields(body)
+                  let linked = Self.linkFields(body),
+                  candidate.rotates.map({ $0.deviceID == linked.deviceID && $0.linkEpoch == linked.epoch }) ?? true
             else {
                 // Not an answer to trust either way: the candidate stays
                 // `sent`, and the next challenge asks about it.
@@ -861,18 +1123,25 @@ final class DeviceLinkCoordinator {
             )
             record.candidate = nil
             marks.insert(accountID: context.accountID, instanceID: context.instanceID)
-            confirmed.insert(binding)
             guard write(record, replacing: context) else {
                 // Still `sent` in the Keychain: recovered on the next challenge.
                 return isCurrent() ? Self.failed("unavailable") : .forbidden
             }
+            confirmed[binding] = DeviceLinkConfirmation(
+                bearer: candidate.bearer, deviceID: linked.deviceID, linkEpoch: linked.epoch
+            )
             outcome = .answer(["state": "linked", "device_id": linked.deviceID])
         case 401:
             outcome = Self.failed("code_invalid")
         case 409 where response.errorCode == DeviceChannelErrorCode.linkExists:
             // The instance still holds a link of this iPhone whose bearer is
-            // gone: the owner signs it out on the instance first.
+            // gone: the user signs it out on the instance first.
             outcome = Self.failed("link_exists")
+        case 409 where response.typedErrorCode == DeviceChannelErrorCode.linkChanged:
+            // The link was rotated or replaced between the code and this
+            // redeem: nothing was installed, and the page may start one fresh
+            // attempt.
+            outcome = Self.failed("link_changed")
         case 403, 409:
             outcome = Self.failed("ineligible")
         case 404, 413, 422, 426:
@@ -891,6 +1160,168 @@ final class DeviceLinkCoordinator {
         return isCurrent() ? outcome : .forbidden
     }
 
+    // MARK: Use by the request loop
+
+    /// What one binding's link is for the request loop, from one read.
+    enum LinkState: Equatable {
+        /// Confirmed by its instance since this launch and the last lapse,
+        /// and in avibe.bot's confirmed list: claims and receipts may use it.
+        case usable(DeviceLinkUse)
+        /// Kept, in the confirmed list, but not yet confirmed by its
+        /// instance: only the confirmation (manifest) may use it.
+        case unconfirmed(DeviceLinkUse)
+        /// The link's credential is being recovered (a redeem's outcome is
+        /// unknown) within the same management epoch: wait.
+        case recovering
+        /// The link of that epoch is positively over: refused by its
+        /// instance, retired, another epoch is current, or the binding left
+        /// avibe.bot's confirmed list.
+        case ended(epoch: String?)
+        /// Nothing can be concluded: unreadable, suspended, or no confirmed
+        /// account list yet.
+        case unknown
+    }
+
+    func state(accountID: String, instanceID: String) -> LinkState {
+        guard !suspended, let membership, case .state(let state) = load() else { return .unknown }
+        return Self.state(of: state, accountID: accountID, instanceID: instanceID, membership: membership,
+                          excluded: excludedByUnappliedLists(accountID: accountID, instanceID: instanceID),
+                          confirmed: confirmed, generation: eraseGeneration)
+    }
+
+    private static func state(
+        of state: DeviceLinkState, accountID: String, instanceID: String,
+        membership: (accountID: String, instances: Set<String>), excluded: Bool,
+        confirmed: [String: DeviceLinkConfirmation], generation: Int
+    ) -> LinkState {
+        let binding = accountID + "\u{0}" + instanceID
+        guard membership.accountID == accountID, membership.instances.contains(instanceID), !excluded else {
+            return .ended(epoch: nil)
+        }
+        guard let record = state.links.first(where: { $0.accountID == accountID && $0.instanceID == instanceID }) else {
+            return .unknown
+        }
+        if state.revokes.contains(where: { $0.instanceID == instanceID }) { return .recovering }
+        guard let current = record.current else {
+            return record.candidate?.sent == true ? .recovering : .unknown
+        }
+        let use = DeviceLinkUse(
+            accountID: accountID, instanceID: instanceID, origin: record.origin,
+            bearer: current.bearer, deviceID: current.deviceID, linkEpoch: current.linkEpoch,
+            generation: generation
+        )
+        let exact = DeviceLinkConfirmation(bearer: current.bearer, deviceID: current.deviceID, linkEpoch: current.linkEpoch)
+        return confirmed[binding] == exact ? .usable(use) : .unconfirmed(use)
+    }
+
+    /// What becomes of a receipt made over (account, instance, epoch), from
+    /// one read: delivered over its confirmed link, kept while nothing can
+    /// be concluded, or dropped on positive evidence its epoch is over.
+    enum ReceiptDisposition: Equatable {
+        case deliver(DeviceLinkUse)
+        case keep
+        case drop
+    }
+
+    func receiptDisposition(accountID: String, instanceID: String, epoch: String) -> ReceiptDisposition {
+        guard !suspended, let membership, case .state(let state) = load() else { return .keep }
+        if state.hasEnded(accountID: accountID, instanceID: instanceID, epoch: epoch) { return .drop }
+        switch Self.state(of: state, accountID: accountID, instanceID: instanceID, membership: membership,
+                          excluded: excludedByUnappliedLists(accountID: accountID, instanceID: instanceID),
+                          confirmed: confirmed, generation: eraseGeneration) {
+        case .ended: return .drop
+        case .usable(let use): return use.linkEpoch == epoch ? .deliver(use) : .drop
+        case .unconfirmed(let use): return use.linkEpoch == epoch ? .keep : .drop
+        case .recovering, .unknown: return .keep
+        }
+    }
+
+    /// A link's credential for claims and receipts: only a confirmed one.
+    func use(accountID: String, instanceID: String) -> DeviceLinkUse? {
+        if case .usable(let use) = state(accountID: accountID, instanceID: instanceID) { return use }
+        return nil
+    }
+
+    /// A link's credential for its own confirmation (the manifest), usable
+    /// or not yet confirmed.
+    func confirmationUse(accountID: String, instanceID: String) -> DeviceLinkUse? {
+        switch state(accountID: accountID, instanceID: instanceID) {
+        case .usable(let use), .unconfirmed(let use): return use
+        default: return nil
+        }
+    }
+
+    /// Forgets end evidence no receipt or running request still needs.
+    func pruneEnded(keeping: Set<DeviceLinkEnded>) {
+        guard case .state(let state) = load(), let ended = state.ended,
+              ended.contains(where: { !keeping.contains($0) })
+        else {
+            return
+        }
+        update { state in
+            let kept = (state.ended ?? []).filter { keeping.contains($0) }
+            state.ended = kept.isEmpty ? nil : kept
+        }
+    }
+
+    /// Every usable link of `accountID`.
+    func uses(accountID: String) -> [DeviceLinkUse] {
+        guard case .state(let state) = load() else { return [] }
+        return state.links.filter { $0.accountID == accountID }.compactMap {
+            use(accountID: accountID, instanceID: $0.instanceID)
+        }
+    }
+
+    /// Every link of `accountID` its manifest may go out for.
+    func confirmationUses(accountID: String) -> [DeviceLinkUse] {
+        guard case .state(let state) = load() else { return [] }
+        return state.links.filter { $0.accountID == accountID }.compactMap {
+            confirmationUse(accountID: accountID, instanceID: $0.instanceID)
+        }
+    }
+
+    /// Its instance answered the manifest for exactly this credential and
+    /// epoch: claims and receipts may use it from now on.
+    func confirm(_ use: DeviceLinkUse, epoch: String) {
+        guard epoch == use.linkEpoch, use.generation == eraseGeneration,
+              confirmationUse(accountID: use.accountID, instanceID: use.instanceID) == use
+        else {
+            return
+        }
+        confirmed[use.accountID + "\u{0}" + use.instanceID] = DeviceLinkConfirmation(
+            bearer: use.bearer, deviceID: use.deviceID, linkEpoch: use.linkEpoch
+        )
+    }
+
+    /// Whether `use` is still the binding's usable link, as it was when taken.
+    func isCurrent(_ use: DeviceLinkUse) -> Bool {
+        use.generation == eraseGeneration && self.use(accountID: use.accountID, instanceID: use.instanceID) == use
+    }
+
+    /// Whether `use` may still send its own confirmation.
+    func isCurrentForConfirmation(_ use: DeviceLinkUse) -> Bool {
+        use.generation == eraseGeneration
+            && confirmationUse(accountID: use.accountID, instanceID: use.instanceID) == use
+    }
+
+    /// The instance does not know this link (401) or keeps it revoked
+    /// (403): it is dropped here with nothing left to withdraw, and the
+    /// next first open of that instance links anew. A candidate being
+    /// recovered in the same epoch is left alone.
+    func linkRefused(_ use: DeviceLinkUse) {
+        update { state in
+            guard let index = state.links.firstIndex(where: {
+                $0.accountID == use.accountID && $0.instanceID == use.instanceID
+            }), state.links[index].current?.bearer == use.bearer else { return }
+            state.links[index].current = nil
+            // Over, unless a sent candidate may still be this epoch's link.
+            if state.links[index].candidate?.sent != true {
+                state.noteEnded(accountID: use.accountID, instanceID: use.instanceID, epoch: use.linkEpoch)
+            }
+        }
+        confirmed[use.accountID + "\u{0}" + use.instanceID] = nil
+    }
+
     // MARK: Account and instance changes
 
     /// The account session lapsed, or its state is unknown: every use stops
@@ -900,6 +1331,7 @@ final class DeviceLinkCoordinator {
     func suspend() {
         guard !suspended else { return }
         suspended = true
+        membership = nil
         confirmed.removeAll()
         eraseGeneration += 1
         attempts.removeAll()
@@ -910,6 +1342,7 @@ final class DeviceLinkCoordinator {
     func signedOut() {
         // No account now: nothing is used until one is confirmed.
         suspended = true
+        membership = nil
         confirmed.removeAll()
         eraseGeneration += 1
         attempts.removeAll()
@@ -927,9 +1360,23 @@ final class DeviceLinkCoordinator {
     /// all of them when it lists none. The account's own links are usable
     /// again, each once its instance confirms it.
     func authenticated(accountID: String, instanceIDs: [String]) {
+        let listed = Set(instanceIDs)
+        // Before any read of the links: work in flight for a binding this
+        // list may drop is fenced, confirmations of dropped bindings go, and
+        // the list waits to be applied (a locked Keychain keeps it queued).
+        if membership.map({ $0.accountID != accountID || !$0.instances.isSubset(of: listed) }) ?? true {
+            eraseGeneration += 1
+            attempts = attempts.filter { _, issued in
+                listed.contains { issued.binding == accountID + "\u{0}" + $0 }
+            }
+        }
+        confirmed = confirmed.filter { key, _ in
+            key.hasPrefix(accountID + "\u{0}") && listed.contains(String(key.dropFirst(accountID.count + 1)))
+        }
+        unappliedLists.append([accountID] + instanceIDs)
+        membership = (accountID, listed)
         suspended = false
         guard case .state(let state) = load() else { return }
-        let listed = Set(instanceIDs)
         let gone = state.links.filter {
             $0.accountID != accountID || !listed.contains($0.instanceID)
         }

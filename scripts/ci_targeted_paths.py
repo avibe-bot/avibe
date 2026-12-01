@@ -23,7 +23,25 @@ BOUNDARIES = {
         'vibe/model_hub_runtime/engine_channel_roots.json',
         'scripts/model_hub_engine_rehearsal.py', 'scripts/model_hub_engine_signing_key.py',
     }),
-    'admission': frozenset({'vibe/binding_admission.py', 'vibe/personal_claims.py', 'core/agent_auth_service.py'}),
+    'admission': frozenset({
+        'vibe/binding_admission.py', 'vibe/personal_claims.py', 'core/agent_auth_service.py',
+        # Browser callback, session/role resolution and resource ACL decisions.
+        'vibe/ui_server.py', 'vibe/remote_access.py', 'vibe/authorization.py',
+        'storage/remote_access_authorization_service.py', 'storage/resource_access_service.py',
+        # Which requests require a remote identity instead of local authority.
+        'vibe/direct_ingress.py', 'vibe/ui_compat.py', 'vibe/network_position.py',
+        'vibe/declared_proxy.py', 'vibe/instance_address.py',
+        # Browser issuance and revocation check the account reference, binding key and persisted fences.
+        'vibe/account_session_revoke.py', 'vibe/account_signout_worker.py', 'vibe/device_metadata.py',
+        'storage/device_registry.py', 'storage/device_account_signout.py', 'storage/device_activity.py',
+        'storage/device_health_owner_checks.py',
+        # Whole files: pairing locks and atomic watermark publication; scoped-row keys and writer transactions.
+        'config/v2_config.py', 'storage/lock.py', 'vibe/runtime.py', 'config/atomic_io.py',
+        'core/agent_core/tools/windows_files.py', 'storage/models.py', 'storage/db.py',
+    }),
+    # The manifest guard parses every tracked JSON/YAML file, so these inputs
+    # must run the named manifest job even when no other shared path is touched.
+    'manifest-guard': frozenset({'scripts/ci_manifest_guard.py', 'tests/test_ci_manifest_guard.py'}),
     'vault-policy': frozenset({'storage/vault_policy.py', 'storage/vault_service.py', 'storage/vault_protected.py', 'storage/vault_protected_hd.py', 'storage/vault_crypto.py', 'vibe/avault_authorization.py'}),
     'vault-window-macos': frozenset({'desktop/src-tauri/src/macos_vault_window.rs'}),
     'sign-context': frozenset({'storage/vault_signatures.py', 'storage/vault_signing_input.py', 'storage/vault_bitcoin.py', 'storage/vault_hd.py', 'storage/vault_solana.py'}),
@@ -47,6 +65,8 @@ def matched_proofs(path: str) -> set[str]:
     if path == 'patches/model-hub-engine-channel.json':
         result.add('engine-publication')
     p = PurePosixPath(path)
+    if path.startswith('scripts/desktop_gate/tests/fixtures/') and p.suffix in {'.json', '.yaml', '.yml'}:
+        result.add('manifest-guard')  # Scanned by the guard, including a removed or renamed old path.
     if p.parent.as_posix() == 'storage/alembic/versions' and p.suffix == '.py':
         result.add('migration')
     return result

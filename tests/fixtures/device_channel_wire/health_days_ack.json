@@ -1,0 +1,40 @@
+{
+  "request": {
+    "body": {
+      "computed_at": "2026-11-30T12:00:00+00:00",
+      "device_seq": 1,
+      "failures": [],
+      "grant_id": "3a86c1edb2979c3bcd1cd68a6f2d0f64",
+      "items": [
+        {
+          "availability": "ok",
+          "closed": false,
+          "day": "2026-11-30",
+          "latest_sample_end_at": "2026-11-30T11:30:00+00:00",
+          "metric": "steps",
+          "queried_at": "2026-11-30T12:00:00+00:00",
+          "timezone": "UTC",
+          "value": {
+            "count": 4200
+          }
+        }
+      ],
+      "stream": "recent",
+      "window": {
+        "from": "2026-11-30",
+        "metrics": [
+          "steps"
+        ],
+        "to": "2026-11-30"
+      }
+    },
+    "method": "PUT",
+    "path": "/api/device/v1/health/days"
+  },
+  "response": {
+    "accepted_seq": 1,
+    "grant_id": "3a86c1edb2979c3bcd1cd68a6f2d0f64",
+    "received_at": "2026-11-30T12:00:00+00:00"
+  },
+  "status": 200
+}

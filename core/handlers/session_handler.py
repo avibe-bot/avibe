@@ -2129,6 +2129,8 @@ class SessionHandler(BaseHandler):
                 )
             base_session_id = self.get_base_session_id(mapping_context)
             working_path = self.get_working_path(mapping_context)
+            if agent == "antigravity" and routing.antigravity_agent:
+                base_session_id = f"{base_session_id}:{routing.antigravity_agent}"
 
             await self._prepare_backend_for_resume(
                 agent,

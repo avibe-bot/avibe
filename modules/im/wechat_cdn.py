@@ -8,6 +8,7 @@ Handles AES-128-ECB encryption for CDN file transfers, including:
 Ported from the TypeScript reference implementation.
 """
 
+import asyncio
 import base64
 import html
 import hashlib
@@ -21,6 +22,7 @@ import aiohttp
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.primitives.padding import PKCS7
 
+from core.live_database_files import read_non_database_bytes
 from core.agent_core.ai.errors import sanitize_endpoint_text
 from modules.im.download_target import open_download_target
 
@@ -568,7 +570,7 @@ async def _upload_media_to_cdn(
         ``file_size_ciphertext``, ``filekey``, ``raw_md5``.
     """
     path = Path(file_path)
-    plaintext = path.read_bytes()
+    plaintext = await asyncio.to_thread(read_non_database_bytes, path)
     rawsize = len(plaintext)
     rawfilemd5 = hashlib.md5(plaintext).hexdigest()
     filesize = aes_ecb_padded_size(rawsize)

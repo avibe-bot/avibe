@@ -82,6 +82,7 @@ from tests.ui_server_test_helpers import csrf_headers, remote_session_cookie
 from vibe import remote_access, show_identity, ui_server
 from vibe.ui_compat import TEST_REMOTE_ADDR_HEADER
 from vibe.ui_server import app
+from vibe.show_live_authority import ShowFence
 from storage import message_deliveries
 
 
@@ -6805,7 +6806,7 @@ def test_public_show_page_clears_show_event_write_cookie(monkeypatch, tmp_path):
     assert "permissions-policy" not in response.headers
 
 
-def test_show_events_stream_replays_persisted_pages_with_batch_authorization_checks(
+def test_show_events_stream_replays_persisted_pages_with_one_admission(
     monkeypatch,
     tmp_path,
 ):
@@ -6818,19 +6819,11 @@ def test_show_events_stream_replays_persisted_pages_with_batch_authorization_che
     _create_agent_session("ses123")
     _create_show_page("ses123", "private")
     cookie = _active_org_cookie(config)
-    identity = remote_access.parse_session_identity(config, cookie)
-    assert identity is not None
-    authorization_checks = []
+    from unittest.mock import Mock
 
-    async def _authorization_state(*args, **kwargs):
-        authorization_checks.append((args, kwargs))
-        return "current"
-
-    monkeypatch.setattr(
-        ui_server,
-        "_remote_stream_authorization_state",
-        _authorization_state,
-    )
+    resolves = Mock(wraps=remote_access.resolve_current_authorization)
+    monkeypatch.setattr(remote_access, 'resolve_current_authorization', resolves)
+    fence = ShowFence.remote('ses123', cookie, 'alex.avibe.bot')
     store = ShowSessionEventStore()
     try:
         for index in range(501):
@@ -6853,11 +6846,7 @@ def test_show_events_stream_replays_persisted_pages_with_batch_authorization_che
         response = await _show_events_stream(
             "ses123",
             authorization_context=instance_owner_context(),
-            remote_session_identity=identity,
-            remote_session_payload=identity,
-            remote_session_cookie=cookie,
-            remote_request_host="alex.avibe.bot",
-            remote_config=config,
+            fence=fence,
         )
         iterator = response.body_iterator.__aiter__()
         chunks = []
@@ -6877,7 +6866,7 @@ def test_show_events_stream_replays_persisted_pages_with_batch_authorization_che
     assert "id: show_evt_500" in body
     assert '"id": "show_evt_000"' in body
     assert '"id": "show_evt_500"' in body
-    assert len(authorization_checks) == 3
+    assert resolves.call_count == 1
 
 
 def test_show_events_stream_forwards_live_dispatch_events(monkeypatch, tmp_path):
@@ -6918,31 +6907,6 @@ def test_show_events_stream_forwards_live_dispatch_events(monkeypatch, tmp_path)
 
     assert "event: show.dispatch" in body
     assert '"show_event_id": "show_evt_1"' in body
-
-
-def test_private_show_events_stream_ends_at_authorization_refresh_deadline(monkeypatch, tmp_path):
-    from vibe.ui_server import _show_events_stream
-
-    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
-    _save_config(tmp_path)
-    _create_agent_session("ses123")
-    _create_show_page("ses123", "private")
-
-    async def _collect_until_expired() -> list[str | bytes]:
-        response = await _show_events_stream(
-            "ses123",
-            authorization_refresh_at=ui_server.time.time(),
-        )
-        iterator = response.body_iterator.__aiter__()
-        try:
-            chunks = [await iterator.__anext__()]
-            with pytest.raises(StopAsyncIteration):
-                await asyncio.wait_for(iterator.__anext__(), timeout=1)
-        finally:
-            await iterator.aclose()
-        return chunks
-
-    assert len(asyncio.run(_collect_until_expired())) == 1
 
 
 def test_private_show_events_stream_ignores_project_access_revocation(monkeypatch, tmp_path):
@@ -9369,7 +9333,7 @@ def test_websocket_transport_failure_keeps_healthy_runtime_snapshot(monkeypatch,
     base_url = manager._base_url
 
     with pytest.raises(ClientConnectionError):
-        asyncio.run(ui_server._proxy_show_runtime_websocket(websocket, "ses123"))
+        asyncio.run(ui_server._proxy_show_runtime_websocket(websocket, "ses123", fence=ShowFence("ses123")))
 
     assert manager._base_url == base_url
 
@@ -9384,7 +9348,7 @@ def test_websocket_transport_failure_invalidates_unhealthy_runtime(monkeypatch, 
     websocket = SimpleNamespace(url=SimpleNamespace(query=""))
 
     with pytest.raises(ClientConnectionError):
-        asyncio.run(ui_server._proxy_show_runtime_websocket(websocket, "ses123"))
+        asyncio.run(ui_server._proxy_show_runtime_websocket(websocket, "ses123", fence=ShowFence("ses123")))
 
     assert manager._base_url is None
     assert "reason=hmr_connection_error" in caplog.text
@@ -9428,7 +9392,7 @@ def test_delayed_websocket_failure_does_not_invalidate_replacement_process(monke
     websocket = SimpleNamespace(url=SimpleNamespace(query=""))
 
     with pytest.raises(ClientConnectionError):
-        asyncio.run(ui_server._proxy_show_runtime_websocket(websocket, "ses123"))
+        asyncio.run(ui_server._proxy_show_runtime_websocket(websocket, "ses123", fence=ShowFence("ses123")))
 
     assert manager._process is replacement_process
     assert manager._base_url == base_url
@@ -9451,7 +9415,7 @@ def test_websocket_handshake_response_does_not_invalidate_runtime(monkeypatch, t
     websocket = SimpleNamespace(url=SimpleNamespace(query=""))
 
     with pytest.raises(WSServerHandshakeError):
-        asyncio.run(ui_server._proxy_show_runtime_websocket(websocket, "ses123"))
+        asyncio.run(ui_server._proxy_show_runtime_websocket(websocket, "ses123", fence=ShowFence("ses123")))
 
     assert manager._base_url == base_url
 
@@ -13258,191 +13222,6 @@ def test_private_show_page_hmr_websocket_accepts_remote_session(monkeypatch, tmp
         assert getattr(exc, "code", None) == 1011
     finally:
         set_show_runtime_manager_for_tests(None)
-
-
-def test_private_show_page_hmr_websocket_closes_when_authorization_is_unavailable(
-    monkeypatch,
-    tmp_path,
-):
-    class RecordingWebSocket:
-        headers = {"host": "alex.avibe.bot"}
-
-        def __init__(self):
-            self.calls = []
-
-        async def accept(self, *, subprotocol=None):
-            self.calls.append(("accept", subprotocol))
-
-        async def close(self, code=1000):
-            self.calls.append(("close", code))
-
-    proxy_calls = []
-
-    async def blocking_proxy(websocket, session_id):
-        await websocket.accept(subprotocol="vite-hmr")
-        proxy_calls.append(("started", session_id))
-        try:
-            await asyncio.Event().wait()
-        except asyncio.CancelledError:
-            proxy_calls.append(("cancelled", session_id))
-            raise
-
-    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
-    _save_config(tmp_path)
-    _create_show_page("ses123", "private")
-    monkeypatch.setattr(ui_server, "_show_runtime_hmr_origin_allowed", lambda websocket: True)
-    monkeypatch.setattr(ui_server, "_websocket_is_local_request", lambda *args: False)
-    monkeypatch.setattr(ui_server, "_show_runtime_websocket_authorized", lambda websocket, **kwargs: True)
-    monkeypatch.setattr(ui_server, "_project_session_access_allowed", lambda *args: True)
-    monkeypatch.setattr(
-        ui_server,
-        "_show_runtime_websocket_resource_context",
-        lambda websocket, **kwargs: resource_access_service.ResourceUserContext(
-            instance_role="editor",
-            subject="remote-member",
-            instance_access_source="organization_group",
-            organization_id="org-1",
-            organization_member_id="membership-1",
-            organization_role="member",
-            is_remote=True,
-        ),
-    )
-    remote_payload = {
-        "sub": "remote-member",
-        "vibe_instance_role": "editor",
-        "vibe_instance_access_source": "organization_group",
-        "vibe_organization_id": "org-1",
-        "vibe_organization_member_id": "membership-1",
-        "vibe_organization_role": "member",
-    }
-
-    async def authorize(*args, **kwargs):
-        return {"sub": "remote-member"}, remote_access.AuthorizationResolution(
-            "current",
-            payload=remote_payload,
-        )
-
-    async def authorization_loss(*args, **kwargs):
-        return "unavailable"
-
-    monkeypatch.setattr(ui_server, "_remote_access_websocket_authorization", authorize)
-    monkeypatch.setattr(
-        ui_server,
-        "_wait_for_remote_session_authorization_loss",
-        authorization_loss,
-    )
-    monkeypatch.setattr(ui_server, "_proxy_show_runtime_websocket", blocking_proxy)
-    websocket = RecordingWebSocket()
-
-    asyncio.run(ui_server.show_runtime_hmr_websocket(websocket, "ses123"))
-
-    assert websocket.calls == [
-        ("accept", "vite-hmr"),
-        ("close", ui_server._AUTHORIZATION_UNAVAILABLE_WEBSOCKET_CLOSE_CODE),
-    ]
-    assert proxy_calls == [("started", "ses123"), ("cancelled", "ses123")]
-
-
-def test_remote_org_show_page_hmr_ignores_resource_acl_changes(
-    monkeypatch,
-    tmp_path,
-):
-    from vibe.sse_broker import broker
-
-    class RecordingWebSocket:
-        headers = {"host": "alex.avibe.bot"}
-
-        def __init__(self):
-            self.calls = []
-
-        async def accept(self, *, subprotocol=None):
-            self.calls.append(("accept", subprotocol))
-
-        async def close(self, code=1000):
-            self.calls.append(("close", code))
-
-    proxy_started = asyncio.Event()
-    proxy_calls = []
-
-    async def blocking_proxy(websocket, session_id):
-        await websocket.accept(subprotocol="vite-hmr")
-        proxy_calls.append(("started", session_id))
-        proxy_started.set()
-        try:
-            await asyncio.Event().wait()
-        except asyncio.CancelledError:
-            proxy_calls.append(("cancelled", session_id))
-            raise
-
-    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
-    _save_config(tmp_path)
-    _create_agent_session("ses123")
-    _create_show_page("ses123", "private")
-    monkeypatch.setattr(ui_server, "_show_runtime_hmr_origin_allowed", lambda websocket: True)
-    monkeypatch.setattr(ui_server, "_websocket_is_local_request", lambda *args: False)
-    monkeypatch.setattr(ui_server, "_show_runtime_websocket_authorized", lambda websocket, **kwargs: True)
-    remote_payload = {
-        "sub": "remote-editor",
-        "email": "alice@example.com",
-        "vibe_instance_role": "editor",
-        "vibe_instance_access_source": "organization_group",
-        "vibe_organization_id": "org-1",
-        "vibe_organization_member_id": "member-remote-editor",
-        "vibe_organization_role": "member",
-        "vibe_group_ids": ["group-engineering"],
-    }
-
-    async def authorize(*args, **kwargs):
-        return {"sub": "remote-editor"}, remote_access.AuthorizationResolution(
-            "current",
-            payload=remote_payload,
-        )
-
-    async def authorization_loss(*args, **kwargs):
-        await asyncio.Event().wait()
-
-    monkeypatch.setattr(ui_server, "_remote_access_websocket_authorization", authorize)
-    monkeypatch.setattr(
-        ui_server,
-        "_wait_for_remote_session_authorization_loss",
-        authorization_loss,
-    )
-    monkeypatch.setattr(
-        ui_server,
-        "_show_runtime_websocket_resource_context",
-        lambda websocket, **kwargs: resource_access_service.ResourceUserContext(
-            subject="remote-editor",
-            email="alice@example.com",
-            organization_id="org-1",
-            organization_member_id="member-remote-editor",
-            organization_role="member",
-            group_ids=frozenset({"group-engineering"}),
-            instance_role="editor",
-            instance_access_source="organization_group",
-            is_remote=True,
-        ),
-    )
-    monkeypatch.setattr(ui_server, "_proxy_show_runtime_websocket", blocking_proxy)
-    websocket = RecordingWebSocket()
-
-    async def _run_after_acl_change() -> None:
-        task = asyncio.create_task(ui_server.show_runtime_hmr_websocket(websocket, "ses123"))
-        await asyncio.wait_for(proxy_started.wait(), timeout=1)
-        # A Resource ACL change must not close the /show HMR socket: /show
-        # admission is instance-role only and no longer reads a page policy.
-        broker.publish(
-            "authorization.changed",
-            {"project_ids": [], "resource_kinds": ["agent"]},
-        )
-        with pytest.raises(asyncio.TimeoutError):
-            await asyncio.wait_for(task, timeout=0.2)
-        task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
-
-    asyncio.run(_run_after_acl_change())
-
-    assert websocket.calls == [("accept", "vite-hmr")]
-    assert proxy_calls == [("started", "ses123"), ("cancelled", "ses123")]
 
 
 def test_private_show_page_hmr_websocket_accepts_setup_host_local_peer(monkeypatch, tmp_path):

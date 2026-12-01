@@ -168,10 +168,10 @@ def test_creation_scans_only_online_copies_and_records_the_distinction(tmp_path,
     assert _value(snapshot / "vibe.sqlite") == "committed"
 
 
-def test_corrupt_data_page_in_clone_is_deferred_then_refused_on_restore(tmp_path, monkeypatch):
+def test_corrupt_data_page_in_clone_is_deferred_then_refused_on_restore(restore_state_dir, monkeypatch):
     # The schema/header are readable, so this is an actual full-page check at
     # restore, not an incidental failure opening a non-SQLite file at creation.
-    db = tmp_path / "vibe.sqlite"
+    db = restore_state_dir / "vibe.sqlite"
     _database(db)
     with closing(sqlite3.connect(db)) as conn:
         page = conn.execute("SELECT rootpage FROM sqlite_master WHERE name='records'").fetchone()[0]
@@ -200,12 +200,12 @@ def test_corrupt_data_page_in_clone_is_deferred_then_refused_on_restore(tmp_path
     assert verification["error"]
 
 
-def test_native_clone_is_an_independent_restorable_database(tmp_path):
-    db = tmp_path / "vibe.sqlite"
+def test_native_clone_is_an_independent_restorable_database(restore_state_dir):
+    db = restore_state_dir / "vibe.sqlite"
     _database(db, wal_tail=True)
     # Probe the actual filesystem, not only the OS; CI's Linux tempfs/ext4 may
     # not offer reflinks. Unsupported filesystems are covered by fallback above.
-    probe = tmp_path / "clone-probe"
+    probe = restore_state_dir / "clone-probe"
     try:
         backups._clone_file(db, probe)
     except (OSError, AttributeError, subprocess.SubprocessError) as exc:

@@ -1,0 +1,2 @@
++0.3s desktop shell starting
++2.7s desktop account restore: instance_authorization_unavailable

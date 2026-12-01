@@ -13,7 +13,7 @@ import { phoneShell, workbenchFixtures } from '../workbench/fixtures';
 import { showPages } from './fixtures';
 import { settingsConfig } from '../settings/fixtures';
 
-const page = showPages[0];
+const page = { ...showPages[0], public_url: `https://studio.example/show/${showPages[0].session_id}/`, active_url: `https://studio.example/show/${showPages[0].session_id}/` };
 const sid = page.session_id;
 const route = `/apps/show/${sid}`;
 const access = {
@@ -46,6 +46,7 @@ const SHARING_APP = { ...IOS_APP_CAPABILITIES, 'c1.share_draft': 1 };
 
 const openShare = 'role=button[name="{t:chat.showPage.share}"]';
 const states: { name: string; title: string; shell: Record<string, number>; click: string[] }[] = [
+  { name: 'home', title: '添加到主屏幕 · App 内 Safari', shell: { ...SHARING_APP, showHomeScreen: 1 }, click: [openShare] },
   { name: 'menu', title: '分享 · 链接、PDF 与图片', shell: SHARING_APP, click: [openShare] },
   {
     name: 'confirm',

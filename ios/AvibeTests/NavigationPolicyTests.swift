@@ -5239,6 +5239,53 @@ extension NavigationPolicyTests {
         }
     }
 
+    /// The old bridge's legacy evidence (#4510 D1): the verified primary
+    /// document's own fresh `/api/version`, a 200 JSON object naming its
+    /// version and no `device_channel`. Anything else is no evidence.
+    @MainActor
+    func testLegacyEvidenceComesOnlyFromAFreshVersionAnswerOfAVerifiedDocument() async throws {
+        let page = "<!doctype html><title>workbench</title>"
+        let rows: [(name: String, marked: Bool, version: LocalHTTPResponse, expected: Bool?)] = [
+            ("legacy instance", true, .json(#"{"current":"3.2.9","latest":null}"#), true),
+            ("v1 instance", true, .json(#"{"current":"3.3.0","device_channel":1}"#), false),
+            ("no version answer", true, .status(404), nil),
+            ("redirected", true, LocalHTTPResponse(status: 302, headers: [("Location", "/elsewhere")], body: Data()), nil),
+            ("not JSON", true, .html("<p>hello</p>"), nil),
+            ("no version field", true, .json(#"{"ok":true}"#), nil),
+            ("unverified document", false, .json(#"{"current":"3.2.9"}"#), nil),
+        ]
+        for row in rows {
+            let marked = row.marked
+            let version = row.version
+            let server = try LocalHTTPServer { request in
+                switch request.path {
+                case "/": return marked ? .html(page, headers: [("X-Avibe-Workbench", "1")]) : .html(page)
+                case "/api/version": return version
+                case "/elsewhere": return .json(#"{"current":"3.2.9"}"#)
+                default: return .status(404)
+                }
+            }
+            let baseURL = try await server.start()
+            defer { server.stop() }
+            let origin = try XCTUnwrap(WebOrigin(url: baseURL, requiresHTTPS: false))
+            var events: [RuntimeNavigationEvent] = []
+            let controller = WebViewController(
+                instanceOrigin: origin,
+                websiteDataStore: .nonPersistent(),
+                runtimeNavigationChanged: { events.append($0) },
+                didStartLoading: {},
+                didFinishLoading: {},
+                didFailLoading: {}
+            )
+            let window = host(controller)
+            defer { window.isHidden = true }
+            try await waitUntil { events.contains { $0.stage == .finished } }
+            if marked { try await waitUntil { controller.hasLivePrimaryDocument } }
+            let evidence = await controller.legacyVersionEvidence()
+            XCTAssertEqual(evidence, row.expected, row.name)
+        }
+    }
+
     /// A live document counts for the device link only on positive evidence
     /// (#4510): a main-frame 200 for a Workbench URL of the instance, no
     /// redirect, and no service worker controlling it. A wrong status, a

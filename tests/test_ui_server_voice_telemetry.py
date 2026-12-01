@@ -341,6 +341,8 @@ def test_voice_telemetry_keeps_the_ios_apps_timings_of_a_hold_it_recognised(capl
         "trackStart": "none",
         "end": "rendered",
         "hold": "early",
+        "holdWhy": "other",
+        "holdRoute": "Speaker",
         "holdRecMs": 200,
         "holdLiveMs": 61,
         "holdBufMs": 160,
@@ -375,7 +377,7 @@ def test_voice_telemetry_keeps_the_ios_apps_timings_of_a_hold_it_recognised(capl
     with caplog.at_level(logging.INFO, logger="vibe.ui_server"):
         response = client.post(
             "/api/asr/telemetry",
-            # Anything else the App said of the hold (its audio route, say) is not kept.
+            # Unmapped fields from the App (raw route, say) are not kept.
             json=_capture_trace(pressMs=204, attempts=[{**attempt, "route": "Speaker"}]),
             headers=csrf_headers(client),
         )
@@ -383,8 +385,25 @@ def test_voice_telemetry_keeps_the_ios_apps_timings_of_a_hold_it_recognised(capl
     assert response.status_code == 200
     _, metric = _logged_metric(caplog)
     assert metric["attempts"] == [attempt]
+    for extra in (
+        {"hold": "late", "holdWhy": "bluetooth", "holdRoute": "BluetoothA2DPOutput"},
+        {"hold": "late", "holdWhy": "unknown", "holdRoute": "unknown"},
+        {"hold": "early", "holdRoute": "none"},
+    ):
+        caplog.clear()
+        with caplog.at_level(logging.INFO, logger="vibe.ui_server"):
+            response = client.post(
+                "/api/asr/telemetry",
+                json=_capture_trace(attempts=[{"kind": "native", **extra}]),
+                headers=csrf_headers(client),
+            )
+        assert response.status_code == 200, extra
+        _, metric = _logged_metric(caplog)
+        assert metric["attempts"] == [{"kind": "native", **extra}]
     for bad in (
-        {"hold": "sometimes"}, {"holdLiveMs": -139}, {"holdAdoptMs": "soon"}, {"holdActMs": True},
+        {"hold": "sometimes"}, {"holdWhy": "call_audio"}, {"holdWhy": 1},
+        {"holdRoute": "Owner AirPods Pro"}, {"holdRoute": ""},
+        {"holdLiveMs": -139}, {"holdAdoptMs": "soon"}, {"holdActMs": True},
         {"holdT": "50"}, {"holdTapsW50": -1}, {"holdCfgTo": "Jabra Evolve"}, {"holdRestarts": "1"},
     ):
         response = client.post(
@@ -418,16 +437,46 @@ def test_voice_telemetry_keeps_why_the_ios_app_did_not_follow_a_hold(caplog):
 
 def test_voice_telemetry_keeps_page_hold_threshold_and_click_aggregates(caplog):
     client = app.test_client()
+    by_surface = {
+        "composer": {
+            "holdTaps": 8,
+            "holdTapsOpen": 2,
+            "holdTapsW50": 7,
+            "holdTapsW80": 5,
+            "holdTapsW100": 2,
+            "holdTapsW120": 1,
+            "holdTapsMedianMs": 86,
+            "holdStartThresholdMs": 180,
+            "holdStartSource": "mouse_status",
+        },
+        "bot_avatar": {
+            "holdTaps": 4,
+            "holdTapsOpen": 1,
+            "holdTapsW50": 4,
+            "holdTapsW80": 2,
+            "holdTapsW100": 1,
+            "holdTapsW120": 0,
+            "holdTapsMedianMs": 78,
+            "holdStartThresholdMs": 180,
+            "holdStartSource": "mouse_status",
+        },
+    }
     page_fields = {
-        "holdStartThresholdMs": 100,
-        "holdStartSource": "status",
-        "holdTaps": 12,
-        "holdTapsOpen": 3,
-        "holdTapsW50": 11,
-        "holdTapsW80": 7,
-        "holdTapsW100": 3,
+        "holdSurface": "composer",
+        "holdStartThresholdMs": 180,
+        "holdStartSource": "mouse_status",
+        "holdTaps": 8,
+        "holdTapsOpen": 2,
+        "holdTapsW50": 7,
+        "holdTapsW80": 5,
+        "holdTapsW100": 2,
         "holdTapsW120": 1,
-        "holdTapsMedianMs": 84,
+        "holdTapsMedianMs": 86,
+        # Unknown keys inside a surface summary are stripped, never logged.
+        "holdTapsBySurface": {
+            "composer": {**by_surface["composer"], "text": "must not be logged"},
+            "bot_avatar": by_surface["bot_avatar"],
+        },
     }
     with caplog.at_level(logging.INFO, logger="vibe.ui_server"):
         response = client.post(
@@ -438,16 +487,21 @@ def test_voice_telemetry_keeps_page_hold_threshold_and_click_aggregates(caplog):
     assert response.status_code == 200
     _, metric = _logged_metric(caplog)
     for key, value in page_fields.items():
-        assert metric[key] == value
+        if key == "holdTapsBySurface":
+            assert metric[key] == by_surface
+        else:
+            assert metric[key] == value
 
-    response = client.post(
-        "/api/asr/telemetry",
-        json=_capture_trace(holdStartThresholdMs=50, holdStartSource="default"),
-        headers=csrf_headers(client),
-    )
-    assert response.status_code == 200
+    for surface, source in (("bot_avatar", "status"), ("main_bot_tab", "default")):
+        response = client.post(
+            "/api/asr/telemetry",
+            json=_capture_trace(holdSurface=surface, holdStartThresholdMs=50, holdStartSource=source),
+            headers=csrf_headers(client),
+        )
+        assert response.status_code == 200
 
     for field, bad in (
+        ("holdSurface", "sidebar"),
         ("holdStartSource", "cached"),
         ("holdStartThresholdMs", -1),
         ("holdStartThresholdMs", True),
@@ -455,6 +509,10 @@ def test_voice_telemetry_keeps_page_hold_threshold_and_click_aggregates(caplog):
         ("holdTapsOpen", -1),
         ("holdTapsW100", 1.5),
         ("holdTapsMedianMs", -5),
+        ("holdTapsBySurface", ["composer"]),
+        ("holdTapsBySurface", {"unknown_surface": {"holdTaps": 1}}),
+        ("holdTapsBySurface", {"bot_avatar": {"holdTaps": -1}}),
+        ("holdTapsBySurface", {"bot_avatar": {"holdStartSource": "cached"}}),
     ):
         response = client.post(
             "/api/asr/telemetry",

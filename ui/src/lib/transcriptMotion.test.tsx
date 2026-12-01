@@ -229,12 +229,20 @@ describe('transcriptMotion clip-path disclosures', () => {
     expect(container.querySelector('[data-transcript-curtain-clip]')).toBeNull();
 
     const panel = container.querySelector<HTMLElement>(`[${REVEAL_ATTRIBUTE}]`)!;
+    const afterRow = container.querySelector<HTMLElement>('[data-message-id="m2"]')!;
     const openClips = clipRecordsFor(panel);
     expect(openClips).toHaveLength(1);
     // Opens from pill height (28px -> bottom inset 172px) to full height + 8px pad (-8px),
     // preserving top (-16px) and horizontal (-24px) bleeds.
     expect(openClips[0].keyframes[0].clipPath).toBe('inset(-16px -24px 172px -24px)');
     expect(openClips[0].keyframes[1].clipPath).toBe('inset(-16px -24px -8px -24px)');
+    // Rows below animate `--transcript-disclose-y` via `translate` so they stay on the same
+    // `document.timeline.currentTime` frame clock as `clipPath` in WebKit.
+    expect(afterRow.style.translate).toBe('0 var(--transcript-disclose-y, 0px)');
+    const rowMove = records.find((record) => record.target === afterRow && record.keyframes.some((frame) => '--transcript-disclose-y' in frame));
+    expect(rowMove).toBeDefined();
+    expect(rowMove!.keyframes[0]['--transcript-disclose-y']).toBe('-172px');
+    expect(rowMove!.keyframes.at(-1)?.['--transcript-disclose-y']).toBe('0px');
 
     // Late loading growth (resettle) extends the clip edge smoothly without injecting a curtain.
     nowMs = 1150;
@@ -245,15 +253,18 @@ describe('transcriptMotion clip-path disclosures', () => {
     expect(openClips[0].animation.playState).toBe('idle');
     expect(resettledClips[1].keyframes.at(-1)?.clipPath).toBe('inset(-16px -24px -8px -24px)');
 
-    // Once the opening clip finishes, it is cancelled cleanly so clip-path returns to none at rest.
+    // Once the opening clip and row move finish, both clean up cleanly to rest.
+    nowMs = 2000;
     await act(async () => {
       resettledClips[1].animation.finish();
+      const latestRowMove = records.filter((record) => record.target === afterRow && record.keyframes.some((frame) => '--transcript-disclose-y' in frame)).at(-1)!;
+      latestRowMove.animation.finish();
       await Promise.resolve();
     });
     expect(resettledClips[1].animation.playState).toBe('idle');
+    expect(afterRow.style.translate).toBe('');
 
     // Closing folds the panel back to the pill's height (28px -> bottom inset 252px) and holds until unmount.
-    nowMs = 2000;
     rerender(<Harness open={false} closing panelHeight={280} />);
     expect(container.querySelector('[data-transcript-curtain]')).toBeNull();
     const closeClip = clipRecordsFor(panel).at(-1)!;

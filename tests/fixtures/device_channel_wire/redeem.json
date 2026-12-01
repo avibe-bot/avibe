@@ -1,0 +1,17 @@
+{
+  "request": {
+    "body": {
+      "code": "TuU_kjdzd58CyVz2OxmMBsxtgBIueHkzvuRGZf_WWsg",
+      "credential": "4ku8_eKhqGARutJDwTTwEt2kus9keVbWmAlqlJML3oM"
+    },
+    "method": "POST",
+    "path": "/api/device/v1/redeem"
+  },
+  "response": {
+    "device_channel": 1,
+    "device_id": "7df2a31cc48c244bc6e3914e103166ecfec5dff3f7fdc07b716a002a93564ccf",
+    "instance_id": "inst_fixture_001",
+    "link_epoch": "750ac853d220ba33ac1eb72f4280cc10"
+  },
+  "status": 200
+}
