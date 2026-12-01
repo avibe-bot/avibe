@@ -647,7 +647,10 @@ def _startup_sqlite_limit(target: Path) -> int:
             return SQLITE_BACKUP_RETENTION
         bind, verify = tools
         binding = bind(target)
-        if binding.identity is None or target != binding.path:
+        # Resolve only the selected home. Links below it are not aliases for
+        # the registered state/main and may not authorize zero retention.
+        expected = paths.physical_home(paths.get_vibe_remote_dir()) / 'state' / 'vibe.sqlite'
+        if binding.identity is None or expected != binding.path:
             return SQLITE_BACKUP_RETENTION
         with closing(binding.open_writer(sqlite3.connect, allow_create=False, timeout=0)) as db:
             db.execute('PRAGMA query_only=ON')

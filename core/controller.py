@@ -2578,6 +2578,11 @@ class Controller:
         short-lived sessions still get their first pass on startup. Work runs
         on a single-worker executor so shutdown can join it.
         """
+        from core.device_channel_release import SHIPS_V1
+
+        if not SHIPS_V1:
+            await self._storage_maintenance_worker(None)
+            return
         from storage.backup_maintenance import listen_for_backup_pass
 
         wake = asyncio.Event()
@@ -2600,7 +2605,7 @@ class Controller:
         loop = asyncio.get_running_loop()
         try:
             while True:
-                if wake.is_set():
+                if wake is not None and wake.is_set():
                     wake.clear()
                     self._sqlite_backup_start_checked = False
                     self._next_sqlite_backup_check = 0
@@ -2632,6 +2637,9 @@ class Controller:
                     logger.error("Agent trace-event retention failed", exc_info=True)
                 search_delay = 1 if getattr(self, "_message_search_pending", False) else 60
                 delay = min(search_delay, getattr(self, "_sqlite_backup_retry_delay", 60))
+                if wake is None:
+                    await asyncio.sleep(delay)
+                    continue
                 try:
                     await asyncio.wait_for(wake.wait(), timeout=delay)
                 except asyncio.TimeoutError:

@@ -244,13 +244,15 @@ def test_retention_loop_checks_before_first_sleep(monkeypatch, index_status, int
     monkeypatch.setattr("storage.message_search_index.run_pass", lambda *args, **kwargs: index_status)
     monkeypatch.setattr("storage.db.get_cached_sqlite_engine", lambda: object())
 
-    async def _wait_once_then_cancel(awaitable, *, timeout: float) -> None:
-        awaitable.close()
-        assert timeout == interval
-        # The first timed wait follows the first pass.
+    async def _sleep_once_then_cancel(seconds):
+        assert seconds == interval
         raise asyncio.CancelledError
 
-    monkeypatch.setattr(asyncio, "wait_for", _wait_once_then_cancel)
+    monkeypatch.setattr('core.device_channel_release.SHIPS_V1', False)
+    monkeypatch.setattr('storage.backup_maintenance.listen_for_backup_pass',
+                        lambda *_: pytest.fail('OFF registered wake listener'))
+    monkeypatch.setattr(asyncio, 'wait_for', lambda *_a, **_kw: pytest.fail('OFF polled wake'))
+    monkeypatch.setattr(asyncio, 'sleep', _sleep_once_then_cancel)
 
     async def _run() -> None:
         try:
@@ -265,6 +267,7 @@ def test_retention_loop_checks_before_first_sleep(monkeypatch, index_status, int
 def test_pair_wakes_same_worker_without_overlapping_passes(monkeypatch):
     from storage.backup_maintenance import request_backup_pass
 
+    monkeypatch.setattr('core.device_channel_release.SHIPS_V1', True)
     controller = Controller.__new__(Controller)
     signals = []
     second = threading.Event()

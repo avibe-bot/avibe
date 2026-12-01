@@ -29,8 +29,16 @@ def _main(path, phase):
 def test_master_retains_newest_copy_even_with_a_paired_receipt(tmp_path, monkeypatch):
     # Exercise the real release predicate through the count pass: no mock of
     # the opener, selector, proof, retention limit or candidate classifier.
+    import builtins
     from core import device_channel_release
 
+    original_import = builtins.__import__
+    def forbid_switch_import(name, globals=None, locals=None, fromlist=(), level=0):
+        if (name, tuple(fromlist or ())) in [('storage.db', ('RegistryBinding',)),
+                                               ('storage.device_cutover', ('require_completed_main',))]:
+            pytest.fail('OFF tried to import switched proof tools')
+        return original_import(name, globals, locals, fromlist, level)
+    monkeypatch.setattr(builtins, '__import__', forbid_switch_import)
     monkeypatch.setattr(device_channel_release, 'SHIPS_V1', False)
     live = tmp_path / 'vibe.sqlite'
     monkeypatch.setattr(paths, 'get_sqlite_state_path', lambda: live)
@@ -43,17 +51,27 @@ def test_master_retains_newest_copy_even_with_a_paired_receipt(tmp_path, monkeyp
 
 
 @pytest.fixture
-def selected(tmp_path, monkeypatch):
-    live = tmp_path / 'vibe.sqlite'
-    root = tmp_path / 'backups'
-    root.mkdir()
-    monkeypatch.setattr(paths, 'get_sqlite_state_path', lambda: live)
+def selected(tmp_path, monkeypatch, request):
+    physical = tmp_path/'physical-login'
+    physical.mkdir()
+    login = physical
+    if getattr(request, 'param', None) == 'alias':
+        login = tmp_path/'login'
+        try:
+            login.symlink_to(physical, target_is_directory=True)
+        except OSError as exc:
+            pytest.skip(f'login symlink unavailable: {exc}')
+    home = login/'.avibe'
+    live = home/'state'/'vibe.sqlite'
+    root = live.parent/'backups'
+    root.mkdir(parents=True)
+    monkeypatch.setattr(paths, 'get_vibe_remote_dir', lambda: home)
     opens = []
 
     class Binding:
         def __init__(self, path):
             assert path == live
-            self.path = path
+            self.path = path.resolve()
             self.identity = backups._database_identity(path)
 
         def open_writer(self, connect, *, allow_create, timeout):
@@ -100,8 +118,34 @@ def test_wake_rechecks_selected_main_without_health(selected, state):
     backups.prune_sqlite_startup_backups(live)
     assert (point/'vibe.sqlite').exists() == (state != 'paired')
     assert live.exists() == (state != 'missing')
-    assert opens == ([] if state == 'missing' else [live])
+    assert opens == ([] if state == 'missing' else [live.resolve()])
     assert not (live.parent/'mobile').exists()
+
+
+@pytest.mark.parametrize('selected', ['alias'], indirect=True)
+@pytest.mark.parametrize('phase', ['paired', 'sealed'])
+def test_selected_login_alias_is_verified(selected, phase):
+    live, root, opens = selected
+    assert live != live.resolve()
+    _main(live, phase)
+    point = _completed_sqlite_backup(root, 1)
+    backups.prune_sqlite_startup_backups(live)
+    assert opens == [live.resolve()] and point.exists() == (phase != 'paired')
+
+
+@pytest.mark.parametrize('selected', ['alias'], indirect=True)
+@pytest.mark.parametrize('redirect', ['state', 'vibe.sqlite'])
+def test_login_alias_does_not_authorize_redirected_state_or_main(selected, redirect, tmp_path):
+    live, root, opens = selected
+    _main(live, 'paired')
+    point = _completed_sqlite_backup(root, 1)
+    source = live.parent if redirect == 'state' else live
+    relocated = tmp_path/'elsewhere'
+    source.rename(relocated)
+    source.symlink_to(relocated, target_is_directory=(redirect == 'state'))
+    assert backups._startup_sqlite_limit(live) == backups.SQLITE_BACKUP_RETENTION
+    backups.prune_sqlite_startup_backups(live)
+    assert not opens and (point/'vibe.sqlite').exists()
 
 
 def test_retired_pair_restarts_through_common_pruner(selected, monkeypatch):
@@ -128,5 +172,5 @@ def test_retired_pair_restarts_through_common_pruner(selected, monkeypatch):
     new = _completed_sqlite_backup(root, 2)
     (point/'vibe.sqlite').write_bytes(b'replacement in reserved slot')
     assert backups.prune_sqlite_startup_backups(live) == 'ok'
-    assert opens == [live, live] and (new/'vibe.sqlite').exists()
+    assert opens == [live.resolve()] * 2 and (new/'vibe.sqlite').exists()
     assert {p.name: p.read_bytes() for p in point.iterdir()} == dict.fromkeys(protected, b'keep')
