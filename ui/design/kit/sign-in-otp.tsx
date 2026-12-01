@@ -18,21 +18,61 @@ import { cn } from '@/lib/utils';
 import { useDraft } from './draft';
 
 /**
- * A proposed paste action for the shared 6-digit code field (`src/sign-in/screens.tsx` `OtpCells`),
- * which the App draws on macOS, Windows and iOS alike. The cells, the mail mascot, the headings and
- * every unchanged sentence here are the shipped ones; only the paste row and the deletions marked
- * below are the proposal. avibe.bot's web sign-in is a different repository and a different field
- * (one letter-spaced input) — it is out of this proposal's scope.
+ * Getting the 6-digit code into the field without retyping it (Max, 2026-12-01; at 19:56 he asked
+ * to compare a resting button against the code arriving by itself, and has not picked one).
+ *
+ * These are forms to compare. None is the proposal, and none of them is drawn here as a decision:
+ * what each platform can actually do, and what each form would cost to build, is the matrix in
+ * `docs/plans/2026-12-01-code-paste-and-code-email.md`. In particular nothing here assumes a new
+ * native clipboard bridge, a read on page activation, or a self-drawn "we found a code" prompt —
+ * each of those is work the App does not have today, and each is named as such.
+ *
+ * The one fixed point: a page cannot read the clipboard on its own. `navigator.clipboard.readText()`
+ * needs a user gesture in every browser and WebView. That is a platform rule, not an implementation
+ * choice. What a gesture then costs differs by platform and by which control is used — a web-drawn
+ * button and iOS's own `UIPasteControl` do not get the same authorization treatment — so no frame
+ * here promises either "always confirms" or "always silent".
+ *
+ * Every form leaves the step's own rules alone: the hint, the footer, the primary action, the
+ * resend, the 6-digit limit, and when a completed code is submitted all stay exactly as they ship.
  */
 export type PasteForm =
-  /** Recommended: one quiet pill centred under the cells. */
+  /** Compared: a transient suggestion above the field, which needs the App to notice a code first. */
+  | 'suggest'
+  /** Compared: a resting button under the field. */
   | 'below'
   /** Compared: a square button on the cells' row, which has to take a cell's width. */
   | 'inline'
-  /** Compared: the same pill, drawn only while the field has focus. */
+  /** Compared: the resting button, drawn only while the field has focus. */
   | 'focus';
 
-/** The new control itself. Disabled with the rest of the step while an operation runs. */
+const suggestionCopy = (zh: boolean) => (zh ? '粘贴刚才复制的验证码' : 'Paste the code you copied');
+
+/**
+ * The suggestion: an offer rather than furniture, here only because the App noticed a code on the
+ * clipboard, gone a few seconds later or as soon as the field holds a code. Noticing is the part
+ * the App cannot do today — it needs the native layer to say "something code-shaped was copied",
+ * which is new work on every platform and impossible in a plain browser.
+ */
+export function PasteSuggestion({ disabled = false }: { disabled?: boolean }) {
+  const draft = useDraft();
+  return (
+    <div className="mb-4 flex justify-center">
+      <Button
+        type="button"
+        variant="secondary"
+        size="sm"
+        disabled={disabled}
+        className="rounded-full px-5 shadow-elevation-0"
+      >
+        <ClipboardPaste className="size-4" />
+        {draft(suggestionCopy(true), suggestionCopy(false))}
+      </Button>
+    </div>
+  );
+}
+
+/** The resting button of the superseded form, for the comparison frames only. */
 export function PasteCode({ disabled, compact = false }: { disabled: boolean; compact?: boolean }) {
   const draft = useDraft();
   return (
@@ -51,10 +91,9 @@ export function PasteCode({ disabled, compact = false }: { disabled: boolean; co
 }
 
 /**
- * What the step says when the environment will not hand over the clipboard: a browser that refuses
- * the read, a WebView without the permission, or a person who dismissed the system's own Paste
- * confirmation. It names the gesture that still works on this device, and the field keeps whatever
- * was already typed.
+ * What the step says when the environment will not hand over the clipboard: the browser refuses
+ * the read, or the person dismissed the system's own Paste confirmation. It names the gesture that
+ * still works on this device, and the field keeps whatever was already typed.
  */
 export function PasteRefused() {
   const draft = useDraft();
@@ -62,31 +101,51 @@ export function PasteRefused() {
   return (
     <p role="status" className="mt-3 text-center text-xs leading-6 text-muted">
       {desktop
-        ? draft('读不到剪贴板。点一下输入框，按 ⌘V 或 Ctrl+V 粘贴。', 'Can’t read the clipboard. Click the field and press ⌘V or Ctrl+V.')
+        ? draft('读不到剪贴板。点一下输入框，按 ⌘V 粘贴。', 'Can’t read the clipboard. Click the field and press ⌘V.')
         : draft('读不到剪贴板。长按输入框，选择「粘贴」。', 'Can’t read the clipboard. Press and hold the field, then choose Paste.')}
     </p>
   );
 }
 
-/** The cells with the paste action in the placement a frame is comparing. */
+/**
+ * The line under a field the App filled by itself. A field that fills without being asked has to
+ * say who filled it, or the person cannot tell the code apart from one they typed — and cannot
+ * tell a wrong clipboard number from a real code before it is spent.
+ */
+export function SilentFillNotice() {
+  const draft = useDraft();
+  return (
+    <p role="status" className="mt-3 text-center text-xs leading-6 text-muted">
+      {draft('已从剪贴板填入，确认无误后继续。', 'Filled from your clipboard — check it, then continue.')}
+    </p>
+  );
+}
+
+/** The field with whatever this platform can offer around it. */
 export function OtpWithPaste({
   code,
   label,
   invalid,
   busy,
   form,
+  detected = false,
   focused = false,
   refused = false,
+  silent = false,
 }: {
   code: string;
   label: string;
   invalid: boolean;
   busy: boolean;
   form: PasteForm;
+  /** The App noticed a code on the clipboard, so the suggestion is up. */
+  detected?: boolean;
   /** For the `focus` comparison: whether the field currently holds focus. */
   focused?: boolean;
   /** The last press could not read the clipboard. */
   refused?: boolean;
+  /** The App filled the field on arrival (macOS and Windows only). */
+  silent?: boolean;
 }) {
   const noop = () => {};
   const cells = (
@@ -102,20 +161,22 @@ export function OtpWithPaste({
   }
   return (
     <>
+      {form === 'suggest' && detected ? <PasteSuggestion disabled={busy} /> : null}
       {cells}
-      {form === 'below' || focused ? (
+      {form === 'below' || (form === 'focus' && focused) ? (
         <div className="mt-4 flex justify-center">
           <PasteCode disabled={busy} />
         </div>
       ) : null}
       {refused ? <PasteRefused /> : null}
+      {silent ? <SilentFillNotice /> : null}
     </>
   );
 }
 
 /**
- * The email-code step with the paste action. A copy of `CodeEntry` so the shipped component stays
- * untouched; everything but the paste row and the two deletions is the shipped markup.
+ * The email-code step. A copy of `CodeEntry` so the shipped component stays untouched; every line
+ * is the shipped one, and the only addition is what `OtpWithPaste` puts around the field.
  */
 export function CodeEntryDraft({
   email,
@@ -126,8 +187,10 @@ export function CodeEntryDraft({
   cooldown,
   resent = false,
   form,
+  detected,
   focused,
   refused,
+  silent,
 }: {
   email: string;
   code: string;
@@ -137,11 +200,12 @@ export function CodeEntryDraft({
   cooldown: number;
   resent?: boolean;
   form: PasteForm;
+  detected?: boolean;
   focused?: boolean;
   refused?: boolean;
+  silent?: boolean;
 }) {
   const { t } = useTranslation();
-  const draft = useDraft();
 
   return (
     <SignInFrame back={{ disabled: locked, onBack: () => undefined }}>
@@ -169,10 +233,13 @@ export function CodeEntryDraft({
           invalid={errorKey === 'mobileApp.code.invalid'}
           busy={locked}
           form={form}
+          detected={detected}
           focused={focused}
           refused={refused}
+          silent={silent}
         />
-        {/* Deleted: `mobileApp.code.hint`, word for word the field's own label above it. */}
+        {/* Kept as it ships: with no resting control, these sentences are the step's own words again. */}
+        <p className="mt-5 text-center text-sm leading-6 text-muted">{t('mobileApp.code.hint')}</p>
         <div className="mt-3 min-h-6 text-center text-xs leading-6">
           {errorKey ? (
             <p role="alert" className="text-destructive-ink">{t(errorKey as TranslationKey)}</p>
@@ -202,15 +269,14 @@ export function CodeEntryDraft({
               : t('mobileApp.code.resend')}
         </Button>
       </div>
-      {/* Replaced: the footer no longer has to teach pasting, so only the spam line stays. */}
       <p className="mt-auto pt-7 pb-3 text-center text-xs leading-6 text-muted">
-        {draft('没看到邮件？检查一下垃圾邮件文件夹。', 'No email? Check your spam folder.')}
+        {t('mobileApp.code.footer')}
       </p>
     </SignInFrame>
   );
 }
 
-/** The authenticator step of two-step verification, with the same paste action. */
+/** The authenticator step of two-step verification, with the same suggestion. */
 export function TotpDraft({
   email,
   code,
@@ -218,6 +284,7 @@ export function TotpDraft({
   locked,
   errorKey,
   form,
+  detected,
 }: {
   email: string;
   code: string;
@@ -225,6 +292,7 @@ export function TotpDraft({
   locked: boolean;
   errorKey: SignInErrorKey | null;
   form: PasteForm;
+  detected?: boolean;
 }) {
   const { t } = useTranslation();
 
@@ -243,22 +311,15 @@ export function TotpDraft({
         <p className="break-all text-sm font-medium leading-6">{email}</p>
       </div>
       <div>
-        <OtpCells
+        <OtpWithPaste
           code={code}
           label={t('mobileApp.twoFactor.totpLabel')}
           invalid={errorKey === 'mobileApp.twoFactor.codeInvalid'}
           busy={locked}
-          onChange={() => undefined}
-          onFocus={() => undefined}
+          form={form}
+          detected={detected}
         />
-        {/* Kept where it ships: this hint says where the code comes from, and it is not the
-            field's own label repeated. The action follows it. */}
         <p className="mt-5 text-center text-sm leading-6 text-muted">{t('mobileApp.twoFactor.totpHint')}</p>
-        {form === 'below' ? (
-          <div className="mt-4 flex justify-center">
-            <PasteCode disabled={locked} />
-          </div>
-        ) : null}
         <div className="mt-3 min-h-6 text-center text-xs leading-6">
           {errorKey ? (
             <p role="alert" className="text-destructive-ink">{t(errorKey as TranslationKey)}</p>
@@ -284,11 +345,21 @@ export function TotpDraft({
 
 /**
  * Turning an authenticator on, inside the account window (`src/desktop/AccountSecondFactorView.tsx`).
- * The field stays the shipped single-line input; only the paste action is added under it. `cells`
+ * The field stays the shipped single-line input; only the suggestion appears above it. `cells`
  * draws the optional variant that would make this field the same six cells as every other 6-digit
  * code in the App — an extra the owner has not asked for, kept out of the proposal itself.
  */
-export function EnrollCodeDraft({ code, busy, cells = false }: { code: string; busy: boolean; cells?: boolean }) {
+export function EnrollCodeDraft({
+  code,
+  busy,
+  cells = false,
+  detected = false,
+}: {
+  code: string;
+  busy: boolean;
+  cells?: boolean;
+  detected?: boolean;
+}) {
   const { t } = useTranslation();
   return (
     <div className="mx-auto my-auto w-full max-w-md shrink-0 py-6">
@@ -311,11 +382,13 @@ export function EnrollCodeDraft({ code, busy, cells = false }: { code: string; b
               label={t('desktopAccount.authenticatorCode')}
               invalid={false}
               busy={busy}
-              form="below"
+              form="suggest"
+              detected={detected}
             />
           </div>
         ) : (
           <>
+            {detected ? <div className="mt-3"><PasteSuggestion disabled={busy} /></div> : null}
             {/* The shipped field, unchanged: one line, any length, `required` on submit. */}
             <Input
               id="factor-code"
@@ -326,9 +399,6 @@ export function EnrollCodeDraft({ code, busy, cells = false }: { code: string; b
               inputMode="numeric"
               disabled={busy}
             />
-            <div className="mt-3 flex justify-center">
-              <PasteCode disabled={busy} />
-            </div>
           </>
         )}
         <Button variant="brand" className="mt-6 w-full rounded-full" disabled={busy || !code.trim()}>
@@ -343,7 +413,7 @@ export function EnrollCodeDraft({ code, busy, cells = false }: { code: string; b
  * A stand-in for iOS's own keyboard and its suggestion bar, for the comparison frames only: the
  * App does not draw this and this proposal does not change it. The bar is the system's offer to
  * paste a code it recognised — it appears only once the keyboard is open, only when iOS decides
- * to offer it, and it covers the step's own Verify button while it is up.
+ * to offer it, and it covers the lower part of the step while it is up.
  */
 export function SystemKeyboard({ paste }: { paste: boolean }) {
   const draft = useDraft();
