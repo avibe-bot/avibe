@@ -11,7 +11,7 @@
 // shown without saying whose it is. ui/design: update/instance-and-app
 import { useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
-import { AlertCircle, ArrowUpCircle, Check, ChevronDown, Download, ExternalLink, Info, RefreshCw, WifiOff, X } from 'lucide-react';
+import { AlertCircle, ArrowUpCircle, Check, ChevronDown, Download, ExternalLink, Info, RefreshCw, TriangleAlert, WifiOff, X } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { formatRelativeTime } from '@/lib/relativeTime';
 import { Button } from '../ui/button';
@@ -47,11 +47,12 @@ export type UpdatePanelActions = {
   close?: () => void;
 };
 
-type Tone = 'info' | 'success' | 'danger' | 'neutral';
+type Tone = 'info' | 'success' | 'warning' | 'danger' | 'neutral';
 
 const TONE_CLASS: Record<Tone, string> = {
   info: 'border-cyan/30 bg-cyan/10 text-cyan-ink',
   success: 'border-mint/25 bg-mint/10 text-mint-ink',
+  warning: 'border-gold/40 bg-gold/10 text-foreground',
   danger: 'border-destructive/30 bg-destructive/10 text-destructive-ink',
   neutral: 'border-edge bg-muted/30 text-muted shadow-elevation-0',
 };
@@ -110,7 +111,7 @@ function useStatusCopy(status: UpdatePanelStatus | null, subject: UpdateSubject,
     case 'restarting':
       return { tone: 'info', spin: true, title: t(host ? 'update.status.restartingHost' : 'update.status.restarting') };
     case 'restart-blocked':
-      return { tone: 'danger', title: t('update.status.restartBlocked') };
+      return { tone: 'warning', title: t('update.status.restartBlocked') };
     case 'verifying':
       return { tone: 'info', spin: true, title: t('update.status.verifying') };
     case 'updated':
@@ -204,8 +205,9 @@ function StatusNote({ status, copy }: { status: UpdatePanelStatus | null; copy: 
         {copy.spin ? <RefreshCw size={16} className="mt-0.5 shrink-0 animate-spin" />
           : copy.offer ? <ArrowUpCircle size={16} className="mt-0.5 shrink-0" />
           : copy.tone === 'success' ? <Check size={16} className="mt-0.5 shrink-0" />
-            : copy.tone === 'neutral' ? <Info size={16} className="mt-0.5 shrink-0" />
-              : <AlertCircle size={16} className="mt-0.5 shrink-0" />}
+            : copy.tone === 'warning' ? <TriangleAlert size={16} className="mt-0.5 shrink-0 text-gold-ink" />
+              : copy.tone === 'neutral' ? <Info size={16} className="mt-0.5 shrink-0" />
+                : <AlertCircle size={16} className="mt-0.5 shrink-0" />}
         <div className="min-w-0 space-y-0.5">
           <p className="font-medium">{copy.title}</p>
           {copy.detail && <p className="text-xs opacity-90">{copy.detail}</p>}
