@@ -1333,30 +1333,24 @@ def _restore_refusal(backup_dir: Path, error: Exception, *, retry_same: bool = F
     return message + "No older backup was restored."
 
 
-def _require_pre_cut_restore_registry(registry: Path) -> None:
-    from storage.migrations import IncompatibleDatabaseRevisionError, preflight_database
-
-    decision = preflight_database(registry, read_only=True)
-    if (
-        decision.compatible_open or len(decision.stored_revisions) != 1
-        or "" in decision.stored_revisions or (decision.compatibility_epoch or 0) >= 4
-    ):
-        raise IncompatibleDatabaseRevisionError("This backup is not a verified database from before the device storage update. Keep it and select a compatible pre-update backup.")
-
-
-def _check_live_restore_boundary(registry: Path) -> None:
-    """The damaged live file is not the image being admitted. Look for cut evidence."""
+def _check_restore_boundaries(staged: Path, registry: Path) -> None:
+    """Admit the staged image first, then check the damaged live file for cut evidence."""
     from storage.compatibility import CompatibilityEpochError, read_compatibility_epoch
     from storage.device_cutover import MAIN_TABLES, PHASE_KEY, PREFIX, PRIVATE_SEAL
-    from storage.device_migration_target import device_boundary, _descendants
-    from alembic.script import ScriptDirectory
-    from storage.migrations import IncompatibleDatabaseRevisionError, alembic_dir
+    from storage.device_migration_target import cut_epoch, device_boundary, _descendants
+    from storage.migrations import IncompatibleDatabaseRevisionError, _script_directory, alembic_config, preflight_database
 
-    # The installed revision graph does not depend on the live file's ability
-    # to pass writable-open admission (it may not even exist).
-    graph = ScriptDirectory(str(alembic_dir()))
+    # Configure from the staged image: building a URL for the live registry
+    # would run ordinary open-time admission, including on a missing file.
+    cfg = alembic_config(staged)
+    graph = _script_directory(cfg)
     boundary = device_boundary(graph)
-    if boundary is None:
+    epoch = cut_epoch(boundary) if boundary is not None else None
+    decision = preflight_database(staged, cfg=cfg, read_only=True)
+    if (decision.compatible_open or len(decision.stored_revisions) != 1 or '' in decision.stored_revisions
+            or (epoch is not None and (decision.compatibility_epoch or 0) >= epoch)):
+        raise IncompatibleDatabaseRevisionError("This backup is not a verified database from before the device storage update. Keep it and select a compatible pre-update backup.")
+    if epoch is None:
         return
     refusal = ('Device storage has already been updated. Restoring this database alone could undo device '
                'pairing or repeat phone actions. Keep the database and backups; recover with the updated version.')
@@ -1368,7 +1362,7 @@ def _check_live_restore_boundary(registry: Path) -> None:
                 row[0] in _descendants(graph, boundary) for row in db.execute('SELECT version_num FROM alembic_version')
             )) or ('state_meta' in tables and db.execute('SELECT 1 FROM state_meta WHERE key=?', (PHASE_KEY,)).fetchone())):
                 raise IncompatibleDatabaseRevisionError(refusal)
-            if (read_compatibility_epoch(db) or 0) >= boundary.module.COMPATIBILITY_EPOCH:
+            if (read_compatibility_epoch(db) or 0) >= epoch:
                 raise IncompatibleDatabaseRevisionError(refusal)
     except (sqlite3.DatabaseError, CompatibilityEpochError):
         pass  # Missing/corrupt live registry: fall through to the independent private evidence.
@@ -1485,8 +1479,7 @@ def _restore_sqlite_backup_locked(backup_dir: Path, db_path: Path) -> Path | Non
     try:
         # Check the image being promoted. If that image is bad, do not open
         # live SQLite at all: even a read-only open can initialize its shm.
-        _require_pre_cut_restore_registry(staged)
-        _check_live_restore_boundary(target)
+        _check_restore_boundaries(staged, target)
         _record_restore_verification(source_db.parent, status="passed")
     except Exception:
         for stale in staged_paths:
