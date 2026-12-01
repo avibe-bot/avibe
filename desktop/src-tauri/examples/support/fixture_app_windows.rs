@@ -87,6 +87,14 @@ pub fn invoke(invoke: tauri::ipc::Invoke) -> bool {
 }
 pub fn control(app: &AppHandle, command: serde_json::Value) {
     match command["operation"].as_str().unwrap() {
+        "refresh-local" => {
+            let coordinator = app.state::<instance_client::Client>().coordinator.clone();
+            tauri::async_runtime::spawn(async move {
+                coordinator.refresh_local().await;
+                println!("{}", serde_json::json!({"event":"local_descriptor_refreshed"}));
+            });
+            return;
+        }
         "open-installed-entry" => {
             let app = app.clone();
             let key = command["key"].as_str().unwrap().to_owned();

@@ -59,7 +59,8 @@ test('platform browser gestures, macOS context click, downloads and non-Show lin
   const f = fixture();
   for (const href of ['https://github.com/avibe-bot/avibe', 'https://fixture.example/settings', 'https://fixture.example/api/show-pages/ses-one', 'mailto:test@example.com']) f.click(href);
   f.click('https://fixture.example/show/ses-one/', {}, true);
+  f.click('https://fixture.example/show/ses-one/?q=' + 'a'.repeat(32768));
   assert.equal(f.requests.length, 0);
-  assert.equal(f.ordinary.length, 5);
+  assert.equal(f.ordinary.length, 6);
   f.close();
 });

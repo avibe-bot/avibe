@@ -55,6 +55,8 @@ def account_native(tmp_path, request):
             app_response = app_bodies.response(self.command, self.path) if options.get("actual_ui") else None
             if app_response is not None:
                 status, content_type, value = app_response
+                if path.startswith("/p/") and policy.get("shared_admission"):
+                    status, location = 302, "https://avibe.bot/show-admission"
                 if path.startswith("/api/show-pages/") and path.endswith("/access"):
                     value["can_manage"] = options.get("show_manage", True)
                     value["instance_id"] = ("local" if policy.get("paired") else None) if headers["host"].startswith("127.0.0.1:") else headers["host"].split(".")[0]
@@ -144,9 +146,12 @@ def account_native(tmp_path, request):
                 if options.get("actual_ui"):
                     value.update({"remote": not headers["host"].startswith("127.0.0.1:"),
                                   "instance_kind": "personal", "instance_role": "owner"})
+                    value["capabilities"]["can_use_show_pages"] = True
             elif path == "/api/desktop/local-instance":
                 if policy.get("paired"):
                     value = local_descriptor()
+                    if policy.get("public_access"):
+                        value["remote_access"].update(requested=True, running=True)
                 else:
                     status, value = 404, {"error": "not_supported"}
             elif path == "/api/csrf-token":
@@ -221,7 +226,7 @@ window.addEventListener('avibe:app-launch',event=>window.fixtureLaunches.push(ev
         threading.Thread(target=alternate.serve_forever, daemon=True).start()
     alternate_origin = f"http://127.0.0.1:{alternate.server_port}" if alternate else None
     mappings = tmp_path / "mappings.json"
-    mapped = {"avibe.bot": base, "provider.fixture.test": base, "studio.avibe.bot": base, "other.avibe.bot": base,
+    mapped = {"avibe.bot": base, "provider.fixture.test": base, "studio.avibe.bot": base, "other.avibe.bot": base, "local.avibe.bot": base,
               f"127.0.0.1:{server.server_port}": base}
     if alternate:
         mapped[f"127.0.0.1:{alternate.server_port}"] = alternate_origin
@@ -3026,16 +3031,27 @@ def test_show_entry_account_cleanup_failure_blocks_next_click(account_native):
 
 
 @pytest.mark.parametrize("account_native", [{"shell": True, "apps": True, "actual_ui": True}], indirect=True)
-@pytest.mark.parametrize("remote", [False, True])
-def test_show_https_links_keep_subpage_reuse_and_instance_cookies(account_native, remote):
+@pytest.mark.parametrize("mode", ["local", "public-local", "remote"])
+def test_show_https_links_keep_subpage_reuse_and_instance_cookies(account_native, mode):
     """The shipping click listener, native owner and React frame consume the same URL."""
     f = account_native
+    remote = mode == "remote"
     if remote:
         committed_remote(f)
+    elif mode == "public-local":
+        f["policy"].update(paired=True, public_access=True)
+        f["send"](action="escape")
+        assert f["wait"]("escaped")["ok"]
+        # The full shell's readiness monitor performs this descriptor read.
+        # The finite fixture has no background monitor.
+        f["send"](action="app_control", operation="refresh-local")
+        f["wait"]("local_descriptor_refreshed")
+        assert f["state"]()["state"]["local"]["remote_access_url"] == "https://local.avibe.bot"
     else:
         f["send"](action="escape")
         assert f["wait"]("escaped")["ok"]
     origin = f["js"]("return location.origin;")
+    link_origin = "https://local.avibe.bot" if mode == "public-local" else origin
 
     def click(url, modifiers=None):
         f["js"]("const a=document.createElement('a');a.href=" + json.dumps(url) + ";a.target='_blank';"
@@ -3044,7 +3060,7 @@ def test_show_https_links_keep_subpage_reuse_and_instance_cookies(account_native
                 + json.dumps(modifiers or {}) + "}));a.remove();return true;")
 
     path = "/show/fixture-session/wake-routing?q=two#faces"
-    click(origin + path)
+    click(link_origin + path)
     assert f["wait"]("app_launch_finished")["status"] == "opened"
     windows = w1_windows(f)
     assert len(windows) == 1
@@ -3053,7 +3069,7 @@ def test_show_https_links_keep_subpage_reuse_and_instance_cookies(account_native
     w1_dom(f, "document.querySelector('iframe')?.contentWindow?.location.href===" + json.dumps(expected), label)
     document = f["js"]("window.linkDocument=crypto.randomUUID();return window.linkDocument;", label)
     second = "/show/fixture-session/second?mode=full#end"
-    click(origin + second)
+    click(link_origin + second)
     assert f["wait"]("app_launch_finished")["status"] == "opened"
     assert [window["label"] for window in w1_windows(f)] == [label]
     expected = origin + "/show/fixture-session/second?mode=full&vibe-embed=1#end"
@@ -3065,7 +3081,7 @@ def test_show_https_links_keep_subpage_reuse_and_instance_cookies(account_native
         assert ("__Host-vibe_remote_session=fixture" in headers.get("cookie", "")) == remote
         assert "account=synthetic" not in headers.get("cookie", "")
 
-    shared = origin + "/p/public-one/chapter?q=2#faces"
+    shared = link_origin + "/p/public-one/chapter?q=2#faces"
     click(shared)
     assert f["wait"]("app_launch_finished")["status"] == "opened"
     shared_window = next(window for window in w1_windows(f) if window["snapshot"]["appId"] == "sharedshow")
@@ -3073,9 +3089,25 @@ def test_show_https_links_keep_subpage_reuse_and_instance_cookies(account_native
     assert f["js"]("return location.href;", shared_window["label"]) == shared
     assert f["js"]("return window.__AVIBE_APP_LAUNCH_PROTOCOL__ ?? null;", shared_window["label"]) is None
     assert len(w1_windows(f)) == 2
-    for url, modifiers in [(origin + path, {"metaKey": True}),
-                           ("https://other.avibe.bot/show/other-session/", {}),
-                           (origin + "/settings", {}), ("https://github.com/avibe-bot/avibe", {})]:
-        click(url, modifiers)
-        assert f["wait"]("external_browser_request")["url"] == url
-        assert len(w1_windows(f)) == 2
+    other = "https://other.avibe.bot/show/other-session/"
+    click(other)
+    assert f["wait"]("external_browser_request")["url"] == other
+    assert len(w1_windows(f)) == 2
+    # Shared reuse navigates the existing window and keeps its original origin.
+    shared_next = link_origin + "/p/public-one/second?view=full#end"
+    click(shared_next)
+    assert f["wait"]("app_launch_finished")["status"] == "opened"
+    # The JS result probe navigates to a fixture scheme. Wait for the real
+    # request first so the probe cannot cancel WebKit's pending navigation.
+    deadline = time.monotonic() + 10
+    while not any(call[1] == "/p/public-one/second?view=full" for call in f["calls"]):
+        assert time.monotonic() < deadline, "shared reuse did not request the destination"
+        time.sleep(.02)
+    w1_dom(f, "location.href===" + json.dumps(shared_next), shared_window["label"])
+    assert len(w1_windows(f)) == 2
+    # Limited admission redirects remain server-owned. Hand the original /p
+    # link to the browser rather than granting an external origin native access.
+    f["policy"]["shared_admission"] = True
+    limited = link_origin + "/p/limited-one/?invite=fixture#faces"
+    click(limited)
+    assert f["wait"]("external_browser_request")["url"] == limited
