@@ -142,20 +142,29 @@ def test_cmd_upgrade_declines_before_lookup_or_plan(monkeypatch: pytest.MonkeyPa
     )
     assert cli.cmd_upgrade() == 2
     out = capsys.readouterr().out
-    assert "python main.py (PID 4242)" in out
-    assert "Avibe did not install the update and changed nothing:" in out
+    assert out.splitlines()[-3:] == [
+        "Quit the program below, or restart this computer, then run `vibe upgrade` again.",
+        "The update was not installed and nothing was changed: the last update hasn't finished, and Avibe is waiting for that program to exit.",
+        "python main.py (PID 4242)",
+    ]
 
     # Record conflict variant
     _enable_switch(monkeypatch, {"reason": "record_conflict"})
     assert cli.cmd_upgrade() == 2
     out = capsys.readouterr().out
-    assert "restart this computer, then run `vibe upgrade` again." in out
+    assert out.splitlines()[-2:] == [
+        "Restart this computer, then run `vibe upgrade` again.",
+        "The update was not installed and nothing was changed: the last update hasn't finished.",
+    ]
 
     # Unnamed waiting variant
     _enable_switch(monkeypatch, {"reason": "coverage_unknown"})
     assert cli.cmd_upgrade() == 2
     out = capsys.readouterr().out
-    assert "run `vibe restart`, and if this stays, restart this computer" in out
+    assert out.splitlines()[-2:] == [
+        "Run `vibe restart`; if it is still the same, restart this computer, then run `vibe upgrade` again.",
+        "The update was not installed and nothing was changed: the last update hasn't finished.",
+    ]
 
 
 def test_do_upgrade_declines_without_planning_or_state(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -262,13 +271,13 @@ def test_im_update_now_buttons_reply_with_hold_sentence_and_skip_install(monkeyp
     asyncio.run(checker.handle_update_button_click(ctx, target_version="3.2.11"))
     im_client.edit_message.assert_awaited_once()
     reply_text = im_client.edit_message.await_args.kwargs["text"]
-    assert "python main.py（进程 4242）" in reply_text
+    assert "python main.py (PID 4242)" in reply_text
     assert "再点一次“立即更新”" in reply_text
 
     asyncio.run(slack_handle_update_button_click(controller, {"channel": {"id": "c1"}, "message": {"ts": "m1"}}))
     im_client.web_client.chat_update.assert_awaited_once()
     slack_text = im_client.web_client.chat_update.await_args.kwargs["text"]
-    assert "python main.py（进程 4242）" in slack_text
+    assert "python main.py (PID 4242)" in slack_text
     assert "再点一次“立即更新”" in slack_text
 
 

@@ -128,25 +128,25 @@ def hold_upgrade_response(
 
 
 def format_cli_hold_message(hold: Mapping[str, Any]) -> str:
-    """One-sentence CLI explanation for `vibe upgrade` (English, CLI convention)."""
+    """Three-part CLI explanation for `vibe upgrade` (action first, then why, then mono program line)."""
     reason = str(hold.get("reason") or "")
     if reason in RECORD_CONFLICT_REASONS:
         return (
-            "Avibe did not install the update and changed nothing: it is still finishing "
-            "an earlier update; restart this computer, then run `vibe upgrade` again."
+            "Restart this computer, then run `vibe upgrade` again.\n"
+            "The update was not installed and nothing was changed: the last update hasn't finished."
         )
     pid = hold.get("pid")
     label = _readable_label(hold.get("label"))
     if type(pid) is int and pid > 0 and label is not None:
         return (
-            "Avibe did not install the update and changed nothing: it is still finishing "
-            f"an earlier update and waiting for {label} (PID {pid}) to exit; quit that program "
-            "if you do not need it, or restart this computer, then run `vibe upgrade` again."
+            "Quit the program below, or restart this computer, then run `vibe upgrade` again.\n"
+            "The update was not installed and nothing was changed: the last update hasn't finished, "
+            "and Avibe is waiting for that program to exit.\n"
+            f"{label} (PID {pid})"
         )
     return (
-        "Avibe did not install the update and changed nothing: it is still finishing "
-        "an earlier update; run `vibe restart`, and if this stays, restart this computer, "
-        "then run `vibe upgrade` again."
+        "Run `vibe restart`; if it is still the same, restart this computer, then run `vibe upgrade` again.\n"
+        "The update was not installed and nothing was changed: the last update hasn't finished."
     )
 
 

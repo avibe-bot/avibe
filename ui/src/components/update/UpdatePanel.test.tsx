@@ -202,7 +202,10 @@ it('renders cutover-hold in en and zh for named process, unnamed, and record_con
   render(<I18nextProvider i18n={i18n}>
     <UpdatePanel model={instance({ update_hold: named })} actions={{ update: { run: update }, restart: { run: restart } }} />
   </I18nextProvider>);
-  expect(screen.getByRole('alert').textContent).toContain('python main.py (PID 4242)');
+  const namedAlert = screen.getByRole('alert');
+  expect(namedAlert.textContent).toContain(en.update.status.cutoverHoldNamedTitle);
+  expect(namedAlert.textContent).toContain(en.update.status.cutoverHoldNamedDetail);
+  expect(namedAlert.textContent).toContain('python main.py (PID 4242)');
   expect(screen.queryByRole('button', { name: en.update.action.update })).toBeNull();
   expect(screen.queryByRole('button', { name: en.common.restart })).toBeNull();
   cleanup();
@@ -210,14 +213,18 @@ it('renders cutover-hold in en and zh for named process, unnamed, and record_con
   render(<I18nextProvider i18n={i18n}>
     <UpdatePanel model={instance({ update_hold: { reason: 'coverage_unknown' } })} actions={{ update: { run: update } }} />
   </I18nextProvider>);
-  expect(screen.getByRole('alert').textContent).toContain('restart Avibe, and if this stays, restart the computer running it');
+  const unnamedAlert = screen.getByRole('alert');
+  expect(unnamedAlert.textContent).toContain(en.update.status.cutoverHoldTitle);
+  expect(unnamedAlert.textContent).toContain(en.update.status.cutoverHoldDetail);
   expect(screen.queryByRole('button', { name: en.update.action.update })).toBeNull();
   cleanup();
 
   render(<I18nextProvider i18n={i18n}>
     <UpdatePanel model={instance({ update_hold: { reason: 'record_conflict' } })} actions={{ update: { run: update } }} />
   </I18nextProvider>);
-  expect(screen.getByRole('alert').textContent).toContain('restart the computer running Avibe, then update again');
+  const conflictAlert = screen.getByRole('alert');
+  expect(conflictAlert.textContent).toContain(en.update.status.cutoverHoldRestartComputerTitle);
+  expect(conflictAlert.textContent).toContain(en.update.status.cutoverHoldDetail);
   expect(screen.queryByRole('button', { name: en.update.action.update })).toBeNull();
   cleanup();
 
@@ -226,7 +233,10 @@ it('renders cutover-hold in en and zh for named process, unnamed, and record_con
     render(<I18nextProvider i18n={i18n}>
       <UpdatePanel model={instance({ update_hold: named })} actions={{ update: { run: update } }} />
     </I18nextProvider>);
-    expect(screen.getByRole('alert').textContent).toContain('python main.py（进程 4242）');
+    const zhAlert = screen.getByRole('alert');
+    expect(zhAlert.textContent).toContain(zh.update.status.cutoverHoldNamedTitle);
+    expect(zhAlert.textContent).toContain(zh.update.status.cutoverHoldNamedDetail);
+    expect(zhAlert.textContent).toContain('python main.py (PID 4242)');
     expect(screen.queryByRole('button', { name: zh.update.action.update })).toBeNull();
   } finally {
     await i18n.changeLanguage('en');

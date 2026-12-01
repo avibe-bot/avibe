@@ -1233,7 +1233,7 @@ def test_do_upgrade_keeps_active_launcher_when_staged_install_fails(monkeypatch,
 
 
 def test_cmd_upgrade_reports_peer_activation_failures(monkeypatch, tmp_path, capsys):
-    expected = "Upgrade activated the new version"
+    expected = "Update activated the new version"
     launcher = tmp_path / "activated home 空格" / "vibe"
     peer = tmp_path / "peer home 空格" / "稳定-vibe"
     outcome = vibe_upgrade.ActivationOutcome(
@@ -1363,7 +1363,7 @@ def test_do_upgrade_includes_peer_activation_failures_in_output(monkeypatch, tmp
     result = api.do_upgrade(auto_restart=False)
 
     assert result["ok"] is True
-    assert "升级已激活新版本" in result["output"]
+    assert "更新已激活新版本" in result["output"]
     assert str(peer) in result["output"]
     assert "transient I/O failure" in result["output"]
     assert "doctor repair stable-launchers" in result["output"]
@@ -2196,7 +2196,7 @@ def test_cmd_upgrade_metadata_failure_keeps_core_only_fallback(monkeypatch, caps
     monkeypatch.setattr(vibe.upgrade, "execute_upgrade_plan", execute)
 
     assert cli.cmd_upgrade() == 0
-    assert "Attempting upgrade anyway..." in capsys.readouterr().out
+    assert "Attempting update anyway..." in capsys.readouterr().out
     assert calls["plan"].command[-1] == "avibe-os"
 
 
