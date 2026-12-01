@@ -59,7 +59,8 @@ fn local_origin(app: &AppHandle) -> Option<(LoopbackOrigin, u64)> {
 
 fn active_local_origin(app: &AppHandle) -> Option<LoopbackOrigin> {
     let shell = app.try_state::<crate::Shell>()?;
-    shell.active_origin.lock().ok()?.clone()
+    let origin = shell.active_origin.lock().ok()?.clone();
+    origin
 }
 
 pub(super) async fn ready(app: &AppHandle) -> Result<(), String> {
