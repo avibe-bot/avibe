@@ -1214,9 +1214,9 @@ fn native_lifecycle_controls_never_add_a_webview_permission() {
     ] {
         assert!(source.contains(required), "native lifecycle wiring missing {required}");
     }
-    // The three bootstrap commands, the native app window command, the
+    // The four bootstrap commands, the native app window command, the
     // three narrow Computer Use actions, and the update-panel readiness signal.
-    assert_eq!(source.matches("#[tauri::command]").count(), 8);
+    assert_eq!(source.matches("#[tauri::command]").count(), 9);
     for permission in capability()["permissions"].as_array().expect("capability permissions") {
         let permission = permission.as_str().expect("string permission");
         assert!(!permission.contains("autostart") && !permission.contains("tray") && !permission.contains("dialog"));
