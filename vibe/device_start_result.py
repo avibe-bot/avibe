@@ -19,19 +19,34 @@ WAITS = frozenset({
 
 def start_result(reason: str, blocker: Blocker | None) -> dict | None:
     """Project only the reason and its allowed fields; never return untrusted record fields."""
-    if blocker is not None and reason == 'coverage_unknown':
-        reason = 'record_conflict' if blocker.reason == 'record_conflict' else 'coverage_unknown_process'
-    elif blocker is not None and reason == 'partial_cut_waiting_for_recovery':
-        reason = 'partial_cut_record_conflict' if blocker.reason == 'record_conflict' else 'partial_cut_waiting_for_process'
+    from vibe import runtime
+
+    # Only an attributed predecessor that is still the same process can be
+    # named. A recorded PID, including one from conflicting role records, is
+    # not attribution. Unknown birth and unreadable commands stay anonymous.
+    conflict = blocker is not None and blocker.reason == 'record_conflict'
+    identified = (blocker is not None and blocker.reason in ('awaiting_exit', 'respawning_ui')
+                  and blocker.start is not None and not blocker.label.endswith('command unreadable')
+                  and runtime.process_start_token(blocker.pid) == blocker.start)
+    if reason == 'coverage_unknown':
+        if conflict:
+            reason = 'record_conflict'
+        elif identified:
+            reason = 'coverage_unknown_process'
+    elif reason == 'partial_cut_waiting_for_recovery':
+        if conflict:
+            reason = 'partial_cut_record_conflict'
+        elif identified:
+            reason = 'partial_cut_waiting_for_process'
     if reason not in REFUSALS and reason not in WAITS:
         return None
     result = {'reason': reason}
-    if reason in {'registry_link_target_missing', 'registry_unreadable'}:
+    if reason in {'registry_link_target_missing', 'registry_unreadable', 'registry_recovery_files_present'}:
         path = str(paths.get_sqlite_state_path())
         if len(path.encode('utf-8', errors='surrogatepass')) <= 4096:
             result['path'] = path
-    elif blocker is not None and reason in {
-        'record_conflict', 'coverage_unknown_process', 'partial_cut_record_conflict', 'partial_cut_waiting_for_process',
+    elif identified and reason in {
+        'coverage_unknown_process', 'partial_cut_waiting_for_process',
         'waiting_for_previous_ui', 'waiting_for_previous_service',
     }:
         result.update(pid=blocker.pid, label=blocker.label)

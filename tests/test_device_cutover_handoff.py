@@ -614,10 +614,19 @@ def test_local_wait_status_expires_with_its_writer_and_never_enters_shared_statu
     monkeypatch.setattr(cli, '_render_status', runtime.render_status)
     shown = []
     monkeypatch.setattr(cli, '_print_cli_payload', lambda _kind, **data: shown.append(data))
-    handoff._status('waiting_for_previous_ui', handoff.processes.Generation(71, '1024.25', 'ui', 'python page server'))
-    assert 'device_upgrade' not in json.loads(runtime.render_status())
-    assert cli.cmd_status() == 0
-    assert shown[-1]['device_upgrade']['start'] == '1024.25'
+    # Blocker and writer are distinct: use a child we own, never a numeric PID
+    # that might belong to somebody else on this machine. Connection to stdin
+    # keeps that exact generation alive until the Popen context closes it.
+    with subprocess.Popen([sys.executable, '-c', 'import sys; sys.stdin.buffer.read(1)'], stdin=subprocess.PIPE) as child:
+        birth = runtime.process_start_token(child.pid)
+        assert handoff.processes.valid_birth(birth)
+        handoff._status('waiting_for_previous_ui', handoff.processes.Generation(child.pid, birth, 'ui', 'python page server'))
+        assert 'device_upgrade' not in json.loads(runtime.render_status())
+        assert cli.cmd_status() == 0
+        assert shown[-1]['device_upgrade']['start_result'] == {
+            'reason': 'waiting_for_previous_ui', 'pid': child.pid, 'label': 'python page server',
+        }
+    assert handoff.local_status()['start_result'] == {'reason': 'waiting_for_previous_ui'}
     # Treat the record as input: neither unknown fields nor malformed diagnostics escape.
     path = handoff._status_path()
     record = json.loads(path.read_text())
@@ -637,20 +646,27 @@ def test_local_wait_status_expires_with_its_writer_and_never_enters_shared_statu
 
 @pytest.mark.parametrize(('reason', 'evidence', 'start_reason'), [
     ('coverage_unknown', None, 'coverage_unknown'),
-    ('coverage_unknown', 'origin_unresolved', 'coverage_unknown_process'),
+    ('coverage_unknown', 'origin_unresolved', 'coverage_unknown'),
+    ('coverage_unknown', 'respawning_ui', 'coverage_unknown_process'),
     ('coverage_unknown', 'record_conflict', 'record_conflict'),
     ('partial_cut_waiting_for_recovery', None, 'partial_cut_waiting_for_recovery'),
     ('partial_cut_waiting_for_recovery', 'awaiting_exit', 'partial_cut_waiting_for_process'),
     ('partial_cut_waiting_for_recovery', 'record_conflict', 'partial_cut_record_conflict'),
 ])
-def test_local_start_reason_distinguishes_conflict_from_a_previous_process(reason, evidence, start_reason):
+def test_local_start_reason_distinguishes_conflict_from_a_previous_process(monkeypatch, reason, evidence, start_reason):
     paths.get_runtime_dir().mkdir(parents=True, exist_ok=True)
-    blocker = handoff.processes.Blocker(71, '1024.25', 'process command unreadable', evidence) if evidence else None
+    # Use this test's real process birth; the changed-birth case models PID reuse.
+    pid = os.getpid()
+    birth = runtime.process_start_token(pid)
+    assert handoff.processes.valid_birth(birth)
+    blocker = handoff.processes.Blocker(pid, birth, 'python page server', evidence) if evidence else None
     handoff._status(reason, blocker=blocker)
     shown = handoff.local_status()
     expected = {'reason': start_reason}
-    if blocker:
+    if evidence in ('awaiting_exit', 'respawning_ui'):
         expected.update(pid=blocker.pid, label=blocker.label)
+        monkeypatch.setattr(runtime, 'process_start_token', lambda _: '1234.5')
+        assert handoff.local_status()['start_result'] == {'reason': reason}
     assert shown['start_result'] == expected
     assert shown.get('last_observed_blocker') == (blocker.fields() if blocker else None)
     assert shown['reason'] == reason

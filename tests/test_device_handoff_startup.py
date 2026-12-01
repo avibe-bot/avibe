@@ -120,7 +120,7 @@ def test_recovery_files_refuse_before_config_or_census(tmp_path, monkeypatch, em
         with pytest.raises(handoff.InvalidCutoverState, match='recovery files'), main._shipping_preparation():
             pytest.fail('unattributed recovery evidence reached config')
         status = handoff.local_status()
-        assert status['start_result'] == {'reason': 'registry_recovery_files_present'}
+        assert status['start_result'] == {'reason': 'registry_recovery_files_present', 'path': str(path)}
     finally:
         runtime.release_service_instance_lock(verify_owner=True)
     assert path.exists() == empty_main and companion.read_bytes() == b'recovery evidence'
