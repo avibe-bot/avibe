@@ -32,7 +32,7 @@ SITES = {
     ('vibe/device_cutover_handoff.py', '_publish_initial_registry', 'sqlite', 'staged'),
     ('storage/device_cutover.py', '_connect', 'sqlite', "path.as_uri() + '?mode=' + mode"),
     ('storage/device_cutover.py', '_private_input', 'cutover-rw', 'path'),
-    ('storage/device_cutover.py', '_backup', 'cutover-rw', 'target'),
+    ('storage/device_cutover.py', '_capture', 'cutover-rw', 'target'),
     ('storage/device_cutover.py', 'mobile_store', 'cutover-rw', 'staged'),
     # Dynamic URI choices: require the inspected read-only or in-memory expression.
     ('storage/migration_space.py', 'plan_space', 'sqlite', "f'{source.as_uri()}?mode=ro' if coordinated else ':memory:'"),

@@ -298,7 +298,10 @@ def test_manifest_refuses_incomplete_or_wrong_domain_before_admission(sealed_sou
     manifest = json.loads(file.read_bytes())
     main = manifest['images']['main']
     assert manifest['source']['main']==[s.main.stat().st_dev,s.main.stat().st_ino]
-    assert manifest['source']['private']==list(s.file_identity) and manifest['source']['revisions']==['fixture_cut']
+    assert manifest['source']['private'] == list(s.file_identity)
+    with closing(sqlite3.connect(s.main.as_uri() + '?mode=ro', uri=True)) as live:
+        revisions = [row[0] for row in live.execute('SELECT version_num FROM alembic_version ORDER BY version_num')]
+    assert len(revisions) == 1 and manifest['source']['revisions'] == revisions
     assert manifest['layout']=='present' and file.stat().st_size>1024
     if damage=='unknown-version':
         manifest['version']+=1

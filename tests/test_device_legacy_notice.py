@@ -58,8 +58,10 @@ def test_schedule_notice_facts_do_not_require_attachment(tmp_path, monkeypatch, 
                 proof.receipt({**dict(created),'receipt_json':json.dumps({**json.loads(created['receipt_json']),name:None})},op)
         contradictory = main.execute(f'SELECT request_id FROM {ATTEMPTS} WHERE operation_id=?',('contradiction',)).fetchall()
         assert all(r[0] not in facts for r in contradictory)
-    from storage import device_legacy_attach as attach
-    attach.prepare(src,get_cached_sqlite_engine(),1)
+    # The disposition itself is private staging; no link attachment or
+    # registry writer is required to quarantine contradictory evidence.
+    from storage.device_legacy_cut import stage_items
+    assert stage_items(src)
     with src.mobile_store().transaction(read_only=True) as private:
         assert private.execute('SELECT outcome FROM channel_legacy_items WHERE id=?',('contradiction',)).fetchone()[0]=='quarantine'
 
