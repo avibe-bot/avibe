@@ -55,6 +55,8 @@ REFUSAL_REASONS: frozenset[str] = frozenset(
         "partial_cut_waiting_for_recovery",
         "partial_cut_waiting_for_process",
         "partial_cut_record_conflict",
+        "device_recovery_failed",
+        "device_recovery_busy",
     }
 )
 
@@ -138,6 +140,16 @@ _A7_PARTIAL_CUT_RECORD_CONFLICT = (
     "The last update didn't finish, and Avibe's record of its earlier processes doesn't match "
     "what is running. If it still happens after the restart, don't delete, move or replace any "
     "Avibe files, and send the output of vibe status and the newest log file to {support}."
+)
+_A8_DEVICE_RECOVERY_FAILED = (
+    "Restart this computer, then run `vibe start` again.\n"
+    "Avibe couldn't finish updating its device features, so it didn't start. If it still happens "
+    "after the restart, don't delete, move or replace any Avibe files, and send the output of "
+    "vibe status and the newest log file to {support}."
+)
+_A9_DEVICE_RECOVERY_BUSY = (
+    "Wait a moment and run `vibe start` again; if it still doesn't start, restart this computer.\n"
+    "Avibe couldn't finish updating its device features because its data is in use right now."
 )
 _B1_COVERAGE_PROCESS = (
     "Device features are waiting for another program to end before the update can finish: "
@@ -232,6 +244,16 @@ _REASON_SPECS: dict[str, ReasonSpec] = {
         kind="refusal",
         template=_A7_PARTIAL_CUT_RECORD_CONFLICT,
         fallback=_A7_PARTIAL_CUT_RECORD_CONFLICT,
+    ),
+    "device_recovery_failed": ReasonSpec(
+        kind="refusal",
+        template=_A8_DEVICE_RECOVERY_FAILED,
+        fallback=_A8_DEVICE_RECOVERY_FAILED,
+    ),
+    "device_recovery_busy": ReasonSpec(
+        kind="refusal",
+        template=_A9_DEVICE_RECOVERY_BUSY,
+        fallback=_A9_DEVICE_RECOVERY_BUSY,
     ),
     # B. Waits: the instance runs while device features wait.
     "coverage_unknown_process": ReasonSpec(

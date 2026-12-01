@@ -304,12 +304,13 @@ describe('mountBootstrapCard and applyBootstrapCardView', () => {
     expect(card.originEl.textContent).toBe(hostilePath);
     expect(card.originEl.querySelectorAll('a')).toHaveLength(0);
 
-    // Inline commands (`vibe status` in A4, A6, A7) sit inside a nowrap element with an ordinary ASCII space.
+    // Inline commands (`vibe status` in A4, A6, A7, device_recovery_failed) sit inside a nowrap element with an ordinary ASCII space.
     for (const catalog of [zhCatalog, enCatalog]) {
       for (const notice of [
         { code: 'registry_recovery_files_present', path: '/Users/alex/.avibe/state/vibe.sqlite' },
         { code: 'registry_phase_unknown' },
         { code: 'partial_cut_record_conflict' },
+        { code: 'device_recovery_failed' },
       ]) {
         applyBootstrapCardView(
           card,
@@ -326,7 +327,34 @@ describe('mountBootstrapCard and applyBootstrapCardView', () => {
         expect(commands[0]?.textContent?.includes(' ')).toBe(true);
         expect(commands[0]?.textContent?.includes('\u00a0')).toBe(false);
         expect(card.hintEl.textContent?.includes('\u00a0')).toBe(false);
+        const supportLinks = card.hintEl.querySelectorAll('a.desktop-bootstrap__mail');
+        expect(supportLinks).toHaveLength(1);
+        expect(supportLinks[0]?.getAttribute('href')).toBe(`mailto:${SUPPORT_EMAIL}`);
       }
+
+      // device_recovery_busy renders DO/WHY cleanly, ignores spurious detail fields, and keeps the loopback origin.
+      const busyView = projectBootstrapCard(
+        status({
+          phase: 'failed',
+          origin: LOOPBACK_ORIGIN,
+          notice: {
+            code: 'device_recovery_busy',
+            pid: 4821,
+            label: 'python main.py',
+            path: '/Users/alex/.avibe/state/vibe.sqlite',
+          },
+          retryable: true,
+        }),
+        catalog,
+        { supportEmail: SUPPORT_EMAIL },
+      );
+      expect(busyView.message).toBe(catalog.notices.device_recovery_busy.do);
+      expect(busyView.hint).toBe(catalog.notices.device_recovery_busy.why);
+      expect(busyView.showHint).toBe(true);
+      expect(busyView.origin).toBe(LOOPBACK_ORIGIN);
+      applyBootstrapCardView(card, busyView, catalog);
+      expect(card.hintEl.querySelectorAll('a')).toHaveLength(0);
+      expect(card.hintEl.querySelectorAll('span.desktop-bootstrap__command')).toHaveLength(0);
     }
   });
 });

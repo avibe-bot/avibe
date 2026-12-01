@@ -121,6 +121,20 @@ const designFrames = frames([
     notice: { code: 'partial_cut_record_conflict' },
     retryable: true,
   }),
+  frame('failed-device-recovery-failed', '失败卡片 · 设备功能更新未能完成', {
+    phase: 'failed',
+    origin: LOOPBACK_ORIGIN,
+    attempt: 1,
+    notice: { code: 'device_recovery_failed' },
+    retryable: true,
+  }),
+  frame('failed-device-recovery-busy', '失败卡片 · 设备功能更新时数据正被占用', {
+    phase: 'failed',
+    origin: LOOPBACK_ORIGIN,
+    attempt: 1,
+    notice: { code: 'device_recovery_busy' },
+    retryable: true,
+  }),
 ]);
 
 export default designFrames;

@@ -91,6 +91,14 @@
       "partial_cut_record_conflict": {
         "do": "请重启电脑，然后重新打开 Avibe。",
         "why": "上一次更新没有完成，而且 Avibe 记录的旧进程和现在运行的对不上。重启后还是这样的话，请不要删除、移动或替换 Avibe 的任何文件，把 vibe status 的输出和最新的日志文件发给 <mail>{{support}}</mail>。"
+      },
+      "device_recovery_failed": {
+        "do": "请重启电脑，然后重新打开 Avibe。",
+        "why": "Avibe 没能完成设备功能的更新，所以没有启动。重启后还是这样的话，请不要删除、移动或替换 Avibe 的任何文件，把 vibe status 的输出和最新的日志文件发给 <mail>{{support}}</mail>。"
+      },
+      "device_recovery_busy": {
+        "do": "请稍等一下再点「重试」；还是不行，就重启电脑。",
+        "why": "Avibe 的数据正在被使用，所以没能完成设备功能的更新。"
       }
     },
     "tray": {
