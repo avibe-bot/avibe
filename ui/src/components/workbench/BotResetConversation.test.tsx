@@ -430,14 +430,16 @@ describe('ResetConversationDialog and POST /api/sessions/{id}/reset', () => {
       body: '重置只清空奶酪包这次对话的上下文。长期记忆不会丢，聊天记录也都在，需要时它会自己找回来。',
       cancel: '取消',
       confirm: '重置',
+      close: '关闭',
     },
     {
       lng: 'en',
       body: "A reset only clears 奶酪包's current context. Its long-term memory is kept and the chat history stays; it looks things up from there when it needs to.",
       cancel: 'Cancel',
       confirm: 'Reset',
+      close: 'Close',
     },
-  ])('renders exact confirmation copy and buttons ($lng), cancel does nothing, confirm triggers callback', async ({ lng, body, cancel, confirm }) => {
+  ])('renders exact confirmation copy and buttons ($lng), cancel does nothing, confirm triggers callback', async ({ lng, body, cancel, confirm, close }) => {
     await i18n.changeLanguage(lng);
     const onOpenChange = vi.fn();
     const onConfirm = vi.fn();
@@ -452,6 +454,7 @@ describe('ResetConversationDialog and POST /api/sessions/{id}/reset', () => {
       ),
     );
     expect(screen.getByText(body)).toBeTruthy();
+    expect(screen.getByRole('button', { name: close })).toBeTruthy();
 
     fireEvent.click(screen.getByRole('button', { name: cancel }));
     expect(onOpenChange).toHaveBeenCalledWith(false);

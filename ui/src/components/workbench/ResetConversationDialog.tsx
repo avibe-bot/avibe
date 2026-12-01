@@ -39,7 +39,7 @@ export function ResetConversationDialog({
 
   return (
     <Dialog open={open} onOpenChange={(next) => (busy ? undefined : onOpenChange(next))}>
-      <DialogContent className="max-w-[420px]">
+      <DialogContent className="max-w-[420px]" closeLabel={t('common.close')}>
         <DialogHeader>
           <DialogTitle>{t('bots.conversation.reset')}</DialogTitle>
           <DialogDescription>
