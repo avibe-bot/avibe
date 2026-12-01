@@ -2243,6 +2243,8 @@ final class MobileOnboardingTests: XCTestCase {
                 "appearance.colorSchemeChanged",
                 "app.info",
                 "app.openExternal",
+                // Show Home Screen Safari entry (#4619).
+                "app.openShowInSafari",
                 "app.setAccountActionAvailable",
                 "appLock.setPolicy",
                 "appLock.status",
