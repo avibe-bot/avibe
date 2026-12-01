@@ -201,24 +201,31 @@ fn handle_connection(mut stream: TcpStream, origin: &str, tx: &mpsc::Sender<Serv
     };
 
     match (method, path) {
-        ("GET", "/workbench") => {
+        ("GET", "/" | "/workbench") => {
+            eprintln!("probe server: serving {path}");
             let html = workbench_html(origin);
             respond(&mut stream, "200 OK", "text/html; charset=utf-8", &html);
         }
         ("GET", p) if p == format!("/apps/show/{SESSION_ID}") => {
+            eprintln!("probe server: serving {raw_target}");
             respond(&mut stream, "200 OK", "text/html; charset=utf-8", SHOW_HTML);
         }
         ("POST", "/launch-result") => {
             let value = serde_json::from_slice(body).unwrap_or(Value::Null);
+            eprintln!("probe server: launch-result={value}");
             let _ = tx.send(ServerEvent::LaunchResult(value));
             respond(&mut stream, "204 No Content", "text/plain", "");
         }
         ("POST", "/show-loaded") => {
             let value = serde_json::from_slice(body).unwrap_or(Value::Null);
+            eprintln!("probe server: show-loaded={value}");
             let _ = tx.send(ServerEvent::ShowLoaded(value));
             respond(&mut stream, "204 No Content", "text/plain", "");
         }
-        _ => respond(&mut stream, "404 Not Found", "text/plain", "not found"),
+        _ => {
+            eprintln!("probe server: 404 {method} {raw_target}");
+            respond(&mut stream, "404 Not Found", "text/plain", "not found");
+        }
     }
 }
 
@@ -288,8 +295,8 @@ pub(crate) fn run() {
                 .load("Probe Mac")
                 .map_err(|error| std::io::Error::other(error.code))?;
             let local = LoopbackOrigin::parse(&origin_for_setup)?;
-            let local_origin = Arc::new(Mutex::new(Some(local.clone())));
-            let coordinator = instance_client::attach(
+            let local_origin = Arc::new(Mutex::new(Some(local)));
+            let _coordinator = instance_client::attach(
                 app.handle(),
                 NativeClientConfig {
                     bundle,
@@ -306,7 +313,6 @@ pub(crate) fn run() {
                 Arc::new(MemoryCredentials::default()),
                 Arc::new(NoPasskeys),
             );
-            coordinator.local_origin(Some(local));
 
             let mut window_config = app.config().app.windows[0].clone();
             window_config.url = WebviewUrl::External(format!("{origin_for_setup}/workbench").parse()?);
