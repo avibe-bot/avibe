@@ -102,6 +102,7 @@ from core.agent_core.messages import (
 from storage import agent_events_service, media_service, message_deliveries as delivery_store, messages_service, session_cache
 from storage.agent_session_rows import reserve_write_lock
 from storage.db import retry_sqlite_write
+from storage.delivery_states import CLAIMABLE_QUEUE_STATES, FENCE_STATES
 from storage.message_deliveries import TURN_OWNER_STATES
 from storage.models import (
     MESSAGE_TURN_ID_SQL,
@@ -594,6 +595,10 @@ class SQLiteTranscriptStore:
             if has_open_calls or view.context_seq != seq - 1:
                 return {"ok": False, "code": "session_reset_busy"}
             reset_seq = view.reset.context_seq if view.reset is not None else 0
+            if view.reset is not None and reset_seq == seq - 1:
+                existing = _idle_reset_divider(conn, session_id, reset_event_id=view.reset.row_id)
+                if existing is not None:
+                    return {"ok": True, "changed": False, "message": existing}
             if stopped_turn_id and not _queue_reset_steers(conn, session_id, stopped_turn_id, after=reset_seq):
                 return {"ok": False, "code": "session_reset_busy"}
             payload = compaction_payload(
@@ -610,7 +615,7 @@ class SQLiteTranscriptStore:
                 created_at=message["created_at"],
                 origin=_TurnOrigin("avibe", None, None, session.agent_name, CONTEXT_WRITER),
             )
-            return {"ok": True, "message": message}
+            return {"ok": True, "changed": True, "message": message}
 
         return await self._write(session_id, work)
 
@@ -972,6 +977,46 @@ def _settled_result(conn: Connection, session_id: str, tool_call_id: str) -> Opt
         if row is not None and (first is None or row["context_seq"] < first["context_seq"]):
             first = row
     return _event_entry(first["session_id"], first) if first is not None else None
+
+
+def _idle_reset_divider(conn: Connection, session_id: str, *, reset_event_id: str) -> dict[str, Any] | None:
+    """Return the divider for a still-empty cut, including cuts written by older clients."""
+    # Reset writes the divider and checkpoint with exactly the same timestamp.
+    reset_at = conn.execute(select(agent_events.c.created_at).where(
+        agent_events.c.id == reset_event_id,
+    )).scalar_one_or_none()
+    if reset_at is None:
+        return None
+
+    # A context sequence alone misses queued and not-yet-consumed inputs, failed
+    # Turns before dispatch, and events outside the model transcript. These
+    # probes run under the cut's write reservation, not against a prior snapshot.
+    activity = (
+        select(message_deliveries.c.id).where(
+            message_deliveries.c.session_id == session_id,
+            message_deliveries.c.state.in_((*CLAIMABLE_QUEUE_STATES, *FENCE_STATES)),
+        ),
+        select(session_turns.c.id).where(
+            session_turns.c.session_id == session_id, session_turns.c.created_at >= reset_at,
+        ),
+        select(agent_events.c.id).where(
+            agent_events.c.session_id == session_id, agent_events.c.created_at >= reset_at,
+            agent_events.c.id != reset_event_id,
+        ),
+        select(messages.c.id).where(
+            messages.c.session_id == session_id, messages.c.created_at >= reset_at,
+            messages.c.type.in_((*INPUT_TYPES, *RESPONSE_TYPES)),
+        ),
+    )
+    if any(conn.execute(query.limit(1)).scalar_one_or_none() is not None for query in activity):
+        return None
+
+    divider_id = conn.execute(select(messages.c.id).where(
+        messages.c.session_id == session_id, messages.c.type == "notify", messages.c.author == "system",
+        messages.c.created_at == reset_at,
+    ).order_by(messages.c.id.desc()).limit(1)).scalar_one_or_none()
+    divider = messages_service.get_message(conn, divider_id, session_id=session_id) if divider_id else None
+    return divider if divider and divider["metadata"].get("event") == "conversation_reset" else None
 
 
 def _queue_reset_steers(conn: Connection, session_id: str, turn_id: str, *, after: int) -> bool:

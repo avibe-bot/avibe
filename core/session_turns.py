@@ -749,7 +749,7 @@ class SessionTurnManager:
         self._engine: Engine | None = None
         self.in_flight: dict[str, Turn] = {}
         self._pending_terminals: dict[str, _PendingDurableTerminal] = {}
-        self._resetting_conversations: set[str] = set()
+        self._resetting_conversations: dict[str, asyncio.Event] = {}
         # A busy cut can be retried after its own Stop has finished.
         self._reset_stopped_turns: dict[str, str] = {}
         self._draining_backends: set[str] = set()
@@ -9835,8 +9835,6 @@ class SessionTurnManager:
                     session_turns.c.session_id == session_id,
                 ).order_by(session_turns.c.created_at.desc(), session_turns.c.id.desc()).limit(1)).scalar_one_or_none()
 
-        if session_id in self._resetting_conversations:
-            return failure("session_reset_busy")
         backend = await self._run_off_loop(target)
         if backend is None:
             return failure("session_reset_not_bot")
@@ -9846,9 +9844,11 @@ class SessionTurnManager:
         adapter = service.agents.get(backend) if service is not None else None
         if not isinstance(adapter, VibeyAgent):
             return failure("session_reset_unavailable")
-        if session_id in self._resetting_conversations:
-            return failure("session_reset_busy")
-        self._resetting_conversations.add(session_id)
+        # A second Reset waits for the first cut, then rechecks durable activity.
+        while (pending := self._resetting_conversations.get(session_id)) is not None:
+            await pending.wait()
+        finished = asyncio.Event()
+        self._resetting_conversations[session_id] = finished
         predecessor: str | None = None
         try:
             turn = self.in_flight.get(session_id)
@@ -9883,10 +9883,13 @@ class SessionTurnManager:
             from core.inbox_events import bus
 
             message = result["message"]
-            bus.publish("message.new", message)
+            if result["changed"]:
+                bus.publish("message.new", message)
             return {"ok": True, "session_id": session_id, "message_id": message["id"], "reset_at": message["created_at"]}
         finally:
-            self._resetting_conversations.remove(session_id)
+            del self._resetting_conversations[session_id]
+            finished.set()
+            # Even an idempotent Reset may have briefly fenced a concurrent send.
             try:
                 if not predecessor or not await self._resume_linked_control_successor(session_id, predecessor):
                     await self._resume_post_terminal(session_id)
