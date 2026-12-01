@@ -515,7 +515,8 @@ def require_completed_main(registry: sqlite3.Connection | Connection) -> None:
         _completed_main(_registry_transaction(registry))
 
 
-def _check_live_private(db, record):
+def _check_live_private(record) -> bool:
+    """Check only live file evidence. True is the witnessed-empty layout."""
     old = _legacy_path()
     cut, file = record['cut'], record['file']
     if file is not None:
@@ -524,10 +525,10 @@ def _check_live_private(db, record):
         witness = _absent(old, cut, install=False)
         new = old.with_name('device-v1.sqlite3')
         if witness is None:
-            _require(not os.path.lexists(new) and not _registered(db)
-                     and not any(os.path.lexists(p) for p in _sidecars(new)))
-        else:
-            _require(_check_file(new, private=True) == witness)
+            _require(not os.path.lexists(new) and not any(os.path.lexists(p) for p in _sidecars(new)))
+            return True
+        _require(_check_file(new, private=True) == witness)
+    return False
 
 
 def completed_start_private_available(registry: sqlite3.Connection) -> bool:
@@ -540,15 +541,18 @@ def completed_start_private_available(registry: sqlite3.Connection) -> bool:
     with _not_ready():
         db = _registry_transaction(registry)
         record = _completed_main(db)  # failures here must never become degraded success
+        # Reads of this main must succeed independently of private availability.
+        registered = _registered(db) if record['file'] is None else None
         try:
             with _not_ready():
-                _check_live_private(db, record)
+                empty = _check_live_private(record)
         except CutoverNotReady:
             baseline = _legacy_path().parent / ('baseline-' + record['cut'])
             hashes, digest = _manifest(baseline, record['cut'], record['file'] is not None)
             _require(record['manifest'] == digest and {p.name for p in baseline.iterdir()} == hashes.keys() | {'manifest'})
             _require(all(_digest(baseline / name) == checksum for name, checksum in hashes.items()))
             return False
+        _require(not empty or not registered)
         return True
 
 
@@ -566,7 +570,8 @@ def open_paired_source(registry: sqlite3.Connection | Connection) -> SealedSourc
         main, old = paths.get_sqlite_state_path(), _legacy_path()
         cut, file = record['cut'], record['file']
         baseline = old.parent / ('baseline-' + cut)
-        _check_live_private(db, record)
+        if _check_live_private(record):
+            _require(not _registered(db))
         return SealedSource(cut, main, old if file is not None else None, baseline, tuple(file) if file else None)
 
 

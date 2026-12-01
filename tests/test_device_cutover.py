@@ -91,6 +91,28 @@ def test_completed_main_does_not_read_or_recreate_unavailable_private(sealed_sou
     assert sidecar.read_bytes() == b'foreign sidecar, not for recovery'
 
 
+def test_empty_pair_main_read_failure_is_not_private_loss(service):
+    main_seal()
+    source = verified()
+    assert source.private is None
+    with closing(sqlite3.connect(source.main)) as db:
+        db.execute('BEGIN')
+        assert cut.completed_start_private_available(db) is True
+        def authorize(action, table, *_):
+            return (sqlite3.SQLITE_DENY if action == sqlite3.SQLITE_READ and table == 'device_health_links'
+                    else sqlite3.SQLITE_OK)
+        db.set_authorizer(authorize)
+        with pytest.raises(cut.CutoverNotReady):
+            cut.completed_start_private_available(db)
+        db.set_authorizer(None)
+    lazy = source.mobile_store(create=True).path
+    lazy.rename(lazy.with_suffix('.original'))
+    with closing(sqlite3.connect(source.main)) as db:
+        db.execute('BEGIN')
+        assert cut.completed_start_private_available(db) is False
+        assert not lazy.exists()
+
+
 @pytest.mark.parametrize('damage', ['wrong-stamp', 'view-not-table', 'bad-manifest'])
 def test_no_completed_main_on_damaged_registry_or_baseline(sealed_source, damage):
     with closing(sqlite3.connect(sealed_source.main)) as db:
