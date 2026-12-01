@@ -34,6 +34,7 @@ from core.services.session_fork import (
 )
 from core.session_handoff import HANDOFF_BUDGET_CHARS
 from core.vibe_agents import VibeAgentStore, parse_agent_file
+from modules.agents.acp import runtime_base as acp_runtime_module
 from modules.agents.antigravity.auth import AGY_CLI_DISABLE_AUTO_UPDATE_ENV
 from modules.agents.antigravity import agent as agy_agent_module
 from modules.agents.base import AgentRequest
@@ -88,8 +89,8 @@ async def test_attachments_image_blocks_when_supported_and_path_fallback_when_no
 
 @pytest.mark.asyncio
 async def test_agent_message_chunk_image_blocks_materialized_off_loop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    loop_tid, write_tids, orig_writer = threading.get_ident(), [], agy_agent_module._write_reply_image_bytes
-    monkeypatch.setattr(agy_agent_module, "_write_reply_image_bytes", lambda *a, **kw: (write_tids.append(threading.get_ident()), orig_writer(*a, **kw))[1])
+    loop_tid, write_tids, orig_writer = threading.get_ident(), [], acp_runtime_module._write_reply_image_bytes
+    monkeypatch.setattr(acp_runtime_module, "_write_reply_image_bytes", lambda *a, **kw: (write_tids.append(threading.get_ident()), orig_writer(*a, **kw))[1])
 
     async with make_agent_harness(tmp_path) as h:
         await h.agent.handle_message(make_request(message="emit_image_only", workdir=h.workdir))

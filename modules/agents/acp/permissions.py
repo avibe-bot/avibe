@@ -6,6 +6,26 @@ from typing import Any
 from .client import JSONRPC_METHOD_NOT_FOUND, AcpRpcError
 
 
+def managed_permission_response(
+    method: str,
+    params: Mapping[str, Any],
+    *,
+    session_id: str | None,
+    active: bool,
+) -> dict[str, Any]:
+    """Apply shared tool policy when the runtime peer supplies an actual tool name."""
+    from core.agent_tool_policy import check_tool_call
+
+    def denied(tool_call: Mapping[str, Any]) -> bool:
+        name, raw_input = tool_call.get("name"), tool_call.get("rawInput")
+        return bool(
+            isinstance(name, str) and name.strip()
+            and check_tool_call(name.strip(), dict(raw_input) if isinstance(raw_input, Mapping) else {}).denied
+        )
+
+    return permission_response(method, params, session_id=session_id, active=active, deny_tool=denied)
+
+
 def permission_response(
     method: str,
     params: Mapping[str, Any],

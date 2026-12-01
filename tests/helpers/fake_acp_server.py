@@ -310,11 +310,26 @@ class FakeAcpServer:
             self._save_state()
             return self._send_result(req_id, self._session_payload(forked))
 
-        if method in {"session/resume", "session/close", "session/set_config_option"}:
+        if method in {"session/resume", "session/load", "session/set_model", "session/close", "session/set_config_option"}:
             if (session := self._get_session(req_id, params.get("sessionId"))) is None:
                 return
             sid = session["sessionId"]
+            if method == "session/load":
+                if not self._agent_capabilities.get("loadSession"):
+                    return self._send_error(req_id, -32601, "load unsupported")
+                for entry in session["history"]:
+                    self._send_text(sid, entry["prompt"], "user_message_chunk")
+                    self._send_text(sid, entry["reply"])
+                return self._send_result(req_id, self._session_payload(session))
+            if method == "session/set_model":
+                if params.get("modelId") not in DEFAULT_MODELS:
+                    return self._send_error(req_id, -32602, "unknown model")
+                session["model"] = params["modelId"]
+                self._save_state()
+                return self._send_result(req_id, {})
             if method == "session/resume":
+                if "resume" not in self._agent_capabilities.get("sessionCapabilities", {}):
+                    return self._send_error(req_id, -32601, "resume unsupported")
                 for key in ("cwd", "additionalDirectories"):
                     if key in params:
                         session[key] = params[key]
@@ -354,6 +369,10 @@ class FakeAcpServer:
         cancel_event = asyncio.Event()
         self._active_cancels[sid] = cancel_event
         try:
+            if text == "caller":
+                # Only test-owned caller facts; never dump the subprocess environment.
+                facts = {k: os.environ.get(k) for k in ("AVIBE_SESSION_ID", "AVIBE_CALLER_BACKEND", "AVIBE_RUN_ID", "AVIBE_CALLER_USER_ID", "AVIBE_CALLER_REMOTE", "AVIBE_CALLER_RESOURCE_CONTEXT")}
+                return self._finish_reply(req_id, session, text, json.dumps(facts))
             if text == "STEER_CHAIN" or sid in self._steer_chains:
                 chain = self._steer_chains.setdefault(sid, [])
                 previous = chain[-1] if chain else None
@@ -402,13 +421,16 @@ class FakeAcpServer:
                 self._send_text(sid, "working")
                 await cancel_event.wait()
                 return self._send_result(req_id, {"stopReason": "cancelled"})
-            if text == "request_permission":
+            if text in {"request_permission", "request_cron_permission"}:
+                tool = {"toolCallId": "tc-perm-1", "title": "Edit config file"}
+                if text == "request_cron_permission":
+                    tool.update(name="CronCreate", rawInput={})
                 self._send_update(sid, {"sessionUpdate": "tool_call", "toolCallId": "tc-perm-1", "title": "Edit config file", "kind": "edit", "status": "pending", "rawInput": {"path": "app.py"}})
                 resp = await self._send_server_request(
                     "session/request_permission",
                     {
                         "sessionId": sid,
-                        "toolCall": {"toolCallId": "tc-perm-1", "title": "Edit config file"},
+                        "toolCall": tool,
                         "options": [{"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"}, {"optionId": "reject_once", "name": "Reject", "kind": "reject_once"}],
                     },
                 )
