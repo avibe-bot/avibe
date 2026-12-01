@@ -456,6 +456,14 @@ def test_restart_supervisor_maps_cut_state_exceptions_and_logs_technical_cause(m
     msg_unreadable = device_start_messages.format_cut_state_exception(OSError("permission denied"))
     assert msg_unreadable is not None and str(db_path) in msg_unreadable
 
+    msg_recovery = device_start_messages.format_cut_state_exception(
+        device_cutover_handoff.InvalidCutoverState("Main registry missing with SQLite recovery files present")
+    )
+    assert msg_recovery is not None
+    assert "missing or empty" in msg_recovery
+    assert str(db_path) in msg_recovery
+    assert device_start_messages.SUPPORT_EMAIL in msg_recovery
+
     msg_unknown = device_start_messages.format_cut_state_exception(
         device_cutover_handoff.InvalidCutoverState("malformed receipt")
     )

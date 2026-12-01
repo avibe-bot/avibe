@@ -576,6 +576,8 @@ def format_cut_state_exception(exc: BaseException) -> str | None:
 
     if isinstance(exc, device_cutover_handoff._MissingRegistryTarget):
         return format_start_result_message({"reason": "registry_link_target_missing"})
+    if isinstance(exc, device_cutover_handoff.InvalidCutoverState) and "recovery files present" in str(exc).lower():
+        return format_start_result_message({"reason": "registry_recovery_files_present"})
     if device_cutover_handoff._sqlite_contention(exc):
         return format_start_result_message({"reason": "registry_busy"})
     if isinstance(exc, (sqlite3.DatabaseError, OSError)):
