@@ -3301,6 +3301,7 @@ struct DirectTestTimeout: Error {}
 /// asked for it, then throws.
 func eventually(
     timeout: Duration = .seconds(30),
+    diagnostic: (@MainActor @Sendable () -> String)? = nil,
     file: StaticString = #filePath,
     line: UInt = #line,
     _ condition: @escaping () async throws -> Bool
@@ -3313,8 +3314,14 @@ func eventually(
         }
         try await Task.sleep(for: .milliseconds(20))
     }
+    let detail: String
+    if let diagnostic {
+        detail = " (\(await diagnostic()))"
+    } else {
+        detail = ""
+    }
     XCTFail(
-        "The condition did not become true within \(timeout).",
+        "The condition did not become true within \(timeout).\(detail)",
         file: file,
         line: line
     )
