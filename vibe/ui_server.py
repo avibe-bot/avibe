@@ -4329,6 +4329,12 @@ async def desktop_capabilities():
 async def desktop_update_idle():
     """A fresh local-controller observation, never a cached install grant."""
     from vibe import internal_client
+    from vibe.device_update_hold import update_hold_async
+
+    if (hold := await update_hold_async()) is not None:
+        result = jsonify({"idle_seconds": 0, "update_hold": hold})
+        result.headers["Cache-Control"] = "no-store"
+        return result
 
     try:
         payload = await internal_client.desktop_update_idle()
@@ -8667,7 +8673,27 @@ async def desktop_update_request():
     if not is_desktop_managed_runtime():
         return jsonify({"ok": False, "error": "not_desktop_managed"}), 409
 
-    version = api.get_version_info()
+    from vibe import __version__
+    from vibe.device_update_hold import hold_upgrade_result, skip_version_hold_read, update_hold_async
+
+    if (hold := await update_hold_async()) is not None:
+        return (
+            jsonify(
+                {
+                    "ok": False,
+                    "error": "update_held_by_cutover",
+                    "update_hold": hold,
+                    "upgrade_result": hold_upgrade_result(hold, __version__),
+                }
+            ),
+            409,
+        )
+
+    def _read_version_without_duplicate_hold() -> dict:
+        with skip_version_hold_read():
+            return api.get_version_info()
+
+    version = await asyncio.to_thread(_read_version_without_duplicate_hold)
     if (
         version.get("managed_by") != "desktop"
         or version.get("has_update") is not True
@@ -11664,6 +11690,10 @@ async def upgrade():
         return jsonify({"ok": False, "error": "invalid_request"}), 422
     # Missing preserves the released endpoint: old Workbenches continue without
     # acquiring a new confirmation contract.
+    from vibe.device_update_hold import hold_upgrade_response, update_hold_async
+
+    if (hold := await update_hold_async()) is not None:
+        return jsonify(await asyncio.to_thread(hold_upgrade_response, hold))
     if confirm_interrupt is False:
         interruptions = await count_upgrade_interruptions()
         if interruptions.requires_confirmation:

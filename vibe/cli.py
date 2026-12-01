@@ -18553,6 +18553,11 @@ def cmd_upgrade():
     if is_desktop_managed_runtime():
         print("This Runtime is managed by the Avibe desktop app. Update the app to update Avibe.")
         return 0
+    from vibe.device_update_hold import format_cli_hold_message, update_hold
+
+    if (hold := update_hold()) is not None:
+        _emit_upgrade_advisory(format_cli_hold_message(hold))
+        return 2
     if blocked_upgrade_for_cli(__version__):
         _emit_upgrade_advisory(_CLI_UPGRADE_RESTART_BLOCKED_MESSAGE)
         return 2
@@ -18576,13 +18581,13 @@ def cmd_upgrade():
             package_spec=info.get("package_spec"),
         )
     except ValueError as exc:
-        print(f"\033[31mUpgrade failed: {exc}\033[0m")
+        print(f"\033[31mUpdate failed: {exc}\033[0m")
         return 1
     if info["error"]:
-        print("Attempting upgrade anyway...")
-    print("\nUpgrading...")
+        print("Attempting update anyway...")
+    print("\nUpdating...")
     if plan.preflight_error:
-        print(f"\033[31mUpgrade cannot be activated safely: {plan.preflight_error}\033[0m")
+        print(f"\033[31mUpdate cannot be activated safely: {plan.preflight_error}\033[0m")
         return 1
     print(f"Using {plan.method}: {' '.join(plan.command)}")
     runtime_was_running = _runtime_process_was_running()
@@ -18603,11 +18608,14 @@ def cmd_upgrade():
     try:
         with atomic_upgrade_lock():
             if restart_is_pending():
-                print("\033[31mUpgrade already has a restart in progress; wait for it to finish.\033[0m")
+                print("\033[31mUpdate already has a restart in progress; wait for it to finish.\033[0m")
                 return 1
             if plan.activation is not None and activation_block_reason(plan.activation) == "superseded":
-                print("\033[31mUpgrade was superseded by another activation; retry the upgrade.\033[0m")
+                print("\033[31mUpdate was superseded by another activation; retry the update.\033[0m")
                 return 1
+            if (hold := update_hold()) is not None:
+                _emit_upgrade_advisory(format_cli_hold_message(hold))
+                return 2
             record_install_locked(info.get("latest"))
             result = execute_upgrade_plan(
                 plan,
@@ -18643,7 +18651,7 @@ def cmd_upgrade():
                     activation_committed = activation_committed or plan.activation.committed
                     if not activation_committed:
                         discard_atomic_uv_install_generation(plan.activation.candidate_launcher)
-                        print(f"\033[31mUpgrade candidate failed integrity verification: {exc}\033[0m")
+                        print(f"\033[31mUpdate candidate failed integrity verification: {exc}\033[0m")
                         return 1
                     deferred_activation = deferred_activation or (
                         os.name == "nt" and launcher_is_current_process(plan.activation.launcher)
@@ -18655,7 +18663,7 @@ def cmd_upgrade():
             if result.returncode == 0 and plan.activation is None and plan.method == "pip":
                 integrity = verify_python_environment(sys.executable)
                 if not integrity.ok:
-                    print(f"\033[31mUpgrade installed an incomplete Python environment: {integrity.detail}\033[0m")
+                    print(f"\033[31mUpdate installed an incomplete Python environment: {integrity.detail}\033[0m")
                     return 1
             if result.returncode == 0 and runtime_was_running and not deferred_activation:
                 try:
@@ -18674,16 +18682,16 @@ def cmd_upgrade():
             if not deferred_activation and restart is None and restart_error is None:
                 _prepare_show_runtime_after_install(current_vibe_path)
             if restart_error is None:
-                print("\033[32mUpgrade successful!\033[0m")
+                print("\033[32mUpdate successful!\033[0m")
             if activation_postcommit_error:
                 _emit_upgrade_advisory(
-                    f"Upgrade activated the new version, but post-activation cleanup reported: "
+                    f"Update activated the new version, but post-activation cleanup reported: "
                     f"{activation_postcommit_error}"
                 )
             if activation_outcome is not None:
                 _emit_activation_notice(activation_outcome)
             if deferred_activation:
-                print("Upgrade validated; launcher activation will complete after this command exits.")
+                print("Update validated; launcher activation will complete after this command exits.")
                 if deferred_activation_log_error is not None:
                     _emit_upgrade_advisory(
                         f"Deferred activation diagnostics unavailable: {deferred_activation_log_error}"
@@ -18704,7 +18712,7 @@ def cmd_upgrade():
                 print("Avibe was not running; the new version will be used next time you start it.")
             return 0
         else:
-            print(f"\033[31mUpgrade failed:\033[0m\n{result.stderr}")
+            print(f"\033[31mUpdate failed:\033[0m\n{result.stderr}")
             print(upgrade_download_help(plan.method))
             return 1
     except Exception as e:
@@ -18717,10 +18725,10 @@ def cmd_upgrade():
             return 2
         if activation_committed:
             _emit_upgrade_advisory(
-                f"Upgrade activated the new version, but post-activation reporting failed: {e}"
+                f"Update activated the new version, but post-activation reporting failed: {e}"
             )
             return 0
-        print(f"\033[31mUpgrade failed: {e}\033[0m")
+        print(f"\033[31mUpdate failed: {e}\033[0m")
         print(upgrade_download_help(plan.method))
         return 1
 
@@ -19648,7 +19656,7 @@ def build_parser():
     _add_json_flag(version_parser)
     check_update_parser = subparsers.add_parser("check-update", help="Check for updates")
     _add_json_flag(check_update_parser)
-    subparsers.add_parser("upgrade", help="Upgrade to latest version")
+    subparsers.add_parser("upgrade", help="Update to latest version")
     skill_parser = subparsers.add_parser(
         "skill",
         help="List and load Skills through Avibe",

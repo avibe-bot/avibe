@@ -41,16 +41,26 @@ export type UpdateInstallInProgress = {
   started_at: string;
 };
 
+export type UpdateHold = {
+  reason: string;
+  pid?: number;
+  label?: string;
+};
+
 export type UpgradeOutcomeState =
   | 'installed_restart_pending'
   | 'installed_restart_blocked'
   | 'installed_and_running'
-  | 'install_failed';
+  | 'install_failed'
+  | 'update_held_by_cutover';
 
 export type UpgradeOutcome = {
   state: UpgradeOutcomeState;
   installed_version: string | null;
   running_version: string | null;
+  reason?: string;
+  pid?: number;
+  label?: string;
 };
 
 /** What `/api/version` reports (vibe/api.py `get_version_info`). */
@@ -75,6 +85,8 @@ export type UpdateSnapshot = {
   install?: UpdateInstallInProgress | null;
   /** Optional standalone upgrade outcome from `/api/version` or `/api/upgrade`. Absent from older servers. */
   upgrade_result?: UpgradeOutcome | null;
+  /** Active cutover hold preventing later installs on this home. Absent on ordinary builds and when clear. */
+  update_hold?: UpdateHold | null;
   remote_install_allowed?: boolean;
   remote_request?: DesktopRemoteUpdateRequest | null;
   build?: {
