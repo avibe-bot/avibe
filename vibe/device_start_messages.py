@@ -5,18 +5,15 @@ All copy here is English (the CLI rule) and only consulted when
 reason requires one row in ``_REASON_SPECS`` (plus its Desktop notice entry if
 the state refuses startup).
 
-Master adapter: until the switch PR adds ``device_upgrade.start_result`` and
-``vibe.device_cutover_handoff.refused_start_result``, this module projects
-master's ``local_status()`` shape into ``{reason, pid?, label?, path?}`` while
-matching ``writer_pid`` and ``writer_start`` strictly and verifying blocker
-process identity against ``runtime.process_start_token(pid)``.
+Status displays project the local hand-over record and verify any named blocker.
+A startup refusal instead comes only from the hand-over's launch-specific reader.
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-import json
+import math
 import sqlite3
 import unicodedata
 from typing import Literal
@@ -517,38 +514,6 @@ def _start_refusal_from_result(result: Mapping[str, object] | None) -> StartRefu
     return StartRefusal(reason=reason, message=message, pid=pid, label=label, path=path)
 
 
-def resolve_service_start_token(pid: int | None, cached_token: str | None = None) -> str | None:
-    """Resolve the process birth token for ``pid`` without modifying ``vibe/runtime.py``.
-
-    Checks ``cached_token`` first, then the companion identity list ``vibe.pid.json``
-    written by ``start_service`` on spawn, and falls back to ``runtime.process_start_token``.
-    """
-    if isinstance(cached_token, str) and cached_token:
-        return cached_token
-    if type(pid) is not int or pid <= 0:
-        return None
-    companion = paths.get_runtime_pid_path().with_suffix(".pid.json")
-    try:
-        identities = json.loads(companion.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        identities = None
-    if isinstance(identities, list):
-        for item in identities:
-            if (
-                isinstance(item, dict)
-                and item.get("pid") == pid
-                and isinstance(item.get("start_token"), str)
-                and item["start_token"]
-            ):
-                return item["start_token"]
-    from vibe import runtime
-
-    live = runtime.process_start_token(pid)
-    if isinstance(live, str) and live:
-        return live
-    return None
-
-
 def _matched_local_status(pid: int | None, start_token: str | None) -> dict[str, object] | None:
     """Return ``local_status()`` only when BOTH ``writer_pid`` and ``writer_start`` match."""
     if not device_channel_release.SHIPS_V1:
@@ -565,17 +530,20 @@ def _matched_local_status(pid: int | None, start_token: str | None) -> dict[str,
     return record
 
 
-def refused_start_result(
-    pid: int | None,
-    start_token: str | None,
-) -> StartRefusal | None:
-    """Read a startup refusal belonging to this exact service start by matching
-    master's ``local_status()`` on both ``writer_pid`` and ``writer_start``.
-    """
-    record = _matched_local_status(pid, start_token)
-    if record is None:
+def refused_start_result(*, pid: int, writer_start: str | None, since: float) -> StartRefusal | None:
+    """Format only the refusal the hand-over attributes to this observed launch."""
+    if not device_channel_release.SHIPS_V1:
         return None
-    return _start_refusal_from_result(project_handoff_status(record))
+    if type(pid) is not int or pid <= 0 or not isinstance(writer_start, str) or not writer_start:
+        return None
+    if type(since) not in (int, float) or not 0 < since < math.inf:
+        return None
+    from vibe import device_cutover_handoff
+
+    reader = getattr(device_cutover_handoff, "refused_start_result", None)
+    if reader is None:  # Older hand-overs have no launch-specific reader.
+        return None
+    return _start_refusal_from_result(reader(pid=pid, writer_start=writer_start, since=since))
 
 
 def matched_handoff_message(pid: int | None, start_token: str | None) -> str | None:

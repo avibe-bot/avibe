@@ -16218,17 +16218,16 @@ def cmd_start(
         refused_service_pid = service_start.pid or started_service_pid
         if (
             device_channel_release.SHIPS_V1
+            and (launch := service_start.launch) is not None
+            and launch.pid == refused_service_pid
             and not startup_committed
             and isinstance(exc, RuntimeError)
             and not isinstance(exc, (runtime.DesktopRuntimeClaimRefused, runtime.ServiceAlreadyRunningError))
         ):
             try:
-                from vibe.device_start_messages import refused_start_result, resolve_service_start_token
+                from vibe.device_start_messages import refused_start_result
 
-                handoff_refusal = refused_start_result(
-                    refused_service_pid,
-                    resolve_service_start_token(refused_service_pid),
-                )
+                handoff_refusal = refused_start_result(pid=launch.pid, writer_start=launch.writer_start, since=launch.since)
             except Exception:
                 logger.debug("Could not inspect device startup refusal", exc_info=True)
                 handoff_refusal = None

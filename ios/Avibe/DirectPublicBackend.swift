@@ -48,9 +48,31 @@ struct DirectResolvedAddress: Equatable, Sendable, CustomStringConvertible {
 }
 
 /// Which resolved addresses the public backend may connect to: public
-/// unicast only. Loopback, unspecified, link-local, multicast, private,
-/// shared (CGNAT), and documentation or benchmarking ranges are refused. A
+/// unicast, and the benchmarking range 198.18.0.0/15 that fake-IP VPNs
+/// answer with, as an IPv4 address or IPv4-mapped. Loopback, unspecified,
+/// link-local, multicast, private, shared (CGNAT), and documentation ranges
+/// are refused, and so is 198.18.0.0/15 behind the NAT64 prefix. A
 /// local-network path is the direct backend's job, not this one's.
+///
+/// A VPN app in fake-IP mode (the default in Clash, Surge and Shadowrocket)
+/// answers every DNS lookup with an address from 198.18.0.0/15 and carries
+/// the connection itself. Refused, the listener reached no instance under
+/// such a VPN and answered every page `502`, while Safari reached the same
+/// instance through the VPN.
+///
+/// What allowing it means, and no more: on a network that routes that range
+/// and resolves the instance's own host name into it, the App opens a TCP
+/// connection to port 443 there and relays the TLS of WebKit's session for
+/// that host name. The same holds for the control plane's host, which the
+/// listener also carries when it is the parent domain of a routed instance
+/// host. The App sends no Avibe credential. A host without that name's
+/// certificate fails the handshake and the page's load fails.
+/// For the instance, a connection that cannot be made at all (nothing routes
+/// the range) is given up, and the host leaves the listener by itself
+/// (`DirectPathController.listenerCannotCarry`); one that connected and then
+/// failed the handshake counts as carried, so only the failure screen's
+/// second 重试 takes the host to WebKit's own path. The control plane's
+/// connections are in no such count. No check for a VPN is made.
 enum DirectPublicAddressPolicy {
     static func allows(_ address: DirectResolvedAddress) -> Bool {
         switch address.family {
@@ -65,7 +87,11 @@ enum DirectPublicAddressPolicy {
     /// native, IPv4-mapped or in the NAT64 well-known prefix.
     static func isFakeIPAddress(_ address: DirectResolvedAddress) -> Bool {
         guard let v4 = carriedIPv4(address) else { return false }
-        return v4[0] == 198 && (v4[1] == 18 || v4[1] == 19)
+        return isBenchmarkingIPv4(v4)
+    }
+
+    private static func isBenchmarkingIPv4(_ bytes: [UInt8]) -> Bool {
+        bytes.count == 4 && bytes[0] == 198 && (bytes[1] == 18 || bytes[1] == 19)
     }
 
     /// Private, loopback, unspecified, link-local, shared (CGNAT), or for
@@ -129,9 +155,6 @@ enum DirectPublicAddressPolicy {
         case 192 where second == 0 && (third == 0 || third == 2):
             // IETF protocol assignments, documentation.
             return false
-        case 198 where second == 18 || second == 19:
-            // Benchmarking.
-            return false
         case 198 where second == 51 && third == 100:
             return false
         case 203 where second == 0 && third == 113:
@@ -152,10 +175,15 @@ enum DirectPublicAddressPolicy {
         // IPv4-mapped (::ffff:a.b.c.d) and the NAT64 well-known prefix
         // (64:ff9b::/96), which iOS synthesizes on IPv6-only networks.
         let prefix = Array(bytes[0..<12])
-        if prefix == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF]
-            || prefix == [0x00, 0x64, 0xFF, 0x9B, 0, 0, 0, 0, 0, 0, 0, 0]
-        {
-            return allowsIPv4(Array(bytes[12..<16]))
+        let carried = Array(bytes[12..<16])
+        if prefix == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF] {
+            return allowsIPv4(carried)
+        }
+        if prefix == [0x00, 0x64, 0xFF, 0x9B, 0, 0, 0, 0, 0, 0, 0, 0] {
+            // A translator drops this prefix around a non-global IPv4
+            // address (RFC 6052 section 3.1), so a fake-IP VPN's range is
+            // not allowed through it.
+            return allowsIPv4(carried) && !isBenchmarkingIPv4(carried)
         }
         // Global unicast only (2000::/3). This excludes the unspecified and
         // loopback addresses, unique-local (fc00::/7), link-local
@@ -194,7 +222,8 @@ final class DirectPublicFaults: @unchecked Sendable {
     static let limit = 5
 
     enum Cause: String, CaseIterable, Sendable {
-        /// Only 198.18.0.0/15: a fake-IP VPN's addresses.
+        /// Only 198.18.0.0/15 behind the NAT64 prefix, the one form of a fake-IP
+        /// VPN's addresses that is refused.
         case addressBenchmark = "address_benchmark"
         /// Only private, loopback, link-local, shared (CGNAT) or unique-local.
         case addressPrivate = "address_private"

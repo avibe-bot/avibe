@@ -6,7 +6,7 @@ runs the migration itself or opens the ordinary ORM (older readers refuse).
 """
 from __future__ import annotations
 
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, ExitStack
 from dataclasses import dataclass
 import hashlib
 import json
@@ -202,7 +202,9 @@ def seal_schedule(conn: Connection, *, guard: CutoverAdmissionGuard) -> None:
     _require(Path(db.execute('PRAGMA database_list').fetchone()[2]).samefile(paths.get_sqlite_state_path()))
     path = _legacy_path()
     with _constructor(path), _private_input(path, db, guard=guard) as (identity, _):
+        from storage.mobile_store_file import require_directory_publication
         guard.require_live()
+        require_directory_publication(path.parent)
         for table in MAIN_TABLES:
             db.execute(f'ALTER TABLE {table} RENAME TO {PREFIX}{table}')
         _record(db, {'cut': secrets.token_hex(16), 'phase': 'main', 'file': identity,
@@ -291,20 +293,42 @@ def _digest(path):
     return h.hexdigest()
 
 
-def _backup(source, target):
-    # Never copy live WAL files. The snapshots contain private data even on
-    # homes without Health: the main DB includes shared transcripts.
-    from storage.migration_space import plan_space
-    plan_space(source, backups_dir=target.parent).require()
-    target.touch(mode=0o600, exist_ok=False)
-    with closing(_connect(source, 'ro')) as src, closing(_connect(target, 'rw')) as dest:
-        src.execute('BEGIN')
-        src.execute('SELECT 1 FROM sqlite_schema LIMIT 1').fetchone()
-        src.backup(dest)
-        dest.execute('PRAGMA journal_mode=DELETE')
-        _require(dest.execute('PRAGMA quick_check').fetchall() == [('ok',)])
-    _fsync_file(target)
-    return _digest(target)
+def _capture(stage, main, private, record):
+    from storage import device_evidence_slice as fmt
+    from storage.device_evidence_domains import VERSION
+
+    with ExitStack() as stack:
+        def snapshot(path, identity, *, private=False):
+            _require(_check_file(path, private=private) == identity)
+            conn = stack.enter_context(closing(_connect(path, 'ro')))
+            conn.execute('BEGIN')
+            conn.execute('SELECT rootpage FROM sqlite_schema LIMIT 1').fetchone()
+            _require(_check_file(path, private=private) == identity)
+            return conn
+
+        reg = snapshot(main, record['main_file'])
+        _main_names(reg)
+        _, sealed_epoch = _sealing_epochs(main)
+        _require(_phase(reg) == record and read_compatibility_epoch(reg) == sealed_epoch)
+        revisions = [r[0] for r in reg.execute('SELECT version_num FROM alembic_version ORDER BY version_num')]
+        store = None
+        if private is not None:
+            store = snapshot(private, record['file'], private=True)
+            _check_private(store, record['cut'])
+        else:
+            _require(record['file'] is None and _absent(_legacy_path(), record['cut'], install=False) is None)
+        images = {}
+        for role in (('private','main') if store is not None else ('main',)):
+            target = stage / (role + '.sqlite3')
+            target.touch(mode=0o600, exist_ok=False)
+            with closing(_connect(target, 'rw')) as out:
+                sections = fmt.extract(role, reg, store, out)
+            _fsync_file(target)
+            images[role] = dict(domain=fmt.domain(role), sections=sections, sha256=_digest(target))
+    source = dict(main=record['main_file'], private=record['file'], epoch=sealed_epoch, revisions=revisions,
+                  private_version=ns.VERSION if store is not None else None)
+    return dict(version=VERSION, cut=record['cut'], source=source,
+                layout='present' if store is not None else 'witnessed-empty', images=images)
 
 
 @dataclass(frozen=True)
@@ -321,9 +345,9 @@ class SealedSource:
         # Keep only the receipt anchor; do not take an expected image digest
         # from a manifest that no longer matches the admitted raw bytes.
         with _not_ready():
-            hashes, digest = _manifest(self.baseline, self.cut, self.private is not None)
+            value, digest = _manifest(self.baseline, self.cut, self.private is not None)
             _require(digest == self.manifest_digest and role in ('main', 'private'))
-            expected = hashes[role + '.sqlite3']
+            expected = value['images'][role]['sha256']
         with open_verified_image(role=role, expected_sha256=expected, path=self.baseline / (role + '.sqlite3')) as db:
             yield db
 
@@ -443,9 +467,18 @@ def _publish_pair(main, private, path, record, db, guard):
     _private_dir(target)
     info = target.stat()
     _require([info.st_dev, info.st_ino] == record['stage_id'])
+    from storage.mobile_store_file import rename_exclusive
+
     if published:
-        _require(not os.path.lexists(stage))
-        return  # death between rename and paired commit: verify in place
+        _require(not os.path.lexists(stage) and 'manifest' in record)
+        _fsync_directory(path.parent)  # previous process may have died immediately after rename
+        return  # Final promotion compares the anchor even in sealed phase.
+    if 'manifest' in record:
+        _verify_pair(stage, cut, private is not None, expected_manifest=record['manifest'])
+        guard.require_live()
+        rename_exclusive(stage, path)
+        _fsync_directory(path.parent)
+        return
     inputs = {'main.sqlite3': main}
     if private is not None:
         inputs['private.sqlite3'] = private
@@ -458,41 +491,53 @@ def _publish_pair(main, private, path, record, db, guard):
         _check_file(p, private=True)
     for p in remnants:
         p.unlink()
-    hashes = {name: _backup(source, stage / name) for name, source in inputs.items()}
+    publication = _capture(stage, main, private, record)
     manifest = stage / 'manifest'
     manifest.touch(mode=0o600, exist_ok=False)
-    manifest.write_text(json.dumps({'cut': cut, 'files': hashes}))
+    raw = json.dumps(publication, sort_keys=True, separators=(',', ':')).encode('ascii')
+    manifest.write_bytes(raw)
     _fsync_file(manifest)
     _fsync_directory(stage)
+    digest = _verify_pair(stage, cut, private is not None)
+    _require(digest == hashlib.sha256(raw).hexdigest())
+    db.execute('BEGIN IMMEDIATE')
+    _require(_phase(db) == record)
+    anchored = {**record, 'manifest': digest}
+    _record(db, anchored)
     guard.require_live()
-    stage.rename(path)
+    db.commit()
+    record.update(anchored)
+    guard.require_live()
+    rename_exclusive(stage, path)
     _fsync_directory(path.parent)
 
 
 def _manifest(path, cut, present):
+    from storage import device_evidence_slice as fmt
+
     _private_dir(path)
-    names = {'main.sqlite3', 'private.sqlite3'} if present else {'main.sqlite3'}
-    raw = _small(path / 'manifest', 1024)
-    manifest = json.loads(raw)
-    _require(isinstance(manifest, dict) and manifest.get('cut') == cut)
-    hashes = manifest.get('files')
-    _require(isinstance(hashes, dict) and hashes.keys() == names)
-    for name, checksum in hashes.items():
-        _require(isinstance(checksum, str) and re.fullmatch('[a-f0-9]{64}', checksum))
-        _check_file(path / name, private=True)
-    return hashes, hashlib.sha256(raw).hexdigest()
+    raw = _small(path / 'manifest', fmt.LIMIT)
+    with _not_ready():
+        value, digest = fmt.manifest(raw, cut, present, sealed_epoch=_sealing_epochs(paths.get_sqlite_state_path())[1])
+        for role in value['images']:
+            _check_file(path / (role + '.sqlite3'), private=True)
+    return value, digest
 
 
-def _verify_pair(path, cut, present, sealed_epoch, *, expected_manifest=None):
-    hashes, digest = _manifest(path, cut, present)
+def _verify_pair(path, cut, present, *, expected_manifest=None):
+    # Physical seals and the declared epoch are checked on the live snapshots;
+    # the slices certify only the closed evidence domains.
+    from storage import device_evidence_slice as fmt
+
+    value, digest = _manifest(path, cut, present)
     _require(expected_manifest is None or expected_manifest == digest)
-    _require({p.name for p in path.iterdir()} == hashes.keys() | {'manifest'})
-    with open_verified_image(role='main', expected_sha256=hashes['main.sqlite3'], path=path / 'main.sqlite3') as db:
-        _main_names(db)
-        _require(_phase(db)['cut'] == cut and read_compatibility_epoch(db) == sealed_epoch)
-    if present:
-        with open_verified_image(role='private', expected_sha256=hashes['private.sqlite3'], path=path / 'private.sqlite3') as db:
-            _check_private(db, cut)
+    images = value['images']
+    _require({p.name for p in path.iterdir()} == {role+'.sqlite3' for role in images} | {'manifest'})
+    with _not_ready():
+        for role, image in images.items():
+            file = path / (role + '.sqlite3')
+            with open_verified_image(role=role, expected_sha256=image['sha256'], path=file) as db:
+                fmt.verify(db, role, image['sections'])
     return digest
 
 
@@ -536,14 +581,11 @@ def _completed_main(db):
 def _baseline_contents(record, baseline, *, check_bytes):
     info = baseline.lstat()
     _require([info.st_dev, info.st_ino] == record['stage_id'])
-    hashes, digest = _manifest(baseline, record['cut'], record['file'] is not None)
-    _require(record['manifest'] == digest)
     if check_bytes:
-        _require({p.name for p in baseline.iterdir()} == hashes.keys() | {'manifest'})
-        for role in (('main', 'private') if record['file'] is not None else ('main',)):
-            name = role + '.sqlite3'
-            with open_verified_image(role=role, expected_sha256=hashes[name], path=baseline / name):
-                pass
+        _verify_pair(baseline, record['cut'], record['file'] is not None, expected_manifest=record['manifest'])
+    else:
+        _, digest = _manifest(baseline, record['cut'], record['file'] is not None)
+        _require(record['manifest'] == digest)
 
 
 def _missing_entry(path):
@@ -701,13 +743,11 @@ def verify_sealed_source(*, guard: CutoverAdmissionGuard) -> SealedSource:
             private_path = path if present else None
             if record['phase'] == 'sealed':
                 _publish_pair(main, private_path, pair, record, db, guard)
-            digest = _verify_pair(pair, cut, present, sealed_epoch, expected_manifest=record.get('manifest'))
+            digest = _verify_pair(pair, cut, present, expected_manifest=record['manifest'])
             db.execute('BEGIN IMMEDIATE')
-            _require(_phase(db) == record)
-            if record['phase'] == 'paired':
-                _require(record.get('manifest') == digest)
-            else:
-                _record(db, {**record, 'phase': 'paired', 'manifest': digest})
+            _require(_phase(db) == record and record.get('manifest') == digest)
+            if record['phase'] != 'paired':
+                _record(db, {**record, 'phase': 'paired'})
             guard.require_live()
             db.commit()
             file = record['file']

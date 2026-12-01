@@ -756,7 +756,7 @@ from unittest.mock import patch
 from contextlib import ExitStack
 class Forbidden:
     def find_spec(self, fullname, *args):
-        if fullname.startswith('vibe.device_cutover'):
+        if fullname.startswith(('vibe.device_cutover','storage.device_evidence_','storage.device_cut_space')):
             raise AssertionError('off build imported handoff work: ' + fullname)
 sys.meta_path.insert(0, Forbidden())
 from core import device_channel_release

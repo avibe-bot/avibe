@@ -25,7 +25,8 @@ def prepared_health_index(source: SealedSource):
     if source.private is None:
         yield partial(_index_health, source, None, None)
         return
-    with source.evidence('private') as frozen, source.evidence('main') as witnesses:
+    from storage.device_legacy_cut import witness
+    with witness(source, 'private') as frozen, witness(source, 'main') as witnesses:
         yield partial(_index_health, source, frozen, witnesses)
 
 
@@ -39,22 +40,21 @@ def _index_health(source: SealedSource, frozen, witnesses, reg, owner: links.Own
     sources.admit(reg, owner)
     if frozen is None or sources.slot(reg, owner) is not None:
         return False
-    old = frozen.execute('SELECT id,credential_hash FROM device_private_devices WHERE instance_id=? AND revoked_at IS NULL '
-                         'ORDER BY created_at DESC,id LIMIT 1', (owner.instance,)).fetchone()
+    from storage import device_evidence_read as evidence
+    old = evidence.enrollment(frozen, owner.instance)
     if not old:
         return False
     mid = old['id']
-    historical = witnesses.execute('SELECT * FROM device_health_links WHERE mobile_id=?', (mid,)).fetchone()
+    historical, installed, disconnected = evidence.association(witnesses, mid)
     if (not historical or (historical['binding'], historical['subject']) != (owner.binding, owner.subject)
             or not historical['linked_at'] or historical['cleanup_pending'] == 1):
         return False
     device = historical['device_id']
     scope = (owner.binding, owner.subject, device)
-    if not witnesses.execute("SELECT 1 FROM remote_device_sessions WHERE binding=? AND subject=? AND device_id=? "
-                             "AND identity_source='installation' AND kind='iphone_app' LIMIT 1", scope).fetchone():
+    if not installed:
         return False
     key = 'device.health.disconnect.' + mid
-    if (witnesses.execute('SELECT 1 FROM state_meta WHERE key=?', (key,)).fetchone() or
+    if (disconnected or
             reg.scalar(select(state_meta.c.key).where(state_meta.c.key == key)) or
             reg.scalar(select(sources.owner_checks.c.mobile_id).where(sources.owner_checks.c.mobile_id == mid))):
         return False
@@ -65,8 +65,7 @@ def _index_health(source: SealedSource, frozen, witnesses, reg, owner: links.Own
     # A browser can expire while the enrolled installation is away. A live
     # signed issuer/SID is required on redeem, not to index the frozen pair.
     require(sources.valid_digest(old['credential_hash']))
-    if assoc['code_hash'] and (historical['code_hash'] != assoc['code_hash'] or frozen.execute(
-            'SELECT 1 FROM device_private_pairings WHERE code_hash=?', (assoc['code_hash'],)).fetchone()):
+    if assoc['code_hash'] and (historical['code_hash'] != assoc['code_hash'] or evidence.pairing(frozen, assoc['code_hash'])):
         return False
     store = source.mobile_store()
     marker_key = 'device_channel_queue_incarnation_v1'
