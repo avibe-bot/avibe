@@ -748,6 +748,7 @@ class SessionTurnManager:
         self._engine: Engine | None = None
         self.in_flight: dict[str, Turn] = {}
         self._pending_terminals: dict[str, _PendingDurableTerminal] = {}
+        self._resetting_conversations: set[str] = set()
         self._draining_backends: set[str] = set()
         self._deferred_restart_sessions: dict[str, set[str]] = {}
         self._queue_recovery_locks: dict[str, asyncio.Lock] = {}
@@ -1845,6 +1846,9 @@ class SessionTurnManager:
         requested_backend = str(backend or "").strip()
         session_anchor = str((binding or {}).get("session_anchor") or "").strip()
         workdir = (binding or {}).get("workdir")
+        if session_id in self._resetting_conversations:
+            yield _RuntimeStartOwner(session_id, durable_backend, session_anchor, workdir, admitted=False)
+            return
         if binding is None or not durable_backend or not session_anchor:
             logger.warning(
                 "Refusing runtime start with incomplete durable Session binding: session=%s",
@@ -2497,6 +2501,7 @@ class SessionTurnManager:
         if (
             delivery_store.active_turn(conn, session_id) is not None
             or backend in self._draining_backends
+            or session_id in self._resetting_conversations
         ):
             return None
         while True:
@@ -3057,6 +3062,11 @@ class SessionTurnManager:
             request.session_id,
             context,
         )
+        if request.session_id in self._resetting_conversations and request.priority != "p3":
+            if content_present:
+                request = replace(request, priority="p3")
+            elif request.priority == "p1":
+                return DeliveryResult(request.expected_delivery_id, None, "refused", reason="session_reset_busy")
         if request.priority == "p3":
             return await self._admit_p3(request, backend, resolved_context)
         if request.priority == "p1":
@@ -3154,7 +3164,8 @@ class SessionTurnManager:
                     raise RuntimeError("P3 queue claim lost after writer reservation")
                 delivery = queued
             active = delivery_store.active_turn(conn, request.session_id)
-            while active is None and not backend_draining and not request.admission_only:
+            while (active is None and not backend_draining and not request.admission_only
+                   and request.session_id not in self._resetting_conversations):
                 queued_payloads = delivery_store.claimable_fifo_prefix(
                     conn, request.session_id
                 )
@@ -4535,7 +4546,7 @@ class SessionTurnManager:
         if owner is None:
             return False
         turn, deliveries = owner
-        if self._defer_for_pending_terminal(str(turn["session_id"])):
+        if str(turn["session_id"]) in self._resetting_conversations or self._defer_for_pending_terminal(str(turn["session_id"])):
             return False
         backend = str(turn.get("backend") or "").strip()
         if backend in self._draining_backends:
@@ -9779,6 +9790,80 @@ class SessionTurnManager:
             "session_id": session_id,
             "reason": result.reason,
         }
+
+    async def reset_bot_conversation(self, session_id: str, *, notice: str) -> dict[str, Any]:
+        """Fence admission, stop the old writer, then append the context cut."""
+        from core.bots import BOT_BACKEND
+        from modules.agents.vibey.agent import VibeyAgent
+        from storage.agent_session_rows import is_bot_session
+
+        def failure(code: str) -> dict[str, Any]:
+            return {"ok": False, "session_id": session_id, "code": code}
+
+        def target() -> str | None:
+            with self._sqlite_engine().connect() as conn:
+                if not is_bot_session(conn, session_id):
+                    return None
+                return conn.execute(select(agent_sessions.c.agent_backend).where(
+                    agent_sessions.c.id == session_id, agent_sessions.c.status == "active",
+                )).scalar_one_or_none()
+
+        def active() -> dict[str, Any] | None:
+            with self._sqlite_engine().connect() as conn:
+                return delivery_store.active_turn(conn, session_id)
+
+        if session_id in self._resetting_conversations:
+            return failure("session_reset_busy")
+        backend = await self._run_off_loop(target)
+        if backend is None:
+            return failure("session_reset_not_bot")
+        if backend != BOT_BACKEND:
+            return failure("session_reset_unsupported_backend")
+        service = getattr(self.controller, "agent_service", None)
+        adapter = service.agents.get(backend) if service is not None else None
+        if not isinstance(adapter, VibeyAgent):
+            return failure("session_reset_unavailable")
+        if session_id in self._resetting_conversations:
+            return failure("session_reset_busy")
+        self._resetting_conversations.add(session_id)
+        predecessor: str | None = None
+        try:
+            turn = self.in_flight.get(session_id)
+            owner = await self._run_off_loop(active)
+            if owner is not None:
+                predecessor = str(owner["id"])
+            elif turn is not None:
+                predecessor = turn.logical_turn_id
+            # Let Stop finish recording its durable interrupt receipt; only the
+            # subsequent join is interruptible by the reset deadline.
+            deadline = asyncio.get_running_loop().time() + 20
+            if owner is not None or (turn is not None and not turn.task.done()):
+                stopped = await self.cancel(session_id)
+                if not stopped.get("ok") and stopped.get("code") != "not_in_flight":
+                    return failure("session_reset_stop_failed")
+            try:
+                async with asyncio.timeout_at(deadline):
+                    if turn is not None:
+                        await asyncio.wait({turn.task})  # Wait without propagating Stop or canceling the Turn.
+                    if await self._run_off_loop(active) is not None or session_id in self.in_flight:
+                        return failure("session_reset_stop_failed")
+            except TimeoutError:
+                return failure("session_reset_stop_failed")
+            result = await adapter.reset_conversation(session_id, notice=notice)
+            if not result.get("ok"):
+                return failure(result["code"])
+            from core.inbox_events import bus
+
+            message = result["message"]
+            bus.publish("message.new", message)
+            return {"ok": True, "session_id": session_id, "message_id": message["id"], "reset_at": message["created_at"]}
+        finally:
+            self._resetting_conversations.remove(session_id)
+            try:
+                if not predecessor or not await self._resume_linked_control_successor(session_id, predecessor):
+                    await self._resume_post_terminal(session_id)
+            except Exception:
+                logger.exception("Could not resume queue after conversation reset: %s", session_id)
 
     async def _cancel_legacy_turn(self, session_id: str, turn: Turn | None) -> dict:
         """Keep non-Workbench/test runtimes on the existing in-memory Stop path."""

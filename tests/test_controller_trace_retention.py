@@ -377,21 +377,34 @@ def test_retention_loop_shutdown_joins_executor(monkeypatch) -> None:
     assert controller._trace_retention_executor is None
 
 
-def test_backup_expiry_is_independent_of_trace_retention_opt_out(monkeypatch) -> None:
+def test_ready_backup_maintenance_retries_without_waiting_for_trace_retention(monkeypatch) -> None:
     controller = Controller.__new__(Controller)
     calls = []
+    ready = False
     monkeypatch.setattr(Controller, "_agent_events_retention_config", lambda self: None)
     monkeypatch.setattr("storage.db.get_cached_sqlite_engine", lambda: object())
-    monkeypatch.setattr(real_module, "run_skill_retention", lambda *args, **kwargs: {})
+    monkeypatch.setattr("storage.message_search_index.run_pass", lambda *args, **kwargs: "idle")
+    monkeypatch.setattr(real_module, "run_skill_retention", lambda *args, **kwargs: None)
     monkeypatch.setattr("vibe.runtime.current_process_owns_service_instance", lambda: True)
-    monkeypatch.setattr("vibe.runtime.service_instance_started", lambda pid: True)
+    monkeypatch.setattr("vibe.runtime.service_instance_started", lambda pid: ready)
+    results = iter(["busy", "more", "ok"])
+
+    def prune(path, **kwargs):
+        calls.append("count")
+        return next(results)
+
+    monkeypatch.setattr("storage.backups.prune_sqlite_startup_backups", prune)
     monkeypatch.setattr(
         "storage.backups.expire_sqlite_migration_backups",
-        lambda path, **kwargs: calls.append(path) or {"status": "not_due", "removed": []},
+        lambda path, **kwargs: calls.append("age") or {"status": "not_due", "removed": []},
     )
 
-    assert controller._run_agent_events_retention_pass() == {"status": "disabled"}
-    assert len(calls) == 1
+    assert controller._run_background_storage_pass() == {"status": "disabled"}
+    assert calls == []  # Neither scans nor deletions before readiness.
+    ready = True
+    for _ in range(4):
+        assert controller._run_background_storage_pass() == {"status": "not_due"}
+    assert calls == ["count", "count", "age", "count", "age"]
 
 
 def test_backup_expiry_failure_does_not_block_other_maintenance(monkeypatch) -> None:
@@ -400,6 +413,8 @@ def test_backup_expiry_failure_does_not_block_other_maintenance(monkeypatch) -> 
     monkeypatch.setattr(Controller, "_agent_events_retention_config", lambda self: None)
     monkeypatch.setattr("storage.db.get_cached_sqlite_engine", lambda: object())
     monkeypatch.setattr(real_module, "run_skill_retention", lambda *args, **kwargs: calls.append("skill"))
+    monkeypatch.setattr("storage.message_search_index.run_pass", lambda *args, **kwargs: "idle")
+    monkeypatch.setattr("storage.backups.prune_sqlite_startup_backups", lambda *args, **kwargs: "ok")
     monkeypatch.setattr("vibe.runtime.current_process_owns_service_instance", lambda: True)
     monkeypatch.setattr("vibe.runtime.service_instance_started", lambda pid: True)
 
@@ -407,7 +422,7 @@ def test_backup_expiry_failure_does_not_block_other_maintenance(monkeypatch) -> 
         raise OSError("unreadable backup metadata")
 
     monkeypatch.setattr("storage.backups.expire_sqlite_migration_backups", fail_expiry)
-    assert controller._run_agent_events_retention_pass() == {"status": "disabled"}
+    assert controller._run_background_storage_pass() == {"status": "disabled"}
     assert calls == ["skill"]
 
 
@@ -421,4 +436,4 @@ def test_non_owner_or_unready_controller_does_not_expire_backups(monkeypatch, ow
         pytest.fail("An unready or non-owner controller must not reach expiry")
 
     monkeypatch.setattr("storage.backups.expire_sqlite_migration_backups", unexpected)
-    assert controller._run_sqlite_backup_expiry_pass()["status"] == "not_owner"
+    assert controller._run_sqlite_backup_expiry_pass()["status"] == ("not_ready" if owner else "not_owner")

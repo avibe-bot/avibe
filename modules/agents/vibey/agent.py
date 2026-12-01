@@ -683,6 +683,14 @@ class VibeyAgent(BaseAgent):
                 cleared += 1
         return cleared
 
+    async def reset_conversation(self, session_id: str, *, notice: str) -> dict[str, Any]:
+        """Cut only while we own the same writer used by Turns and T2 recovery."""
+        async with self._held(session_id, wait=False) as runtime:
+            if runtime is None:
+                return {"ok": False, "code": "session_reset_busy"}
+            await self._settle_left_open(runtime)
+            return await self.store.reset_conversation(session_id, notice=notice)
+
     def runtime_turn_keys(self) -> set[str]:
         return {self.runtime_turn_key(rt.run.request) for rt in self._runtimes.values() if rt.run is not None}
 
