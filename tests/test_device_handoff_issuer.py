@@ -235,6 +235,32 @@ raise AssertionError('did not die at the selected boundary')
         def incomplete(**_):
             raise handoff.processes.CoverageUnknown(blocker)
         with cut_graph(tmp_path/'deferred'), monkeypatch.context() as m:
+            # The child committed the main seal and exited before pairing. An
+            # explicit Session constructor must refuse this real partial state
+            # without attempting to re-create either released schedule table.
+            from sqlalchemy import event
+            from sqlalchemy.engine import Engine
+            from storage.sessions_service import SQLiteSessionsService
+
+            attempted = []
+            def observe_ddl(conn, _record):
+                def authorize(action, name, *_):
+                    if action == sqlite3.SQLITE_CREATE_TABLE and name in cut.MAIN_TABLES:
+                        attempted.append(name)
+                    return sqlite3.SQLITE_OK
+                conn.set_authorizer(authorize)
+            event.listen(Engine, 'connect', observe_ddl, insert=True)
+            try:
+                with pytest.raises(migrations.IncompatibleDatabaseRevisionError):
+                    with closing(SQLiteSessionsService(paths.get_sqlite_state_path())) as sessions:
+                        sessions.classify_reserved_agent_session('missing')
+            finally:
+                event.remove(Engine, 'connect', observe_ddl)
+            assert not attempted
+            with closing(sqlite3.connect(paths.get_sqlite_state_path())) as db:
+                tables = {row[0] for row in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
+                assert set(cut.MAIN_TABLES).isdisjoint(tables)
+                assert {cut.PREFIX + name for name in cut.MAIN_TABLES} <= tables
             m.setattr(handoff.processes, 'discover', incomplete)
             m.setattr(cut, 'verify_sealed_source', lambda **_: pytest.fail('private recovery on deferral'))
             m.setattr(main, 'prepare_sqlite_state', lambda *_: pytest.fail('ordinary migration on partial cut'))
