@@ -667,6 +667,23 @@ describe('DevicesPage · devices', () => {
       expect(devices.mock.calls.length - reads).toBeLessThanOrEqual(3);
     });
 
+    it('follows from the start again when the reader comes back to the page', async () => {
+      vi.useFakeTimers();
+      const devices = vi.spyOn(devicesApi, 'devices').mockResolvedValue(snapshot([macbook]));
+      vi.spyOn(devicesApi, 'status').mockImplementation(async () => quality('evaluating') as never);
+      mount();
+      // Away for longer than the follow lasts: only the 30 s refresh is left.
+      const focus = vi.spyOn(document, 'hasFocus').mockReturnValue(false);
+      await act(async () => { window.dispatchEvent(new Event('blur')); });
+      await pass(180);
+      focus.mockReturnValue(true);
+      await act(async () => { window.dispatchEvent(new Event('focus')); });
+      const reads = devices.mock.calls.length;
+      await pass(16);
+      // The read on return, then 2, 4 and 8 s after it (before: the read on return, and none until the refresh).
+      expect(devices.mock.calls.length - reads).toBeGreaterThanOrEqual(3);
+    });
+
     it('follows less and less often, and for two minutes at most', async () => {
       vi.useFakeTimers();
       const devices = vi.spyOn(devicesApi, 'devices').mockResolvedValue(snapshot([macbook]));
