@@ -94,3 +94,50 @@ def test_finished_sections_must_match_typed_source_stream(sources):
             out.execute('RELEASE damage')
         with pytest.raises(ValueError):
             image.verify(out, 'main', sections)
+
+
+def test_negative_answers_require_covered_keys(sources):
+    from storage import device_evidence_slice as image, device_evidence_read as read
+    main,private = sources
+    main.execute('BEGIN')
+    private.execute('BEGIN')
+    main.execute("INSERT INTO state_meta VALUES ('device.health.disconnect.b')")
+    main.execute("INSERT INTO device_health_links(mobile_id,binding,subject,device_id) VALUES ('b','binding','subject','phone')")
+    private.execute("INSERT INTO device_private_pairings VALUES ('code')")
+    with closing(sqlite3.connect(':memory:')) as out, closing(sqlite3.connect(':memory:')) as phones:
+        out.row_factory = phones.row_factory = sqlite3.Row
+        image.extract('main',main,private,out)
+        image.extract('private',main,private,phones)
+        for instance in ('i','other','unknown','I'):
+            old,new = full.enrollment(private,instance), read.enrollment(phones,instance)
+            assert (tuple(old) if old else None) == (tuple(new) if new else None)
+        assert read.pairing(phones,'code') and not read.pairing(phones,'Code')
+        historical,installed,disconnected = read.association(out,'b')
+        assert historical['mobile_id']=='b' and installed and disconnected
+        assert read.association(out,'r') == (None,False,False)
+        assert read.schedule(out,{'operation_id':'op','bound_device_id':'alias'})[1] is False
+        assert read.destination(out,'alarm','attempt','schedule-session') == ('active',)
+        assert read.destination(out,'health','two','health-session') == ('archived',)
+        assert read.prior_notice(phones,'health','missing') is None  # all private requests were covered
+        for func,args in [(read.association,('not-an-enrollment',)),(read.runs,('two','both')),
+                          (read.runs,('no-callback',None)),(read.destination,('health','two','other')),
+                          (read.prior_notice,('alarm','unknown')),(read.prior_notice,('unknown','attempt')),
+                          (read.schedule,({'operation_id':'op','bound_device_id':'wrong'},))]:
+            with pytest.raises(ValueError, match='outside device evidence domain'):
+                func(out,*args)
+
+
+@pytest.mark.parametrize('dropped', ['veto','last'])
+def test_truncated_writer_cannot_certify_its_own_output(sources,dropped):
+    from storage import device_evidence_slice as image
+    main, private = sources
+    main.execute('BEGIN')
+    private.execute('BEGIN')
+    class InterruptedOutput(sqlite3.Connection):
+        def execute(self,sql,params=()):
+            if (sql.startswith('INSERT INTO callback_runs') and dropped=='veto' and params[1]==b'actor-only' or
+                    sql.startswith('INSERT INTO requests') and dropped=='last' and params[0]==b'one'):
+                return None  # source cursor continues, but this output write went missing
+            return super().execute(sql,params)
+    with closing(sqlite3.connect(':memory:',factory=InterruptedOutput)) as db, pytest.raises(ValueError):
+        image.extract('private' if dropped=='last' else 'main',main,private,db)

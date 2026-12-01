@@ -87,6 +87,111 @@ def test_unanchored_or_obsolete_publication_is_not_adopted(sealed_source):
             verified()
 
 
+def test_separate_snapshots_keep_the_same_callback_keys_during_capture(service,monkeypatch):
+    from storage import device_evidence_slice as fmt, device_evidence_read as read, device_legacy_cut as legacy
+    from tests.fixtures import device_evidence_oracle as full
+    store = MobileStore()
+    req,_ = store.create_request('health.connect',dict(id='inst',owner='fixture',name='Fixture'),callback_session='original')
+    rid = req['id']
+    path = paths.get_sqlite_state_path()
+    with closing(sqlite3.connect(store.path)) as db:
+        assert db.execute('PRAGMA journal_mode=WAL').fetchone()[0]=='wal'
+    with closing(sqlite3.connect(path)) as main, main:
+        assert main.execute('PRAGMA journal_mode=WAL').fetchone()[0]=='wal'
+        main.execute("INSERT INTO agent_sessions(id,agent_backend,agent_variant,session_anchor,native_session_id,status,"
+                     "created_at,updated_at,metadata_json) VALUES ('original','fixture','fixture','a','n','active','0','0','{}')")
+    main_seal()
+    original = fmt.extract
+    expected = []
+    def mutate(role, main, private, dest):
+        if role=='private':
+            assert main.in_transaction and private.in_transaction
+            expected.append(tuple(full.prior_notice(private,'health',rid)))
+            expected.append(tuple(full.destination(main,'original')))
+            with closing(sqlite3.connect(store.path)) as db,db:
+                db.execute("UPDATE device_private_requests SET callback_session='replacement' WHERE id=?",(rid,))
+            with closing(sqlite3.connect(path)) as db,db:
+                db.execute("UPDATE agent_sessions SET status='archived' WHERE id='original'")
+        return original(role,main,private,dest)
+    monkeypatch.setattr(fmt,'extract',mutate)
+    s = verified()
+    with legacy.witness(s,'private') as p, legacy.witness(s,'main') as m:
+        assert read.prior_notice(p,'health',rid)==expected[0]
+        assert read.destination(m,'health',rid,'original')==expected[1]==('active',)
+        with pytest.raises(ValueError):
+            read.destination(m,'health',rid,'replacement')
+    assert verified()==s
+
+
+@pytest.mark.parametrize('stop', ['before-rename','after-rename'])
+def test_anchored_replay_validates_stage_or_publication_without_recapture(service,monkeypatch,stop):
+    from storage import mobile_store_file
+    MobileStore()
+    main_seal()
+    rename = mobile_store_file.rename_exclusive
+    def interrupt(stage,path):
+        with closing(sqlite3.connect(paths.get_sqlite_state_path())) as db:
+            r = cut._phase(db)
+            assert r['phase']=='sealed' and r['manifest']==cut._digest(stage/'manifest')
+        if stop=='after-rename':
+            rename(stage,path)
+        raise InterruptedError
+    with monkeypatch.context() as m:
+        m.setattr(mobile_store_file,'rename_exclusive',interrupt)
+        with pytest.raises(InterruptedError):
+            verified()
+    monkeypatch.setattr(cut,'_capture',lambda *_:pytest.fail('re-extracted anchored evidence'))
+    with closing(sqlite3.connect(paths.get_sqlite_state_path())) as db:
+        record = cut._phase(db)
+        root = mobile_store_path().parent
+        publication = root/(record['stage'] if stop=='before-rename' else 'baseline-'+record['cut'])
+        file = publication/'manifest'
+        data = file.read_bytes()
+        file.write_bytes(data+b' ')  # valid content, different raw digest
+        with pytest.raises(cut.CutoverNotReady):
+            verified()
+        assert cut._phase(db)==record
+        file.write_bytes(data)
+        assert verified().cut==record['cut']
+        assert cut._phase(db)=={**record,'phase':'paired'}
+
+
+@pytest.mark.parametrize('damage',['unknown-version','domain','source','role-swap','short-image','missing-section','extra-section'])
+def test_manifest_refuses_incomplete_or_wrong_domain_before_admission(sealed_source,damage):
+    s = sealed_source
+    file = s.baseline/'manifest'
+    manifest = json.loads(file.read_bytes())
+    main = manifest['images']['main']
+    assert manifest['source']['main']==[s.main.stat().st_dev,s.main.stat().st_ino]
+    assert manifest['source']['private']==list(s.file_identity) and manifest['source']['revisions']==['fixture_cut']
+    assert manifest['layout']=='present' and file.stat().st_size>1024
+    if damage=='unknown-version':
+        manifest['version']+=1
+    elif damage=='domain':
+        main['domain']['health']['domain_sha256']='0'*64
+    elif damage=='source':
+        manifest['source']['private']=None
+    elif damage=='role-swap':
+        a,b = s.baseline/'main.sqlite3',s.baseline/'private.sqlite3'
+        tmp = s.baseline/'swap'
+        a.rename(tmp)
+        b.rename(a)
+        tmp.rename(b)
+        for role,image in manifest['images'].items():
+            image['sha256']=cut._digest(s.baseline/(role+'.sqlite3'))
+    elif damage=='short-image':
+        image = s.baseline/'main.sqlite3'
+        image.write_bytes(image.read_bytes()[:40])
+        main['sha256']=cut._digest(image)
+    elif damage=='missing-section':
+        del main['sections']['callback_runs']
+    else:
+        main['sections']['unexpected']=[0,'0'*64]
+    file.write_text(json.dumps(manifest))
+    with pytest.raises(cut.CutoverNotReady):
+        cut._verify_pair(s.baseline,s.cut,True)  # independent of mismatch to the outer anchor
+
+
 def test_no_service_or_busy_before_seals(service):
     old = MobileStore()
     with old.transaction(), pytest.raises(cut.CutoverNotReady, match='busy; retry'):

@@ -25,7 +25,8 @@ def schedule(db, op):
     if row['operation_id'] is None:
         return None, False
     proof = values.decoded(row)
-    return proof, bool(proof.pop('installed'))
+    installed = proof.pop('installed')
+    return proof, bool(installed)
 
 
 def enrollment(db, instance):
@@ -51,15 +52,24 @@ def requests(db):
     return db.execute('SELECT id,state,callback_run,callback_session,callback_state FROM requests ORDER BY rowid')
 
 
+def _schedule_kind(kind):
+    # A new family cannot inherit a negative from an existing section.
+    if kind not in ('alarm','reminder'):
+        raise ValueError('outside device evidence domain')
+
+
 def prior_notice(db, kind, request):
     if kind == 'health':
         row = db.execute('SELECT callback_session,callback_run FROM requests WHERE id=?', (request,)).fetchone()
         return None if row is None else tuple(row)
+    _schedule_kind(kind)
     return tuple(_covered(db.execute('SELECT session_id,kind FROM schedule_notice WHERE request_id=?',
                                      (request,)).fetchone()))
 
 
 def destination(db, kind, request, session):
+    if kind != 'health':
+        _schedule_kind(kind)
     table, key = ('health_notice','callback_session') if kind=='health' else ('schedule_notice','session_id')
     row = _covered(db.execute(f'SELECT destination,status FROM {table} WHERE request_id=? AND {key} IS ?',
                               (request,session)).fetchone())

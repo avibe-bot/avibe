@@ -120,6 +120,8 @@ def observe(main, private, *, max_steps: int, seconds: float, max_key_bytes: int
             if db is not None:
                 if not db.in_transaction:
                     raise UnknownPlan('unbound preflight snapshot')
+                if db.execute('PRAGMA encoding').fetchone()[0] != 'UTF-8':
+                    raise UnknownPlan('unrecognized source text encoding')
                 stack.callback(db.set_progress_handler, None, 0)
                 db.set_progress_handler(lambda: int(tick(256)), 256)
         if main.execute("SELECT 1 FROM state_meta WHERE key='device.storage.cut.v1'").fetchone():

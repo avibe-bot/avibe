@@ -32,6 +32,30 @@ def released_home(tmp_path, release, monkeypatch, probe='released_schedule_items
     return home
 
 
+@pytest.mark.parametrize('seal_home',['full','slice'],indirect=True)
+@pytest.mark.parametrize('scenario',['mixed','wrong-alias','empty'])
+def test_staged_decisions_survive_replay_on_witnessed_empty_input(tmp_path,monkeypatch,seal_home,scenario):
+    from storage import device_legacy_cut as cut, device_legacy_notice as notice
+    args = ['--'+scenario] if scenario!='wrong-alias' else []
+    released_home(tmp_path,'v3.2.9',monkeypatch,'released_schedule_items.py',*args)
+    engine = get_cached_sqlite_engine()
+    if scenario=='wrong-alias':
+        with engine.begin() as db:
+            db.exec_driver_sql("UPDATE remote_device_sessions SET schedule_alias='different'")
+    source = seal_home()
+    assert source.private is None
+    for _ in range(2):
+        assert cut.stage_items(source) == (scenario!='empty')
+        if scenario=='empty':
+            assert not notice.stage(source) and source.existing_store() is None
+        else:
+            with source.mobile_store().transaction(read_only=True) as db:
+                rows = dict(db.execute('SELECT id,outcome FROM channel_legacy_items'))
+                assert rows['a'] == rows['b'] == ('staged' if scenario=='mixed' else 'quarantine')
+                if scenario=='mixed':
+                    assert all(rows[key]=='quarantine' for key in ('a-bad-title','a-bad-receipt','a-bad-id','bad-seal'))
+
+
 @pytest.mark.parametrize('seal_home', ['full','slice'], indirect=True)
 @pytest.mark.parametrize('release', RELEASES)
 def test_released_items_first_committed_link(tmp_path, monkeypatch, release, seal_home):

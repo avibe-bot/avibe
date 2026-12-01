@@ -23,7 +23,8 @@ class Profile:
     row_bytes: int  # record, b-tree and key overhead
     journal_factor: int  # WAL/rollback and growth/checkpoint headroom
     sort_factor: int  # old private index-build spills on the actual SQLite temp pool
-    margin_bytes: int  # floor per capacity pool; independent of whole database size
+    publication_bytes: int  # fixed image/schema, manifest, sentinel and staging overhead per role
+    margin_bytes: int  # calibrated floor per capacity pool; independent of whole database size
 
 
 @dataclass(frozen=True)
@@ -65,7 +66,8 @@ def plan(facts: Footprint, profile: Profile, *, main: Location, mobile: Location
     debt = data(facts.stage_payload, facts.stage_rows) + evidence
     indexes = data(facts.index_payload, facts.index_rows)
     state = metadata(facts.main_schema,facts.main_page) + debt
-    store = metadata(facts.private_schema,facts.private_page) + indexes + evidence + debt
+    store = (profile.publication_bytes * (1 + bool(facts.private_page)) + metadata(facts.private_schema,facts.private_page)
+             + indexes + evidence + debt)
     costs = {'main': (main, main_journals + state * profile.journal_factor),
              'mobile': (mobile, private_journals + store * profile.journal_factor),
              'temp': (temp, indexes * profile.sort_factor)}

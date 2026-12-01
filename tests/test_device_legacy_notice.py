@@ -79,7 +79,7 @@ def test_notice_debt_is_exact_and_crash_safe(seal_home,monkeypatch):
         with engine.begin() as reg:
             if case != 'deleted':
                 reg.execute(agent_sessions.insert().values(id=dest,agent_backend='fixture',agent_variant='fixture',session_anchor=dest,
-                        native_session_id=dest,status='active',metadata_json='{}',created_at=now,updated_at=now))
+                        native_session_id=dest,status='archived' if case=='archived' else 'active',metadata_json='{}',created_at=now,updated_at=now))
         req,_ = store.create_request('health.connect', dict(id='inst',owner='fixture',name='Fixture'),
                                      callback_session=dest if case!='optout' else None)
         rid = req['id']
@@ -93,7 +93,7 @@ def test_notice_debt_is_exact_and_crash_safe(seal_home,monkeypatch):
         if case in ('committed','mismatch','conflict'):
             with engine.begin() as reg:
                 reg.execute(agent_runs.insert().values(id=run,run_type='agent_run',source_kind='callback',source_actor='mobile:'+rid,
-                            session_id=dest if case=='committed' else 'other',callback_session_id=dest,status='failed',
+                            session_id=dest if case in ('committed','conflict') else 'other',callback_session_id=dest,status='failed',
                             created_at=now,updated_at=now,metadata_json='{}'))
                 if case == 'conflict':
                     reg.execute(agent_runs.insert().values(id='other-run',run_type='agent_run',source_kind='callback',
@@ -106,9 +106,9 @@ def test_notice_debt_is_exact_and_crash_safe(seal_home,monkeypatch):
     store = source.mobile_store()
     assert notices.stage(source)
     with engine.begin() as reg:
-        reg.execute(agent_sessions.update().where(agent_sessions.c.id=='dest-archived').values(status='archived'))
+        reg.execute(agent_sessions.update().where(agent_sessions.c.id=='dest-archived').values(status='active'))
         # Even a Run collected since the cut proves the committed callback.
-        reg.execute(agent_runs.delete().where(agent_runs.c.session_id=='dest-committed'))
+        reg.execute(agent_runs.delete().where(agent_runs.c.session_id.in_(['dest-committed','dest-conflict'])))
     # An append before a failed receipt insert must roll back with it. Released
     # predecessors never wrote cut receipts, so a language-less append isn't legacy.
     digest = hashlib.sha256((source.cut+':'+by_case['owed']).encode()).hexdigest()
@@ -153,7 +153,7 @@ def test_notice_debt_is_exact_and_crash_safe(seal_home,monkeypatch):
     with engine.connect() as reg:
         assert original == reg.execute(select(messages.c.session_id,messages.c.type,messages.c.content_text,
                                               messages.c.content_json).order_by(messages.c.session_id)).all()
-        assert sorted(reg.scalars(select(agent_runs.c.session_id))) == ['dest-conflict','other','other']
+        assert list(reg.scalars(select(agent_runs.c.session_id))) == ['other']
     # Simulate a receipt decoder exceeding its depth limit, without building a
     # large input. Order the two real appended requests by the reconciler's cursor.
     first, sibling = sorted([by_case['owed'], by_case['succeeded']])

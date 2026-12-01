@@ -86,12 +86,18 @@ def _ddl(spec):
 
 
 def domain(role):
-    return {s.name: s.columns for s in SCHEMAS[role]}
+    # Bind the actual v1 predicate and private key derivation as well as the
+    # projected schema. A later change cannot silently reinterpret old bytes.
+    return {s.name: {'columns': s.columns, 'index': s.index, 'domain_sha256': hashlib.sha256(
+        json.dumps([s.query,s.keys], separators=(',', ':')).encode()).hexdigest()} for s in SCHEMAS[role]}
 
 
 def extract(role, main, private, out):
     """Caller owns all connections. Only the empty, registered stage is writable."""
     check(main.in_transaction and (private is None or private.in_transaction))
+    # Preserve original TEXT bytes, not a transcode through Python's SQLite
+    # interface. The released constructors create UTF-8 databases.
+    check(all(db.execute('PRAGMA encoding').fetchone()[0] == 'UTF-8' for db in (main,private) if db is not None))
     main.create_function('device_utf8', 1, valid_utf8, deterministic=True)
     factories = [(db, db.text_factory) for db in (main, private) if db is not None]
     try:

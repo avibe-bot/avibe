@@ -42,11 +42,21 @@ def test_preseal_query_budget_and_index_inputs(sources):
 def test_pool_deficits_and_owned_cleanup(tmp_path,monkeypatch):
     # Dimensionless fixture numbers, never a shipped calibration.
     f = sizing.Footprint(16,0,10,1,5,1,30,1,16,16)
-    p = space.Profile(1,2,4,2,3,10)
+    p = space.Profile(1,2,4,2,3,20,10)
     def make(free):
         same = space.Location(tmp_path,'shared',free)
         other = space.Location(tmp_path,'other',free)
         return space.plan(f,p,main=same,mobile=same,temp=other,main_journals=6,private_journals=7)
+    # Even without a private input or eligible rows, the mobile pool must host
+    # the fixed main evidence image, its manifest, directory and empty sentinel.
+    vacant = sizing.Footprint(16,0,0,0,0,0,0,0,16,0)
+    room = space.Location(tmp_path,'main',100000)
+    full = space.Location(tmp_path,'mobile',0)
+    empty = space.plan(vacant,p,main=room,mobile=full,temp=room,main_journals=0,private_journals=0)
+    with pytest.raises(space.ShortSpace) as exc, space.reserve(empty):
+        pytest.fail('empty slice still needs a mobile-pool reservation')
+    assert [pool.roles for pool in exc.value.pools]==[('mobile',)]
+    assert exc.value.pools[0].deficit==p.publication_bytes*p.journal_factor+p.margin_bytes
     low = make(1)
     costs = dict((role,size) for role,_,size in low.reservations)
     assert low.pools[0].required==costs['main']+costs['mobile']+10
