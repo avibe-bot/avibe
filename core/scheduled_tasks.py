@@ -5210,15 +5210,17 @@ class ScheduledTaskService:
             self._mobile_probe = asyncio.create_task(self._reconcile_mobile_jobs())
 
     async def _reconcile_mobile_jobs(self) -> None:
+        from core import device_channel_release
         from storage.mobile_store import mobile_job_mode
 
         try:
             while self._mobile_dirty:
                 self._mobile_dirty = False
-                mode = await self._run_runtime_sync(mobile_job_mode)
+                # Switched service never schedules a released callback producer,
+                # even on a deferred home. None removes any stale interval jobs.
+                mode = None if device_channel_release.SHIPS_V1 else await self._run_runtime_sync(mobile_job_mode)
                 if self._mobile_dirty:
                     continue  # A newer commit arrived during the read.
-                from core import device_channel_release
                 if device_channel_release.SHIPS_V1:
                     await self._reconcile_device_channel()
                 for wanted, job_id, seconds in (
@@ -5239,12 +5241,9 @@ class ScheduledTaskService:
                         )
                     elif mode != wanted and job is not None:
                         self.scheduler.remove_job(job_id)
-                from core import device_channel_release
                 if device_channel_release.SHIPS_V1:
                     from storage.device_link_read_proof import has_witness
-                    # A paired Health sweep already performs the live GET. Without
-                    # one, schedule only while an eligible owner link exists.
-                    wanted_link = mode != 'paired' and await self._run_runtime_sync(has_witness)
+                    wanted_link = await self._run_runtime_sync(has_witness)
                     if self._mobile_dirty:
                         continue
                     job = self.scheduler.get_job(_LINK_OWNER_JOB)
@@ -5286,6 +5285,10 @@ class ScheduledTaskService:
         await self._run_runtime_sync(refresh_service_proof, periodic=True)
 
     async def _mobile_maintenance(self, callbacks_only: bool = False) -> None:
+        from core import device_channel_release
+        if device_channel_release.SHIPS_V1:
+            # A queued released timer may still enter after it was unscheduled.
+            return
         from core.handlers.mobile_health import maintenance_pass
 
         now = time.monotonic()

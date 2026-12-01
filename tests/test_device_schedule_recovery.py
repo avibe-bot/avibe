@@ -20,6 +20,42 @@ from tests.test_device_channel_service import enrollment as enrollment
 from vibe.authorization import AuthorizationContext
 
 
+@pytest.mark.asyncio
+async def test_switched_scheduler_does_not_spend_a_released_callback(monkeypatch):
+    from core import device_channel_release
+    from storage import mobile_store, device_link_read_proof
+    from tests.test_mobile_health import IDENTITY
+    from unittest.mock import AsyncMock, Mock
+
+    from storage.importer import ensure_sqlite_state
+    ensure_sqlite_state()
+    before_runs = runs()
+    old = MobileStore()
+    req, _ = old.create_request('health.connect', IDENTITY, callback_session='waiting-session')
+    old.cancel_request(req['id'])
+    def saved():
+        with old.transaction(read_only=True) as db:
+            return tuple(db.execute('SELECT callback_run, callback_state FROM requests WHERE id=?', (req['id'],)).fetchone())
+    before = saved()
+    assert before[0] and before[1] == 'pending'
+    monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
+    monkeypatch.setattr(mobile_store, 'mobile_job_mode', lambda: pytest.fail('probed the released store'))
+    monkeypatch.setattr(device_link_read_proof, 'has_witness', lambda: False)
+    svc = scheduled_tasks.ScheduledTaskService.__new__(scheduled_tasks.ScheduledTaskService)
+    svc.scheduler = Mock()
+    svc.scheduler.get_job.return_value = None
+    svc._run_runtime_sync = AsyncMock(side_effect=lambda fn, *a, **kw: fn(*a, **kw))
+    svc._reconcile_device_channel = AsyncMock()
+    svc._mobile_dirty = svc._mobile_deliver = True
+    await svc._reconcile_mobile_jobs()
+    svc._reconcile_device_channel.assert_awaited_once()
+    # Already dequeued jobs can run after the scheduler removes their interval.
+    await svc._mobile_maintenance(callbacks_only=True)
+    await svc._mobile_maintenance(callbacks_only=False)
+    assert saved() == before
+    assert runs() == before_runs
+
+
 def states():
     with MobileStore(existing_only=True).transaction(read_only=True) as db:
         return {r['id']: (r['state'], r['continuation'], r['callback_run']) for r in db.execute('SELECT * FROM channel_requests')}
