@@ -55,7 +55,8 @@ def test_postseal_baseline_and_channel_writer(sealed_source):
     assert dest.upload(device, upload_payload(seq=11, names=('steps',)))['accepted_seq'] == 11
     assert queue.install(dest)
     with closing(sqlite3.connect(s.baseline / 'private.sqlite3')) as db:
-        assert db.execute('SELECT count(*) FROM device_private_health_days').fetchone() == (0,)
+        assert db.execute('SELECT count(*) FROM devices').fetchone() == (0,)
+        assert not db.execute("SELECT 1 FROM sqlite_schema WHERE name='device_private_health_days'").fetchone()
     with dest.transaction() as db:
         assert db.execute('SELECT device_seq FROM devices').fetchone()[0] == 11
     assert verified() == s

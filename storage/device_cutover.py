@@ -6,7 +6,7 @@ runs the migration itself or opens the ordinary ORM (older readers refuse).
 """
 from __future__ import annotations
 
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, ExitStack
 from dataclasses import dataclass
 import hashlib
 import json
@@ -280,20 +280,41 @@ def _digest(path):
     return h.hexdigest()
 
 
-def _backup(source, target):
-    # Never copy live WAL files. The snapshots contain private data even on
-    # homes without Health: the main DB includes shared transcripts.
-    from storage.migration_space import plan_space
-    plan_space(source, backups_dir=target.parent).require()
-    target.touch(mode=0o600, exist_ok=False)
-    with closing(_connect(source, 'ro')) as src, closing(_connect(target, 'rw')) as dest:
-        src.execute('BEGIN')
-        src.execute('SELECT 1 FROM sqlite_schema LIMIT 1').fetchone()
-        src.backup(dest)
-        dest.execute('PRAGMA journal_mode=DELETE')
-        _require(dest.execute('PRAGMA quick_check').fetchall() == [('ok',)])
-    _fsync_file(target)
-    return _digest(target)
+def _capture(stage, main, private, record):
+    from storage import device_evidence_slice as fmt
+    from storage.device_evidence_domains import VERSION
+
+    with ExitStack() as stack:
+        def snapshot(path, identity, *, private=False):
+            _require(_check_file(path, private=private) == identity)
+            conn = stack.enter_context(closing(_connect(path, 'ro')))
+            conn.execute('BEGIN')
+            conn.execute('SELECT rootpage FROM sqlite_schema LIMIT 1').fetchone()
+            _require(_check_file(path, private=private) == identity)
+            return conn
+
+        reg = snapshot(main, record['main_file'])
+        _main_names(reg)
+        _require(_phase(reg) == record and read_compatibility_epoch(reg) == 4)
+        revisions = [r[0] for r in reg.execute('SELECT version_num FROM alembic_version ORDER BY version_num')]
+        store = None
+        if private is not None:
+            store = snapshot(private, record['file'], private=True)
+            _check_private(store, record['cut'])
+        else:
+            _require(record['file'] is None and _absent(_legacy_path(), record['cut'], install=False) is None)
+        images = {}
+        for role in (('private','main') if store is not None else ('main',)):
+            target = stage / (role + '.sqlite3')
+            target.touch(mode=0o600, exist_ok=False)
+            with closing(_connect(target, 'rw')) as out:
+                sections = fmt.extract(role, reg, store, out)
+            _fsync_file(target)
+            images[role] = dict(domain=fmt.domain(role), sections=sections, sha256=_digest(target))
+    source = dict(main=record['main_file'], private=record['file'], epoch=4, revisions=revisions,
+                  private_version=ns.VERSION if store is not None else None)
+    return dict(version=VERSION, cut=record['cut'], source=source,
+                layout='present' if store is not None else 'witnessed-empty', images=images)
 
 
 @dataclass(frozen=True)
@@ -420,9 +441,17 @@ def _publish_pair(main, private, path, record, db, guard):
     _private_dir(target)
     info = target.stat()
     _require([info.st_dev, info.st_ino] == record['stage_id'])
+    from storage.mobile_store_file import rename_exclusive
+
     if published:
-        _require(not os.path.lexists(stage))
-        return  # death between rename and paired commit: verify in place
+        _require(not os.path.lexists(stage) and 'manifest' in record)
+        return  # Final promotion compares the anchor even in sealed phase.
+    if 'manifest' in record:
+        _require(_verify_pair(stage, cut, private is not None) == record['manifest'])
+        guard.require_live()
+        rename_exclusive(stage, path)
+        _fsync_directory(path.parent)
+        return
     inputs = {'main.sqlite3': main}
     if private is not None:
         inputs['private.sqlite3'] = private
@@ -435,41 +464,53 @@ def _publish_pair(main, private, path, record, db, guard):
         _check_file(p, private=True)
     for p in remnants:
         p.unlink()
-    hashes = {name: _backup(source, stage / name) for name, source in inputs.items()}
+    publication = _capture(stage, main, private, record)
     manifest = stage / 'manifest'
     manifest.touch(mode=0o600, exist_ok=False)
-    manifest.write_text(json.dumps({'cut': cut, 'files': hashes}))
+    raw = json.dumps(publication, sort_keys=True, separators=(',', ':')).encode('ascii')
+    manifest.write_bytes(raw)
     _fsync_file(manifest)
     _fsync_directory(stage)
+    digest = _verify_pair(stage, cut, private is not None)
+    _require(digest == hashlib.sha256(raw).hexdigest())
+    db.execute('BEGIN IMMEDIATE')
+    _require(_phase(db) == record)
+    anchored = {**record, 'manifest': digest}
+    _record(db, anchored)
     guard.require_live()
-    stage.rename(path)
+    db.commit()
+    record.update(anchored)
+    guard.require_live()
+    rename_exclusive(stage, path)
     _fsync_directory(path.parent)
 
 
 def _manifest(path, cut, present):
+    from storage import device_evidence_slice as fmt
+
     _private_dir(path)
-    names = {'main.sqlite3', 'private.sqlite3'} if present else {'main.sqlite3'}
-    raw = _small(path / 'manifest', 1024)
-    manifest = json.loads(raw)
-    _require(isinstance(manifest, dict) and manifest.get('cut') == cut)
-    hashes = manifest.get('files')
-    _require(isinstance(hashes, dict) and hashes.keys() == names)
-    for name, checksum in hashes.items():
-        _require(isinstance(checksum, str) and re.fullmatch('[a-f0-9]{64}', checksum))
-        _check_file(path / name, private=True)
-    return hashes, hashlib.sha256(raw).hexdigest()
+    raw = _small(path / 'manifest', fmt.LIMIT)
+    with _not_ready():
+        value, digest = fmt.manifest(raw, cut, present)
+        for role in value['images']:
+            _check_file(path / (role + '.sqlite3'), private=True)
+    return value, digest
 
 
 def _verify_pair(path, cut, present):
-    hashes, digest = _manifest(path, cut, present)
-    _require({p.name for p in path.iterdir()} == hashes.keys() | {'manifest'})
-    _require(all(_digest(path / name) == checksum for name, checksum in hashes.items()))
-    with closing(_connect(path / 'main.sqlite3', 'ro')) as db:
-        _main_names(db)
-        _require(_phase(db)['cut'] == cut and read_compatibility_epoch(db) == 4)
-    if present:
-        with closing(_connect(path / 'private.sqlite3', 'ro')) as db:
-            _check_private(db, cut)
+    # The issuer verified the physical main and private seals separately. A
+    # slice contains no substitute live tables and certifies no unrelated pages.
+    from storage import device_evidence_slice as fmt
+
+    value, digest = _manifest(path, cut, present)
+    images = value['images']
+    _require({p.name for p in path.iterdir()} == {role+'.sqlite3' for role in images} | {'manifest'})
+    with _not_ready():
+        for role, image in images.items():
+            file = path / (role + '.sqlite3')
+            _require(_digest(file) == image['sha256'])
+            with closing(_connect(file, 'ro&immutable=1')) as db:
+                fmt.verify(db, role, image['sections'])
     return digest
 
 
@@ -582,11 +623,9 @@ def verify_sealed_source(*, guard: CutoverAdmissionGuard) -> SealedSource:
                 _publish_pair(main, private_path, pair, record, db, guard)
             digest = _verify_pair(pair, cut, present)
             db.execute('BEGIN IMMEDIATE')
-            _require(_phase(db) == record)
-            if record['phase'] == 'paired':
-                _require(record.get('manifest') == digest)
-            else:
-                _record(db, {**record, 'phase': 'paired', 'manifest': digest})
+            _require(_phase(db) == record and record.get('manifest') == digest)
+            if record['phase'] != 'paired':
+                _record(db, {**record, 'phase': 'paired'})
             guard.require_live()
             db.commit()
             file = record['file']

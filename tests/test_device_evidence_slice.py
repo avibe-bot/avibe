@@ -72,3 +72,25 @@ def test_domain_answers_against_released_queries(sources):
         rows = {row[1:] for row in runs if row[0]==rid}
         assert len(rows) == count and rows == set(map(tuple, full.runs(main,rid,run)))
     assert len(runs) == 3
+
+
+def test_finished_sections_must_match_typed_source_stream(sources):
+    from storage import device_evidence_slice as image
+    main, private = sources
+    main.execute('BEGIN')
+    private.execute('BEGIN')
+    private.execute("INSERT INTO device_private_devices VALUES ('bad','i',CAST(x'ff' AS TEXT),NULL,1)")
+    with closing(sqlite3.connect(':memory:')) as out:
+        sections = image.extract('private', main, private, out)
+        assert out.execute("SELECT typeof(credential_hash),hex(credential_hash) FROM devices WHERE id='bad'").fetchone() == ('text','FF')
+        assert out.execute("SELECT typeof(credential_hash),hex(credential_hash) FROM devices WHERE id='b'").fetchone() == ('blob','FF')
+        for mutation in ("UPDATE devices SET credential_hash=x'ff' WHERE id='bad'",
+                         "DELETE FROM requests WHERE id='no-callback'", 'DROP TABLE pairings'):
+            out.execute('SAVEPOINT damage')
+            out.execute(mutation)
+            with pytest.raises(ValueError):
+                image.verify(out, 'private', sections)
+            out.execute('ROLLBACK TO damage')
+            out.execute('RELEASE damage')
+        with pytest.raises(ValueError):
+            image.verify(out, 'main', sections)
