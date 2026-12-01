@@ -15,6 +15,7 @@ import { readLastPwaPath } from './lib/pwaRouteMemory';
 import { DeferredMentionEditor } from './components/workbench/deferredMentionEditor';
 import { DeferredInboxPreview } from './components/workbench/InboxHoverPopover';
 import { DeferredMarkdown } from './components/ui/deferredMarkdown';
+import { LazyImageViewerLightbox } from './components/ui/image-viewer-lightbox-lazy';
 import { LazyNewProjectDialog } from './components/workbench/LazyNewProjectDialog';
 import { withCopy } from './i18n/surfaceCopy';
 
@@ -30,7 +31,7 @@ export const ProjectsPage = lazyPage(() => import('./components/workbench/Projec
 export const AgentsPage = lazyPage(() => withCopy('agents', () => import('./components/workbench/AgentsPage')).then((m) => m.AgentsPage));
 export const SkillsPage = lazyPage(() => withCopy('skills', () => import('./components/workbench/SkillsPage')).then((m) => m.SkillsPage));
 export const HarnessPage = lazyPage(() => withCopy('harness', () => import('./components/workbench/HarnessPage')).then((m) => m.HarnessPage));
-export const VaultsPage = lazyPage(() => import('./components/workbench/VaultsPage').then((m) => m.VaultsPage));
+export const VaultsPage = lazyPage(() => withCopy('vaults', () => import('./components/workbench/VaultsPage')).then((m) => m.VaultsPage));
 export const Wizard = lazyPage(() => withCopy('setup', () => import('./components/Wizard')).then((m) => m.Wizard));
 export const SetupRemoteAccess = lazyPage(() => withCopy('setup', () => import('./components/onboarding/SetupRemoteAccess')).then((m) => m.SetupRemoteAccess));
 // The App routes' host: a native App window's body, or the page's own app route.
@@ -109,6 +110,7 @@ export function preloadInitialRoute(): void {
 const PREFETCH_ORDER = [
   LazyNewProjectDialog,
   ChatPage,
+  LazyImageViewerLightbox,
   DeferredInboxPreview,
   DeferredMarkdown,
   InboxPage,
