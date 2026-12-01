@@ -595,7 +595,7 @@ def test_catalog_paginates_stably_without_exposing_directories(tmp_path: Path) -
         "Load those you choose with `vibe skill load -- <name> [<name> ...]`; "
         "reuse any already loaded in this conversation."
     ) in prompt
-    assert 'Reading or loading a Skill for understanding is fine. Follow a Skill whose loaded content is marked `disable-model-invocation="true"` only when the user explicitly asks to use that Skill. An obvious misspelling counts as an explicit request; ask when unsure.' in prompt
+    assert "If the user requests a Skill by exact name, use that Skill." in prompt
     assert "Before acting on a task covered" not in prompt
     assert "remains in context" not in prompt
     assert "For non-explicit requests, only load Skill names listed here" in prompt
@@ -646,9 +646,8 @@ def test_manual_only_skill_is_loadable_but_not_advertised(tmp_path: Path) -> Non
     manual_prompt = render_skill_catalog_prompt([manual])
     assert "`vibe skill load -- <name>`" in manual_prompt
     assert (
-        "Reading or loading a Skill for understanding is fine. Follow a Skill whose loaded content is marked "
-        '`disable-model-invocation="true"` only when the user explicitly asks to use that Skill. '
-        "An obvious misspelling counts as an explicit request; ask when unsure."
+        "If the user requests a Skill by exact name, load it with "
+        "`vibe skill load -- <name>` or reuse it if already loaded in this conversation."
     ) in manual_prompt
     assert "Otherwise, do not guess skill names." in manual_prompt
     assert "Consider whether" not in manual_prompt
@@ -2087,7 +2086,6 @@ def test_cli_catalog_includes_manual_but_excludes_unavailable_skills(tmp_path: P
     assert "- manual: Manual" not in mixed_prompt
     assert mixed_prompt.count("## Skills") == 1
     assert 'disable-model-invocation="true"' in mixed_prompt
-    assert "An obvious misspelling counts as an explicit request" in mixed_prompt
     assert render_skill_catalog_prompt([unavailable]) == ""
 
 

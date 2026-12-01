@@ -238,15 +238,14 @@ def test_export_reconstructs_production_text_with_source_for_every_block(monkeyp
             "Load those you choose with `vibe skill load -- <name> [<name> ...]`; "
             "reuse any already loaded in this conversation."
         ) in production
-        assert 'Reading or loading a Skill for understanding is fine. Follow a Skill whose loaded content is marked `disable-model-invocation="true"` only when the user explicitly asks to use that Skill. An obvious misspelling counts as an explicit request; ask when unsure.' in production
+        assert "If the user requests a Skill by exact name, use that Skill." in production
         assert "vibe skill load -- <name>" in production
         assert ("vibe skill list --page 2" in production) == (skill_mode == "pages")
         assert "- skill-00: Description skill-00" in production
     elif skill_mode == "manual":
         assert (
-            "Reading or loading a Skill for understanding is fine. Follow a Skill whose loaded content is marked "
-            '`disable-model-invocation="true"` only when the user explicitly asks to use that Skill. '
-            "An obvious misspelling counts as an explicit request; ask when unsure."
+            "If the user requests a Skill by exact name, load it with "
+            "`vibe skill load -- <name>` or reuse it if already loaded in this conversation."
         ) in production
         assert "Consider whether any available Skills" not in production
         assert production.count("## Skills") == 1

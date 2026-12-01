@@ -187,7 +187,8 @@ When model-invocable Skills exist, Avibe injects this shape:
 
 Skills provide specialized instructions and workflows for specific tasks.
 Consider whether any available Skills would help in the current situation. Load those you choose with `vibe skill load -- <name>`; reuse any already loaded in this conversation.
-Reading or loading a Skill for understanding is fine. Follow a Skill whose loaded content is marked `disable-model-invocation="true"` only when the user explicitly asks to use that Skill. An obvious misspelling counts as an explicit request; ask when unsure.
+If the user requests a Skill by exact name, use that Skill.
+Follow a Skill marked `disable-model-invocation="true"` only if the user explicitly requests it.
 For non-explicit requests, only load Skill names listed here or returned by `vibe skill list`; do not guess names.
 Use `vibe skill list --page 2` only when more discovery is useful; ordinary tasks do not require scanning every page.
 
@@ -204,17 +205,13 @@ More skills are available. Run `vibe skill list --page 2` to view more.
 ```
 
 When only manual-only Skills resolve, Avibe reveals no names or descriptions
-and retains only the manual execution rule. Reading or loading a Skill for
-understanding is fine. Follow a Skill whose loaded content is marked
-`disable-model-invocation="true"` only when the user explicitly asks to use
-that Skill. An obvious misspelling counts as an explicit request; ask when
-unsure:
+and retains the exact-name guidance and manual invocation rule:
 
 ```md
 ## Skills
 
-Reading or loading a Skill for understanding is fine. Follow a Skill whose loaded content is marked `disable-model-invocation="true"` only when the user explicitly asks to use that Skill. An obvious misspelling counts as an explicit request; ask when unsure.
-If the user asks to use a Skill, load it with `vibe skill load -- <name>` or reuse it if already loaded in this conversation.
+If the user requests a Skill by exact name, load it with `vibe skill load -- <name>` or reuse it if already loaded in this conversation.
+Follow a Skill marked `disable-model-invocation="true"` only if the user explicitly requests it.
 Otherwise, do not guess skill names.
 ```
 
