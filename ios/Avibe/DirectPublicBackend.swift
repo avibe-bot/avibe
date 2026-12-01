@@ -63,13 +63,16 @@ struct DirectResolvedAddress: Equatable, Sendable, CustomStringConvertible {
 /// What allowing it means, and no more: on a network that routes that range
 /// and resolves the instance's own host name into it, the App opens a TCP
 /// connection to port 443 there and relays the TLS of WebKit's session for
-/// that host name. The App sends no Avibe credential. A host without the
-/// instance's certificate fails that handshake and the page's load fails.
-/// A connection that cannot be made at all (nothing routes the range) is
-/// given up, and the host leaves the listener by itself
+/// that host name. The same holds for the control plane's host, which the
+/// listener also carries when it is the parent domain of a routed instance
+/// host. The App sends no Avibe credential. A host without that name's
+/// certificate fails the handshake and the page's load fails.
+/// For the instance, a connection that cannot be made at all (nothing routes
+/// the range) is given up, and the host leaves the listener by itself
 /// (`DirectPathController.listenerCannotCarry`); one that connected and then
 /// failed the handshake counts as carried, so only the failure screen's
-/// second 重试 takes the host to WebKit's own path. No check for a VPN is made.
+/// second 重试 takes the host to WebKit's own path. The control plane's
+/// connections are in no such count. No check for a VPN is made.
 enum DirectPublicAddressPolicy {
     static func allows(_ address: DirectResolvedAddress) -> Bool {
         switch address.family {
@@ -219,7 +222,8 @@ final class DirectPublicFaults: @unchecked Sendable {
     static let limit = 5
 
     enum Cause: String, CaseIterable, Sendable {
-        /// Only 198.18.0.0/15: a fake-IP VPN's addresses.
+        /// Only 198.18.0.0/15 behind the NAT64 prefix, the one form of a fake-IP
+        /// VPN's addresses that is refused.
         case addressBenchmark = "address_benchmark"
         /// Only private, loopback, link-local, shared (CGNAT) or unique-local.
         case addressPrivate = "address_private"

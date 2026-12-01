@@ -10,7 +10,7 @@ final class DirectPublicBackendTests: XCTestCase {
 
     // MARK: The address policy
 
-    func testOnlyPublicUnicastIPv4AddressesAreAllowed() {
+    func testOnlyPublicUnicastAndFakeIPIPv4AddressesAreAllowed() {
         let allowed: [[UInt8]] = [
             [104, 16, 132, 229],
             [1, 1, 1, 1],

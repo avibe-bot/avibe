@@ -3167,7 +3167,7 @@ final class AppModel: ObservableObject {
     ///   connection of it given up, leaves the listener for the rest of the
     ///   process and loads by WebKit's own path (C), as Safari's pages do:
     ///   whatever stopped both of the listener's legs (a VPN whose addresses
-    ///   it refuses, a network that drops its connections) is behind
+    ///   it refuses, such as an IPv6 fake prefix; a network that drops its connections) is behind
     ///   WebKit's path for this host from now on.
     /// The caller opens again. Each can happen once per host per launch: a
     /// reverted host is automatic, and a bypassed one has no route.
