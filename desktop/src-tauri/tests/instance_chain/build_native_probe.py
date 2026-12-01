@@ -745,14 +745,6 @@ def adapt_app_windows(source):
     paths = (library, owner, example, store, popup, native, support, entry)
     before = {str(path.relative_to(source)): hashlib.sha256(path.read_bytes()).hexdigest() for path in paths}
     library.write_text(library.read_text() + "\npub use app_windows::fixture as fixture_apps;\n")
-    library_text = library.read_text()
-    begin = library_text.index("pub(crate) fn handle_new_window_request(")
-    end = library_text.index("\n}\n", begin) + 2
-    handler = library_text[begin:end]
-    assert handler.count("tauri_plugin_opener::open_url(url.as_str(), None::<&str>)") == 1
-    handler = handler.replace("tauri_plugin_opener::open_url(url.as_str(), None::<&str>)",
-                              "crate::fixture_apps::open_browser(url.as_str())")
-    library.write_text(library_text[:begin] + handler + library_text[end:])
     text = owner.read_text()
     text += '\n#[path = "../examples/support/fixture_app_windows.rs"]\npub mod fixture;\n'
     text = text.replace(".center()", ".position(-20000., -20000.)")

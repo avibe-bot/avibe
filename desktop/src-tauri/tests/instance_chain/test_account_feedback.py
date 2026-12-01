@@ -3077,5 +3077,5 @@ def test_show_https_links_keep_subpage_reuse_and_instance_cookies(account_native
                            ("https://other.avibe.bot/show/other-session/", {}),
                            (origin + "/settings", {}), ("https://github.com/avibe-bot/avibe", {})]:
         click(url, modifiers)
-        assert f["wait"]("app_browser_link")["url"] == url
+        assert f["wait"]("external_browser_request")["url"] == url
         assert len(w1_windows(f)) == 2
