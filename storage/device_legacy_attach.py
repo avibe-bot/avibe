@@ -50,7 +50,8 @@ def stage_paired_start():
     prepare(source, engine, int(time.time()))
     # Staging records debt only. Delivery and receipt reconciliation can retry
     # independently, and must never start the released callback producer.
-    device_legacy_notice.stage(source)
+    if device_legacy_notice.stage(source):
+        device_legacy_notice.request_retry(source)
 
 
 def prepare(source: SealedSource, engine, now):

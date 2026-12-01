@@ -209,10 +209,38 @@ def _settle_row(engine, frozen, private_history, notice, source):
     return attempt(language) if language in LANGUAGES else False
 
 
+# A startup hint, not authority: the worker must resolve the current pair again.
+_retry_source = None
+
+
+def request_retry(source):
+    global _retry_source
+    _retry_source = source
+
+
+def retry_pending():
+    global _retry_source
+    expected = _retry_source
+    if expected is None:
+        return
+    from storage.db import get_cached_sqlite_engine
+    from storage.device_cutover import open_paired_source
+    from vibe.runtime import current_process_owns_service_instance
+    if not current_process_owns_service_instance():
+        return
+    engine = get_cached_sqlite_engine()
+    with engine.connect() as reg:
+        reg.exec_driver_sql('BEGIN')
+        source = open_paired_source(reg)
+    if source == expected and reconcile(source, engine) and _retry_source is expected:
+        _retry_source = None
+
+
 def reconcile(source: SealedSource, engine):
     """The caller only invokes this for staged debt; failure or uncertainty is retryable, not a readiness gate."""
     store = source.mobile_store()
     cursor = ''
+    complete = True
     from storage.device_legacy_cut import witness
     with witness(source, 'main') as frozen, (witness(source, 'private') if source.private else nullcontext()) as private_history:
         while True:
@@ -220,7 +248,7 @@ def reconcile(source: SealedSource, engine):
                 rows = private.execute('SELECT request,kind,session,reason,run FROM channel_legacy_notices WHERE cut=? AND settled=0 '
                                        'AND request>? ORDER BY request LIMIT 64',(source.cut,cursor)).fetchall()
             if not rows:
-                return
+                return complete
             for row in rows:
                 n = Notice(*row)
                 try:
@@ -230,4 +258,6 @@ def reconcile(source: SealedSource, engine):
                 if decided:
                     with store.transaction() as private:
                         private.execute('UPDATE channel_legacy_notices SET settled=1 WHERE cut=? AND request=?',(source.cut,n.request))
+                else:
+                    complete = False
                 cursor = n.request

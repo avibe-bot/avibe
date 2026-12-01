@@ -100,8 +100,17 @@ def test_service_replays_notice_staging_after_pair_commit(tmp_path, monkeypatch)
     from types import SimpleNamespace
     import main as service
     from storage import device_legacy_notice as notices
+    from storage.models import agent_sessions
+    from storage.db import get_cached_sqlite_engine
+    from config.v2_config import V2Config
+    from core.scheduled_tasks import ScheduledTaskService
+    import asyncio
 
+    monkeypatch.setattr(notices, '_retry_source', None)
     ensure_sqlite_state()
+    with get_cached_sqlite_engine().begin() as reg:
+        reg.execute(agent_sessions.insert().values(id='fixture-session', agent_backend='fixture', agent_variant='fixture',
+                    session_anchor='fixture', native_session_id='fixture-session', status='active', metadata_json='{}', created_at='2026-01-01', updated_at='2026-01-01'))
     req, _ = MobileStore().create_request('health.connect', dict(id='inst', owner='fixture', name='Fixture'),
                                            callback_session='fixture-session')
     monkeypatch.setattr(handoff.processes.psutil, 'pids', lambda: [os.getpid()])
@@ -124,8 +133,9 @@ def test_service_replays_notice_staging_after_pair_commit(tmp_path, monkeypatch)
             with pytest.raises(InterruptedError, match='after durable notice staging'):
                 start()
         monkeypatch.setattr(cut, 'verify_sealed_source', lambda **_: pytest.fail('replayed a seal'))
-        monkeypatch.setattr(notices, 'reconcile', lambda *_: pytest.fail('notice delivery blocked startup'))
-        start()
+        with monkeypatch.context() as startup:
+            startup.setattr(notices, 'reconcile', lambda *_: pytest.fail('notice delivery blocked startup'))
+            start()
         with closing(sqlite3.connect(paths.get_sqlite_state_path())) as db:
             db.execute('BEGIN')
             source = cut.open_paired_source(db)
@@ -133,6 +143,29 @@ def test_service_replays_notice_staging_after_pair_commit(tmp_path, monkeypatch)
         with source.mobile_store().transaction(read_only=True) as db:
             assert [tuple(row) for row in db.execute('SELECT cut,request,reason,settled FROM channel_legacy_notices')] == [
                 (source.cut, req['id'], 'health_ended_at_upgrade', 0)]
+        scheduler = ScheduledTaskService.__new__(ScheduledTaskService)
+        scheduler._run_runtime_sync = asyncio.to_thread
+        runtime.acquire_service_instance_lock()
+        try:
+            with monkeypatch.context() as unavailable:
+                def missing():
+                    raise FileNotFoundError('fixture: preference unavailable')
+                unavailable.setattr(V2Config, 'load', missing)
+                asyncio.run(scheduler._retry_device_notices())
+                with source.mobile_store().transaction(read_only=True) as db:
+                    assert db.execute('SELECT settled FROM channel_legacy_notices').fetchone()[0] == 0
+            monkeypatch.setattr(V2Config, 'load', lambda: SimpleNamespace(language='zh'))
+            for _ in range(2):
+                scheduler._device_notice_retry_after = 0
+                asyncio.run(scheduler._retry_device_notices())
+            with closing(sqlite3.connect(source.main)) as db:
+                [(message,)] = db.execute("SELECT content_text FROM messages WHERE source='device_update'").fetchall()
+                assert '健康' in message and req['id'] in message
+                assert db.execute("SELECT count(*) FROM agent_runs WHERE source_kind='callback'").fetchone() == (0,)
+            with source.mobile_store().transaction(read_only=True) as db:
+                assert db.execute('SELECT settled FROM channel_legacy_notices').fetchone()[0] == 1
+        finally:
+            runtime.release_service_instance_lock()
 
 
 def test_sealed_connection_admits_its_stamp_without_planning_a_successor(tmp_path, monkeypatch):
