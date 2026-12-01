@@ -205,7 +205,8 @@ async def test_storage_refuses_an_ordinary_session_and_non_vibey_bot(engine, ses
         assert await harness.agent.store.load(target) == []
 
 
-async def test_reset_joins_stop_and_defers_fifo_while_preserving_definitions(engine, session, tmp_path):
+@pytest.mark.parametrize("overlap", [False, True])
+async def test_reset_joins_stop_and_defers_fifo_while_preserving_definitions(engine, session, tmp_path, overlap):
     from pathlib import Path
 
     bot_id = "ses_main"
@@ -232,10 +233,15 @@ async def test_reset_joins_stop_and_defers_fifo_while_preserving_definitions(eng
     assert old.turn_id
     context = build_context(bot_id)
     context.platform_specific.update(turn_token=old.turn_id, agent_runtime_turn_token="runtime-id")
-    manager._active_identity = lambda backend, sid, logical_id: (logical_id, "native-id")
+    manager._active_identity = lambda backend, sid, logical_id: (logical_id, "native-id") if logical_id == old.turn_id else None
     manager.on_native_start(context, backend="vibey", runtime_key="runtime", runtime_turn_id="runtime-id")
-    queue = await manager.deliver(DeliveryRequest(session_id=bot_id, priority="p3", content="queued first"))
-    assert queue.state == "queued"
+
+    # Keep database reads deterministic so the overlapping call reaches its
+    # wait before the new submission and before we let the old Turn finish.
+    async def read_now(operation):
+        return operation()
+
+    manager._run_off_loop = read_now
 
     definitions = SQLiteBackgroundTaskStore(Path(engine.url.database))
     stamp = "2026-12-02T00:00:00Z"
@@ -262,24 +268,34 @@ async def test_reset_joins_stop_and_defers_fifo_while_preserving_definitions(eng
     holder = asyncio.create_task(old_writer())
     manager.in_flight[bot_id] = Turn(task=holder, context=context, logical_turn_id=old.turn_id)
     reset = asyncio.create_task(manager.reset_bot_conversation(bot_id, notice="Conversation reset"))
+    duplicate = None
     try:
         await asyncio.wait_for(stop_requested.wait(), 3)
+        if overlap:
+            duplicate = asyncio.create_task(manager.reset_bot_conversation(bot_id, notice="Conversation reset"))
+            await asyncio.sleep(0)
+            assert not duplicate.done()
+        queue = await manager.deliver(DeliveryRequest(session_id=bot_id, priority="p3", content="queued first"))
+        assert queue.state == "queued"
         assert not reset.done() and not harness.rows("notify")
         assert starts == [("running", False)]
         assert not await manager.drain_delivery_queue(bot_id)
         allow_cleanup.set()
         result = await asyncio.wait_for(reset, 3)
+        duplicate_result = await asyncio.wait_for(duplicate, 3) if duplicate is not None else None
+        with engine.connect() as conn:
+            assert message_deliveries.get_turn(conn, old.turn_id)["terminal_outcome"] == "canceled"
+            assert message_deliveries.get_delivery(conn, queue.delivery_id)["state"] == "claimed"
+        if duplicate is not None:
+            assert duplicate_result == result
         divider, = harness.rows("notify")
         assert result == {"ok": True, "session_id": bot_id, "message_id": divider["id"],
                           "reset_at": divider["created_at"]}
         assert starts == [("running", False), ("queued first", True)]
-        with engine.connect() as conn:
-            assert message_deliveries.get_turn(conn, old.turn_id)["terminal_outcome"] == "canceled"
-            assert message_deliveries.get_delivery(conn, queue.delivery_id)["state"] == "claimed"
         assert (definitions.get_scheduled_task("t-reset"), definitions.get_watch("w-reset")) == before
     finally:
         allow_cleanup.set()
-        await asyncio.gather(holder, reset, return_exceptions=True)
+        await asyncio.gather(*(task for task in (holder, reset, duplicate) if task is not None), return_exceptions=True)
         definitions.close()
 
 

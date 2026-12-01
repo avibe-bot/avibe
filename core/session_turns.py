@@ -749,7 +749,8 @@ class SessionTurnManager:
         self._engine: Engine | None = None
         self.in_flight: dict[str, Turn] = {}
         self._pending_terminals: dict[str, _PendingDurableTerminal] = {}
-        self._resetting_conversations: dict[str, asyncio.Event] = {}
+        self._resetting_conversations: set[str] = set()
+        self._conversation_reset_receipts: dict[str, asyncio.Future[dict[str, Any]]] = {}
         # A busy cut can be retried after its own Stop has finished.
         self._reset_stopped_turns: dict[str, str] = {}
         self._draining_backends: set[str] = set()
@@ -9806,6 +9807,22 @@ class SessionTurnManager:
         }
 
     async def reset_bot_conversation(self, session_id: str, *, notice: str) -> dict[str, Any]:
+        """Coalesce overlapping requests without stopping work admitted after their cut."""
+        if (pending := self._conversation_reset_receipts.get(session_id)) is not None:
+            return await asyncio.shield(pending)
+        pending = asyncio.get_running_loop().create_future()
+        self._conversation_reset_receipts[session_id] = pending
+        receipt: dict[str, Any] = {"ok": False, "session_id": session_id, "code": "session_reset_busy"}
+        try:
+            receipt = await self._reset_bot_conversation(session_id, notice=notice)
+            return receipt
+        finally:
+            # A failure requires a fresh, explicit retry too. Never re-stop a
+            # successor that the first attempt may already have let through.
+            del self._conversation_reset_receipts[session_id]
+            pending.set_result(receipt)
+
+    async def _reset_bot_conversation(self, session_id: str, *, notice: str) -> dict[str, Any]:
         """Fence admission, stop the old writer, then append the context cut."""
         from core.bots import BOT_BACKEND
         from modules.agents.vibey.agent import VibeyAgent
@@ -9844,11 +9861,7 @@ class SessionTurnManager:
         adapter = service.agents.get(backend) if service is not None else None
         if not isinstance(adapter, VibeyAgent):
             return failure("session_reset_unavailable")
-        # A second Reset waits for the first cut, then rechecks durable activity.
-        while (pending := self._resetting_conversations.get(session_id)) is not None:
-            await pending.wait()
-        finished = asyncio.Event()
-        self._resetting_conversations[session_id] = finished
+        self._resetting_conversations.add(session_id)
         predecessor: str | None = None
         try:
             turn = self.in_flight.get(session_id)
@@ -9887,8 +9900,7 @@ class SessionTurnManager:
                 bus.publish("message.new", message)
             return {"ok": True, "session_id": session_id, "message_id": message["id"], "reset_at": message["created_at"]}
         finally:
-            del self._resetting_conversations[session_id]
-            finished.set()
+            self._resetting_conversations.remove(session_id)
             # Even an idempotent Reset may have briefly fenced a concurrent send.
             try:
                 if not predecessor or not await self._resume_linked_control_successor(session_id, predecessor):
