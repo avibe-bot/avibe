@@ -98,7 +98,7 @@ def prepare_sqlite_state(config: Any):
 
 @contextmanager
 def _shipping_preparation():
-    from vibe.device_cutover_handoff import PartialCutDeferred, RegistryUnknown, storage_start
+    from vibe.device_cutover_handoff import GuardHeld, Paired, PartialCutDeferred, RegistryUnknown, storage_start
 
     with storage_start() as outcome:
         # Even config/bootstrap must not start DB-backed work on a refused home.
@@ -109,6 +109,11 @@ def _shipping_preparation():
             outcome.before_preparation()
             return prepare_sqlite_state(config)
         yield prepare
+    # Exiting the handover completes the real pair commit. A restart with a
+    # verified main alone can serve ordinary work but cannot stage private debt.
+    if isinstance(outcome, GuardHeld) or (isinstance(outcome, Paired) and outcome.private_available):
+        from storage.device_legacy_attach import stage_paired_start
+        stage_paired_start()
 
 
 def _record_database_disk_full(exc: BaseException, logger: logging.Logger) -> None:

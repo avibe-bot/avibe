@@ -102,6 +102,8 @@ class PartialCutDeferred:
 
 @dataclass(frozen=True)
 class Paired:
+    private_available: bool
+
     def before_preparation(self):
         require_service_owner()
 
@@ -323,7 +325,7 @@ def _unguarded(phase, reason, generation=None, blocker=None):
                     entry.unlink()
             except OSError:
                 pass  # An optional diagnostic is never a startup prerequisite.
-        return Paired()
+        return Paired(private_available=available)
     if phase == 'predecessor':
         # Negative cut evidence alone doesn't make a foreign/corrupt stamp a
         # verified predecessor. Ask the ordinary owner, read-only, and never

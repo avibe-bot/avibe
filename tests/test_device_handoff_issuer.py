@@ -95,6 +95,46 @@ def test_service_issues_on_real_exclusion_through_alembic_commit_and_pair(monkey
             runtime.release_service_instance_lock()
 
 
+def test_service_replays_notice_staging_after_pair_commit(tmp_path, monkeypatch):
+    """Handover-fixture integration, not a release-graph walk."""
+    from types import SimpleNamespace
+    import main as service
+    from storage import device_legacy_notice as notices
+
+    ensure_sqlite_state()
+    req, _ = MobileStore().create_request('health.connect', dict(id='inst', owner='fixture', name='Fixture'),
+                                           callback_session='fixture-session')
+    monkeypatch.setattr(handoff.processes.psutil, 'pids', lambda: [os.getpid()])
+    config = SimpleNamespace(platform='avibe')
+    with cut_graph(tmp_path):
+        def start():
+            try:
+                with service._shipping_preparation() as prepare:
+                    prepare(config)
+            finally:
+                runtime.release_service_instance_lock()
+
+        original = notices.stage
+        def interrupted(source):
+            assert handoff.cut_state() == 'paired'
+            assert original(source)
+            raise InterruptedError('after durable notice staging')
+        with monkeypatch.context() as first:
+            first.setattr(notices, 'stage', interrupted)
+            with pytest.raises(InterruptedError, match='after durable notice staging'):
+                start()
+        monkeypatch.setattr(cut, 'verify_sealed_source', lambda **_: pytest.fail('replayed a seal'))
+        monkeypatch.setattr(notices, 'reconcile', lambda *_: pytest.fail('notice delivery blocked startup'))
+        start()
+        with closing(sqlite3.connect(paths.get_sqlite_state_path())) as db:
+            db.execute('BEGIN')
+            source = cut.open_paired_source(db)
+            assert db.execute("SELECT count(*) FROM agent_runs WHERE source_kind='callback'").fetchone() == (0,)
+        with source.mobile_store().transaction(read_only=True) as db:
+            assert [tuple(row) for row in db.execute('SELECT cut,request,reason,settled FROM channel_legacy_notices')] == [
+                (source.cut, req['id'], 'health_ended_at_upgrade', 0)]
+
+
 def test_sealed_connection_admits_its_stamp_without_planning_a_successor(tmp_path, monkeypatch):
     from storage.device_migration_target import check_connection_cut
 
