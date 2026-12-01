@@ -235,7 +235,11 @@ def test_complete_registered_api_management_inventory():
     # + 2 Member Direct picker removal/restore methods (write and the read of what it hides).
     # + 1 Viewer session transcript find method (GET /api/sessions/{session_id}/messages/find).
     # + 1 clear-Health-data method (Viewer; the handler also requires live human instance access).
-    assert len(endpoints) == 402
+    # + 1 assistant trial method (same authority as backend Settings writes).
+    assert len(endpoints) == 403
+    trial = ("POST", "/api/settings/assistants/trial")
+    assert trial in endpoints
+    assert http_authorization_policy(*trial).minimum_role == "member"
     assert ("POST", "/api/devices/health/clear") in endpoints
     assert http_authorization_policy("POST", "/api/devices/health/clear").minimum_role == "viewer"
     assert ("GET", "/api/sessions/{session_id}/messages/find") in endpoints
