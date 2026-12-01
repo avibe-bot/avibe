@@ -421,13 +421,16 @@ class FakeAcpServer:
                 self._send_text(sid, "working")
                 await cancel_event.wait()
                 return self._send_result(req_id, {"stopReason": "cancelled"})
-            if text == "request_permission":
+            if text in {"request_permission", "request_cron_permission"}:
+                tool = {"toolCallId": "tc-perm-1", "title": "Edit config file"}
+                if text == "request_cron_permission":
+                    tool.update(name="CronCreate", rawInput={})
                 self._send_update(sid, {"sessionUpdate": "tool_call", "toolCallId": "tc-perm-1", "title": "Edit config file", "kind": "edit", "status": "pending", "rawInput": {"path": "app.py"}})
                 resp = await self._send_server_request(
                     "session/request_permission",
                     {
                         "sessionId": sid,
-                        "toolCall": {"toolCallId": "tc-perm-1", "title": "Edit config file"},
+                        "toolCall": tool,
                         "options": [{"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"}, {"optionId": "reject_once", "name": "Reject", "kind": "reject_once"}],
                     },
                 )

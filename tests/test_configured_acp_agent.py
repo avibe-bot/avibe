@@ -92,8 +92,12 @@ async def test_stop_and_next_turn_share_one_transport_and_settle_independently(t
         assert len(ctl.events("result")) == 1 and ctl.events("result")[0][2]["level"] == "silent"
         await agent.handle_message(make_request(message="tool_read_content", workdir=tmp_path))
         assert len(ctl.events("toolcall")) == 1 and ctl.events("result")[-1][1] == "Read completed."
-        await agent.handle_message(make_request(message="request_permission", workdir=tmp_path))
-        assert "permission:" in ctl.events("result")[-1][1]
+        for prompt, expected in (
+            ("request_permission", "permission:allow_once"),
+            ("request_cron_permission", "permission:reject_once"),
+        ):
+            await agent.handle_message(make_request(message=prompt, workdir=tmp_path))
+            assert ctl.events("result")[-1][1] == expected
     finally:
         await agent.shutdown_runtime()
 

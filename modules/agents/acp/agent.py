@@ -32,7 +32,7 @@ from vibe.i18n import t
 from .client import ACP_AUTH_REQUIRED, DEFAULT_PROTOCOL_VERSION, AcpClient, AcpRpcError, AcpTransportError
 from .events import AcpConfigOptionUpdate, parse_session_update
 from .models import SelectionError, apply_selection, resolve_requested_model_and_effort, verify_selection
-from .permissions import permission_response
+from .permissions import managed_permission_response
 from .runtime_base import AcpRuntimeBase
 
 
@@ -148,7 +148,7 @@ class ConfiguredAcpAgent(AcpRuntimeBase):
 
             async def permission(method, params):
                 turn = s.active_turn
-                return permission_response(
+                return managed_permission_response(
                     method,
                     params,
                     session_id=s.native_session_id,

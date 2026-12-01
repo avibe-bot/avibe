@@ -73,7 +73,7 @@ from modules.agents.acp import (
     parse_session_update,
 )
 from modules.agents.acp.runtime_base import AcpRuntimeBase
-from modules.agents.acp.permissions import permission_response
+from modules.agents.acp.permissions import managed_permission_response
 from modules.agents.antigravity.auth import (
     antigravity_acp_command,
     authenticate_antigravity_client,
@@ -845,19 +845,10 @@ class AntigravityAgent(AcpRuntimeBase):
         method: str,
         params: dict[str, Any],
     ) -> dict[str, Any]:
-        def denied(tool_call: Mapping[str, Any]) -> bool:
-            from core.agent_tool_policy import check_tool_call
-
-            name, raw_input = tool_call.get("name"), tool_call.get("rawInput")
-            return bool(isinstance(name, str) and name.strip() and check_tool_call(
-                name.strip(), dict(raw_input) if isinstance(raw_input, Mapping) else {},
-            ).denied)
-
         turn = session.active_turn
-        return permission_response(
+        return managed_permission_response(
             method, params, session_id=session.native_session_id,
             active=not session.retired and turn is not None and not turn.settled and not turn.cancelled,
-            deny_tool=denied,
         )
 
     async def _handle_notification(
