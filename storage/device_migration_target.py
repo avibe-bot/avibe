@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from functools import lru_cache
+from pathlib import Path
 
 from storage.compatibility import CompatibilityEpochError
 
@@ -14,6 +15,20 @@ def device_boundary(script):
     if len(cuts) != 1 or not isinstance(cuts[0].down_revision, str):
         raise CompatibilityEpochError('Device storage requires exactly one cut with a single parent')
     return cuts[0]
+
+
+@lru_cache(maxsize=4)
+def cut_epoch(cut) -> int:
+    """Use the boundary's literal source declaration, not a mutable module attribute."""
+    from storage.migration_policy import declared_migration_epoch
+
+    try:
+        epoch = declared_migration_epoch(Path(cut.path).read_text(encoding='utf-8'), strict=True)
+    except (OSError, SyntaxError, ValueError) as exc:
+        raise CompatibilityEpochError('Cannot verify the device cut epoch') from exc
+    if epoch is None:
+        raise CompatibilityEpochError('Device cut has no declared compatibility epoch')
+    return epoch
 
 
 @lru_cache(maxsize=4)
@@ -56,7 +71,7 @@ def check_connection_cut(db, path) -> bool:
     try:
         epoch = read_compatibility_epoch(db) if 'state_meta' in tables else None
         target(graph, 'head', path, db=db, epoch=epoch, tables=tables, stamps=stamps)
-        return epoch is not None and epoch >= 4
+        return epoch is not None and epoch >= cut_epoch(cut)
     except CompatibilityEpochError as exc:
         raise IncompatibleDatabaseRevisionError(str(exc)) from exc
 
@@ -69,7 +84,7 @@ def target(script, requested, registry_path, *, db=None, epoch=None, tables=(), 
     descendants = _descendants(script, cut)
     from storage.device_cutover import MAIN_TABLES, PHASE_KEY, PREFIX, open_paired_source, require_completed_main
 
-    after = epoch is not None and epoch >= 4
+    after = epoch is not None and epoch >= cut_epoch(cut)
     sealed_names = {PREFIX + name for name in MAIN_TABLES}
     receipt = (db is not None and 'state_meta' in tables and db.execute(
         'SELECT 1 FROM state_meta WHERE key=?', (PHASE_KEY,),
@@ -80,7 +95,10 @@ def target(script, requested, registry_path, *, db=None, epoch=None, tables=(), 
 
     requested_revs = {item.revision for item in script.get_revisions(requested)}
     if after:
-        if epoch != 4 or not receipt or not sealed_names.issubset(tables) or set(MAIN_TABLES).intersection(tables):
+        from storage.compatibility import require_supported_compatibility_epoch
+
+        require_supported_compatibility_epoch(epoch)
+        if not receipt or not sealed_names.issubset(tables) or set(MAIN_TABLES).intersection(tables):
             raise CompatibilityEpochError('Device cut epoch, receipt and sealed schema disagree')
         if not requested_revs.issubset(descendants):
             raise CompatibilityEpochError('Device storage cannot be downgraded or restamped')
