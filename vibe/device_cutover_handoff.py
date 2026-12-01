@@ -72,12 +72,13 @@ class PreCutDeferred:
         from alembic.script import ScriptDirectory
 
         path = paths.get_sqlite_state_path()
-        cfg = alembic_config(path)
-        decision = preflight_database(path, cfg=cfg, read_only=True)
-        graph = ScriptDirectory.from_config(cfg)
-        targets = {rev.revision for rev in graph.get_revisions(decision.effective_revision)}
-        if decision.compatible_open or declared_compatibility_epoch(graph, targets) >= _CUT_EPOCH:
-            raise InvalidCutoverState('Deferred device start requires the pre-cut migration fence')
+        with _terminal_storage_check('deferred_registry_not_verified'):
+            cfg = alembic_config(path)
+            decision = preflight_database(path, cfg=cfg, read_only=True)
+            graph = ScriptDirectory.from_config(cfg)
+            targets = {rev.revision for rev in graph.get_revisions(decision.effective_revision)}
+            if decision.compatible_open or declared_compatibility_epoch(graph, targets) >= _CUT_EPOCH:
+                raise InvalidCutoverState('Deferred device start requires the pre-cut migration fence')
 
 
 @dataclass(frozen=True)
@@ -126,6 +127,21 @@ def _sqlite_contention(exc):
     if code is not None:
         return code & 0xff in (5, 6)  # SQLITE_BUSY / SQLITE_LOCKED, including extended codes.
     return str(exc).split(':', 1)[0] in ('database is locked', 'database table is locked', 'database schema is locked')
+
+
+@contextmanager
+def _terminal_storage_check(reason):
+    """Record failure of this storage operation, never substitute a diagnostic error."""
+    try:
+        yield
+    except Exception as exc:
+        try:
+            _status('registry_busy' if _sqlite_contention(exc) else reason)
+        except Exception:
+            # A full or unreadable volume can also prevent publication. The
+            # launch must still fail with the original storage exception.
+            pass
+        raise
 
 
 def cut_state() -> str:
@@ -374,6 +390,7 @@ def _read_local_status(*, child_pid=None, child_start=None, since=None):
     except (OSError, ValueError, RecursionError):
         return None
     if not isinstance(entry, dict) or not isinstance(entry.get('reason'), str) or entry['reason'] not in _REGISTRY_REFUSALS | {
+        'deferred_registry_not_verified',
         'waiting_for_previous_ui', 'waiting_for_previous_service', 'waiting_for_new_listener',
         'coverage_unknown', 'waiting_for_admission', 'sealing', 'registry_uninitialized',
         'partial_cut_waiting_for_recovery', 'installer_busy', 'private_store_unavailable',
@@ -389,7 +406,7 @@ def _read_local_status(*, child_pid=None, child_start=None, since=None):
         if (pid != child_pid or start != child_start or type(stamp) not in (float, int) or not since <= stamp <= wall_time()
                 or not math.isfinite(stamp)):
             return None
-    refusals = _REGISTRY_REFUSALS | {'coverage_unknown', 'partial_cut_waiting_for_recovery'}
+    refusals = _REGISTRY_REFUSALS | {'deferred_registry_not_verified', 'coverage_unknown', 'partial_cut_waiting_for_recovery'}
     if entry['reason'] not in refusals and runtime.process_start_token(pid) != start:
         return None
     result = dict(reason=entry['reason'], code=DeviceNotReady.code, writer_pid=pid, writer_start=start)

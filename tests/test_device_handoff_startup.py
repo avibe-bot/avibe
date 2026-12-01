@@ -370,6 +370,7 @@ def test_deferred_preparation_rejects_registered_cut_before_repair(monkeypatch, 
         with cut_graph(tmp_path, declares_device_boundary=False), main._shipping_preparation() as prepare:
             with pytest.raises(handoff.InvalidCutoverState, match='pre-cut migration fence'):
                 prepare(SimpleNamespace(platform='avibe'))
+            assert handoff.local_status()['start_result'] == {'reason': 'deferred_registry_not_verified'}
         assert not paths.get_sqlite_state_path().exists()
     finally:
         runtime.release_service_instance_lock()
