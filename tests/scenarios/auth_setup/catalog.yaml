@@ -238,6 +238,41 @@ scenarios:
     layer: contract
     backend: web
     test: ui/src/App.remoteAuth.test.tsx::AUTH-SETUP-189 still goes to setup in a browser, without a replayed shell, and on a definite refusal
+  - id: AUTH-SETUP-190
+    name: A changed-authorization signal is checked behind the mounted shell, which stays when the answer grants the same authority
+    status: covered
+    kind: retry
+    layer: contract
+    backend: web
+    test: ui/src/App.remoteAuth.test.tsx::AUTH-SETUP-190 keeps the shell mounted through a changed signal whose check answers the same authority
+    reason: >-
+      3.2.10 sent `changed` to every stream of an account for each Devices read
+      and the guard unmounted the app for each one, so the Devices page read
+      again and every client remounted without end. The shell stays through the
+      check; only the answer may replace it.
+  - id: AUTH-SETUP-191
+    name: A signal's check that answers another authority mounts the shell again once, and one that answers revoked puts up the gate
+    status: covered
+    kind: authorization
+    layer: contract
+    backend: web
+    test: ui/src/App.remoteAuth.test.tsx::AUTH-SETUP-191 mounts the shell again once under another authority, and gates an access that was removed
+  - id: AUTH-SETUP-192
+    name: Signals that keep coming start three checks a minute; the rest are held behind the unavailable notice and followed once
+    status: covered
+    kind: retry
+    layer: contract
+    backend: web
+    test: ui/src/App.remoteAuth.test.tsx::AUTH-SETUP-192 starts three checks a minute for signals that keep coming, holds the rest, and follows them once
+  - id: AUTH-SETUP-193
+    name: A signal's check that gets no verdict keeps the mounted shell and shows the unavailable notice
+    status: covered
+    kind: negative_path
+    layer: contract
+    backend: web
+    test:
+      - ui/src/App.remoteAuth.test.tsx::AUTH-SETUP-193 keeps the shell, with the unavailable notice, when the check cannot reach the instance
+      - ui/src/App.remoteAuth.test.tsx::AUTH-SETUP-193 keeps the shell, with the unavailable notice, when the check is answered that access cannot be verified now
   - id: AUTH-SETUP-201
     name: Re-entering setup replaces the active flow
     status: covered

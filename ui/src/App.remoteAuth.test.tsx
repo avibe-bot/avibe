@@ -455,6 +455,126 @@ describe('AuthGuard remote authorization recovery', () => {
   });
 });
 
+// A signal asks the guard to check again. The shell that is up is not the price of
+// that check: 3.2.10 unmounted the whole app for every `changed`, and a page that
+// read on mount what made the signal (Settings › Devices) remounted without end.
+describe('AuthGuard checks a signal behind the mounted shell', () => {
+  const member = {
+    remote: true as const,
+    authenticated: true as const,
+    email: 'member@example.com',
+    instance_kind: 'personal' as const,
+    instance_role: 'viewer' as const,
+    capabilities: { ...DENIED_INSTANCE_CAPABILITIES, can_read_instance: true },
+    authorization_state: 'current' as const,
+    author_id: 'remote:member',
+    session_expires_at: 1_900_000_000,
+    access_digest: 'digest-1',
+  };
+  let mounts = 0;
+  const Shell = () => {
+    useEffect(() => { mounts += 1; }, []);
+    const { capabilities } = useInstanceAuthorization();
+    return <div>{capabilities.can_manage_projects ? 'shell with projects' : 'shell'}</div>;
+  };
+  const mountShell = async () => {
+    mounts = 0;
+    api.getAuthSession.mockResolvedValueOnce(member);
+    render(
+      <MemoryRouter initialEntries={['/']}>
+        <Routes>
+          <Route path="/setup" element={<div>setup wizard</div>} />
+          <Route path="/*" element={<AuthGuard><Shell /></AuthGuard>} />
+        </Routes>
+      </MemoryRouter>,
+    );
+    expect(await screen.findByText('shell')).toBeTruthy();
+    expect(mounts).toBe(1);
+  };
+  const signal = (state: string) => act(async () => {
+    window.dispatchEvent(new CustomEvent(REMOTE_AUTH_STATE_EVENT, { detail: { state } }));
+  });
+  afterEach(() => api.getAuthSession.mockReset());
+
+  it('AUTH-SETUP-190 keeps the shell mounted through a changed signal whose check answers the same authority', async () => {
+    await mountShell();
+    let answer: (value: unknown) => void = () => {};
+    api.getAuthSession.mockReturnValueOnce(new Promise((resolve) => { answer = resolve; }));
+
+    await signal('changed');
+    expect(api.getAuthSession).toHaveBeenCalledTimes(2);
+    expect(screen.getByText('shell')).toBeTruthy();
+    expect(screen.queryByText('common.loading')).toBeNull();
+
+    // Only the expiry slid, as it does on every read.
+    await act(async () => { answer({ ...member, session_expires_at: member.session_expires_at + 60 }); });
+    expect(screen.getByText('shell')).toBeTruthy();
+    expect(mounts).toBe(1);
+  });
+
+  it('AUTH-SETUP-191 mounts the shell again once under another authority, and gates an access that was removed', async () => {
+    await mountShell();
+
+    api.getAuthSession.mockResolvedValueOnce({
+      ...member, capabilities: { ...member.capabilities, can_manage_projects: true }, access_digest: 'digest-2',
+    });
+    await signal('changed');
+    expect(await screen.findByText('shell with projects')).toBeTruthy();
+    expect(mounts).toBe(2);
+
+    api.getAuthSession.mockResolvedValueOnce({
+      remote: true, authenticated: true, email: member.email, instance_kind: 'personal', authorization_state: 'revoked',
+    });
+    await signal('changed');
+    expect(await screen.findByText('remoteAuthorization.revoked.title')).toBeTruthy();
+    expect(screen.queryByText('shell with projects')).toBeNull();
+  });
+
+  it('AUTH-SETUP-192 starts three checks a minute for signals that keep coming, holds the rest, and follows them once', async () => {
+    await mountShell();
+    vi.useFakeTimers();
+    const warned = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    api.getAuthSession.mockResolvedValue(member);
+
+    for (let n = 0; n < 12; n += 1) await signal('changed');
+    expect(api.getAuthSession).toHaveBeenCalledTimes(1 + 3);
+    expect(mounts).toBe(1);
+    expect(screen.getByText('shell')).toBeTruthy();
+    expect(screen.getByText('remoteAuthorization.unavailable.body')).toBeTruthy();
+    expect(warned).toHaveBeenCalledTimes(1);
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+    expect(api.getAuthSession).toHaveBeenCalledTimes(1 + 3 + 1);
+    expect(screen.queryByText('remoteAuthorization.unavailable.body')).toBeNull();
+    expect(mounts).toBe(1);
+    warned.mockRestore();
+  });
+
+  it.each([
+    ['cannot reach the instance', () => {
+      const failure = new TypeError('Failed to fetch');
+      api.getAuthSession.mockRejectedValueOnce(failure).mockRejectedValueOnce(failure);
+    }],
+    ['is answered that access cannot be verified now', () => {
+      api.getAuthSession.mockResolvedValueOnce({
+        remote: true, authenticated: true, email: member.email, instance_kind: 'personal', authorization_state: 'unavailable',
+      });
+    }],
+  ])('AUTH-SETUP-193 keeps the shell, with the unavailable notice, when the check %s', async (_name, arrange) => {
+    await mountShell();
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+    arrange();
+
+    await signal('changed');
+    expect(await screen.findByText('remoteAuthorization.unavailable.body')).toBeTruthy();
+    expect(screen.getByText('shell')).toBeTruthy();
+    expect(screen.queryByText('setup wizard')).toBeNull();
+    expect(screen.queryByText('remoteAuthorization.unavailable.title')).toBeNull();
+    expect(mounts).toBe(1);
+    consoleError.mockRestore();
+  });
+});
+
 const CapabilityProbe = () => {
   const { capabilities } = useInstanceAuthorization();
   return <div>{capabilities.can_manage_instance ? 'owner-shell' : 'denied-shell'}</div>;

@@ -311,6 +311,24 @@ const WebPushNotificationNavigator = () => {
  * the last value: each failed read can put up an error toast. */
 const UNREACHABLE_RECHECK_MS = [15_000, 30_000, 60_000, 120_000];
 
+// A signal (an authority change, the end of an outage) asks the guard to check
+// again. That check runs behind the mounted shell, and no more than this many
+// start in the window: a signal that keeps coming must not become a recheck, or
+// a remount, per signal. One past the limit is held, said as the unavailable
+// state, and followed once when the window frees.
+const SIGNAL_RECHECK_LIMIT = 3;
+const SIGNAL_RECHECK_WINDOW_MS = 60_000;
+
+/** What a session answer grants, without the expiry that slides on every read. */
+function authorityOf(session: SessionInfo | null): string {
+    if (!session) return '';
+    return JSON.stringify(session, (key, value: unknown) => {
+        if (key === 'session_expires_at') return undefined;
+        if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+        return Object.fromEntries(Object.entries(value).sort(([a], [b]) => (a < b ? -1 : 1)));
+    });
+}
+
 /** A session read that could not reach the instance, as opposed to an
  * answer from it: a network failure, a timeout, or a 5xx (a down tunnel
  * answers 530). */
@@ -359,6 +377,18 @@ export const AuthGuard = ({ children }: { children: ReactNode }) => {
     const [authorizationUnavailable, setAuthorizationUnavailable] = useState(false);
     const [setupModelHubAllowed, setSetupModelHubAllowed] = useState(false);
     const authorizationUnavailableRef = useRef(false);
+    // The next check was asked for by a signal; when such checks started.
+    const signalRecheckRef = useRef(false);
+    const signalRechecksRef = useRef<number[]>([]);
+    const heldSignalTimerRef = useRef<number | null>(null);
+    // What is on screen, for a check that runs behind it: the guard's status
+    // and the authority the shell was mounted under.
+    const guardStatusRef = useRef(guardStatus);
+    const mountedAuthorityRef = useRef(authorityOf(bootSession));
+    // An outage ended: reads that failed in it are owed one fresh mount.
+    const remountOwedRef = useRef(false);
+    // Bumped to mount the shell again, once.
+    const [shellEpoch, setShellEpoch] = useState(0);
     const bypassSetupGuard = isSetupCheckBypassed(location.pathname);
     const setupRedirectExempt = isSetupRedirectExempt(location.pathname);
     // Re-validate only when crossing the setup boundary, not on every
@@ -377,6 +407,23 @@ export const AuthGuard = ({ children }: { children: ReactNode }) => {
     useEffect(() => {
         previousIsSetupRouteRef.current = isSetupRoute;
     }, [isSetupRoute]);
+
+    // Declared before the check below, so that check reads what this render shows.
+    useEffect(() => {
+        guardStatusRef.current = guardStatus;
+    }, [guardStatus]);
+
+    useEffect(() => () => {
+        if (heldSignalTimerRef.current !== null) window.clearTimeout(heldSignalTimerRef.current);
+    }, []);
+
+    const retryNow = () => {
+        // Asked for by the reader: never held.
+        signalRechecksRef.current = [];
+        if (heldSignalTimerRef.current !== null) window.clearTimeout(heldSignalTimerRef.current);
+        heldSignalTimerRef.current = null;
+        reportRemoteAuthorizationState('changed');
+    };
 
     useEffect(() => {
         // A terminal signal settles the guard as surely as a check does.
@@ -407,18 +454,39 @@ export const AuthGuard = ({ children }: { children: ReactNode }) => {
                     setGuardStatus('authorization-unavailable');
                 }
             } else if (state === 'current') {
-                const recoveredFromUnavailable = authorizationUnavailableRef.current
-                    || guardStatus === 'authorization-unavailable';
-                authorizationUnavailableRef.current = false;
-                setAuthorizationUnavailable(false);
-                if (recoveredFromUnavailable) {
-                    setAuthCheckVersion((version) => version + 1);
+                if (authorizationUnavailableRef.current || guardStatus === 'authorization-unavailable') {
+                    recheckOnSignal('recovered');
+                } else if (heldSignalTimerRef.current === null) {
+                    setAuthorizationUnavailable(false);
                 }
             } else if (state === 'changed') {
-                authorizationUnavailableRef.current = false;
-                setAuthorizationUnavailable(false);
-                setAuthCheckVersion((version) => version + 1);
+                // A change that arrives during an outage ends it, if the check answers.
+                recheckOnSignal(authorizationUnavailableRef.current ? 'recovered' : 'changed');
             }
+        };
+        const recheckOnSignal = (cause: 'changed' | 'recovered') => {
+            const now = Date.now();
+            const recent = signalRechecksRef.current.filter((at) => now - at < SIGNAL_RECHECK_WINDOW_MS);
+            signalRechecksRef.current = recent;
+            if (recent.length >= SIGNAL_RECHECK_LIMIT) {
+                if (heldSignalTimerRef.current === null) {
+                    console.warn('[AuthGuard] authorization signals held', { cause, started: recent.length, windowMs: SIGNAL_RECHECK_WINDOW_MS });
+                    heldSignalTimerRef.current = window.setTimeout(() => {
+                        heldSignalTimerRef.current = null;
+                        window.dispatchEvent(new CustomEvent(REMOTE_AUTH_STATE_EVENT, { detail: { state: 'changed' } }));
+                    }, recent[0] + SIGNAL_RECHECK_WINDOW_MS - now);
+                }
+                // Said over a mounted shell; a gate or the first load stays as it
+                // is. Held is not an outage: no read failed, so no remount is owed.
+                if (guardStatus === 'ready') setAuthorizationUnavailable(true);
+                return;
+            }
+            recent.push(now);
+            authorizationUnavailableRef.current = false;
+            setAuthorizationUnavailable(false);
+            if (cause === 'recovered') remountOwedRef.current = true;
+            signalRecheckRef.current = true;
+            setAuthCheckVersion((version) => version + 1);
         };
         window.addEventListener(REMOTE_AUTH_REQUIRED_EVENT, onRemoteAuthRequired);
         window.addEventListener(REMOTE_AUTH_STATE_EVENT, onRemoteAuthorizationState);
@@ -453,7 +521,22 @@ export const AuthGuard = ({ children }: { children: ReactNode }) => {
         // transition is fine — it's the setup boundary, not every nav.
         // The one exception is the first check behind a provisional shell:
         // that check is what confirms the shell, so it runs behind it.
-        if (!provisionalRef.current) setGuardStatus('loading');
+        // So does a check a signal asked for while the shell is up: the shell
+        // stays through it, and is replaced only by what the check answers.
+        const behindShell = signalRecheckRef.current && guardStatusRef.current === 'ready';
+        signalRecheckRef.current = false;
+        const settleReady = (session: SessionInfo) => {
+            // Mounted again only where what it rendered may no longer hold: the
+            // authority differs, or an outage its reads failed in has ended.
+            const authority = authorityOf(session);
+            if (behindShell && (remountOwedRef.current || authority !== mountedAuthorityRef.current)) {
+                setShellEpoch((epoch) => epoch + 1);
+            }
+            remountOwedRef.current = false;
+            mountedAuthorityRef.current = authority;
+            setGuardStatus('ready');
+        };
+        if (!provisionalRef.current && !behindShell) setGuardStatus('loading');
         setSetupModelHubAllowed(false);
         setAwaitingReconnect(false);
         // Whether this check runs behind the replayed shell (it clears the
@@ -464,7 +547,9 @@ export const AuthGuard = ({ children }: { children: ReactNode }) => {
             if (superseded()) return;
             provisionalRef.current = false;
             setProvisional(false);
-            setAuthorizationSession(session);
+            const unavailable = session.remote && session.authenticated && session.authorization_state === 'unavailable';
+            // Behind a mounted shell, no verdict is not a new session: the shell keeps its own.
+            if (!(behindShell && unavailable)) setAuthorizationSession(session);
             if (loginRequired) {
                 forgetBootSession();
                 setGuardStatus('remote-login-required');
@@ -479,13 +564,9 @@ export const AuthGuard = ({ children }: { children: ReactNode }) => {
                 setGuardStatus('authorization-revoked');
                 return null;
             }
-            if (
-                session.remote
-                && session.authenticated
-                && session.authorization_state === 'unavailable'
-            ) {
+            if (unavailable) {
                 forgetBootSession();
-                setGuardStatus('authorization-unavailable');
+                if (!behindShell) setGuardStatus('authorization-unavailable');
                 reportRemoteAuthorizationState('unavailable');
                 return null;
             }
@@ -497,11 +578,11 @@ export const AuthGuard = ({ children }: { children: ReactNode }) => {
             ) {
                 recordBootSession(session, Date.now(), bootGeneration);
                 unreachableChecksRef.current = 0;
-                setGuardStatus('ready');
+                settleReady(session);
                 return null;
             }
             if (!checkSetup) {
-                setGuardStatus('ready');
+                settleReady(session);
                 return null;
             }
             return getConfig().then(config => {
@@ -517,7 +598,7 @@ export const AuthGuard = ({ children }: { children: ReactNode }) => {
                 }
                 recordBootSession(session, Date.now(), bootGeneration);
                 unreachableChecksRef.current = 0;
-                setGuardStatus('ready');
+                settleReady(session);
             });
         }).catch(async (error) => {
             if (superseded()) return;
@@ -550,7 +631,9 @@ export const AuthGuard = ({ children }: { children: ReactNode }) => {
             }
             provisionalRef.current = false;
             setProvisional(false);
-            if (authCheck?.session) setAuthorizationSession(authCheck.session);
+            const retryUnavailable = Boolean(authCheck?.session.remote && authCheck.session.authenticated
+                && authCheck.session.authorization_state === 'unavailable');
+            if (authCheck?.session && !(behindShell && retryUnavailable)) setAuthorizationSession(authCheck.session);
             if (authCheck?.loginRequired) {
                 forgetBootSession();
                 setGuardStatus('remote-login-required');
@@ -565,18 +648,21 @@ export const AuthGuard = ({ children }: { children: ReactNode }) => {
                 setGuardStatus('authorization-revoked');
                 return;
             }
-            if (
-                authCheck?.session.remote
-                && authCheck.session.authenticated
-                && authCheck.session.authorization_state === 'unavailable'
-            ) {
+            if (retryUnavailable) {
                 forgetBootSession();
-                setGuardStatus('authorization-unavailable');
+                if (!behindShell) setGuardStatus('authorization-unavailable');
                 reportRemoteAuthorizationState('unavailable');
                 return;
             }
             if (authCheck && !authCheck.checkSetup) {
-                setGuardStatus('ready');
+                settleReady(authCheck.session);
+                return;
+            }
+            if (behindShell && isUnreachable(error) && (authCheck || isUnreachable(retryFailure))) {
+                // The shell was confirmed before the signal, and a check that
+                // did not reach the instance has not said otherwise: it stays,
+                // with the unavailable notice, and is checked again from there.
+                reportRemoteAuthorizationState('unavailable');
                 return;
             }
             if (keepsReplayWhenUnreachable && authCheck?.checkSetup && isUnreachable(error)) {
@@ -673,7 +759,7 @@ export const AuthGuard = ({ children }: { children: ReactNode }) => {
         return (
             <RemoteAuthorizationGate
                 state="unavailable"
-                onRetry={() => reportRemoteAuthorizationState('changed')}
+                onRetry={retryNow}
             />
         );
     }
@@ -712,7 +798,7 @@ export const AuthGuard = ({ children }: { children: ReactNode }) => {
     }
     return (
         <>
-            <InstanceAuthorizationProvider session={authorizationSession} provisional={provisional}>
+            <InstanceAuthorizationProvider key={shellEpoch} session={authorizationSession} provisional={provisional}>
                 {children}
             </InstanceAuthorizationProvider>
             {authorizationUnavailable ? (
@@ -724,7 +810,7 @@ export const AuthGuard = ({ children }: { children: ReactNode }) => {
                     <Button
                         size="sm"
                         variant="secondary"
-                        onClick={() => reportRemoteAuthorizationState('changed')}
+                        onClick={retryNow}
                     >
                         {t('remoteAuthorization.retry')}
                     </Button>
