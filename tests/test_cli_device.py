@@ -216,6 +216,45 @@ def test_refresh_returns_stored_data_with_the_unfinished_refresh(monkeypatch, ca
     assert "say how old it is" in body["refresh"]["next"]
 
 
+class CodedError(Exception):
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
+
+
+def test_refresh_accepted_then_read_fails_shows_both(monkeypatch, capsys):
+    service = FakeService(
+        create_request=request(capability="health", operation="health.refresh", state="waiting_for_device",
+                               notified=False),
+        health_read=CodedError("private_storage_unavailable"),
+    )
+    code, body, _ = run(monkeypatch, capsys, "vibe device health read --metric steps --refresh --wait 0", service)
+    assert code == 0 and body["ok"]
+    assert body["refresh"]["id"] and body["refresh"]["state"] == "waiting_for_device"
+    assert body["read_error"]["code"] == "private_storage_unavailable"
+    assert "accepted" in body["next"] and "do not send another" in body["next"]
+    assert "nothing was sent" not in body["next"].lower() and "say how old" not in body["refresh"]["next"]
+    # Without a refresh the read failure is still the whole answer.
+    plain = FakeService(health_read=CodedError("private_storage_unavailable"))
+    code, body, _ = run(monkeypatch, capsys, "vibe device health read --metric steps", plain)
+    assert code == 1 and body["code"] == "private_storage_unavailable"
+
+
+def test_commands_on_an_existing_request_do_not_promise_this_session_a_callback(monkeypatch, capsys):
+    pending = request(capability="alarm", operation="alarm.create", state="waiting_for_device", notified=False)
+    service = FakeService(show_request=pending, wait_request=pending, cancel_request=pending,
+                          create_request=pending)
+    for line in ("vibe device request show dreq_1", "vibe device request wait dreq_1 --wait 0",
+                 "vibe device request cancel dreq_1"):
+        _code, body, _ = run(monkeypatch, capsys, line, service)
+        text = body["request"]["next"]
+        assert "The Session that made this request (not necessarily this one) is called back" in text, line
+        assert "This Session" not in text, line
+    _code, body, _ = run(monkeypatch, capsys,
+                         "vibe device alarm create --title x --at 2099-01-01T08:00 --time-zone UTC", service)
+    assert "This Session is called back" in body["request"]["next"]
+
+
 def test_only_health_connect_chooses_a_phone(monkeypatch, capsys):
     """One Health source at a time: connect asks on a chosen phone; status, read and disconnect take no --device."""
 

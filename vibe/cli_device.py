@@ -160,13 +160,13 @@ def _article(noun: str) -> str:
 _TIMED_REQUEST_NEXT = {
     "waiting_for_device": (
         "Sent to {device}. Ask the user to open Avibe on {device} and confirm. "
-        "This Session is called back when it ends; it is not set yet."
+        "{caller} is called back when it ends; it is not set yet."
     ),
     "waiting_for_device+notified": (
         "Sent to {device} as a notification; the user taps it and confirms. "
-        "This Session is called back when it ends; it is not set yet."
+        "{caller} is called back when it ends; it is not set yet."
     ),
-    "waiting_for_user": "The user confirms on {device}. This Session is called back when it ends; it is not set yet.",
+    "waiting_for_user": "The user confirms on {device}. {caller} is called back when it ends; it is not set yet.",
     # Terminal texts claim no more about the phone than ITEM_AFTER allows (tests/test_cli_device.py).
     "create:declined": (
         "The user declined on {device}. Do not ask again unless they bring it up; if they ask whether it was set, "
@@ -189,13 +189,13 @@ _TIMED_REQUEST_NEXT = {
     ),
     "cancel:waiting_for_device": (
         "It stays set until {device} receives the cancel. Ask the user to open Avibe on {device} if they want "
-        "it removed sooner. This Session is called back when it ends."
+        "it removed sooner. {caller} is called back when it ends."
     ),
     "cancel:waiting_for_user": (
-        "{device} is removing it; it stays set until the cancel finishes. This Session is called back when it ends."
+        "{device} is removing it; it stays set until the cancel finishes. {caller} is called back when it ends."
     ),
     "cancel:waiting_for_device+notified": (
-        "It stays set until {device} receives the cancel; a notification was sent there. This Session is "
+        "It stays set until {device} receives the cancel; a notification was sent there. {caller} is "
         "called back when it ends."
     ),
     "reason:link_revoked": (
@@ -514,8 +514,15 @@ def _run_health(service, ctx, args):
     max_age = max_age_seconds(args.max_age)
 
     def read(refresh=None):
-        body = service.health_read(ctx, names, **window, by=args.by, max_age=max_age)
         request = (refresh or {}).get("request")
+        try:
+            body = service.health_read(ctx, names, **window, by=args.by, max_age=max_age)
+        except Exception as error:  # noqa: BLE001 - only coded refusals are reported
+            code = getattr(error, "code", None)
+            if not request or not isinstance(code, str):
+                raise
+            # The refresh was accepted before the read ran: show it, and the read failure beside it.
+            return {"refresh": request, "read_error": {"code": code, "next": READ_AFTER_REFRESH_FAILED_NEXT}}
         return {**body, "refresh": request} if request and request.get("state") != "done" else body
 
     if not args.refresh:
@@ -591,11 +598,11 @@ HEALTH = Capability(
             "should stop."
         ),
         "connect:waiting_for_device": (
-            "Sent to {device}. Ask the user to open Avibe on {device} and approve. This Session is called back "
+            "Sent to {device}. Ask the user to open Avibe on {device} and approve. {caller} is called back "
             "when it ends."
         ),
         "connect:waiting_for_device+notified": (
-            "Sent to {device} as a notification; the user opens it and approves. This Session is called back "
+            "Sent to {device} as a notification; the user opens it and approves. {caller} is called back "
             "when it ends."
         ),
         "reason:already_connected": (
@@ -604,11 +611,11 @@ HEALTH = Capability(
         ),
         "waiting_for_user": (
             "The user approves on {device}, then chooses in iOS what to share. "
-            "This Session is called back when it ends."
+            "{caller} is called back when it ends."
         ),
         # A connect for a phone already connected comes back as a refresh: it carries no data.
         "refresh:waiting_for_device": (
-            "Health is already connected; {device} was asked to sync and nothing has arrived yet. This Session is "
+            "Health is already connected; {device} was asked to sync and nothing has arrived yet. {caller} is "
             "called back when it ends; then read with `vibe device health read`."
         ),
     },
@@ -632,10 +639,10 @@ _BY_NAME = {capability.name: capability for capability in CAPABILITIES}
 
 REQUEST_NEXT = {
     "waiting_for_device": (
-        "Sent to {device}, which has not received it yet. This Session is called back when it ends; it has not "
+        "Sent to {device}, which has not received it yet. {caller} is called back when it ends; it has not "
         "happened yet."
     ),
-    "waiting_for_user": "The user answers on {device}. This Session is called back when it ends.",
+    "waiting_for_user": "The user answers on {device}. {caller} is called back when it ends.",
     "failed": "It did not happen. Tell the user; do not try another device or a Task instead.",
     "failed+reason": "It did not happen ({reason}). Tell the user; do not try another device or a Task instead.",
     "expired": "Nobody answered in time. Tell the user; ask again only if they want.",
@@ -799,6 +806,13 @@ ERROR_NEXT = {
 #: The stored data a `read --refresh` returns is in the same output; only there may the next say to use it.
 READ_REFRESH_NEXT = "{device} has not sent newer data yet. Use the data returned and say how old it is (queried_at)."
 
+#: `read --refresh` accepted the refresh, then the stored data could not be read. The refresh is not undone.
+READ_AFTER_REFRESH_FAILED_NEXT = (
+    "The refresh above was accepted, but the stored data could not be read, so none is shown. The refresh "
+    "still runs and its callback is owed; do not send another. Tell the user, and read again later with "
+    "`vibe device health read` (no --refresh)."
+)
+
 MORE_ITEMS_NEXT = "More items follow: run `{command}`. Do not tell the user nothing is set until you have read them all."
 
 #: Guidance on an ``alarm list`` / ``reminder list`` body when an item is in one of these states.
@@ -829,7 +843,12 @@ NO_PHONE_NEXT = (
 )
 
 
-def next_for_request(capability: Capability | None, request: dict) -> str | None:
+#: Who is called back for a request: only the Session that made it. A command on an existing request
+#: (`request show|wait|cancel`) may run in another Session, so it names the owner instead of promising this one.
+OBSERVER_CALLER = "The Session that made this request (not necessarily this one)"
+
+
+def next_for_request(capability: Capability | None, request: dict, observer: bool = False) -> str | None:
     """The ``next`` line for one request, or None when its state needs none."""
 
     state = request.get("state")
@@ -857,7 +876,7 @@ def next_for_request(capability: Capability | None, request: dict) -> str | None
     )
     if template is None:
         return None
-    return template.format_map(_Fields(request))
+    return template.format_map(_Fields({**request, **({"caller": OBSERVER_CALLER} if observer else {})}))
 
 
 #: For a code this module has no text for; tests/test_cli_device.py fails if a known code lands here.
@@ -919,7 +938,7 @@ def error_payload(code: str, next_text: str, **facts) -> dict:
 
 class _Fields(dict):
     #: Words for a fact the service left out; any other missing name shows as <name>, which tests reject.
-    DEFAULTS = {"device": "the device", "request_id": "ID", "candidates": "see `vibe device list`"}
+    DEFAULTS = {"caller": "This Session", "device": "the device", "request_id": "ID", "candidates": "see `vibe device list`"}
 
     def __missing__(self, key):
         return self.DEFAULTS.get(key, f"<{key}>")
@@ -1084,6 +1103,7 @@ def execute(args, write: Callable[[dict], None]) -> int:
         ctx = service.invocation()
         # Health commands pass the Health gate in dispatch_health_cli, before parsing; the service
         # itself leaves Health out of `list` and refuses Health requests for a refused caller.
+        observer = args.device_command == "request"  # may run in a Session other than the request's own
         if args.device_command == "list":
             call = Call("device_list", service.list_devices, (ctx,))
         elif args.device_command == "request":
@@ -1098,7 +1118,7 @@ def execute(args, write: Callable[[dict], None]) -> int:
 
         def shown(response: dict) -> dict:
             body = call.finish(response) if call.finish else response
-            return success_payload(call.kind, present(call.kind, body))
+            return success_payload(call.kind, present(call.kind, body, observer))
 
         if call.owes_output:
             service.run_with_output(lambda response: write(shown(response)), call.fn, *call.args, **call.kwargs)
@@ -1128,10 +1148,10 @@ _CLEANUP_NEXT = (
 )
 
 
-def present(kind: str, body: dict) -> dict:
+def present(kind: str, body: dict, observer: bool = False) -> dict:
     if kind == "device_request":
         shown = {
-            key: present_request(value) if key in {"request", "cleanup_request"} else value
+            key: present_request(value, observer) if key in {"request", "cleanup_request"} else value
             for key, value in body.items()
         }
         if shown.get("already_connected"):
@@ -1152,10 +1172,10 @@ def present(kind: str, body: dict) -> dict:
     return body
 
 
-def present_request(request: dict) -> dict:
+def present_request(request: dict, observer: bool = False) -> dict:
     capability = _BY_NAME.get(str(request.get("capability", "")))
     shown = _with_local_time(request)
-    text = next_for_request(capability, shown)
+    text = next_for_request(capability, shown, observer)
     return {**shown, "next": text} if text else shown
 
 
@@ -1177,11 +1197,13 @@ def present_health(body: dict) -> dict:
     shown = dict(body)
     if "refresh" in shown:
         refresh = present_request(shown["refresh"])
-        if refresh.get("state") not in FINAL_STATES:
+        if refresh.get("state") not in FINAL_STATES and "read_error" not in shown:
             # Inside `read --refresh` the stored data is in this same output.
             refresh["next"] = READ_REFRESH_NEXT.format_map(_Fields(refresh))
         shown["refresh"] = refresh
     texts = []
+    if isinstance(shown.get("read_error"), dict):
+        texts.append(shown["read_error"]["next"])
     diagnostic = shown.get("diagnostic") if isinstance(shown.get("diagnostic"), dict) else None
     if shown.get("read_allowed") is False and diagnostic:
         reason = (diagnostic.get("details") or {}).get("reason")
