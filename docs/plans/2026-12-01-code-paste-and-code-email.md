@@ -82,7 +82,7 @@ avibe-backend (`design/frames/mail/sign-in-code.design.tsx`, kit `design/kit/sig
 
 A browser may refuse the read, a WebView may lack the permission, and on Safari the person may
 dismiss the system's own Paste confirmation. The step then says what still works on that device —
-"读不到剪贴板。长按输入框，选择「粘贴」。" on a phone, "…点一下输入框，按 ⌘V 粘贴。" on a
+"读不到剪贴板。长按输入框，选择「粘贴」。" on a phone, "…点一下输入框，按 ⌘V 或 Ctrl+V 粘贴。" on a
 computer — keeps whatever was typed, and raises no error.
 
 ## The email
@@ -133,9 +133,8 @@ included by default.
 
 ## What is left to confirm
 
-- On Safari and in the macOS/iOS WebView, reading the clipboard raises the system's own Paste
-  confirmation, so the action is press-then-confirm, not one press. Chrome asks once per site. It is
-  still shorter than long-press-select-paste, but it is not free.
+- Confirm clipboard access in the packaged macOS, Windows and iOS account windows and in browsers.
+  A system prompt may follow the press. If the read is refused, show the manual paste gesture.
 - The website keeps one letter-spaced input and the six cells stay the App's. That difference is
   deliberate in this proposal; say so, or align the two in a later round.
 - The hosted email templates, as above.

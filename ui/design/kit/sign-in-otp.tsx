@@ -62,7 +62,7 @@ export function PasteRefused() {
   return (
     <p role="status" className="mt-3 text-center text-xs leading-6 text-muted">
       {desktop
-        ? draft('读不到剪贴板。点一下输入框，按 ⌘V 粘贴。', 'Can’t read the clipboard. Click the field and press ⌘V.')
+        ? draft('读不到剪贴板。点一下输入框，按 ⌘V 或 Ctrl+V 粘贴。', 'Can’t read the clipboard. Click the field and press ⌘V or Ctrl+V.')
         : draft('读不到剪贴板。长按输入框，选择「粘贴」。', 'Can’t read the clipboard. Press and hold the field, then choose Paste.')}
     </p>
   );
