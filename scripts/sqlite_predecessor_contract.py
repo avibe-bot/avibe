@@ -75,7 +75,17 @@ def _probe(action: str, home: Path) -> dict:
         from alembic.script import ScriptDirectory
         from storage.compatibility import BRIDGE_REVISION
 
+        from storage.device_migration_target import device_boundary
+
         graph = ScriptDirectory.from_config(migrations.alembic_config(db))
+        boundary = device_boundary(graph)
+        if boundary is not None:
+            # Certify the actual last additive stamp, not just any epoch-3
+            # ancestor. A stale/deferred fixture must fail before a reader runs.
+            parent = boundary.down_revision
+            migrations.run_migrations(db, revision=parent)
+            _require_position(db, parent, 3)
+            return {**identity, 'revision': parent}
         head = graph.get_current_head()
         for revision in graph.iterate_revisions(head, BRIDGE_REVISION, inclusive=True):
             if migrations.declared_compatibility_epoch(graph, {revision.revision}) == 3:

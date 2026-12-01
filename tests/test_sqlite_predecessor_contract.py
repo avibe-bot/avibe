@@ -91,6 +91,25 @@ def test_projection_contract_ignores_presentation_copy_but_not_identity_or_outco
     assert contract._projection_facts([], {"groups": [group]}, [group], [], []) != before
 
 
+def test_held_epoch3_fixture_cannot_certify_an_older_parent(tmp_path, monkeypatch):
+    from alembic.script import ScriptDirectory
+    from storage import migrations
+    from storage.device_migration_target import device_boundary
+
+    home = tmp_path / 'held'
+    db = home / 'state' / 'vibe.sqlite'
+    graph = ScriptDirectory.from_config(migrations.alembic_config(db))
+    parent = device_boundary(graph).down_revision
+    old = graph.get_revision(parent).down_revision
+    migrations.run_migrations(db, revision=old)
+    contract._require_position(db, old, 3)
+    # Preparation returned without advancing the real older schema. The
+    # candidate must not hand this file to the released reader as parent proof.
+    monkeypatch.setattr(migrations, 'run_migrations', lambda *args, **kwargs: None)
+    with pytest.raises(RuntimeError, match=f'Expected fixture at {parent} epoch 3'):
+        contract._probe('epoch3-prepare', home)
+
+
 def test_refusal_control_cannot_activate_a_build():
     with pytest.raises(SystemExit, match="2"):
         contract.main(["--require-refusal", "--activate"])

@@ -236,7 +236,8 @@ def test_real_clone_errors_never_authorize_omission(predecessor, monkeypatch, er
 @pytest.mark.parametrize("invalid", ["proof", "old-target", "future-batch"])
 def test_unproved_paths_keep_reserve_before_any_clone(predecessor, monkeypatch, tmp_path, invalid):
     if invalid == "proof":
-        monkeypatch.setattr(migrations, "VERIFIED_PREDECESSOR_EPOCH", None)
+        from storage import compatibility
+        monkeypatch.setattr(compatibility, 'VERIFIED_COMPACT_WRITER_EPOCH', None)
     elif invalid == "old-target":
         # An actual older database must not gain the exception for its batch.
         predecessor = tmp_path / "older.sqlite"

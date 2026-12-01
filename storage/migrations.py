@@ -31,7 +31,7 @@ from storage.backups import (
     prune_state_backups,
 )
 from storage.compatibility import (
-    BRIDGE_REVISION, VERIFIED_PREDECESSOR_EPOCH, CompatibilityEpochError,
+    BRIDGE_REVISION, VERIFIED_PREDECESSOR_EPOCH, CompatibilityEpochError, epoch3_parent_proven,
     read_compatibility_epoch, require_supported_compatibility_epoch,
 )
 from storage.db import create_sqlite_engine, resolve_sqlite_path, sqlite_url
@@ -696,7 +696,10 @@ def preflight_database(
                 if current_revisions & bridge_descendants:
                     raise CompatibilityEpochError("bridge schema is missing compatibility_epoch")
             if (
-                epoch is not None and epoch == VERIFIED_PREDECESSOR_EPOCH
+                epoch is not None and (epoch == VERIFIED_PREDECESSOR_EPOCH or (
+                    epoch == 3 and boundary is not None and target_revisions == {boundary.down_revision}
+                    and epoch3_parent_proven()
+                ))
                 and is_proven_additive_successor(current_revisions, target_revisions, epoch, script=script)
             ):
                 # Incomplete importer work is unclassified, not an additive DDL
@@ -705,7 +708,7 @@ def preflight_database(
 
                 skip_snapshot = completed_sqlite_imports(conn)
             if (
-                epoch == 2 and VERIFIED_PREDECESSOR_EPOCH == 3
+                epoch == 2 and epoch3_parent_proven()
                 and current_revisions == {"20261112_0088"}
                 and target_revisions == {"20261114_0089"}
             ):

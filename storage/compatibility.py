@@ -29,6 +29,11 @@ VERIFIED_COMPACT_WRITER_EPOCH: int | None = 3
 COORDINATED_WRITER_EPOCH = 3
 
 
+def epoch3_parent_proven() -> bool:
+    """The held-parent released-reader proof, independent of the graph-head proof."""
+    return VERIFIED_COMPACT_WRITER_EPOCH == 3
+
+
 def permits_compact_writes(conn: Connection) -> bool:
     """All three writers share the same released-reader proof and DB boundary."""
     return (
