@@ -5601,7 +5601,7 @@
       "hideDetailsFailed": "「隐藏细节」没能保存，请再试一次。",
       "editProfile": "编辑资料",
       "reset": "重置对话",
-      "resetConfirmBody": "重置后，{{name}}会从记忆重新开始：这次对话里还没记下的内容它不会记得。聊天记录会保留。",
+      "resetConfirmBody": "重置只清空{{name}}这次对话的上下文。长期记忆不会丢，聊天记录也都在，需要时它会自己找回来。",
       "resetConfirmAction": "重置",
       "resetDivider": "已重置对话",
       "resetError": {

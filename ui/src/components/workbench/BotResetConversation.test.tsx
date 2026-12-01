@@ -396,13 +396,13 @@ describe('ResetConversationDialog and POST /api/sessions/{id}/reset', () => {
   it.each([
     {
       lng: 'zh',
-      body: '重置后，奶酪包会从记忆重新开始：这次对话里还没记下的内容它不会记得。聊天记录会保留。',
+      body: '重置只清空奶酪包这次对话的上下文。长期记忆不会丢，聊天记录也都在，需要时它会自己找回来。',
       cancel: '取消',
       confirm: '重置',
     },
     {
       lng: 'en',
-      body: "After a reset, 奶酪包 starts again from its memory: anything in this conversation it hasn't written down is forgotten. The chat history stays.",
+      body: "A reset only clears 奶酪包's current context. Its long-term memory is kept and the chat history stays; it looks things up from there when it needs to.",
       cancel: 'Cancel',
       confirm: 'Reset',
     },

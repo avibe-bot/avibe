@@ -5601,7 +5601,7 @@
       "hideDetailsFailed": "Couldn't save Hide details. Try again.",
       "editProfile": "Edit profile",
       "reset": "Reset conversation",
-      "resetConfirmBody": "After a reset, {{name}} starts again from its memory: anything in this conversation it hasn't written down is forgotten. The chat history stays.",
+      "resetConfirmBody": "A reset only clears {{name}}'s current context. Its long-term memory is kept and the chat history stays; it looks things up from there when it needs to.",
       "resetConfirmAction": "Reset",
       "resetDivider": "Conversation reset",
       "resetError": {
