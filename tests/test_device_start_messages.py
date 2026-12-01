@@ -82,14 +82,14 @@ def test_all_21_reasons_render_exact_messages_without_internal_terms():
         (
             {"reason": "device_recovery_failed", "pid": 999, "label": "python main.py", "path": db_path},
             "Restart this computer, then run `vibe start` again.\n"
-            "Avibe couldn't finish updating its device features, so it didn't start. "
+            "Avibe couldn't finish its update, so it didn't start. "
             "If it still happens after the restart, don't delete, move or replace any Avibe files, "
             f"and send the output of vibe status and the newest log file to {device_start_messages.SUPPORT_EMAIL}.",
         ),
         (
             {"reason": "device_recovery_busy", "pid": 999, "label": "python main.py", "path": db_path},
             "Wait a moment and run `vibe start` again; if it still doesn't start, restart this computer.\n"
-            "Avibe couldn't finish updating its device features because its data is in use right now.",
+            "Avibe's data is in use right now, so the update couldn't finish.",
         ),
         (
             {"reason": "coverage_unknown_process", "pid": 4821, "label": "python main.py"},

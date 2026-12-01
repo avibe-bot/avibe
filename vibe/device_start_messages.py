@@ -143,13 +143,13 @@ _A7_PARTIAL_CUT_RECORD_CONFLICT = (
 )
 _A8_DEVICE_RECOVERY_FAILED = (
     "Restart this computer, then run `vibe start` again.\n"
-    "Avibe couldn't finish updating its device features, so it didn't start. If it still happens "
-    "after the restart, don't delete, move or replace any Avibe files, and send the output of "
-    "vibe status and the newest log file to {support}."
+    "Avibe couldn't finish its update, so it didn't start. If it still happens after the restart, "
+    "don't delete, move or replace any Avibe files, and send the output of vibe status and the "
+    "newest log file to {support}."
 )
 _A9_DEVICE_RECOVERY_BUSY = (
     "Wait a moment and run `vibe start` again; if it still doesn't start, restart this computer.\n"
-    "Avibe couldn't finish updating its device features because its data is in use right now."
+    "Avibe's data is in use right now, so the update couldn't finish."
 )
 _B1_COVERAGE_PROCESS = (
     "Device features are waiting for another program to end before the update can finish: "
